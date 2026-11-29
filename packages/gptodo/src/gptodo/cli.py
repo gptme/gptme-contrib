@@ -2534,6 +2534,85 @@ def watch(interval: int, fix: bool, once: bool, verbose: bool):
     console.print("[dim]Watch stopped[/]")
 
 
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _parse_duration(value: str) -> float:
+    """Parse ``90``, ``90s``, ``15m``, ``2h`` or ``1d`` into seconds."""
+    text = value.strip().lower()
+    unit = _DURATION_UNITS.get(text[-1:]) if text else None
+    number = text[:-1] if unit else text
+    try:
+        seconds = float(number) * (unit or 1)
+    except ValueError:
+        raise click.BadParameter(f"invalid duration {value!r} (use e.g. 90, 15m, 2h)")
+    if seconds <= 0:
+        raise click.BadParameter(f"duration must be positive, got {value!r}")
+    return seconds
+
+
+@cli.group("gate")
+def gate_group():
+    """Typed wait gates: in-session tools for a task's wait condition."""
+
+
+@gate_group.command("watch")
+@click.argument("task_id")
+@click.option("--once", is_flag=True, help="Exit 0 on the first resolution.")
+@click.option(
+    "--timeout",
+    "timeout_",
+    default="2h",
+    show_default=True,
+    help="Give up after this long (exit 124).",
+)
+@click.option(
+    "--interval",
+    default="60",
+    show_default=True,
+    help="Seconds between probes (one probe per interval).",
+)
+def gate_watch(task_id: str, once: bool, timeout_: str, interval: str):
+    """Block until TASK_ID's wait condition resolves.
+
+    Uses the same probe as the gate checker: a derived probe for pr/issue/time
+    gates, dependency state for task gates, the authored ``probe:`` for event
+    gates, then structured ``waiting_for`` conditions. An unreachable API reads
+    as still waiting. Exits 0 when resolved, 124 on timeout, 2 when the task
+    has no checkable condition.
+
+    Run it as a background task so the session is woken when it fires:
+
+        gptodo gate watch my-task --once --timeout 2h
+    """
+    from gptodo.gate_watch import find_task_file, resolve_watch, watch_until
+
+    tasks_dir = find_repo_root(Path.cwd()) / "tasks"
+    task_path = find_task_file(tasks_dir, task_id)
+    if task_path is None:
+        click.echo(f"Error: task {task_id!r} not found under {tasks_dir}", err=True)
+        sys.exit(2)
+    watch_spec = resolve_watch(task_path, tasks_dir)
+    if watch_spec is None:
+        click.echo(
+            f"Error: task {task_id!r} has no checkable wait condition "
+            "(no pr/issue/time/task gate, probe:, or structured waiting_for)",
+            err=True,
+        )
+        sys.exit(2)
+    click.echo(f"watching {task_id} via {watch_spec.source}")
+    rc = watch_until(
+        watch_spec,
+        timeout=_parse_duration(timeout_),
+        interval=_parse_duration(interval),
+        once=once,
+        emit=lambda line: click.echo(line, nl=True),
+    )
+    if rc == 124:
+        click.echo(f"timeout: {task_id} still waiting after {timeout_}", err=True)
+    sys.exit(rc)
+
+
 # Add priority ranking to the top of the file, after imports
 @cli.command("edit")
 @click.argument("task_ids", nargs=-1, required=True)

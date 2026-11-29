@@ -1,0 +1,193 @@
+"""Block until a task's wait condition resolves (``gptodo gate watch``).
+
+The in-session counterpart of the durable gates: the same probe the gate
+checker uses, evaluated in a loop while a session waits. Run it as a
+background task (Claude Code ``run_in_background``, gptme's background shell)
+and the session is woken when the command exits.
+
+Probe sources, first match wins:
+
+* ``gate.kind`` ``pr`` / ``issue`` / ``time``: :func:`gptodo.gate.derived_probe`
+* ``gate.kind: task``: every ``depends`` entry (and ``gate.ref``, if it names a
+  task) is terminal
+* ``gate.kind: event``, or no gate: the authored ``probe:`` shell command
+* structured ``waiting_for`` conditions: :func:`gptodo.waiting.check_condition`
+
+Fail-safe: an unreachable API, a probe that times out or errors, or a missing
+dependency file reads as "still waiting", never as resolved.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from gptodo.frontmatter_compat import frontmatter
+from gptodo.gate import GateKind, derived_probe, parse_gate
+from gptodo.waiting import WaitType, check_condition, parse_waiting_for
+
+TERMINAL_STATES = frozenset({"done", "cancelled"})
+PROBE_TIMEOUT_S = 60
+
+# (resolved, human-readable detail)
+CheckResult = tuple[bool, str]
+
+
+@dataclass(frozen=True)
+class Watch:
+    """A resolved probe for one task: what it checks and how."""
+
+    source: str  # e.g. "gate:pr gh pr view ...", "waiting_for", "probe"
+    check: Callable[[], CheckResult]
+
+
+def find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
+    """Locate ``<task_id>.md`` under *tasks_dir* (including archive subdirs)."""
+    direct = tasks_dir / f"{task_id}.md"
+    if direct.is_file():
+        return direct
+    return next(iter(sorted(tasks_dir.rglob(f"{task_id}.md"))), None)
+
+
+def run_shell_probe(
+    command: str, timeout: int = PROBE_TIMEOUT_S, cwd: Path | None = None
+) -> CheckResult:
+    """Exit 0 means resolved. Errors and timeouts mean still waiting.
+
+    Authored probes use paths relative to the workspace root (``tasks/x.md``),
+    so callers run them from there.
+    """
+    try:
+        proc = subprocess.run(
+            command, shell=True, capture_output=True, text=True, timeout=timeout, cwd=cwd
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"probe timed out after {timeout}s (still waiting)"
+    except OSError as e:
+        return False, f"probe failed to start: {e} (still waiting)"
+    if proc.returncode == 0:
+        return True, f"probe exited 0: {command}"
+    return False, f"probe exited {proc.returncode} (still waiting)"
+
+
+def _tasks_terminal(tasks_dir: Path, task_ids: list[str]) -> CheckResult:
+    pending = []
+    for task_id in task_ids:
+        path = find_task_file(tasks_dir, task_id)
+        state = None
+        if path is not None:
+            try:
+                state = frontmatter.load(path).metadata.get("state")
+            except Exception:
+                state = None
+        if state not in TERMINAL_STATES:
+            pending.append(f"{task_id}={state or 'missing'}")
+    if pending:
+        return False, "waiting on task(s): " + ", ".join(pending)
+    return True, "task(s) terminal: " + ", ".join(task_ids)
+
+
+def _depends(metadata: dict[str, Any]) -> list[str]:
+    raw = metadata.get("depends") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return [str(d) for d in raw if d]
+
+
+def _waiting_for_check(metadata: dict[str, Any], tasks_dir: Path) -> Watch | None:
+    conditions = parse_waiting_for(metadata)
+    structured = [c for c in conditions if c.type is not WaitType.TASK]
+    task_refs = [c.ref for c in conditions if c.type is WaitType.TASK and c.ref]
+    # A bare prose ``waiting_for`` string parses as a legacy TASK condition; only
+    # treat TASK refs as checkable when they name an existing task file.
+    task_refs = [r for r in task_refs if find_task_file(tasks_dir, r) is not None]
+    if not structured and not task_refs:
+        return None
+
+    def check() -> CheckResult:
+        details = []
+        for cond in structured:
+            checked = check_condition(cond)
+            if not checked.resolved:
+                reason = checked.error or "not yet"
+                return False, f"{cond.type.value} {cond.ref}: {reason} (still waiting)"
+            details.append(f"{cond.type.value} {cond.ref}")
+        if task_refs:
+            ok, detail = _tasks_terminal(tasks_dir, task_refs)
+            if not ok:
+                return False, detail
+            details.append(detail)
+        return True, "waiting_for resolved: " + "; ".join(details)
+
+    return Watch(source="waiting_for", check=check)
+
+
+def resolve_watch(task_path: Path, tasks_dir: Path) -> Watch | None:
+    """Return the probe for *task_path*, or ``None`` if nothing is checkable."""
+    metadata = frontmatter.load(task_path).metadata
+    gate = parse_gate(metadata)
+    probe = metadata.get("probe")
+    probe = probe.strip() if isinstance(probe, str) and probe.strip() else None
+
+    if gate is not None:
+        if gate.kind in (GateKind.PR, GateKind.ISSUE, GateKind.TIME):
+            command = derived_probe(gate)
+            if command is not None:
+                return Watch(
+                    source=f"gate:{gate.kind.value} {command}",
+                    check=lambda: run_shell_probe(command, cwd=tasks_dir.parent),
+                )
+        if gate.kind is GateKind.TASK:
+            deps = _depends(metadata)
+            if gate.ref and find_task_file(tasks_dir, gate.ref) and gate.ref not in deps:
+                deps.append(gate.ref)
+            if deps:
+                return Watch(
+                    source="gate:task " + ", ".join(deps),
+                    check=lambda: _tasks_terminal(tasks_dir, deps),
+                )
+
+    if probe is not None:
+        return Watch(
+            source=f"probe {probe}", check=lambda: run_shell_probe(probe, cwd=tasks_dir.parent)
+        )
+
+    return _waiting_for_check(metadata, tasks_dir)
+
+
+def watch_until(
+    watch: Watch,
+    *,
+    timeout: float,
+    interval: float,
+    once: bool,
+    emit: Callable[[str], None],
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Poll *watch* until resolved (exit 0) or *timeout* (exit 124).
+
+    With ``once`` the first resolution exits. Without it, every state change is
+    emitted and polling continues until the timeout. One probe per interval,
+    never stacked, to keep shared API budgets low.
+    """
+    deadline = clock() + timeout
+    last: bool | None = None
+    ever_resolved = False
+    while True:
+        resolved, detail = watch.check()
+        if resolved != last:
+            emit(("RESOLVED: " if resolved else "waiting: ") + detail)
+            last = resolved
+        if resolved:
+            ever_resolved = True
+            if once:
+                return 0
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return 0 if ever_resolved and last else 124
+        sleep(min(interval, remaining))

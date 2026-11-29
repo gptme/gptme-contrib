@@ -360,6 +360,31 @@ The schema is checked by `gptodo check` and on every write through the shared
 lifecycle. Existing malformed gates do not block unrelated edits, but a write
 cannot introduce a new gate error.
 
+#### Waiting on a gate in-session: `gptodo gate watch`
+
+`gptodo gate watch <task-id> --once [--timeout 2h] [--interval 60]` blocks until
+the task's wait condition resolves, then prints what resolved and exits 0. It
+uses the same probe as the gate checker. In order:
+
+1. `pr`, `issue` and `time` gates use the derived probe.
+2. `task` gates wait for every `depends` entry to be `done` or `cancelled`.
+3. `event` gates (or a task with no gate) run the authored `probe:` command.
+4. Otherwise, structured `waiting_for` conditions are checked.
+
+An unreachable API, a failing or timed-out probe, or a missing dependency
+counts as still waiting, never as resolved. On timeout it exits 124. With no
+checkable condition it exits 2 with a message. It runs one probe per interval,
+so a shared GitHub token is not hammered. Without `--once` it prints each state
+change and keeps watching until the timeout.
+
+To wait on a gate in a session, run it as a background task. The harness wakes
+the session when the command exits:
+
+```bash
+# Claude Code: Bash(run_in_background=true); gptme: background shell
+gptodo gate watch my-task --once --timeout 2h
+```
+
 ## Command reference
 
 Every command has `--help`. The top-level options are `-v/--verbose` and
