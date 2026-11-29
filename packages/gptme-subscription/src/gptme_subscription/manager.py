@@ -510,10 +510,15 @@ class SubscriptionManager:
                         raw = path.read_text()
                         if raw.strip():
                             parsed = json.loads(raw)
-                            if isinstance(parsed, dict):
-                                data = parsed
-                    except ValueError:  # JSONDecodeError or UnicodeDecodeError
-                        pass  # corrupt file — start fresh
+                            if not isinstance(parsed, dict):
+                                raise ValueError("not a JSON object")
+                            data = parsed
+                    except ValueError as exc:  # also JSON and UTF-8 decoding
+                        logger.warning(
+                            "corrupt reset-times file %s (%s); starting fresh",
+                            path,
+                            exc,
+                        )
                 entry: dict[str, Any] = {
                     "observed_at": datetime.now(timezone.utc).isoformat(),
                     "resets_in_seconds": int(resets_in_seconds),

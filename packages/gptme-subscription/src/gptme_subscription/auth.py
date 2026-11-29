@@ -27,6 +27,10 @@ from gptme_subscription.state import locked_state_file
 
 logger = logging.getLogger(__name__)
 
+#: Probe message for a slot rewritten while it was being probed. The result says
+#: nothing about the credentials the slot holds now.
+SLOT_CHANGED_MESSAGE = "slot changed during probe; re-run"
+
 CredentialStatus = Literal[
     "valid",  # access token present and not yet expired
     "stale",  # access token expired (refresh will happen on next use)
@@ -153,16 +157,20 @@ def _slot_account(content: bytes) -> str | None:
     return account if isinstance(account, str) and account else None
 
 
-def _slot_refresh_token(content: bytes) -> str | None:
-    """Return the ``refreshToken`` a credential file's content names, if any."""
+def _slot_change_error(slot: Path, original: bytes) -> str | None:
+    """Return an error if ``slot`` no longer holds the bytes that were probed."""
     try:
-        oauth = json.loads(content.decode("utf-8")).get("claudeAiOauth")
-    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
-        return None
-    if not isinstance(oauth, dict):
-        return None
-    token = oauth.get("refreshToken")
-    return token if isinstance(token, str) and token else None
+        if slot.read_bytes() == original:
+            return None
+    except OSError as exc:
+        message = (
+            f"slot {slot.name} became unreadable while it was probed ({exc}); "
+            "check or re-authenticate the slot"
+        )
+        logger.error("%s", message)
+        return message
+    logger.warning("slot %s changed while it was probed", slot.name)
+    return SLOT_CHANGED_MESSAGE
 
 
 def _persist_probe_refresh(
@@ -170,9 +178,10 @@ def _persist_probe_refresh(
 ) -> str | None:
     """Copy tokens Claude Code refreshed during a probe back into the slot.
 
-    Returns an error message when a rotated token could not be written to the
-    slot; the slot then holds a consumed token. The temp file holding the
-    rotated credentials is kept as a recovery copy and named in the message.
+    Returns an error message when the probe must not count as a success for
+    this slot. When a rotated token could not be written, the slot holds a
+    consumed token; if the temp file holding the rotated credentials is intact,
+    it is kept as a recovery copy and named in the message.
 
     A refresh replaces the temporary symlink with a regular file holding a
     rotated refresh token. The old one is already consumed, so dropping the
@@ -181,20 +190,22 @@ def _persist_probe_refresh(
     ``expected_account`` is the slot's ``accountUuid`` read before the probe.
     When the slot names an account, a file that names a different account (or
     none) is never written: one slot must not end up holding another
-    account's tokens. That case also returns an error, so the probe is not
-    reported as a success for this slot. ``original`` is the slot's content before the probe;
-    a slot changed since then (e.g. re-authenticated by the operator, whether
-    or not it names an account) is never overwritten.
+    account's tokens. That case also returns an error.
+
+    ``original`` is the slot's content before the probe. A slot changed since
+    then (e.g. re-authenticated by the operator, whether or not it names an
+    account) is never overwritten, and returns an error whether or not the
+    probe refreshed a token: the probe did not test what the slot holds now.
     """
     if live.is_symlink() or not live.is_file():
-        return None
+        return _slot_change_error(slot, original)
     try:
         text = live.read_text(encoding="utf-8")
         oauth = json.loads(text).get("claudeAiOauth")
     except (OSError, UnicodeDecodeError, ValueError, AttributeError):
-        return None
+        return _slot_change_error(slot, original)
     if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
-        return None
+        return _slot_change_error(slot, original)
     if expected_account is not None and (oauth.get("accountUuid") != expected_account):
         # Not a successful probe of this slot: the usage read belongs to other
         # credentials, and the slot's refresh token may now be consumed.
@@ -222,43 +233,10 @@ def _persist_probe_refresh(
         # lands between them is still lost. Slot writers outside this package
         # share no lock with it; the check covers the probe's seconds-long
         # window, which is where a re-auth realistically lands.
-        try:
-            current_slot = slot.read_bytes()
-        except OSError as exc:
-            # Not a re-auth: the slot is gone or unreadable, so the probe must
-            # not be reported as a success for it.
+        change_error = _slot_change_error(slot, original)
+        if change_error is not None:
             Path(tmp_name).unlink(missing_ok=True)
-            message = (
-                f"slot {slot.name} became unreadable while it was probed ({exc}); "
-                "refresh not written, check or re-authenticate the slot"
-            )
-            logger.error("%s", message)
-            return message
-        if current_slot != original:
-            # A mid-probe change is only a re-auth when the slot now holds a
-            # different refresh token. If it still holds the token this probe
-            # consumed (or is unreadable), the slot cannot refresh again, and
-            # reporting the probe as a success would hide a dead credential.
-            if _slot_refresh_token(current_slot) in (
-                None,
-                _slot_refresh_token(original),
-            ):
-                Path(tmp_name).unlink(missing_ok=True)
-                message = (
-                    f"slot {slot.name} changed while it was probed but still holds "
-                    "the consumed refresh token; refresh not written, "
-                    "re-authenticate the slot"
-                )
-                logger.error("%s", message)
-                return message
-            # Re-authenticated mid-probe: the slot holds the operator's new
-            # credentials, not a token this probe consumed, so this is not an
-            # error. Overwriting it would discard the re-auth.
-            logger.warning(
-                "slot %s changed while it was probed; refresh not written", slot.name
-            )
-            Path(tmp_name).unlink(missing_ok=True)
-            return None
+            return change_error
         os.replace(tmp_name, slot)
     except OSError as exc:
         if (
