@@ -55,14 +55,22 @@ fi
 echo "# Bootstrap Identity Files"
 echo ""
 
-# Exits 1 with a stderr note when no prompt files are configured; that is an
-# empty section, not a build failure. Every other non-zero status is a real
-# failure (missing `context` subcommand on gptme < 0.32, unsupported --config,
-# a crash inside context_files) and must propagate: swallowing it would build a
-# prompt with no identity files and exit 0.
+# "No prompt files configured" exits 1 with a stderr note; that is an empty
+# section, not a build failure. But exit 1 is also what Python uses for an
+# unhandled exception, so the status alone cannot tell the two apart — and a
+# missing `context` subcommand on gptme < 0.32, an unsupported --config, or a
+# crash inside context_files must propagate: swallowing it would build a prompt
+# with no identity files and exit 0. Only the documented message is benign;
+# anything else fails loudly.
+util_err=$(mktemp)
 rc=0
-gptme-util context files --config "$WORKSPACE/gptme.toml" || rc=$?
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+gptme-util context files --config "$WORKSPACE/gptme.toml" 2>"$util_err" || rc=$?
+cat "$util_err" >&2
+if [ "$rc" -eq 1 ] && grep -qE 'No prompt files configured|No gptme.toml found' "$util_err"; then
+    rc=0 # benign: no prompt files configured
+fi
+rm -f "$util_err"
+if [ "$rc" -ne 0 ]; then
     echo "Error: gptme-util context files failed (exit $rc)" >&2
     exit "$rc"
 fi
