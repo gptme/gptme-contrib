@@ -196,6 +196,29 @@ class TestProbeSlotWithRefresh:
         assert result["error"] == "slot changed during probe; re-run"
         assert result["status"] == "error"
 
+    def test_slot_deleted_mid_probe_is_error_not_dead(self, tmp_path, monkeypatch):
+        """A slot that vanishes mid-probe is untested, not server-side dead.
+
+        ``info.status`` is read before the probe, so a healthy-then-deleted slot
+        still reads ``stale``; only the probe message reveals the change.
+        """
+        mod = _load_probe()
+        cred = tmp_path / ".credentials.json.bob"
+        _make_cred_file(cred, expires_in_seconds=-300)
+        monkeypatch.setattr(mod, "CREDS_DIR", tmp_path)
+        script = tmp_path / "usage.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            f"Path({str(cred)!r}).unlink()\n"
+        )
+        script.chmod(0o755)
+
+        result = mod._probe_slot_with_refresh("bob", usage_script=script)
+
+        assert result["status"] == "error"
+        assert "unreadable" in result["error"]
+
 
 # ---- _write_dead_markers ----
 

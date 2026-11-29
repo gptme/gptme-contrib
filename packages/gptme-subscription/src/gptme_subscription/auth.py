@@ -31,6 +31,24 @@ logger = logging.getLogger(__name__)
 #: nothing about the credentials the slot holds now.
 SLOT_CHANGED_MESSAGE = "slot changed during probe; re-run"
 
+#: Fragment of the "slot became unreadable" probe message. A slot that is
+#: deleted or hits an OS-level read error mid-probe is as untested as one
+#: rewritten in place, so callers that classify probe results must treat both
+#: as "untested, re-run".
+_SLOT_UNREADABLE_FRAGMENT = " became unreadable while it was probed "
+
+
+def slot_changed_probe_error(message: str) -> bool:
+    """True when ``message`` reports that the slot changed under the probe.
+
+    Covers both variants from :func:`_slot_change_error`: a readable slot that
+    now holds different bytes, and an unreadable or deleted slot. Either way the
+    probe did not test what the slot holds now, so the result must not be
+    counted as a credential failure.
+    """
+    return message == SLOT_CHANGED_MESSAGE or _SLOT_UNREADABLE_FRAGMENT in message
+
+
 CredentialStatus = Literal[
     "valid",  # access token present and not yet expired
     "stale",  # access token expired (refresh will happen on next use)
