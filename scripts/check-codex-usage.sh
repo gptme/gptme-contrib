@@ -120,6 +120,10 @@ trap _cleanup EXIT
 # disabled") and every scrape since 2026-10-07 ~17Z returned no data.
 tmux new-session -d -s "$SESSION_NAME" -x 200 -y 50 \
     "$CODEX_BIN --no-daemon --ask-for-approval never 2>&1; sleep 2"
+# With another client attached, window-size=latest overrides -x/-y. A narrow pane
+# wraps "(resets ...)" onto later lines and the reset time parses as null.
+tmux set-option -t "$SESSION_NAME" window-size manual 2>/dev/null || true
+tmux resize-window -t "$SESSION_NAME" -x 200 -y 50 2>/dev/null || true
 
 # --- Wait for codex to become ready, dismissing any residual update prompt ---
 # Readiness detection notes (codex 0.137.0):
@@ -325,20 +329,26 @@ if split_idx < len(output):
     main_text = output[:split_idx]
     spark_text = output[split_idx:]
 
-# Credit balance: /status prints "Credits: 25706 credits". When the weekly plan
-# allowance is spent, Codex keeps serving against this purchased balance, so a
-# weekly-exhausted pool with credits left is NOT a hard stop (check-quota.py
-# reads this). This is account-wide and can appear after the Spark section.
-# Conflicting lines are ambiguous: never pick the first pool's balance. Repeated
-# identical lines (e.g. TUI scrollback) still describe one balance.
-# The unit word is not required: codex builds differ ("... credits" vs a bare
-# balance), and a stricter pattern silently turns a real balance into unknown.
-# The lookahead still rejects a malformed thousands group ("25,70"), and tmux
-# capture-pane -p emits no ANSI escapes to tolerate.
+# Credit balance. When the weekly plan allowance is spent, Codex keeps serving
+# against purchased credits, so a weekly-exhausted pool with credits left is NOT
+# a hard stop (check-quota.py reads this). That makes this value lift a usage
+# guard, so only the /status card's own credits row counts: directly under the
+# weekly limit row, label, integer, unit word, nothing else on the line.
+#     Weekly limit:        [░░░░] 0% left (resets 2:05 PM on 26 Nov)
+#     Credits:             25706 credits
+# Any other "Credits: N" text in the capture is ignored, and a layout this does
+# not recognize reads as unknown (the stop stays). The reset clause may wrap.
+# This is account-wide and can follow the Spark weekly row. Conflicting rows are
+# ambiguous: never pick the first pool's balance. Repeated identical rows (e.g.
+# TUI scrollback) still describe one balance.
 credit_balances = {
     int(value.replace(',', ''))
     for value in re.findall(
-        r'^[ \t│┃]*Credits:[ \t]+([0-9]+(?:,[0-9]{3})*)(?=[ \t│┃]|$)',
+        r'^[ \t│┃]*Weekly limit:[^\n]*?[0-9]% left'
+        r'(?:\s*\(resets\s[^()]{0,80}\))?'
+        r'[ \t│┃]*\n'
+        r'[ \t│┃]*Credits:[ \t]+([0-9]+(?:,[0-9]{3})*)[ \t]+credits'
+        r'[ \t]*(?:[│┃][ \t]*)?$',
         output, re.MULTILINE,
     )
 }

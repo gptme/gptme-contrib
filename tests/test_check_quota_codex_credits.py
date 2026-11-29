@@ -253,9 +253,12 @@ def test_scraper_omits_credits_as_none_when_absent():
     [
         ("│ Credits: 25,706 credits │", 25_706),
         ("Credits: 25706 credits", 25_706),
-        ("Credits: 25,706 credits remaining", 25_706),
-        ("Credits: 25,706", 25_706),
-        ("Credits: 25,706 credits\nCredits: 25,706 credits", 25_706),
+        ("  Credits:             25706 credits", 25_706),
+        ("Credits: 25,706 credits remaining", None),
+        ("Credits: 25,706", None),
+        ("Credits: 5", None),
+        ("Credits:\n25706 credits", None),
+        ("\nCredits: 25,706 credits", None),
         ("Note: Credits: 25,706 credits", None),
         ("Credits: 25,70 credits", None),
         ("Credits: 25,7061", None),
@@ -268,8 +271,88 @@ def test_scraper_credit_line_formats(line, expected):
     assert _parse(screen)["credits"] == expected
 
 
+# /status card as captured from codex 0.159.2 on 2026-11-25.
+REAL_CARD = """\
+  Model:               GPT-6.1-Sol (reasoning high, summaries auto)
+  Collaboration mode:  Default
+
+  Weekly limit:        [░░░░░░░░░░░░░░░░░░░░] 0% left (resets 2:05 PM on 26 Nov)
+  Credits:             25706 credits
+"""
+
+# Narrow-pane layout (codex 0.172.0, 46 columns): the reset clause wraps.
+WRAPPED_WEEKLY = """\
+  Weekly limit:        0% left
+                       (resets 2:05 PM on
+                       3 Dec)
+"""
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [REAL_CARD, WRAPPED_WEEKLY + "  Credits:             25706 credits\n"],
+)
+def test_scraper_reads_the_status_card_credit_row(screen):
+    assert _parse(screen)["credits"] == 25_706
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        "Credits: 5",
+        "Credits: 5 credits",
+        "  Credits:             5 credits",
+        "Tip: you earned Credits: 5 credits",
+    ],
+)
+@pytest.mark.parametrize("before", [True, False])
+def test_unrelated_credits_text_does_not_lift_the_weekly_stop(
+    quota_mod, monkeypatch, tmp_path, unrelated, before
+):
+    card = REAL_CARD.replace("  Credits:             25706 credits\n", "")
+    parts = [unrelated + "\n", card] if before else [card + "\n", unrelated + "\n"]
+    data = _parse("> /status\n\n" + "".join(parts))
+    assert data["credits"] is None
+    cache_file = tmp_path / "codex-usage-cache.json"
+    cache_file.write_text(json.dumps(data))
+    monkeypatch.setattr(quota_mod, "CODEX_USAGE_CACHE_FILE", cache_file)
+
+    row = quota_mod._shared_codex_pool_quota("codex", "gpt-5.6-sol")
+
+    assert row is not None
+    assert row.available is False
+
+
+def test_unrelated_credits_text_does_not_hide_the_real_balance():
+    data = _parse("Credits: 5 credits\n\n" + REAL_CARD + "\nCredits: 5\n")
+
+    assert data["credits"] == 25_706
+
+
+@pytest.mark.parametrize("credits", [None, 0, 25_706])
+def test_unknown_reset_time_does_not_lift_the_weekly_stop(
+    quota_mod, monkeypatch, tmp_path, credits
+):
+    cache_file = _patch_pool(quota_mod, monkeypatch, tmp_path, {"credits": credits})
+    cache = json.loads(cache_file.read_text())
+    cache["main"]["weekly"] = {"utilization": 1.0, "resets_in_seconds": None}
+    cache_file.write_text(json.dumps(cache))
+
+    row = quota_mod._shared_codex_pool_quota("codex", "gpt-5.6-sol")
+
+    if credits:
+        # Credits lift the stop; pacing stays unavailable without a reset time.
+        assert row is None
+    else:
+        assert row is not None
+        assert row.available is False
+        assert "reset time unknown" in row.reason
+
+
 def test_scraper_conflicting_credit_balances_are_unknown():
-    data = _parse(STATUS_SCREEN + "Codex-Spark\nCredits: 100 credits\n")
+    data = _parse(
+        STATUS_SCREEN + "Codex-Spark\nWeekly limit: 50% left\nCredits: 100 credits\n"
+    )
 
     assert data["credits"] is None
 
