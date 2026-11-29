@@ -173,7 +173,9 @@ def test_probe_refresh_does_not_overwrite_slot_reauthenticated_mid_probe(
     script = _refresh_script(tmp_path, reauth)
 
     _, ok, message = probe_credential(slot, "alice", usage_script=script)
-    assert ok, message
+    # The slot now holds credentials this probe did not test.
+    assert ok is False
+    assert message == "slot changed during probe; re-run"
 
     oauth = json.loads(slot.read_text())["claudeAiOauth"]
     assert oauth["accountUuid"] == "account-b"
@@ -195,9 +197,75 @@ def test_probe_refresh_does_not_overwrite_legacy_slot_reauthenticated_mid_probe(
     )
 
     _, ok, message = probe_credential(slot, "alice", usage_script=script)
-    assert ok, message
+    assert ok is False
+    assert message == "slot changed during probe; re-run"
 
     assert json.loads(slot.read_text())["claudeAiOauth"]["refreshToken"] == "b-refresh"
+
+
+def test_probe_without_refresh_fails_when_slot_changes_mid_probe(
+    tmp_path: Path,
+) -> None:
+    # The usage script leaves the symlink alone (access token still usable) and
+    # the slot is replaced under it.
+    slot = tmp_path / ".credentials.json.alice"
+    _write_slot(slot)
+    script = tmp_path / "usage.py"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+from pathlib import Path
+slot = Path({str(slot)!r})
+slot.unlink()
+slot.write_text('{{"claudeAiOauth": {{"refreshToken": "b-refresh", "expiresAt": 1}}}}')
+"""
+    )
+    script.chmod(0o755)
+
+    _, ok, message = probe_credential(slot, "alice", usage_script=script)
+
+    assert ok is False
+    assert message == "slot changed during probe; re-run"
+    assert json.loads(slot.read_text())["claudeAiOauth"]["refreshToken"] == "b-refresh"
+
+
+def test_probe_fails_when_slot_rewritten_with_consumed_token_mid_probe(
+    tmp_path: Path,
+) -> None:
+    # A mid-probe rewrite that keeps the probe-consumed refresh token leaves a
+    # slot that cannot refresh again, so the probe must not say ok.
+    slot = tmp_path / ".credentials.json.alice"
+    _write_slot(slot)
+    script = _refresh_script(
+        tmp_path,
+        "slot = Path(" + repr(str(slot)) + ")\n"
+        "stale = json.loads(slot.read_text())\n"
+        'stale["claudeAiOauth"]["accessToken"] = "touched-access"\n'
+        "slot.write_text(json.dumps(stale))",
+    )
+
+    _, ok, message = probe_credential(slot, "alice", usage_script=script)
+
+    assert ok is False
+    assert message == "slot changed during probe; re-run"
+    assert (
+        json.loads(slot.read_text())["claudeAiOauth"]["refreshToken"] == "old-refresh"
+    )
+
+
+def test_probe_fails_when_slot_rewritten_unreadable_mid_probe(tmp_path: Path) -> None:
+    # A corrupt mid-probe write is not a re-auth either.
+    slot = tmp_path / ".credentials.json.alice"
+    _write_slot(slot)
+    script = _refresh_script(
+        tmp_path,
+        "Path(" + repr(str(slot)) + ').write_text("not json")',
+    )
+
+    _, ok, message = probe_credential(slot, "alice", usage_script=script)
+
+    assert ok is False
+    assert message == "slot changed during probe; re-run"
+    assert slot.read_text() == "not json"
 
 
 def test_probe_fails_when_slot_disappears_mid_probe(tmp_path: Path) -> None:

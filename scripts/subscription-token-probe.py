@@ -45,7 +45,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from gptme_subscription.auth import check_credential_file, probe_credential
+from gptme_subscription.auth import (
+    check_credential_file,
+    probe_credential,
+    slot_changed_probe_error,
+)
 
 CREDS_DIR = Path.home() / ".claude"
 
@@ -223,7 +227,11 @@ def _probe_slot_with_refresh(
         "error": None if probe_ok else probe_msg,
         "probe_message": probe_msg,
     }
-    if info.status in ("missing", "malformed", "unreadable"):
+    # A slot rewritten or deleted mid-probe is untested, not dead: no
+    # TOKEN-DEAD marker.
+    if info.status in ("missing", "malformed", "unreadable") or (
+        slot_changed_probe_error(probe_msg)
+    ):
         result["status"] = "error"
     return result
 
