@@ -2546,8 +2546,10 @@ def _parse_duration(value: str) -> float:
         seconds = float(number) * (unit or 1)
     except ValueError:
         raise click.BadParameter(f"invalid duration {value!r} (use e.g. 90, 15m, 2h)")
-    if seconds <= 0:
-        raise click.BadParameter(f"duration must be positive, got {value!r}")
+    # float() accepts "nan"/"inf", which slip past a ``<= 0`` check and turn the
+    # wait into an infinite loop (inf) or a ValueError from time.sleep (nan).
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise click.BadParameter(f"duration must be a positive finite number, got {value!r}")
     return seconds
 
 
@@ -2587,6 +2589,11 @@ def gate_watch(task_id: str, once: bool, timeout_: str, interval: str):
     """
     from gptodo.gate_watch import find_task_file, resolve_watch, watch_until
 
+    # Validate the options before touching the task tree: a typo must be a
+    # usage error even when the task itself would fail to resolve.
+    timeout_s = _parse_duration(timeout_)
+    interval_s = _parse_duration(interval)
+
     tasks_dir = find_repo_root(Path.cwd()) / "tasks"
     task_path = find_task_file(tasks_dir, task_id)
     if task_path is None:
@@ -2603,8 +2610,8 @@ def gate_watch(task_id: str, once: bool, timeout_: str, interval: str):
     click.echo(f"watching {task_id} via {watch_spec.source}")
     rc = watch_until(
         watch_spec,
-        timeout=_parse_duration(timeout_),
-        interval=_parse_duration(interval),
+        timeout=timeout_s,
+        interval=interval_s,
         once=once,
         emit=lambda line: click.echo(line, nl=True),
     )

@@ -367,15 +367,19 @@ the task's wait condition resolves, then prints what resolved and exits 0. It
 uses the same probe as the gate checker. In order:
 
 1. `pr`, `issue` and `time` gates use the derived probe.
-2. `task` gates wait for every `depends` entry to be `done` or `cancelled`.
+2. `task` gates wait for every effective dependency (nonempty `requires`,
+   otherwise `depends`) to be `done` or `cancelled`.
 3. `event` gates (or a task with no gate) run the authored `probe:` command.
 4. Otherwise, structured `waiting_for` conditions are checked.
 
 An unreachable API, a failing or timed-out probe, or a missing dependency
 counts as still waiting, never as resolved. On timeout it exits 124. With no
 checkable condition it exits 2 with a message. It runs one probe per interval,
-so a shared GitHub token is not hammered. Without `--once` it prints each state
-change and keeps watching until the timeout.
+never stacking them, so a shared GitHub token is not hammered. A single probe
+that itself takes longer than `--interval` (a `gh` call against an unreachable
+API can spend up to 60 s) is not interrupted, so `--interval` is a lower bound
+on the spacing, not a hard cap. Without `--once` it prints each state change and
+keeps watching until the timeout.
 
 To wait on a gate in a session, run it as a background task. The harness wakes
 the session when the command exits:

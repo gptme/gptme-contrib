@@ -46,11 +46,16 @@ class Watch:
 
 
 def find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
-    """Locate ``<task_id>.md`` under *tasks_dir* (including archive subdirs)."""
-    direct = tasks_dir / f"{task_id}.md"
+    """Locate ``<task_id>.md`` under *tasks_dir* (including archive subdirs).
+
+    Only the basename is used, like the rest of gptodo (``show``): a task id
+    such as ``../other-repo/x`` must not resolve outside the tasks tree.
+    """
+    name = Path(task_id).name
+    direct = tasks_dir / f"{name}.md"
     if direct.is_file():
         return direct
-    return next(iter(sorted(tasks_dir.rglob(f"{task_id}.md"))), None)
+    return next(iter(sorted(tasks_dir.rglob(f"{name}.md"))), None)
 
 
 def run_shell_probe(
@@ -112,13 +117,29 @@ def _depends(metadata: dict[str, Any]) -> list[str]:
     return []
 
 
+def _structured_task_refs(metadata: dict[str, Any]) -> set[str]:
+    """Task refs written as an explicit ``{type: task, ref: ...}`` mapping."""
+    raw = metadata.get("waiting_for")
+    items = raw if isinstance(raw, list) else [raw]
+    return {
+        str(item["ref"])
+        for item in items
+        if isinstance(item, dict)
+        and str(item.get("type", "task")) == WaitType.TASK.value
+        and item.get("ref")
+    }
+
+
 def _waiting_for_check(metadata: dict[str, Any], tasks_dir: Path) -> Watch | None:
     conditions = parse_waiting_for(metadata)
     structured = [c for c in conditions if c.type is not WaitType.TASK]
     task_refs = [c.ref for c in conditions if c.type is WaitType.TASK and c.ref]
     # A bare prose ``waiting_for`` string parses as a legacy TASK condition; only
-    # treat TASK refs as checkable when they name an existing task file.
-    task_refs = [r for r in task_refs if find_task_file(tasks_dir, r) is not None]
+    # treat it as checkable when it names an existing task file. An explicit
+    # ``{type: task}`` mapping is checkable by intent, so a missing file stays
+    # "still waiting" instead of making the whole gate uncheckable.
+    explicit = _structured_task_refs(metadata)
+    task_refs = [r for r in task_refs if r in explicit or find_task_file(tasks_dir, r) is not None]
     if not structured and not task_refs:
         return None
 

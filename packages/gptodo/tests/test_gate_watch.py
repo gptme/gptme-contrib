@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,11 @@ def _write_task(tasks_dir: Path, name: str, **meta: object) -> Path:
     return path
 
 
+def _yesterday() -> str:
+    """A timestamp that is always in the past, whatever the host clock says."""
+    return (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+
+
 def _run(tasks_dir: Path, *args: str):
     return CliRunner().invoke(
         cli, ["gate", "watch", *args], env={"GPTODO_TASKS_DIR": str(tasks_dir)}
@@ -31,7 +37,7 @@ def _run(tasks_dir: Path, *args: str):
 
 def test_past_time_gate_resolves(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
-    _write_task(tasks, "t", gate={"kind": "time", "deadline": "2026-01-01T00:00:00Z"})
+    _write_task(tasks, "t", gate={"kind": "time", "deadline": _yesterday()})
     result = _run(tasks, "t", "--once", "--timeout", "30")
     assert result.exit_code == 0, result.output
     assert "RESOLVED" in result.output
@@ -76,7 +82,7 @@ def test_event_gate_runs_authored_probe(tmp_path: Path) -> None:
 
 def test_structured_waiting_for_time_resolves(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
-    _write_task(tasks, "t", waiting_for={"type": "time", "ref": "2026-01-01T00:00:00"})
+    _write_task(tasks, "t", waiting_for={"type": "time", "ref": _yesterday()})
     result = _run(tasks, "t", "--once", "--timeout", "30")
     assert result.exit_code == 0, result.output
 
@@ -150,6 +156,41 @@ def test_missing_task_exits_2(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     result = _run(tasks, "nope", "--once")
+    assert result.exit_code == 2
+
+
+def test_structured_waiting_for_missing_task_stays_waiting(tmp_path: Path) -> None:
+    """An explicit ``{type: task}`` ref with no file is checkable and waits."""
+    tasks = tmp_path / "tasks"
+    path = _write_task(tasks, "t", waiting_for={"type": "task", "ref": "not-yet"})
+    watch = resolve_watch(path, tasks)
+    assert watch is not None and watch.source == "waiting_for"
+    resolved, detail = watch.check()
+    assert resolved is False and "not-yet=missing" in detail
+
+
+def test_non_finite_duration_is_a_usage_error(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write_task(tasks, "t", waiting_for="someone to reply")
+    for bad in ("inf", "nan"):
+        result = _run(tasks, "t", "--once", "--timeout", bad)
+        assert result.exit_code == 2, (bad, result.output)
+        assert "positive finite number" in result.output
+
+
+def test_task_id_path_components_are_stripped(tmp_path: Path) -> None:
+    """A ``..``-laden task id must not read a file outside the tasks tree."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text(
+        frontmatter.dumps(
+            frontmatter.Post(
+                "# outside", state="waiting", gate={"kind": "time", "deadline": _yesterday()}
+            )
+        )
+    )
+    result = _run(tasks, "../outside", "--once")
     assert result.exit_code == 2
 
 
