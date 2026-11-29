@@ -125,3 +125,51 @@ def load_session_rows(
             or last[str(row["session_id"]).strip().lower()] == i
         ]
     return dedupe_monitoring_pairs(rows, keep=keep)
+
+
+def class_share(
+    rows: Iterable[dict],
+    non_worthwhile: Iterable[str],
+    *,
+    class_field: str = "outcome_class",
+) -> dict:
+    """Share of classified sessions whose class the host calls non-worthwhile.
+
+    A label-based ``noop_share`` passes trivially wherever the launcher labels
+    every committing session productive, so this counts by the writer's
+    outcome class instead. Writers use different vocabularies, so the host
+    supplies the class names (e.g. Bob: ``maintenance_motion`` and ``noop``).
+
+    ``share`` is over rows that carry a class; ``coverage`` says how many do.
+    A share with low coverage describes the classified subset, not the window.
+    Pass rows from :func:`load_session_rows` so monitoring pairs count once.
+    Returns ``share: None`` when no row is classified.
+    """
+    names = set(non_worthwhile)
+    total = classified = bad = 0
+    by_source: dict[str, dict[str, int]] = {}
+    for row in rows:
+        total += 1
+        cls = row.get(class_field)
+        if not isinstance(cls, str) or not cls:
+            continue
+        classified += 1
+        cause = row.get("dispatch_cause")
+        src = str((cause.get("kind") if isinstance(cause, dict) else None) or "unknown")
+        entry = by_source.setdefault(src, {"classified": 0, "non_worthwhile": 0})
+        entry["classified"] += 1
+        if cls in names:
+            bad += 1
+            entry["non_worthwhile"] += 1
+    return {
+        "classes": sorted(names),
+        "total": total,
+        "classified": classified,
+        "coverage": classified / total if total else 0.0,
+        "non_worthwhile": bad,
+        "share": bad / classified if classified else None,
+        "by_dispatch_source": {
+            src: {**v, "share": v["non_worthwhile"] / v["classified"]}
+            for src, v in sorted(by_source.items())
+        },
+    }

@@ -148,3 +148,45 @@ def test_read_jsonl_rows_skips_undecodable_row(tmp_path):
     p = tmp_path / "session-records.jsonl"
     p.write_bytes(b'{"session_id":"aaaaaaaa"}\n{"session_id":"bb\xe2\x82\n')
     assert read_jsonl_rows(p) == [{"session_id": "aaaaaaaa"}]
+
+
+def test_class_share_counts_classified_rows_and_reports_coverage() -> None:
+    from gptme_sessions.session_rows import class_share
+
+    rows = [
+        {"outcome_class": "maintenance_motion", "dispatch_cause": {"kind": "fanout"}},
+        {"outcome_class": "internal_code", "dispatch_cause": {"kind": "fanout"}},
+        {"outcome_class": "noop", "dispatch_cause": {"kind": "pm"}},
+        {"outcome_class": "external"},
+        {"outcome": "productive"},  # unclassified: counts toward coverage only
+    ]
+    result = class_share(rows, ["maintenance_motion", "noop"])
+    assert result["total"] == 5
+    assert result["classified"] == 4
+    assert result["coverage"] == 0.8
+    assert result["non_worthwhile"] == 2
+    assert result["share"] == 0.5
+    assert result["by_dispatch_source"]["fanout"] == {
+        "classified": 2,
+        "non_worthwhile": 1,
+        "share": 0.5,
+    }
+    assert result["by_dispatch_source"]["unknown"]["non_worthwhile"] == 0
+
+
+def test_class_share_without_classified_rows_has_no_share() -> None:
+    from gptme_sessions.session_rows import class_share
+
+    result = class_share([{"outcome": "noop"}], ["noop"])
+    assert result["share"] is None
+    assert result["coverage"] == 0.0
+    assert class_share([], ["noop"])["total"] == 0
+
+
+def test_class_share_counts_a_monitoring_pair_once() -> None:
+    from gptme_sessions.session_rows import class_share
+
+    rows = _pm_pair("c1", "w1")
+    rows[0]["outcome_class"] = "noop"
+    rows[1]["outcome_class"] = "noop"
+    assert class_share(dedupe_monitoring_pairs(rows), ["noop"])["classified"] == 1

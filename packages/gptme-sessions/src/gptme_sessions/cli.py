@@ -53,6 +53,7 @@ from .record import (
     trajectory_revision_for,
 )
 from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
+from .session_rows import class_share, load_session_rows
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -1342,13 +1343,24 @@ def stats(
 @cli.command()
 @click.option("--since", default="14d", help="Time window (e.g. 2h, 7d, 2w, or 'all')")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.option(
+    "--non-worthwhile-class",
+    "non_worthwhile",
+    multiple=True,
+    help="outcome_class value the host counts as non-worthwhile (repeatable); "
+    "adds a class-based share over monitoring-deduplicated rows",
+)
 @click.pass_context
-def runs(ctx: click.Context, since: str, as_json: bool) -> None:
+def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[str, ...]) -> None:
     """Run analytics (duration, NOOP rate, trends)."""
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     since_days = _parse_since(since)
     records = store.query(since_days=since_days)
     analytics = compute_run_analytics(records)
+    if non_worthwhile and records:
+        ids = {r.session_id for r in records}
+        rows = [row for row in load_session_rows(store.path) if row.get("session_id") in ids]
+        analytics["class_share"] = class_share(rows, non_worthwhile)
     if as_json:
         click.echo(json.dumps(analytics, indent=2))
     elif analytics.get("total", 0) == 0:
