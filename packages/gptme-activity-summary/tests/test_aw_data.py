@@ -437,6 +437,41 @@ def test_fetch_category_usage_keeps_rule_regex_backslashes_single():
     assert "\\\\" not in query_text
 
 
+def test_fetch_category_usage_keeps_non_ascii_rules_literal():
+    """A category named ``Café`` reaches ``categorize()`` as ``Café``.
+
+    AQL does not decode ``\\uXXXX`` escapes: against aw-server v0.14.3,
+    ``RETURN = ["Caf\\u00e9"];`` returns the 9-character string ``Caf\\u00e9``,
+    so ``json.dumps``'s default ASCII escaping corrupted non-ASCII category names.
+    """
+    from unittest.mock import MagicMock, patch
+
+    timeperiod = (
+        datetime(2026, 3, 1, tzinfo=timezone.utc),
+        datetime(2026, 3, 2, tzinfo=timezone.utc),
+    )
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(_client, query, _timeperiod):
+        captured["query"] = query
+        return []
+
+    with (
+        patch(
+            "gptme_activity_summary.aw_data._fetch_category_rules",
+            return_value=[[["Café", "Läsning"], {"type": "regex", "regex": "kafé|\\bwiki\\b"}]],
+        ),
+        patch("gptme_activity_summary.aw_data._run_aw_query", side_effect=fake_run),
+    ):
+        _fetch_category_usage(
+            MagicMock(), "aw-watcher-window_host", "aw-watcher-afk_host", timeperiod
+        )
+
+    query_text = "\n".join(captured["query"])
+    assert '[["Café", "Läsning"], {"type": "regex", "regex": "kafé|\\bwiki\\b"}]' in query_text
+    assert "\\u" not in query_text
+
+
 def test_fetch_category_usage_inlines_defaults_when_settings_fail(caplog):
     """A failed settings fetch queries with default rules, not an empty list.
 

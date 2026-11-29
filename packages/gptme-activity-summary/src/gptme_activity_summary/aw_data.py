@@ -375,9 +375,11 @@ def _aql_category_rules(rules: list[list[Any]]) -> str:
     AQL string literals take backslashes as written, so ``json.dumps``'s doubled
     backslashes would turn a rule regex like ``foo\\.bar`` into one matching a
     literal backslash, and those events would come back ``Uncategorized``.
-    Collapse them the way aw-client's ``canonicalEvents`` does.
+    Collapse them the way aw-client's ``canonicalEvents`` does. AQL does not
+    decode ``\\uXXXX`` escapes either, so non-ASCII names and regexes are
+    emitted as-is (``ensure_ascii=False``) instead of as six literal characters.
     """
-    return re.sub(r"\\\\", r"\\", json.dumps(rules))
+    return re.sub(r"\\\\", r"\\", json.dumps(rules, ensure_ascii=False))
 
 
 def _fetch_category_usage(
