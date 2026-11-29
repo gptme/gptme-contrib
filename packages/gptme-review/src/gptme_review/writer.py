@@ -1,6 +1,9 @@
 """Per-PR review writer: marker, publish, thread, disposition, render, checkout and preflight helpers.
 
-Writer-port slices 2a–2d (Bob's knowledge/technical-designs/2026-11-20-ai-review-writer-port.md).
+The pipeline itself (``review_main``) lives in :mod:`gptme_review.review_main` and
+is re-exported here; :func:`bind_io` clones both modules' functions into one scope.
+
+Writer-port slices 2a–3c (Bob's knowledge/technical-designs/2026-11-20-ai-review-writer-port.md).
 Code moved as-is from Bob's ``scripts/github/ai-review.py``; review behaviour is
 unchanged.
 
@@ -37,31 +40,43 @@ from contextvars import copy_context
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+from typing import cast as cast  # noqa: F401 - runtime name for the cloned review_main
 from urllib.parse import quote
 
 from bobutils.shell import gh_json, gh_paginated_list
 
-from gptme_review import lifecycle
+from gptme_review import lifecycle, peer_hooks
+from gptme_review import routing as _routing
 from gptme_review.core import (
+    CONSENSUS_MIN_AGREEMENT,
+    CONSENSUS_PASSES,
+    DEFAULT_MODEL,
+    MAX_SUPPRESSED,
     UNTIL_DRY_MAX_PASSES,
     ReviewConfig,
     ReviewDeadline,
+    ReviewDeadlineExceeded,
     ReviewError,
     ReviewRoute,
     ReviewTarget,
     agreement_dissent,
     blocking_shortfall,
+    build_agent_context,
+    commentable_lines,
     confidence_rationale,
     confidence_score,
     consensus_degraded,
     consensus_lost_jobs,
     consensus_lost_passes,
+    consensus_state,
     drop_unverified_absence_findings,
     fetch_file_contents,
     fetch_file_preload,
+    fetch_pr_diff_via_files_api,
     fetch_submodule_context,
     filter_suppressed,
+    finalize_review,
     is_summary_only_finding,
     matches_entry,
     merge_verdict,
@@ -69,21 +84,56 @@ from gptme_review.core import (
     normalize_severity,
     partition_posting_findings,
     rank_changed_paths_by_hunks,
+    reconcile_change_summary,
     repo_family,
     review,
+    review_api_key,
     select_aspects,
+    summary_disclaims_coverage,
     suppression_entry,
 )
 from gptme_review.shard import (
+    DEFERRED_SENTINEL,
+    EXIT_DEFERRED,
+    MAX_SHARDS,
     SHARD_CONCURRENCY,
     Shard,
+    describe_plan,
+    estimated_cost_usd,
     merge_shard_findings,
     merge_shard_usage,
+    needs_sharding,
+    plan_shards,
     shard_context_note,
+    shard_waves,
     sharding_note,
     split_file_sections,
 )
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
+
+#: Imported for ``review_main``, which reaches them only through ``_io``: a peer
+#: bound with :func:`default_io` falls back to these module globals.
+_IO_FALLBACK_NAMES = (
+    CONSENSUS_MIN_AGREEMENT,
+    CONSENSUS_PASSES,
+    MAX_SUPPRESSED,
+    ReviewDeadlineExceeded,
+    build_agent_context,
+    commentable_lines,
+    consensus_state,
+    fetch_pr_diff_via_files_api,
+    finalize_review,
+    reconcile_change_summary,
+    summary_disclaims_coverage,
+    DEFERRED_SENTINEL,
+    EXIT_DEFERRED,
+    MAX_SHARDS,
+    describe_plan,
+    estimated_cost_usd,
+    needs_sharding,
+    plan_shards,
+    shard_waves,
+)
 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -126,22 +176,27 @@ def bind_io(namespace: object) -> SimpleNamespace:
     Each call clones the module's functions over a private globals dict whose
     ``_io`` resolves against *namespace* at call time. Two hosts (or two loads of
     one host script, as test suites do) therefore never see each other's seams.
+    Functions from :mod:`gptme_review.review_main` are cloned into the same scope,
+    so ``review_main`` keeps resolving through the host's ``_io``.
     """
+    from gptme_review import review_main as _review_main_module
+
     scope = dict(globals())
     bound: dict[str, FunctionType] = {}
-    for name, obj in globals().items():
-        if isinstance(obj, FunctionType) and obj.__module__ == __name__:
-            if name in {"bind_io", "default_io"}:
-                continue
-            clone = FunctionType(
-                obj.__code__, scope, obj.__name__, obj.__defaults__, obj.__closure__
-            )
-            clone.__kwdefaults__ = obj.__kwdefaults__
-            clone.__doc__ = obj.__doc__
-            clone.__qualname__ = obj.__qualname__
-            bound[name] = clone
+    for module in (sys.modules[__name__], _review_main_module):
+        for name, obj in vars(module).items():
+            if isinstance(obj, FunctionType) and obj.__module__ == module.__name__:
+                if name in {"bind_io", "default_io"}:
+                    continue
+                clone = FunctionType(
+                    obj.__code__, scope, obj.__name__, obj.__defaults__, obj.__closure__
+                )
+                clone.__kwdefaults__ = obj.__kwdefaults__
+                clone.__doc__ = obj.__doc__
+                clone.__qualname__ = obj.__qualname__
+                bound[name] = clone
     scope.update(bound)
-    scope["_io"] = _IO(namespace, bound)
+    scope["_io"] = _IO(namespace, {**globals(), **bound})
     return SimpleNamespace(**bound)
 
 
@@ -170,9 +225,26 @@ def default_io(
         MARKER_NAMESPACE=ns,
         MARKER_PREFIX=f"<!-- {ns}",
         PROVISIONAL_MARKER_PREFIX=f"<!-- {ns}-publishing",
+        INLINE_FINDING_MARKER=f"<!-- {ns}-finding -->",
+        INLINE_FP_PREFIX=f"<!-- {ns}-fp ",
         CHECKOUT_ROOT=Path(
             os.environ.get("GPTME_REVIEW_CHECKOUT_ROOT", "/tmp/worktrees")
         ),
+        # Host-specific hooks review_main calls; a peer host gets neutral
+        # no-ops (Bob's host overrides every one).
+        REVIEW_ROUND_CAP=peer_hooks.REVIEW_ROUND_CAP,
+        ROUND_CAP_REASON=peer_hooks.ROUND_CAP_REASON,
+        TEST_FINDING_ROUND_CAP_REASON=peer_hooks.TEST_FINDING_ROUND_CAP_REASON,
+        blocking_round_streak=peer_hooks.blocking_round_streak,
+        explicit_review_pending=peer_hooks.explicit_review_pending,
+        record_round_cap=peer_hooks.record_round_cap,
+        build_decision_context=peer_hooks.build_decision_context,
+        record_decision_context=peer_hooks.record_decision_context,
+        demote_test_findings_after_round_one=(
+            peer_hooks.demote_test_findings_after_round_one
+        ),
+        collect_shape_findings=peer_hooks.collect_shape_findings,
+        log_agent_run=peer_hooks.log_agent_run,
     )
 
 
@@ -232,7 +304,7 @@ def _delete_marker_comment(repo: str, comment_id: int) -> None:
         print(f"deleted stale duplicate marker comment {comment_id}")
 
 
-def find_marker_comment(repo: str, number: int) -> dict | None:
+def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict | None:
     """The existing AI-review comment on this PR, if any.
 
     Raises ``ReviewError`` when the comments cannot be read: an unreadable
@@ -245,6 +317,10 @@ def find_marker_comment(repo: str, number: int) -> dict | None:
     duplicates are deleted here and the most-recently-updated one is returned.
     This is the cleanup half of the upsert-race fix; the prevention half is the
     re-check of `existing` immediately before the POST/PATCH decision.
+
+    ``cleanup=False`` makes the read side-effect free: a ``--dry-run`` or
+    ``--plan-only`` invocation must not DELETE a real comment while it promises
+    nothing is posted. Cleanup then waits for the publication path.
     """
     all_markers = _io._find_all_marker_comments(repo, number)
     if not all_markers:
@@ -264,8 +340,9 @@ def find_marker_comment(repo: str, number: int) -> dict | None:
         reverse=True,
     )
     keeper: dict = all_markers[0]
-    for stale in all_markers[1:]:
-        _io._delete_marker_comment(repo, stale["id"])
+    if cleanup:
+        for stale in all_markers[1:]:
+            _io._delete_marker_comment(repo, stale["id"])
     return keeper
 
 
@@ -814,7 +891,7 @@ def publish_review(
     ``None`` means :class:`DefaultWriterHost`, which records nothing.
     """
     if host is None:
-        host = DefaultWriterHost()
+        host = _bound_host()
     head_sha = full_sha[:12]
     prior_publication_id = previous_state.get("publication_id")
     prior_publishing_sha = str(previous_state.get("publishing_sha") or "")
@@ -4192,7 +4269,7 @@ def static_preflight_findings(
     rule 8); ``None`` means :class:`DefaultWriterHost`, which adds none.
     """
     if host is None:
-        host = DefaultWriterHost()
+        host = _bound_host()
     results: list[dict] = []
     results.extend(_check_cited_shas(pr_body, repo, touched_files, diff))
     results.extend(_check_unrelated_ci_claim(pr_body, repo, number, touched_files))
@@ -4597,3 +4674,107 @@ def run_sharded_llm(
             findings=findings,
         )
     return findings, usage, contents, fully_preloaded, preload_coverage
+
+
+# ---------------------------------------------------------------------------
+# review_main (writer-port 3c) and the peer defaults it resolves through _io
+# ---------------------------------------------------------------------------
+#
+# ``review_main`` is Bob's ``_main_impl`` moved as-is. Every module-level name
+# it uses resolves through ``_io``, so a host's names (and its test patches)
+# win. A peer bound with :func:`default_io` falls back to the writer's own
+# names, including the defaults below: OpenRouter-only routing, the package
+# review key, and engine hooks that refuse instead of guessing.
+
+#: Diffs above this are recorded as unreviewable instead of being reviewed.
+_MAX_REVIEWABLE_DIFF_BYTES = 1_000_000  # ~1MB
+
+#: Printed beside verifier stats; a peer without a verifier hook has none.
+VERIFIER_PROMPT_VERSION = "none"
+
+
+def _bound_host() -> DefaultWriterHost:
+    """The bound namespace's ``WRITER_HOST``, or the no-op host when unbound."""
+    try:
+        host = _io.WRITER_HOST
+    except (AttributeError, RuntimeError):
+        return DefaultWriterHost()
+    return host if host is not None else DefaultWriterHost()
+
+
+class _PeerRouting:
+    """OpenRouter-only routing: no subscription panel, no outage breaker."""
+
+    def resolve_route(self, repo: str, **kwargs) -> _routing.ReviewRoute:
+        return _routing.resolve_route(
+            repo, backend=_routing.OpenRouterBackend(), **kwargs
+        )
+
+    def openrouter_unavailable(self) -> bool:
+        return _routing.OpenRouterBackend().openrouter_unavailable()
+
+
+routing = _PeerRouting()
+
+
+def pick_model(override: str | None, engine: str) -> tuple[str, str]:
+    # Refuse the agent engine before the override check: the peer has no
+    # ``prepare_agent_checkout``/``run_agent_engine``, so an explicit ``--model``
+    # must not let ``review_main`` reach the clone-and-lock branch only to fail
+    # there with exit 1 after a full checkout.
+    if engine == "agent":
+        raise ReviewError("--engine agent needs a host that implements it")
+    if override:
+        return override, "explicit --model"
+    return DEFAULT_MODEL, "package default model"
+
+
+def review_key() -> str | None:
+    key = review_api_key()
+    return str(key) if key is not None else None
+
+
+def shard_review_key_remaining() -> float | None:
+    """Unknown REVIEW-key balance: the sharded-cost preflight fails open."""
+    return None
+
+
+def configure_subscription_plan(args: argparse.Namespace) -> dict[str, object]:
+    """Host hook: return the review plan and set ``args.panel_reviewers``.
+
+    ``review_main`` stores the returned plan as ``args.resolved_review_plan``;
+    the plan carries reviewer keys only, so the hook must also attach the
+    selected reviewer objects. The peer default refuses the engine.
+    """
+    raise ReviewError("--engine subscription needs a host that implements it")
+
+
+def maybe_start_shadow(*args: object, **kwargs: object) -> None:
+    """No shadow panel without a host hook."""
+    return None
+
+
+def run_agent_engine(*args: object, **kwargs: object) -> list[dict]:
+    raise ReviewError("--engine agent needs a host that implements it")
+
+
+def run_sharded_agent(*args: object, **kwargs: object) -> tuple[list[dict], dict]:
+    raise ReviewError("--engine agent needs a host that implements it")
+
+
+if TYPE_CHECKING:  # pragma: no cover - re-export for type checkers
+    from gptme_review.review_main import review_main as review_main
+
+
+def __getattr__(name: str) -> object:
+    """Resolve ``review_main`` lazily.
+
+    It lives in :mod:`gptme_review.review_main` so this module stays under the
+    source-file size ratchet. Importing lazily here keeps the two modules free of
+    an import cycle.
+    """
+    if name == "review_main":
+        from gptme_review.review_main import review_main
+
+        return review_main
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
