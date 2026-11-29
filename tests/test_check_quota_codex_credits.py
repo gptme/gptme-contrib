@@ -363,3 +363,28 @@ def test_credit_capture_freshness_boundary(
     else:
         # Just past the window the whole snapshot is stale, not only credits.
         assert row is None
+
+
+@pytest.mark.parametrize("suffix", ["blocked", "rate-limited"])
+def test_codex_block_file_blocks_gptme_row_despite_usage_cache(
+    quota_mod, monkeypatch, tmp_path, suffix
+):
+    """The pool is shared: a codex 429 must block gptme even on a fresh gauge.
+
+    /status no longer shows the 5h window, so the codex block file is the only
+    way a hidden 5h limit (or spent credits) reaches the gptme rows.
+    """
+    _patch_pool(quota_mod, monkeypatch, tmp_path, {"credits": 25_706})
+    monkeypatch.setattr(quota_mod, "BACKEND_QUOTA_DIR", tmp_path)
+    monkeypatch.setattr(quota_mod, "openrouter_models", lambda *a, **kw: [])
+    monkeypatch.setattr(quota_mod, "local_models", lambda *a, **kw: [])
+    (tmp_path / f"codex-gpt-5.4-{suffix}-until.txt").write_text(
+        datetime.fromtimestamp(time.time() + 3600, timezone.utc).isoformat()
+    )
+
+    report = quota_mod.check_all_quotas(["gptme"], fast=True)
+
+    rows = {r.model: r for r in report.backends if r.backend == "gptme"}
+    assert rows["gpt-5.4"].available is False
+    assert rows["gpt-5.4"].source == "cross-ref:codex-block-file"
+    assert rows["gpt-5.5"].available is True

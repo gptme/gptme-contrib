@@ -1980,35 +1980,37 @@ def check_all_quotas(
                         # available" and kept 429-ing on the shared pool.
                         result = _shared_codex_pool_quota("gptme", model)
                         if result is None:
-                            # Cache stale/missing: fall back to the crash heuristic,
-                            # then cross-reference a codex block file (block OR
-                            # rate-limit suffix) as a secondary exhaustion signal.
+                            # Cache stale/missing: fall back to the crash heuristic.
                             result = check_heuristic_quota("gptme", model, [model])
-                            if result.available:
-                                codex_block = max(
-                                    filter(
-                                        None,
-                                        [
-                                            _load_active_block_until(
-                                                BACKEND_QUOTA_DIR
-                                                / f"codex-{model}-blocked-until.txt"
-                                            ),
-                                            _load_active_block_until(
-                                                BACKEND_QUOTA_DIR
-                                                / f"codex-{model}-rate-limited-until.txt"
-                                            ),
-                                        ],
-                                    ),
-                                    default=None,
+                        # A codex block file (block OR rate-limit suffix) applies
+                        # even over a fresh usage row: /status no longer shows
+                        # the 5h gauge, so a 429 seen by codex is the only signal
+                        # that the shared pool is spent.
+                        if result.available:
+                            codex_block = max(
+                                filter(
+                                    None,
+                                    [
+                                        _load_active_block_until(
+                                            BACKEND_QUOTA_DIR
+                                            / f"codex-{model}-blocked-until.txt"
+                                        ),
+                                        _load_active_block_until(
+                                            BACKEND_QUOTA_DIR
+                                            / f"codex-{model}-rate-limited-until.txt"
+                                        ),
+                                    ],
+                                ),
+                                default=None,
+                            )
+                            if codex_block is not None:
+                                result = _build_blocked_quota(
+                                    backend="gptme",
+                                    model=model,
+                                    block_until=codex_block,
+                                    source="cross-ref:codex-block-file",
+                                    reason="ChatGPT Codex subscription exhausted (shared pool) — resets in {hours}h {minutes}m",
                                 )
-                                if codex_block is not None:
-                                    result = _build_blocked_quota(
-                                        backend="gptme",
-                                        model=model,
-                                        block_until=codex_block,
-                                        source="cross-ref:codex-block-file",
-                                        reason="ChatGPT Codex subscription exhausted (shared pool) — resets in {hours}h {minutes}m",
-                                    )
                         results.append(result)
                 # OpenRouter models — each may use a context-scoped key with
                 # its own daily $ budget (e.g. deepseek has a dedicated key).
