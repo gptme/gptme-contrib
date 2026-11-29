@@ -2715,6 +2715,28 @@ def test_gptme_core_new_click_option_routes() -> None:
     assert any("New CLI surface" in r for r in reasons)
 
 
+def test_gptme_core_click_command_in_a_test_file_does_not_route() -> None:
+    """A throwaway Click command in a test is not new CLI surface (#5392)."""
+    file_shapes = [
+        {
+            "path": "tests/test_5379_child_tool_availability.py",
+            "status": "added",
+            "patch": '@@ -0,0 +1,3 @@\n+@click.command()\n+@click.option("--tools")\n+def _cmd():\n',
+        },
+        {
+            "path": "gptme/cli/main.py",
+            "status": "modified",
+            "patch": "@@ -370,3 +370,4 @@\n+                continue\n",
+        },
+    ]
+    reasons = self_merge_check.gptme_core_route_to_erik_reasons(
+        "fix(subagent): let the child decide optional tool availability",
+        "",
+        file_shapes,
+    )
+    assert not any("New CLI surface" in r for r in reasons)
+
+
 def test_gptme_core_new_cli_subcommand_file_routes() -> None:
     file_shapes = [
         {

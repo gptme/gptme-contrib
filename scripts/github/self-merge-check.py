@@ -3039,7 +3039,10 @@ def gptme_core_route_to_erik_reasons(
 
         if status == "added" and path.startswith("gptme/cli/"):
             new_cli_files.add(path)
-        if any(
+        # A test that builds a throwaway Click command to exercise the real
+        # ``--tools`` option type is not new CLI surface. Only product code
+        # counts, same exclusion the new-module rule below applies.
+        if not is_test_file(path) and any(
             "@click.option(" in line or "@click.command(" in line
             for line in added_lines
         ):
