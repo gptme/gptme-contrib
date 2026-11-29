@@ -324,6 +324,35 @@ def _codex_credits(data: dict[str, object]) -> int | None:
     return credits
 
 
+def _codex_stop_without_reset(
+    backend: str, model: str, data: dict[str, object]
+) -> BackendQuota | None:
+    """Keep the weekly stop when the reset time did not parse.
+
+    Pacing needs the reset time; the stop does not. Returning None would hand a
+    spent pool to the crash heuristic, which reports it available.
+    """
+    try:
+        util = float(data["main"]["weekly"]["utilization"])  # type: ignore[index]
+    except (KeyError, TypeError, ValueError):
+        return None
+    credits = _codex_credits(data)
+    if util < 0.98 or (credits is not None and credits > 0):
+        return None
+    return BackendQuota(
+        backend=backend,
+        model=model,
+        available=False,
+        utilization=util,
+        source="codex-usage-cache",
+        reason=f"BLOCKED — 7d: {util:.0%} (reset time unknown)",
+        models_available=[model],
+        headroom=1.0 - util,
+        pacing_status="blocked",
+        metadata={"credits": credits, "on_credits": False},
+    )
+
+
 def _shared_codex_pool_quota(backend: str, model: str) -> BackendQuota | None:
     """Build a pacing-aware quota row from the scraped codex /status usage cache,
     or None when the cache is stale/missing (caller decides the fallback).
@@ -344,7 +373,7 @@ def _shared_codex_pool_quota(backend: str, model: str) -> BackendQuota | None:
         return None
     pacing = _codex_main_pacing(data)
     if pacing is None:
-        return None
+        return _codex_stop_without_reset(backend, model, data)
     fh, (wk_util, wk_reset) = pacing
     axes = [(wk_util, wk_reset, 604800)]
     if fh is not None:
