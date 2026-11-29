@@ -334,38 +334,8 @@ class SubscriptionManager:
                             "check_usage: live probe failed, returning stale cache (age %.0fs)",
                             age_s,
                         )
-                        # Countdowns were measured when the cache was written;
-                        # age them so they reflect the time remaining now.
-                        aged: dict[str, Any] = {}
-                        for key, value in data.items():
-                            if isinstance(value, dict) and isinstance(
-                                value.get("resets_in_seconds"), int | float
-                            ):
-                                remaining = int(value["resets_in_seconds"] - age_s)
-                                value = {
-                                    **value,
-                                    "resets_in_seconds": max(0, remaining),
-                                }
-                                # A window whose reset has passed no longer holds
-                                # the cached utilization; it restarted from zero.
-                                if remaining <= 0 and isinstance(
-                                    value.get("utilization"), int | float
-                                ):
-                                    value["utilization"] = 0.0
-                            aged[key] = value
-                        # _pacing describes the weekly window as it was when
-                        # cached; once that window has reset it would keep
-                        # reporting the old overuse, so drop it.
-                        weekly_window = aged.get("seven_day")
-                        if (
-                            isinstance(weekly_window, dict)
-                            and weekly_window.get("resets_in_seconds") == 0
-                        ):
-                            aged.pop("_pacing", None)
-                        return {**aged, "_stale": True}
-            # ValueError/OverflowError: a non-finite countdown (json accepts
-            # NaN/Infinity) cannot be aged, so the cache is unusable.
-            except (json.JSONDecodeError, OSError, ValueError, OverflowError):
+                        return {**data, "_stale": True}
+            except (json.JSONDecodeError, OSError):
                 pass
         return None
 
