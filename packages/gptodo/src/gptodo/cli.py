@@ -2560,7 +2560,17 @@ def gate_group():
 
 @gate_group.command("watch")
 @click.argument("task_id")
-@click.option("--once", is_flag=True, help="Exit 0 on the first resolution.")
+@click.option(
+    "--follow",
+    is_flag=True,
+    help="Keep watching and print each state change until the timeout.",
+)
+@click.option(
+    "--once",
+    is_flag=True,
+    hidden=True,
+    help="Deprecated alias: exiting on the first resolution is the default.",
+)
 @click.option(
     "--timeout",
     "timeout_",
@@ -2574,7 +2584,7 @@ def gate_group():
     show_default=True,
     help="Seconds between probes (one probe per interval).",
 )
-def gate_watch(task_id: str, once: bool, timeout_: str, interval: str):
+def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: str):
     """Block until TASK_ID's wait condition resolves.
 
     Uses the same probe as the gate checker: a derived probe for pr/issue/time
@@ -2585,7 +2595,7 @@ def gate_watch(task_id: str, once: bool, timeout_: str, interval: str):
 
     Run it as a background task so the session is woken when it fires:
 
-        gptodo gate watch my-task --once --timeout 2h
+        gptodo gate watch my-task --timeout 2h
     """
     from gptodo.gate_watch import find_task_file, resolve_watch, watch_until
 
@@ -2593,6 +2603,9 @@ def gate_watch(task_id: str, once: bool, timeout_: str, interval: str):
     # usage error even when the task itself would fail to resolve.
     timeout_s = _parse_duration(timeout_)
     interval_s = _parse_duration(interval)
+    # ``--once`` is a deprecated alias: exiting on the first resolution is the
+    # default now, so only ``--follow`` selects the streaming mode.
+    del once
 
     tasks_dir = find_repo_root(Path.cwd()) / "tasks"
     task_path = find_task_file(tasks_dir, task_id)
@@ -2612,7 +2625,7 @@ def gate_watch(task_id: str, once: bool, timeout_: str, interval: str):
         watch_spec,
         timeout=timeout_s,
         interval=interval_s,
-        once=once,
+        follow=follow,
         emit=lambda line: click.echo(line, nl=True),
     )
     if rc == 124:

@@ -52,10 +52,14 @@ def find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
     such as ``../other-repo/x`` must not resolve outside the tasks tree.
     """
     name = Path(task_id).name
+    if name.endswith(".md"):
+        name = name[: -len(".md")]
     direct = tasks_dir / f"{name}.md"
     if direct.is_file():
         return direct
-    return next(iter(sorted(tasks_dir.rglob(f"{name}.md"))), None)
+    # ``rglob`` treats its argument as a glob, so a task id containing ``[`` or
+    # ``*`` would match the wrong file. Compare stems literally instead.
+    return next((p for p in sorted(tasks_dir.rglob("*.md")) if p.stem == name), None)
 
 
 def run_shell_probe(
@@ -199,15 +203,18 @@ def watch_until(
     *,
     timeout: float,
     interval: float,
-    once: bool,
+    follow: bool = False,
     emit: Callable[[str], None],
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """Poll *watch* until resolved (exit 0) or *timeout* (exit 124).
 
-    With ``once`` the first resolution exits. Without it, every state change is
-    emitted and polling continues until the timeout. One probe per interval,
+    By default the first resolution exits 0 — the whole point of a background
+    watch is to wake the session. With ``follow`` every state change is emitted
+    and polling continues until the timeout; that mode still exits 0 if the
+    probe resolved at any point, so a flapping probe (a ``gh`` outage right
+    after it fired) never reports "still waiting". One probe per interval,
     never stacked, to keep shared API budgets low.
     """
     deadline = clock() + timeout
@@ -220,9 +227,9 @@ def watch_until(
             last = resolved
         if resolved:
             ever_resolved = True
-            if once:
+            if not follow:
                 return 0
         remaining = deadline - clock()
         if remaining <= 0:
-            return 0 if ever_resolved and last else 124
+            return 0 if ever_resolved else 124
         sleep(min(interval, remaining))

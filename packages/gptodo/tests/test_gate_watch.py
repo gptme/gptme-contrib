@@ -114,7 +114,7 @@ def test_timeout_exits_124() -> None:
         Watch(source="test", check=lambda: (False, "nope")),
         timeout=150,
         interval=60,
-        once=True,
+        follow=False,
         emit=lambda _: None,
         sleep=sleep,
         clock=lambda: now[0],
@@ -135,7 +135,7 @@ def test_without_once_emits_state_changes_only() -> None:
         Watch(source="test", check=lambda: next(results)),
         timeout=200,
         interval=60,
-        once=False,
+        follow=True,
         emit=lines.append,
         sleep=sleep,
         clock=lambda: now[0],
@@ -192,6 +192,54 @@ def test_task_id_path_components_are_stripped(tmp_path: Path) -> None:
     )
     result = _run(tasks, "../outside", "--once")
     assert result.exit_code == 2
+
+
+def test_default_exits_0_on_first_resolution() -> None:
+    """A background watch must wake the session, not poll to the deadline."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    rc = watch_until(
+        Watch(source="test", check=lambda: (True, "done")),
+        timeout=7200,
+        interval=60,
+        emit=lambda _: None,
+        sleep=sleep,
+        clock=lambda: now[0],
+    )
+    assert rc == 0
+    assert sleeps == []  # exited immediately
+
+
+def test_follow_exits_0_when_the_probe_flaps_after_resolving() -> None:
+    """A gh outage after the gate fired must not be reported as a timeout."""
+    results = iter([(False, "a"), (True, "b"), (False, "a")])
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    rc = watch_until(
+        Watch(source="test", check=lambda: next(results, (False, "a"))),
+        timeout=200,
+        interval=60,
+        follow=True,
+        emit=lambda _: None,
+        sleep=sleep,
+        clock=lambda: now[0],
+    )
+    assert rc == 0
+
+
+def test_task_id_accepts_an_md_suffix(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write_task(tasks, "t", gate={"kind": "time", "deadline": _yesterday()})
+    result = _run(tasks, "t.md", "--once")
+    assert result.exit_code == 0, result.output
 
 
 def test_authored_probe_runs_from_workspace_root(tmp_path: Path) -> None:
