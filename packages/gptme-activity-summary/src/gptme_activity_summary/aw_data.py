@@ -77,6 +77,10 @@ class AWActivity:
     hostname: str | None = None
     afk_filtered: bool = False
     warnings: list[str] = field(default_factory=list)
+    # Which category rules produced ``categories``: saved classes or aw-client
+    # defaults (and why). Set from the same fetch that built the query, so a
+    # caller can certify the totals it prints. None when categories were not queried.
+    category_source: str | None = None
 
     @property
     def total_active_hours(self) -> float:
@@ -228,7 +232,12 @@ def _default_category_rules() -> list[list[Any]]:
 
 
 def _fetch_category_rules() -> list[list[Any]]:
-    """Fetch category rules from the ActivityWatch settings API.
+    """Fetch category rules; see ``_fetch_category_rules_with_source``."""
+    return _fetch_category_rules_with_source()[0]
+
+
+def _fetch_category_rules_with_source() -> tuple[list[list[Any]], str]:
+    """Fetch category rules from the ActivityWatch settings API, with their source.
 
     AW webui persists categorization rules under the ``classes`` setting and
     injects them directly into queries. The Python aw-client does not expose a
@@ -241,11 +250,14 @@ def _fetch_category_rules() -> list[list[Any]]:
     and aw-mcp use. Returning an empty list instead would silently label every
     event ``Uncategorized`` for users who never opened the category editor,
     which is a different answer than the rest of the ActivityWatch stack gives.
+
+    The second element describes which rules were used, so a report can state
+    the source of the totals it prints without fetching the settings again.
     """
     server = _parse_aw_server()
     if server is None:
         logger.warning("Invalid AW_SERVER URL; using default ActivityWatch categories")
-        return _default_category_rules()
+        return _default_category_rules(), "aw-client defaults (invalid AW_SERVER URL)"
     settings_url = f"{server[3]}/api/0/settings/classes"
     try:
         with urlopen(settings_url, timeout=AW_TIMEOUT) as response:
@@ -255,10 +267,11 @@ def _fetch_category_rules() -> list[list[Any]]:
             "AW category settings fetch failed (%s); substituting default ActivityWatch categories",
             e,
         )
-        return _default_category_rules()
+        return _default_category_rules(), "aw-client defaults (category settings unreachable)"
 
+    no_saved = "aw-client defaults (no saved classes on the server)"
     if not isinstance(payload, list):
-        return _default_category_rules()
+        return _default_category_rules(), no_saved
 
     rules: list[list[Any]] = []
     for category in payload:
@@ -271,7 +284,9 @@ def _fetch_category_rules() -> list[list[Any]]:
         if rule.get("type") is None:
             continue
         rules.append([name, rule])
-    return rules or _default_category_rules()
+    if not rules:
+        return _default_category_rules(), no_saved
+    return rules, f"saved classes ({len(rules)} rule(s))"
 
 
 def _fetch_app_usage(
@@ -383,7 +398,11 @@ def _aql_category_rules(rules: list[list[Any]]) -> str:
 
 
 def _fetch_category_usage(
-    client: Any, window_bucket: str, afk_bucket: str | None, timeperiod: tuple[datetime, datetime]
+    client: Any,
+    window_bucket: str,
+    afk_bucket: str | None,
+    timeperiod: tuple[datetime, datetime],
+    rules: list[list[Any]] | None = None,
 ) -> list[CategoryUsage]:
     """Fetch time per category using AW's saved categorization rules.
 
@@ -391,14 +410,17 @@ def _fetch_category_usage(
     ActivityWatch settings API. When the server has no saved classes, or the
     settings fetch fails, the rules fall back to aw-webui's defaults (see
     ``_fetch_category_rules``), so this never queries with an empty rule set.
-    Returns an empty list only if the query fails.
+    Returns an empty list only if the query fails. Pass ``rules`` to query with
+    rules the caller already fetched (and whose source it reports).
 
     The $category field in results is a list like ["Coding", "Python"] or
     ["Uncategorized"]. Events no rule matched still come back as ["Uncategorized"];
     the meaningful_categories filter (top_level != "Uncategorized") is used by the
     display layer to decide whether a category section is worth showing.
     """
-    category_rules = _aql_category_rules(_fetch_category_rules())
+    if rules is None:
+        rules = _fetch_category_rules()
+    category_rules = _aql_category_rules(rules)
     if afk_bucket:
         query = [
             f"afk_events = query_bucket({json.dumps(afk_bucket)});",
@@ -524,7 +546,10 @@ def fetch_aw_activity(start: date, end: date, hostname: str | None = None) -> AW
     # unmatched events come back as ["Uncategorized"], and a breakdown with no named
     # category is suppressed by the meaningful_categories filter in
     # format_aw_activity_for_prompt)
-    activity.categories = _fetch_category_usage(client, window_bucket, afk_bucket, timeperiod)
+    rules, activity.category_source = _fetch_category_rules_with_source()
+    activity.categories = _fetch_category_usage(
+        client, window_bucket, afk_bucket, timeperiod, rules=rules
+    )
 
     return activity
 
