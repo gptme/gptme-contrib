@@ -365,6 +365,11 @@ def _e2e_io(calls, *, findings, usage=None, raise_error=None):
     io.maybe_start_shadow = lambda *a, **kw: None
     io.fetch_review_threads = lambda *a, **kw: []
     io.fetch_review_comments = lambda *a, **kw: []
+    # Self-contained review key. Without one, review_main returns 2 before the
+    # model call ("OPENROUTER_API_KEY_REVIEW not found"), so the test would pass
+    # locally only because the host environment happens to carry a key and fail
+    # in CI — and the model-failure test would pass for the wrong reason.
+    io.review_key = lambda: "sk-or-v1-test"
     io.WRITER_HOST = SimpleNamespace(
         overlap=lambda diff, repo: None,
         overlap_note=lambda hit: "",
