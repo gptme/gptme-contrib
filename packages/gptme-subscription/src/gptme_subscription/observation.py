@@ -331,5 +331,17 @@ def is_subscription_blocked(
         # Can't confirm Sonnet is OK — be conservative when overall is already high
         reasons.append("Sonnet data missing, weekly high — assuming Sonnet exhausted")
 
-    blocked = len(reasons) > 0
-    return blocked, "; ".join(reasons) if reasons else "all limits healthy"
+    if reasons:
+        return True, "; ".join(reasons)
+    unknown = [
+        label
+        for label, value in (
+            ("weekly", weekly),
+            ("5h", five_hour),
+            ("Sonnet weekly", sonnet_weekly),
+        )
+        if value is None
+    ]
+    if unknown:
+        return False, f"{', '.join(unknown)} unknown — no verified headroom"
+    return False, "all limits healthy"

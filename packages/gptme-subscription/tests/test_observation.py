@@ -112,7 +112,9 @@ class TestIsSubscriptionBlocked:
         }
         blocked, reason = is_subscription_blocked(usage)
         assert not blocked
-        assert "healthy" in reason
+        # Unknown is not healthy: the reason must not claim verified headroom.
+        assert "unknown" in reason
+        assert "healthy" not in reason
 
 
 class TestSubscriptionPressureFromUsage:
