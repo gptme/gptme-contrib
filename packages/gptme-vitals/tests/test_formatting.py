@@ -28,3 +28,8 @@ def test_format_pct():
     assert format_pct(0.256) == "26%"
     assert format_pct("x") == "?"
     assert format_pct(True) == "?"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_format_pct_non_finite_is_missing(value):
+    assert format_pct(value) == "?"
