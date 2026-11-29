@@ -234,3 +234,19 @@ def test_load_session_rows_all_skips_missing_files(tmp_path):
     active.write_text(json.dumps({"session_id": "aaaaaaaa"}) + "\n", encoding="utf-8")
     missing = tmp_path / "session-records-archive-2026-09.jsonl"
     assert [r["session_id"] for r in load_session_rows_all([missing, active])] == ["aaaaaaaa"]
+
+
+def test_load_session_rows_all_filters_to_window_before_pair_collapse(tmp_path):
+    # A monitoring worker can finish inside the queried window while its
+    # controller started before it. Filtering by id *after* pair collapsing
+    # drops the worker (its controller exists in the file) and then filters the
+    # kept controller out, so the session silently vanishes from the share.
+    # The window filter must run first (the P1 on PR #2639's second review).
+    active = tmp_path / "session-records.jsonl"
+    rows = _pm_pair("c1", "w1")
+    active.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    out = load_session_rows_all([active], session_ids={"w1"})
+    assert [r["session_id"] for r in out] == ["w1"]
+    # Both in the window: the pair still collapses to the controller.
+    both = load_session_rows_all([active], session_ids={"c1", "w1"})
+    assert [r["session_id"] for r in both] == ["c1"]

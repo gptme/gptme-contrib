@@ -17,7 +17,7 @@ cycles: those need every row.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 from .session_identity import id_format
@@ -141,7 +141,11 @@ def load_session_rows(
 
 
 def load_session_rows_all(
-    paths: Iterable[str | Path], *, keep: str = "controller", include_duplicates: bool = False
+    paths: Iterable[str | Path],
+    *,
+    keep: str = "controller",
+    include_duplicates: bool = False,
+    session_ids: Collection[str] | None = None,
 ) -> list[dict]:
     """Load and dedupe rows across several ledgers (active file plus archives).
 
@@ -151,12 +155,22 @@ def load_session_rows_all(
     without saying so. Pass archives **oldest first**, then the active file, to
     match :meth:`SessionStore.load_all` ordering: duplicate-id collapse keeps the
     last snapshot, i.e. the newest file wins. Missing files are skipped.
+
+    ``session_ids`` restricts the result to a time window. It is applied to the
+    raw rows **before** duplicate-id collapse and pair collapsing: a monitoring
+    worker can finish inside the window while its controller started before it,
+    so collapsing first would drop the worker (its controller exists, just not
+    in this window) and then filter out the kept controller, silently omitting
+    the session.
     """
+    wanted = None if session_ids is None else {str(sid).strip().lower() for sid in session_ids}
     rows: list[dict] = []
     for path in paths:
         p = Path(path)
         if p.exists():
             rows.extend(read_jsonl_rows(p))
+    if wanted is not None:
+        rows = [row for row in rows if str(row.get("session_id")).strip().lower() in wanted]
     rows = _collapse_duplicate_rows(rows, include_duplicates=include_duplicates)
     return dedupe_monitoring_pairs(rows, keep=keep)
 

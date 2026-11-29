@@ -1361,12 +1361,11 @@ def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[st
         ids = {r.session_id for r in records}
         # query() defaults to include_archives=True, so read the rotated archives
         # too (oldest first) or the class share would silently cover only the
-        # unrotated tail while the header counts the whole window.
-        rows = [
-            row
-            for row in load_session_rows_all([*store.archive_paths(), store.path])
-            if row.get("session_id") in ids
-        ]
+        # unrotated tail while the header counts the whole window. Filter to the
+        # window before pair collapsing: a worker inside the window whose
+        # controller started earlier would otherwise be dropped here and its
+        # kept controller filtered out, silently omitting the session.
+        rows = load_session_rows_all([*store.archive_paths(), store.path], session_ids=ids)
         analytics["class_share"] = class_share(rows, non_worthwhile)
     if as_json:
         click.echo(json.dumps(analytics, indent=2))
