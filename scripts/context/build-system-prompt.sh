@@ -56,8 +56,16 @@ echo "# Bootstrap Identity Files"
 echo ""
 
 # Exits 1 with a stderr note when no prompt files are configured; that is an
-# empty section, not a build failure.
-gptme-util context files --config "$WORKSPACE/gptme.toml" || true
+# empty section, not a build failure. Every other non-zero status is a real
+# failure (missing `context` subcommand on gptme < 0.32, unsupported --config,
+# a crash inside context_files) and must propagate: swallowing it would build a
+# prompt with no identity files and exit 0.
+rc=0
+gptme-util context files --config "$WORKSPACE/gptme.toml" || rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    echo "Error: gptme-util context files failed (exit $rc)" >&2
+    exit "$rc"
+fi
 
 # --- Dynamic context (context_cmd from gptme.toml) ---
 echo "# Dynamic Context"
