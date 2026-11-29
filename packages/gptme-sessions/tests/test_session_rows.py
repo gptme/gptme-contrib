@@ -7,6 +7,7 @@ import pytest
 from gptme_sessions.session_rows import (
     dedupe_monitoring_pairs,
     load_session_rows,
+    load_session_rows_all,
     read_jsonl_rows,
 )
 
@@ -190,3 +191,46 @@ def test_class_share_counts_a_monitoring_pair_once() -> None:
     rows[0]["outcome_class"] = "noop"
     rows[1]["outcome_class"] = "noop"
     assert class_share(dedupe_monitoring_pairs(rows), ["noop"])["classified"] == 1
+
+
+def test_load_session_rows_all_includes_archived_sessions(tmp_path):
+    # A window longer than the rotation keep-days spans the active file and a
+    # rotated archive. Reading only the active file silently shrinks the
+    # denominator (the P1 on PR #2639); load_session_rows_all must see both.
+    archive = tmp_path / "session-records-archive-2026-10.jsonl"
+    active = tmp_path / "session-records.jsonl"
+    archive.write_text(
+        json.dumps({"session_id": "aaaaaaaa", "outcome_class": "noop"}) + "\n",
+        encoding="utf-8",
+    )
+    active.write_text(
+        json.dumps({"session_id": "bbbbbbbb", "outcome_class": "internal_code"}) + "\n",
+        encoding="utf-8",
+    )
+    rows = load_session_rows_all([archive, active])
+    assert {r["session_id"] for r in rows} == {"aaaaaaaa", "bbbbbbbb"}
+    # Reading only the active file, as the pre-fix call site did, loses the archive.
+    assert [r["session_id"] for r in load_session_rows(active)] == ["bbbbbbbb"]
+
+
+def test_load_session_rows_all_keeps_newest_snapshot_across_files(tmp_path):
+    # Archives are oldest-first, active is newest: a resumed session must keep
+    # its active-file snapshot, not the archived one.
+    archive = tmp_path / "session-records-archive-2026-10.jsonl"
+    active = tmp_path / "session-records.jsonl"
+    archive.write_text(
+        json.dumps({"session_id": "aaaaaaaa", "token_count": 100}) + "\n", encoding="utf-8"
+    )
+    active.write_text(
+        json.dumps({"session_id": "aaaaaaaa", "token_count": 900}) + "\n", encoding="utf-8"
+    )
+    rows = load_session_rows_all([archive, active])
+    assert len(rows) == 1
+    assert rows[0]["token_count"] == 900
+
+
+def test_load_session_rows_all_skips_missing_files(tmp_path):
+    active = tmp_path / "session-records.jsonl"
+    active.write_text(json.dumps({"session_id": "aaaaaaaa"}) + "\n", encoding="utf-8")
+    missing = tmp_path / "session-records-archive-2026-09.jsonl"
+    assert [r["session_id"] for r in load_session_rows_all([missing, active])] == ["aaaaaaaa"]

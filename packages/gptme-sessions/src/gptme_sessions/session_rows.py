@@ -93,6 +93,28 @@ def read_jsonl_rows(path: str | Path) -> list[dict]:
     return rows
 
 
+def _collapse_duplicate_rows(rows: list[dict], *, include_duplicates: bool) -> list[dict]:
+    """Drop ``duplicate_of`` rows and keep only each UUID/8-hex id's last snapshot.
+
+    Shared by :func:`load_session_rows` and :func:`load_session_rows_all` so the
+    dedupe rule is identical whether rows come from one ledger or several.
+    """
+    if include_duplicates:
+        return rows
+    rows = [row for row in rows if not row.get("duplicate_of")]
+    last = {
+        str(row["session_id"]).strip().lower(): i
+        for i, row in enumerate(rows)
+        if id_format(row.get("session_id")) in ("uuid", "hex8")
+    }
+    return [
+        row
+        for i, row in enumerate(rows)
+        if id_format(row.get("session_id")) not in ("uuid", "hex8")
+        or last[str(row["session_id"]).strip().lower()] == i
+    ]
+
+
 def load_session_rows(
     path: str | Path, *, keep: str = "controller", include_duplicates: bool = False
 ) -> list[dict]:
@@ -106,24 +128,36 @@ def load_session_rows(
     both duplicate filters. Pair collapsing still applies;
     use :func:`read_jsonl_rows` for read-modify-write cycles that need every row.
     A missing file yields ``[]``. See :func:`dedupe_monitoring_pairs` for ``keep``.
+
+    This reads a single file. For a store whose history is split across
+    rotated archives, pass every file to :func:`load_session_rows_all` instead
+    so archived sessions are not silently dropped.
     """
     p = Path(path)
     if not p.exists():
         return []
-    rows = read_jsonl_rows(p)
-    if not include_duplicates:
-        rows = [row for row in rows if not row.get("duplicate_of")]
-        last = {
-            str(row["session_id"]).strip().lower(): i
-            for i, row in enumerate(rows)
-            if id_format(row.get("session_id")) in ("uuid", "hex8")
-        }
-        rows = [
-            row
-            for i, row in enumerate(rows)
-            if id_format(row.get("session_id")) not in ("uuid", "hex8")
-            or last[str(row["session_id"]).strip().lower()] == i
-        ]
+    rows = _collapse_duplicate_rows(read_jsonl_rows(p), include_duplicates=include_duplicates)
+    return dedupe_monitoring_pairs(rows, keep=keep)
+
+
+def load_session_rows_all(
+    paths: Iterable[str | Path], *, keep: str = "controller", include_duplicates: bool = False
+) -> list[dict]:
+    """Load and dedupe rows across several ledgers (active file plus archives).
+
+    Archives are append-only and hold rotated history, so a window longer than
+    the rotation ``--keep-days`` spans multiple files. Reading only the active
+    file would shrink the denominator of any share computed over the window
+    without saying so. Pass archives **oldest first**, then the active file, to
+    match :meth:`SessionStore.load_all` ordering: duplicate-id collapse keeps the
+    last snapshot, i.e. the newest file wins. Missing files are skipped.
+    """
+    rows: list[dict] = []
+    for path in paths:
+        p = Path(path)
+        if p.exists():
+            rows.extend(read_jsonl_rows(p))
+    rows = _collapse_duplicate_rows(rows, include_duplicates=include_duplicates)
     return dedupe_monitoring_pairs(rows, keep=keep)
 
 

@@ -53,7 +53,7 @@ from .record import (
     trajectory_revision_for,
 )
 from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
-from .session_rows import class_share, load_session_rows
+from .session_rows import class_share, load_session_rows_all
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -1359,7 +1359,14 @@ def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[st
     analytics = compute_run_analytics(records)
     if non_worthwhile and records:
         ids = {r.session_id for r in records}
-        rows = [row for row in load_session_rows(store.path) if row.get("session_id") in ids]
+        # query() defaults to include_archives=True, so read the rotated archives
+        # too (oldest first) or the class share would silently cover only the
+        # unrotated tail while the header counts the whole window.
+        rows = [
+            row
+            for row in load_session_rows_all([*store.archive_paths(), store.path])
+            if row.get("session_id") in ids
+        ]
         analytics["class_share"] = class_share(rows, non_worthwhile)
     if as_json:
         click.echo(json.dumps(analytics, indent=2))
