@@ -579,11 +579,14 @@ _PATTERNS: list[Pattern] = [
     # occur. The ordinary fallback below preserves quotes for a single quoted
     # value and supports JSON/TOML/truncated snippets. Restrict this extra form
     # to '=' so JSON's closing quote/comma cannot become a shell fragment.
+    # `=>` is excluded (`=(?!>)`) so a minified arrow function whose body has
+    # a quoted fragment (``token=>'Bearer '+token``) is not a CRITICAL
+    # fail-closed block (gptme/gptme-contrib#2619).
     Pattern(
         re.compile(
             r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
             r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
-            r"[ \t]*=[ \t]*"
+            r"[ \t]*=(?!>)[ \t]*"
             r"(?!\"\"\"|''')"
             r"(?P<value>(?:[^\s'\"\\]++|\\[^\r\n]"
             r"|'(?:\\[\s\S]|[^'\\])*'|\"(?:\\[\s\S]|[^\"\\])*\"){2,})"
@@ -690,8 +693,10 @@ _PATTERNS: list[Pattern] = [
     # The value may be truncated by tool output, exactly like the catch-all
     # above: a complete quoted value is preferred, but an unterminated one ends
     # at a line boundary or EOF instead of failing open (review P1, #2625).
-    # The truncated branch stops at a raw newline (a trailing backslash keeps
-    # the backslash but not the break) so it cannot swallow a whole document.
+    # Both branches stay on one line: ``\\[\s\S]`` would let a truncated value
+    # run to a later quote (``'password' => 'abc\n'name' => 'Bob'``) and swallow
+    # the rest of the document. A trailing backslash keeps the backslash but
+    # not the break.
     Pattern(
         re.compile(
             r"(?P<key>"
@@ -703,7 +708,7 @@ _PATTERNS: list[Pattern] = [
             r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b)"
             r"[ \t]*=>[ \t]*"
             r"(?P<quote>['\"])(?P<value>"
-            r"(?:(?:\\[\s\S]|(?!(?P=quote))[^\\])+(?=(?P=quote))"
+            r"(?:(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])+(?=(?P=quote))"
             r"|(?:\\[^\r\n]|\\(?=[\r\n]|\Z)|(?!(?P=quote))[^\\\r\n])+)"
             r")(?:(?P=quote)|(?=[\r\n]|\Z))",
             re.IGNORECASE,

@@ -10,13 +10,17 @@ the env layer never participates.
 from __future__ import annotations
 
 import pytest
-from redact import redact
+from redact import Result, Severity, redact
 
 SECRET = "Zq9xVb7mN3kL2pR8"
 
 
+def _result(text: str) -> Result:
+    return redact(text, literals=[])
+
+
 def _redacted(text: str) -> str:
-    return redact(text, literals=[]).redacted
+    return _result(text).redacted
 
 
 @pytest.mark.parametrize(
@@ -33,9 +37,15 @@ def _redacted(text: str) -> str:
     ],
 )
 def test_hash_rocket_secret_is_redacted(text: str) -> None:
-    out = _redacted(text)
-    assert SECRET not in out
-    assert "[REDACTED:secret_assignment]" in out
+    result = _result(text)
+    assert SECRET not in result.redacted
+    assert "[REDACTED:secret_assignment]" in result.redacted
+    # Quoted hash-rockets must stay CRITICAL: ``_assignment_severity`` only
+    # downgrades unquoted prose, and this pattern has no ``sep`` group so it
+    # returns the declared severity unchanged (#2619).
+    assert result.blocked
+    findings = [f for f in result.findings if f.category == "secret_assignment"]
+    assert findings and all(f.severity == Severity.CRITICAL for f in findings)
 
 
 @pytest.mark.parametrize(
@@ -48,9 +58,12 @@ def test_hash_rocket_secret_is_redacted(text: str) -> None:
     ],
 )
 def test_truncated_hash_rocket_secret_is_redacted(text: str) -> None:
-    out = _redacted(text)
-    assert SECRET not in out
-    assert "[REDACTED:secret_assignment]" in out
+    result = _result(text)
+    assert SECRET not in result.redacted
+    assert "[REDACTED:secret_assignment]" in result.redacted
+    assert result.blocked
+    findings = [f for f in result.findings if f.category == "secret_assignment"]
+    assert findings and all(f.severity == Severity.CRITICAL for f in findings)
 
 
 @pytest.mark.parametrize(
@@ -67,10 +80,18 @@ def test_truncated_hash_rocket_secret_is_redacted(text: str) -> None:
         "'key' => 'x'",  # generic `key` array entry, not a credential
         ":key => 'x'",  # generic `key` symbol, not a credential
         "'keys' => 'x'",  # generic `keys` array entry
+        # Space-less arrows whose body has a quoted fragment used to match the
+        # shell-word ``NAME=VALUE`` pattern (``>`` + ``'x'`` as two fragments).
+        "key=>'x'",
+        "items.map(key=>'x')",
+        "fetch(u).then(token=>'Bearer '+token)",
+        'token=>"Bearer "+t',
     ],
 )
 def test_arrow_functions_and_non_secrets_do_not_fire(text: str) -> None:
-    assert "[REDACTED:secret_assignment]" not in _redacted(text)
+    result = _result(text)
+    assert "[REDACTED:secret_assignment]" not in result.redacted
+    assert not result.blocked, [(f.category, f.severity.name) for f in result.findings]
 
 
 def test_truncated_backslash_does_not_swallow_next_line() -> None:
@@ -80,3 +101,11 @@ def test_truncated_backslash_does_not_swallow_next_line() -> None:
     out = _redacted("'password' => '" + SECRET + "\\\nnext line")
     assert SECRET not in out
     assert "next line" in out
+
+
+def test_truncated_value_does_not_run_to_a_later_quote() -> None:
+    # A later line's quote must not close a truncated hash-rocket value.
+    out = _redacted("'password' => '" + SECRET + "\\\nnext line, 'name' => 'Bob'")
+    assert SECRET not in out
+    assert "next line" in out
+    assert "Bob" in out
