@@ -6,6 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, Mapping
 
 try:
     import fcntl as _fcntl
@@ -18,6 +19,20 @@ from gptme_runloops.utils.execution import ExecutionResult
 from gptme_runloops.utils.executor import Executor
 from gptme_runloops.utils.github import CommentLoopDetector, has_unresolved_bot_reviews
 from gptme_runloops.utils.state import atomic_write_text, locked_state_file
+
+# A ``statusCheckRollup`` entry is either a CheckRun (``conclusion``) or a
+# legacy StatusContext (``state``). Both carry failure outcomes the CI gate
+# must see; comparing only ``conclusion == "FAILURE"`` misses a timed-out or
+# unstarted job and every StatusContext failure (gptme-contrib#2312).
+_FAILED_CHECK_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE"})
+_FAILED_STATUS_STATES = frozenset({"FAILURE", "ERROR"})
+
+
+def _is_failed_check(check: Mapping[str, Any]) -> bool:
+    """True when a statusCheckRollup entry reports a CI failure."""
+    conclusion = str(check.get("conclusion") or "").upper()
+    state = str(check.get("state") or "").upper()
+    return conclusion in _FAILED_CHECK_CONCLUSIONS or state in _FAILED_STATUS_STATES
 
 
 @dataclass
@@ -353,9 +368,7 @@ class ProjectMonitoringRun(BaseRunLoop):
                 checks = pr.get("statusCheckRollup") or []
 
                 # Check for failures
-                has_failure = any(
-                    check.get("conclusion") == "FAILURE" for check in checks
-                )
+                has_failure = any(_is_failed_check(check) for check in checks)
 
                 if has_failure:
                     current_failures.append(pr_number)
