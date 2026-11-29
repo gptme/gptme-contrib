@@ -61,12 +61,14 @@ echo ""
 # missing `context` subcommand on gptme < 0.32, an unsupported --config, or a
 # crash inside context_files must propagate: swallowing it would build a prompt
 # with no identity files and exit 0. Only the documented message is benign;
-# anything else fails loudly.
+# anything else fails loudly. "No gptme.toml found" is NOT benign: the config
+# was already opened by read_toml_config, so that message means `--config` was
+# not honoured.
 util_err=$(mktemp)
 rc=0
 gptme-util context files --config "$WORKSPACE/gptme.toml" 2>"$util_err" || rc=$?
 cat "$util_err" >&2
-if [ "$rc" -eq 1 ] && grep -qE 'No prompt files configured|No gptme.toml found' "$util_err"; then
+if [ "$rc" -eq 1 ] && grep -q 'No prompt files configured' "$util_err"; then
     rc=0 # benign: no prompt files configured
 fi
 rm -f "$util_err"
