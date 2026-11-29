@@ -17,6 +17,7 @@ from gptme_activity_summary.aw_data import (
     _build_timeperiod,
     _fetch_category_usage,
     _fetch_category_rules,
+    _fetch_category_rules_with_source,
     _get_client,
 )
 
@@ -578,3 +579,34 @@ def test_fetch_category_rules_prefers_saved_classes_over_defaults():
         rules = _fetch_category_rules()
 
     assert rules == [[["Coding"], {"type": "regex", "regex": "nvim"}]]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (
+            [{"name": ["Coding"], "rule": {"type": "regex", "regex": "nvim"}}],
+            "saved classes (1 rule(s))",
+        ),
+        (None, "aw-client defaults (no saved classes on the server)"),
+        (
+            [{"name": ["Off"], "rule": {"type": None}}],
+            "aw-client defaults (no saved classes on the server)",
+        ),
+        (OSError("refused"), "aw-client defaults (category settings unreachable)"),
+    ],
+)
+@pytest.mark.skipif(_get_client() is None, reason="aw-client not installed")
+def test_fetch_category_rules_reports_its_source(response, expected):
+    """The source label describes the rules actually returned."""
+    from unittest.mock import patch
+
+    if isinstance(response, Exception):
+        kwargs = {"side_effect": response}
+    else:
+        kwargs = {"return_value": nullcontext(BytesIO(json.dumps(response).encode()))}
+    with patch("gptme_activity_summary.aw_data.urlopen", **kwargs):
+        rules, source = _fetch_category_rules_with_source()
+
+    assert rules
+    assert source == expected

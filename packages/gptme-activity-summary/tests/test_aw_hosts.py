@@ -51,8 +51,29 @@ class MemoryClient:
 def client(monkeypatch):
     client = MemoryClient()
     monkeypatch.setattr(aw_data, "_get_client", lambda: client)
-    monkeypatch.setattr(aw_data, "_fetch_category_rules", lambda: [])
+    monkeypatch.setattr(aw_data, "_fetch_category_rules_with_source", lambda: ([], "test rules"))
     return client
+
+
+def test_category_source_comes_from_the_query_fetch(client, monkeypatch):
+    """The reported source is the one whose rules built the category query."""
+    calls = []
+
+    def fetch():
+        calls.append(1)
+        return [[["Work"], {"type": "regex", "regex": "Code"}]], "saved classes (1 rule(s))"
+
+    monkeypatch.setattr(aw_data, "_fetch_category_rules_with_source", fetch)
+    monkeypatch.setattr(
+        aw_data, "_fetch_category_rules", lambda: pytest.fail("rules fetched twice")
+    )
+    client.add("aw-watcher-window_A", "currentwindow", "A", 3600, {"app": "Code"})
+
+    activity = aw_data.fetch_aw_activity(DAY, DAY)
+
+    assert len(calls) == 1
+    assert activity.category_source == "saved classes (1 rule(s))"
+    assert [c.category for c in activity.categories] == [["Work"]]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
