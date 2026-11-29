@@ -211,6 +211,25 @@ There are no new collectors, source dependencies, public routes or timers. The
 normal envelope build/portal remains the public dashboard surface. All offline
 views use mode-0600 files outside its served root and the same 0/1/2 exit codes.
 
+## Serving the private root locally
+
+Each agent used to keep its own `python3 -m http.server` copy plus an nginx site
+in front of the private root. `gptme-vitals serve` is the library half of that
+pattern:
+
+```sh
+gptme-vitals serve --private-root /private/vitals        # http://127.0.0.1:8810/
+gptme-vitals serve --private-root /private/vitals --port 8811
+```
+
+It is read-only and deliberately narrow: loopback bind by default
+(`--allow-non-loopback` is an explicit override for a host that already has an
+authenticated front door), no directory listings, GET/HEAD only,
+`Cache-Control: no-store`, and every request must resolve inside the private
+root, so a symlink planted there cannot leak a file from outside it. TLS, auth
+and any public exposure stay the caller's job: this command is not a substitute
+for one.
+
 ## Private thread map and log
 
 The viewer consumes the existing session-lineage export; it does not mine a new
@@ -237,7 +256,8 @@ is not a two-file transaction; serialize concurrent invocations, as for
 `core.json`/`headline.json`.
 
 Session titles and evidence are private. Do not serve the private root through an
-unauthenticated HTTP server or copy it into the public tree. The viewer ignores
+unauthenticated HTTP server or copy it into the public tree. For local viewing use
+`gptme-vitals serve` (below), which binds loopback only. The viewer ignores
 extra fields, including journal excerpts; `--no-journals` also prevents the exporter
 from reading journal text for titles/evidence. This command does not create a
 public registry route or enable a timer. Exit codes are 0 for success, 2 for

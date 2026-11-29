@@ -49,6 +49,7 @@ from gptme_vitals.publish import (
     write_text,
 )
 from gptme_vitals.routes import RouteRegistry, RouteRegistryError
+from gptme_vitals.serve import ServeError, run_serve
 from gptme_vitals.standard_pages import render_standard_page
 from gptme_vitals.theme import render_head_assets, render_theme_toggle
 from gptme_vitals.thread_view import ThreadViewError, join_thread_exports, write_threads
@@ -349,6 +350,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     build = sub.add_parser("build", help="rebuild pages and re-derive core.json")
     build.add_argument("pages", nargs="*", help="page slugs (default: all emitters)")
     _add_page_options(build)
+    serve = sub.add_parser(
+        "serve", help="serve the private dashboard root on localhost"
+    )
+    serve.add_argument("--private-root", required=True, type=Path)
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8810)
+    serve.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        help="bind a non-loopback address (the private root is meant for this host)",
+    )
     timers = sub.add_parser(
         "timers", help="write a systemd service+timer per page from its cadence"
     )
@@ -375,6 +387,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             view.add_argument("--stale-after-seconds", type=float, default=900)
     args = parser.parse_args(argv)
     try:
+        if args.command == "serve":
+            return run_serve(
+                args.private_root,
+                host=args.host,
+                port=args.port,
+                allow_non_loopback=args.allow_non_loopback,
+            )
         if args.command in {"threads", "sessions", "tasks", "vitals", "fleet"}:
             try:
                 if args.command in {"threads", "fleet"}:
@@ -493,6 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except (
         UsageError,
+        ServeError,
         PublishError,
         TimerError,
         ThreadViewError,
