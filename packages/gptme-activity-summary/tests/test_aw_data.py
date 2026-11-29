@@ -596,6 +596,7 @@ def test_fetch_category_rules_prefers_saved_classes_over_defaults():
         (OSError("refused"), "aw-client defaults (category settings unreachable)"),
     ],
 )
+@pytest.mark.skipif(_get_client() is None, reason="aw-client not installed")
 def test_fetch_category_rules_reports_its_source(response, expected):
     """The source label describes the rules actually returned."""
     from unittest.mock import patch
