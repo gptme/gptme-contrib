@@ -275,7 +275,7 @@ def _delete_marker_comment(repo: str, comment_id: int) -> None:
         print(f"deleted stale duplicate marker comment {comment_id}")
 
 
-def find_marker_comment(repo: str, number: int) -> dict | None:
+def find_marker_comment(repo: str, number: int, *, cleanup: bool = True) -> dict | None:
     """The existing AI-review comment on this PR, if any.
 
     Raises ``ReviewError`` when the comments cannot be read: an unreadable
@@ -288,6 +288,10 @@ def find_marker_comment(repo: str, number: int) -> dict | None:
     duplicates are deleted here and the most-recently-updated one is returned.
     This is the cleanup half of the upsert-race fix; the prevention half is the
     re-check of `existing` immediately before the POST/PATCH decision.
+
+    ``cleanup=False`` makes the read side-effect free: a ``--dry-run`` or
+    ``--plan-only`` invocation must not DELETE a real comment while it promises
+    nothing is posted. Cleanup then waits for the publication path.
     """
     all_markers = _io._find_all_marker_comments(repo, number)
     if not all_markers:
@@ -307,8 +311,9 @@ def find_marker_comment(repo: str, number: int) -> dict | None:
         reverse=True,
     )
     keeper: dict = all_markers[0]
-    for stale in all_markers[1:]:
-        _io._delete_marker_comment(repo, stale["id"])
+    if cleanup:
+        for stale in all_markers[1:]:
+            _io._delete_marker_comment(repo, stale["id"])
     return keeper
 
 
@@ -4889,7 +4894,9 @@ def review_main(
         return 0
     head_sha = str(pr.get("headRefOid") or "")[:12]
 
-    existing = _io.find_marker_comment(args.repo, args.number)
+    existing = _io.find_marker_comment(
+        args.repo, args.number, cleanup=not (args.dry_run or args.plan_only)
+    )
     state = _io.marker_state(existing.get("body", "")) if existing else {}
     history: list[dict] = state.get("history") or []
     if not args.force and state.get("sha") == head_sha:
@@ -4989,7 +4996,7 @@ def review_main(
         # it, and only until someone pushes: a new head may well be small
         # enough to review, and that must not need a human to un-stick it.
         if "too_large" in stderr_text.lower():
-            if args.dry_run:
+            if args.dry_run or args.plan_only:
                 print(
                     f"would record {args.repo}#{args.number} as unreviewable at {head_sha}"
                 )

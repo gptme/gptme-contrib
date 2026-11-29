@@ -73,11 +73,41 @@ def test_peer_skips_closed_pr(capsys):
     assert "is CLOSED" in capsys.readouterr().out
 
 
+def test_peer_plan_only_does_not_record_an_unreviewable_diff(capsys):
+    """--plan-only promises nothing is posted; an unreviewable diff must not PATCH/POST."""
+    calls: list = []
+    io = _peer_io(calls)
+
+    def run(cmd, **kw):
+        calls.append(("run", tuple(cmd)))
+        if cmd[:3] == ["gh", "pr", "diff"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="too_large")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    io.run = run
+    io.fetch_pr_diff_via_files_api = lambda *a, **kw: ""
+    rc = writer.bind_io(io).review_main(["alice/repo", "7", "--plan-only"])
+    assert rc == 2
+    assert "would record" in capsys.readouterr().out
+    writes = [
+        c[1]
+        for c in calls
+        if c[0] == "run"
+        and tuple(c[1][:2]) == ("gh", "api")
+        and any(a in ("-f", "-F", "--input", "--method", "-X") for a in c[1])
+    ]
+    assert writes == []
+
+
 def test_peer_refuses_the_subscription_engine(capsys):
     w = _peer([])
     rc = w.review_main(["alice/repo", "7", "--engine", "subscription", "--plan-only"])
     assert rc == 2
-    assert "error:" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # Pin the refusal to the subscription route, not any other "error:" path
+    # (cannot read the PR, diff fetch, oversize). The peer has no panel, so
+    # resolve_route refuses before any spend with a subscription-specific reason.
+    assert "subscription review" in err
 
 
 def test_subscription_hook_must_set_panel_reviewers(capsys):
@@ -167,6 +197,23 @@ def test_host_namespace_wins_over_peer_defaults(capsys):
     assert w.review_main(["alice/repo", "7", "--plan-only"]) == 2
     assert routed == [("alice/repo", "auto")]
     assert "host route refused" in capsys.readouterr().err
+
+
+def test_cli_maps_reviewerror_to_exit_2(monkeypatch, capsys, tmp_path):
+    """An unreadable-comments ReviewError is a refusal (exit 2), not a traceback."""
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    base = _peer_io([])
+
+    def boom(*a, **k):
+        raise ReviewError("cannot read comments")
+
+    base.find_marker_comment = boom
+    monkeypatch.setattr(writer, "default_io", lambda identity, host=None: base)
+    monkeypatch.setenv(review_cli.LOGIN_ENV, "alice-agent")
+    monkeypatch.setenv(review_cli.NAMESPACE_ENV, "alice-ai-review")
+    rc = review_cli.main(["alice/repo", "7"])
+    assert rc == 2
+    assert "cannot read comments" in capsys.readouterr().err
 
 
 def test_cli_requires_an_explicit_identity(monkeypatch, capsys):

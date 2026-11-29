@@ -72,6 +72,31 @@ def test_find_marker_comment_reads_through_the_bound_io(alice_io):
     assert calls == [["gh", "api", "--method", "DELETE", "repos/o/r/issues/comments/1"]]
 
 
+def test_find_marker_comment_cleanup_false_is_side_effect_free(alice_io):
+    me = {"login": "Alice-Agent"}
+    comments = [
+        {
+            "id": 1,
+            "body": "<!-- alice-ai-review {} -->",
+            "updated_at": "2026-01-01",
+            "user": me,
+        },
+        {
+            "id": 2,
+            "body": "<!-- alice-ai-review {} -->",
+            "updated_at": "2026-02-01",
+            "user": me,
+        },
+    ]
+    calls: list[list[str]] = []
+    alice_io.gh_json = lambda args: [comments]
+    alice_io.run = lambda cmd, **kw: calls.append(cmd)
+    keeper = writer.bind_io(alice_io).find_marker_comment("o/r", 7, cleanup=False)
+    assert keeper is not None and keeper["id"] == 2
+    # A --dry-run/--plan-only read must not DELETE a real comment.
+    assert calls == []
+
+
 def test_copied_marker_from_another_author_is_ignored_not_deleted(alice_io):
     real = {
         "id": 1,

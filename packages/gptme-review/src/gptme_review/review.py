@@ -16,6 +16,7 @@ import sys
 from collections.abc import Sequence
 
 from gptme_review import lifecycle, writer
+from gptme_review.core import ReviewError
 from gptme_review.sweep import sweep_identity
 
 LOGIN_ENV = "AI_REVIEW_REVIEWER_LOGIN"
@@ -39,7 +40,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     bound = writer.bind_io(writer.default_io(identity))
     with lifecycle.lifecycle_context() as run:
-        result: int = bound.review_main(argv, description=__doc__)
+        try:
+            result: int = bound.review_main(argv, description=__doc__)
+        except ReviewError as exc:
+            # review_main raises ReviewError for ordinary GitHub-API faults
+            # (unreadable comment list, unverifiable CI checks). Without this
+            # handler the process dies with a traceback and exit 1, skipping
+            # run.finish() and the documented exit 2 "cannot read" refusal.
+            print(f"error: {exc}", file=sys.stderr)
+            run.finish("failed", exit_code=2)
+            return 2
         run.finish("completed" if result == 0 else "failed", exit_code=result)
         return result
 
