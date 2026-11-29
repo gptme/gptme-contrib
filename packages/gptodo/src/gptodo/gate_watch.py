@@ -8,8 +8,8 @@ and the session is woken when the command exits.
 Probe sources, first match wins:
 
 * ``gate.kind`` ``pr`` / ``issue`` / ``time``: :func:`gptodo.gate.derived_probe`
-* ``gate.kind: task``: every ``depends`` entry (and ``gate.ref``, if it names a
-  task) is terminal
+* ``gate.kind: task``: every effective dependency (nonempty ``requires``,
+  otherwise ``depends``) and ``gate.ref``, if it names a task, is terminal
 * ``gate.kind: event``, or no gate: the authored ``probe:`` shell command
 * structured ``waiting_for`` conditions: :func:`gptodo.waiting.check_condition`
 
@@ -92,10 +92,24 @@ def _tasks_terminal(tasks_dir: Path, task_ids: list[str]) -> CheckResult:
 
 
 def _depends(metadata: dict[str, Any]) -> list[str]:
-    raw = metadata.get("depends") or []
-    if isinstance(raw, str):
-        raw = [raw]
-    return [str(d) for d in raw if d]
+    """Effective dependency list: nonempty ``requires``, otherwise ``depends``.
+
+    Mirrors :func:`gptodo.utils._load_task_info` so a task gate resolves on the
+    same dependencies that ``ready``/``explain`` report. Reading only
+    ``depends`` would resolve a watch early (``requires: [a, b]`` with ``b``
+    still open) or report "no checkable condition" for a valid task gate whose
+    ``gate.ref`` is not a task file.
+    """
+    for field in ("requires", "depends"):
+        raw = metadata.get(field)
+        if not raw:
+            continue
+        if not isinstance(raw, (list, tuple)):
+            raw = [raw]
+        deps = [str(d) for d in raw if d]
+        if deps:
+            return deps
+    return []
 
 
 def _waiting_for_check(metadata: dict[str, Any], tasks_dir: Path) -> Watch | None:

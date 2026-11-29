@@ -45,6 +45,28 @@ def test_task_gate_resolves_when_dependency_done(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
 
 
+def test_task_gate_waits_on_requires_not_just_depends(tmp_path: Path) -> None:
+    """``requires`` is the canonical field; ``depends`` may be absent entirely."""
+    tasks = tmp_path / "tasks"
+    _write_task(tasks, "a", state="done")
+    _write_task(tasks, "b", state="todo")
+    path = _write_task(tasks, "t", gate={"kind": "task", "ref": "a"}, requires=["a", "b"])
+    watch = resolve_watch(path, tasks)
+    assert watch is not None and watch.source.startswith("gate:task")
+    resolved, detail = watch.check()
+    assert resolved is False and "b=todo" in detail
+
+
+def test_task_gate_with_missing_dep_file_stays_waiting(tmp_path: Path) -> None:
+    """A dependency with no task file reads as still waiting, not "uncheckable"."""
+    tasks = tmp_path / "tasks"
+    path = _write_task(tasks, "t", gate={"kind": "task", "ref": "a"}, requires=["a"])
+    watch = resolve_watch(path, tasks)
+    assert watch is not None and watch.source.startswith("gate:task")
+    resolved, detail = watch.check()
+    assert resolved is False and "a=missing" in detail
+
+
 def test_event_gate_runs_authored_probe(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     path = _write_task(tasks, "t", gate={"kind": "event"}, probe="true")
