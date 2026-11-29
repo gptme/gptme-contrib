@@ -6080,10 +6080,20 @@ def review_main(
     fresh_pr = _io.gh_json(
         ["pr", "view", str(args.number), "--repo", args.repo, "--json", "headRefOid"]
     )
-    fresh_full_sha = (
-        str(fresh_pr.get("headRefOid") or "") if isinstance(fresh_pr, dict) else ""
-    )
-    if fresh_full_sha and fresh_full_sha != reviewed_full_sha:
+    if not isinstance(fresh_pr, dict) or not str(fresh_pr.get("headRefOid") or ""):
+        # A failed re-read is not proof the head is unchanged. Treating it as
+        # such lets a 403/rate-limit in the seconds-long window publish a
+        # verdict computed on the old head and mark it reviewed at that SHA.
+        # This is the same fail-closed rule the other mutation boundaries use
+        # (find_marker_comment, _native_review_published).
+        detail = "cannot verify PR head before publishing (PR view unreadable)"
+        if args.dry_run:
+            print(f"would skip publish: {detail}")
+        else:
+            print(f"error: {detail}", file=sys.stderr)
+        return 2
+    fresh_full_sha = str(fresh_pr.get("headRefOid") or "")
+    if fresh_full_sha != reviewed_full_sha:
         detail = (
             f"head moved from {head_sha} to {fresh_full_sha[:12]} while this "
             "review was running — refusing to publish a verdict for a stale head"

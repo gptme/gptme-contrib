@@ -100,14 +100,19 @@ def test_peer_plan_only_does_not_record_an_unreviewable_diff(capsys):
 
 
 def test_peer_refuses_the_subscription_engine(capsys):
-    w = _peer([])
+    # Admit the subscription route deterministically so this pins the PEER's own
+    # refusal (configure_subscription_plan), not an upstream routing message that
+    # this package does not own.
+    calls: list = []
+    io = _peer_io(calls)
+    admitted = SimpleNamespace(engine="subscription", reviewers=["x"], skipped=[])
+    io.routing = SimpleNamespace(resolve_route=lambda repo, **kw: admitted)
+    w = writer.bind_io(io)
     rc = w.review_main(["alice/repo", "7", "--engine", "subscription", "--plan-only"])
     assert rc == 2
     err = capsys.readouterr().err
-    # Pin the refusal to the subscription route, not any other "error:" path
-    # (cannot read the PR, diff fetch, oversize). The peer has no panel, so
-    # resolve_route refuses before any spend with a subscription-specific reason.
-    assert "subscription review" in err
+    assert "host that implements it" in err
+    assert not any(c[0] == "run" and c[1][:3] == ("gh", "pr", "diff") for c in calls)
 
 
 def test_subscription_hook_must_set_panel_reviewers(capsys):
