@@ -153,6 +153,18 @@ def _slot_account(content: bytes) -> str | None:
     return account if isinstance(account, str) and account else None
 
 
+def _slot_refresh_token(content: bytes) -> str | None:
+    """Return the ``refreshToken`` a credential file's content names, if any."""
+    try:
+        oauth = json.loads(content.decode("utf-8")).get("claudeAiOauth")
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+        return None
+    if not isinstance(oauth, dict):
+        return None
+    token = oauth.get("refreshToken")
+    return token if isinstance(token, str) and token else None
+
+
 def _persist_probe_refresh(
     live: Path, slot: Path, expected_account: str | None, original: bytes
 ) -> str | None:
@@ -223,6 +235,22 @@ def _persist_probe_refresh(
             logger.error("%s", message)
             return message
         if current_slot != original:
+            # A mid-probe change is only a re-auth when the slot now holds a
+            # different refresh token. If it still holds the token this probe
+            # consumed (or is unreadable), the slot cannot refresh again, and
+            # reporting the probe as a success would hide a dead credential.
+            if _slot_refresh_token(current_slot) in (
+                None,
+                _slot_refresh_token(original),
+            ):
+                Path(tmp_name).unlink(missing_ok=True)
+                message = (
+                    f"slot {slot.name} changed while it was probed but still holds "
+                    "the consumed refresh token; refresh not written, "
+                    "re-authenticate the slot"
+                )
+                logger.error("%s", message)
+                return message
             # Re-authenticated mid-probe: the slot holds the operator's new
             # credentials, not a token this probe consumed, so this is not an
             # error. Overwriting it would discard the re-auth.
