@@ -146,6 +146,24 @@ def test_versioned_cc_row_keeps_the_family_cache_rate() -> None:
     )
 
 
+def test_versioned_fable_row_keeps_the_family_cache_rate() -> None:
+    # fable is its own Claude 5 family; the versioned row must still find the
+    # family-level cache rate rather than fall back to input*0.1.
+    cfg = HarnessQuotaConfig(
+        price_table={
+            ("claude-code", "fable-5"): (5.0, 25.0),
+            ("claude-code", "fable-5-1"): (4.0, 20.0),
+        },
+        cache_read_price_table={("claude-code", "fable-5"): 0.0},
+    )
+    assert (
+        estimate_session_cost(
+            "claude-code", "claude-fable-5-1", cache_read_tokens=1_000_000, config=cfg
+        )
+        == 0.0
+    )
+
+
 def test_rate_too_large_for_a_float_is_rejected_not_raised(tmp_path: Path) -> None:
     path = tmp_path / "quota.toml"
     path.write_text("[tps.claude-code]\nopus = 1" + "0" * 400 + "\nsonnet = 5.0\n")
