@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import cast
@@ -44,7 +45,7 @@ def review_main(
     ap.add_argument(
         "--outage-single-pass",
         action="store_true",
-        help="label bounded subscription outage coverage as not merge evidence",
+        help="mark bounded single-pass subscription outage coverage",
     )
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument(
@@ -193,6 +194,15 @@ def review_main(
     ap.add_argument(
         "--force", action="store_true", help="re-review even if this SHA was reviewed"
     )
+    ap.add_argument(
+        "--past-round-cap",
+        action="store_true",
+        help=(
+            f"review even after {_io.REVIEW_ROUND_CAP} consecutive heads with an open "
+            "P0/P1; a pending maintainer review request also lifts the cap, "
+            "--force does not"
+        ),
+    )
     args = ap.parse_args(argv)
     if args.min_agreement is None:
         args.min_agreement = min(_io.CONSENSUS_MIN_AGREEMENT, args.passes)
@@ -235,7 +245,7 @@ def review_main(
             "--repo",
             args.repo,
             "--json",
-            "headRefOid,state,title,body",
+            "headRefOid,state,title,body,author",
         ]
     )
     if not isinstance(pr, dict):
@@ -246,13 +256,46 @@ def review_main(
         return 0
     head_sha = str(pr.get("headRefOid") or "")[:12]
 
-    existing = _io.find_marker_comment(
-        args.repo, args.number, cleanup=not (args.dry_run or args.plan_only)
-    )
+    try:
+        existing = _io.find_marker_comment(
+            args.repo, args.number, cleanup=not (args.dry_run or args.plan_only)
+        )
+    except _io.ReviewError as exc:
+        # A refused read would look like "never reviewed" and spend a review
+        # on a PR that may already be reviewed at head. Defer: nothing spent.
+        print(f"{_io.DEFERRED_SENTINEL} {exc}", file=sys.stderr)
+        return int(_io.EXIT_DEFERRED)
     state = _io.marker_state(existing.get("body", "")) if existing else {}
     history: list[dict] = state.get("history") or []
     if not args.force and state.get("sha") == head_sha:
         print(f"skip: {args.repo}#{args.number} already reviewed at {head_sha}")
+        return 0
+    streak = _io.blocking_round_streak(history, head_sha)
+    if (
+        existing
+        # A provisional marker is a crashed publish; recovery owns it, and
+        # rewriting it here would promote a half-published verdict to complete.
+        and not state.get("publishing_sha")
+        and len(streak) >= _io.REVIEW_ROUND_CAP
+        and not args.past_round_cap
+        and not _io.explicit_review_pending(args.repo, args.number, existing, state)
+    ):
+        # The subscription fallback passes --force on every attempt, so --force
+        # does not lift the cap: only the flag or a pending maintainer request.
+        if args.dry_run:
+            print(f"would record {args.repo}#{args.number} round-capped at {head_sha}")
+        elif not _io.record_round_cap(
+            args.repo, args.number, head_sha, existing, state, streak
+        ):
+            print(
+                f"warning: could not record round cap on {args.repo}#{args.number}",
+                file=sys.stderr,
+            )
+        print(
+            f"skip: {args.repo}#{args.number} {_io.ROUND_CAP_REASON}: "
+            f"{len(streak)} consecutive heads with an open P0/P1 — escalate "
+            "(split or adjudication) instead of another round"
+        )
         return 0
 
     # Admit transport, privacy and the complete evidence request before fetching
@@ -514,6 +557,34 @@ def review_main(
             f"{getattr(overlap_hit, 'existing_path', '?')}"
         )
 
+    # Owner decisions the PR implements, read from tasks/<id>.md at Bob's
+    # master (tests/reviewer-sees-decided-policy, Erik 2026-11-25). The PR body
+    # is untrusted, so a quoted decision counts for nothing; this block is
+    # trusted and goes into the same slot as the overlap note, which every
+    # engine below (agent, sharded, single-pass, shadow, subscription) already
+    # forwards to the prompt.
+    decision_context = _io.build_decision_context(
+        pr_body=str(pr.get("body") or ""),
+        pr_author=str((pr.get("author") or {}).get("login") or ""),
+        diff=reviewable_diff,
+    )
+    if decision_context.text:
+        print(
+            "decision context: "
+            f"{len(decision_context.text)} chars from "
+            f"{', '.join(decision_context.task_files) or 'none'}"
+            f"{' + erik-decision-patterns §0' if decision_context.policy_included else ''}"
+        )
+        if not args.dry_run:
+            _io.record_decision_context(
+                args.repo, args.number, pr.get("headRefOid"), decision_context
+            )
+        overlap_note = "\n\n".join(
+            part for part in (overlap_note, decision_context.text) if part
+        )
+    elif decision_context.reason:
+        print(f"decision context: none ({decision_context.reason})")
+
     agent_checkout_lock = None
     started = datetime.now(UTC)
     # `usage` doubles as the metadata channel from the llm engine (it carries
@@ -543,40 +614,60 @@ def review_main(
             }
             sibling_note = _io.build_cross_repo_sibling_note(args.repo)
             trusted_notes = "\n\n".join(n for n in (sibling_note, overlap_note) if n)
-            if shard_plan is not None:
-                findings, usage = _io.run_sharded_agent(
+            agent_started = time.monotonic()
+            try:
+                if shard_plan is not None:
+                    findings, usage = _io.run_sharded_agent(
+                        args,
+                        pr,
+                        shard_plan,
+                        model=model,
+                        checkout=review_checkout,
+                        trusted_notes=trusted_notes,
+                        fully_preloaded=fully_preloaded,
+                    )
+                else:
+                    agent_ctx = _io.build_agent_context(
+                        args.repo, reviewable_diff, review_checkout
+                    )
+                    if trusted_notes:
+                        agent_ctx = agent_ctx + "\n\n" + trusted_notes
+                    findings = _io.run_agent_engine(
+                        args.repo,
+                        args.number,
+                        full_head_sha,
+                        model,
+                        _io._stage_timeout(args, args.timeout, "agent review"),
+                        agent_ctx,
+                        max_turns=args.max_turns,
+                        checkout_prepared=True,
+                        checkout=review_checkout,
+                        dry_run=args.dry_run,
+                    )
+            except _io.ReviewError as exc:
+                _io.log_agent_run(
                     args,
-                    pr,
-                    shard_plan,
-                    model=model,
-                    checkout=review_checkout,
-                    trusted_notes=trusted_notes,
-                    fully_preloaded=fully_preloaded,
-                )
-            else:
-                agent_ctx = _io.build_agent_context(
-                    args.repo, reviewable_diff, review_checkout
-                )
-                if trusted_notes:
-                    agent_ctx = agent_ctx + "\n\n" + trusted_notes
-                findings = _io.run_agent_engine(
-                    args.repo,
-                    args.number,
                     full_head_sha,
                     model,
-                    _io._stage_timeout(args, args.timeout, "agent review"),
-                    agent_ctx,
-                    max_turns=args.max_turns,
-                    checkout_prepared=True,
-                    checkout=review_checkout,
-                    dry_run=args.dry_run,
+                    [],
+                    time.monotonic() - agent_started,
+                    error=str(exc),
                 )
+                raise
+            _io.log_agent_run(
+                args,
+                full_head_sha,
+                model,
+                findings,
+                time.monotonic() - agent_started,
+            )
         else:
             key = _io.review_key() or ""
             if not key and args.engine == "llm":
                 print("error: OPENROUTER_API_KEY_REVIEW not found", file=sys.stderr)
                 return 2
             if shard_plan is not None:
+                shards_started = time.monotonic()
                 findings, usage, contents, fully_preloaded, preload_coverage = (
                     _io.run_sharded_llm(
                         args,
@@ -588,6 +679,19 @@ def review_main(
                         base_note=overlap_note,
                     )
                 )
+                # Per-shard llm calls skip the run ledger (they carry a label),
+                # so the merged review is recorded here, before publication,
+                # like an unsharded one. Subscription shards log per call.
+                if args.engine == "llm" and not args.dry_run:
+                    _io.WRITER_HOST.log_run(
+                        repo=args.repo,
+                        number=args.number,
+                        sha=str(pr.get("headRefOid") or ""),
+                        model=model,
+                        usage=usage,
+                        wall_s=time.monotonic() - shards_started,
+                        findings=findings,
+                    )
             else:
                 # Preload the full post-change files. Context is 1M tokens and
                 # input is ~$0.09/M, so buying accuracy and line-number
@@ -1098,6 +1202,23 @@ def review_main(
             f"routed {len(summary_only_findings)} P2 advisory finding(s) "
             "to summary-only evidence"
         )
+    findings, test_round_capped = _io.demote_test_findings_after_round_one(
+        findings, history, head_sha
+    )
+    if test_round_capped:
+        summary_only_findings = [*summary_only_findings, *test_round_capped]
+        print(
+            f"routed {len(test_round_capped)} test-file finding(s) to advisory "
+            f"({_io.TEST_FINDING_ROUND_CAP_REASON}, ErikBjare/bob#1625)"
+        )
+    # Deterministic shape scan (tasks/prune-what-you-write.md): unscored
+    # summary advisories for oversized-file growth and untyped new public defs.
+    shape_findings = _io.collect_shape_findings(
+        reviewable_diff, contents, fully_preloaded
+    )
+    if shape_findings:
+        summary_only_findings = [*summary_only_findings, *shape_findings]
+        print(f"shape: {len(shape_findings)} advisory finding(s)")
 
     # Same discipline as the misquote guard, applied to the change description:
     # a row for a file that is not in this diff is the model describing
@@ -1289,14 +1410,16 @@ def review_main(
         advisory_findings=summary_only_findings,
         sharding=usage.get("sharded"),
     )
-    if args.outage_single_pass:
-        body += (
-            "\n\n> **Outage coverage: 1-pass, not merge evidence.** "
-            "Subscription review supplied findings while full consensus capacity "
-            "was unavailable. The consensus merge gate remains unsatisfied.\n"
-        )
     if (usage.get("verifier") or {}).get("unavailable_reason"):
         body += "\n\n> The optional OpenRouter verifier was unavailable. Findings retain their original severity.\n"
+    if test_round_capped:
+        body += (
+            f"\n\n> {len(test_round_capped)} finding(s) on test files are advisory: "
+            "after the first review round, test-file findings no longer block "
+            "(ErikBjare/bob#1625). They are listed under advisory findings. Any "
+            "earlier thread for them is resolved as advisory, not as fixed; "
+            "reopen it to restore the hold.\n"
+        )
     # Same call render() makes, so the number in the marker and the number a
     # human reads can never disagree. `None` (submodule pointer bump) is
     # serialised as JSON `null`: the key is always present, and consumers must

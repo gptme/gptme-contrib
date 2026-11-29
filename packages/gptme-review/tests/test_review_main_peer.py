@@ -224,8 +224,13 @@ def test_host_namespace_wins_over_peer_defaults(capsys):
     assert "host route refused" in capsys.readouterr().err
 
 
-def test_cli_maps_reviewerror_to_exit_2(monkeypatch, capsys, tmp_path):
-    """An unreadable-comments ReviewError is a refusal (exit 2), not a traceback."""
+def test_cli_defers_on_unreadable_marker_comment(monkeypatch, capsys, tmp_path):
+    """An unreadable-comments ReviewError defers (spends nothing), not exit 2.
+
+    A refused read would look like "never reviewed" and spend a review on a PR
+    that may already be reviewed at head. The pipeline defers instead of
+    publishing (matching Bob's host, bob#1816).
+    """
     monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
     base = _peer_io([])
 
@@ -237,7 +242,7 @@ def test_cli_maps_reviewerror_to_exit_2(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv(review_cli.LOGIN_ENV, "alice-agent")
     monkeypatch.setenv(review_cli.NAMESPACE_ENV, "alice-ai-review")
     rc = review_cli.main(["alice/repo", "7"])
-    assert rc == 2
+    assert rc == 75
     assert "cannot read comments" in capsys.readouterr().err
 
 
@@ -310,3 +315,121 @@ def test_cli_rejects_a_malformed_identity(monkeypatch, capsys):
     monkeypatch.setenv(review_cli.NAMESPACE_ENV, "Not A Slug")
     assert review_cli.main(["alice/repo", "7"]) == 2
     assert "marker_prefix" in capsys.readouterr().err
+
+
+def _e2e_io(calls, *, findings, usage=None, raise_error=None):
+    """A peer io driving review_main from the model call through to publish."""
+    io = _peer_io(calls)
+
+    def gh_json(cmd, *a, **kw):
+        calls.append(("gh_json", tuple(cmd)))
+        if cmd[:2] == ["pr", "view"]:
+            return {
+                "headRefOid": "a" * 40,
+                "state": "OPEN",
+                "title": "fix: return 2",
+                "body": "",
+                "author": {"login": "alice-agent"},
+            }
+        if cmd[:1] == ["api"] and cmd[1].endswith("/comments"):
+            # Marker read (gh api --paginate --slurp): no existing comments.
+            return []
+        return None
+
+    def run(cmd, **kw):
+        calls.append(("run", tuple(cmd)))
+        if cmd[:3] == ["gh", "pr", "diff"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=DIFF, stderr="")
+        # Publish mutations: the provisional marker POST returns an id, the
+        # rest succeed silently.
+        if cmd[:3] == ["gh", "api", "repos/alice/repo/issues/7/comments"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="123\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    io.gh_json = gh_json
+    io.run = run
+    io.gh_paginated_list = lambda cmd, *a, **kw: []
+
+    def llm_review_call(*a, **kw):
+        if raise_error is not None:
+            raise raise_error
+        return findings, usage or {"passes": 1, "min_agreement": 1}
+
+    io.llm_review_call = llm_review_call
+    io.preload_files = lambda args, pr, ranked: (
+        {"app.py": "def f():\n    return 2\n# done\n"},
+        {"app.py"},
+        {"files_in_diff": 1, "files_preloaded": 1, "files_truncated": 0},
+    )
+    io.fetch_submodule_context = lambda *a, **kw: ""
+    io.maybe_start_shadow = lambda *a, **kw: None
+    io.fetch_review_threads = lambda *a, **kw: []
+    io.fetch_review_comments = lambda *a, **kw: []
+    io.WRITER_HOST = SimpleNamespace(
+        overlap=lambda diff, repo: None,
+        overlap_note=lambda hit: "",
+        overlap_finding=lambda hit: None,
+        verify=lambda *a, **kw: ([], [], {}),
+        log_run=lambda **kw: None,
+        start_shadow=lambda *a, **kw: None,
+        route_override=lambda args: None,
+        extra_static_checks=lambda diff, touched: [],
+        append_advisories=lambda *a, **kw: None,
+    )
+    return io
+
+
+def test_e2e_model_to_publish_writes_the_score_and_marker(
+    monkeypatch, capsys, tmp_path
+):
+    """One finding from the model reaches the published marker with its score.
+
+    Guards the gap Erik flagged (contrib#2344): the model-failure path could
+    change to return 0 and every unit test still passed because nothing ran
+    llm -> publish end to end.
+    """
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    findings = [
+        {
+            "file": "app.py",
+            "line": 3,
+            "severity": "P1",
+            "body": "returns the wrong value",
+        }
+    ]
+    io = _e2e_io(calls, findings=findings)
+    w = writer.bind_io(io)
+    rc = w.review_main(["alice/repo", "7"])
+    assert rc == 0, capsys.readouterr().out
+
+    marker_bodies = [
+        arg
+        for c in calls
+        if c[0] == "run"
+        for arg in c[1]
+        if isinstance(arg, str) and "alice-ai-review {" in arg
+    ]
+    assert marker_bodies, "no verdict marker was published"
+    final = marker_bodies[-1]
+    state = w.marker_state(final)
+    assert isinstance(state.get("score"), int)
+    assert state["score"] <= 3  # a P1 finding is not a clean pass
+
+
+def test_e2e_model_failure_publishes_nothing(monkeypatch, capsys, tmp_path):
+    """A ReviewError from the model path exits non-zero and posts no verdict."""
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    io = _e2e_io(calls, findings=[], raise_error=ReviewError("model exploded"))
+    w = writer.bind_io(io)
+    rc = w.review_main(["alice/repo", "7"])
+    assert rc != 0, capsys.readouterr().out
+    posted_markers = [
+        arg
+        for c in calls
+        if c[0] == "run"
+        for arg in c[1]
+        if isinstance(arg, str) and "alice-ai-review {" in arg
+    ]
+    assert not posted_markers, "a failed review must not publish a verdict marker"

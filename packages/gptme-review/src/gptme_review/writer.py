@@ -46,7 +46,7 @@ from urllib.parse import quote
 
 from bobutils.shell import gh_json, gh_paginated_list
 
-from gptme_review import lifecycle
+from gptme_review import lifecycle, peer_hooks
 from gptme_review import routing as _routing
 from gptme_review.core import (
     CONSENSUS_MIN_AGREEMENT,
@@ -230,6 +230,21 @@ def default_io(
         CHECKOUT_ROOT=Path(
             os.environ.get("GPTME_REVIEW_CHECKOUT_ROOT", "/tmp/worktrees")
         ),
+        # Host-specific hooks review_main calls; a peer host gets neutral
+        # no-ops (Bob's host overrides every one).
+        REVIEW_ROUND_CAP=peer_hooks.REVIEW_ROUND_CAP,
+        ROUND_CAP_REASON=peer_hooks.ROUND_CAP_REASON,
+        TEST_FINDING_ROUND_CAP_REASON=peer_hooks.TEST_FINDING_ROUND_CAP_REASON,
+        blocking_round_streak=peer_hooks.blocking_round_streak,
+        explicit_review_pending=peer_hooks.explicit_review_pending,
+        record_round_cap=peer_hooks.record_round_cap,
+        build_decision_context=peer_hooks.build_decision_context,
+        record_decision_context=peer_hooks.record_decision_context,
+        demote_test_findings_after_round_one=(
+            peer_hooks.demote_test_findings_after_round_one
+        ),
+        collect_shape_findings=peer_hooks.collect_shape_findings,
+        log_agent_run=peer_hooks.log_agent_run,
     )
 
 
