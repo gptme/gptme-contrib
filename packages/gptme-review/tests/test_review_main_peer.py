@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 from types import SimpleNamespace
 
@@ -151,10 +152,29 @@ def test_peer_agent_engine_fails_closed_without_posting(capsys):
     assert writes == []
 
 
+def test_peer_agent_engine_refuses_before_any_checkout(capsys):
+    """An explicit --model must not let the peer reach prepare_agent_checkout."""
+    calls: list = []
+    io = _peer_io(calls)
+
+    def prepare(*a, **kw):  # pragma: no cover - must never run
+        raise AssertionError("peer must not prepare an agent checkout")
+
+    io.prepare_agent_checkout = prepare
+    rc = writer.bind_io(io).review_main(
+        ["alice/repo", "7", "--engine", "agent", "--model", "x/y"]
+    )
+    assert rc == 2
+    assert "host that implements it" in capsys.readouterr().err
+    assert not any(c[0] == "run" and c[1][:2] == ("gh", "repo") for c in calls)
+
+
 def test_peer_defaults_refuse_instead_of_guessing():
     with pytest.raises(ReviewError):
         writer.pick_model(None, "agent")
-    assert writer.pick_model("x/y", "agent") == ("x/y", "explicit --model")
+    with pytest.raises(ReviewError):
+        writer.pick_model("x/y", "agent")
+    assert writer.pick_model("x/y", "llm") == ("x/y", "explicit --model")
     assert writer.pick_model(None, "llm")[0] == writer.DEFAULT_MODEL
     assert writer.shard_review_key_remaining() is None
     writer.maybe_start_shadow(1, a=2)  # no-op without a host hook
@@ -219,6 +239,24 @@ def test_cli_maps_reviewerror_to_exit_2(monkeypatch, capsys, tmp_path):
     rc = review_cli.main(["alice/repo", "7"])
     assert rc == 2
     assert "cannot read comments" in capsys.readouterr().err
+
+
+def test_cli_records_a_planned_deferral_as_completed(monkeypatch, tmp_path):
+    """EXIT_DEFERRED spends nothing; the lifecycle ledger must not log a failure."""
+    ledger = tmp_path / "lifecycle.jsonl"
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(ledger))
+    monkeypatch.setenv(review_cli.LOGIN_ENV, "alice-agent")
+    monkeypatch.setenv(review_cli.NAMESPACE_ENV, "alice-ai-review")
+    bound = SimpleNamespace(review_main=lambda argv, description=None: 75)
+    monkeypatch.setattr(writer, "bind_io", lambda io: bound)
+    monkeypatch.setattr(
+        writer, "default_io", lambda identity, host=None: SimpleNamespace()
+    )
+    assert review_cli.main(["alice/repo", "7"]) == 75
+    rows = [json.loads(line) for line in ledger.read_text().splitlines() if line]
+    terminal = [r for r in rows if r.get("event") == "terminal"]
+    assert terminal and terminal[-1]["status"] == "completed"
+    assert terminal[-1]["exit_code"] == 75
 
 
 def test_cli_requires_an_explicit_identity(monkeypatch, capsys):

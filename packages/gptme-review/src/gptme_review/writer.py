@@ -4639,10 +4639,14 @@ routing = _PeerRouting()
 
 
 def pick_model(override: str | None, engine: str) -> tuple[str, str]:
-    if override:
-        return override, "explicit --model"
+    # Refuse the agent engine before the override check: the peer has no
+    # ``prepare_agent_checkout``/``run_agent_engine``, so an explicit ``--model``
+    # must not let ``review_main`` reach the clone-and-lock branch only to fail
+    # there with exit 1 after a full checkout.
     if engine == "agent":
         raise ReviewError("--engine agent needs a host that implements it")
+    if override:
+        return override, "explicit --model"
     return DEFAULT_MODEL, "package default model"
 
 

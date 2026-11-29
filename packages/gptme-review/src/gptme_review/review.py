@@ -17,6 +17,7 @@ from collections.abc import Sequence
 
 from gptme_review import lifecycle, writer
 from gptme_review.core import ReviewError
+from gptme_review.shard import EXIT_DEFERRED
 from gptme_review.sweep import sweep_identity
 
 LOGIN_ENV = "AI_REVIEW_REVIEWER_LOGIN"
@@ -50,7 +51,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             run.finish("failed", exit_code=2)
             return 2
-        run.finish("completed" if result == 0 else "failed", exit_code=result)
+        # A planned deferral (shard-wave or REVIEW-key budget) spends nothing and
+        # is not a failure; recording it as "failed" would skew the lifecycle
+        # failure-rate accounting. Exit 1 paths already set their own outcome
+        # (``set_outcome("timed_out"/"failed")``), which ``finish`` preserves.
+        deferred = result == EXIT_DEFERRED
+        run.finish(
+            "completed" if result == 0 or deferred else "failed", exit_code=result
+        )
         return result
 
 
