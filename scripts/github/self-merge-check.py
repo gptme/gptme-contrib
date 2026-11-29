@@ -3223,6 +3223,7 @@ _CONTRIB_COLLISION_BASENAME_DENYLIST = frozenset(
         "models.py",
         "exceptions.py",
         "settings.py",
+        "review.py",
     }
 )
 
