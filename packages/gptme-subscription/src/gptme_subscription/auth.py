@@ -208,7 +208,10 @@ def _persist_probe_refresh(
     ``expected_account`` is the slot's ``accountUuid`` read before the probe.
     When the slot names an account, a file that names a different account (or
     none) is never written: one slot must not end up holding another
-    account's tokens. That case also returns an error.
+    account's tokens. That case also returns an error — but only when the
+    slot itself is unchanged. A mid-probe re-auth to a different account
+    changes the slot bytes first; classify that as slot-changed (untested)
+    rather than as a credential failure.
 
     ``original`` is the slot's content before the probe. A slot changed since
     then (e.g. re-authenticated by the operator, whether or not it names an
@@ -224,6 +227,13 @@ def _persist_probe_refresh(
         return _slot_change_error(slot, original)
     if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
         return _slot_change_error(slot, original)
+    # Slot-change first: a re-auth to another account rewrites the slot, then
+    # the still-symlinked live read picks up that account. That is untested,
+    # not a dead credential. The different-account return is only for a live
+    # refresh that names another account while the slot is unchanged.
+    change_error = _slot_change_error(slot, original)
+    if change_error is not None:
+        return change_error
     if expected_account is not None and (oauth.get("accountUuid") != expected_account):
         # Not a successful probe of this slot: the usage read belongs to other
         # credentials, and the slot's refresh token may now be consumed.

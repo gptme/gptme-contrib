@@ -182,6 +182,45 @@ def test_probe_refresh_does_not_overwrite_slot_reauthenticated_mid_probe(
     assert oauth["refreshToken"] == "b-refresh"
 
 
+def test_probe_reauth_to_different_account_is_untested_not_dead(
+    tmp_path: Path,
+) -> None:
+    # Re-auth the slot to another account *before* the probe refresh reads
+    # live. live is still a symlink, so the refresh file also names
+    # account-b. Slot-change must win over the different-account check:
+    # this probe did not test the credentials the slot holds now.
+    slot = tmp_path / ".credentials.json.alice"
+    _write_account_slot(slot, "account-a")
+    script = tmp_path / "usage.py"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+slot = Path({str(slot)!r})
+fresh = json.loads(slot.read_text())
+fresh["claudeAiOauth"].update(accountUuid="account-b", refreshToken="b-refresh")
+slot.unlink()
+slot.write_text(json.dumps(fresh))
+live = Path.home() / ".claude" / ".credentials.json"
+data = json.loads(live.read_text())
+data["claudeAiOauth"].update(accessToken="new-access", refreshToken="new-refresh",
+                             expiresAt=99999999999999)
+tmp = live.with_name(".credentials.json.tmp")
+tmp.write_text(json.dumps(data))
+os.replace(tmp, live)
+print(json.dumps({{"seven_day": {{"utilization": 0.1}}}}))
+"""
+    )
+    script.chmod(0o755)
+
+    _, ok, message = probe_credential(slot, "alice", usage_script=script)
+    assert ok is False
+    assert message == "slot changed during probe; re-run"
+    oauth = json.loads(slot.read_text())["claudeAiOauth"]
+    assert oauth["accountUuid"] == "account-b"
+    assert oauth["refreshToken"] == "b-refresh"
+
+
 def test_probe_refresh_does_not_overwrite_legacy_slot_reauthenticated_mid_probe(
     tmp_path: Path,
 ) -> None:
