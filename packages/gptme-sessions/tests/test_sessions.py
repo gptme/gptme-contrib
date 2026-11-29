@@ -485,6 +485,34 @@ def test_run_analytics_noop_by_dispatch_source(tmp_path: Path):
     assert "NOOP rate by dispatch source:" in out
 
 
+def test_run_analytics_noop_by_launch_binding(tmp_path: Path):
+    """NOOP share is split by whether the launch carried a bound work item."""
+    import io
+
+    store = SessionStore(sessions_dir=tmp_path)
+    for bound_item, outcome in [
+        ("task:abc", "productive"),
+        ("task:def", "noop"),
+        ("msg:2026", "productive"),
+        (None, "noop"),
+        (None, "noop"),
+    ]:
+        cause = {"kind": "fanout", "bound_item": bound_item}
+        store.append(SessionRecord(outcome=outcome, dispatch_cause=cause))
+    store.append(SessionRecord(outcome="noop"))  # no dispatch cause at all
+
+    analytics = compute_run_analytics(store.load_all())
+    by_bound = analytics["noop_by_bound"]
+    assert by_bound["bound"] == {"total": 3, "noop": 1, "rate": 1 / 3}
+    assert by_bound["unbound"] == {"total": 3, "noop": 3, "rate": 1.0}
+
+    buf = io.StringIO()
+    format_run_analytics(analytics, buf)
+    out = buf.getvalue()
+    assert "NOOP rate by launch binding:" in out
+    assert f"{'bound':15s}  {1:3d}/{3:3d}  ({1 / 3:.0%})" in out
+
+
 def test_format_run_analytics_empty():
     """format_run_analytics handles empty data gracefully."""
     import io

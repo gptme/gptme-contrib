@@ -995,6 +995,18 @@ def compute_run_analytics(records: list[SessionRecord]) -> dict:
         entry["total"] += 1
         if r.outcome == "noop":
             entry["noop"] += 1
+    # NOOP rate by launch binding: a session launched against a named work item
+    # (dispatch_cause.bound_item, e.g. task:/msg:/explore:) versus one launched
+    # with none. The bound/unbound split separates "the noop-producing lane
+    # stopped launching" from "the gate improved the launched sessions".
+    noop_by_bound: dict[str, dict[str, int]] = {}
+    for r in records:
+        cause = r.dispatch_cause or {}
+        bound = "bound" if cause.get("bound_item") else "unbound"
+        entry = noop_by_bound.setdefault(bound, {"total": 0, "noop": 0})
+        entry["total"] += 1
+        if r.outcome == "noop":
+            entry["noop"] += 1
     noop_total = sum(1 for r in records if r.outcome == "noop")
 
     # Short run breakdown (<2min with duration data)
@@ -1039,9 +1051,16 @@ def compute_run_analytics(records: list[SessionRecord]) -> dict:
         "noop_by_dispatch_source": {
             src: {
                 **v,
-                "rate": v["noop"] / v["total"],
+                "rate": v["noop"] / v["total"] if v["total"] > 0 else 0,
             }
             for src, v in sorted(noop_by_source.items())
+        },
+        "noop_by_bound": {
+            bound: {
+                **v,
+                "rate": v["noop"] / v["total"] if v["total"] > 0 else 0,
+            }
+            for bound, v in sorted(noop_by_bound.items())
         },
         "short_runs": short_runs,
         "daily_counts": dict(sorted(daily_counts.items())),
@@ -1092,6 +1111,13 @@ def format_run_analytics(analytics: dict, out: TextIO = sys.stdout) -> None:
         out.write("NOOP rate by dispatch source:\n")
         for src, v in by_source.items():
             out.write(f"  {src:15s}  {v['noop']:3d}/{v['total']:3d}  ({v['rate']:.0%})\n")
+        out.write("\n")
+
+    by_bound = analytics.get("noop_by_bound", {})
+    if by_bound:
+        out.write("NOOP rate by launch binding:\n")
+        for bound, v in by_bound.items():
+            out.write(f"  {bound:15s}  {v['noop']:3d}/{v['total']:3d}  ({v['rate']:.0%})\n")
         out.write("\n")
 
     # Short runs
