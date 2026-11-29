@@ -306,16 +306,42 @@ def is_subscription_blocked(
 
     reasons: list[str] = []
 
-    # Opus blocked: both overall windows high
-    if weekly >= weekly_exhausted and five_hour >= five_hour_exhausted:
+    # Opus blocked: both overall windows high. None utilization is unknown,
+    # not exhausted — an unobserved reset must not read as blocked or healthy.
+    if (
+        isinstance(weekly, int | float)
+        and isinstance(five_hour, int | float)
+        and weekly >= weekly_exhausted
+        and five_hour >= five_hour_exhausted
+    ):
         reasons.append(f"Opus exhausted ({weekly:.0%}w/{five_hour:.0%}5h)")
 
     # Sonnet blocked: independent weekly limit (different reset schedule!)
-    if has_sonnet_data and sonnet_weekly >= sonnet_weekly_exhausted:
+    if (
+        has_sonnet_data
+        and isinstance(sonnet_weekly, int | float)
+        and sonnet_weekly >= sonnet_weekly_exhausted
+    ):
         reasons.append(f"Sonnet exhausted ({sonnet_weekly:.0%})")
-    elif not has_sonnet_data and weekly >= weekly_exhausted:
+    elif (
+        not has_sonnet_data
+        and isinstance(weekly, int | float)
+        and weekly >= weekly_exhausted
+    ):
         # Can't confirm Sonnet is OK — be conservative when overall is already high
         reasons.append("Sonnet data missing, weekly high — assuming Sonnet exhausted")
 
-    blocked = len(reasons) > 0
-    return blocked, "; ".join(reasons) if reasons else "all limits healthy"
+    if reasons:
+        return True, "; ".join(reasons)
+    unknown = [
+        label
+        for label, value in (
+            ("weekly", weekly),
+            ("5h", five_hour),
+            ("Sonnet weekly", sonnet_weekly),
+        )
+        if value is None
+    ]
+    if unknown:
+        return False, f"{', '.join(unknown)} unknown — no verified headroom"
+    return False, "all limits healthy"
