@@ -70,6 +70,9 @@ jobs:
           fi
 
           # Pushes and PRs made with GITHUB_TOKEN do not trigger workflows, but
-          # workflow_dispatch does. Run the package tests (including install-size)
-          # on the branch so they report on the PR's head commit.
-          gh workflow run test-packages.yml --ref "$BRANCH"
+          # workflow_dispatch does. Run every workflow behind a required check
+          # (and install-size) on the branch so they report on the PR's head
+          # commit; a missing one leaves the PR unmergeable.
+          for workflow in pre-commit test-packages test-plugins test-integration; do
+            gh workflow run "$workflow.yml" --ref "$BRANCH"
+          done

@@ -8,6 +8,8 @@ on:
   # Merge queue: test the queued merge commit before it lands on master.
   merge_group:
     types: [checks_requested]
+  # lock-refresh.yml dispatches this so its PR gets the required check.
+  workflow_dispatch:
 
 # Cancel a PR's older runs when it gets a new push (they're superseded).
 # Pushes to a branch share one group without cancel-in-progress: a running
