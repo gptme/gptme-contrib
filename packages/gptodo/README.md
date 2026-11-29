@@ -368,7 +368,8 @@ the same probe as the gate checker. In order:
 
 1. `pr`, `issue` and `time` gates use the derived probe.
 2. `task` gates wait for every effective dependency (nonempty `requires`,
-   otherwise `depends`) to be `done` or `cancelled`.
+   otherwise `depends`) to be `done` or `cancelled`. A dependency written as a
+   GitHub or Linear URL resolves when that issue is closed.
 3. `event` gates (or a task with no gate) run the authored `probe:` command.
 4. Otherwise, structured `waiting_for` conditions are checked.
 
@@ -379,7 +380,9 @@ timeout, and 2 when the task has no checkable condition. It runs one probe per
 interval, never stacking them, so a shared GitHub token is not hammered. A
 single probe that itself takes longer than `--interval` (a `gh` call against an
 unreachable API can spend up to 60 s) is not interrupted, so `--interval` is a
-lower bound on the spacing, not a hard cap. With `--follow` it instead prints
+lower bound on the spacing, not a hard cap. The same applies to `--timeout`: it
+is checked between probes, so a probe already in flight can overrun it by up to
+that probe's own 60 s limit. With `--follow` it instead prints
 each state change and keeps watching until the timeout, still exiting 0 if the
 probe resolved at any point; `--once` remains accepted as a deprecated alias
 for the default behaviour.

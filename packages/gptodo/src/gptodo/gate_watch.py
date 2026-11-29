@@ -9,7 +9,8 @@ Probe sources, first match wins:
 
 * ``gate.kind`` ``pr`` / ``issue`` / ``time``: :func:`gptodo.gate.derived_probe`
 * ``gate.kind: task``: every effective dependency (nonempty ``requires``,
-  otherwise ``depends``) and ``gate.ref``, if it names a task, is terminal
+  otherwise ``depends``) and ``gate.ref``, if it names a task, is terminal;
+  a URL dependency resolves when its issue is closed
 * ``gate.kind: event``, or no gate: the authored ``probe:`` shell command
 * structured ``waiting_for`` conditions: :func:`gptodo.waiting.check_condition`
 
@@ -28,6 +29,7 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import GateKind, derived_probe, parse_gate
+from gptodo.utils import fetch_url_state
 from gptodo.waiting import WaitType, check_condition, parse_waiting_for
 
 TERMINAL_STATES = frozenset({"done", "cancelled"})
@@ -98,6 +100,30 @@ def _tasks_terminal(tasks_dir: Path, task_ids: list[str]) -> CheckResult:
     if pending:
         return False, "waiting on task(s): " + ", ".join(pending)
     return True, "task(s) terminal: " + ", ".join(task_ids)
+
+
+def _is_url_dep(dep: str) -> bool:
+    return dep.startswith(("http://", "https://"))
+
+
+def _urls_closed(urls: list[str]) -> CheckResult:
+    """Resolve URL dependencies the way ``ready`` does: a closed issue resolves.
+
+    An unreachable API (``fetch_url_state`` returns ``None``) reads as still
+    waiting, matching the module's fail-safe rule.
+    """
+    pending = []
+    for url in urls:
+        try:
+            info = fetch_url_state(url)
+        except Exception:
+            info = None
+        state = info.get("state") if isinstance(info, dict) else None
+        if state != "CLOSED":
+            pending.append(f"{url}={state or 'unknown'}")
+    if pending:
+        return False, "waiting on URL(s): " + ", ".join(pending)
+    return True, "URL(s) closed: " + ", ".join(urls)
 
 
 def _depends(metadata: dict[str, Any]) -> list[str]:
@@ -182,13 +208,30 @@ def resolve_watch(task_path: Path, tasks_dir: Path) -> Watch | None:
                 )
         if gate.kind is GateKind.TASK:
             deps = _depends(metadata)
-            if gate.ref and find_task_file(tasks_dir, gate.ref) and gate.ref not in deps:
+            if (
+                gate.ref
+                and not _is_url_dep(gate.ref)
+                and find_task_file(tasks_dir, gate.ref)
+                and gate.ref not in deps
+            ):
                 deps.append(gate.ref)
-            if deps:
-                return Watch(
-                    source="gate:task " + ", ".join(deps),
-                    check=lambda: _tasks_terminal(tasks_dir, deps),
-                )
+            # ``requires`` may name GitHub/Linear URLs (``ready`` resolves those
+            # from the issue cache); treating them as task ids would look for
+            # ``tasks/42.md`` and never resolve.
+            task_deps = [d for d in deps if not _is_url_dep(d)]
+            url_deps = [d for d in deps if _is_url_dep(d)]
+            if task_deps or url_deps:
+
+                def check() -> CheckResult:
+                    if task_deps:
+                        ok, detail = _tasks_terminal(tasks_dir, task_deps)
+                        if not ok:
+                            return False, detail
+                    if url_deps:
+                        return _urls_closed(url_deps)
+                    return True, "task(s) terminal: " + ", ".join(task_deps)
+
+                return Watch(source="gate:task " + ", ".join(deps), check=check)
 
     if probe is not None:
         return Watch(

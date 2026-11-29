@@ -73,6 +73,39 @@ def test_task_gate_with_missing_dep_file_stays_waiting(tmp_path: Path) -> None:
     assert resolved is False and "a=missing" in detail
 
 
+def test_task_gate_resolves_a_url_dependency_from_issue_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A URL in ``requires`` resolves on the issue state, not as ``tasks/42.md``."""
+    tasks = tmp_path / "tasks"
+    _write_task(tasks, "a", state="done")
+    url = "https://github.com/owner/repo/issues/42"
+    path = _write_task(tasks, "t", gate={"kind": "task", "ref": "a"}, requires=["a", url])
+
+    monkeypatch.setattr("gptodo.gate_watch.fetch_url_state", lambda _url: {"state": "OPEN"})
+    watch = resolve_watch(path, tasks)
+    assert watch is not None and watch.source.startswith("gate:task")
+    resolved, detail = watch.check()
+    assert resolved is False and "issues/42=OPEN" in detail
+
+    monkeypatch.setattr("gptodo.gate_watch.fetch_url_state", lambda _url: {"state": "CLOSED"})
+    resolved, detail = watch.check()
+    assert resolved is True and "issues/42" in detail
+
+
+def test_url_dependency_unreachable_stays_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks = tmp_path / "tasks"
+    url = "https://github.com/owner/repo/issues/42"
+    path = _write_task(tasks, "t", gate={"kind": "task", "ref": url}, requires=[url])
+    monkeypatch.setattr("gptodo.gate_watch.fetch_url_state", lambda _url: None)
+    watch = resolve_watch(path, tasks)
+    assert watch is not None and watch.source.startswith("gate:task")
+    resolved, detail = watch.check()
+    assert resolved is False and "unknown" in detail
+
+
 def test_event_gate_runs_authored_probe(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     path = _write_task(tasks, "t", gate={"kind": "event"}, probe="true")
