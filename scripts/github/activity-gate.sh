@@ -122,6 +122,10 @@ set -euo pipefail
 # the end, so this marker cannot be anchored to the first line.
 AI_REVIEW_MARKER_RE='^<!-- bob-ai-review(-finding| \{.*\}) -->$'
 
+# Head-scoped marker PM writes when a path-policy head is classified
+# `human_merge_required`. Defined once so the grep/jq matchers cannot drift.
+PM_HUMAN_MERGE_MARKER="${PM_HUMAN_MERGE_MARKER:-bob-pm-human-merge-required}"
+
 # --- Parse args ---
 AUTHOR=""
 ORG=""
@@ -2054,10 +2058,10 @@ has_maintainer_waiting_comment() {
     # for an older head must not suppress the updated head — new commits mean
     # the handoff no longer describes what the maintainer would be merging.
     # Matching mirrors pm_dispatch_recovery._sha_matches_head (prefix, min 7).
-    if printf '%s' "$lower" | grep -q 'bob-pm-human-merge-required'; then
+    if printf '%s' "$lower" | grep -q -- "$PM_HUMAN_MERGE_MARKER"; then
         local marker_sha head_sha
         marker_sha=$(printf '%s' "$lower" \
-            | grep -oE 'bob-pm-human-merge-required head=[0-9a-f]+' \
+            | grep -oE -- "$PM_HUMAN_MERGE_MARKER head=[0-9a-f]+" \
             | tail -1 | cut -d= -f2)
         head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) \
             || return 1
@@ -2107,7 +2111,7 @@ latest_comment_is_bot_waiting() {
     # A here-string avoids grep -q closing a pipe early under pipefail when
     # the paginated comment history exceeds the pipe buffer.
     local head_sha=""
-    if grep -qi 'bob-pm-human-merge-required' <<< "$comments_json"; then
+    if grep -qi -- "$PM_HUMAN_MERGE_MARKER" <<< "$comments_json"; then
         head_sha=$(gh api "repos/$repo/pulls/$number" --jq '.head.sha' 2>/dev/null) || return 1
     fi
 
@@ -2120,6 +2124,7 @@ latest_comment_is_bot_waiting() {
     # NOOP dispatch — but say so on stderr.
     local jq_err jq_rc=0
     jq_err=$(jq -en --arg bot "$bot" --arg author "$author" --arg head "$head_sha" \
+        --arg marker "$PM_HUMAN_MERGE_MARKER" \
         --argjson comments "$comments_json" \
         --argjson reviews "$reviews_json" '
         def login: (.user.login // "" | ascii_downcase);
@@ -2134,7 +2139,7 @@ latest_comment_is_bot_waiting() {
                 or contains("ready to merge when convenient")
                 or contains("blocked by missing mergepullrequest permission")
                 or test("ready (to|for) merge @[a-z0-9_-]+")
-                or (test("bob-pm-human-merge-required head=[0-9a-f]{7,}")
+                or (test($marker + " head=[0-9a-f]{7,}")
                     and ((capture("head=(?<h>[0-9a-f]+)").h // "") as $mh
                          | ($mh | length >= 7) and ($head | startswith($mh))))
             ));
