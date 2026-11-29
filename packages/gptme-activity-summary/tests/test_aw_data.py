@@ -402,6 +402,41 @@ def test_fetch_category_usage_inlines_saved_category_rules():
     )
 
 
+def test_fetch_category_usage_keeps_rule_regex_backslashes_single():
+    """A saved regex like ``foo\\.bar`` reaches ``categorize()`` as stored.
+
+    AQL takes string backslashes literally, so the doubled ones ``json.dumps``
+    emits made such a rule match a literal backslash and left its events
+    Uncategorized (reproduced against aw-server v0.14.3).
+    """
+    from unittest.mock import MagicMock, patch
+
+    timeperiod = (
+        datetime(2026, 3, 1, tzinfo=timezone.utc),
+        datetime(2026, 3, 2, tzinfo=timezone.utc),
+    )
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(_client, query, _timeperiod):
+        captured["query"] = query
+        return []
+
+    with (
+        patch(
+            "gptme_activity_summary.aw_data._fetch_category_rules",
+            return_value=[[["Docs"], {"type": "regex", "regex": r"foo\.bar|\bwiki\b"}]],
+        ),
+        patch("gptme_activity_summary.aw_data._run_aw_query", side_effect=fake_run),
+    ):
+        _fetch_category_usage(
+            MagicMock(), "aw-watcher-window_host", "aw-watcher-afk_host", timeperiod
+        )
+
+    query_text = "\n".join(captured["query"])
+    assert r'"regex": "foo\.bar|\bwiki\b"' in query_text
+    assert "\\\\" not in query_text
+
+
 def test_fetch_category_usage_inlines_defaults_when_settings_fail(caplog):
     """A failed settings fetch queries with default rules, not an empty list.
 

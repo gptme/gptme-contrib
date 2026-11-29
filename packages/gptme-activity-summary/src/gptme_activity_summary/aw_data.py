@@ -9,6 +9,7 @@ Default AW server: http://localhost:5600 (configurable via AW_SERVER env var)
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, cast
@@ -368,6 +369,17 @@ def _fetch_browser_domains(
     return domains
 
 
+def _aql_category_rules(rules: list[list[Any]]) -> str:
+    """Render category rules as an AQL literal that ``categorize()`` matches as stored.
+
+    AQL string literals take backslashes as written, so ``json.dumps``'s doubled
+    backslashes would turn a rule regex like ``foo\\.bar`` into one matching a
+    literal backslash, and those events would come back ``Uncategorized``.
+    Collapse them the way aw-client's ``canonicalEvents`` does.
+    """
+    return re.sub(r"\\\\", r"\\", json.dumps(rules))
+
+
 def _fetch_category_usage(
     client: Any, window_bucket: str, afk_bucket: str | None, timeperiod: tuple[datetime, datetime]
 ) -> list[CategoryUsage]:
@@ -384,7 +396,7 @@ def _fetch_category_usage(
     the meaningful_categories filter (top_level != "Uncategorized") is used by the
     display layer to decide whether a category section is worth showing.
     """
-    category_rules = json.dumps(_fetch_category_rules())
+    category_rules = _aql_category_rules(_fetch_category_rules())
     if afk_bucket:
         query = [
             f"afk_events = query_bucket({json.dumps(afk_bucket)});",
