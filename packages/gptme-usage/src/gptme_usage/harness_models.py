@@ -340,10 +340,16 @@ def quota_pool_label(
 
 
 def _cc_family(resolved: str) -> str:
-    """Collapse a resolved Claude Code arm (``opus-5-5``) to its family row."""
+    """Collapse a resolved Claude Code arm (``opus-5-5``) to its family row.
+
+    ``fable`` is its own Claude 5 family, keyed as ``fable-5`` in the price,
+    provider and subscription tables; its arms are ``fable-5-1``/``fable-5-2``.
+    """
     for family in ("opus", "sonnet", "haiku"):
         if resolved == family or resolved.startswith(f"{family}-"):
             return family
+    if resolved == "fable-5" or resolved.startswith("fable-5-"):
+        return "fable-5"
     return resolved
 
 
