@@ -360,6 +360,41 @@ The schema is checked by `gptodo check` and on every write through the shared
 lifecycle. Existing malformed gates do not block unrelated edits, but a write
 cannot introduce a new gate error.
 
+#### Waiting on a gate in-session: `gptodo gate watch`
+
+`gptodo gate watch <task-id> [--timeout 2h] [--interval 60]` blocks until the
+task's wait condition resolves, then prints what resolved and exits 0. It uses
+the same probe as the gate checker. In order:
+
+1. `pr`, `issue` and `time` gates use the derived probe.
+2. `task` gates wait for every effective dependency (nonempty `requires`,
+   otherwise `depends`) to be `done` or `cancelled`. A dependency written as a
+   GitHub or Linear URL resolves when that issue is closed or its PR is merged.
+3. `event` gates (or a task with no gate) run the authored `probe:` command.
+4. Otherwise, structured `waiting_for` conditions are checked.
+
+An unreachable API, a failing or timed-out probe, or a missing dependency
+counts as still waiting, never as resolved. The command exits 0 on the first
+resolution (the point of a background watch is to wake the session), 124 on
+timeout, and 2 when the task has no checkable condition. It runs one probe per
+interval, never stacking them, so a shared GitHub token is not hammered. A
+single probe that itself takes longer than `--interval` (a `gh` call against an
+unreachable API can spend up to 60 s) is not interrupted, so `--interval` is a
+lower bound on the spacing, not a hard cap. The same applies to `--timeout`: it
+is checked between probes, so a probe already in flight can overrun it by up to
+that probe's own 60 s limit. With `--follow` it instead prints
+each state change and keeps watching until the timeout, still exiting 0 if the
+probe resolved at any point; `--once` remains accepted as a deprecated alias
+for the default behaviour.
+
+To wait on a gate in a session, run it as a background task. The harness wakes
+the session when the command exits:
+
+```bash
+# Claude Code: Bash(run_in_background=true); gptme: background shell
+gptodo gate watch my-task --timeout 2h
+```
+
 ## Command reference
 
 Every command has `--help`. The top-level options are `-v/--verbose` and
