@@ -92,6 +92,18 @@ def test_task_gate_resolves_a_url_dependency_from_issue_state(
     resolved, detail = watch.check()
     assert resolved is True and "issues/42" in detail
 
+    # A merged PR reports MERGED, which is resolved too.
+    monkeypatch.setattr("gptodo.gate_watch.fetch_url_state", lambda _url: {"state": "MERGED"})
+    resolved, detail = watch.check()
+    assert resolved is True and "issues/42" in detail
+
+
+def test_task_gate_with_no_effective_dependency_is_uncheckable(tmp_path: Path) -> None:
+    """A task gate whose ref names no task file and declares no deps exits 2."""
+    tasks = tmp_path / "tasks"
+    path = _write_task(tasks, "t", gate={"kind": "task", "ref": "gone"}, requires=[])
+    assert resolve_watch(path, tasks) is None
+
 
 def test_url_dependency_unreachable_stays_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

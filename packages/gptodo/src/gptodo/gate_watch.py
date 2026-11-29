@@ -119,7 +119,9 @@ def _urls_closed(urls: list[str]) -> CheckResult:
         except Exception:
             info = None
         state = info.get("state") if isinstance(info, dict) else None
-        if state != "CLOSED":
+        # A merged PR reports ``MERGED``; both are resolved, matching
+        # ``is_task_ready`` (only ``OPEN`` blocks) and ``explain``.
+        if state not in ("CLOSED", "MERGED"):
             pending.append(f"{url}={state or 'unknown'}")
     if pending:
         return False, "waiting on URL(s): " + ", ".join(pending)
@@ -232,6 +234,11 @@ def resolve_watch(task_path: Path, tasks_dir: Path) -> Watch | None:
                     return True, "task(s) terminal: " + ", ".join(task_deps)
 
                 return Watch(source="gate:task " + ", ".join(deps), check=check)
+            # A task gate with no effective dependency has nothing to watch.
+            # Returning None (exit 2) is deliberate: resolving immediately
+            # would wake a session on a gate whose ref names no task file, and
+            # falling through would silently use an unrelated probe.
+            return None
 
     if probe is not None:
         return Watch(

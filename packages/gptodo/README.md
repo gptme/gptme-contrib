@@ -369,7 +369,7 @@ the same probe as the gate checker. In order:
 1. `pr`, `issue` and `time` gates use the derived probe.
 2. `task` gates wait for every effective dependency (nonempty `requires`,
    otherwise `depends`) to be `done` or `cancelled`. A dependency written as a
-   GitHub or Linear URL resolves when that issue is closed.
+   GitHub or Linear URL resolves when that issue is closed or its PR is merged.
 3. `event` gates (or a task with no gate) run the authored `probe:` command.
 4. Otherwise, structured `waiting_for` conditions are checked.
 
