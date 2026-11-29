@@ -103,6 +103,17 @@ class TestIsSubscriptionBlocked:
         assert "Opus" in reason
         assert "Sonnet" in reason
 
+    def test_unknown_utilization_is_not_blocked(self) -> None:
+        """An elapsed stale window is unknown, not exhausted and not 0% healthy."""
+        usage = {
+            "seven_day": {"utilization": None, "resets_in_seconds": 0},
+            "five_hour": {"utilization": None, "resets_in_seconds": 0},
+            "seven_day_sonnet": {"utilization": None, "resets_in_seconds": 0},
+        }
+        blocked, reason = is_subscription_blocked(usage)
+        assert not blocked
+        assert "healthy" in reason
+
 
 class TestSubscriptionPressureFromUsage:
     def test_weekly_only(self) -> None:

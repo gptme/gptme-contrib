@@ -149,15 +149,20 @@ the *live* credential and must print JSON shaped like:
 {
   "five_hour":        {"utilization": 0.42, "resets_in_seconds": 1234},
   "seven_day":        {"utilization": 0.71, "resets_in_seconds": 56789},
-  "seven_day_sonnet": {"utilization": 0.88, "resets_in_seconds": 56789}
+  "seven_day_sonnet": {"utilization": 0.88, "resets_in_seconds": 56789},
+  "_read_at":         "2026-11-29T18:00:00+00:00"
 }
 ```
 
-Utilization is a 0–1 fraction. A non-zero exit or unparsable output counts as
-"could not check usage". Without a usage script the manager still works in the
-read-only modes (`--status`, `--check-auth` without `--probe`,
-`--check-identity`), but evaluation returns `could not check usage` and
-`--probe` is skipped (reported as ok).
+Utilization is a 0–1 fraction. `_read_at` is optional; when present, the
+stale-cache fallback uses it as the scrape time instead of the cache file's
+mtime. Countdowns are aged to now, and a window whose reset has already passed
+is returned with `utilization: null` (unknown — not 0%, which would read as
+healthy). A non-zero exit or unparsable output counts as "could not check
+usage". Without a usage script the manager still works in the read-only modes
+(`--status`, `--check-auth` without `--probe`, `--check-identity`), but
+evaluation returns `could not check usage` and `--probe` is skipped (reported
+as ok).
 
 For `--check-auth --probe`, the script runs with `HOME` pointed at a temporary
 directory whose `.claude/.credentials.json` is a symlink to the slot under test

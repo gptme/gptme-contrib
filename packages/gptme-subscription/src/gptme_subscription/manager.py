@@ -10,6 +10,7 @@ from __future__ import annotations
 import glob
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -44,6 +45,69 @@ def _switch_log_target(line: str) -> str | None:
     """Return the slot named by a ``switched to <slot>`` switch-log line."""
     match = _SWITCHED_TO_RE.search(line)
     return match.group(1) if match else None
+
+
+def _format_utilization(value: Any) -> str:
+    """Render a utilization fraction, or ``unknown`` when the window was not observed."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return "unknown"
+    return f"{value:.0%}"
+
+
+def _scrape_epoch(data: dict[str, Any]) -> float | None:
+    """Return the scrape time from ``_read_at`` if the payload stamped one."""
+    raw = data.get("_read_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _window_reset_unobserved(window: Any) -> bool:
+    """True when a window's reset has passed and utilization was not re-observed."""
+    if not isinstance(window, dict):
+        return False
+    resets = window.get("resets_in_seconds")
+    return (
+        window.get("utilization") is None
+        and isinstance(resets, int | float)
+        and resets <= 0
+    )
+
+
+def _age_stale_cache_payload(data: dict[str, Any], age_s: float) -> dict[str, Any]:
+    """Age cached countdowns; mark elapsed windows as unknown, not zero.
+
+    ``resets_in_seconds`` is relative to the scrape. Subtracting ``age_s``
+    yields the time remaining now. A window whose reset has passed no longer
+    holds the cached utilization — nothing observed the new window, so zero
+    would read as healthy. Drop ``_pacing`` of an elapsed weekly window; it
+    describes the previous period's overuse.
+    """
+    aged: dict[str, Any] = {}
+    for key, value in data.items():
+        if isinstance(value, dict) and isinstance(
+            value.get("resets_in_seconds"), int | float
+        ):
+            countdown = value["resets_in_seconds"]
+            if not math.isfinite(countdown):
+                raise ValueError("non-finite countdown")
+            remaining = int(countdown - age_s)
+            window = {**value, "resets_in_seconds": max(0, remaining)}
+            if remaining <= 0:
+                window["utilization"] = None
+            aged[key] = window
+        else:
+            aged[key] = value
+    weekly_window = aged.get("seven_day")
+    if isinstance(weekly_window, dict) and weekly_window.get("resets_in_seconds") == 0:
+        aged.pop("_pacing", None)
+    return aged
 
 
 # ---- Public types ----
@@ -316,26 +380,34 @@ class SubscriptionManager:
         _STALE_MAX_AGE_S = 4 * 3600  # 4 hours — don't route on an ancient snapshot
         if stale_cache is not None and stale_cache.exists():
             try:
-                age_s = (
-                    datetime.now(tz=timezone.utc).timestamp()
-                    - stale_cache.stat().st_mtime
-                )
-                if age_s > _STALE_MAX_AGE_S:
-                    logger.warning(
-                        "check_usage: stale cache %s is %.0fh old (max %.0fh) — skipping",
-                        stale_cache,
-                        age_s / 3600,
-                        _STALE_MAX_AGE_S / 3600,
+                now_ts = datetime.now(tz=timezone.utc).timestamp()
+                data = json.loads(stale_cache.read_text())
+                if data.get("_ok"):
+                    scraped = _scrape_epoch(data)
+                    observed_ts = (
+                        scraped if scraped is not None else stale_cache.stat().st_mtime
                     )
-                else:
-                    data = json.loads(stale_cache.read_text())
-                    if data.get("_ok"):
+                    age_s = max(0.0, now_ts - observed_ts)
+                    if age_s > _STALE_MAX_AGE_S:
+                        logger.warning(
+                            "check_usage: stale cache %s is %.0fh old (max %.0fh) — skipping",
+                            stale_cache,
+                            age_s / 3600,
+                            _STALE_MAX_AGE_S / 3600,
+                        )
+                    else:
                         logger.warning(
                             "check_usage: live probe failed, returning stale cache (age %.0fs)",
                             age_s,
                         )
-                        return {**data, "_stale": True}
-            except (json.JSONDecodeError, OSError):
+                        # Countdowns were measured at scrape time; age them so
+                        # they reflect the time remaining now. Elapsed windows
+                        # become unknown utilization, not 0%.
+                        aged = _age_stale_cache_payload(data, age_s)
+                        return {**aged, "_stale": True}
+            # ValueError/OverflowError: a non-finite countdown (json accepts
+            # NaN/Infinity) cannot be aged, so the cache is unusable.
+            except (json.JSONDecodeError, OSError, ValueError, OverflowError):
                 pass
         return None
 
@@ -823,25 +895,39 @@ class SubscriptionManager:
             d.action = "switch"
             d.target = primary
             fallback_status = (
-                f"{weekly:.0%} weekly, {five_hour:.0%} 5h, {sonnet_weekly:.0%} Sonnet"
+                f"{_format_utilization(weekly)} weekly, "
+                f"{_format_utilization(five_hour)} 5h, "
+                f"{_format_utilization(sonnet_weekly)} Sonnet"
             )
             d.reason = f"on fallback ({active}) [{fallback_status}] — probe {primary}"
             return d
 
         # On primary
         exhausted = False
-        if weekly >= cfg.weekly_exhausted:
+        if isinstance(weekly, int | float) and weekly >= cfg.weekly_exhausted:
             exhausted = True
             d.reason = f"weekly at {weekly:.0%} (≥{cfg.weekly_exhausted:.0%})"
-        elif five_hour >= cfg.five_hour_exhausted and five_hour_resets_in > 7200:
+        elif (
+            isinstance(five_hour, int | float)
+            and isinstance(five_hour_resets_in, int | float)
+            and five_hour >= cfg.five_hour_exhausted
+            and five_hour_resets_in > 7200
+        ):
             exhausted = True
             d.reason = (
                 f"5h at {five_hour:.0%} (≥{cfg.five_hour_exhausted:.0%}), "
-                f"resets in {five_hour_resets_in // 60}m (>2h)"
+                f"resets in {int(five_hour_resets_in) // 60}m (>2h)"
             )
-        elif sonnet_weekly >= cfg.sonnet_weekly_exhausted:
+        elif (
+            isinstance(sonnet_weekly, int | float)
+            and sonnet_weekly >= cfg.sonnet_weekly_exhausted
+        ):
             exhausted = True
-            resets_h = sonnet_resets_in // 3600
+            resets_h = (
+                int(sonnet_resets_in) // 3600
+                if isinstance(sonnet_resets_in, int | float)
+                else 0
+            )
             d.reason = (
                 f"Sonnet weekly at {sonnet_weekly:.0%} "
                 f"(≥{cfg.sonnet_weekly_exhausted:.0%}), resets in {resets_h}h"
@@ -915,26 +1001,37 @@ class SubscriptionManager:
         rebalance_stale_note: str | None = None
         candidates: list[tuple[str, float, float]] = []
         pacing = usage.get("_pacing", {})
-        actual_overall = float(pacing.get("actual_utilization", weekly))
+        if not isinstance(pacing, dict):
+            pacing = {}
+        raw_actual = pacing.get("actual_utilization", weekly)
         target_overall = pacing.get("target_utilization")
         if (
-            isinstance(target_overall, int | float)
-            and actual_overall - float(target_overall) >= cfg.rebalance_ahead_threshold
+            isinstance(raw_actual, int | float)
+            and isinstance(target_overall, int | float)
+            and float(raw_actual) - float(target_overall)
+            >= cfg.rebalance_ahead_threshold
             and pacing.get("status") == "overusing"
         ):
-            candidates.append(("weekly", actual_overall, float(target_overall)))
+            candidates.append(("weekly", float(raw_actual), float(target_overall)))
 
         weekly_window_seconds = 7 * 24 * 3600
-        sonnet_pacing = compute_window_pacing(
-            sonnet_weekly, sonnet_resets_in, weekly_window_seconds
-        )
+        if isinstance(sonnet_weekly, int | float) and isinstance(
+            sonnet_resets_in, int | float
+        ):
+            sonnet_pacing = compute_window_pacing(
+                float(sonnet_weekly), int(sonnet_resets_in), weekly_window_seconds
+            )
+        else:
+            sonnet_pacing = None
         if sonnet_pacing is not None:
             sonnet_elapsed_frac, sonnet_gap, sonnet_status = sonnet_pacing
             if (
                 sonnet_gap >= cfg.rebalance_ahead_threshold
                 and sonnet_status == "overusing"
             ):
-                candidates.append(("sonnet weekly", sonnet_weekly, sonnet_elapsed_frac))
+                candidates.append(
+                    ("sonnet weekly", float(sonnet_weekly), sonnet_elapsed_frac)
+                )
 
         if candidates:
             label, actual_util, target_util = max(candidates, key=lambda c: c[1] - c[2])
@@ -1001,10 +1098,29 @@ class SubscriptionManager:
                         d.hold_until = hold_until_ts.isoformat()
                         return d
 
-        d.reason = (
-            f"primary quota healthy: {weekly:.0%} weekly, "
-            f"{five_hour:.0%} 5h, {sonnet_weekly:.0%} Sonnet"
+        unobserved = [
+            label
+            for label, key in (
+                ("weekly", "seven_day"),
+                ("5h", "five_hour"),
+                ("Sonnet", "seven_day_sonnet"),
+            )
+            if _window_reset_unobserved(usage.get(key))
+        ]
+        status = (
+            f"{_format_utilization(weekly)} weekly, "
+            f"{_format_utilization(five_hour)} 5h, "
+            f"{_format_utilization(sonnet_weekly)} Sonnet"
         )
+        if unobserved:
+            noun = "windows" if len(unobserved) > 1 else "window"
+            prefix = "stale cache: " if usage.get("_stale") else ""
+            d.reason = (
+                f"{prefix}{', '.join(unobserved)} {noun} reset unobserved; "
+                f"not treated as healthy or exhausted ({status})"
+            )
+        else:
+            d.reason = f"primary quota healthy: {status}"
         if rebalance_stale_note:
             d.reason += f"; {rebalance_stale_note}"
         return d

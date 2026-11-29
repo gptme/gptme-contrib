@@ -342,6 +342,7 @@ def main():
         promo_active = promo_start <= now_utc <= promo_end
     else:
         promo_active = False
+    result["_read_at"] = now_utc.isoformat()
     result["_window_state"] = window_state
     if window_state["five_hour"] == "absent_from_pane":
         detail = (

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -245,3 +246,13 @@ def test_pacing_canonical_field_is_unknown_without_a_reset() -> None:
     proc = run_parser("Current week (all models)\n45% used\n")
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["_pacing"]["pace_gap_used_minus_target"] is None
+
+
+def test_parser_stamps_read_at() -> None:
+    proc = run_parser("Current week (all models)\n45% used\nResets 9pm\n")
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    stamped = datetime.fromisoformat(data["_read_at"])
+    assert stamped.tzinfo is not None
+    age = datetime.now(timezone.utc) - stamped
+    assert timedelta(0) <= age < timedelta(seconds=10)
