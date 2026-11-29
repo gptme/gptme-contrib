@@ -211,10 +211,21 @@ def _persist_probe_refresh(
         # share no lock with it; the check covers the probe's seconds-long
         # window, which is where a re-auth realistically lands.
         try:
-            unchanged = slot.read_bytes() == original
-        except OSError:
-            unchanged = False
-        if not unchanged:
+            current_slot = slot.read_bytes()
+        except OSError as exc:
+            # Not a re-auth: the slot is gone or unreadable, so the probe must
+            # not be reported as a success for it.
+            Path(tmp_name).unlink(missing_ok=True)
+            message = (
+                f"slot {slot.name} became unreadable while it was probed ({exc}); "
+                "refresh not written, check or re-authenticate the slot"
+            )
+            logger.error("%s", message)
+            return message
+        if current_slot != original:
+            # Re-authenticated mid-probe: the slot holds the operator's new
+            # credentials, not a token this probe consumed, so this is not an
+            # error. Overwriting it would discard the re-auth.
             logger.warning(
                 "slot %s changed while it was probed; refresh not written", slot.name
             )
@@ -312,7 +323,10 @@ def probe_credential(
             message += f"; {persist_error}"
         return info, False, message
     except OSError as exc:
-        return info, False, f"probe error: {exc}"
+        message = f"probe error: {exc}"
+        if persist_error is not None:
+            message += f"; {persist_error}"
+        return info, False, message
 
     if persist_error is not None:
         return info, False, persist_error

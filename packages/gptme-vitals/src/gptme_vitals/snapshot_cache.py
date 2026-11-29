@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_TTL_SECONDS = 900
+FUTURE_SKEW_TOLERANCE_SECONDS = 5.0
 TTL_ENV = "GPTME_VITALS_SIGNAL_CACHE_TTL"
 DIR_ENV = "GPTME_VITALS_SIGNAL_CACHE_DIR"
 # "1" = recompute every signal but still write the snapshots (a ``--fresh`` build).
@@ -93,7 +94,9 @@ def read_snapshot(
     if isinstance(collected_at, float) and not math.isfinite(collected_at):
         return False, None
     current = time.time() if now is None else now
-    if not 0 <= current - collected_at <= ttl_seconds:
+    # A few seconds of future skew (NTP slew, writer on a slightly fast clock)
+    # still counts as fresh; a snapshot from further ahead does not.
+    if not -FUTURE_SKEW_TOLERANCE_SECONDS <= current - collected_at <= ttl_seconds:
         return False, None
     if "value" not in payload:
         return False, None

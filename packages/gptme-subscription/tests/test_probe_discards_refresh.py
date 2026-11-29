@@ -200,6 +200,43 @@ def test_probe_refresh_does_not_overwrite_legacy_slot_reauthenticated_mid_probe(
     assert json.loads(slot.read_text())["claudeAiOauth"]["refreshToken"] == "b-refresh"
 
 
+def test_probe_fails_when_slot_disappears_mid_probe(tmp_path: Path) -> None:
+    # Deleted is not re-authenticated: the probe must not report success.
+    slot = tmp_path / ".credentials.json.alice"
+    _write_slot(slot)
+    script = _refresh_script(tmp_path, "Path(" + repr(str(slot)) + ").unlink()")
+
+    _, ok, message = probe_credential(slot, "alice", usage_script=script)
+
+    assert ok is False
+    assert "unreadable" in message
+    assert not slot.exists()
+
+
+def test_probe_exec_error_keeps_persist_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gptme_subscription.auth as auth
+
+    slot = tmp_path / ".credentials.json.alice"
+    _write_slot(slot)
+    script = tmp_path / "usage.py"
+    script.write_text("")
+
+    def _raise(*_a: Any, **_k: Any) -> Any:
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(auth.subprocess, "run", _raise)
+    monkeypatch.setattr(
+        auth, "_persist_probe_refresh", lambda *_a: "re-authenticate the slot"
+    )
+
+    _, ok, message = probe_credential(slot, "alice", usage_script=script)
+
+    assert ok is False
+    assert message == "probe error: exec format error; re-authenticate the slot"
+
+
 def test_probe_reports_a_refresh_it_could_not_save(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
