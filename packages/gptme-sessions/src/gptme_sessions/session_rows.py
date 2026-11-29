@@ -172,7 +172,7 @@ def class_share(
     A label-based ``noop_share`` passes trivially wherever the launcher labels
     every committing session productive, so this counts by the writer's
     outcome class instead. Writers use different vocabularies, so the host
-    supplies the class names (e.g. Bob: ``maintenance_motion`` and ``noop``).
+    supplies the class names (e.g. ``maintenance_motion`` and ``noop``).
 
     ``share`` is over rows that carry a class; ``coverage`` says how many do.
     A share with low coverage describes the classified subset, not the window.
