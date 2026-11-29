@@ -259,6 +259,45 @@ def test_cli_records_a_planned_deferral_as_completed(monkeypatch, tmp_path):
     assert terminal[-1]["exit_code"] == 75
 
 
+def test_bound_review_main_resolves_cast():
+    """The clone's globals are writer's; ``cast`` must be imported there too."""
+    bound = _peer([])
+    assert "cast" in bound.review_main.__globals__
+
+
+def test_peer_inline_markers_derive_from_the_namespace():
+    """A custom namespace without INLINE_* still renders the same markers."""
+    io = writer.default_io(sweep_identity("alice-agent", "alice-ai-review"))
+    marker, fp = io.INLINE_FINDING_MARKER, io.INLINE_FP_PREFIX
+    del io.INLINE_FINDING_MARKER, io.INLINE_FP_PREFIX
+    bound = writer.bind_io(io)
+    assert bound.inline_finding_marker() == marker
+    assert f"<!-- {io.MARKER_NAMESPACE}-fp " == fp
+
+
+def test_cli_records_an_argparse_exit(monkeypatch, tmp_path):
+    ledger = tmp_path / "lifecycle.jsonl"
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(ledger))
+    monkeypatch.setenv(review_cli.LOGIN_ENV, "alice-agent")
+    monkeypatch.setenv(review_cli.NAMESPACE_ENV, "alice-ai-review")
+
+    def refuse(argv, description=None):
+        raise SystemExit(2)
+
+    monkeypatch.setattr(
+        writer, "bind_io", lambda io: SimpleNamespace(review_main=refuse)
+    )
+    monkeypatch.setattr(
+        writer, "default_io", lambda identity, host=None: SimpleNamespace()
+    )
+    with pytest.raises(SystemExit):
+        review_cli.main(["alice/repo", "7"])
+    rows = [json.loads(line) for line in ledger.read_text().splitlines() if line]
+    terminal = [r for r in rows if r.get("event") == "terminal"]
+    assert terminal and terminal[-1]["status"] == "failed"
+    assert terminal[-1]["exit_code"] == 2
+
+
 def test_cli_requires_an_explicit_identity(monkeypatch, capsys):
     monkeypatch.delenv(review_cli.LOGIN_ENV, raising=False)
     monkeypatch.delenv(review_cli.NAMESPACE_ENV, raising=False)

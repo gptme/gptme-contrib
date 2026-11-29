@@ -41,6 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import TYPE_CHECKING, Protocol
+from typing import cast as cast  # noqa: F401 - runtime name for the cloned review_main
 from urllib.parse import quote
 
 from bobutils.shell import gh_json, gh_paginated_list

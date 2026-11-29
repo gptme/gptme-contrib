@@ -1237,9 +1237,14 @@ def review_main(
                         # i.e. posting a review makes the PR *less* mergeable
                         # (observed on contrib#1383). Consumed by
                         # gptme/gptme-contrib#1388. Keep the exact string.
+                        # Derive both markers from the required
+                        # ``MARKER_NAMESPACE`` contract instead of reading
+                        # ``INLINE_FINDING_MARKER``/``INLINE_FP_PREFIX``, which
+                        # only ``default_io`` supplies; a custom host namespace
+                        # would otherwise raise AttributeError mid-publish.
                         "body": (
-                            f"{_io.INLINE_FINDING_MARKER}\n"
-                            f"{_io.INLINE_FP_PREFIX}"
+                            f"{_io.inline_finding_marker()}\n"
+                            f"<!-- {_io.MARKER_NAMESPACE}-fp "
                             f"{json.dumps(_io.suppression_entry(f))} -->\n"
                             f"{_io.SEVERITY_ICON.get(sev, '•')} **{sev}** — "
                             f"{f['body']}{consensus}"

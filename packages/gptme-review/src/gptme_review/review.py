@@ -43,6 +43,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     with lifecycle.lifecycle_context() as run:
         try:
             result: int = bound.review_main(argv, description=__doc__)
+        except SystemExit as exc:
+            # argparse validation raises SystemExit before any return path, so
+            # without this the ledger would miss those runs entirely.
+            code = exc.code if isinstance(exc.code, int) else 1
+            run.finish("completed" if code == 0 else "failed", exit_code=code)
+            raise
         except ReviewError as exc:
             # review_main raises ReviewError for ordinary GitHub-API faults
             # (unreadable comment list, unverifiable CI checks). Without this
