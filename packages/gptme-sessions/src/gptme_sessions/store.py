@@ -1098,6 +1098,15 @@ def format_run_analytics(analytics: dict, out: TextIO = sys.stdout) -> None:
         noops = sum(v["noop"] for v in analytics.get("noop_by_dispatch_source", {}).values())
         out.write(f"NOOP share: {noops}/{total} ({analytics['noop_share']:.0%})\n\n")
 
+    cs = analytics.get("class_share")
+    if cs:
+        share = "n/a" if cs["share"] is None else f"{cs['share']:.0%}"
+        out.write(
+            f"Non-worthwhile share ({', '.join(cs['classes'])}): "
+            f"{cs['non_worthwhile']}/{cs['classified']} ({share}), "
+            f"coverage {cs['classified']}/{cs['total']} ({cs['coverage']:.0%})\n\n"
+        )
+
     # NOOP rate by run type
     noop = analytics.get("noop_by_run_type", {})
     if noop:

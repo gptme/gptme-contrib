@@ -7,6 +7,7 @@ import pytest
 from gptme_sessions.session_rows import (
     dedupe_monitoring_pairs,
     load_session_rows,
+    load_session_rows_all,
     read_jsonl_rows,
 )
 
@@ -148,3 +149,104 @@ def test_read_jsonl_rows_skips_undecodable_row(tmp_path):
     p = tmp_path / "session-records.jsonl"
     p.write_bytes(b'{"session_id":"aaaaaaaa"}\n{"session_id":"bb\xe2\x82\n')
     assert read_jsonl_rows(p) == [{"session_id": "aaaaaaaa"}]
+
+
+def test_class_share_counts_classified_rows_and_reports_coverage() -> None:
+    from gptme_sessions.session_rows import class_share
+
+    rows = [
+        {"outcome_class": "maintenance_motion", "dispatch_cause": {"kind": "fanout"}},
+        {"outcome_class": "internal_code", "dispatch_cause": {"kind": "fanout"}},
+        {"outcome_class": "noop", "dispatch_cause": {"kind": "pm"}},
+        {"outcome_class": "external"},
+        {"outcome": "productive"},  # unclassified: counts toward coverage only
+    ]
+    result = class_share(rows, ["maintenance_motion", "noop"])
+    assert result["total"] == 5
+    assert result["classified"] == 4
+    assert result["coverage"] == 0.8
+    assert result["non_worthwhile"] == 2
+    assert result["share"] == 0.5
+    assert result["by_dispatch_source"]["fanout"] == {
+        "classified": 2,
+        "non_worthwhile": 1,
+        "share": 0.5,
+    }
+    assert result["by_dispatch_source"]["unknown"]["non_worthwhile"] == 0
+
+
+def test_class_share_without_classified_rows_has_no_share() -> None:
+    from gptme_sessions.session_rows import class_share
+
+    result = class_share([{"outcome": "noop"}], ["noop"])
+    assert result["share"] is None
+    assert result["coverage"] == 0.0
+    assert class_share([], ["noop"])["total"] == 0
+
+
+def test_class_share_counts_a_monitoring_pair_once() -> None:
+    from gptme_sessions.session_rows import class_share
+
+    rows = _pm_pair("c1", "w1")
+    rows[0]["outcome_class"] = "noop"
+    rows[1]["outcome_class"] = "noop"
+    assert class_share(dedupe_monitoring_pairs(rows), ["noop"])["classified"] == 1
+
+
+def test_load_session_rows_all_includes_archived_sessions(tmp_path):
+    # A window longer than the rotation keep-days spans the active file and a
+    # rotated archive. Reading only the active file silently shrinks the
+    # denominator (the P1 on PR #2639); load_session_rows_all must see both.
+    archive = tmp_path / "session-records-archive-2026-10.jsonl"
+    active = tmp_path / "session-records.jsonl"
+    archive.write_text(
+        json.dumps({"session_id": "aaaaaaaa", "outcome_class": "noop"}) + "\n",
+        encoding="utf-8",
+    )
+    active.write_text(
+        json.dumps({"session_id": "bbbbbbbb", "outcome_class": "internal_code"}) + "\n",
+        encoding="utf-8",
+    )
+    rows = load_session_rows_all([archive, active])
+    assert {r["session_id"] for r in rows} == {"aaaaaaaa", "bbbbbbbb"}
+    # Reading only the active file, as the pre-fix call site did, loses the archive.
+    assert [r["session_id"] for r in load_session_rows(active)] == ["bbbbbbbb"]
+
+
+def test_load_session_rows_all_keeps_newest_snapshot_across_files(tmp_path):
+    # Archives are oldest-first, active is newest: a resumed session must keep
+    # its active-file snapshot, not the archived one.
+    archive = tmp_path / "session-records-archive-2026-10.jsonl"
+    active = tmp_path / "session-records.jsonl"
+    archive.write_text(
+        json.dumps({"session_id": "aaaaaaaa", "token_count": 100}) + "\n", encoding="utf-8"
+    )
+    active.write_text(
+        json.dumps({"session_id": "aaaaaaaa", "token_count": 900}) + "\n", encoding="utf-8"
+    )
+    rows = load_session_rows_all([archive, active])
+    assert len(rows) == 1
+    assert rows[0]["token_count"] == 900
+
+
+def test_load_session_rows_all_skips_missing_files(tmp_path):
+    active = tmp_path / "session-records.jsonl"
+    active.write_text(json.dumps({"session_id": "aaaaaaaa"}) + "\n", encoding="utf-8")
+    missing = tmp_path / "session-records-archive-2026-09.jsonl"
+    assert [r["session_id"] for r in load_session_rows_all([missing, active])] == ["aaaaaaaa"]
+
+
+def test_load_session_rows_all_filters_to_window_before_pair_collapse(tmp_path):
+    # A monitoring worker can finish inside the queried window while its
+    # controller started before it. Filtering by id *after* pair collapsing
+    # drops the worker (its controller exists in the file) and then filters the
+    # kept controller out, so the session silently vanishes from the share.
+    # The window filter must run first (the P1 on PR #2639's second review).
+    active = tmp_path / "session-records.jsonl"
+    rows = _pm_pair("c1", "w1")
+    active.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    out = load_session_rows_all([active], session_ids={"w1"})
+    assert [r["session_id"] for r in out] == ["w1"]
+    # Both in the window: the pair still collapses to the controller.
+    both = load_session_rows_all([active], session_ids={"c1", "w1"})
+    assert [r["session_id"] for r in both] == ["c1"]
