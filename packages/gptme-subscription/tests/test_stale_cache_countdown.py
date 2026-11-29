@@ -240,3 +240,36 @@ def test_stale_cache_with_non_finite_countdown_is_unavailable(
         + "}}"
     )
     assert sm.check_usage(stale_cache=cache) is None
+
+
+def test_stale_cache_unknown_reset_keeps_observed_utilization(
+    tmp_path: Path, make_manager
+) -> None:
+    """A parser-emitted ``resets_in_seconds: 0`` for ``resets: "unknown"`` is not
+    an elapsed window: aging it must not hide an exhausted quota and strand the
+    user on the primary."""
+    sm = _failing_manager(tmp_path, make_manager)
+    for slot in ("alice", "erik"):
+        sm.config.slot_path(slot).write_text("{}")
+    cache = tmp_path / "claude-usage-bob.json"
+    _write_stale_cache(
+        cache,
+        {
+            "seven_day": {
+                "utilization": 0.92,
+                "resets": "unknown",
+                "resets_in_seconds": 0,
+            },
+            "five_hour": {"utilization": 0.10, "resets_in_seconds": 3 * 3600},
+        },
+        age_s=10 * 60,
+    )
+
+    usage = sm.check_usage(stale_cache=cache)
+    assert usage is not None and usage.get("_stale")
+    assert usage["seven_day"]["utilization"] == pytest.approx(0.92)
+    assert usage["seven_day"]["utilization"] is not None
+
+    decision = sm.evaluate(usage, "bob")
+    assert decision.action == "switch", decision.reason
+    assert "weekly" in decision.reason

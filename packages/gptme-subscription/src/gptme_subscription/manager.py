@@ -68,6 +68,21 @@ def _scrape_epoch(data: dict[str, Any]) -> float | None:
     return dt.timestamp()
 
 
+def _countdown_is_known(window: dict[str, Any]) -> bool:
+    """True when ``resets_in_seconds`` came from a parseable reset time.
+
+    The parser emits ``resets_in_seconds: 0`` both for a window that resets now
+    and for a reset string it could not parse (``"unknown"``/``"session_end"``).
+    Only the former is evidence that the window elapsed; the latter's zero
+    carries no information, so aging must not discard the observed utilization.
+    A payload without a ``resets`` field is treated as a real countdown.
+    """
+    resets = window.get("resets")
+    if not isinstance(resets, str):
+        return True
+    return resets.strip().lower() not in ("", "unknown", "session_end")
+
+
 def _window_reset_unobserved(window: Any) -> bool:
     """True when a window's reset has passed and utilization was not re-observed."""
     if not isinstance(window, dict):
@@ -99,13 +114,17 @@ def _age_stale_cache_payload(data: dict[str, Any], age_s: float) -> dict[str, An
                 raise ValueError("non-finite countdown")
             remaining = int(countdown - age_s)
             window = {**value, "resets_in_seconds": max(0, remaining)}
-            if remaining <= 0:
+            if remaining <= 0 and _countdown_is_known(value):
                 window["utilization"] = None
             aged[key] = window
         else:
             aged[key] = value
     weekly_window = aged.get("seven_day")
-    if isinstance(weekly_window, dict) and weekly_window.get("resets_in_seconds") == 0:
+    if (
+        isinstance(weekly_window, dict)
+        and weekly_window.get("resets_in_seconds") == 0
+        and _countdown_is_known(weekly_window)
+    ):
         aged.pop("_pacing", None)
     return aged
 
