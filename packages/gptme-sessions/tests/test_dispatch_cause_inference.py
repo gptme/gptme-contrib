@@ -224,6 +224,40 @@ def test_event_pr_wins_over_an_inherited_cascade_task():
     assert cause["bound_item"] == "pr:o/r#7"
 
 
+def test_event_without_a_pr_does_not_fall_back_to_an_inherited_task():
+    cause = infer_cause(
+        {
+            "EVENT_ID": "evt-2",
+            "EVENT_URL": "https://example.com/not-a-pr",
+            "CASCADE_INTENT": json.dumps({"task_id": "old"}),
+        }
+    )
+    assert cause["kind"] == "event"
+    assert cause["pr"] is None
+    assert "bound_item" not in cause
+
+
+def test_pm_slot_with_several_prs_stays_unbound():
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+        fh.write(
+            '{"repo": "o/r", "number": 1, "types": ["pr_review"]}\n'
+            '{"repo": "o/r", "number": 2, "types": ["pr_review"]}\n'
+        )
+        path = fh.name
+    cause = infer_cause(
+        {
+            "PM_DISPATCH_ID": "pm-1",
+            "PM_WORK_FILE": path,
+            "CASCADE_INTENT": json.dumps({"task_id": "old"}),
+        }
+    )
+    assert cause["kind"] == "pm-slot"
+    assert cause["pr"] is None
+    assert "bound_item" not in cause
+
+
 def test_cascade_task_keeps_the_task_binding():
     cause = infer_cause(
         {

@@ -220,8 +220,12 @@ def _bound_item(env: Mapping[str, str], cause: Mapping[str, Any]) -> str | None:
     # clear an inherited ``CASCADE_INTENT`` task, so preferring ``task`` there
     # would bucket a PR launch under a stale task id and defeat per-PR splits.
     if cause.get("kind") in {"event", "pm-slot", "agent-msg"}:
+        # Their identity is the PR they name. Without one the launch is unbound:
+        # falling through would bind it to an inherited task those branches
+        # never clear, which is exactly the mis-bucketing this guards against.
         if isinstance(pr, str) and pr.strip():
             return f"pr:{pr.strip()}"
+        return None
     if isinstance(task, str) and task.strip():
         return f"task:{task.strip()}"
     if isinstance(pr, str) and pr.strip():
