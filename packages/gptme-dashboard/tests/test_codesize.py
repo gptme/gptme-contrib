@@ -764,18 +764,29 @@ def test_git_paths_keep_whitespace_in_history_and_churn(tmp_path: Path) -> None:
     assert report.history[-1].source_lines == report.total_source_lines == 17
 
 
+def _midweek_weeks_ago(weeks: int) -> str:
+    """Timestamp in the middle of the calendar week ``weeks`` before this one.
+
+    Weekly history samples are keyed to Monday 00:00 UTC, so a fixed "N days ago"
+    lands in a different bucket depending on today's weekday: a commit 8 days old
+    is last week on a Tuesday but the week before on a Monday.
+    """
+    now = datetime.now(timezone.utc)
+    monday = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
+    return (monday - timedelta(weeks=weeks) + timedelta(days=3, hours=12)).isoformat()
+
+
 def test_history_keeps_zero_samples_after_last_source_is_deleted(tmp_path: Path) -> None:
     _init_repo(tmp_path)
-    now = datetime.now(timezone.utc)
     _write(tmp_path, "src/a.py", 100)
-    _commit_all(tmp_path, date=(now - timedelta(days=21)).isoformat())
+    _commit_all(tmp_path, date=_midweek_weeks_ago(3))
     _git(tmp_path, "rm", "src/a.py")
     _git(
         tmp_path,
         "commit",
         "-qm",
         "delete last source",
-        date=(now - timedelta(days=8)).isoformat(),
+        date=_midweek_weeks_ago(1),
     )
 
     report = build_report(tmp_path, history_weeks=4)
