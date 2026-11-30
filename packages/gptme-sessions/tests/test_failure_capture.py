@@ -411,6 +411,53 @@ def test_classify_quota_insufficient_quota():
     assert result == FAILURE_REASON_QUOTA
 
 
+def test_classify_quota_codex_usage_limit_exceeded():
+    """Codex/ChatGPT subscription usage cap → FAILURE_REASON_QUOTA, not noop-hard.
+
+    The recorder surfaces `codex_error_info:usage_limit_exceeded` when the
+    ChatGPT subscription hits its usage limit. Before the marker existed this
+    fell through to pre_response_api_failure/nonzero_exit_unclassified and was
+    bucketed as `noop-hard`, polluting the code-family dispatch-realization
+    readout with quota deaths (2026-11-30 session 7042).
+    """
+    result = classify_failure_reason(
+        exit_code=1,
+        duration_seconds=196,
+        input_tokens=0,
+        has_assistant_turn=False,
+        error_text=(
+            "error: codex_error_info:usage_limit_exceeded; You've hit your usage "
+            "limit. Visit https://chatgpt.com/settings/usage to purchase more "
+            "credits or try again at Dec 3rd, 2026 2:05 PM."
+        ),
+    )
+    assert result == FAILURE_REASON_QUOTA
+
+
+def test_classify_quota_codex_usage_limit_body_without_code():
+    """Plain "You've hit your usage limit" body (no codex_error_info prefix) → quota."""
+    result = classify_failure_reason(
+        exit_code=1,
+        duration_seconds=30,
+        input_tokens=0,
+        has_assistant_turn=False,
+        error_text="You've hit your usage limit. Try again at Dec 3rd, 2026.",
+    )
+    assert result == FAILURE_REASON_QUOTA
+
+
+def test_classify_auth_body_is_not_quota():
+    """A 401/403 credential body must not be masked as quota by the new markers."""
+    result = classify_failure_reason(
+        exit_code=1,
+        duration_seconds=30,
+        input_tokens=0,
+        has_assistant_turn=False,
+        error_text="HTTP/1.1 401 Unauthorized: invalid API key provided",
+    )
+    assert result != FAILURE_REASON_QUOTA
+
+
 def test_classify_quota_http_402_insufficient_credits():
     """HTTP 402 credit exhaustion is deterministic quota failure, not retryable startup loss."""
     messages = (

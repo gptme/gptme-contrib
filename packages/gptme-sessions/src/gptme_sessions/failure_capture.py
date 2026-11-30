@@ -436,6 +436,14 @@ def classify_failure_reason(
             or "usage balance exhausted" in lower
             or "exceeded your current quota" in lower
             or "billing hard limit" in lower
+            # Codex/ChatGPT subscription usage cap: the recorder surfaces
+            # `codex_error_info:usage_limit_exceeded` ("You've hit your usage
+            # limit... try again at <date>"). That is an account quota
+            # exhaustion, not a transient rate limit or a credential failure, so
+            # it must land in quota — otherwise the session is bucketed as
+            # `noop-hard` and pollutes dispatch-realization supply readouts.
+            or "usage_limit_exceeded" in lower
+            or "hit your usage limit" in lower
         ):
             return FAILURE_REASON_QUOTA
         # Check invalid_request_error BEFORE auth: a 400 bad-request from a
