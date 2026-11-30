@@ -1153,7 +1153,7 @@ def publish_review(
             completed_state.get("findings"),
             # Strict: a refused read must omit the key, not write an empty map
             # the consumer reads as "nothing anchored".
-            fetch_comments=lambda: _io.fetch_review_comments(repo, number, strict=True),
+            fetch_comments=lambda: _io.fetch_review_comments_strict(repo, number),
             classify=_classify_review_comments,
             created_comments=created_comments,
             created_ids=file_level_ids,
@@ -1378,40 +1378,45 @@ def _thread_entry(body: str) -> dict | None:
     return parsed if isinstance(parsed, dict) and parsed.get("fp") else None
 
 
-def fetch_review_comments(
-    repo: str, number: int, *, strict: bool = False
-) -> list[dict]:
+def fetch_review_comments(repo: str, number: int) -> list[dict]:
     """Every inline review comment on the PR — roots and replies alike.
 
     One fetch serves both reply-derived signals below, so neither pays for its
     own round-trip. GraphQL cannot replace it: `in_reply_to_id` is the REST
     field that says which comment answers which, and resolution state is the
     GraphQL field REST does not expose. Each signal needs the other's endpoint.
-
-    ``strict`` makes an unreadable read raise ``ReviewError`` instead of
-    returning ``[]``. The finding-anchor path needs that distinction: an empty
-    list is "nothing to anchor" (fail-closed per fingerprint), while a refused
-    read must omit the whole key. ``gh_paginated_list`` returns ``[]`` on any
-    failure, so the default stays lenient for the reply-derived signals.
     """
-    if strict:
-        parsed = _io.gh_json(
-            ["api", f"repos/{repo}/pulls/{number}/comments", "--paginate", "--slurp"]
-        )
-        if not isinstance(parsed, list):
-            raise ReviewError(
-                f"cannot read {repo}#{number} review comments "
-                "(GitHub API refused or failed)"
-            )
-        if all(isinstance(page, list) for page in parsed):
-            items: list[object] = [item for page in parsed for item in page]
-        else:
-            items = list(parsed)
-        return [item for item in items if isinstance(item, dict)]
     comments: list[dict] = _io.gh_paginated_list(
         ["api", f"repos/{repo}/pulls/{number}/comments"]
     )
     return comments
+
+
+def fetch_review_comments_strict(repo: str, number: int) -> list[dict]:
+    """Like :func:`fetch_review_comments`, but raises on an unreadable read.
+
+    ``gh_paginated_list`` returns ``[]`` on any failure, so the lenient fetch
+    cannot tell a refused read from "no inline comments". The finding-anchor
+    path needs that distinction: an empty list is "nothing to anchor" (each
+    finding holds), while a refused read must omit the whole key so the marker
+    never publishes an empty map that looks like a complete one.
+
+    A separate seam, not a keyword on the documented ``fetch_review_comments``
+    override, so an existing host that overrides the two-argument function
+    keeps working.
+    """
+    parsed = _io.gh_json(
+        ["api", f"repos/{repo}/pulls/{number}/comments", "--paginate", "--slurp"]
+    )
+    if not isinstance(parsed, list):
+        raise ReviewError(
+            f"cannot read {repo}#{number} review comments (GitHub API refused or failed)"
+        )
+    if all(isinstance(page, list) for page in parsed):
+        items: list[object] = [item for page in parsed for item in page]
+    else:
+        items = list(parsed)
+    return [item for item in items if isinstance(item, dict)]
 
 
 def _is_machine_comment(body: str) -> bool:

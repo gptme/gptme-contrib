@@ -1864,7 +1864,7 @@ def test_publish_review_anchors_finding_comment_ids_in_the_marker(alice_io):
         run=fake_run,
         find_marker_comment=lambda repo, number: None,
         _publication_lock=lambda repo, number: _Lock(),
-        fetch_review_comments=lambda repo, number, **kw: [
+        fetch_review_comments_strict=lambda repo, number: [
             _finding_comment(10, "aaa111")
         ],
     )
@@ -1890,7 +1890,7 @@ def test_publish_review_omits_the_anchor_key_when_the_read_fails(alice_io):
         }
     )
 
-    def refuse(repo, number, *, strict=False):
+    def refuse(repo, number):
         raise ReviewError("refused")
 
     w = _bound_with(
@@ -1898,7 +1898,7 @@ def test_publish_review_omits_the_anchor_key_when_the_read_fails(alice_io):
         run=fake_run,
         find_marker_comment=lambda repo, number: None,
         _publication_lock=lambda repo, number: _Lock(),
-        fetch_review_comments=refuse,
+        fetch_review_comments_strict=refuse,
     )
     kwargs = _publish_kwargs(
         final_state={

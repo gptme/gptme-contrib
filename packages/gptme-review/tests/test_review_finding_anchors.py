@@ -108,8 +108,8 @@ def test_fetch_review_comments_strict_raises_on_a_refused_read(alice_io):
         gh_paginated_list=lambda *a, **k: [],
     )
     with pytest.raises(ReviewError):
-        w.fetch_review_comments("o/r", 7, strict=True)
-    # The lenient path stays [] so the reply-derived signals do not crash.
+        w.fetch_review_comments_strict("o/r", 7)
+    # The lenient fetch stays [] so the reply-derived signals do not crash.
     assert w.fetch_review_comments("o/r", 7) == []
 
 
