@@ -664,7 +664,7 @@ name = "build"
 version = "1.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "(python_full_version >= '3.15' and os_name == 'nt') or (os_name == 'nt' and sys_platform != 'darwin')" },
+    { name = "colorama", marker = "os_name == 'nt'" },
     { name = "packaging" },
     { name = "pyproject-hooks" },
 ]
@@ -1547,7 +1547,7 @@ provides-extras = ["oauth", "bridge", "secrets", "test"]
 [[package]]
 name = "gptme"
 version = "0.35.1"
-source = { git = "https://github.com/gptme/gptme.git?branch=master#496f22ed771df2154336cd9dd11f7d8c378a4414" }
+source = { git = "https://github.com/gptme/gptme.git?branch=master#f07e9936d01eddb0f9106d86d3cc58c6ccaa7c81" }
 dependencies = [
     { name = "anthropic" },
     { name = "click" },
@@ -1562,6 +1562,7 @@ dependencies = [
     { name = "pick", marker = "sys_platform != 'win32'" },
     { name = "pillow" },
     { name = "platformdirs" },
+    { name = "publicsuffixlist" },
     { name = "pydantic" },
     { name = "python-dateutil" },
     { name = "python-dotenv" },
@@ -5006,6 +5007,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/20/e5/16ff212c1e452235a90aeb09066144d0c5a6a8c0834397e03f5224495c4e/ptyprocess-0.7.0.tar.gz", hash = "sha256:5c5d0a3b48ceee0b48485e0c26037c0acd7d29765ca3fbb5cb3831d347423220", size = 70762, upload-time = "2020-12-28T15:15:30.155Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/22/a6/858897256d0deac81a172289110f31629fc4cee19b6f01283303e18c8db3/ptyprocess-0.7.0-py2.py3-none-any.whl", hash = "sha256:4b41f3967fce3af57cc7e94b888626c18bf37a083e3651ca8feeb66d492fef35", size = 13993, upload-time = "2020-12-28T15:15:28.35Z" },
+]
+
+[[package]]
+name = "publicsuffixlist"
+version = "1.1.2.20261130"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0b/04/3008657a74bd0f9ae04b0c305efb710bfc38d6f197b8a4651d057de4269f/publicsuffixlist-1.1.2.20261130.tar.gz", hash = "sha256:3d8d4150a7dbee693d956d0f6b08b28d1b4221e241e61ed307b84579535b34f9", size = 109061, upload-time = "2026-11-30T13:22:59.598Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/df/8f/81ad71c688800afe68dc28bcd09ba89868f46f79ef28f85e5d31487fa856/publicsuffixlist-1.1.2.20261130-py3-none-any.whl", hash = "sha256:b21f5db339b204288db68af8ac1402b1eaf2d5031f61433ae5b4d6e414247995", size = 111819, upload-time = "2026-11-30T13:22:58.48Z" },
 ]
 
 [[package]]
