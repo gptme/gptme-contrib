@@ -592,12 +592,14 @@ def test_e2e_failed_file_level_post_keeps_the_finding_in_summary_and_marker(
     ]
     io = _e2e_io(calls, findings=findings)
     base_run = io.run
+    attempted_posts: list = []
 
     def run(cmd, **kw):
         # Reject only the file-level single-comment POST.
         if cmd[:3] == ["gh", "api", "repos/alice/repo/pulls/7/comments"] and (
             "--input" in cmd
         ):
+            attempted_posts.append(cmd)
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="422")
         return base_run(cmd, **kw)
 
@@ -606,6 +608,10 @@ def test_e2e_failed_file_level_post_keeps_the_finding_in_summary_and_marker(
     rc = w.review_main(["alice/repo", "7"])
     out = capsys.readouterr().out
     assert rc == 0, out
+    # The rejected POST must actually have been attempted; otherwise the test
+    # would pass without exercising the failure it is named for (e.g. if the
+    # pre-post thread read failed closed and short-circuited before the POST).
+    assert attempted_posts, "the failing file-level POST was never attempted"
 
     marker_bodies = [
         arg

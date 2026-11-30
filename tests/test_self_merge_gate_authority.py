@@ -138,18 +138,23 @@ def test_evaluate_pr_holds_a_change_to_policy_py() -> None:
 @pytest.mark.parametrize(
     "files",
     [
-        # Renamed onto policy.py.
+        # Renamed onto policy.py: only the rename destination names it. The
+        # source must NOT start with ``policy`` or it would satisfy the bare
+        # ``startswith(".../gptme_review/policy")`` prefix on its own and the
+        # test could not show that the destination triggers the hold.
         [
             {
                 "path": "packages/gptme-review/src/gptme_review/policy.py",
-                "previous_path": "packages/gptme-review/src/gptme_review/policy_impl.py",
+                "previous_path": "packages/gptme-review/src/gptme_review/review_rules.py",
                 "status": "renamed",
             }
         ],
-        # Renamed away from policy.py: only the rename source names it.
+        # Renamed away from policy.py: only the rename source names it. The
+        # destination must NOT start with ``policy`` (e.g. ``policy_impl.py``
+        # would), so only ``previous_path`` can trigger the hold.
         [
             {
-                "path": "packages/gptme-review/src/gptme_review/policy_impl.py",
+                "path": "packages/gptme-review/src/gptme_review/review_rules.py",
                 "previous_path": "packages/gptme-review/src/gptme_review/policy.py",
                 "status": "renamed",
             }
