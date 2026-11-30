@@ -28,10 +28,34 @@ PR = {"repo": "o/r", "number": 7, "headRefOid": "abc"}
         # The account-wide cap, as OpenRouter words it (HTTP 403, see #2244 note).
         'OpenRouter HTTP 403: {"error":{"message":"Workspace daily budget of $10.00 '
         'exceeded.","code":403,"metadata":{"limit_source":"openrouter_workspace_budget"}}}',
+        # Claude subscription exhaustion is worded as a limit, not a rate.
+        "You've hit your weekly limit · resets Dec 1, 6pm (UTC)",
+        "You've hit your session limit · resets 9pm (UTC)",
     ],
 )
 def test_quota_limited(text: str) -> None:
     assert o.is_quota_limited(text)
+
+
+def test_subscription_weekly_limit_is_not_a_systemic_collapse() -> None:
+    """An exhausted Claude subscription weekly limit is transient, not systemic.
+
+    A real run on 2026-11-30 exhausted the subscription panel's weekly quota; all
+    8 reviews failed with "You've hit your weekly limit · resets Dec 1, 6pm
+    (UTC)". Because that wording lacked a quota marker the sweep classified every
+    failure as systemic and the unit exited 1 until the clock reset.
+    """
+    text = "ReviewError: claude -p rc=1: You've hit your weekly limit · resets Dec 1, 6pm (UTC)"
+    assert o.is_quota_limited(text) is True
+    assert (
+        o.classify_all_failed_run(
+            attempted=8,
+            failures=8,
+            rate_limit_failures=8,
+            too_large_failures=0,
+        )
+        == "rate_limited"
+    )
 
 
 def test_workspace_budget_exhaustion_is_not_a_systemic_collapse() -> None:

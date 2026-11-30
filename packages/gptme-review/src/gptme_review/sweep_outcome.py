@@ -45,6 +45,14 @@ QUOTA_LIMIT_MARKERS = (
     "insufficient credits",
     "insufficient balance",
     "openrouter_credits",
+    # Claude subscription exhaustion is worded as a *limit*, not a rate:
+    # "You've hit your weekly limit · resets Dec 1, 6pm (UTC)" and
+    # "You've hit your session limit · resets 9pm (UTC)". Neither contains
+    # "rate limit", so before these markers a fully-quota-exhausted
+    # subscription panel classified every review as a systemic failure and the
+    # sweep unit exited 1 for 42h until the clock reset (2026-11-30).
+    "weekly limit",
+    "session limit",
 )
 
 #: Prose markers alone lose this race: providers word exhaustion their own way
