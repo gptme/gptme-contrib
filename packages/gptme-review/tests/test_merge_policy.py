@@ -1,12 +1,12 @@
-"""gptme_contrib_lib/merge_policy.toml evaluation (ErikBjare/bob#1480: tier 0 approved 2026-11-15)."""
+"""gptme_review/merge_policy.toml evaluation (ErikBjare/bob#1480: tier 0 approved 2026-11-15)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
-from gptme_contrib_lib import merge_policy
-from gptme_contrib_lib.merge_policy import FileChange
+from gptme_review import merge_policy
+from gptme_review.merge_policy import FileChange
 
 
 class Classifier:

@@ -35,7 +35,6 @@ members = [
     "gptme-claude-code",
     "gptme-codegraph",
     "gptme-consortium",
-    "gptme-contrib-lib",
     "gptme-contrib-workspace",
     "gptme-coordination",
     "gptme-daily-briefing",
@@ -1984,33 +1983,6 @@ requires-dist = [
 provides-extras = ["test"]
 
 [[package]]
-name = "gptme-contrib-lib"
-version = "0.1.0"
-source = { editable = "packages/gptme-contrib-lib" }
-
-[package.optional-dependencies]
-dev = [
-    { name = "mypy" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-]
-test = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0" },
-    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
-    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=0.23.0" },
-    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0.0" },
-]
-provides-extras = ["dev", "test"]
-
-[[package]]
 name = "gptme-contrib-workspace"
 version = "0.1.0"
 source = { editable = "." }
@@ -2530,7 +2502,6 @@ source = { editable = "packages/gptme-review" }
 dependencies = [
     { name = "bobutils" },
     { name = "gptme-block-registry" },
-    { name = "gptme-contrib-lib" },
     { name = "gptme-usage" },
 ]
 
@@ -2538,7 +2509,6 @@ dependencies = [
 requires-dist = [
     { name = "bobutils", editable = "packages/bobutils" },
     { name = "gptme-block-registry", editable = "packages/gptme-block-registry" },
-    { name = "gptme-contrib-lib", editable = "packages/gptme-contrib-lib" },
     { name = "gptme-usage", editable = "packages/gptme-usage" },
 ]
 

@@ -102,7 +102,7 @@ def test_rename_between_allowed_paths_stays_eligible_by_category() -> None:
 
 
 def test_moving_merge_policy_away_needs_a_human() -> None:
-    source = "packages/gptme-contrib-lib/src/gptme_contrib_lib/merge_policy.toml"
+    source = "packages/gptme-review/src/gptme_review/merge_policy.toml"
     result = _evaluate(REPO, [{"path": "scripts/policy.toml", "previous_path": source}])
     assert "Merge policy authority changes require human merge" in result.reasons
 

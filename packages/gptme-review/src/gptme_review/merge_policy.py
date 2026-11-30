@@ -18,7 +18,7 @@ from typing import Any, Protocol
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef,import-not-found]
+    import tomli as tomllib  # type: ignore[no-redef]
 
 POLICY_PATH = Path(__file__).with_suffix(".toml")
 

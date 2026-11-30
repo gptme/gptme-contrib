@@ -37,7 +37,6 @@ TYPECHECKED_PACKAGES = {
     "gptme-block-registry",
     "gptme-browser-semantic",
     "gptme-codegraph",
-    "gptme-contrib-lib",
     "gptme-coordination",
     "gptme-daily-briefing",
     "gptme-dashboard",
