@@ -22,10 +22,21 @@ def existing_finding_fps(
     run: Callable[..., Any],
     repo: str,
     number: int,
+    full_sha: str,
     thread_entry: Callable[[str], dict | None],
     error: type[Exception],
 ) -> set[str]:
-    """Fingerprints already present on any review thread, open or resolved.
+    """Fingerprints already present on a review thread at ``full_sha``.
+
+    Scoped to the current head on purpose. A fingerprint from an older commit
+    must not suppress re-posting: a still-reproducing finding whose earlier
+    thread was resolved (without a rejecting reply) has no live thread to
+    dispose, and skipping it would hide an unfixed defect behind a stale
+    resolution. Re-posting at a new head creates a fresh thread the disposition
+    step can act on, matching how line-anchored findings behave.
+
+    Within one head the dedupe still holds, so a partially published review can
+    be retried without stacking duplicate file-level threads.
 
     Read strictly: an unreadable list raises ``error`` rather than returning an
     empty set, because "could not read" must not become permission to post a
@@ -56,6 +67,8 @@ def existing_finding_fps(
         comments = [c for page in pages if isinstance(page, list) for c in page]
     fps: set[str] = set()
     for comment in comments:
+        if str(comment.get("commit_id") or "") != full_sha:
+            continue
         entry = thread_entry(str(comment.get("body") or ""))
         if entry and entry.get("fp"):
             fps.add(str(entry["fp"]))
@@ -77,7 +90,7 @@ def post_file_level_comments(
     bad comment cannot discard the whole publication.
     """
     try:
-        already = existing_finding_fps(run, repo, number, thread_entry, error)
+        already = existing_finding_fps(run, repo, number, full_sha, thread_entry, error)
     except error as exc:
         print(
             f"warning: {exc}; leaving {len(comments)} file-level finding(s) in "
@@ -116,4 +129,6 @@ def post_file_level_comments(
             )
         else:
             posted += 1
+            if fp:
+                already.add(fp)
     return posted, failed
