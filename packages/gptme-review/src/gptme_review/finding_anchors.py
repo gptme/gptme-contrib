@@ -187,20 +187,30 @@ def published_finding_comment_ids(
     if len(anchored) >= len(fps):
         return anchored
 
+    comments: Sequence[Mapping[str, object]] | None = None
     for attempt in range(max(1, attempts)):
         try:
             comments = fetch_comments()
         except Exception:  # noqa: BLE001 - an unreadable read must not anchor
-            return anchored or None
-        ours = _reviewer_root_ids(comments, classify, reviewer_login)
-        for fp, cid in _pick_roots(
-            ours,
-            fps - set(anchored),
-            raw_by_id=_by_id(comments),
-            head_sha=head_sha,
-        ).items():
-            anchored.setdefault(fp, cid)
-        if len(anchored) >= len(fps) or attempt == max(1, attempts) - 1:
+            # A transient refusal (rate limit, 5xx, timeout) is exactly the
+            # kind of lag the retry exists for; retry, then fail closed.
+            comments = None
+        if comments is not None:
+            ours = _reviewer_root_ids(comments, classify, reviewer_login)
+            for fp, cid in _pick_roots(
+                ours,
+                fps - set(anchored),
+                raw_by_id=_by_id(comments),
+                head_sha=head_sha,
+            ).items():
+                anchored.setdefault(fp, cid)
+            if len(anchored) >= len(fps):
+                break
+        if attempt == max(1, attempts) - 1:
             break
         time.sleep(delay_s)
+    # Nothing anchored and the last read was unreadable: omit the key entirely
+    # so the consumer holds every finding rather than reading an empty map.
+    if not anchored and comments is None:
+        return None
     return anchored

@@ -113,6 +113,28 @@ def test_fetch_review_comments_strict_raises_on_a_refused_read(alice_io):
     assert w.fetch_review_comments("o/r", 7) == []
 
 
+def test_published_finding_comment_ids_retries_after_a_transient_refusal(alice_io):
+    """A 502/rate-limit on the first read must not end anchoring immediately."""
+    calls: list[int] = []
+
+    def flaky(repo, number):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ReviewError("502")
+        return [_finding_comment(10, "aaa111")]
+
+    w = _bound_with(alice_io)
+    ids = finding_anchors.published_finding_comment_ids(
+        [{"fp": "aaa111"}],
+        fetch_comments=lambda: flaky("o/r", 7),
+        classify=w._classify_review_comments,
+        attempts=2,
+        delay_s=0,
+    )
+    assert ids == {"aaa111": 10}
+    assert len(calls) == 2
+
+
 def test_published_finding_comment_ids_skips_the_read_without_findings(alice_io):
     def boom(repo, number):
         raise AssertionError("must not read comments without findings")
