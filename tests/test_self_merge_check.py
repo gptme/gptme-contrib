@@ -3402,13 +3402,24 @@ def test_contrib_basename_collision_denylists_generic_review_py() -> None:
     """contrib#2344: review.py is a generic module name (same class as cli.py,
     config.py, utils.py), so a new package's review.py must not route on
     basename collision even though gptme-lessons-extras also ships review.py.
-    Erik approved an explicit overlap disposition for that pair."""
+    Erik approved an explicit overlap disposition for that pair.
+
+    The existing-basename index is stubbed so the assertion exercises the
+    denylist itself, not whether this checkout happens to contain another
+    src/**/review.py. Without the stub the test passes vacuously in a partial
+    checkout, and removing the denylist entry would go unnoticed.
+    """
     files = [
         "packages/gptme-brand-new-reviewer/src/gptme_brand_new_reviewer/review.py",
     ]
-    _category, reasons = self_merge_check.contrib_classify_category(
-        files, "gptme/gptme-contrib"
-    )
+    with patch.object(
+        self_merge_check,
+        "_contrib_existing_src_basenames",
+        return_value={"review.py": frozenset({"gptme-lessons-extras"})},
+    ):
+        _category, reasons = self_merge_check.contrib_classify_category(
+            files, "gptme/gptme-contrib"
+        )
     collision_reasons = [r for r in reasons if "basename collides" in r]
     assert not collision_reasons, collision_reasons
 
