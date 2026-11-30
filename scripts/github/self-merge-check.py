@@ -4525,6 +4525,17 @@ def _gate_authority_reasons(touched: Sequence[str]) -> list[str]:
         for p in normalized
     ):
         reasons.append("Review policy authority changes require human merge")
+    # The rest of the package produces the merge evidence itself: review_main.py
+    # writes the marker and summary the gate reads, writer.py renders it and
+    # file_level_threads.py is merge evidence. An allowlist may waive the
+    # sensitive-prefix stop, so hold these unconditionally too (erik, 2026-11-30,
+    # matching bob#1650).
+    if not reasons and any(
+        p.startswith("packages/gptme-review/src/gptme_review/") for p in normalized
+    ):
+        reasons.append(
+            "Review package produces merge evidence; changes require human merge"
+        )
     return reasons
 
 
