@@ -1577,7 +1577,9 @@ def review_main(
 
     if args.dry_run:
         for c in inline:
-            print(f"  {c['path']}:{c['line']} — {c['body'][:100]}")
+            # A file-level thread carries no ``line`` (see thread_attachment);
+            # indexing it unconditionally aborts the preview with KeyError.
+            print(f"  {c['path']}:{c.get('line', 'file-level')} — {c['body'][:100]}")
 
     # The review above can run for tens of minutes (agent engine). Re-check the
     # PR's head right before publishing: if a fixup landed while we were

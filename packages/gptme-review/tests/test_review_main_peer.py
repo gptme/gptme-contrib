@@ -514,3 +514,22 @@ def test_thread_attachment_falls_back_to_a_changed_file():
         "path": "app.py"
     }
     assert thread_attachment({"file": "app.py", "line": 5}, {}) is None
+
+
+def test_dry_run_preview_handles_a_file_level_thread(monkeypatch, capsys, tmp_path):
+    """``--dry-run`` must not index ``line`` on a file-level thread.
+
+    The preview loop used ``c['line']`` unconditionally, so any dry run with an
+    unanchored finding crashed with KeyError after computing the whole review.
+    """
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    findings = [
+        {"file": "app.py", "line": 3, "severity": "P1", "body": "anchored"},
+        {"file": "app.py", "line": 99, "severity": "P1", "body": "unanchored"},
+    ]
+    io = _e2e_io(calls, findings=findings)
+    rc = writer.bind_io(io).review_main(["alice/repo", "7", "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "app.py:file-level" in out, out
