@@ -2576,6 +2576,8 @@ notification_latest_commenter_login() {
     [ -n "$comment_url" ] || return 0
     # gh api takes an API path; strip the host when the payload carries a full URL.
     path="${comment_url#https://api.github.com/}"
+    # Any other host left intact would be passed to gh api as a bogus path.
+    case "$path" in *"://"*) return 0 ;; esac
     gh api "$path" --jq '.user.login // ""' 2>/dev/null || true
 }
 
