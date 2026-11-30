@@ -296,11 +296,13 @@ SENSITIVE_PATH_PREFIXES = (
     # Use prefix without extension — catches hyphen/underscore variants and versioned copies
     # e.g. self-merge-check.py, self_merge_check.py, self-merge-check-v2.py all match
     "scripts/github/self-merge-check",
-    # Authorization code and data must never inherit packages/** tooling rights.
-    "packages/gptme-review/src/gptme_review/merge_policy",
-    # policy.py (formerly ai_review_policy) holds blocking_shortfall, which
-    # decides whether an AI review blocks a merge.
-    "packages/gptme-review/src/gptme_review/policy",
+    # The whole review package produces merge evidence (review_main.py writes
+    # the marker and summary the gate reads; writer.py renders it; policy.py
+    # holds blocking_shortfall, which decides whether a review blocks a merge).
+    # A change here can alter what the gate believes about a PR, so it must
+    # never inherit packages/** self-merge rights. Prefix (trailing slash)
+    # covers every module, including new ones.
+    "packages/gptme-review/src/gptme_review/",
     "scripts/github/merge-policy",
     "scripts/github/pr-greptile-trigger",
     "scripts/github/greptile-helper",
