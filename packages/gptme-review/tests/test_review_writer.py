@@ -1518,7 +1518,7 @@ def test_publish_review_skips_a_file_level_comment_with_an_existing_thread(
     """Re-posting a file-level comment on retry would duplicate its thread."""
     captured: dict = {}
     existing = json.dumps(
-        [[{"body": _file_level_comment()["body"], "commit_id": "a" * 40}]]
+        [[{"body": _file_level_comment()["body"], "original_commit_id": "a" * 40}]]
     )
     w, _ = _publish_io(alice_io, _file_level_run(captured, existing=existing))
     inline = [_file_level_comment()]
@@ -1537,7 +1537,7 @@ def test_publish_review_reposts_a_file_level_finding_from_an_older_head(
     """
     captured: dict = {}
     existing = json.dumps(
-        [[{"body": _file_level_comment()["body"], "commit_id": "b" * 40}]]
+        [[{"body": _file_level_comment()["body"], "original_commit_id": "b" * 40}]]
     )
     w, _ = _publish_io(alice_io, _file_level_run(captured, existing=existing))
     inline = [_file_level_comment()]

@@ -67,7 +67,13 @@ def existing_finding_fps(
         comments = [c for page in pages if isinstance(page, list) for c in page]
     fps: set[str] = set()
     for comment in comments:
-        if str(comment.get("commit_id") or "") != full_sha:
+        # GitHub moves ``commit_id`` forward as the PR head moves; only
+        # ``original_commit_id`` is immutable provenance for the head the
+        # thread was posted against (see writer._comment_posting_heads).
+        posted_head = str(
+            comment.get("original_commit_id") or comment.get("commit_id") or ""
+        )
+        if posted_head != full_sha:
             continue
         entry = thread_entry(str(comment.get("body") or ""))
         if entry and entry.get("fp"):
