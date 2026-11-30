@@ -185,3 +185,18 @@ def test_published_finding_comment_ids_ignores_third_party_roots_in_fallback(ali
         attempts=1,
     )
     assert ids == {}
+
+
+def test_published_finding_comment_ids_matches_the_reviewer_login_case_insensitively(
+    alice_io,
+):
+    """GitHub logins are case-insensitive; an exact compare would drop our roots."""
+    w = _bound_with(alice_io)
+    ids = finding_anchors.published_finding_comment_ids(
+        [{"fp": "aaa111"}],
+        fetch_comments=lambda: [_finding_comment(10, "aaa111", login="Alice-Agent")],
+        classify=w._classify_review_comments,
+        reviewer_login="alice-agent",
+        attempts=1,
+    )
+    assert ids == {"aaa111": 10}

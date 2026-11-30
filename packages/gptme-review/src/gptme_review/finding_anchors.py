@@ -122,10 +122,13 @@ def _reviewer_root_ids(
     for comment in comments:
         user = comment.get("user")
         if isinstance(user, Mapping):
-            authors[comment.get("id")] = user.get("login")
-    return {
-        cid: entry for cid, entry in ours.items() if authors.get(cid) == reviewer_login
-    }
+            login = user.get("login")
+            # GitHub logins compare case-insensitively.
+            authors[comment.get("id")] = (
+                login.casefold() if isinstance(login, str) else login
+            )
+    want = reviewer_login.casefold()
+    return {cid: entry for cid, entry in ours.items() if authors.get(cid) == want}
 
 
 def published_finding_comment_ids(
