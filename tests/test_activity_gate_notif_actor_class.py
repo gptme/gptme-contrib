@@ -36,7 +36,7 @@ NOTIF_NUMBER = 660
 
 FAKE_GH = r"""#!/usr/bin/env python3
 from __future__ import annotations
-import json, os, subprocess as sp, sys
+import json, os, re, subprocess as sp, sys
 
 argv = sys.argv[1:]
 notif_updated = os.environ.get("TEST_NOTIF_UPDATED_AT", "2026-08-26T17:15:04Z")
@@ -50,6 +50,8 @@ head_sha = os.environ.get("TEST_HEAD_SHA", "a65ead926a4080f6a17de9af384a6a87774f
 comments = json.loads(os.environ.get("TEST_COMMENTS_JSON", "[]"))
 reviews = json.loads(os.environ.get("TEST_REVIEWS_JSON", "[]"))
 inline_comments = json.loads(os.environ.get("TEST_INLINE_COMMENTS_JSON", "[]"))
+latest_comment_url = os.environ.get("TEST_LATEST_COMMENT_URL", "")
+latest_comment_login = os.environ.get("TEST_LATEST_COMMENT_LOGIN", "ErikBjare")
 
 
 def apply_jq(data, jq_expr):
@@ -95,10 +97,15 @@ if argv[0] == "api":
                 "title": "build(deps): bump aw-webui",
                 "url": f"https://api.github.com/repos/{notif_repo}/pulls/{notif_number}",
                 "type": subject_type,
+                "latest_comment_url": latest_comment_url,
             },
             "repository": {"full_name": notif_repo},
         }]
         print(apply_jq(notifs, jq_expr))
+        sys.exit(0)
+    # Single-comment lookup for subject.latest_comment_url (last_commenter).
+    if re.search(r"/comments/\d+$", endpoint):
+        print(apply_jq({"user": {"login": latest_comment_login}}, jq_expr))
         sys.exit(0)
     if "/issues/" in endpoint and "/comments" in endpoint:
         if "--paginate" in argv:
@@ -142,6 +149,8 @@ def _run_gate(
     author: str = "test-author",
     prior_timestamp: str | None = None,
     output_format: str = "jsonl",
+    subject_type: str = "PullRequest",
+    latest_comment_url: str = "",
 ) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp / "gh"
     fake_gh.write_text(FAKE_GH)
@@ -152,6 +161,8 @@ def _run_gate(
     env["TEST_NOTIF_REPO"] = NOTIF_REPO
     env["TEST_NOTIF_NUMBER"] = str(NOTIF_NUMBER)
     env["TEST_NOTIF_REASON"] = reason
+    env["TEST_SUBJECT_TYPE"] = subject_type
+    env["TEST_LATEST_COMMENT_URL"] = latest_comment_url
     env["TEST_COMMENTS_JSON"] = json.dumps(comments or [])
     env["TEST_REVIEWS_JSON"] = json.dumps(reviews or [])
     env["TEST_INLINE_COMMENTS_JSON"] = json.dumps(inline_comments or [])
@@ -634,3 +645,47 @@ def test_first_sight_human_before_coverage_report_is_preserved(
             assert emitted[0]["detail"] == f"{reason}; actor_class=human"
         else:
             assert "notifications — 1 actionable" in result.stdout
+
+
+def test_mention_detail_carries_last_commenter_login():
+    """A mention notification resolves its commenter so asks class it as erik.
+
+    The notification reason alone carries no actor, so the asks projection
+    fell back to the generic human budget (ErikBjare/bob#1656 ask 6).
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        result = _run_gate(
+            tmp,
+            state_dir,
+            reason="mention",
+            subject_type="Issue",
+            latest_comment_url=(
+                "https://api.github.com/repos/ActivityWatch/aw-server-rust"
+                "/issues/comments/123456"
+            ),
+        )
+        assert result.returncode == 0, result.stderr
+        emitted = _emitted_notifications(result.stdout)
+        assert len(emitted) == 1, result.stdout
+        assert emitted[0]["detail"] == "mention; last_commenter: ErikBjare"
+
+
+def test_notification_detail_omits_last_commenter_without_url():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        result = _run_gate(
+            tmp,
+            state_dir,
+            reason="mention",
+            subject_type="Issue",
+            latest_comment_url="",
+        )
+        assert result.returncode == 0, result.stderr
+        emitted = _emitted_notifications(result.stdout)
+        assert len(emitted) == 1, result.stdout
+        assert emitted[0]["detail"] == "mention"

@@ -2564,6 +2564,21 @@ notification_latest_actor_class() {
     ' 2>/dev/null || printf 'unknown'
 }
 
+# Return the login of the comment a notification's subject.latest_comment_url
+# points at, or empty when there is no URL / the lookup fails. The notification
+# reason alone carries no actor, so the asks projection classified a principal
+# mention as the generic human budget (ErikBjare/bob#1656 ask 6). One gh api
+# call per emitted notification; failure is non-fatal (detail simply omits the
+# field and the old fallback applies).
+# Args: <comment_api_url>
+notification_latest_commenter_login() {
+    local comment_url="$1" path
+    [ -n "$comment_url" ] || return 0
+    # gh api takes an API path; strip the host when the payload carries a full URL.
+    path="${comment_url#https://api.github.com/}"
+    gh api "$path" --jq '.user.login // ""' 2>/dev/null || true
+}
+
 # Check for actionable unread notifications (review requests, mentions, assigns, author, comments)
 # State-tracked by notification ID to avoid re-triggering for the same unread notification.
 # Returns individual notification items in jsonl mode, count in markdown mode.
@@ -2626,7 +2641,8 @@ def notification_priority:
             number: (.subject.url // "" | split("/") | last | tonumber? // 0),
             title: .subject.title,
             detail: .reason,
-            subject_type: (.subject.type // "")
+            subject_type: (.subject.type // ""),
+            latest_comment_url: (.subject.latest_comment_url // "")
         }' 2>/dev/null | while IFS= read -r item; do
             local notif_id notif_updated state_file map_file prior repo number
             notif_id=$(echo "$item" | jq -r '.id')
@@ -2657,7 +2673,7 @@ def notification_priority:
                 # mention/assign/review_requested stay emit-eligible — those
                 # are human asks. Persist so we don't retry until updated_at
                 # advances, but do not count against the per-run cap.
-                local _subj_type _notif_reason _actor_class=""
+                local _subj_type _notif_reason _actor_class="" _last_commenter=""
                 _subj_type=$(echo "$item" | jq -r '.subject_type // ""')
                 _notif_reason=$(echo "$item" | jq -r '.detail // ""')
                 if [ "$_subj_type" = "PullRequest" ] \
@@ -2725,6 +2741,13 @@ def notification_priority:
                         continue
                     fi
                 fi
+                # The notification reason alone does not say *who* mentioned or
+                # assigned: the asks projection then falls back to the generic
+                # human budget, so Erik's mention was classed human/medium
+                # (ErikBjare/bob#1656 ask 6). Resolve the author of the comment
+                # the notification points at and carry the login on the detail.
+                _last_commenter=$(notification_latest_commenter_login \
+                    "$(printf '%s' "$item" | jq -r '.latest_comment_url // ""')")
                 _notif_emitted=$((_notif_emitted + 1))
                 if [ "$_notif_emitted" -le "$max_notif_per_run" ]; then
                     # Emit first so a jq failure leaves the state file untouched and the
@@ -2732,12 +2755,12 @@ def notification_priority:
                     # carry the actor class on the detail string so reason + actor
                     # survive into the grouped work file and the dispatch ledger.
                     printf '%s' "$item" | jq -c \
-                        --arg detail "$_notif_reason${_actor_class:+; actor_class=$_actor_class}" \
+                        --arg detail "$_notif_reason${_actor_class:+; actor_class=$_actor_class}${_last_commenter:+; last_commenter: $_last_commenter}" \
                         '.notification_state = {
                             id: (.id | tostring),
                             updated_at: (.updated_at | tostring)
                         }
-                        | del(.id, .updated_at, .subject_type)
+                        | del(.id, .updated_at, .subject_type, .latest_comment_url)
                         | .detail = $detail'
                     printf '%s' "$notif_updated" > "$state_file"
                     [ "$number" -gt 0 ] 2>/dev/null && printf '%s#%s' "$repo" "$number" > "$map_file"
