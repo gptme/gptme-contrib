@@ -63,12 +63,16 @@ _REF_RE = re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$")
 
 
 def _gate_module() -> Any:
+    module_name = "_self_merge_check"
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(
-        "_self_merge_check", _HERE / "self-merge-check.py"
+        module_name, _HERE / "self-merge-check.py"
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(spec.name, mod)  # dataclasses resolve via sys.modules
+    sys.modules[module_name] = mod  # dataclasses resolve via sys.modules
     spec.loader.exec_module(mod)
     return mod
 
