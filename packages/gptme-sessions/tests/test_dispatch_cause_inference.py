@@ -34,6 +34,8 @@ _PRODUCER_VARS = (
     "PM_DISPATCH_ID",
     "PM_WORK_FILE",
     "INVOCATION_ID",
+    "AGENT_BOUND_ITEM",
+    "BOB_BOUND_ITEM",
 )
 
 
@@ -126,6 +128,7 @@ def test_event_cause_carries_pr_and_type():
         "task": None,
         "pr": "gptme/gptme#42",
         "event_type": "review",
+        "bound_item": "pr:gptme/gptme#42",
     }
     assert session_trigger(cause) == "dispatch"
 
@@ -179,6 +182,38 @@ def test_systemd_invocation_is_not_a_timer():
     assert cause["kind"] == "systemd"
     # An invocation ID proves a service ran, not that a timer fired it.
     assert session_trigger(cause) == "unknown"
+
+
+def test_bound_item_names_the_claimed_task():
+    cause = infer_cause({"CASCADE_INTENT": json.dumps({"task_id": "fix-thing"})})
+    assert cause["task"] == "fix-thing"
+    assert cause["bound_item"] == "task:fix-thing"
+
+
+def test_bound_item_uses_pr_for_an_event_cause():
+    cause = infer_cause(
+        {
+            "EVENT_ID": "evt-1",
+            "EVENT_URL": "https://github.com/o/r/pull/7",
+        }
+    )
+    assert cause["pr"] == "o/r#7"
+    assert cause["bound_item"] == "pr:o/r#7"
+
+
+def test_bound_item_host_stamp_wins():
+    cause = infer_cause(
+        {
+            "AGENT_BOUND_ITEM": "msg:abc123",
+            "CASCADE_INTENT": json.dumps({"task_id": "fix-thing"}),
+        }
+    )
+    assert cause["bound_item"] == "msg:abc123"
+
+
+def test_unbound_launch_has_no_bound_item():
+    cause = infer_cause({})
+    assert "bound_item" not in cause
 
 
 def test_unknown_when_nothing_is_set():
