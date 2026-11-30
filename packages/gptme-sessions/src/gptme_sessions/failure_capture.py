@@ -443,7 +443,6 @@ def classify_failure_reason(
             # it must land in quota — otherwise the session is bucketed as
             # `noop-hard` and pollutes dispatch-realization supply readouts.
             or "usage_limit_exceeded" in lower
-            or "hit your usage limit" in lower
         ):
             return FAILURE_REASON_QUOTA
         # Check invalid_request_error BEFORE auth: a 400 bad-request from a
@@ -459,6 +458,14 @@ def classify_failure_reason(
         # a genuine 429; those are the same capacity/throttling family.
         if _mentions_http_429(error_text) or "weekly limit" in lower or "rate_limit_event" in lower:
             return FAILURE_REASON_RATE_LIMIT
+        # Codex/ChatGPT usage cap also surfaces as a plain body ("You've hit your
+        # usage limit. Try again at <date>") without the codex_error_info prefix.
+        # Checked AFTER the explicit 429/weekly-limit branch: the phrase is not
+        # status-code-specific, so a genuine throttle ("429 Too Many Requests:
+        # You've hit your usage limit for this hour") must stay a rate limit
+        # rather than inflate the quota count.
+        if "hit your usage limit" in lower:
+            return FAILURE_REASON_QUOTA
         # gptme OpenAI-stream IndexError is a harness/parser crash. Checked
         # after quota and after a precise HTTP 429 so billing and real 429s
         # still win, and after the old greedy ``"429" in error_text`` was

@@ -446,6 +446,26 @@ def test_classify_quota_codex_usage_limit_body_without_code():
     assert result == FAILURE_REASON_QUOTA
 
 
+def test_classify_http_429_usage_limit_phrase_stays_rate_limit():
+    """A genuine 429 throttle mentioning "usage limit" is rate_limit, not quota.
+
+    The plain "hit your usage limit" phrase is not status-code-specific, so it is
+    checked after the explicit 429 branch; otherwise a per-hour throttle body
+    would inflate the quota count and deflate rate_limit in the readout.
+    """
+    result = classify_failure_reason(
+        exit_code=1,
+        duration_seconds=30,
+        input_tokens=0,
+        has_assistant_turn=False,
+        error_text=(
+            "HTTP/1.1 429 Too Many Requests: You've hit your usage limit for "
+            "this hour. Please try again later."
+        ),
+    )
+    assert result == FAILURE_REASON_RATE_LIMIT
+
+
 def test_classify_auth_body_is_not_quota():
     """A 401/403 credential body must not be masked as quota by the new markers."""
     result = classify_failure_reason(
