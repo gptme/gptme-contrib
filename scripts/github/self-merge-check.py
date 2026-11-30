@@ -151,12 +151,19 @@ def _load_review_module(name: str) -> Any:
     engine and its dependencies) from a plain script that only needs the
     policy data/evaluator.
     """
+    module_name = f"_gptme_review_{name}"
+    # Reuse a prior load so two callers (this script and merge-policy.py) share
+    # one module object: separate copies would mean distinct FileChange/Verdict
+    # classes, breaking identity checks and get_type_hints resolution.
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(
-        f"_gptme_review_{name}", _REVIEW_PKG_SRC / "gptme_review" / f"{name}.py"
+        module_name, _REVIEW_PKG_SRC / "gptme_review" / f"{name}.py"
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(spec.name, mod)  # dataclasses resolve via sys.modules
+    sys.modules[module_name] = mod  # dataclasses resolve via sys.modules
     spec.loader.exec_module(mod)
     return mod
 

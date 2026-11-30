@@ -89,7 +89,6 @@ Reusable Python packages, installable individually. See [packages/README.md](./p
 | [gptme-browser-semantic](./packages/gptme-browser-semantic/) | Semantic browser primitives (observe/act/extract) for gptme computer-use — Path A: ARIA-snapshot scoring over gptme |
 | [gptme-cc-memory](./packages/gptme-cc-memory/) | Typed, git-tracked, hook-injected session memory for Claude Code — memory types, retention scoring, behavioral correction semantics, and prompt injection |
 | [gptme-codegraph](./packages/gptme-codegraph/) | Structural code retrieval for gptme via tree-sitter (callers, callees, blast radius) |
-
 | [gptme-coordination](./packages/gptme-coordination/) | Generic inter-agent coordination via SQLite: work claims, message bus |
 | [gptme-daily-briefing](./packages/gptme-daily-briefing/) | Generic daily-briefing bundle schema and collectors for gptme agents |
 | [gptme-dashboard](./packages/gptme-dashboard/) | Static dashboard generator for gptme workspaces |

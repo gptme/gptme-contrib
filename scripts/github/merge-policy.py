@@ -37,12 +37,18 @@ _REVIEW_PKG_SRC = (
 
 def _review_module(name: str) -> Any:
     """Load a gptme_review policy module by path without its heavy package __init__."""
+    module_name = f"_gptme_review_{name}"
+    # Share one module object with self-merge-check.py's loader: separate copies
+    # would mean distinct FileChange/Verdict classes and broken identity checks.
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(
-        f"_gptme_review_{name}", _REVIEW_PKG_SRC / f"{name}.py"
+        module_name, _REVIEW_PKG_SRC / f"{name}.py"
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(spec.name, mod)  # dataclasses resolve via sys.modules
+    sys.modules[module_name] = mod  # dataclasses resolve via sys.modules
     spec.loader.exec_module(mod)
     return mod
 
