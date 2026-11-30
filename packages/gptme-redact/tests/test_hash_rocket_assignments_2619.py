@@ -86,6 +86,11 @@ def test_truncated_hash_rocket_secret_is_redacted(text: str) -> None:
         "items.map(key=>'x')",
         "fetch(u).then(token=>'Bearer '+token)",
         'token=>"Bearer "+t',
+        # Spaced arrows with a quoted body used to match the shell-word pattern
+        # via ``>`` + ``'x'`` as two fragments; the `[ \t]*` in the exclusion
+        # covers the spaced form too.
+        "token => 'x'",
+        "token =>'x'",
     ],
 )
 def test_arrow_functions_and_non_secrets_do_not_fire(text: str) -> None:
@@ -103,9 +108,42 @@ def test_truncated_backslash_does_not_swallow_next_line() -> None:
     assert "next line" in out
 
 
-def test_truncated_value_does_not_run_to_a_later_quote() -> None:
-    # A later line's quote must not close a truncated hash-rocket value.
+def test_truncated_value_over_redacts_rather_than_leaking() -> None:
+    # A truncated value followed by a later quote is redacted across the
+    # boundary (over-redaction) instead of leaking the secret tail. A
+    # line-scoped guard cannot tell an interior ``=>`` from a following entry
+    # and leaks in both directions, so unconditional spanning is preferred
+    # (#2647). The following entry's key survives; only the intervening line is
+    # swallowed.
     out = _redacted("'password' => '" + SECRET + "\\\nnext line, 'name' => 'Bob'")
     assert SECRET not in out
-    assert "next line" in out
+    # The following entry's key survives: the value stops at its opening quote.
+    assert "'name'" in out
+    assert "Bob" in out
+
+
+def test_complete_multiline_value_is_fully_redacted() -> None:
+    # PHP single-quoted strings may contain raw newlines, so a complete value
+    # that closes on a later line must be redacted whole, not truncated at the
+    # first line and leaking the tail (gptme/gptme-contrib#2647).
+    out = _redacted("'password' => 'line1\n" + SECRET + "'")
+    assert "line1" not in out
+    assert SECRET not in out
+    assert "[REDACTED:secret_assignment]" in out
+
+
+def test_complete_multiline_blob_is_fully_redacted() -> None:
+    # An embedded multi-line credential blob (e.g. a service-account JSON) that
+    # closes on its own line is redacted whole, while a following array entry
+    # on the next line survives (gptme/gptme-contrib#2647).
+    text = (
+        "'credential' => '{\n"
+        '  "type": "service_account",\n'
+        '  "note": "' + SECRET + '"\n'
+        "}'\n"
+        "'name' => 'Bob'"
+    )
+    out = _redacted(text)
+    assert SECRET not in out
+    assert "service_account" not in out
     assert "Bob" in out
