@@ -998,6 +998,11 @@ def test_classify_loop_control_paths_blocked(path: str) -> None:
     assert any("sensitive" in reason.lower() for reason in reasons)
 
 
+# Coverage for the gate's own sensitive paths / authority reasons lives in
+# tests/test_self_merge_gate_authority.py so this file does not grow past the
+# file-size ratchet limit.
+
+
 def test_evaluate_pr_warns_when_workspace_repos_empty() -> None:
     """Explicit opt-out (workspace_repos=[]) emits a warning but does not disqualify."""
     pr_data = {
