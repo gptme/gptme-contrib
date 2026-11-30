@@ -3324,7 +3324,9 @@ def _contrib_state_writes(paths: list[str]) -> list[str]:
     )
 
 
-def _contrib_basename_collisions(paths: list[str]) -> dict[str, frozenset[str]]:
+def _contrib_basename_collisions(
+    paths: list[str], previous_paths: Sequence[str] = ()
+) -> dict[str, frozenset[str]]:
     """basename -> OTHER packages already using it, for new files this PR adds.
 
     Scoped to packages/<name>/src/**/*.py so a same-named test fixture or
@@ -3337,9 +3339,27 @@ def _contrib_basename_collisions(paths: list[str]) -> dict[str, frozenset[str]]:
     Observed false positive: gptme-contrib#1636 adding 6 lines to
     gptme-voice's existing realtime/server.py, which also exists in
     gptme-dashboard.
+
+    ``previous_paths`` are rename sources. A cross-package move adds the file
+    in its new package while the checker's own checkout still holds the
+    to-be-deleted copy in the old one, so the destination collided with a file
+    the same PR removes. Ignore a package whose copy of this basename is being
+    renamed away by this PR (contrib#2655 moving merge_policy.py from
+    gptme-contrib-lib to gptme-review). A remaining copy in any other package
+    still collides.
     """
     existing = _contrib_existing_src_basenames()
     root = _contrib_repo_root()
+    removed_pkgs_by_basename: dict[str, set[str]] = {}
+    for raw in previous_paths:
+        parts = _contrib_normalize(raw).split("/")
+        if (
+            len(parts) >= 4
+            and parts[0] == "packages"
+            and parts[2] == "src"
+            and parts[-1].endswith(".py")
+        ):
+            removed_pkgs_by_basename.setdefault(parts[-1], set()).add(parts[1])
     collisions: dict[str, set[str]] = {}
     for raw in paths:
         normalized = _contrib_normalize(raw)
@@ -3358,7 +3378,11 @@ def _contrib_basename_collisions(paths: list[str]) -> dict[str, frozenset[str]]:
         if (root / normalized).is_file():
             continue
         pkg_name = parts[1]
-        other_pkgs = existing.get(basename, frozenset()) - {pkg_name}
+        other_pkgs = (
+            existing.get(basename, frozenset())
+            - {pkg_name}
+            - removed_pkgs_by_basename.get(basename, set())
+        )
         if other_pkgs:
             collisions.setdefault(basename, set()).update(other_pkgs)
     return {name: frozenset(pkgs) for name, pkgs in collisions.items()}
@@ -3383,7 +3407,9 @@ def _contrib_spec_doc_waived(doc_path: str, all_paths: list[str]) -> bool:
     )
 
 
-def _contrib_placement_route_reasons(paths: list[str]) -> list[str]:
+def _contrib_placement_route_reasons(
+    paths: list[str], previous_paths: Sequence[str] = ()
+) -> list[str]:
     """Path-shape checks that route a gptme-contrib PR to Erik.
 
     Each fired reason quotes, in one clause, the corpus cluster it encodes
@@ -3422,7 +3448,7 @@ def _contrib_placement_route_reasons(paths: list[str]) -> list[str]:
             "(auto-merge-analysis §3 cluster 2, contrib#1250)"
         )
 
-    collisions = _contrib_basename_collisions(paths)
+    collisions = _contrib_basename_collisions(paths, previous_paths)
     if collisions:
         detail = "; ".join(
             f"{basename} also in {', '.join(sorted(pkgs))}"
@@ -3574,7 +3600,7 @@ def contrib_classify_category(
     if any(is_bot_config(p) for p in touched):
         return None, ["Bot/CI config changes require human review under current policy"]
 
-    placement_reasons = _contrib_placement_route_reasons(paths)
+    placement_reasons = _contrib_placement_route_reasons(paths, previous_paths)
     if placement_reasons:
         return None, placement_reasons
 

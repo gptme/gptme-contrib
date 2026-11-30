@@ -3452,6 +3452,36 @@ def test_contrib_basename_collision_skips_existing_same_package_file() -> None:
     assert not collision_reasons, collision_reasons
 
 
+@pytest.mark.parametrize(
+    "existing,expect_collision",
+    [
+        ({"indexer.py": {"gptme-contrib-lib"}}, False),
+        ({"indexer.py": {"gptme-contrib-lib", "gptme-other"}}, True),
+    ],
+)
+def test_contrib_basename_collision_ignores_rename_source(
+    tmp_path: Path, existing: dict[str, set[str]], expect_collision: bool
+) -> None:
+    """contrib#2655: a pure cross-package move must not route as a collision."""
+    files = ["packages/gptme-review/src/gptme_review/indexer.py"]
+    previous = ["packages/gptme-contrib-lib/src/gptme_contrib_lib/indexer.py"]
+    with (
+        patch.object(
+            self_merge_check,
+            "_contrib_existing_src_basenames",
+            return_value={k: frozenset(v) for k, v in existing.items()},
+        ),
+        patch.object(self_merge_check, "_contrib_repo_root", return_value=tmp_path),
+    ):
+        _category, reasons = self_merge_check.contrib_classify_category(
+            files, "gptme/gptme-contrib", previous_paths=previous
+        )
+    collision = [r for r in reasons if "basename collides" in r]
+    assert bool(collision) is expect_collision, reasons
+    if expect_collision:
+        assert "gptme-other" in collision[0] and "gptme-contrib-lib" not in collision[0]
+
+
 def test_contrib_basename_collision_new_file_in_existing_package_routes() -> None:
     """A brand-new src file inside an already-allowed package still routes
     when its basename exists in another package — the skip is existence,
