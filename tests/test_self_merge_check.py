@@ -3462,8 +3462,13 @@ def test_contrib_basename_collision_skips_existing_same_package_file() -> None:
 def test_contrib_basename_collision_ignores_rename_source(
     tmp_path: Path, existing: dict[str, set[str]], expect_collision: bool
 ) -> None:
-    """contrib#2655: a pure cross-package move must not route as a collision."""
-    files = ["packages/gptme-review/src/gptme_review/indexer.py"]
+    """contrib#2655: a pure cross-package move must not route as a collision.
+
+    The destination must be a plain package: the whole gptme_review package is
+    a sensitive/gate-authority path (contrib#2660), so using it here would trip
+    the sensitive-path hard stop before the basename-collision rule runs.
+    """
+    files = ["packages/gptme-moved/src/gptme_moved/indexer.py"]
     previous = ["packages/gptme-contrib-lib/src/gptme_contrib_lib/indexer.py"]
     with (
         patch.object(
@@ -3851,3 +3856,26 @@ def test_evaluate_pr_other_repo_contrib_placement_rule_not_applied() -> None:
         "Files not in any allowed self-merge category" in r for r in result.reasons
     )
     mock_shapes.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "packages/gptme-review/src/gptme_review/review_main.py",
+        "packages/gptme-review/src/gptme_review/writer.py",
+        "packages/gptme-review/src/gptme_review/file_level_threads.py",
+        "packages/gptme-review/src/gptme_review/merge_policy.py",
+    ],
+)
+def test_whole_gptme_review_package_is_sensitive(path: str) -> None:
+    """Every review-package module produces merge evidence, not just policy.
+
+    review_main.py writes the marker and summary the gate reads, writer.py
+    renders it and the file-level thread path is merge evidence too. A change
+    to any of them must go through human review rather than inherit
+    ``packages/**`` self-merge rights (Erik, contrib#2656 follow-up).
+    """
+    assert self_merge_check.is_sensitive_path(path) is True
+    category, reasons = self_merge_check.classify_category([path])
+    assert category is None
+    assert any("sensitive" in reason.lower() for reason in reasons)

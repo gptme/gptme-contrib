@@ -567,3 +567,64 @@ def test_reconcile_matches_a_file_level_thread_by_fingerprint():
     kept, stale = w.reconcile_inline_threads([finding], threads)
     assert kept == {0: {"fp": entry["fp"], "severity": "P1"}}
     assert stale == []
+
+
+def test_e2e_failed_file_level_post_keeps_the_finding_in_summary_and_marker(
+    monkeypatch, capsys, tmp_path
+):
+    """A failed file-level post must not drop the finding from the review.
+
+    The file-level comment is the only *thread* for an unanchored finding, but
+    the summary body and the marker findings are what the self-merge gate and a
+    human read. If the post is rejected (HTTP 422/5xx) the finding must still be
+    published in both, so a failure degrades to summary-only evidence instead of
+    silently losing a blocking finding (Erik, contrib#2656 follow-up).
+    """
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    findings = [
+        {
+            "file": "app.py",
+            "line": 99,  # not a commentable line in DIFF -> file-level thread
+            "severity": "P1",
+            "body": "finding that must not vanish on a failed post",
+        }
+    ]
+    io = _e2e_io(calls, findings=findings)
+    base_run = io.run
+    attempted_posts: list = []
+
+    def run(cmd, **kw):
+        # Reject only the file-level single-comment POST.
+        if cmd[:3] == ["gh", "api", "repos/alice/repo/pulls/7/comments"] and (
+            "--input" in cmd
+        ):
+            attempted_posts.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="422")
+        return base_run(cmd, **kw)
+
+    io.run = run
+    w = writer.bind_io(io)
+    rc = w.review_main(["alice/repo", "7"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    # The rejected POST must actually have been attempted; otherwise the test
+    # would pass without exercising the failure it is named for (e.g. if the
+    # pre-post thread read failed closed and short-circuited before the POST).
+    assert attempted_posts, "the failing file-level POST was never attempted"
+
+    marker_bodies = [
+        arg
+        for c in calls
+        if c[0] == "run"
+        for arg in c[1]
+        if isinstance(arg, str) and "alice-ai-review {" in arg
+    ]
+    assert marker_bodies, "no verdict marker was published"
+    final = marker_bodies[-1]
+    # The finding's own text survives in the published summary/marker body...
+    assert "finding that must not vanish" in final, final
+    # ...and its identity is still in the machine-readable findings list.
+    state = w.marker_state(final)
+    assert state.get("findings"), state
+    assert any(f.get("severity") == "P1" for f in state["findings"]), state

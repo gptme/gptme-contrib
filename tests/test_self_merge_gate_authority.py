@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -64,3 +66,102 @@ def test_gate_authority_reasons_unconditional(path: str, expected_reason: str) -
 
 def test_gate_authority_reasons_ignore_unrelated_paths() -> None:
     assert self_merge_check._gate_authority_reasons(["scripts/other.py"]) == []
+
+
+def test_gate_authority_reasons_hold_the_whole_review_package() -> None:
+    """Every review-package module is unconditional authority, not just policy.
+
+    An allowlist can waive the sensitive-prefix stop, so the modules that
+    produce the merge evidence must also be held unconditionally (erik,
+    2026-11-30, matching bob#1650).
+    """
+    assert self_merge_check._gate_authority_reasons(
+        ["packages/gptme-review/src/gptme_review/writer.py"]
+    ) == ["Review package produces merge evidence; changes require human merge"]
+
+
+def _evaluate_pr_with_files(files: list[dict]) -> Any:
+    """Run evaluate_pr on a canned PR payload, independent of GitHub access."""
+    pr_data = {
+        "author": {"login": "TimeToBuildBob"},
+        "title": "Test PR",
+        "url": "https://github.com/gptme/gptme-contrib/pull/999",
+        "files": files,
+        "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "isDraft": False,
+        "state": "OPEN",
+        "reviewDecision": None,
+        "headRefOid": "abc123def456",
+        "labels": [],
+    }
+    with (
+        patch.object(self_merge_check, "fetch_pr", return_value=pr_data),
+        patch.object(self_merge_check, "get_gh_user", return_value="TimeToBuildBob"),
+        patch.object(self_merge_check, "merge_permission", return_value=True),
+        patch.object(self_merge_check, "ai_review_abstained", return_value=False),
+        patch.object(
+            self_merge_check, "_fetch_contrib_pr_file_shapes", return_value=[]
+        ),
+        patch.object(self_merge_check, "_fetch_pr_file_shapes", return_value=[]),
+        patch.object(self_merge_check, "run_gh_bytes", return_value=None),
+        patch.object(
+            self_merge_check, "_fetch_greptile_review_data", return_value=([], [])
+        ),
+        patch.object(
+            self_merge_check,
+            "fetch_greptile_status",
+            return_value={"has_review": True, "unresolved": 0, "total": 1},
+        ),
+        patch.object(self_merge_check, "greptile_summary_score", return_value=5),
+        patch.object(
+            self_merge_check, "greptile_summary_reviewed_commit", return_value=None
+        ),
+        patch.object(
+            self_merge_check,
+            "fetch_unresolved_human_threads",
+            return_value={"unresolved": 0, "total": 0, "authors": []},
+        ),
+    ):
+        return self_merge_check.evaluate_pr(
+            "gptme/gptme-contrib", 999, workspace_repos=["gptme/gptme-contrib"]
+        )
+
+
+def test_evaluate_pr_holds_a_change_to_policy_py() -> None:
+    result = _evaluate_pr_with_files(
+        [{"path": "packages/gptme-review/src/gptme_review/policy.py"}]
+    )
+    assert not result.eligible
+    assert "Review policy authority changes require human merge" in result.reasons
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        # Renamed onto policy.py: only the rename destination names it. The
+        # source must NOT start with ``policy`` or it would satisfy the bare
+        # ``startswith(".../gptme_review/policy")`` prefix on its own and the
+        # test could not show that the destination triggers the hold.
+        [
+            {
+                "path": "packages/gptme-review/src/gptme_review/policy.py",
+                "previous_path": "packages/gptme-review/src/gptme_review/review_rules.py",
+                "status": "renamed",
+            }
+        ],
+        # Renamed away from policy.py: only the rename source names it. The
+        # destination must NOT start with ``policy`` (e.g. ``policy_impl.py``
+        # would), so only ``previous_path`` can trigger the hold.
+        [
+            {
+                "path": "packages/gptme-review/src/gptme_review/review_rules.py",
+                "previous_path": "packages/gptme-review/src/gptme_review/policy.py",
+                "status": "renamed",
+            }
+        ],
+    ],
+)
+def test_evaluate_pr_holds_a_rename_that_touches_policy_py(files: list[dict]) -> None:
+    result = _evaluate_pr_with_files(files)
+    assert not result.eligible
+    assert "Review policy authority changes require human merge" in result.reasons

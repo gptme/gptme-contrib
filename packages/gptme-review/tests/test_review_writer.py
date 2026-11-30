@@ -1786,3 +1786,53 @@ def test_refused_marker_reread_publishes_nothing(alice_io, capsys, existing):
     assert "cannot read o/r#7 comments" in err
     assert "disappeared" not in err
     assert calls == []  # no POST/PATCH: an unreadable marker must not be duplicated
+
+
+def test_dispose_resolves_a_file_level_finding_thread(alice_io):
+    """Dispose must actually resolve a file-level thread, not only reconcile it.
+
+    contrib#2656 posts unanchored findings as ``subject_type=file`` comments, so
+    the disposition path has to treat such a thread as ours, reply/resolve it
+    like a line-anchored one. The prior test only exercised ``reconcile``; this
+    drives the two primitives dispose uses: the candidate list and the GraphQL
+    ``resolveReviewThread`` mutation (Erik, contrib#2656 follow-up).
+    """
+    from gptme_review.core import suppression_entry
+
+    finding = {"file": "app.py", "line": 99, "severity": "P1", "body": "unanchored"}
+    entry = suppression_entry(finding)
+    # Shape of a file-level thread: our marker + fp, and NO ``line`` anywhere.
+    body = (
+        "<!-- alice-ai-review-finding -->\n"
+        f"<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
+        "⚠️ **P1** — unanchored finding\n\n"
+        "<sub>File-level thread — this finding could not be anchored to a "
+        "diff line; reported location `app.py:99`.</sub>"
+    )
+    thread = {
+        "id": "PRRT_file_level",
+        "isResolved": False,
+        "body": body,
+        "author": "alice-agent",
+    }
+
+    # 1. The dispose candidate list includes our open file-level thread with its
+    #    stored fingerprint, so `--fingerprint` can select it.
+    w = writer.bind_io(alice_io)
+    ours = w.open_finding_threads([thread])
+    assert [t["id"] for t in ours] == ["PRRT_file_level"]
+    assert ours[0]["entry"]["fp"] == entry["fp"]
+
+    # 2. Resolving it emits the resolveReviewThread mutation addressed by the
+    #    thread node id — the second half of the reply-AND-resolve contract.
+    calls: list = []
+
+    def run(cmd, **kw):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    alice_io.run = run
+    assert w.resolve_review_thread("PRRT_file_level", "alice/repo") is True
+    joined = [" ".join(map(str, c)) for c in calls]
+    assert any("resolveReviewThread" in j for j in joined), calls
+    assert any("PRRT_file_level" in j for j in joined), calls
