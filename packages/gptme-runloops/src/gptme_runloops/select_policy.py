@@ -496,7 +496,7 @@ def check_account_ranks(policy: RoutingPolicy) -> list[Issue]:
 
     Only pools that declare ``end_target`` are planner accounts (fleet capacity
     planner phase 5). A non-planner pool may share the same ``usage_cache``
-    without being a consumer (live ``claude-max`` beside ``claude-bob``), so
+    without being a consumer (a non-planner pool beside the rank-0 owner), so
     grouping by cache alone would report a false duplicate rank 0. Consumers of
     one account are grouped by ``usage_cache`` (the account-wide reading); a
     planner pool without a cache is its own single-consumer account.
