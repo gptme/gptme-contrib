@@ -3398,24 +3398,31 @@ def test_contrib_basename_collision_wisdom_mcp_routes() -> None:
     assert "gptme-rag" in collision_reasons[0]
 
 
-def test_contrib_basename_collision_denylists_generic_review_py() -> None:
+def test_contrib_basename_collision_denylists_generic_review_py(
+    tmp_path: Path,
+) -> None:
     """contrib#2344: review.py is a generic module name (same class as cli.py,
     config.py, utils.py), so a new package's review.py must not route on
     basename collision even though gptme-lessons-extras also ships review.py.
     Erik approved an explicit overlap disposition for that pair.
 
-    The existing-basename index is stubbed so the assertion exercises the
-    denylist itself, not whether this checkout happens to contain another
-    src/**/review.py. Without the stub the test passes vacuously in a partial
-    checkout, and removing the denylist entry would go unnoticed.
+    Both inputs are stubbed so the assertion exercises the denylist itself:
+    the existing-basename index (not whether this checkout happens to ship
+    another src/**/review.py) and the repo root (so the same-package
+    existence check cannot short-circuit before the denylist check). Without
+    them the test passes vacuously and removing the denylist entry would go
+    unnoticed.
     """
     files = [
         "packages/gptme-brand-new-reviewer/src/gptme_brand_new_reviewer/review.py",
     ]
-    with patch.object(
-        self_merge_check,
-        "_contrib_existing_src_basenames",
-        return_value={"review.py": frozenset({"gptme-lessons-extras"})},
+    with (
+        patch.object(
+            self_merge_check,
+            "_contrib_existing_src_basenames",
+            return_value={"review.py": frozenset({"gptme-lessons-extras"})},
+        ),
+        patch.object(self_merge_check, "_contrib_repo_root", return_value=tmp_path),
     ):
         _category, reasons = self_merge_check.contrib_classify_category(
             files, "gptme/gptme-contrib"
