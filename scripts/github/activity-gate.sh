@@ -2741,15 +2741,17 @@ def notification_priority:
                         continue
                     fi
                 fi
-                # The notification reason alone does not say *who* mentioned or
-                # assigned: the asks projection then falls back to the generic
-                # human budget, so Erik's mention was classed human/medium
-                # (ErikBjare/bob#1656 ask 6). Resolve the author of the comment
-                # the notification points at and carry the login on the detail.
-                _last_commenter=$(notification_latest_commenter_login \
-                    "$(printf '%s' "$item" | jq -r '.latest_comment_url // ""')")
                 _notif_emitted=$((_notif_emitted + 1))
                 if [ "$_notif_emitted" -le "$max_notif_per_run" ]; then
+                    # The notification reason alone does not say *who* mentioned or
+                    # assigned: the asks projection then falls back to the generic
+                    # human budget, so a principal's mention was classed
+                    # human/medium (asks-SLO ask 6). Resolve the author of the
+                    # comment the notification points at and carry the login on
+                    # the detail. Only inside the emit branch: one gh api call per
+                    # emitted notification, not per emit-eligible candidate.
+                    _last_commenter=$(notification_latest_commenter_login \
+                        "$(printf '%s' "$item" | jq -r '.latest_comment_url // ""')")
                     # Emit first so a jq failure leaves the state file untouched and the
                     # notification is retried on the next run (emit-before-persist semantics).
                     # carry the actor class on the detail string so reason + actor
