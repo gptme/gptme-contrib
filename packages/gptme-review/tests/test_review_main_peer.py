@@ -438,3 +438,79 @@ def test_e2e_model_failure_publishes_nothing(monkeypatch, capsys, tmp_path):
         if isinstance(arg, str) and "alice-ai-review {" in arg
     ]
     assert not posted_markers, "a failed review must not publish a verdict marker"
+
+
+def test_e2e_unanchored_finding_posts_a_disposable_file_level_thread(
+    monkeypatch, capsys, tmp_path
+):
+    """A finding GitHub cannot anchor to a line still gets a resolvable thread.
+
+    Without one the self-merge gate counts it as undisposed forever and there is
+    nothing for a disposition to reply to or resolve (gptme/gptme#5381).
+    """
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    findings = [
+        {
+            "file": "app.py",
+            "line": 3,
+            "severity": "P1",
+            "body": "anchored finding",
+        },
+        {
+            "file": "app.py",
+            "line": 99,  # not a commentable line in DIFF
+            "severity": "P1",
+            "body": "finding the reviewer could not anchor",
+        },
+    ]
+    io = _e2e_io(calls, findings=findings)
+    captured: dict = {}
+    base_run = io.run
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "api", "repos/alice/repo/pulls/7/reviews"]:
+            captured["payload"] = json.loads(kw["input"])
+        return base_run(cmd, **kw)
+
+    io.run = run
+    rc = writer.bind_io(io).review_main(["alice/repo", "7"])
+    assert rc == 0, capsys.readouterr().out
+
+    payload = captured.get("payload")
+    assert payload is not None, "no native review was posted"
+    comments = payload["comments"]
+    anchored = [c for c in comments if "line" in c]
+    file_level = [c for c in comments if "line" not in c]
+    assert len(anchored) == 1, comments
+    assert len(file_level) == 1, comments
+    assert file_level[0]["path"] == "app.py"
+    body = file_level[0]["body"]
+    assert "alice-ai-review-finding" in body
+    assert "alice-ai-review-fp" in body
+    assert "File-level thread" in body
+    assert "app.py:99" in body
+
+
+def test_thread_attachment_falls_back_to_a_changed_file():
+    """A path GitHub will not accept still gets a file-level thread.
+
+    Findings on untouched files are normally filtered out of ``findings`` as
+    out-of-scope, so this is a defensive fallback: never drop a blocking finding
+    because its reported path cannot carry a comment.
+    """
+    from gptme_review.review_main import thread_attachment
+
+    hunks = {"app.py": {1, 2}}
+    assert thread_attachment({"file": "app.py", "line": 2}, hunks) == {
+        "path": "app.py",
+        "line": 2,
+        "side": "RIGHT",
+    }
+    assert thread_attachment({"file": "app.py", "line": 99}, hunks) == {
+        "path": "app.py"
+    }
+    assert thread_attachment({"file": "elsewhere.py", "line": 5}, hunks) == {
+        "path": "app.py"
+    }
+    assert thread_attachment({"file": "app.py", "line": 5}, {}) is None
