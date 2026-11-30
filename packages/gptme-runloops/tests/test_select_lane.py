@@ -791,3 +791,97 @@ def test_cli_legacy_path_ignores_routing_tables(tmp_path):
         "model": "m",
         "candidates": [{"backend": "gptme", "model": "m", "priority": 1}],
     }
+
+
+# ---------------------------------------------------------------------------
+# --validate account checks (fleet capacity planner phase 5)
+# ---------------------------------------------------------------------------
+
+ACCOUNT_POOLS = """
+[pools.claude-a]
+provider = "claude-usage"
+usage_cache = "/tmp/shared-account.json"
+end_target = 0.98
+rank = {rank_a}
+
+[pools.claude-b]
+provider = "claude-usage"
+usage_cache = "/tmp/shared-account.json"
+end_target = 0.98
+rank = {rank_b}
+"""
+
+
+def test_validate_rejects_zero_end_target(tmp_path, reading):
+    text = (
+        POLICY + '\n[pools.claude-bob]\nprovider = "claude-usage"\nend_target = 0.0\n'
+    )
+    lines, code = validate_policy(write_config(tmp_path, text))
+    assert code == 1
+    assert any(
+        "error: pools.claude-bob.end_target: must be in (0, 1], got 0" in ln
+        for ln in lines
+    ), lines
+
+
+def test_validate_accepts_contiguous_account_ranks(tmp_path, reading):
+    text = POLICY + ACCOUNT_POOLS.format(rank_a=0, rank_b=1)
+    lines, code = validate_policy(write_config(tmp_path, text))
+    assert code == 0, lines
+    assert not any("consumers" in ln for ln in lines), lines
+
+
+@pytest.mark.parametrize("ranks", [(0, 0), (0, 2), (1, 2)])
+def test_validate_rejects_duplicate_or_gapped_account_ranks(tmp_path, reading, ranks):
+    text = POLICY + ACCOUNT_POOLS.format(rank_a=ranks[0], rank_b=ranks[1])
+    lines, code = validate_policy(write_config(tmp_path, text))
+    assert code == 1
+    assert any("need unique ranks 0..1" in ln for ln in lines), lines
+
+
+def test_validate_ignores_non_planner_pool_sharing_a_cache(tmp_path, reading):
+    # The live config has [pools.claude-max] (no end_target) sharing the usage
+    # cache with the rank-0 [pools.claude-bob]. Grouping by cache alone would
+    # report a false duplicate rank 0.
+    text = (
+        POLICY
+        + """
+[pools.claude-planner]
+provider = "claude-usage"
+usage_cache = "/tmp/shared-account.json"
+end_target = 0.98
+rank = 0
+
+[pools.claude-plain]
+provider = "claude-usage"
+usage_cache = "/tmp/shared-account.json"
+"""
+    )
+    lines, code = validate_policy(write_config(tmp_path, text))
+    assert code == 0, lines
+    assert not any("consumers" in ln for ln in lines), lines
+
+
+def test_validate_no_cache_pool_does_not_collide_with_cache_string(tmp_path, reading):
+    # A no-cache pool is its own single-consumer account. A bare string key
+    # would collide when one pool's usage_cache equals another pool's name,
+    # merging two independent accounts (and hiding that the no-cache pool must
+    # be rank 0). Namespacing the key by source keeps them separate.
+    text = (
+        POLICY
+        + """
+[pools.alpha]
+provider = "claude-usage"
+usage_cache = "beta"
+end_target = 0.98
+rank = 0
+
+[pools.beta]
+provider = "claude-usage"
+end_target = 0.98
+rank = 1
+"""
+    )
+    lines, code = validate_policy(write_config(tmp_path, text))
+    assert code == 1, lines
+    assert any("need unique ranks 0..0" in ln for ln in lines), lines
