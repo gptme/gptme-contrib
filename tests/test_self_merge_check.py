@@ -3398,6 +3398,36 @@ def test_contrib_basename_collision_wisdom_mcp_routes() -> None:
     assert "gptme-rag" in collision_reasons[0]
 
 
+def test_contrib_basename_collision_denylists_generic_review_py(
+    tmp_path: Path,
+) -> None:
+    """contrib#2344: review.py is a generic module name (same class as
+    cli.py/config.py), so a new package's review.py must not route on
+    basename collision even though gptme-lessons-extras also ships review.py;
+    Erik approved an explicit overlap disposition for that pair.
+
+    Both inputs are stubbed (the existing-basename index and the repo root,
+    so the same-package existence check cannot short-circuit the denylist);
+    without them the test passes vacuously.
+    """
+    files = [
+        "packages/gptme-brand-new-reviewer/src/gptme_brand_new_reviewer/review.py",
+    ]
+    with (
+        patch.object(
+            self_merge_check,
+            "_contrib_existing_src_basenames",
+            return_value={"review.py": frozenset({"gptme-lessons-extras"})},
+        ),
+        patch.object(self_merge_check, "_contrib_repo_root", return_value=tmp_path),
+    ):
+        _category, reasons = self_merge_check.contrib_classify_category(
+            files, "gptme/gptme-contrib"
+        )
+    collision_reasons = [r for r in reasons if "basename collides" in r]
+    assert not collision_reasons, collision_reasons
+
+
 def test_contrib_basename_collision_skips_existing_same_package_file() -> None:
     """contrib#1636: modifying gptme-voice's existing realtime/server.py
     must not route as 'new module basename collides' just because
