@@ -92,6 +92,7 @@ from gptme_review.core import (
     summary_disclaims_coverage,
     suppression_entry,
 )
+from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -938,19 +939,30 @@ def publish_review(
     completed_state["publication_id"] = publication_id
     completed_body = marker_body(summary_body, completed_state)
     review_body = render_review_event_body(publication_id)
+    # A native review's comment objects must carry a line or position; a
+    # file-level comment ({path, body}) is rejected with 422. Post those
+    # separately through the single-comment endpoint with subject_type=file.
+    line_comments = [c for c in inline if "line" in c]
+    file_level_comments = [c for c in inline if "line" not in c]
 
     if dry_run:
         print(completed_body)
         print("\n--- publication order ---")
         print("1. provisional summary comment")
-        if inline:
+        if line_comments:
             print("2. native COMMENT review and inline threads")
         else:
-            print("2. no native review event (no inline comments)")
+            print("2. no native review event (no line-anchored comments)")
+        if file_level_comments:
+            print(
+                f"2b. {len(file_level_comments)} file-level finding thread(s) "
+                "via the single-comment endpoint"
+            )
         print("3. final PATCH of the same summary comment")
         print("\n--- review event body ---")
         print(review_body)
-        print(f"\n--- would post {len(inline)} inline comment(s) ---")
+        print(f"\n--- would post {len(line_comments)} inline comment(s) ---")
+        print(f"--- would post {len(file_level_comments)} file-level comment(s) ---")
         print(f"--- would resolve {len(stale_threads)} superseded thread(s) ---")
         return True
 
@@ -1047,7 +1059,7 @@ def publish_review(
             print(f"resolved {resolved} superseded inline finding thread(s)")
 
         native_posted = False
-        if recovering and inline:
+        if recovering and line_comments:
             try:
                 native_posted = _native_review_published(
                     repo, number, full_sha, review_body
@@ -1056,7 +1068,7 @@ def publish_review(
                 print(f"error: {exc}", file=sys.stderr)
                 return False
 
-        if not inline:
+        if not line_comments:
             # Nothing to attach. A marker-only COMMENT review renders in the PR
             # timeline as a review event with no visible content and no threads
             # — noise Erik flagged on gptme/gptme-contrib#1599 (2026-09-03).
@@ -1074,7 +1086,7 @@ def publish_review(
                 # identity may map rubric outcomes to formal review events later.
                 "event": "COMMENT",
                 "body": review_body,
-                "comments": list(inline),
+                "comments": list(line_comments),
             }
             review = _io.run(
                 [
@@ -1092,7 +1104,29 @@ def publish_review(
                     file=sys.stderr,
                 )
                 return False
-            print(f"posted native review with {len(inline)} inline comment(s)")
+            print(f"posted native review with {len(line_comments)} inline comment(s)")
+
+        if file_level_comments:
+            # Fail closed on each finding, not on the publication: a rejected
+            # file-level comment must not discard the review and its line
+            # threads. The caller keeps the finding in the summary body, so a
+            # failure here degrades to summary-only rather than losing it.
+            posted, failed = post_file_level_comments(
+                _io.run,
+                repo,
+                number,
+                full_sha,
+                file_level_comments,
+                _thread_entry,
+                ReviewError,
+            )
+            print(f"posted {posted} file-level finding thread(s)")
+            if failed:
+                print(
+                    f"warning: {failed} file-level finding thread(s) could not be "
+                    "posted; they remain in the review summary",
+                    file=sys.stderr,
+                )
 
         completed_state["completed_at"] = (
             datetime.now(UTC).isoformat().replace("+00:00", "Z")

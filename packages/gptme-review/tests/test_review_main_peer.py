@@ -438,3 +438,132 @@ def test_e2e_model_failure_publishes_nothing(monkeypatch, capsys, tmp_path):
         if isinstance(arg, str) and "alice-ai-review {" in arg
     ]
     assert not posted_markers, "a failed review must not publish a verdict marker"
+
+
+def test_e2e_unanchored_finding_posts_a_disposable_file_level_thread(
+    monkeypatch, capsys, tmp_path
+):
+    """A finding GitHub cannot anchor to a line still gets a resolvable thread.
+
+    Without one the self-merge gate counts it as undisposed forever and there is
+    nothing for a disposition to reply to or resolve (gptme/gptme#5381).
+    """
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    findings = [
+        {
+            "file": "app.py",
+            "line": 3,
+            "severity": "P1",
+            "body": "anchored finding",
+        },
+        {
+            "file": "app.py",
+            "line": 99,  # not a commentable line in DIFF
+            "severity": "P1",
+            "body": "finding the reviewer could not anchor",
+        },
+    ]
+    io = _e2e_io(calls, findings=findings)
+    captured: dict = {}
+    base_run = io.run
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "api", "repos/alice/repo/pulls/7/reviews"]:
+            captured["review"] = json.loads(kw["input"])
+        elif cmd[:3] == ["gh", "api", "repos/alice/repo/pulls/7/comments"]:
+            if "--paginate" in cmd:
+                # Existing-thread read before posting file-level comments.
+                return subprocess.CompletedProcess(cmd, 0, stdout="[[]]", stderr="")
+            captured["file_level"] = json.loads(kw["input"])
+        return base_run(cmd, **kw)
+
+    io.run = run
+    rc = writer.bind_io(io).review_main(["alice/repo", "7"])
+    assert rc == 0, capsys.readouterr().out
+
+    review = captured.get("review")
+    assert review is not None, "no native review was posted"
+    # The review payload must contain only line-anchored comments: GitHub 422s
+    # a comment without line/position, which would lose the whole review.
+    comments = review["comments"]
+    assert len(comments) == 1, comments
+    assert comments[0]["line"] == 3
+
+    file_level = captured.get("file_level")
+    assert file_level is not None, "the unanchored finding got no thread"
+    assert file_level["subject_type"] == "file"
+    assert file_level["path"] == "app.py"
+    assert file_level["commit_id"] == "a" * 40
+    body = file_level["body"]
+    assert "alice-ai-review-finding" in body
+    assert "alice-ai-review-fp" in body
+    assert "File-level thread" in body
+    assert "app.py:99" in body
+
+
+def test_thread_attachment_falls_back_to_a_changed_file():
+    """A path GitHub will not accept still gets a file-level thread.
+
+    Findings on untouched files are normally filtered out of ``findings`` as
+    out-of-scope, so this is a defensive fallback: never drop a blocking finding
+    because its reported path cannot carry a comment.
+    """
+    from gptme_review.review_main import thread_attachment
+
+    hunks = {"app.py": {1, 2}}
+    assert thread_attachment({"file": "app.py", "line": 2}, hunks) == {
+        "path": "app.py",
+        "line": 2,
+        "side": "RIGHT",
+    }
+    assert thread_attachment({"file": "app.py", "line": 99}, hunks) == {
+        "path": "app.py"
+    }
+    assert thread_attachment({"file": "elsewhere.py", "line": 5}, hunks) == {
+        "path": "app.py"
+    }
+    assert thread_attachment({"file": "app.py", "line": 5}, {}) is None
+
+
+def test_dry_run_preview_handles_a_file_level_thread(monkeypatch, capsys, tmp_path):
+    """``--dry-run`` must not index ``line`` on a file-level thread.
+
+    The preview loop used ``c['line']`` unconditionally, so any dry run with an
+    unanchored finding crashed with KeyError after computing the whole review.
+    """
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    calls: list = []
+    findings = [
+        {"file": "app.py", "line": 3, "severity": "P1", "body": "anchored"},
+        {"file": "app.py", "line": 99, "severity": "P1", "body": "unanchored"},
+    ]
+    io = _e2e_io(calls, findings=findings)
+    rc = writer.bind_io(io).review_main(["alice/repo", "7", "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "app.py:file-level" in out, out
+
+
+def test_reconcile_matches_a_file_level_thread_by_fingerprint():
+    """A file-level thread is deduped/disposed through the same fp path.
+
+    The reconcile step has no line filter, so a finding posted as a file-level
+    comment matches its stored fingerprint exactly like a line-anchored one:
+    it is not re-posted on the next pass, and the disposition step can resolve
+    it.
+    """
+    from gptme_review.core import suppression_entry
+
+    finding = {"file": "app.py", "line": 99, "severity": "P1", "body": "unanchored"}
+    entry = suppression_entry(finding)
+    body = (
+        "<!-- alice-ai-review-finding -->\n"
+        f"<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
+        "⚠️ **P1** — unanchored finding"
+    )
+    threads = [{"id": "T1", "isResolved": False, "body": body}]
+    w = _peer([])
+    kept, stale = w.reconcile_inline_threads([finding], threads)
+    assert kept == {0: {"fp": entry["fp"], "severity": "P1"}}
+    assert stale == []

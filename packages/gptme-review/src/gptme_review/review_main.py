@@ -15,13 +15,34 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import cast
 
 from gptme_review import lifecycle
 from gptme_review.shard import Shard
 from gptme_review.writer import _io
+
+
+def thread_attachment(
+    finding: Mapping[str, object], hunks: Mapping[str, set[int]]
+) -> dict[str, object] | None:
+    """Where this finding's disposable review thread should be attached.
+
+    A line anchor when GitHub accepts one; otherwise a file-level comment
+    (``path`` only). A file-level comment still creates a resolvable review
+    thread, so the finding can be replied to and disposed like any other.
+    ``None`` only when the diff has no changed file to attach to at all.
+    """
+    path = finding.get("file")
+    line = finding.get("line")
+    if isinstance(path, str) and path:
+        if isinstance(line, int) and line in hunks.get(path, set()):
+            return {"path": path, "line": line, "side": "RIGHT"}
+        if path in hunks:
+            return {"path": path}
+    fallback = next(iter(hunks), None)
+    return {"path": fallback} if fallback else None
 
 
 def review_main(
@@ -1334,44 +1355,60 @@ def review_main(
                 # posted inline", which stays true.
                 anchored.add(id(f))
                 continue
+            target = thread_attachment(f, hunks)
+            if target is None:
+                continue  # no changed file at all; the summary is the only surface
+            sev = str(f.get("severity", "P2"))
+            agreement, total = f.get("agreement"), f.get("passes")
+            consensus = (
+                f" _({agreement}/{total} passes{_io.agreement_dissent(f)})_"
+                if isinstance(agreement, int) and isinstance(total, int) and total > 1
+                else ""
+            )
             path, line = f.get("file"), f.get("line")
-            if path and isinstance(line, int) and line in hunks.get(path, set()):
-                sev = str(f.get("severity", "P2"))
-                agreement, total = f.get("agreement"), f.get("passes")
-                consensus = (
-                    f" _({agreement}/{total} passes{_io.agreement_dissent(f)})_"
-                    if isinstance(agreement, int)
-                    and isinstance(total, int)
-                    and total > 1
-                    else ""
+            location = (
+                f"`{path}:{line}`"
+                if path and line is not None
+                else (f"`{path}`" if path else "no file location")
+            )
+            body = (
+                f"{_io.inline_finding_marker()}\n"
+                # The marker is what lets the self-merge gate tell these
+                # apart from human review threads. Inline findings post
+                # through a *user* account, not a GitHub App, so
+                # `_is_bot_author` cannot see them and without this each
+                # finding counts as unacknowledged human feedback —
+                # i.e. posting a review makes the PR *less* mergeable
+                # (observed on contrib#1383). Consumed by
+                # gptme/gptme-contrib#1388. Keep the exact string.
+                # Derive both markers from the required
+                # ``MARKER_NAMESPACE`` contract instead of reading
+                # ``INLINE_FINDING_MARKER``/``INLINE_FP_PREFIX``, which
+                # only ``default_io`` supplies; a custom host namespace
+                # would otherwise raise AttributeError mid-publish.
+                f"<!-- {_io.MARKER_NAMESPACE}-fp "
+                f"{json.dumps(_io.suppression_entry(f))} -->\n"
+                f"{_io.SEVERITY_ICON.get(sev, '•')} **{sev}** — "
+                f"{f['body']}{consensus}"
+            )
+            if "line" not in target:
+                # A finding GitHub will not accept a line anchor for still
+                # gets a thread, as a file-level comment: without one the
+                # self-merge gate counts it as undisposed forever and there is
+                # nothing to dispose (gptme/gptme#5381). Name the reported
+                # location so a reader is not misled when the fallback path
+                # differs from the finding's own file.
+                body += (
+                    f"\n\n<sub>File-level thread — this finding could not be "
+                    f"anchored to a diff line; reported location {location}.</sub>"
                 )
-                inline.append(
-                    {
-                        "path": path,
-                        "line": line,
-                        "side": "RIGHT",
-                        # The marker is what lets the self-merge gate tell these
-                        # apart from human review threads. Inline findings post
-                        # through Bob's *user* account, not a GitHub App, so
-                        # `_is_bot_author` cannot see them and without this each
-                        # finding counts as unacknowledged human feedback —
-                        # i.e. posting a review makes the PR *less* mergeable
-                        # (observed on contrib#1383). Consumed by
-                        # gptme/gptme-contrib#1388. Keep the exact string.
-                        # Derive both markers from the required
-                        # ``MARKER_NAMESPACE`` contract instead of reading
-                        # ``INLINE_FINDING_MARKER``/``INLINE_FP_PREFIX``, which
-                        # only ``default_io`` supplies; a custom host namespace
-                        # would otherwise raise AttributeError mid-publish.
-                        "body": (
-                            f"{_io.inline_finding_marker()}\n"
-                            f"<!-- {_io.MARKER_NAMESPACE}-fp "
-                            f"{json.dumps(_io.suppression_entry(f))} -->\n"
-                            f"{_io.SEVERITY_ICON.get(sev, '•')} **{sev}** — "
-                            f"{f['body']}{consensus}"
-                        ),
-                    }
-                )
+            inline.append({**target, "body": body})
+            if "line" in target:
+                # Only a line-anchored thread is reliably visible on the diff.
+                # A file-level thread can land on an unrelated changed file, so
+                # keep the finding listed in the summary too: if the file-level
+                # post fails, the summary is then its only (and still complete)
+                # surface, instead of the finding vanishing from both.
                 anchored.add(id(f))
 
     # Publish the identity that is actually on the diff. `reconcile_inline_threads`
@@ -1546,7 +1583,9 @@ def review_main(
 
     if args.dry_run:
         for c in inline:
-            print(f"  {c['path']}:{c['line']} — {c['body'][:100]}")
+            # A file-level thread carries no ``line`` (see thread_attachment);
+            # indexing it unconditionally aborts the preview with KeyError.
+            print(f"  {c['path']}:{c.get('line', 'file-level')} — {c['body'][:100]}")
 
     # The review above can run for tens of minutes (agent engine). Re-check the
     # PR's head right before publishing: if a fixup landed while we were
