@@ -1145,10 +1145,21 @@ def publish_review(
         # re-read, which keeps only roots by the reviewer identity. Fail-closed:
         # an unreadable read omits the key and every finding then holds.
         created_comments: Sequence[Mapping[str, object]] = []
+        created_read_failed = False
         if review_id is not None:
-            created_comments = _io.gh_paginated_list(
-                ["api", f"repos/{repo}/pulls/{number}/reviews/{review_id}/comments"]
-            )
+            try:
+                created_comments = _paginated_list_strict(
+                    ["api", f"repos/{repo}/pulls/{number}/reviews/{review_id}/comments"]
+                )
+            except ReviewError as exc:
+                # A refused created-comments read must fail the whole map
+                # closed: the body re-read fallback is forgeable because the
+                # reviewer shares the PR author's login (Erik, 2026-11-30).
+                print(
+                    f"warning: cannot read created review comments: {exc}",
+                    file=sys.stderr,
+                )
+                created_read_failed = True
         anchored = _anchor_finding_comments(
             completed_state.get("findings"),
             # Strict: a refused read must omit the key, not write an empty map
@@ -1157,8 +1168,8 @@ def publish_review(
             classify=_classify_review_comments,
             created_comments=created_comments,
             created_ids=file_level_ids,
+            created_read_failed=created_read_failed,
             reviewer_login=getattr(_io.REVIEWER_IDENTITY, "login", None),
-            head_sha=full_sha,
         )
         if anchored is not None:
             completed_state["finding_comment_ids"] = anchored
@@ -1392,6 +1403,25 @@ def fetch_review_comments(repo: str, number: int) -> list[dict]:
     return comments
 
 
+def _paginated_list_strict(args: list[str]) -> list[dict]:
+    """All pages of a ``gh api`` list, or ``ReviewError`` if it cannot be read.
+
+    ``gh_paginated_list`` returns ``[]`` on any failure, which is
+    indistinguishable from an empty list. Callers that must fail closed on an
+    unreadable read use this instead.
+    """
+    parsed = _io.gh_json([*args, "--paginate", "--slurp"])
+    if not isinstance(parsed, list):
+        raise ReviewError(
+            f"cannot read gh api {' '.join(args)} (GitHub API refused or failed)"
+        )
+    if all(isinstance(page, list) for page in parsed):
+        items: list[object] = [item for page in parsed for item in page]
+    else:
+        items = list(parsed)
+    return [item for item in items if isinstance(item, dict)]
+
+
 def fetch_review_comments_strict(repo: str, number: int) -> list[dict]:
     """Like :func:`fetch_review_comments`, but raises on an unreadable read.
 
@@ -1405,18 +1435,7 @@ def fetch_review_comments_strict(repo: str, number: int) -> list[dict]:
     override, so an existing host that overrides the two-argument function
     keeps working.
     """
-    parsed = _io.gh_json(
-        ["api", f"repos/{repo}/pulls/{number}/comments", "--paginate", "--slurp"]
-    )
-    if not isinstance(parsed, list):
-        raise ReviewError(
-            f"cannot read {repo}#{number} review comments (GitHub API refused or failed)"
-        )
-    if all(isinstance(page, list) for page in parsed):
-        items: list[object] = [item for page in parsed for item in page]
-    else:
-        items = list(parsed)
-    return [item for item in items if isinstance(item, dict)]
+    return _paginated_list_strict(["api", f"repos/{repo}/pulls/{number}/comments"])
 
 
 def _is_machine_comment(body: str) -> bool:

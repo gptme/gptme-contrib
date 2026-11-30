@@ -41,34 +41,34 @@ def _finding_comment(cid, fp, *, in_reply_to_id=None, login="alice-agent"):
     }
 
 
-def test_published_finding_comment_ids_maps_roots_and_picks_the_newest(alice_io):
-    """A re-posted fingerprint (resolved thread, older-head file post) is anchored
-    to its newest root, never dropped — a dropped anchor is an unreleasable hold."""
-    w = _bound_with(
-        alice_io,
-        fetch_review_comments=lambda repo, number: [
-            _finding_comment(10, "aaa111"),
-            _finding_comment(20, "bbb222"),
-            _finding_comment(21, "bbb222"),  # re-posted root: newest wins
-            _finding_comment(30, "ccc333", in_reply_to_id=10),  # a reply, not a root
-        ],
-    )
+def test_published_finding_comment_ids_omits_an_ambiguous_fingerprint(alice_io):
+    """Several of our roots for one fp is ambiguous: omit it so the finding holds.
+
+    Picking one (newest or at-head) is forgeable — the fallback's author filter
+    compares against the login shared with the PR author, so a later root with a
+    copied fp marker would win. Only create-response ids are trusted without the
+    ambiguity check.
+    """
+    w = _bound_with(alice_io)
+    comments = [
+        _finding_comment(10, "aaa111"),
+        _finding_comment(20, "bbb222"),
+        _finding_comment(21, "bbb222"),  # re-posted root: ambiguous -> omitted
+        _finding_comment(30, "ccc333", in_reply_to_id=10),  # a reply, not a root
+    ]
     ids = finding_anchors.published_finding_comment_ids(
         [{"fp": "aaa111"}, {"fp": "bbb222"}, {"fp": "ccc333"}, {"fp": "ddd444"}],
-        fetch_comments=lambda: [
-            _finding_comment(10, "aaa111"),
-            _finding_comment(20, "bbb222"),
-            _finding_comment(21, "bbb222"),  # re-posted root: newest wins
-            _finding_comment(30, "ccc333", in_reply_to_id=10),  # a reply, not a root
-        ],
+        fetch_comments=lambda: comments,
         classify=w._classify_review_comments,
         attempts=1,
     )
-    assert ids == {"aaa111": 10, "bbb222": 21}
+    assert ids == {"aaa111": 10}
 
 
-def test_published_finding_comment_ids_prefers_the_root_at_the_reviewed_head(alice_io):
-    """With several roots, the one posted against this head beats the newest."""
+def test_published_finding_comment_ids_omits_even_a_head_root_when_ambiguous(
+    alice_io,
+):
+    """A root at the reviewed head does not disambiguate: the fp still omits."""
     w = _bound_with(alice_io)
     old = _finding_comment(20, "bbb222")
     old["original_commit_id"] = "old" * 4
@@ -78,10 +78,44 @@ def test_published_finding_comment_ids_prefers_the_root_at_the_reviewed_head(ali
         [{"fp": "bbb222"}],
         fetch_comments=lambda: [old, new],
         classify=w._classify_review_comments,
-        head_sha="new" * 4,
         attempts=1,
     )
-    assert ids == {"bbb222": 21}
+    assert ids == {}
+
+
+def test_published_finding_comment_ids_trusts_create_ids_without_ambiguity(alice_io):
+    """Create-response ids are authoritative even when the fallback is ambiguous."""
+    w = _bound_with(alice_io)
+    ids = finding_anchors.published_finding_comment_ids(
+        [{"fp": "aaa111"}],
+        fetch_comments=lambda: [
+            _finding_comment(20, "aaa111"),
+            _finding_comment(21, "aaa111"),  # ambiguous fallback, never reached
+        ],
+        classify=w._classify_review_comments,
+        created_ids={"aaa111": 10},
+        attempts=1,
+    )
+    assert ids == {"aaa111": 10}
+
+
+def test_published_finding_comment_ids_returns_none_when_created_read_failed(alice_io):
+    """A refused created-comments read omits the whole map; no body re-read."""
+    w = _bound_with(alice_io)
+
+    def boom(repo, number):
+        raise AssertionError("must not fall back to the body re-read")
+
+    assert (
+        finding_anchors.published_finding_comment_ids(
+            [{"fp": "aaa111"}],
+            fetch_comments=lambda: boom("o/r", 7),
+            classify=w._classify_review_comments,
+            created_read_failed=True,
+            attempts=1,
+        )
+        is None
+    )
 
 
 def test_published_finding_comment_ids_returns_none_on_read_failure(alice_io):

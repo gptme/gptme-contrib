@@ -38,65 +38,27 @@ def review_id_from_create_response(stdout: str) -> int | None:
     return rid if isinstance(rid, int) and rid > 0 else None
 
 
-def _pick_roots(
+def _unique_roots(
     ours: Mapping[int, Mapping[str, object]],
     fps: set[str],
-    *,
-    raw_by_id: Mapping[int, Mapping[str, object]] | None = None,
-    head_sha: str | None = None,
 ) -> dict[str, int]:
-    """``fp -> root id``, choosing deterministically when we hold several roots.
+    """``fp -> root id`` for fingerprints that hold exactly one of our roots.
 
-    A fingerprint can legitimately carry more than one of our roots: the
-    publisher re-posts a finding whose thread is no longer live (a file-level
-    finding whose thread sits at an older head, or one whose thread was
-    auto-resolved and then regressed). Dropping every such fingerprint would
-    hold the finding forever — the deadlock this map exists to prevent. Prefer
-    the root posted against *head_sha*; otherwise take the newest root.
+    A fingerprint can carry more than one of our roots: the publisher re-posts a
+    finding whose thread is no longer live (a file-level finding whose thread
+    sits at an older head, or one whose thread was auto-resolved and then
+    regressed). Picking one of several roots is forgeable — the fallback's
+    author filter compares against the login shared with the PR author, so a
+    later root carrying a copied fingerprint marker would win. An ambiguous
+    fingerprint therefore gets **no** anchor and the finding holds (Erik,
+    2026-11-30). Only create-response ids are trusted without this check.
     """
     by_fp: dict[str, list[int]] = {}
     for cid, entry in ours.items():
         fp = str(entry.get("fp") or "")
         if fp in fps:
             by_fp.setdefault(fp, []).append(cid)
-    picked: dict[str, int] = {}
-    for fp, ids in by_fp.items():
-        if len(ids) == 1:
-            picked[fp] = ids[0]
-            continue
-        if head_sha and raw_by_id:
-            at_head = [
-                cid
-                for cid in ids
-                if str((raw_by_id.get(cid) or {}).get("original_commit_id") or "")
-                == head_sha
-            ]
-            if len(at_head) == 1:
-                picked[fp] = at_head[0]
-                continue
-        if raw_by_id:
-            picked[fp] = max(
-                ids,
-                key=lambda cid: (
-                    str((raw_by_id.get(cid) or {}).get("created_at") or ""),
-                    cid,
-                ),
-            )
-        else:
-            picked[fp] = max(ids)
-    return picked
-
-
-def _by_id(
-    comments: Sequence[Mapping[str, object]],
-) -> dict[int, Mapping[str, object]]:
-    """The comments keyed by their integer id (entries without one dropped)."""
-    out: dict[int, Mapping[str, object]] = {}
-    for comment in comments:
-        cid = comment.get("id")
-        if isinstance(cid, int):
-            out[cid] = comment
-    return out
+    return {fp: ids[0] for fp, ids in by_fp.items() if len(ids) == 1}
 
 
 def _reviewer_root_ids(
@@ -141,8 +103,8 @@ def published_finding_comment_ids(
     ],
     created_comments: Sequence[Mapping[str, object]] | None = None,
     created_ids: Mapping[str, int] | None = None,
+    created_read_failed: bool = False,
     reviewer_login: str | None = None,
-    head_sha: str | None = None,
     attempts: int = 3,
     delay_s: float = 2.0,
 ) -> dict[str, int] | None:
@@ -154,13 +116,15 @@ def published_finding_comment_ids(
     authoritative and take precedence over the re-read fallback.
 
     Fail-closed: ``None`` means nothing could be anchored at all and the caller
-    omits the key, so every finding holds. A fingerprint with zero roots is
-    omitted (that finding holds). A fingerprint with several of our roots
-    (re-posted after a resolved thread or an older-head file-level post) is
-    anchored to the root at *head_sha*, else the newest, never dropped — a
-    dropped anchor is a finding the consumer can never release. New inline
-    comments can lag the list endpoint briefly, so the read is retried while
-    fingerprints are still missing.
+    omits the key, so every finding holds. ``created_read_failed`` marks a
+    refused created-comments read: the whole map is omitted rather than falling
+    back to the body re-read, which is forgeable because the reviewer shares the
+    PR author's login. A fingerprint with zero roots is omitted (that finding
+    holds). A fingerprint with several of our roots (re-posted after a resolved
+    thread or an older-head file-level post) is ambiguous and also omitted — it
+    holds — except that create-response ids are trusted without the ambiguity
+    check (Erik, 2026-11-30). New inline comments can lag the list endpoint
+    briefly, so the read is retried while fingerprints are still missing.
     """
     if not isinstance(findings, list):
         return {}
@@ -171,18 +135,19 @@ def published_finding_comment_ids(
     }
     if not fps:
         return {}
+    if created_read_failed:
+        return None
 
     anchored: dict[str, int] = {}
-    if created_comments:
-        for fp, cid in _pick_roots(
-            classify(created_comments)[0],
-            fps,
-            raw_by_id=_by_id(created_comments),
-            head_sha=head_sha,
-        ).items():
-            anchored.setdefault(fp, cid)
+    # Create-response ids come straight from the POST that published the
+    # finding, so they are trusted without an ambiguity check.
     for fp, cid in (created_ids or {}).items():
         if fp in fps and isinstance(cid, int):
+            anchored[fp] = cid
+    if created_comments:
+        for fp, cid in _unique_roots(
+            classify(created_comments)[0], fps - set(anchored)
+        ).items():
             anchored.setdefault(fp, cid)
     if len(anchored) >= len(fps):
         return anchored
@@ -197,12 +162,7 @@ def published_finding_comment_ids(
             comments = None
         if comments is not None:
             ours = _reviewer_root_ids(comments, classify, reviewer_login)
-            for fp, cid in _pick_roots(
-                ours,
-                fps - set(anchored),
-                raw_by_id=_by_id(comments),
-                head_sha=head_sha,
-            ).items():
+            for fp, cid in _unique_roots(ours, fps - set(anchored)).items():
                 anchored.setdefault(fp, cid)
             if len(anchored) >= len(fps):
                 break
