@@ -74,7 +74,9 @@ ALIASES: dict[str, tuple[str, ...]] = {
         "GROK_BUILD_SESSION_ID",
         "PI_SESSION_ID",
     ),
-    "bound_item": ("AGENT_BOUND_ITEM", "BOB_BOUND_ITEM"),
+    # No legacy alias: nothing ever set it, and an agent-named env var in
+    # package code is the thing contrib#1088 tells us not to add.
+    "bound_item": ("AGENT_BOUND_ITEM",),
 }
 
 SPAWN_KINDS = frozenset({"fanout", "fanout-btb", "worker"})

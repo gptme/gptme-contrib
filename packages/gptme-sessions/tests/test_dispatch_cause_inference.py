@@ -35,7 +35,6 @@ _PRODUCER_VARS = (
     "PM_WORK_FILE",
     "INVOCATION_ID",
     "AGENT_BOUND_ITEM",
-    "BOB_BOUND_ITEM",
 )
 
 
