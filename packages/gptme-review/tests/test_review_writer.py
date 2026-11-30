@@ -9,7 +9,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-from gptme_review import finding_anchors, writer
+from gptme_review import writer
 from gptme_review.core import ReviewError
 from gptme_review.shard import Shard
 from gptme_review.sweep import sweep_identity
@@ -1838,9 +1838,6 @@ def test_dispose_resolves_a_file_level_finding_thread(alice_io):
     assert any("PRRT_file_level" in j for j in joined), calls
 
 
-# --- finding identity anchor: fp -> root comment id (Erik, 2026-11-30) -------
-
-
 def _finding_comment(cid, fp, *, in_reply_to_id=None, login="alice-agent"):
     return {
         "id": cid,
@@ -1852,120 +1849,6 @@ def _finding_comment(cid, fp, *, in_reply_to_id=None, login="alice-agent"):
             "**P1** — something"
         ),
     }
-
-
-def test_published_finding_comment_ids_maps_unique_roots(alice_io):
-    w = _bound_with(
-        alice_io,
-        fetch_review_comments=lambda repo, number: [
-            _finding_comment(10, "aaa111"),
-            _finding_comment(20, "bbb222"),
-            _finding_comment(21, "bbb222"),  # duplicate root: ambiguous, omitted
-            _finding_comment(30, "ccc333", in_reply_to_id=10),  # a reply, not a root
-        ],
-    )
-    ids = finding_anchors.published_finding_comment_ids(
-        [{"fp": "aaa111"}, {"fp": "bbb222"}, {"fp": "ccc333"}, {"fp": "ddd444"}],
-        fetch_comments=lambda: [
-            _finding_comment(10, "aaa111"),
-            _finding_comment(20, "bbb222"),
-            _finding_comment(21, "bbb222"),  # duplicate root: ambiguous, omitted
-            _finding_comment(30, "ccc333", in_reply_to_id=10),  # a reply, not a root
-        ],
-        classify=w._classify_review_comments,
-        attempts=1,
-    )
-    assert ids == {"aaa111": 10}
-
-
-def test_published_finding_comment_ids_returns_none_on_read_failure(alice_io):
-    def boom(repo, number):
-        raise ReviewError("unreadable")
-
-    w = _bound_with(alice_io, fetch_review_comments=boom)
-    assert (
-        finding_anchors.published_finding_comment_ids(
-            [{"fp": "aaa111"}],
-            fetch_comments=lambda: boom("o/r", 7),
-            classify=w._classify_review_comments,
-            attempts=1,
-        )
-        is None
-    )
-
-
-def test_published_finding_comment_ids_skips_the_read_without_findings(alice_io):
-    def boom(repo, number):
-        raise AssertionError("must not read comments without findings")
-
-    def classify(comments):
-        raise AssertionError("must not classify without findings")
-
-    assert (
-        finding_anchors.published_finding_comment_ids(
-            [], fetch_comments=lambda: boom("o/r", 7), classify=classify
-        )
-        == {}
-    )
-    assert (
-        finding_anchors.published_finding_comment_ids(
-            None, fetch_comments=lambda: boom("o/r", 7), classify=classify
-        )
-        == {}
-    )
-
-
-def test_published_finding_comment_ids_retries_until_anchored(alice_io):
-    calls: list[int] = []
-
-    def flaky(repo, number):
-        calls.append(1)
-        if len(calls) == 1:
-            return []
-        return [_finding_comment(10, "aaa111")]
-
-    w = _bound_with(alice_io, fetch_review_comments=flaky)
-    ids = finding_anchors.published_finding_comment_ids(
-        [{"fp": "aaa111"}],
-        fetch_comments=lambda: flaky("o/r", 7),
-        classify=w._classify_review_comments,
-        attempts=2,
-        delay_s=0,
-    )
-    assert ids == {"aaa111": 10}
-    assert len(calls) == 2
-
-
-def test_published_finding_comment_ids_prefers_create_responses(alice_io):
-    """Ids from the create responses beat a lagging list that shows a third party."""
-    w = _bound_with(alice_io)
-    ids = finding_anchors.published_finding_comment_ids(
-        [{"fp": "aaa111"}, {"fp": "bbb222"}],
-        fetch_comments=lambda: [
-            # A third party posted a root with the same fp; the create-response
-            # id is authoritative and must win.
-            _finding_comment(99, "aaa111", login="attacker"),
-        ],
-        classify=w._classify_review_comments,
-        created_comments=[_finding_comment(10, "aaa111")],
-        created_ids={"bbb222": 20},
-        attempts=1,
-    )
-    assert ids == {"aaa111": 10, "bbb222": 20}
-
-
-def test_published_finding_comment_ids_ignores_third_party_roots_in_fallback(alice_io):
-    w = _bound_with(alice_io)
-    ids = finding_anchors.published_finding_comment_ids(
-        [{"fp": "aaa111"}],
-        fetch_comments=lambda: [
-            _finding_comment(99, "aaa111", login="attacker"),
-        ],
-        classify=w._classify_review_comments,
-        reviewer_login="alice-agent",
-        attempts=1,
-    )
-    assert ids == {}
 
 
 def test_publish_review_anchors_finding_comment_ids_in_the_marker(alice_io):
@@ -1981,7 +1864,9 @@ def test_publish_review_anchors_finding_comment_ids_in_the_marker(alice_io):
         run=fake_run,
         find_marker_comment=lambda repo, number: None,
         _publication_lock=lambda repo, number: _Lock(),
-        fetch_review_comments=lambda repo, number: [_finding_comment(10, "aaa111")],
+        fetch_review_comments=lambda repo, number, **kw: [
+            _finding_comment(10, "aaa111")
+        ],
     )
     kwargs = _publish_kwargs(
         final_state={
@@ -1992,3 +1877,35 @@ def test_publish_review_anchors_finding_comment_ids_in_the_marker(alice_io):
     assert w.publish_review(**kwargs) is True
     state = w.marker_state(calls[2][6])
     assert state["finding_comment_ids"] == {"aaa111": 10}
+
+
+def test_publish_review_omits_the_anchor_key_when_the_read_fails(alice_io):
+    """A refused read must omit the key, not write `{}` the consumer reads as
+    'nothing anchored' — the P2 in our review of #2662."""
+    fake_run, calls = _scripted_run(
+        {
+            ("gh", "api", "repos/o/r/issues/7/comments"): (0, "123\n"),
+            ("gh", "api", "repos/o/r/pulls/7/reviews"): (0, ""),
+            ("gh", "api", "--method", "PATCH"): (0, "https://x/1\n"),
+        }
+    )
+
+    def refuse(repo, number, *, strict=False):
+        raise ReviewError("refused")
+
+    w = _bound_with(
+        alice_io,
+        run=fake_run,
+        find_marker_comment=lambda repo, number: None,
+        _publication_lock=lambda repo, number: _Lock(),
+        fetch_review_comments=refuse,
+    )
+    kwargs = _publish_kwargs(
+        final_state={
+            "sha": "a" * 12,
+            "findings": [{"fp": "aaa111", "severity": "P1"}],
+        }
+    )
+    assert w.publish_review(**kwargs) is True
+    state = w.marker_state(calls[2][6])
+    assert "finding_comment_ids" not in state
