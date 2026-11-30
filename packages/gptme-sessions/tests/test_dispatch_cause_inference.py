@@ -34,6 +34,7 @@ _PRODUCER_VARS = (
     "PM_DISPATCH_ID",
     "PM_WORK_FILE",
     "INVOCATION_ID",
+    "AGENT_BOUND_ITEM",
 )
 
 
@@ -126,6 +127,7 @@ def test_event_cause_carries_pr_and_type():
         "task": None,
         "pr": "gptme/gptme#42",
         "event_type": "review",
+        "bound_item": "pr:gptme/gptme#42",
     }
     assert session_trigger(cause) == "dispatch"
 
@@ -179,6 +181,97 @@ def test_systemd_invocation_is_not_a_timer():
     assert cause["kind"] == "systemd"
     # An invocation ID proves a service ran, not that a timer fired it.
     assert session_trigger(cause) == "unknown"
+
+
+def test_bound_item_names_the_claimed_task():
+    cause = infer_cause({"CASCADE_INTENT": json.dumps({"task_id": "fix-thing"})})
+    assert cause["task"] == "fix-thing"
+    assert cause["bound_item"] == "task:fix-thing"
+
+
+def test_bound_item_uses_pr_for_an_event_cause():
+    cause = infer_cause(
+        {
+            "EVENT_ID": "evt-1",
+            "EVENT_URL": "https://github.com/o/r/pull/7",
+        }
+    )
+    assert cause["pr"] == "o/r#7"
+    assert cause["bound_item"] == "pr:o/r#7"
+
+
+def test_bound_item_host_stamp_wins():
+    cause = infer_cause(
+        {
+            "AGENT_BOUND_ITEM": "msg:abc123",
+            "CASCADE_INTENT": json.dumps({"task_id": "fix-thing"}),
+        }
+    )
+    assert cause["bound_item"] == "msg:abc123"
+
+
+def test_event_pr_wins_over_an_inherited_cascade_task():
+    """An event branch never clears CASCADE_INTENT's task; the PR is the identity."""
+    cause = infer_cause(
+        {
+            "EVENT_ID": "evt-1",
+            "EVENT_URL": "https://github.com/o/r/pull/7",
+            "CASCADE_INTENT": json.dumps({"task_id": "t1"}),
+        }
+    )
+    assert cause["kind"] == "event"
+    assert cause["task"] == "t1"
+    assert cause["bound_item"] == "pr:o/r#7"
+
+
+def test_event_without_a_pr_does_not_fall_back_to_an_inherited_task():
+    cause = infer_cause(
+        {
+            "EVENT_ID": "evt-2",
+            "EVENT_URL": "https://example.com/not-a-pr",
+            "CASCADE_INTENT": json.dumps({"task_id": "old"}),
+        }
+    )
+    assert cause["kind"] == "event"
+    assert cause["pr"] is None
+    assert "bound_item" not in cause
+
+
+def test_pm_slot_with_several_prs_stays_unbound():
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+        fh.write(
+            '{"repo": "o/r", "number": 1, "types": ["pr_review"]}\n'
+            '{"repo": "o/r", "number": 2, "types": ["pr_review"]}\n'
+        )
+        path = fh.name
+    cause = infer_cause(
+        {
+            "PM_DISPATCH_ID": "pm-1",
+            "PM_WORK_FILE": path,
+            "CASCADE_INTENT": json.dumps({"task_id": "old"}),
+        }
+    )
+    assert cause["kind"] == "pm-slot"
+    assert cause["pr"] is None
+    assert "bound_item" not in cause
+
+
+def test_cascade_task_keeps_the_task_binding():
+    cause = infer_cause(
+        {
+            "CASCADE_INTENT": json.dumps({"task_id": "t1"}),
+            "EVENT_URL": "https://github.com/o/r/pull/7",
+        }
+    )
+    assert cause["kind"] == "cascade-task"
+    assert cause["bound_item"] == "task:t1"
+
+
+def test_unbound_launch_has_no_bound_item():
+    cause = infer_cause({})
+    assert "bound_item" not in cause
 
 
 def test_unknown_when_nothing_is_set():

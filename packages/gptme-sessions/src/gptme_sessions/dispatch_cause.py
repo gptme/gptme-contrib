@@ -74,6 +74,9 @@ ALIASES: dict[str, tuple[str, ...]] = {
         "GROK_BUILD_SESSION_ID",
         "PI_SESSION_ID",
     ),
+    # No legacy alias: nothing ever set it, and an agent-named env var in
+    # package code is the thing contrib#1088 tells us not to add.
+    "bound_item": ("AGENT_BOUND_ITEM",),
 }
 
 SPAWN_KINDS = frozenset({"fanout", "fanout-btb", "worker"})
@@ -195,7 +198,39 @@ def infer_cause(env: Mapping[str, str]) -> dict[str, Any]:
         # systemd also starts manually requested services; its invocation ID
         # establishes a service run, not proof that a timer fired.
         cause.update(kind="systemd", id=env["INVOCATION_ID"])
+    bound = _bound_item(env, cause)
+    if bound is not None:
+        cause["bound_item"] = bound
     return cause
+
+
+def _bound_item(env: Mapping[str, str], cause: Mapping[str, Any]) -> str | None:
+    """Name the item a launch is bound to, for ``noop_by_bound`` splits.
+
+    ``task:<id>`` / ``pr:<ref>`` match the shape other agents already record
+    (gptme-contrib#2638). An explicit host stamp wins; an unbound launch keeps
+    the key absent so the reader's ``unbound`` bucket stays honest.
+    """
+    stamped = _env(env, "bound_item")
+    if isinstance(stamped, str) and stamped.strip():
+        return stamped.strip()
+    task = cause.get("task")
+    pr = cause.get("pr")
+    # An event/PM launch is identified by the PR it names. Those branches never
+    # clear an inherited ``CASCADE_INTENT`` task, so preferring ``task`` there
+    # would bucket a PR launch under a stale task id and defeat per-PR splits.
+    if cause.get("kind") in {"event", "pm-slot", "agent-msg"}:
+        # Their identity is the PR they name. Without one the launch is unbound:
+        # falling through would bind it to an inherited task those branches
+        # never clear, which is exactly the mis-bucketing this guards against.
+        if isinstance(pr, str) and pr.strip():
+            return f"pr:{pr.strip()}"
+        return None
+    if isinstance(task, str) and task.strip():
+        return f"task:{task.strip()}"
+    if isinstance(pr, str) and pr.strip():
+        return f"pr:{pr.strip()}"
+    return None
 
 
 def last_release(workspace: Path, task: str) -> dict[str, Any] | None:
