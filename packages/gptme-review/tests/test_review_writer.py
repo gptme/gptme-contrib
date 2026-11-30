@@ -1392,13 +1392,14 @@ class _AdvisoryHost(writer.DefaultWriterHost):
         return len(advisories), []
 
 
-def _publish_io(alice_io, fake_run, *, current=None):
+def _publish_io(alice_io, fake_run, *, current=None, **extra):
     lock = _Lock()
     w = _bound_with(
         alice_io,
         run=fake_run,
         find_marker_comment=lambda repo, number: current,
         _publication_lock=lambda repo, number: lock,
+        **extra,
     )
     return w, lock
 
@@ -1438,6 +1439,41 @@ def test_publish_review_orders_mutations_through_the_bound_io(alice_io):
     assert "<!-- alice-ai-review " in final and "bob-ai-review" not in final
     assert host.rows == [("o/r", 7, "a" * 40, [{"title": "adv"}])]
     assert lock.closed
+
+
+def test_publish_review_fails_closed_when_created_comments_read_fails(alice_io):
+    """A refused created-comments read omits the anchor map; no body re-read.
+
+    Falling back to ``fetch_review_comments`` here would anchor a finding to a
+    root a third party can forge (the reviewer shares the PR author's login), so
+    the whole map must be omitted and every finding holds (Erik, 2026-11-30).
+    """
+    fake_run, calls = _scripted_run(
+        {
+            ("gh", "api", "repos/o/r/issues/7/comments"): (0, "123\n"),
+            ("gh", "api", "repos/o/r/pulls/7/reviews"): (0, '{"id": 55}\n'),
+            ("gh", "api", "--method", "PATCH"): (0, "https://x/1\n"),
+        }
+    )
+
+    def fake_gh_json(args, timeout=60):
+        if "reviews/55/comments" in " ".join(args):
+            return None  # the created-comments read is refused
+        raise AssertionError(f"unexpected gh_json {args}")
+
+    def no_fallback(repo, number):
+        raise AssertionError("must not fall back to the body re-read")
+
+    w, _ = _publish_io(
+        alice_io,
+        fake_run,
+        gh_json=fake_gh_json,
+        fetch_review_comments_strict=no_fallback,
+    )
+    final_state = {"sha": "a" * 12, "findings": [{"fp": "aaa111"}]}
+    assert w.publish_review(**_publish_kwargs(final_state=final_state)) is True
+    final_body = calls[2][6]
+    assert "finding_comment_ids" not in final_body
 
 
 def test_publish_review_default_host_records_no_advisories(alice_io):
@@ -1836,3 +1872,76 @@ def test_dispose_resolves_a_file_level_finding_thread(alice_io):
     joined = [" ".join(map(str, c)) for c in calls]
     assert any("resolveReviewThread" in j for j in joined), calls
     assert any("PRRT_file_level" in j for j in joined), calls
+
+
+def _finding_comment(cid, fp, *, in_reply_to_id=None, login="alice-agent"):
+    return {
+        "id": cid,
+        "in_reply_to_id": in_reply_to_id,
+        "user": {"login": login},
+        "body": (
+            "<!-- alice-ai-review-finding -->\n"
+            f"<!-- alice-ai-review-fp {json.dumps({'fp': fp})} -->\n"
+            "**P1** — something"
+        ),
+    }
+
+
+def test_publish_review_anchors_finding_comment_ids_in_the_marker(alice_io):
+    fake_run, calls = _scripted_run(
+        {
+            ("gh", "api", "repos/o/r/issues/7/comments"): (0, "123\n"),
+            ("gh", "api", "repos/o/r/pulls/7/reviews"): (0, ""),
+            ("gh", "api", "--method", "PATCH"): (0, "https://x/1\n"),
+        }
+    )
+    w = _bound_with(
+        alice_io,
+        run=fake_run,
+        find_marker_comment=lambda repo, number: None,
+        _publication_lock=lambda repo, number: _Lock(),
+        fetch_review_comments_strict=lambda repo, number: [
+            _finding_comment(10, "aaa111")
+        ],
+    )
+    kwargs = _publish_kwargs(
+        final_state={
+            "sha": "a" * 12,
+            "findings": [{"fp": "aaa111", "severity": "P1"}],
+        }
+    )
+    assert w.publish_review(**kwargs) is True
+    state = w.marker_state(calls[2][6])
+    assert state["finding_comment_ids"] == {"aaa111": 10}
+
+
+def test_publish_review_omits_the_anchor_key_when_the_read_fails(alice_io):
+    """A refused read must omit the key, not write `{}` the consumer reads as
+    'nothing anchored' — the P2 in our review of #2662."""
+    fake_run, calls = _scripted_run(
+        {
+            ("gh", "api", "repos/o/r/issues/7/comments"): (0, "123\n"),
+            ("gh", "api", "repos/o/r/pulls/7/reviews"): (0, ""),
+            ("gh", "api", "--method", "PATCH"): (0, "https://x/1\n"),
+        }
+    )
+
+    def refuse(repo, number):
+        raise ReviewError("refused")
+
+    w = _bound_with(
+        alice_io,
+        run=fake_run,
+        find_marker_comment=lambda repo, number: None,
+        _publication_lock=lambda repo, number: _Lock(),
+        fetch_review_comments_strict=refuse,
+    )
+    kwargs = _publish_kwargs(
+        final_state={
+            "sha": "a" * 12,
+            "findings": [{"fp": "aaa111", "severity": "P1"}],
+        }
+    )
+    assert w.publish_review(**kwargs) is True
+    state = w.marker_state(calls[2][6])
+    assert "finding_comment_ids" not in state

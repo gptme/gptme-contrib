@@ -89,11 +89,14 @@ def post_file_level_comments(
     comments: Sequence[Mapping[str, object]],
     thread_entry: Callable[[str], dict | None],
     error: type[Exception],
-) -> tuple[int, int]:
+) -> tuple[int, int, dict[str, int]]:
     """Post unanchored findings as file-level review comments.
 
-    Returns ``(posted, failed)``; failures are counted, never raised, so one
-    bad comment cannot discard the whole publication.
+    Returns ``(posted, failed, created_ids)`` where ``created_ids`` maps each
+    successfully posted fingerprint to the comment id GitHub returned in the
+    create response. Those ids are authoritative anchors for the review marker
+    (a third party cannot forge a create response); failures are counted, never
+    raised, so one bad comment cannot discard the whole publication.
     """
     try:
         already = existing_finding_fps(run, repo, number, full_sha, thread_entry, error)
@@ -103,8 +106,9 @@ def post_file_level_comments(
             "the summary only",
             file=sys.stderr,
         )
-        return 0, len(comments)
+        return 0, len(comments), {}
     posted = failed = 0
+    created_ids: dict[str, int] = {}
     for comment in comments:
         body = str(comment.get("body") or "")
         entry = thread_entry(body)
@@ -137,4 +141,21 @@ def post_file_level_comments(
             posted += 1
             if fp:
                 already.add(fp)
-    return posted, failed
+                cid = _created_comment_id(result)
+                if cid is not None:
+                    created_ids[fp] = cid
+    return posted, failed, created_ids
+
+
+def _created_comment_id(result: Any) -> int | None:
+    """The comment id from a successful create response, or ``None``.
+
+    ``None`` means the response could not be parsed, so that fingerprint has no
+    authoritative anchor and the caller falls back to the re-read path.
+    """
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except (ValueError, TypeError):
+        return None
+    cid = payload.get("id") if isinstance(payload, dict) else None
+    return cid if isinstance(cid, int) and cid > 0 else None

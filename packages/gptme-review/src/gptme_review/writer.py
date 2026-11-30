@@ -93,6 +93,12 @@ from gptme_review.core import (
     suppression_entry,
 )
 from gptme_review.file_level_threads import post_file_level_comments
+from gptme_review.finding_anchors import (
+    published_finding_comment_ids as _anchor_finding_comments,
+)
+from gptme_review.finding_anchors import (
+    review_id_from_create_response as _review_id_from_create_response,
+)
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -1068,6 +1074,7 @@ def publish_review(
                 print(f"error: {exc}", file=sys.stderr)
                 return False
 
+        review_id: int | None = None
         if not line_comments:
             # Nothing to attach. A marker-only COMMENT review renders in the PR
             # timeline as a review event with no visible content and no threads
@@ -1104,14 +1111,16 @@ def publish_review(
                     file=sys.stderr,
                 )
                 return False
+            review_id = _review_id_from_create_response(review.stdout)
             print(f"posted native review with {len(line_comments)} inline comment(s)")
 
+        file_level_ids: dict[str, int] = {}
         if file_level_comments:
             # Fail closed on each finding, not on the publication: a rejected
             # file-level comment must not discard the review and its line
             # threads. The caller keeps the finding in the summary body, so a
             # failure here degrades to summary-only rather than losing it.
-            posted, failed = post_file_level_comments(
+            posted, failed, file_level_ids = post_file_level_comments(
                 _io.run,
                 repo,
                 number,
@@ -1128,6 +1137,42 @@ def publish_review(
                     file=sys.stderr,
                 )
 
+        # Anchor each published fingerprint to its finding root, so the
+        # self-merge gate verifies a disposition against this marker instead of
+        # an editable thread body (Erik, 2026-11-30). Prefer the ids GitHub
+        # returned in the create responses: they cannot be forged and do not
+        # lag the list endpoint. Only fingerprints they miss fall back to a
+        # re-read, which keeps only roots by the reviewer identity. Fail-closed:
+        # an unreadable read omits the key and every finding then holds.
+        created_comments: Sequence[Mapping[str, object]] = []
+        created_read_failed = False
+        if review_id is not None:
+            try:
+                created_comments = _paginated_list_strict(
+                    ["api", f"repos/{repo}/pulls/{number}/reviews/{review_id}/comments"]
+                )
+            except ReviewError as exc:
+                # A refused created-comments read must fail the whole map
+                # closed: the body re-read fallback is forgeable because the
+                # reviewer shares the PR author's login (Erik, 2026-11-30).
+                print(
+                    f"warning: cannot read created review comments: {exc}",
+                    file=sys.stderr,
+                )
+                created_read_failed = True
+        anchored = _anchor_finding_comments(
+            completed_state.get("findings"),
+            # Strict: a refused read must omit the key, not write an empty map
+            # the consumer reads as "nothing anchored".
+            fetch_comments=lambda: _io.fetch_review_comments_strict(repo, number),
+            classify=_classify_review_comments,
+            created_comments=created_comments,
+            created_ids=file_level_ids,
+            created_read_failed=created_read_failed,
+            reviewer_login=getattr(_io.REVIEWER_IDENTITY, "login", None),
+        )
+        if anchored is not None:
+            completed_state["finding_comment_ids"] = anchored
         completed_state["completed_at"] = (
             datetime.now(UTC).isoformat().replace("+00:00", "Z")
         )
@@ -1356,6 +1401,41 @@ def fetch_review_comments(repo: str, number: int) -> list[dict]:
         ["api", f"repos/{repo}/pulls/{number}/comments"]
     )
     return comments
+
+
+def _paginated_list_strict(args: list[str]) -> list[dict]:
+    """All pages of a ``gh api`` list, or ``ReviewError`` if it cannot be read.
+
+    ``gh_paginated_list`` returns ``[]`` on any failure, which is
+    indistinguishable from an empty list. Callers that must fail closed on an
+    unreadable read use this instead.
+    """
+    parsed = _io.gh_json([*args, "--paginate", "--slurp"])
+    if not isinstance(parsed, list):
+        raise ReviewError(
+            f"cannot read gh api {' '.join(args)} (GitHub API refused or failed)"
+        )
+    if all(isinstance(page, list) for page in parsed):
+        items: list[object] = [item for page in parsed for item in page]
+    else:
+        items = list(parsed)
+    return [item for item in items if isinstance(item, dict)]
+
+
+def fetch_review_comments_strict(repo: str, number: int) -> list[dict]:
+    """Like :func:`fetch_review_comments`, but raises on an unreadable read.
+
+    ``gh_paginated_list`` returns ``[]`` on any failure, so the lenient fetch
+    cannot tell a refused read from "no inline comments". The finding-anchor
+    path needs that distinction: an empty list is "nothing to anchor" (each
+    finding holds), while a refused read must omit the whole key so the marker
+    never publishes an empty map that looks like a complete one.
+
+    A separate seam, not a keyword on the documented ``fetch_review_comments``
+    override, so an existing host that overrides the two-argument function
+    keeps working.
+    """
+    return _paginated_list_strict(["api", f"repos/{repo}/pulls/{number}/comments"])
 
 
 def _is_machine_comment(body: str) -> bool:
