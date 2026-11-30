@@ -298,6 +298,9 @@ SENSITIVE_PATH_PREFIXES = (
     "scripts/github/self-merge-check",
     # Authorization code and data must never inherit packages/** tooling rights.
     "packages/gptme-review/src/gptme_review/merge_policy",
+    # policy.py (formerly ai_review_policy) holds blocking_shortfall, which
+    # decides whether an AI review blocks a merge.
+    "packages/gptme-review/src/gptme_review/policy",
     "scripts/github/merge-policy",
     "scripts/github/pr-greptile-trigger",
     "scripts/github/greptile-helper",

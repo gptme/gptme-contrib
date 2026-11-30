@@ -998,6 +998,23 @@ def test_classify_loop_control_paths_blocked(path: str) -> None:
     assert any("sensitive" in reason.lower() for reason in reasons)
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Moved out of gptme-contrib-lib into gptme_review by #2655.
+        "packages/gptme-review/src/gptme_review/merge_policy.py",
+        "packages/gptme-review/src/gptme_review/merge_policy.toml",
+        # blocking_shortfall decides whether an AI review blocks a merge.
+        "packages/gptme-review/src/gptme_review/policy.py",
+    ],
+)
+def test_classify_review_policy_modules_blocked(path: str) -> None:
+    assert self_merge_check.is_sensitive_path(path)
+    category, reasons = self_merge_check.classify_category([path])
+    assert category is None
+    assert any("sensitive" in reason.lower() for reason in reasons)
+
+
 def test_evaluate_pr_warns_when_workspace_repos_empty() -> None:
     """Explicit opt-out (workspace_repos=[]) emits a warning but does not disqualify."""
     pr_data = {
