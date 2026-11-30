@@ -22,7 +22,13 @@ from pathlib import Path
 from typing import Any
 
 from . import select as _select
-from .select_policy import NO_CAPACITY_EXIT, TRIGGERS, PolicyError, parse_routing
+from .select_policy import (
+    NO_CAPACITY_EXIT,
+    TRIGGERS,
+    PolicyError,
+    check_account_ranks,
+    parse_routing,
+)
 from .select_rules import choose_arm, compute_width
 from .select_usage import PoolReading, read_pool_usage
 
@@ -242,9 +248,10 @@ def validate_policy(
     except Exception as exc:
         return [f"error: {_config_path(config_path)}: {type(exc).__name__}: {exc}"], 1
     policy = parse_routing(raw, today or date.today())
-    lines = [str(i) for i in policy.issues]
-    errors = sum(1 for i in policy.issues if i.level == "error")
-    warnings = len(policy.issues) - errors
+    issues = [*policy.issues, *check_account_ranks(policy)]
+    lines = [str(i) for i in issues]
+    errors = sum(1 for i in issues if i.level == "error")
+    warnings = len(issues) - errors
     lines.append(
         f"{'FAIL' if errors else 'ok'}: {len(policy.lanes)} lane(s), "
         f"{len(policy.pools)} pool(s), policy {policy.version}, "

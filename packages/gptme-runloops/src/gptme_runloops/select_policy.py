@@ -262,6 +262,11 @@ def _parse_pool(name: str, raw: object, issues: list[Issue]) -> PoolPolicy | Non
     nca, reserve = frac.get("no_capacity_at"), frac.get("owner_reserve")
     if nca is not None and reserve is not None and nca > 1 - reserve + 1e-9:
         w.warn(f"no_capacity_at {nca} leaves less than owner_reserve {reserve}")
+    end_target = frac.get("end_target")
+    if end_target == 0:
+        # ``_fraction`` accepts [0, 1]; a zero linear target is not a target, it
+        # parks the account as full from the first hour (used >= 0 always).
+        w.err("must be in (0, 1], got 0", ".end_target")
     return PoolPolicy(
         name=name,
         provider=str(provider),
@@ -271,7 +276,7 @@ def _parse_pool(name: str, raw: object, issues: list[Issue]) -> PoolPolicy | Non
         effort_steps=_parse_steps(raw.get("effort_steps", []), w),
         pace_guard=frac.get("pace_guard"),
         usage_unknown=usage_unknown,
-        end_target=frac.get("end_target"),
+        end_target=end_target,
         rank=_count(raw.get("rank", 0), w, ".rank", minimum=0) or 0,
         max_width=(
             _count(raw["max_width"], w, ".max_width", minimum=1)
@@ -484,3 +489,42 @@ def parse_routing(raw: Mapping[str, Any], today: date) -> RoutingPolicy:
                 if row is not None:
                     policy.rows[(lane, cls)] = row
     return policy
+
+
+def check_account_ranks(policy: RoutingPolicy) -> list[Issue]:
+    """Check each planner account's consumer ranks form a 0..n-1 list.
+
+    Only pools that declare ``end_target`` are planner accounts (fleet capacity
+    planner phase 5). A non-planner pool may share the same ``usage_cache``
+    without being a consumer (live ``claude-max`` beside ``claude-bob``), so
+    grouping by cache alone would report a false duplicate rank 0. Consumers of
+    one account are grouped by ``usage_cache`` (the account-wide reading); a
+    planner pool without a cache is its own single-consumer account.
+
+    Ranks must be unique and contiguous from 0: rank 0 is the owner, and a gap
+    or duplicate leaves the account with no owner or two owners, which the width
+    and infeasibility rules cannot resolve.
+    """
+    accounts: dict[str, list[PoolPolicy]] = {}
+    for pool in policy.pools.values():
+        if pool.end_target is None:
+            continue
+        account = str(pool.options.get("usage_cache") or pool.name)
+        accounts.setdefault(account, []).append(pool)
+    issues: list[Issue] = []
+    for account, pools in sorted(accounts.items()):
+        ranks = sorted(p.rank for p in pools)
+        where = "pools." + ", pools.".join(sorted(p.name for p in pools))
+        if ranks != list(range(len(ranks))):
+            names = ", ".join(
+                f"{p.name}={p.rank}" for p in sorted(pools, key=lambda p: p.name)
+            )
+            issues.append(
+                Issue(
+                    "error",
+                    where,
+                    f"account {account!r} consumers {names} need unique ranks "
+                    f"0..{len(ranks) - 1}",
+                )
+            )
+    return issues
