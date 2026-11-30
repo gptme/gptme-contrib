@@ -505,14 +505,21 @@ def check_account_ranks(policy: RoutingPolicy) -> list[Issue]:
     or duplicate leaves the account with no owner or two owners, which the width
     and infeasibility rules cannot resolve.
     """
-    accounts: dict[str, list[PoolPolicy]] = {}
+    # Namespace the account key by source: a no-cache pool is its own account
+    # and must not collide with another pool whose ``usage_cache`` happens to
+    # equal its name (a bare string key would merge two independent accounts).
+    accounts: dict[tuple[str, str], list[PoolPolicy]] = {}
+    labels: dict[tuple[str, str], str] = {}
     for pool in policy.pools.values():
         if pool.end_target is None:
             continue
-        account = str(pool.options.get("usage_cache") or pool.name)
-        accounts.setdefault(account, []).append(pool)
+        cache = pool.options.get("usage_cache")
+        key = ("cache", str(cache)) if cache else ("pool", pool.name)
+        labels[key] = str(cache) if cache else pool.name
+        accounts.setdefault(key, []).append(pool)
     issues: list[Issue] = []
-    for account, pools in sorted(accounts.items()):
+    for key, pools in sorted(accounts.items()):
+        account = labels[key]
         ranks = sorted(p.rank for p in pools)
         where = "pools." + ", pools.".join(sorted(p.name for p in pools))
         if ranks != list(range(len(ranks))):

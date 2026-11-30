@@ -860,3 +860,28 @@ usage_cache = "/tmp/shared-account.json"
     lines, code = validate_policy(write_config(tmp_path, text))
     assert code == 0, lines
     assert not any("consumers" in ln for ln in lines), lines
+
+
+def test_validate_no_cache_pool_does_not_collide_with_cache_string(tmp_path, reading):
+    # A no-cache pool is its own single-consumer account. A bare string key
+    # would collide when one pool's usage_cache equals another pool's name,
+    # merging two independent accounts (and hiding that the no-cache pool must
+    # be rank 0). Namespacing the key by source keeps them separate.
+    text = (
+        POLICY
+        + """
+[pools.alpha]
+provider = "claude-usage"
+usage_cache = "beta"
+end_target = 0.98
+rank = 0
+
+[pools.beta]
+provider = "claude-usage"
+end_target = 0.98
+rank = 1
+"""
+    )
+    lines, code = validate_policy(write_config(tmp_path, text))
+    assert code == 1, lines
+    assert any("need unique ranks 0..0" in ln for ln in lines), lines
