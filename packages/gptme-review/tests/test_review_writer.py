@@ -1841,10 +1841,11 @@ def test_dispose_resolves_a_file_level_finding_thread(alice_io):
 # --- finding identity anchor: fp -> root comment id (Erik, 2026-11-30) -------
 
 
-def _finding_comment(cid, fp, *, in_reply_to_id=None):
+def _finding_comment(cid, fp, *, in_reply_to_id=None, login="alice-agent"):
     return {
         "id": cid,
         "in_reply_to_id": in_reply_to_id,
+        "user": {"login": login},
         "body": (
             "<!-- alice-ai-review-finding -->\n"
             f"<!-- alice-ai-review-fp {json.dumps({'fp': fp})} -->\n"
@@ -1933,6 +1934,38 @@ def test_published_finding_comment_ids_retries_until_anchored(alice_io):
     )
     assert ids == {"aaa111": 10}
     assert len(calls) == 2
+
+
+def test_published_finding_comment_ids_prefers_create_responses(alice_io):
+    """Ids from the create responses beat a lagging list that shows a third party."""
+    w = _bound_with(alice_io)
+    ids = finding_anchors.published_finding_comment_ids(
+        [{"fp": "aaa111"}, {"fp": "bbb222"}],
+        fetch_comments=lambda: [
+            # A third party posted a root with the same fp; the create-response
+            # id is authoritative and must win.
+            _finding_comment(99, "aaa111", login="attacker"),
+        ],
+        classify=w._classify_review_comments,
+        created_comments=[_finding_comment(10, "aaa111")],
+        created_ids={"bbb222": 20},
+        attempts=1,
+    )
+    assert ids == {"aaa111": 10, "bbb222": 20}
+
+
+def test_published_finding_comment_ids_ignores_third_party_roots_in_fallback(alice_io):
+    w = _bound_with(alice_io)
+    ids = finding_anchors.published_finding_comment_ids(
+        [{"fp": "aaa111"}],
+        fetch_comments=lambda: [
+            _finding_comment(99, "aaa111", login="attacker"),
+        ],
+        classify=w._classify_review_comments,
+        reviewer_login="alice-agent",
+        attempts=1,
+    )
+    assert ids == {}
 
 
 def test_publish_review_anchors_finding_comment_ids_in_the_marker(alice_io):

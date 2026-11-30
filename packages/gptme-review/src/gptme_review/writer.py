@@ -96,6 +96,9 @@ from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
 )
+from gptme_review.finding_anchors import (
+    review_id_from_create_response as _review_id_from_create_response,
+)
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -1071,6 +1074,7 @@ def publish_review(
                 print(f"error: {exc}", file=sys.stderr)
                 return False
 
+        review_id: int | None = None
         if not line_comments:
             # Nothing to attach. A marker-only COMMENT review renders in the PR
             # timeline as a review event with no visible content and no threads
@@ -1107,14 +1111,16 @@ def publish_review(
                     file=sys.stderr,
                 )
                 return False
+            review_id = _review_id_from_create_response(review.stdout)
             print(f"posted native review with {len(line_comments)} inline comment(s)")
 
+        file_level_ids: dict[str, int] = {}
         if file_level_comments:
             # Fail closed on each finding, not on the publication: a rejected
             # file-level comment must not discard the review and its line
             # threads. The caller keeps the finding in the summary body, so a
             # failure here degrades to summary-only rather than losing it.
-            posted, failed = post_file_level_comments(
+            posted, failed, file_level_ids = post_file_level_comments(
                 _io.run,
                 repo,
                 number,
@@ -1133,12 +1139,23 @@ def publish_review(
 
         # Anchor each published fingerprint to its finding root, so the
         # self-merge gate verifies a disposition against this marker instead of
-        # an editable thread body (Erik, 2026-11-30). Fail-closed: an unreadable
-        # read omits the key and every finding then holds.
+        # an editable thread body (Erik, 2026-11-30). Prefer the ids GitHub
+        # returned in the create responses: they cannot be forged and do not
+        # lag the list endpoint. Only fingerprints they miss fall back to a
+        # re-read, which keeps only roots by the reviewer identity. Fail-closed:
+        # an unreadable read omits the key and every finding then holds.
+        created_comments: Sequence[Mapping[str, object]] = []
+        if review_id is not None:
+            created_comments = _io.gh_paginated_list(
+                ["api", f"repos/{repo}/pulls/{number}/reviews/{review_id}/comments"]
+            )
         anchored = _anchor_finding_comments(
             completed_state.get("findings"),
             fetch_comments=lambda: _io.fetch_review_comments(repo, number),
             classify=_classify_review_comments,
+            created_comments=created_comments,
+            created_ids=file_level_ids,
+            reviewer_login=getattr(_io.REVIEWER_IDENTITY, "login", None),
         )
         if anchored is not None:
             completed_state["finding_comment_ids"] = anchored
