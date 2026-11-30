@@ -1452,6 +1452,94 @@ def test_publish_review_default_host_records_no_advisories(alice_io):
     assert w.publish_review(**_publish_kwargs()) is True
 
 
+def _file_level_comment(*, fp="abc123", path="x.py"):
+    body = (
+        "<!-- alice-ai-review-finding -->\n"
+        f"<!-- alice-ai-review-fp {json.dumps({'fp': fp})} -->\n"
+        "⚠️ **P1** — unanchored finding\n\n"
+        "<sub>File-level thread — reported location `x.py:99`.</sub>"
+    )
+    return {"path": path, "body": body}
+
+
+def _file_level_run(captured, *, file_level_code=0, existing="[[]]"):
+    def fake_run(cmd, **kw):
+        captured.setdefault("calls", []).append(cmd)
+        if cmd[:3] == ["gh", "api", "repos/o/r/issues/7/comments"]:
+            return subprocess.CompletedProcess(cmd, 0, "123\n", "")
+        if cmd[:3] == ["gh", "api", "repos/o/r/pulls/7/reviews"]:
+            captured["review"] = json.loads(kw["input"])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["gh", "api", "repos/o/r/pulls/7/comments"]:
+            if "--paginate" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, existing, "")
+            captured["file_level"] = json.loads(kw["input"])
+            return subprocess.CompletedProcess(cmd, file_level_code, "", "422 boom")
+        if cmd[:2] == ["gh", "api"] and "--method" in cmd:
+            captured.setdefault("finalized", True)
+            return subprocess.CompletedProcess(cmd, 0, "https://x/1\n", "")
+        raise AssertionError(f"unexpected command {cmd}")
+
+    return fake_run
+
+
+def test_publish_review_posts_file_level_comments_via_single_comment_endpoint(
+    alice_io,
+):
+    """A review comment without line/position is 422; post those separately.
+
+    ``POST /pulls/{n}/reviews`` rejects a comment object that has only ``path``
+    and ``body``. Sending one would fail the whole publication, losing the line
+    threads too, so unanchored findings go through the single-comment endpoint
+    with ``subject_type=file``, which still creates a resolvable thread.
+    """
+    captured: dict = {}
+    w, _ = _publish_io(alice_io, _file_level_run(captured))
+    inline = [
+        {"path": "x.py", "line": 1, "body": "anchored"},
+        _file_level_comment(),
+    ]
+    assert w.publish_review(**_publish_kwargs(inline=inline)) is True
+
+    assert captured["review"]["comments"] == [
+        {"path": "x.py", "line": 1, "body": "anchored"}
+    ]
+    posted = captured["file_level"]
+    assert posted["subject_type"] == "file"
+    assert posted["path"] == "x.py"
+    assert posted["commit_id"] == "a" * 40
+    assert "alice-ai-review-fp" in posted["body"]
+    assert captured.get("finalized") is True
+
+
+def test_publish_review_skips_a_file_level_comment_with_an_existing_thread(
+    alice_io,
+):
+    """Re-posting a file-level comment on retry would duplicate its thread."""
+    captured: dict = {}
+    existing = json.dumps([[{"body": _file_level_comment()["body"]}]])
+    w, _ = _publish_io(alice_io, _file_level_run(captured, existing=existing))
+    inline = [_file_level_comment()]
+    assert w.publish_review(**_publish_kwargs(inline=inline)) is True
+    assert "file_level" not in captured
+    assert captured.get("finalized") is True
+
+
+def test_publish_review_file_level_failure_keeps_the_review(alice_io):
+    """Fail closed on that finding only: the review and summary survive."""
+    captured: dict = {}
+    w, _ = _publish_io(alice_io, _file_level_run(captured, file_level_code=1))
+    inline = [
+        {"path": "x.py", "line": 1, "body": "anchored"},
+        _file_level_comment(),
+    ]
+    assert w.publish_review(**_publish_kwargs(inline=inline)) is True
+    assert captured["review"]["comments"] == [
+        {"path": "x.py", "line": 1, "body": "anchored"}
+    ]
+    assert captured.get("finalized") is True
+
+
 def test_publish_review_failed_native_review_leaves_the_provisional_marker(alice_io):
     fake_run, calls = _scripted_run(
         {

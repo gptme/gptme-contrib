@@ -470,22 +470,32 @@ def test_e2e_unanchored_finding_posts_a_disposable_file_level_thread(
 
     def run(cmd, **kw):
         if cmd[:3] == ["gh", "api", "repos/alice/repo/pulls/7/reviews"]:
-            captured["payload"] = json.loads(kw["input"])
+            captured["review"] = json.loads(kw["input"])
+        elif cmd[:3] == ["gh", "api", "repos/alice/repo/pulls/7/comments"]:
+            if "--paginate" in cmd:
+                # Existing-thread read before posting file-level comments.
+                return subprocess.CompletedProcess(cmd, 0, stdout="[[]]", stderr="")
+            captured["file_level"] = json.loads(kw["input"])
         return base_run(cmd, **kw)
 
     io.run = run
     rc = writer.bind_io(io).review_main(["alice/repo", "7"])
     assert rc == 0, capsys.readouterr().out
 
-    payload = captured.get("payload")
-    assert payload is not None, "no native review was posted"
-    comments = payload["comments"]
-    anchored = [c for c in comments if "line" in c]
-    file_level = [c for c in comments if "line" not in c]
-    assert len(anchored) == 1, comments
-    assert len(file_level) == 1, comments
-    assert file_level[0]["path"] == "app.py"
-    body = file_level[0]["body"]
+    review = captured.get("review")
+    assert review is not None, "no native review was posted"
+    # The review payload must contain only line-anchored comments: GitHub 422s
+    # a comment without line/position, which would lose the whole review.
+    comments = review["comments"]
+    assert len(comments) == 1, comments
+    assert comments[0]["line"] == 3
+
+    file_level = captured.get("file_level")
+    assert file_level is not None, "the unanchored finding got no thread"
+    assert file_level["subject_type"] == "file"
+    assert file_level["path"] == "app.py"
+    assert file_level["commit_id"] == "a" * 40
+    body = file_level["body"]
     assert "alice-ai-review-finding" in body
     assert "alice-ai-review-fp" in body
     assert "File-level thread" in body
@@ -533,3 +543,27 @@ def test_dry_run_preview_handles_a_file_level_thread(monkeypatch, capsys, tmp_pa
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "app.py:file-level" in out, out
+
+
+def test_reconcile_matches_a_file_level_thread_by_fingerprint():
+    """A file-level thread is deduped/disposed through the same fp path.
+
+    The reconcile step has no line filter, so a finding posted as a file-level
+    comment matches its stored fingerprint exactly like a line-anchored one:
+    it is not re-posted on the next pass, and the disposition step can resolve
+    it.
+    """
+    from gptme_review.core import suppression_entry
+
+    finding = {"file": "app.py", "line": 99, "severity": "P1", "body": "unanchored"}
+    entry = suppression_entry(finding)
+    body = (
+        "<!-- alice-ai-review-finding -->\n"
+        f"<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
+        "⚠️ **P1** — unanchored finding"
+    )
+    threads = [{"id": "T1", "isResolved": False, "body": body}]
+    w = _peer([])
+    kept, stale = w.reconcile_inline_threads([finding], threads)
+    assert kept == {0: {"fp": entry["fp"], "severity": "P1"}}
+    assert stale == []

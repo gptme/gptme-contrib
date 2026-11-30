@@ -1403,7 +1403,13 @@ def review_main(
                     f"anchored to a diff line; reported location {location}.</sub>"
                 )
             inline.append({**target, "body": body})
-            anchored.add(id(f))
+            if "line" in target:
+                # Only a line-anchored thread is reliably visible on the diff.
+                # A file-level thread can land on an unrelated changed file, so
+                # keep the finding listed in the summary too: if the file-level
+                # post fails, the summary is then its only (and still complete)
+                # surface, instead of the finding vanishing from both.
+                anchored.add(id(f))
 
     # Publish the identity that is actually on the diff. `reconcile_inline_threads`
     # deliberately keeps a live thread's rendered severity when a later pass
