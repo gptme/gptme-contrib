@@ -93,6 +93,9 @@ from gptme_review.core import (
     suppression_entry,
 )
 from gptme_review.file_level_threads import post_file_level_comments
+from gptme_review.finding_anchors import (
+    published_finding_comment_ids as _anchor_finding_comments,
+)
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -1128,6 +1131,17 @@ def publish_review(
                     file=sys.stderr,
                 )
 
+        # Anchor each published fingerprint to its finding root, so the
+        # self-merge gate verifies a disposition against this marker instead of
+        # an editable thread body (Erik, 2026-11-30). Fail-closed: an unreadable
+        # read omits the key and every finding then holds.
+        anchored = _anchor_finding_comments(
+            completed_state.get("findings"),
+            fetch_comments=lambda: _io.fetch_review_comments(repo, number),
+            classify=_classify_review_comments,
+        )
+        if anchored is not None:
+            completed_state["finding_comment_ids"] = anchored
         completed_state["completed_at"] = (
             datetime.now(UTC).isoformat().replace("+00:00", "Z")
         )
