@@ -579,11 +579,15 @@ _PATTERNS: list[Pattern] = [
     # occur. The ordinary fallback below preserves quotes for a single quoted
     # value and supports JSON/TOML/truncated snippets. Restrict this extra form
     # to '=' so JSON's closing quote/comma cannot become a shell fragment.
+    # `=>` is excluded (`=(?![ \t]*>)`, allowing the spaced ``token => 'x'``
+    # as well as the minified ``token=>'x'``) so an arrow function whose body
+    # has a quoted fragment (``token=>'Bearer '+token``) is not a CRITICAL
+    # fail-closed block (gptme/gptme-contrib#2619).
     Pattern(
         re.compile(
             r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
             r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
-            r"[ \t]*=[ \t]*"
+            r"[ \t]*=(?![ \t]*>)[ \t]*"
             r"(?!\"\"\"|''')"
             r"(?P<value>(?:[^\s'\"\\]++|\\[^\r\n]"
             r"|'(?:\\[\s\S]|[^'\\])*'|\"(?:\\[\s\S]|[^\"\\])*\"){2,})"
@@ -690,8 +694,15 @@ _PATTERNS: list[Pattern] = [
     # The value may be truncated by tool output, exactly like the catch-all
     # above: a complete quoted value is preferred, but an unterminated one ends
     # at a line boundary or EOF instead of failing open (review P1, #2625).
-    # The truncated branch stops at a raw newline (a trailing backslash keeps
-    # the backslash but not the break) so it cannot swallow a whole document.
+    # The complete branch spans newlines unconditionally, like the catch-all:
+    # PHP single-quoted strings and embedded JSON blobs legitimately contain raw
+    # newlines, so a multi-line value is redacted whole (#2647). When a
+    # truncated value is followed by a later quote, this over-redacts across the
+    # boundary rather than leaking the secret tail; over-redaction is the
+    # accepted trade-off (a line-scoped guard cannot tell an interior ``=>``
+    # from a following entry, and leaks in both directions). The truncated
+    # branch (no closing quote) still stops at the line boundary, so a trailing
+    # backslash keeps the backslash but not the break.
     Pattern(
         re.compile(
             r"(?P<key>"

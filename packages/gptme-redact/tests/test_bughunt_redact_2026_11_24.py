@@ -164,6 +164,8 @@ def test_arrow_function_is_not_a_secret_assignment() -> None:
     for source in (
         "items.map(key => key.trim())",
         "foreach ($headers as $key => $headerValue)",
+        "fetch(u).then(token=>'Bearer '+token)",
+        "key=>'x'",
     ):
         r = redact(source, literals=[])
         assert not r.blocked, (

@@ -10,13 +10,17 @@ the env layer never participates.
 from __future__ import annotations
 
 import pytest
-from redact import redact
+from redact import Result, Severity, redact
 
 SECRET = "Zq9xVb7mN3kL2pR8"
 
 
+def _result(text: str) -> Result:
+    return redact(text, literals=[])
+
+
 def _redacted(text: str) -> str:
-    return redact(text, literals=[]).redacted
+    return _result(text).redacted
 
 
 @pytest.mark.parametrize(
@@ -33,9 +37,15 @@ def _redacted(text: str) -> str:
     ],
 )
 def test_hash_rocket_secret_is_redacted(text: str) -> None:
-    out = _redacted(text)
-    assert SECRET not in out
-    assert "[REDACTED:secret_assignment]" in out
+    result = _result(text)
+    assert SECRET not in result.redacted
+    assert "[REDACTED:secret_assignment]" in result.redacted
+    # Quoted hash-rockets must stay CRITICAL: ``_assignment_severity`` only
+    # downgrades unquoted prose, and this pattern has no ``sep`` group so it
+    # returns the declared severity unchanged (#2619).
+    assert result.blocked
+    findings = [f for f in result.findings if f.category == "secret_assignment"]
+    assert findings and all(f.severity == Severity.CRITICAL for f in findings)
 
 
 @pytest.mark.parametrize(
@@ -48,9 +58,12 @@ def test_hash_rocket_secret_is_redacted(text: str) -> None:
     ],
 )
 def test_truncated_hash_rocket_secret_is_redacted(text: str) -> None:
-    out = _redacted(text)
-    assert SECRET not in out
-    assert "[REDACTED:secret_assignment]" in out
+    result = _result(text)
+    assert SECRET not in result.redacted
+    assert "[REDACTED:secret_assignment]" in result.redacted
+    assert result.blocked
+    findings = [f for f in result.findings if f.category == "secret_assignment"]
+    assert findings and all(f.severity == Severity.CRITICAL for f in findings)
 
 
 @pytest.mark.parametrize(
@@ -67,10 +80,23 @@ def test_truncated_hash_rocket_secret_is_redacted(text: str) -> None:
         "'key' => 'x'",  # generic `key` array entry, not a credential
         ":key => 'x'",  # generic `key` symbol, not a credential
         "'keys' => 'x'",  # generic `keys` array entry
+        # Space-less arrows whose body has a quoted fragment used to match the
+        # shell-word ``NAME=VALUE`` pattern (``>`` + ``'x'`` as two fragments).
+        "key=>'x'",
+        "items.map(key=>'x')",
+        "fetch(u).then(token=>'Bearer '+token)",
+        'token=>"Bearer "+t',
+        # Spaced arrows with a quoted body used to match the shell-word pattern
+        # via ``>`` + ``'x'`` as two fragments; the `[ \t]*` in the exclusion
+        # covers the spaced form too.
+        "token => 'x'",
+        "token =>'x'",
     ],
 )
 def test_arrow_functions_and_non_secrets_do_not_fire(text: str) -> None:
-    assert "[REDACTED:secret_assignment]" not in _redacted(text)
+    result = _result(text)
+    assert "[REDACTED:secret_assignment]" not in result.redacted
+    assert not result.blocked, [(f.category, f.severity.name) for f in result.findings]
 
 
 def test_truncated_backslash_does_not_swallow_next_line() -> None:
@@ -80,3 +106,44 @@ def test_truncated_backslash_does_not_swallow_next_line() -> None:
     out = _redacted("'password' => '" + SECRET + "\\\nnext line")
     assert SECRET not in out
     assert "next line" in out
+
+
+def test_truncated_value_over_redacts_rather_than_leaking() -> None:
+    # A truncated value followed by a later quote is redacted across the
+    # boundary (over-redaction) instead of leaking the secret tail. A
+    # line-scoped guard cannot tell an interior ``=>`` from a following entry
+    # and leaks in both directions, so unconditional spanning is preferred
+    # (#2647). The following entry's key survives; only the intervening line is
+    # swallowed.
+    out = _redacted("'password' => '" + SECRET + "\\\nnext line, 'name' => 'Bob'")
+    assert SECRET not in out
+    # The following entry's key survives: the value stops at its opening quote.
+    assert "'name'" in out
+    assert "Bob" in out
+
+
+def test_complete_multiline_value_is_fully_redacted() -> None:
+    # PHP single-quoted strings may contain raw newlines, so a complete value
+    # that closes on a later line must be redacted whole, not truncated at the
+    # first line and leaking the tail (gptme/gptme-contrib#2647).
+    out = _redacted("'password' => 'line1\n" + SECRET + "'")
+    assert "line1" not in out
+    assert SECRET not in out
+    assert "[REDACTED:secret_assignment]" in out
+
+
+def test_complete_multiline_blob_is_fully_redacted() -> None:
+    # An embedded multi-line credential blob (e.g. a service-account JSON) that
+    # closes on its own line is redacted whole, while a following array entry
+    # on the next line survives (gptme/gptme-contrib#2647).
+    text = (
+        "'credential' => '{\n"
+        '  "type": "service_account",\n'
+        '  "note": "' + SECRET + '"\n'
+        "}'\n"
+        "'name' => 'Bob'"
+    )
+    out = _redacted(text)
+    assert SECRET not in out
+    assert "service_account" not in out
+    assert "Bob" in out
