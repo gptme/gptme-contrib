@@ -475,7 +475,10 @@ def classify_failure_reason(
         if "hit your usage limit" in lower:
             if _SHORT_WINDOW_RE.search(lower):
                 return FAILURE_REASON_RATE_LIMIT
-            return FAILURE_REASON_QUOTA
+            # A body that also carries an explicit rate-limit or overload signal
+            # falls through to those branches, which own the correct bucket.
+            if not (_RATE_LIMIT_PHRASE_RE.search(lower) or _mentions_overload(lower)):
+                return FAILURE_REASON_QUOTA
         # gptme OpenAI-stream IndexError is a harness/parser crash. Checked
         # after quota and after a precise HTTP 429 so billing and real 429s
         # still win, and after the old greedy ``"429" in error_text`` was
