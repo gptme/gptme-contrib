@@ -5,7 +5,7 @@ Self-hosted PR-review engine, lifecycle tracking and transport admission.
 ## Install
 
 The package is a library with no console script. It depends on the workspace
-packages `bobutils`, `gptme-block-registry` and `gptme-contrib-lib`, so install it
+packages `bobutils` and `gptme-block-registry`, so install it
 from a gptme-contrib checkout (Python 3.11+):
 
 ```bash

@@ -19,7 +19,7 @@ Python packages for gptme agents.
 | **gptme-browser-semantic** | Semantic browser primitives (observe/act/extract) for gptme computer-use — Path A: ARIA-snapshot scoring over gptme | `uv pip install -e packages/gptme-browser-semantic` |
 | **gptme-cc-memory** | Typed, git-tracked, hook-injected session memory for Claude Code — memory types, retention scoring, behavioral correction semantics, and prompt injection | `uv pip install -e packages/gptme-cc-memory` |
 | **gptme-codegraph** | Structural code retrieval for gptme via tree-sitter (callers, callees, blast radius) | `uv pip install -e packages/gptme-codegraph` |
-| **gptme-contrib-lib** | Shared library code for gptme agents | `uv pip install -e packages/gptme-contrib-lib` |
+
 | **gptme-coordination** | Generic inter-agent coordination via SQLite: work claims, message bus | `uv pip install -e packages/gptme-coordination` |
 | **gptme-daily-briefing** | Generic daily-briefing bundle schema and collectors for gptme agents | `uv pip install -e packages/gptme-daily-briefing` |
 | **gptme-dashboard** | Static dashboard generator for gptme workspaces | `uv pip install -e packages/gptme-dashboard` |
@@ -46,7 +46,6 @@ Python packages for gptme agents.
 
 Source-level symlinks are provided for backward compatibility with existing imports:
 - `from lessons import ...` works via `gptme-lessons-extras/src/lessons` symlink
-- `from lib import ...` works via `gptme-contrib-lib/src/lib` symlink
 - `from run_loops import ...` works via `gptme-runloops/src/run_loops` symlink
 
 ## Structure

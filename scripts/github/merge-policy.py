@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tier PRs against gptme_contrib_lib/merge_policy.toml — the reader for Erik's merge scanner.
+"""Tier PRs against gptme_review/merge_policy.toml — the reader for Erik's merge scanner.
 
 The self-merge gate reads the same file through the same evaluator
-(gptme_contrib_lib.merge_policy) and the same path predicates, so the two
+(gptme_review.merge_policy) and the same path predicates, so the two
 readers cannot disagree about a PR's tier.
 
 Usage:
@@ -27,11 +27,31 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 _HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_HERE.parents[1] / "packages" / "gptme-contrib-lib" / "src"))
-from gptme_contrib_lib import merge_policy  # type: ignore[import-not-found]  # noqa: E402,I001
+_REVIEW_PKG_SRC = (
+    _HERE.parents[1] / "packages" / "gptme-review" / "src" / "gptme_review"
+)
+
+
+def _review_module(name: str) -> Any:
+    """Load a gptme_review policy module by path without its heavy package __init__."""
+    spec = importlib.util.spec_from_file_location(
+        f"_gptme_review_{name}", _REVIEW_PKG_SRC / f"{name}.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(spec.name, mod)  # dataclasses resolve via sys.modules
+    spec.loader.exec_module(mod)
+    return mod
+
+
+if TYPE_CHECKING:
+    # Types only: runtime loads the module by path to avoid gptme_review/__init__.
+    from gptme_review import merge_policy  # noqa: F401
+else:
+    merge_policy = _review_module("merge_policy")
 
 _REF_RE = re.compile(r"^([\w.-]+/[\w.-]+)#(\d+)$")
 

@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-SMOKE_PACKAGES = ["gptme-contrib-lib", "gptme-rag", "gptodo"]
+SMOKE_PACKAGES = ["gptme-rag", "gptodo"]
 ALL_PACKAGES = ["alpha", "beta", *SMOKE_PACKAGES]
 
 # jq executes the workflow's actual --jq expression rather than duplicating

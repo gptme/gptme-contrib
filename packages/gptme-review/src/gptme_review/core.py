@@ -77,21 +77,9 @@ if _BOBUTILS_SRC.is_dir() and str(_BOBUTILS_SRC) not in sys.path:
     sys.path.append(str(_BOBUTILS_SRC))
 
 from bobutils.jsonl import iter_jsonl  # noqa: E402
-
-_CONTRIB_POLICY_SRC = (
-    _REPO_ROOT / "gptme-contrib" / "packages" / "gptme-contrib-lib" / "src"
-)
-# Append, never prepend. That src tree has a `lib` symlink onto
-# `gptme_contrib_lib`; insert(0) makes `from lib.cascade_task_contract`
-# (scripts/lib) resolve to contrib's package instead. Observed as master
-# collection failures on run 34172244172 after 0c2fe0aa35.
-if _CONTRIB_POLICY_SRC.is_dir() and str(_CONTRIB_POLICY_SRC) not in sys.path:
-    sys.path.append(str(_CONTRIB_POLICY_SRC))
-
 from gptme_block_registry import BlockRegistry  # noqa: E402
-from gptme_contrib_lib.ai_review_policy import (  # type: ignore[import-not-found]  # noqa: E402
-    blocking_shortfall,
-)
+
+from gptme_review.policy import blocking_shortfall  # noqa: E402
 
 FindingRow = Mapping[str, object]
 

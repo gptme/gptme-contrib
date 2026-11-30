@@ -2,7 +2,7 @@
 #
 # One file, two readers: the self-merge gate (scripts/github/self-merge-check.py)
 # and Erik's merge scanner (scripts/github/merge-policy.py tier ... --json).
-# Logic: packages/gptme-contrib-lib/src/gptme_contrib_lib/merge_policy.py.
+# Logic: packages/gptme-review/src/gptme_review/merge_policy.py.
 #
 # Calibration: backtest on Erik's last 1,396 merges of Bob PRs (ErikBjare/bob,
 # knowledge/analysis/2026-11-12-merge-tier-backtest.md). Tier 0 there was 62

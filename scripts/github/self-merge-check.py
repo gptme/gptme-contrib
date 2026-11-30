@@ -125,6 +125,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -136,14 +137,38 @@ from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterator, Sequence, cast
 
-_CONTRIB_LIB_SRC = (
-    Path(__file__).resolve().parents[2] / "packages" / "gptme-contrib-lib" / "src"
+_REVIEW_PKG_SRC = (
+    Path(__file__).resolve().parents[2] / "packages" / "gptme-review" / "src"
 )
-sys.path.insert(0, str(_CONTRIB_LIB_SRC))
-from gptme_contrib_lib.ai_review_policy import blocking_shortfall  # type: ignore[import-not-found]  # noqa: E402,I001
-from gptme_contrib_lib import merge_policy  # type: ignore[import-not-found]  # noqa: E402,I001
+
+
+def _load_review_module(name: str) -> Any:
+    """Load a gptme_review policy module by path.
+
+    Avoids importing ``gptme_review/__init__`` (which pulls the whole review
+    engine and its dependencies) from a plain script that only needs the
+    policy data/evaluator.
+    """
+    spec = importlib.util.spec_from_file_location(
+        f"_gptme_review_{name}", _REVIEW_PKG_SRC / "gptme_review" / f"{name}.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(spec.name, mod)  # dataclasses resolve via sys.modules
+    spec.loader.exec_module(mod)
+    return mod
+
+
+if TYPE_CHECKING:
+    # Types only: the runtime modules are loaded by path above to avoid the
+    # heavy gptme_review/__init__. mypy resolves annotations from the package.
+    from gptme_review import merge_policy  # noqa: F401
+    from gptme_review.policy import blocking_shortfall  # noqa: F401
+else:
+    blocking_shortfall = _load_review_module("policy").blocking_shortfall
+    merge_policy = _load_review_module("merge_policy")
 
 MAX_GRAPHQL_PAGE_SIZE = 100
 DEFAULT_MIN_GREPTILE_SCORE = 5
@@ -271,7 +296,7 @@ SENSITIVE_PATH_PREFIXES = (
     # e.g. self-merge-check.py, self_merge_check.py, self-merge-check-v2.py all match
     "scripts/github/self-merge-check",
     # Authorization code and data must never inherit packages/** tooling rights.
-    "packages/gptme-contrib-lib/src/gptme_contrib_lib/merge_policy",
+    "packages/gptme-review/src/gptme_review/merge_policy",
     "scripts/github/merge-policy",
     "scripts/github/pr-greptile-trigger",
     "scripts/github/greptile-helper",
@@ -401,7 +426,7 @@ class CheckResult:
     previous_files: list[str] = field(default_factory=list)
     # HEAD commit OID at time of check — callers should re-verify before merging
     head_sha: str = ""
-    # gptme_contrib_lib/merge_policy.toml verdict; only computed for rollout repos.
+    # gptme_review/merge_policy.toml verdict; only computed for rollout repos.
     merge_tier: dict[str, Any] | None = None
     # Observation at evaluation time, not attribution of an eventual merge.
     greptile_evidence: dict[str, Any] | None = None
@@ -4283,7 +4308,7 @@ def epic_category_waiver(
 
     Erik, 2026-11-24: slices of such an epic merge through the gate without
     his per-PR approval, and the per-repo holds still apply. The epic must be
-    listed in ``[epics].issues`` of gptme_contrib_lib/merge_policy.toml (a file
+    listed in ``[epics].issues`` of gptme_review/merge_policy.toml (a file
     only a human merge can change), the PR's repo in ``[epics].repos``, the PR
     body must declare it on an ``Epic:`` line, and the issue must be open.
     Only reasons matching ``_EPIC_WAIVABLE_REASON_PREFIXES`` are dropped; the
@@ -4413,7 +4438,7 @@ def merge_policy_tier_waiver(
 ) -> tuple[list[str], str | None, dict[str, Any] | None]:
     """Drop path/category refusals for a tier-0 PR in a policy rollout repo.
 
-    gptme_contrib_lib/merge_policy.toml is the shared, Erik-approved tier definition
+    gptme_review/merge_policy.toml is the shared, Erik-approved tier definition
     (ErikBjare/bob#1480 row 7). Tier 0 only replaces the path/category
     policy; CI, review, thread and author gates are untouched. Outside
     ``[rollout].repos`` nothing is fetched and nothing is waived. Returns the
@@ -4444,7 +4469,7 @@ def merge_policy_tier_waiver(
     warning = (
         f"Path/category policy waived: merge-policy tier 0 "
         f"({verdict.counted_lines} counted lines, {verdict.counted_files} counted "
-        f"files; {len(reasons)} reason(s) overridden, gptme_contrib_lib/merge_policy.toml)"
+        f"files; {len(reasons)} reason(s) overridden, gptme_review/merge_policy.toml)"
     )
     return [], warning, verdict.as_dict()
 
@@ -4480,7 +4505,7 @@ def evaluate_pr(
     if any(
         path.lower()
         .replace("\\", "/")
-        .startswith("packages/gptme-contrib-lib/src/gptme_contrib_lib/merge_policy")
+        .startswith("packages/gptme-review/src/gptme_review/merge_policy")
         for path in touched
     ):
         result.reasons.append("Merge policy authority changes require human merge")
@@ -5019,7 +5044,7 @@ def evaluate_pr(
         category, category_reasons = classify_category(touched, repo=repo)
         result.category = category
 
-    # ErikBjare/bob#1480: a tier-0 PR in a rollout repo of gptme_contrib_lib/merge_policy.toml
+    # ErikBjare/bob#1480: a tier-0 PR in a rollout repo of gptme_review/merge_policy.toml
     # needs no category. Evaluated before operator approval so the tier is
     # recorded even when Erik also approved the head. Diff-shape completeness
     # refusals are not path/category policy and never waive: a tier-0 file set

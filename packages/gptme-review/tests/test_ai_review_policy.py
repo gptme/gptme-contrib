@@ -7,9 +7,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-_CONTRIB_LIB_SRC = REPO_ROOT / "packages" / "gptme-contrib-lib" / "src"
-sys.path.insert(0, str(_CONTRIB_LIB_SRC))
-from gptme_contrib_lib.ai_review_policy import blocking_shortfall  # type: ignore[import-not-found]  # noqa: E402,I001
+from gptme_review.policy import blocking_shortfall  # noqa: E402
 
 MODULE_PATH = REPO_ROOT / "scripts" / "github" / "self-merge-check.py"
 spec = importlib.util.spec_from_file_location(
@@ -79,4 +77,11 @@ def test_unknown_non_null_severity_fails_closed() -> None:
 
 
 def test_merge_gate_imports_the_shared_predicate() -> None:
-    assert smc.blocking_shortfall is blocking_shortfall
+    # The gate loads the module by path (to avoid the heavy package __init__),
+    # so compare the source file: it must be the same shared implementation,
+    # not a private copy inside self-merge-check.py.
+    assert (
+        smc.blocking_shortfall.__code__.co_filename
+        == blocking_shortfall.__code__.co_filename
+    )
+    assert smc.blocking_shortfall.__name__ == blocking_shortfall.__name__

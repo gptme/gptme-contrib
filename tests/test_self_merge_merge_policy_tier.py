@@ -1,4 +1,4 @@
-"""The self-merge gate and the scanner CLI read the same gptme_contrib_lib/merge_policy.toml.
+"""The self-merge gate and the scanner CLI read the same gptme_review/merge_policy.toml.
 
 ErikBjare/bob#1480: tier 0 waives path/category policy only in rollout repos,
 which stay empty until Erik grants merge rights.
@@ -161,7 +161,7 @@ def test_scanner_cli_rejects_bad_ref(capsys) -> None:
 
 @pytest.mark.parametrize("name", ["merge_policy.py", "merge_policy.toml"])
 def test_policy_authority_cannot_use_internal_tooling_route(name) -> None:
-    path = f"packages/gptme-contrib-lib/src/gptme_contrib_lib/{name}"
+    path = f"packages/gptme-review/src/gptme_review/{name}"
     category, reasons = smc.contrib_classify_category(
         [path], repo="gptme/gptme-contrib"
     )
@@ -221,7 +221,7 @@ def test_scanner_rejects_duplicate_paths(capsys) -> None:
 def test_policy_human_merge_stop_survives_all_category_waivers(
     monkeypatch, name
 ) -> None:
-    path = f"packages/gptme-contrib-lib/src/gptme_contrib_lib/{name}"
+    path = f"packages/gptme-review/src/gptme_review/{name}"
     monkeypatch.setattr(
         smc,
         "fetch_pr",
