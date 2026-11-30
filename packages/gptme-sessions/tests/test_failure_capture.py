@@ -466,6 +466,23 @@ def test_classify_http_429_usage_limit_phrase_stays_rate_limit():
     assert result == FAILURE_REASON_RATE_LIMIT
 
 
+def test_classify_textual_rate_limit_usage_limit_phrase_stays_rate_limit():
+    """A textual throttle mentioning "usage limit" is rate_limit, not quota.
+
+    "hit your usage limit" is only a quota marker when no rate-limit phrase is
+    present; otherwise a body like "rate limit exceeded: You've hit your usage
+    limit for this hour" would be misbucketed as quota.
+    """
+    result = classify_failure_reason(
+        exit_code=1,
+        duration_seconds=30,
+        input_tokens=0,
+        has_assistant_turn=False,
+        error_text=("rate limit exceeded: You've hit your usage limit for this hour."),
+    )
+    assert result == FAILURE_REASON_RATE_LIMIT
+
+
 def test_classify_auth_body_is_not_quota():
     """A 401/403 credential body must not be masked as quota by the new markers."""
     result = classify_failure_reason(

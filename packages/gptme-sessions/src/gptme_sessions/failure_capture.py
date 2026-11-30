@@ -460,11 +460,11 @@ def classify_failure_reason(
             return FAILURE_REASON_RATE_LIMIT
         # Codex/ChatGPT usage cap also surfaces as a plain body ("You've hit your
         # usage limit. Try again at <date>") without the codex_error_info prefix.
-        # Checked AFTER the explicit 429/weekly-limit branch: the phrase is not
-        # status-code-specific, so a genuine throttle ("429 Too Many Requests:
-        # You've hit your usage limit for this hour") must stay a rate limit
-        # rather than inflate the quota count.
-        if "hit your usage limit" in lower:
+        # Checked AFTER the explicit 429/weekly-limit branch, and only when no
+        # rate-limit phrase is present: the phrase is not status-code-specific, so
+        # a textual throttle ("rate limit exceeded: You've hit your usage limit
+        # for this hour") must stay a rate limit rather than inflate quota.
+        if "hit your usage limit" in lower and not _RATE_LIMIT_PHRASE_RE.search(lower):
             return FAILURE_REASON_QUOTA
         # gptme OpenAI-stream IndexError is a harness/parser crash. Checked
         # after quota and after a precise HTTP 429 so billing and real 429s
