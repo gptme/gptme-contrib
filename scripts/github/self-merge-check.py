@@ -145,16 +145,10 @@ _REVIEW_PKG_SRC = (
 
 
 def _load_review_module(name: str) -> Any:
-    """Load a gptme_review policy module by path.
-
-    Avoids importing ``gptme_review/__init__`` (which pulls the whole review
-    engine and its dependencies) from a plain script that only needs the
-    policy data/evaluator.
-    """
+    """Load a gptme_review policy module by path (skips the heavy package __init__)."""
     module_name = f"_gptme_review_{name}"
-    # Reuse a prior load so two callers (this script and merge-policy.py) share
-    # one module object: separate copies would mean distinct FileChange/Verdict
-    # classes, breaking identity checks and get_type_hints resolution.
+    # Reuse a prior load so both scripts share one module object (distinct copies
+    # would mean distinct FileChange/Verdict classes, breaking identity checks).
     existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
