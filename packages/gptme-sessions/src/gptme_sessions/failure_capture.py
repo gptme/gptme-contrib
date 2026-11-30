@@ -52,14 +52,6 @@ _HTTP_429_RE = re.compile(
 # "Auto-generated conversation name" plus any `gh ... --limit 200` echo would
 # satisfy `"rate" in lower and "limit" in lower` on every nonzero exit.
 _RATE_LIMIT_PHRASE_RE = re.compile(r"rate[\s_-]?limit|too many requests", re.IGNORECASE)
-# Short-window throttle qualifiers: "You've hit your usage limit for this hour"
-# describes a rolling-window throttle, not account/quota exhaustion. Only used to
-# disambiguate the generic "hit your usage limit" phrase below.
-_SHORT_WINDOW_RE = re.compile(
-    r"this (?:hour|minute|second|day)|per (?:hour|minute|second)|"
-    r"try again in \d+\s*(?:second|minute|hour)",
-    re.IGNORECASE,
-)
 _OPENROUTER_WORKSPACE_BUDGET_RE = re.compile(
     r"\b(?:openrouter_workspace_budget|workspace\s+daily\s+budget\s+of"
     r"\s+\$\d+(?:\.\d+)?\s+exceeded)\b",
@@ -466,19 +458,6 @@ def classify_failure_reason(
         # a genuine 429; those are the same capacity/throttling family.
         if _mentions_http_429(error_text) or "weekly limit" in lower or "rate_limit_event" in lower:
             return FAILURE_REASON_RATE_LIMIT
-        # Codex/ChatGPT usage cap also surfaces as a plain body ("You've hit your
-        # usage limit. Try again at <date>") without the codex_error_info prefix.
-        # The phrase is not status-code-specific, so it is checked AFTER the
-        # explicit 429/weekly-limit branch, and a short-window qualifier
-        # ("for this hour", "try again in 30 seconds") marks a rolling-window
-        # throttle rather than account exhaustion — keep that in rate_limit.
-        if "hit your usage limit" in lower:
-            if _SHORT_WINDOW_RE.search(lower):
-                return FAILURE_REASON_RATE_LIMIT
-            # A body that also carries an explicit rate-limit or overload signal
-            # falls through to those branches, which own the correct bucket.
-            if not (_RATE_LIMIT_PHRASE_RE.search(lower) or _mentions_overload(lower)):
-                return FAILURE_REASON_QUOTA
         # gptme OpenAI-stream IndexError is a harness/parser crash. Checked
         # after quota and after a precise HTTP 429 so billing and real 429s
         # still win, and after the old greedy ``"429" in error_text`` was
