@@ -483,6 +483,23 @@ def test_classify_textual_rate_limit_usage_limit_phrase_stays_rate_limit():
     assert result == FAILURE_REASON_RATE_LIMIT
 
 
+def test_classify_short_window_usage_limit_phrase_is_rate_limit():
+    """A short-window "usage limit" body with no rate-limit wording is a throttle.
+
+    "You've hit your usage limit for this hour" has no 429 and no "rate limit"
+    phrase, so the short-window qualifier alone must keep it out of the quota
+    bucket.
+    """
+    result = classify_failure_reason(
+        exit_code=1,
+        duration_seconds=30,
+        input_tokens=0,
+        has_assistant_turn=False,
+        error_text="You've hit your usage limit for this hour. Please try again later.",
+    )
+    assert result == FAILURE_REASON_RATE_LIMIT
+
+
 def test_classify_auth_body_is_not_quota():
     """A 401/403 credential body must not be masked as quota by the new markers."""
     result = classify_failure_reason(
