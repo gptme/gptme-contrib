@@ -78,10 +78,13 @@ def test_unknown_non_null_severity_fails_closed() -> None:
 
 def test_merge_gate_imports_the_shared_predicate() -> None:
     # The gate loads the module by path (to avoid the heavy package __init__),
-    # so compare the source file: it must be the same shared implementation,
-    # not a private copy inside self-merge-check.py.
+    # so the module objects differ. Pin the same implementation two ways: the
+    # defining source file, and the compiled code (a copy at the same path with
+    # different logic would still differ in bytecode).
+    gate = smc.blocking_shortfall
     assert (
-        smc.blocking_shortfall.__code__.co_filename
-        == blocking_shortfall.__code__.co_filename
+        Path(gate.__code__.co_filename).resolve()
+        == Path(blocking_shortfall.__code__.co_filename).resolve()
     )
-    assert smc.blocking_shortfall.__name__ == blocking_shortfall.__name__
+    assert gate.__name__ == blocking_shortfall.__name__
+    assert gate.__code__.co_code == blocking_shortfall.__code__.co_code
