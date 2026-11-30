@@ -3462,8 +3462,13 @@ def test_contrib_basename_collision_skips_existing_same_package_file() -> None:
 def test_contrib_basename_collision_ignores_rename_source(
     tmp_path: Path, existing: dict[str, set[str]], expect_collision: bool
 ) -> None:
-    """contrib#2655: a pure cross-package move must not route as a collision."""
-    files = ["packages/gptme-review/src/gptme_review/indexer.py"]
+    """contrib#2655: a pure cross-package move must not route as a collision.
+
+    The destination must be a plain package: the whole gptme_review package is
+    a sensitive/gate-authority path (contrib#2660), so using it here would trip
+    the sensitive-path hard stop before the basename-collision rule runs.
+    """
+    files = ["packages/gptme-moved/src/gptme_moved/indexer.py"]
     previous = ["packages/gptme-contrib-lib/src/gptme_contrib_lib/indexer.py"]
     with (
         patch.object(
