@@ -1375,7 +1375,7 @@ def review_main(
                 f"{_io.inline_finding_marker()}\n"
                 # The marker is what lets the self-merge gate tell these
                 # apart from human review threads. Inline findings post
-                # through Bob's *user* account, not a GitHub App, so
+                # through a *user* account, not a GitHub App, so
                 # `_is_bot_author` cannot see them and without this each
                 # finding counts as unacknowledged human feedback —
                 # i.e. posting a review makes the PR *less* mergeable
