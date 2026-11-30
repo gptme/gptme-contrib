@@ -3401,17 +3401,14 @@ def test_contrib_basename_collision_wisdom_mcp_routes() -> None:
 def test_contrib_basename_collision_denylists_generic_review_py(
     tmp_path: Path,
 ) -> None:
-    """contrib#2344: review.py is a generic module name (same class as cli.py,
-    config.py, utils.py), so a new package's review.py must not route on
-    basename collision even though gptme-lessons-extras also ships review.py.
+    """contrib#2344: review.py is a generic module name (same class as
+    cli.py/config.py), so a new package's review.py must not route on
+    basename collision even though gptme-lessons-extras also ships review.py;
     Erik approved an explicit overlap disposition for that pair.
 
-    Both inputs are stubbed so the assertion exercises the denylist itself:
-    the existing-basename index (not whether this checkout happens to ship
-    another src/**/review.py) and the repo root (so the same-package
-    existence check cannot short-circuit before the denylist check). Without
-    them the test passes vacuously and removing the denylist entry would go
-    unnoticed.
+    Both inputs are stubbed (the existing-basename index and the repo root,
+    so the same-package existence check cannot short-circuit the denylist);
+    without them the test passes vacuously.
     """
     files = [
         "packages/gptme-brand-new-reviewer/src/gptme_brand_new_reviewer/review.py",
