@@ -210,6 +210,31 @@ def test_bound_item_host_stamp_wins():
     assert cause["bound_item"] == "msg:abc123"
 
 
+def test_event_pr_wins_over_an_inherited_cascade_task():
+    """An event branch never clears CASCADE_INTENT's task; the PR is the identity."""
+    cause = infer_cause(
+        {
+            "EVENT_ID": "evt-1",
+            "EVENT_URL": "https://github.com/o/r/pull/7",
+            "CASCADE_INTENT": json.dumps({"task_id": "t1"}),
+        }
+    )
+    assert cause["kind"] == "event"
+    assert cause["task"] == "t1"
+    assert cause["bound_item"] == "pr:o/r#7"
+
+
+def test_cascade_task_keeps_the_task_binding():
+    cause = infer_cause(
+        {
+            "CASCADE_INTENT": json.dumps({"task_id": "t1"}),
+            "EVENT_URL": "https://github.com/o/r/pull/7",
+        }
+    )
+    assert cause["kind"] == "cascade-task"
+    assert cause["bound_item"] == "task:t1"
+
+
 def test_unbound_launch_has_no_bound_item():
     cause = infer_cause({})
     assert "bound_item" not in cause

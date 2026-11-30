@@ -215,9 +215,15 @@ def _bound_item(env: Mapping[str, str], cause: Mapping[str, Any]) -> str | None:
     if isinstance(stamped, str) and stamped.strip():
         return stamped.strip()
     task = cause.get("task")
+    pr = cause.get("pr")
+    # An event/PM launch is identified by the PR it names. Those branches never
+    # clear an inherited ``CASCADE_INTENT`` task, so preferring ``task`` there
+    # would bucket a PR launch under a stale task id and defeat per-PR splits.
+    if cause.get("kind") in {"event", "pm-slot", "agent-msg"}:
+        if isinstance(pr, str) and pr.strip():
+            return f"pr:{pr.strip()}"
     if isinstance(task, str) and task.strip():
         return f"task:{task.strip()}"
-    pr = cause.get("pr")
     if isinstance(pr, str) and pr.strip():
         return f"pr:{pr.strip()}"
     return None
