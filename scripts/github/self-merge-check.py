@@ -4478,6 +4478,28 @@ def merge_policy_tier_waiver(
     return [], warning, verdict.as_dict()
 
 
+def _gate_authority_reasons(touched: Sequence[str]) -> list[str]:
+    """Unconditional human-merge reasons for the merge gate's own authority code.
+
+    Independent of category, allowlist and rollout waivers: SENSITIVE_PATH_PREFIXES
+    is a prefix/keyword stop that an allowlist can override, while a change here can
+    rewrite the predicate that decides whether a review blocks a merge.
+    """
+    normalized = [path.lower().replace("\\", "/") for path in touched]
+    reasons: list[str] = []
+    if any(
+        p.startswith("packages/gptme-review/src/gptme_review/merge_policy")
+        for p in normalized
+    ):
+        reasons.append("Merge policy authority changes require human merge")
+    if any(
+        p.startswith("packages/gptme-review/src/gptme_review/policy")
+        for p in normalized
+    ):
+        reasons.append("Review policy authority changes require human merge")
+    return reasons
+
+
 def evaluate_pr(
     repo: str, number: int, *, workspace_repos: list[str] | None
 ) -> CheckResult:
@@ -4504,15 +4526,7 @@ def evaluate_pr(
         head_sha=pr.get("headRefOid", ""),
     )
 
-    # Independent of category/allowlist/rollout waivers: policy authority changes
-    # always need a human merge from the trusted deployment of this gate.
-    if any(
-        path.lower()
-        .replace("\\", "/")
-        .startswith("packages/gptme-review/src/gptme_review/merge_policy")
-        for path in touched
-    ):
-        result.reasons.append("Merge policy authority changes require human merge")
+    result.reasons.extend(_gate_authority_reasons(touched))
 
     current_user = get_gh_user()
     if not current_user:

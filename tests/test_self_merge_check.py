@@ -1015,6 +1015,28 @@ def test_classify_review_policy_modules_blocked(path: str) -> None:
     assert any("sensitive" in reason.lower() for reason in reasons)
 
 
+@pytest.mark.parametrize(
+    "path, expected_reason",
+    [
+        (
+            "packages/gptme-review/src/gptme_review/merge_policy.py",
+            "Merge policy authority changes require human merge",
+        ),
+        (
+            "packages/gptme-review/src/gptme_review/policy.py",
+            "Review policy authority changes require human merge",
+        ),
+    ],
+)
+def test_gate_authority_reasons_unconditional(path: str, expected_reason: str) -> None:
+    """Gate-authority paths hold even when an allowlist would waive the prefix stop."""
+    assert self_merge_check._gate_authority_reasons([path]) == [expected_reason]
+
+
+def test_gate_authority_reasons_ignore_unrelated_paths() -> None:
+    assert self_merge_check._gate_authority_reasons(["scripts/other.py"]) == []
+
+
 def test_evaluate_pr_warns_when_workspace_repos_empty() -> None:
     """Explicit opt-out (workspace_repos=[]) emits a warning but does not disqualify."""
     pr_data = {
