@@ -727,7 +727,7 @@ not migrated. The short-lived task-write locks are unchanged.
 | Variable | Effect |
 |----------|--------|
 | `GPTODO_TASKS_DIR` / `--tasks-dir` | Use this tasks directory. Its parent becomes the workspace root. |
-| `GPTODO_TASKS_PATH` | Read several named stores as one list: `name1=dir1:name2=dir2`. `list` tags each task with its `store` (JSON field, `store:id` in text) and resolves plain `requires` ids within the same store first. Writes stay in the owning store: `show`/`edit`/`claim` route a plain id to the store holding it (address a colliding id as `store:id`), `add --store NAME` creates there (default: the first store; prints `store:id`), and `archive --store NAME` sweeps one store. A written store's directory must be named `tasks`. `GPTODO_TASKS_DIR` takes precedence. |
+| `GPTODO_TASKS_PATH` | Read several named stores as one list: `name1=dir1:name2=dir2`. `list` and `status` tag each task with its `store` (JSON field, `store:id` in text) and resolves plain `requires` ids within the same store first. Writes stay in the owning store: `show`/`edit`/`claim` route a plain id to the store holding it (address a colliding id as `store:id`), `add --store NAME` creates there (default: the first store; prints `store:id`), and `archive --store NAME` sweeps one store. A written store's directory must be named `tasks`. `GPTODO_TASKS_DIR` takes precedence. |
 | `TASKS_REPO_ROOT` | Start root detection from this path. The `agents` command uses it directly as the root, defaulting to the current directory. |
 | `GPTODO_AGENT_NAME` | Default owner for `claim` and `add`. Without it, gptodo uses `[agent].name` from `gptme.toml`, then `agent`. |
 | `GPTODO_STRICT_TRANSITIONS=1` | Refuse illegal state transitions instead of warning. |

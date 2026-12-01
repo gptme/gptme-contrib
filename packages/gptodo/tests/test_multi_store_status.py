@@ -1,0 +1,65 @@
+"""GPTODO_TASKS_PATH: `status` merges every store (gptme-contrib#2667)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptodo.cli import cli
+
+
+def _task(directory: Path, name: str, state: str = "todo") -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{name}.md").write_text(
+        f"---\nstate: {state}\ncreated: 2026-12-01T10:00:00+00:00\n---\n\n# {name}\n"
+    )
+
+
+@pytest.fixture
+def stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.delenv("TASKS_REPO_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    # Store directories need not be named tasks for reads.
+    personal, team = tmp_path / "personal", tmp_path / "team-inbox"
+    _task(personal, "write-report", state="active")
+    _task(personal, "shared-name")
+    _task(team, "shared-name")
+    _task(team, "deploy", state="waiting")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={personal}{os.pathsep}team={team}")
+
+
+def test_status_json_merges_stores_with_a_store_field(stores):
+    result = CliRunner().invoke(cli, ["status", "--json"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    tasks = json.loads(result.output)["tasks"]
+    assert sorted((t["store"], t["name"]) for t in tasks) == [
+        ("me", "shared-name"),
+        ("me", "write-report"),
+        ("team", "deploy"),
+        ("team", "shared-name"),
+    ]
+
+
+def test_status_text_shows_store_prefixed_ids(stores):
+    result = CliRunner().invoke(cli, ["status"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    for key in ("me:write-report", "me:shared-name", "team:shared-name", "team:deploy"):
+        assert key in result.output
+
+
+def test_single_store_status_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
+    tasks_dir = tmp_path / "tasks"
+    _task(tasks_dir, "only")
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks_dir))
+    result = CliRunner().invoke(cli, ["status", "--json"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    (task,) = json.loads(result.output)["tasks"]
+    assert task["name"] == "only" and "store" not in task
+    text = CliRunner().invoke(cli, ["status"], catch_exceptions=False).output
+    assert "  only (" in text and ":only" not in text

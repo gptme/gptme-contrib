@@ -1573,7 +1573,9 @@ def print_status_section(
             state_info = f", {state_text}"
 
         # Print task info
-        console.print(f"  {task.name}{subtask_str}{priority_str} ({task.created_ago}{state_info})")
+        console.print(
+            f"  {task_store_key(task)}{subtask_str}{priority_str} ({task.created_ago}{state_info})"
+        )
 
         # Show issues inline
         if task.issues:
@@ -1717,6 +1719,27 @@ def _filter_status_results_by_pool(
     return filtered
 
 
+def _check_all(repo_root: Path, config: DirectoryConfig) -> Dict[str, List[TaskInfo]]:
+    """Categorize tasks by state; with GPTODO_TASKS_PATH, across every store.
+
+    Each store is checked on its own and the per-state lists are concatenated,
+    with every task tagged by its store. Other directory types are unchanged.
+    """
+    try:
+        stores = get_task_stores()
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    if not stores or config.type_name != "tasks":
+        return StateChecker(repo_root, config).check_all()
+    merged: Dict[str, List[TaskInfo]] = {}
+    for name, directory in stores:
+        for state, tasks in StateChecker(repo_root, config, base_dir=directory).check_all().items():
+            for task in tasks:
+                task.store = name
+            merged.setdefault(state, []).extend(tasks)
+    return merged
+
+
 def check_directory(
     console: Console,
     dir_type: str,
@@ -1734,8 +1757,7 @@ def check_directory(
     second time.
     """
     config = CONFIGS[dir_type]
-    checker = StateChecker(repo_root, config)
-    results = checker.check_all()
+    results = _check_all(repo_root, config)
     results = _filter_status_results_by_pool(
         results,
         pool_filter=pool_filter,
@@ -2037,10 +2059,10 @@ def status(
         if all:
             payload: Dict[str, Any] = {"all": True, "types": {}}
             for type_name in CONFIGS.keys():
-                results = StateChecker(repo_root, CONFIGS[type_name]).check_all()
+                results = _check_all(repo_root, CONFIGS[type_name])
                 payload["types"][type_name] = _build_status_json(type_name, results)
         else:
-            results = StateChecker(repo_root, CONFIGS[type]).check_all()
+            results = _check_all(repo_root, CONFIGS[type])
             payload = _build_status_json(type, results)
         # Apply pool filter to JSON task list (post-processing; avoids touching check_all())
         if pool_filter is not None or exclude_pool is not None:
@@ -2117,7 +2139,7 @@ def status(
                 config = CONFIGS[dir_type]
                 console.print(f"\n{config.emoji} {dir_type.title()} Issues:")
                 for item in issue_items:
-                    console.print(f"  • {item.name}: {', '.join(item.issues)}")
+                    console.print(f"  • {task_store_key(item)}: {', '.join(item.issues)}")
 
         if not has_issues:
             console.print("\n[green]No issues found![/]")

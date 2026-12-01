@@ -2353,10 +2353,10 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
 class StateChecker:
     """Check state directories for issues and status."""
 
-    def __init__(self, repo_root: Path, config: DirectoryConfig):
+    def __init__(self, repo_root: Path, config: DirectoryConfig, base_dir: Path | None = None):
         self.root = repo_root
         self.config = config
-        self.base_dir = repo_root / config.type_name
+        self.base_dir = base_dir if base_dir is not None else repo_root / config.type_name
 
     def check_all(self) -> Dict[str, List[TaskInfo]]:
         """Check all files and categorize by state."""
