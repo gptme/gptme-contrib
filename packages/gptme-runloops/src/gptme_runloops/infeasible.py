@@ -3,8 +3,8 @@
 An account is *infeasible* when the burn still needed to reach its linear
 ``end_target`` by the weekly reset exceeds what its consumers can physically
 deliver.  At that point no amount of routing closes the gap, so the last-resort
-consumer (the highest-rank one, in practice Bob) escalates **once** per
-``(account, reset_at)`` instead of re-deriving the same conclusion every sweep.
+consumer (the highest-rank one) escalates **once** per ``(account, reset_at)``
+instead of re-deriving the same conclusion every sweep.
 
 This module holds only the decision, the dedup key and the mail rendering --
 pure functions, no I/O beyond the small marker-file helpers.  The caller owns
