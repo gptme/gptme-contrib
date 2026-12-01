@@ -257,6 +257,23 @@ def _load_agents(*, warn_missing: bool = True) -> dict[str, dict[str, str]]:
     return {k.lower(): v for k, v in raw.items()}
 
 
+def _resolve_alias(agents: dict[str, dict[str, str]], name: str) -> str:
+    """Follow one ``alias_of`` hop so mail to a legacy name reaches its target.
+
+    A registry entry like ``old: {alias_of: new}`` keeps ``old`` known (so a
+    reply to a ``from: old`` message still resolves) while every send and reply
+    lands on ``new``, the name the recipient actually pulls.
+    """
+    target = str((agents.get(name) or {}).get("alias_of") or "").lower()
+    if not target or target == name:
+        return name
+    if target not in agents:
+        click.echo(f"Error: '{name}' is an alias of unknown agent '{target}'.", err=True)
+        sys.exit(1)
+    click.echo(f"Note: '{name}' is an alias; sending to '{target}'.", err=True)
+    return target
+
+
 def _tracker() -> ConversationTracker:
     """Shared conversation tracker (state under ``messages/.tracking``)."""
     return ConversationTracker(_messages_dir() / ".tracking")
@@ -1212,9 +1229,13 @@ def send(
     if to.lower() not in agents:
         click.echo(f"Error: unknown agent '{to}'. Known: {', '.join(agents)}", err=True)
         sys.exit(1)
+    to = _resolve_alias(agents, to.lower())
+    if to == _self_name():
+        click.echo("Error: cannot send a message to yourself.", err=True)
+        sys.exit(1)
     mailbox = _normalize_mailbox(mailbox)
     transport = _transport(deliver=_ssh_deliver(agents, mailbox=mailbox), mailbox=mailbox)
-    recipient = to.lower()
+    recipient = to
     with _send_lock(transport, f"send:{recipient}|{subject}"):
         duplicate = None if force else _recent_outbox_duplicate(transport, recipient, subject)
         if not duplicate:
@@ -1537,6 +1558,7 @@ def reply(message_id: str, content: str | None, mailbox: str | None) -> None:
         if not recipient:
             click.echo(f"Error: cannot determine sender of {message_id}", err=True)
             sys.exit(1)
+        recipient = _resolve_alias(agents, recipient)
         subject = str(original.get("subject", ""))
         if not subject.lower().startswith("re:"):
             subject = f"Re: {subject}"
