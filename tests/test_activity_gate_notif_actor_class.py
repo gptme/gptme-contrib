@@ -648,10 +648,10 @@ def test_first_sight_human_before_coverage_report_is_preserved(
 
 
 def test_mention_detail_carries_last_commenter_login():
-    """A mention notification resolves its commenter so asks class it as erik.
+    """A mention notification records who commented last, for mention routing.
 
     The notification reason alone carries no actor, so the asks projection
-    fell back to the generic human budget (ErikBjare/bob#1656 ask 6).
+    fell back to the generic human budget.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)

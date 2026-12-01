@@ -2567,9 +2567,9 @@ notification_latest_actor_class() {
 # Return the login of the comment a notification's subject.latest_comment_url
 # points at, or empty when there is no URL / the lookup fails. The notification
 # reason alone carries no actor, so the asks projection classified a principal
-# mention as the generic human budget (ErikBjare/bob#1656 ask 6). One gh api
-# call per emitted notification; failure is non-fatal (detail simply omits the
-# field and the old fallback applies).
+# mention as the generic human budget. Recording who commented last lets mention
+# routing tell who is asking. One gh api call per emitted notification; failure
+# is non-fatal (detail simply omits the field and the old fallback applies).
 # Args: <comment_api_url>
 notification_latest_commenter_login() {
     local comment_url="$1" path
@@ -2748,7 +2748,7 @@ def notification_priority:
                     # The notification reason alone does not say *who* mentioned or
                     # assigned: the asks projection then falls back to the generic
                     # human budget, so a principal's mention was classed
-                    # human/medium (asks-SLO ask 6). Resolve the author of the
+                    # human/medium. Resolve the author of the
                     # comment the notification points at and carry the login on
                     # the detail. Only inside the emit branch: one gh api call per
                     # emitted notification, not per emit-eligible candidate.
