@@ -49,7 +49,8 @@ def test_no_need_is_never_infeasible():
 def test_dedup_key_is_timezone_independent():
     shifted = RESET.astimezone(timezone(timedelta(hours=2)))
     assert dedup_key("alice", RESET) == dedup_key("alice", shifted)
-    assert dedup_key("alice", RESET) == "alice.2bd806c9.20261208T15Z"
+    # 15:58 rounds to the nearest hour, 16Z.
+    assert dedup_key("alice", RESET) == "alice.2bd806c9.20261208T16Z"
 
 
 def test_dedup_key_tolerates_reset_instant_jitter():
@@ -57,19 +58,31 @@ def test_dedup_key_tolerates_reset_instant_jitter():
 
     2026-12-01: reads gave 15:59:59.839Z and 15:58:59.662Z, minute-precision
     keys differed, and the same account-week was mailed twice seven minutes
-    apart. Hour precision keeps one account-week on one key.
+    apart. Snapping to the nearest hour keeps one account-week on one key --
+    including a read that lands just after the round-hour reset (16:00:01).
     """
     a = datetime(2026, 12, 1, 15, 59, 59, 839426, tzinfo=timezone.utc)
     b = datetime(2026, 12, 1, 15, 58, 59, 662295, tzinfo=timezone.utc)
-    assert dedup_key("alice", a) == dedup_key("alice", b)
+    c = datetime(2026, 12, 1, 16, 0, 0, 120000, tzinfo=timezone.utc)
+    assert dedup_key("alice", a) == dedup_key("alice", b) == dedup_key("alice", c)
     # Different weeks still differ.
     assert dedup_key("alice", a) != dedup_key("alice", RESET)
 
 
 def test_dedup_key_sanitizes_account_names():
     assert dedup_key("claude/alice bob", RESET) == (
-        "claude-alice-bob.281b1191.20261208T15Z"
+        "claude-alice-bob.281b1191.20261208T16Z"
     )
+
+
+def test_already_escalated_accepts_legacy_minute_precision_marker(tmp_path: Path):
+    """A key-format change must not re-mail an already-escalated week."""
+    legacy = tmp_path / "infeasible-mail.alice.2bd806c9.20261208T1558Z.json"
+    legacy.write_text("{}")
+    assert already_escalated(tmp_path, "alice", RESET) is True
+    assert pending_escalations([_row()], tmp_path) == []
+    # A marker from the neighbouring week still does not count.
+    assert already_escalated(tmp_path, "alice", RESET + timedelta(days=7)) is False
 
 
 def test_dedup_key_distinguishes_accounts_that_sanitize_alike():

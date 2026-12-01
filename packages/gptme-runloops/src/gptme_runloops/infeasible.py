@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 #: Weekly window, in hours. Matches ``WEEK_HOURS`` in the pacing math.
@@ -62,12 +62,35 @@ def is_infeasible(needed_burn_per_hour: float, achievable_burn_per_hour: float) 
     return needed_burn_per_hour > achievable_burn_per_hour
 
 
+def _utc(reset_at: datetime) -> datetime:
+    reset = reset_at
+    if reset.tzinfo is None:
+        reset = reset.replace(tzinfo=timezone.utc)
+    return reset.astimezone(timezone.utc)
+
+
+def _hour_bucket(reset_at: datetime) -> datetime:
+    """Snap a scraped reset instant to the nearest hour.
+
+    The instant is read from the provider's usage view and drifts by up to a
+    minute between reads (2026-12-01: 15:59:59.839Z then 15:58:59.662Z).
+    Rounding to the *nearest* hour keeps reads within half an hour of each
+    other on one key. Flooring would not: the real reset is usually a round
+    hour, so a read just before it (15:59:59) and one just after (16:00:01)
+    would floor to different buckets and re-mail anyway.
+    """
+    reset = _utc(reset_at)
+    if reset.minute >= 30:
+        return reset.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    return reset.replace(minute=0, second=0, microsecond=0)
+
+
 def dedup_key(account: str, reset_at: datetime) -> str:
     """Stable identity for one infeasible account-week.
 
-    Timezone-independent: the reset instant is normalized to UTC and rendered
-    at minute precision, so two readers of the same reset collide as intended
-    while a new week never does.
+    Timezone-independent: the reset instant is normalized to UTC and snapped
+    to the nearest hour, so two readers of the same reset collide as intended
+    while a new week never does (weekly resets are days apart).
 
     The sanitized account name is only a readable prefix: sanitization is not
     injective (``team/a`` and ``team a`` both become ``team-a``), and two
@@ -75,16 +98,7 @@ def dedup_key(account: str, reset_at: datetime) -> str:
     one would never be escalated. A short hash of the raw account name keeps
     the key distinct without losing readability.
     """
-    reset = reset_at
-    if reset.tzinfo is None:
-        reset = reset.replace(tzinfo=timezone.utc)
-    reset = reset.astimezone(timezone.utc)
-    # The reset instant is scraped from the provider's usage view and drifts by
-    # up to a minute between reads (2026-12-01: 15:59:59.839Z then
-    # 15:58:59.662Z), so minute precision re-mailed the same account-week seven
-    # minutes later. Floor to the hour: weekly resets are hours apart, so one
-    # account-week still maps to exactly one key.
-    reset = reset.replace(minute=0, second=0, microsecond=0)
+    reset = _hour_bucket(reset_at)
     digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
     return f"{_UNSAFE.sub('-', account)}.{digest}.{reset.strftime('%Y%m%dT%H')}Z"
 
@@ -94,8 +108,39 @@ def marker_path(state_dir: Path, account: str, reset_at: datetime) -> Path:
     return Path(state_dir) / f"infeasible-mail.{dedup_key(account, reset_at)}.json"
 
 
+def _marker_reset_at(path: Path) -> datetime | None:
+    """Parse the reset instant out of a marker filename, if it carries one.
+
+    Handles both the current hour-bucket form (``...T15Z``) and the legacy
+    minute-precision form (``...T1558Z``) written before the hour bucket
+    existed.
+    """
+    token = path.stem.split(".")[-1]
+    for fmt in ("%Y%m%dT%H%MZ", "%Y%m%dT%HZ"):
+        try:
+            return datetime.strptime(token, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
 def already_escalated(state_dir: Path, account: str, reset_at: datetime) -> bool:
-    return marker_path(state_dir, account, reset_at).exists()
+    """True when this account-week already has a marker.
+
+    A key-format change must not re-mail an account-week that was already
+    escalated, so any marker for the same account whose reset instant is
+    within a day of this one counts. Neighbouring weeks are ~7 days away.
+    """
+    if marker_path(state_dir, account, reset_at).exists():
+        return True
+    digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
+    prefix = f"infeasible-mail.{_UNSAFE.sub('-', account)}.{digest}."
+    bucket = _hour_bucket(reset_at)
+    for candidate in Path(state_dir).glob(f"{prefix}*.json"):
+        marked = _marker_reset_at(candidate)
+        if marked is not None and abs(marked - bucket) < timedelta(hours=24):
+            return True
+    return False
 
 
 def pending_escalations(rows: list[AccountWeek], state_dir: Path) -> list[AccountWeek]:
