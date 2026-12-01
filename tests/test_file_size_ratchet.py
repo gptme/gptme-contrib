@@ -302,7 +302,34 @@ def test_budget_rejects_growth_larger_than_the_new_module(repo, capsys):
     commit()
     write("helpers.py", 2)
     assert ratchet.main([*BUDGET, write("big.py", 19)]) == 1
-    assert "new files in this change add only 2 lines" in capsys.readouterr().err
+    assert "new non-test files in this change add only 2 lines" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize(
+    "new_test", ["tests/helpers.py", "test_big.py", "src/big.test.ts", "big_test.go"]
+)
+def test_budget_new_test_file_does_not_exempt_source_growth(repo, capsys, new_test):
+    # Tests of a change are not code moved out of the source file.
+    baseline({"big.py": 15})
+    write("big.py", 15)
+    commit()
+    write(new_test, 50)
+    assert ratchet.main([*BUDGET, write("big.py", 19)]) == 1
+    assert "new non-test files in this change add only 0 lines" in (
+        capsys.readouterr().err
+    )
+
+
+def test_budget_new_test_file_exempts_test_file_growth(repo):
+    # Splitting a test file into a new test module is still a move.
+    path = "tests/test_big.py"
+    baseline({path: 15})
+    write(path, 15)
+    commit()
+    write("tests/test_more.py", 6)
+    assert ratchet.main([*BUDGET, write(path, 19)]) == 0
 
 
 def test_budget_hard_stop_ignores_the_new_module_exception(repo, capsys):
