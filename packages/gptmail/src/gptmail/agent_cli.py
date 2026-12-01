@@ -1365,7 +1365,8 @@ def receive_cmd(
     """Receive one message on stdin and publish it to the inbox.
 
     This is the whole recipient side of the receive-only transport: an operator
-    can pin a sender's key with a forced command, e.g.
+    can pin a sender's key with a forced command. ``--expect-sender`` binds that
+    SSH key to one peer; without it the key can post as any sender. E.g.
 
     \b
         command="gptmail agent receive --workspace /srv/bob --expect-sender alice",restrict ssh-ed25519 ... alice
