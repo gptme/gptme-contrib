@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -294,6 +295,30 @@ def test_agent_outbox_message_is_owner_only(tmp_path: Path, clean_agent_scanner:
     finally:
         os.umask(old)
     assert stat.S_IMODE((transport.outbox / name).stat().st_mode) == 0o600
+
+
+def test_sent_copy_and_preserved_edit_are_owner_only(
+    mail: AgentEmail, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EMAIL_SEND_ALLOWLIST", "*")
+    monkeypatch.setattr(mail, "_validate_msmtp_config", lambda: True)
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, b"", b"")
+    )
+    old = os.umask(0o022)
+    try:
+        draft_id = mail.compose("friend@example.com", "Hi", "private body")
+        draft = mail.email_dir / "drafts" / mail._format_filename(draft_id)
+        content = draft.read_text()
+        mail.send(draft_id)
+        preserved = mail._preserve_edited_draft(content)
+    finally:
+        os.umask(old)
+
+    assert preserved is not None
+    sent = mail.email_dir / "sent" / mail._format_filename(draft_id)
+    for path in (sent, preserved):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
 
 
 # 9. Display sites took the text after the first "<" in From.
