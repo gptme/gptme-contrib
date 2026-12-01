@@ -781,7 +781,7 @@ tr:hover { background: var(--accent-dim); }
         </td>
         <td><span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday', 'draft') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span></td>
         <td>{% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% elif task.priority == 'medium' %}tag-medium{% endif %}">{{ task.priority }}</span>{% endif %}</td>
-        <td>{% for t in task.tags %}<span class="tag tag-category">{{ t }}</span>{% endfor %}</td>
+        <td>{% for t in task.tags[:5] %}<span class="tag tag-category">{{ t }}</span>{% endfor %}</td>
         <td>{% if task.assigned_to %}{{ task.assigned_to }}{% endif %}</td>
         {% if gh_repo_url %}<td>{% if task.gh_url %}<a href="{{ task.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
       </tr>

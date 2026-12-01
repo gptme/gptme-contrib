@@ -20,6 +20,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
@@ -797,7 +798,7 @@ def _task_to_dict(md_file: Path) -> dict | None:
         tags = [tags]
     elif not isinstance(tags, list):
         tags = []
-    tags = [str(t) for t in tags]
+    tags = [str(t) for t in tags]  # full list; templates cap what they display
     assigned_to = str(fm.get("assigned_to", "") or "")
     next_action = str(fm.get("next_action", "") or "")
     waiting_for = str(fm.get("waiting_for", "") or "")
@@ -817,7 +818,7 @@ def _task_to_dict(md_file: Path) -> dict | None:
         "title": title,
         "state": state,
         "priority": priority,
-        "tags": tags[:5],
+        "tags": tags,
         "assigned_to": assigned_to,
         "next_action": next_action,
         "waiting_for": waiting_for,
@@ -874,7 +875,7 @@ def scan_tasks(workspace: Path) -> list[dict]:
             raw_tags = t.tags or []
             if isinstance(raw_tags, str):
                 raw_tags = [raw_tags]
-            tags = [str(tag) for tag in raw_tags][:5]
+            tags = [str(tag) for tag in raw_tags]  # full list; templates cap display
             meta = t.metadata or {}
             created = _parse_date_field(meta.get("created"))
             waiting_since = _parse_date_field(meta.get("waiting_since"))
@@ -2190,10 +2191,21 @@ def generate(
                 duplicate_index += 1
             used_state_slugs.add(state_slug)
             task_groups.append({"state": state, "state_slug": state_slug, "tasks": list(group)})
+        tag_counts = Counter(tag for task in data["tasks"] for tag in task["tags"])
         tasks_index_html = tasks_index_template.render(
             workspace_name=data["workspace_name"],
             tasks=data["tasks"],
             task_groups=task_groups,
+            # Filter-control options for the client-side filter/sort toolbar.
+            tag_counts=sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])),
+            assignees=sorted(
+                {task["assigned_to"] for task in data["tasks"] if task["assigned_to"]}
+            ),
+            priorities=[
+                p
+                for p in ("high", "medium", "low", "")
+                if any(task["priority"] == p for task in data["tasks"])
+            ],
             root_prefix="../",
         )
         tasks_index_path = output / "tasks" / "index.html"
