@@ -50,3 +50,12 @@ def test_alias_of_unknown_agent_errors(workspace: Path) -> None:
     assert result.exit_code == 1
     assert "alias of unknown agent" in result.output
     assert not list((workspace / "messages" / "outbox").glob("*.md"))
+
+
+def test_broadcast_skips_aliases(workspace: Path) -> None:
+    _add_alias(workspace, "bobby", "bob")
+    result = CliRunner().invoke(agent, ["broadcast", "Hello", "body"])
+    assert result.exit_code == 0, result.output
+    assert "Sent to bob:" in result.output
+    assert "bobby" not in result.output
+    assert len(list((workspace / "messages" / "outbox").glob("*.md"))) == 1

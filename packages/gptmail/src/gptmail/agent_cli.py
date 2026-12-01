@@ -1309,7 +1309,12 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
     agents = _load_agents()
     mailbox = _normalize_mailbox(mailbox)
     transport = _transport(deliver=_ssh_deliver(agents, mailbox=mailbox), mailbox=mailbox)
-    recipients = [name for name in agents if name != _self_name()]
+    # An alias is another name for a listed agent; mailing it too only adds a dead copy.
+    recipients = [
+        name
+        for name, cfg in agents.items()
+        if name != _self_name() and not (cfg or {}).get("alias_of")
+    ]
     if not recipients:
         click.echo("No other agents in registry.", err=True)
         return
