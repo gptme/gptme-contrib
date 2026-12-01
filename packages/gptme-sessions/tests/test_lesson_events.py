@@ -180,3 +180,18 @@ def test_gptme_lesson_events_skip_line_truncated_mid_character(
 
     events = load_gptme_lesson_events(logdir, receipts_dir=str(tmp_path))
     assert [e["event_id"] for e in events] == ["e1"]
+
+
+def test_gptme_lesson_events_accepts_symlinked_logdir(tmp_path: Path) -> None:
+    """Receipts are keyed by the resolved log dir; a symlinked caller still matches."""
+    from gptme_sessions.lesson_events import load_gptme_lesson_events
+
+    real = tmp_path / "real-logs" / "run"
+    real.mkdir(parents=True)
+    link = tmp_path / "linked-logs"
+    link.symlink_to(real.parent, target_is_directory=True)
+    row = {"session_id": str(real), "event_id": "e1", "items": [{"item_id": "/a.md"}]}
+    _write_receipts(tmp_path / "lesson-items.jsonl", [row])
+
+    events = load_gptme_lesson_events(link / "run", receipts_dir=str(tmp_path))
+    assert [e["event_id"] for e in events] == ["e1"]

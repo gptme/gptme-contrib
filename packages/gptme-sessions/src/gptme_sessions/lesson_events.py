@@ -96,7 +96,8 @@ def load_lesson_events(
 #: gptme appends per-item receipts to one shared store (opt-in via
 #: ``GPTME_LESSONS_ITEM_RECEIPTS_DIR``). Receipts carry the rendered prompt, so the
 #: store grows large; a just-finished session's receipts sit at its tail.
-#: Measured on Bob's store (2026-12-01): one session spans at most 2.3 MB.
+#: Measured on a 1.4 GB production store (2026-12-01): one session spans at
+#: most 2.3 MB (p90 0.4 MB).
 GPTME_RECEIPTS_TAIL_BYTES = 8 * 2**20
 
 
@@ -117,8 +118,11 @@ def load_gptme_lesson_events(
     if not directory:
         return []
     path = Path(directory) / "lesson-items.jsonl"
-    session_id = str(logdir)
-    needle = json.dumps(session_id).encode("utf-8")
+    # Receipts are keyed by the absolute, unresolved log dir gptme wrote. Accept
+    # the caller's path in the forms it can arrive in (relative, or through a
+    # symlinked logs dir) instead of silently matching nothing.
+    session_ids = {str(logdir), os.path.abspath(logdir), os.path.realpath(logdir)}
+    needles = [json.dumps(session_id).encode("utf-8") for session_id in session_ids]
     try:
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -126,7 +130,7 @@ def load_gptme_lesson_events(
             fh.seek(start)
             if start:
                 fh.readline()  # drop the partial first line
-            lines = [line for line in fh if needle in line]
+            lines = [line for line in fh if any(n in line for n in needles)]
     except OSError:
         return []
 
@@ -139,7 +143,7 @@ def load_gptme_lesson_events(
             # character; decoding the raw bytes then raises UnicodeDecodeError,
             # which is not a JSONDecodeError. Skip the line, never the session.
             continue
-        if not isinstance(receipt, dict) or receipt.get("session_id") != session_id:
+        if not isinstance(receipt, dict) or receipt.get("session_id") not in session_ids:
             continue
         items = receipt.get("items")
         for item in items if isinstance(items, list) else []:
