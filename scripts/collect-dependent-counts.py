@@ -46,14 +46,15 @@ def count_workspace(workspace: Path) -> Counter[str]:
     the counter: each workspace adds at most one dependent per package. Counting
     per manifest instead would inflate ``external_dependents`` and fire
     ``Upstream`` for a single workspace that depends on a package twice.
+
+    The union deliberately keeps a manifest's self-declaration (a root manifest
+    that depends on a package the same workspace owns), matching the collector,
+    so both modes agree on which packages cross the ``Upstream`` threshold.
     """
     workspace = workspace.resolve()
     declared: set[str] = set()
     for manifest in _manifests(workspace):
-        project = _read_project(manifest)
-        deps = _dependencies(project)
-        deps.discard(_package_name(project.get("name", "")))
-        declared |= deps
+        declared |= _dependencies(_read_project(manifest))
     return Counter(declared)
 
 
@@ -85,7 +86,15 @@ def main(argv: list[str] | None = None) -> int:
         for manifest in _manifests(args.filter_to.resolve()):
             allowed.add(_package_name(_read_project(manifest).get("name", "")))
     if not allowed:
-        print(f"warning: no package names found in {args.filter_to}", file=sys.stderr)
+        # Publishing unfiltered counts would leak every third-party dependency
+        # name the scanned workspaces declare, which is exactly what the filter
+        # exists to prevent.
+        print(
+            f"error: no package names found in {args.filter_to}; "
+            "refusing to publish unfiltered counts",
+            file=sys.stderr,
+        )
+        return 1
 
     total: Counter[str] = Counter()
     scanned = 0
@@ -100,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
         total.update(count_workspace(workspace))
         scanned += 1
 
-    counts = {name: n for name, n in total.items() if not allowed or name in allowed}
+    counts = {name: n for name, n in total.items() if name in allowed}
     payload = {"repos_scanned": scanned, "counts": dict(sorted(counts.items()))}
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     if args.output:

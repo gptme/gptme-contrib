@@ -8,6 +8,7 @@
     "gptme-backoff": 1,
     "gptme-block-registry": 1,
     "gptme-body-protocol": 1,
+    "gptme-codegraph": 1,
     "gptme-coordination": 2,
     "gptme-daily-briefing": 1,
     "gptme-dashboard": 1,

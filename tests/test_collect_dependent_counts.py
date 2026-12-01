@@ -8,6 +8,7 @@ dependent per package, no matter how many of its manifests declare it.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 SCRIPT = (
@@ -51,7 +52,15 @@ def test_a_workspace_counts_each_package_once(tmp_path: Path) -> None:
     assert counts["gptodo"] == 1
 
 
-def test_a_workspace_does_not_count_its_own_packages(tmp_path: Path) -> None:
+def test_a_workspace_counts_a_self_declaration_like_the_collector(
+    tmp_path: Path,
+) -> None:
+    """A manifest depending on its own name still counts, as in --dependent-repo.
+
+    ``collect_codesize_section`` unions the manifests' dependencies without
+    discarding self-declarations, so the scanner must not discard them either —
+    otherwise the two modes disagree on the ``Upstream`` threshold.
+    """
     module = _load_script()
     workspace = tmp_path / "workspace"
     _write(
@@ -61,7 +70,7 @@ def test_a_workspace_does_not_count_its_own_packages(tmp_path: Path) -> None:
 
     counts = module.count_workspace(workspace)
 
-    assert counts["a"] == 0
+    assert counts["a"] == 1
     assert counts["gptodo"] == 1
 
 
@@ -77,3 +86,57 @@ def test_separate_workspaces_each_add_one(tmp_path: Path) -> None:
 
     assert module.count_workspace(first)["gptodo"] == 1
     assert module.count_workspace(second)["gptodo"] == 1
+
+
+def test_refuses_to_publish_when_the_filter_resolves_to_nothing(
+    tmp_path: Path, capsys
+) -> None:
+    """An unusable --filter-to must not fall back to unfiltered counts."""
+    module = _load_script()
+    workspace = tmp_path / "workspace"
+    _write(
+        workspace / "pyproject.toml",
+        '[project]\nname = "root"\ndependencies = ["gptodo", "third-party-thing"]\n',
+    )
+    not_a_checkout = tmp_path / "empty"
+    not_a_checkout.mkdir()
+
+    exit_code = module.main(
+        [
+            "--workspace",
+            str(workspace),
+            "--filter-to",
+            str(not_a_checkout),
+            "--output",
+            str(tmp_path / "out.json"),
+        ]
+    )
+
+    assert exit_code == 1
+    assert "refusing to publish unfiltered counts" in capsys.readouterr().err
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_keeps_only_packages_declared_in_the_filter_checkout(tmp_path: Path) -> None:
+    module = _load_script()
+    workspace = tmp_path / "workspace"
+    _write(
+        workspace / "pyproject.toml",
+        '[project]\nname = "root"\ndependencies = ["gptodo", "third-party-thing"]\n',
+    )
+    checkout = tmp_path / "checkout"
+    _write(checkout / "pyproject.toml", '[project]\nname = "gptodo"\n')
+
+    exit_code = module.main(
+        [
+            "--workspace",
+            str(workspace),
+            "--filter-to",
+            str(checkout),
+            "--output",
+            str(tmp_path / "out.json"),
+        ]
+    )
+
+    assert exit_code == 0
+    assert json.loads((tmp_path / "out.json").read_text())["counts"] == {"gptodo": 1}
