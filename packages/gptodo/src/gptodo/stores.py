@@ -6,9 +6,10 @@ gptme-contrib#2667.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import click
 
@@ -16,8 +17,11 @@ from gptodo.utils import (
     DirectoryConfig,
     StateChecker,
     TaskInfo,
+    _LazyArchiveTasks,
+    build_dependency_universe,
     get_task_stores,
     load_store_tasks,
+    load_tasks,
 )
 
 
@@ -182,3 +186,103 @@ def check_all_stores(repo_root: Path, config: DirectoryConfig) -> Dict[str, List
                 task.store = name
             merged.setdefault(state, []).extend(tasks)
     return merged
+
+
+def _store_keyed(task: TaskInfo, store: str, store_names: frozenset[str]) -> TaskInfo:
+    """Copy ``task`` with its name and task deps addressed as ``store:id``.
+
+    A plain dep id resolves within the task's own store; ``other:id`` names a
+    task in another store and is kept. URLs are kept. The copy is in-memory
+    only, so name-keyed readiness, graph and sequence code can run over the
+    merged stores without equal ids in two stores colliding.
+    """
+
+    def key(dep: str) -> str:
+        if dep.startswith(("http://", "https://")):
+            return dep
+        prefix, sep, _ = dep.partition(":")
+        if sep and prefix in store_names:
+            return dep
+        return f"{store}:{dep}"
+
+    return dataclasses.replace(
+        task,
+        name=f"{store}:{task.name}",
+        store=store,
+        requires=[key(d) for d in task.requires],
+        depends=[key(d) for d in task.depends],
+    )
+
+
+class _StoreUniverse(Dict[str, TaskInfo]):
+    """``store:id`` lookup over several stores, archived tasks included.
+
+    Live tasks are held keyed by ``store:id``. A miss falls back to that
+    store's own lazy archive lookup, so a dependency archived in its store
+    resolves exactly as it does for a single store.
+    """
+
+    def __init__(
+        self,
+        live: Dict[str, TaskInfo],
+        archives: Dict[str, _LazyArchiveTasks],
+        store_names: frozenset[str],
+    ) -> None:
+        super().__init__(live)
+        self._archives = archives
+        self._store_names = store_names
+
+    def _load(self, name: str) -> Optional[TaskInfo]:
+        store, sep, task_id = name.partition(":")
+        archive = self._archives.get(store) if sep else None
+        if archive is None:
+            return None
+        task = archive.get(task_id)
+        if task is None:
+            return None
+        keyed = _store_keyed(task, store, self._store_names)
+        self[name] = keyed
+        return keyed
+
+    def copy(self) -> "_StoreUniverse":
+        """Keep archive resolution through ``simulate_sequence``'s snapshot."""
+        return _StoreUniverse(self, self._archives, self._store_names)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        existing = super().get(name)
+        if existing is not None:
+            return existing
+        return self._load(name) or default
+
+    def __getitem__(self, name: str) -> TaskInfo:
+        try:
+            return super().__getitem__(name)
+        except KeyError:
+            task = self._load(name)
+            if task is None:
+                raise
+            return task
+
+    def __contains__(self, name: object) -> bool:
+        if super().__contains__(name):
+            return True
+        return isinstance(name, str) and self._load(name) is not None
+
+
+def load_store_keyed_tasks(
+    stores: List[Tuple[str, Path]],
+) -> Tuple[List[TaskInfo], Dict[str, TaskInfo]]:
+    """Merged stores as ``store:id``-named tasks plus their dependency universe.
+
+    For commands that resolve dependencies by name (``next``). Plain dep ids
+    resolve within the owning store; ``requires: other:id`` resolves across
+    stores. Tasks are copies; nothing is written.
+    """
+    store_names = frozenset(name for name, _ in stores)
+    tasks: List[TaskInfo] = []
+    archives: Dict[str, _LazyArchiveTasks] = {}
+    for name, directory in stores:
+        live = load_tasks(directory)
+        archives[name] = build_dependency_universe({t.name: t for t in live}, directory)
+        tasks.extend(_store_keyed(t, name, store_names) for t in live)
+    return tasks, _StoreUniverse({t.name: t for t in tasks}, archives, store_names)

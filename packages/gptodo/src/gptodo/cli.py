@@ -103,6 +103,7 @@ from gptodo.gate import parse_gate
 from gptodo.stores import (
     check_all_stores,
     get_task_stores_or_usage_error,
+    load_store_keyed_tasks,
     use_named_store,
     use_owning_store,
 )
@@ -300,8 +301,13 @@ def show_(task_id, render):
     show(task_id, render=render)
 
 
-def show(task_id, render=False):
-    """Show detailed information about a task."""
+def show(task_id, render=False, tasks_dir: Path | None = None):
+    """Show detailed information about a task.
+
+    ``tasks_dir`` overrides the auto-detected ``tasks/`` directory, for callers
+    that already know which store owns the task (``next`` over
+    ``GPTODO_TASKS_PATH``, where a store need not be named ``tasks``).
+    """
     if render:
         from rich.theme import Theme
 
@@ -325,7 +331,8 @@ def show(task_id, render=False):
     else:
         console = Console()
     repo_root = find_repo_root(Path.cwd())
-    tasks_dir = repo_root / "tasks"
+    if tasks_dir is None:
+        tasks_dir = repo_root / "tasks"
 
     if not task_id:
         console.print("[red]Error: Task ID or filename required[/]")
@@ -378,8 +385,14 @@ def show(task_id, render=False):
     table.add_column("Key", style="bold")
     table.add_column("Value")
 
-    # Add metadata rows
-    table.add_row("File", str(task.path.relative_to(repo_root)))
+    # Add metadata rows. A store outside the repo root (GPTODO_TASKS_PATH) has
+    # no relative path, so show it in full rather than raising.
+    file_display = (
+        str(task.path.relative_to(repo_root))
+        if task.path.is_relative_to(repo_root)
+        else str(task.path)
+    )
+    table.add_row("File", file_display)
     table.add_row("State", task.state or "unknown")
     table.add_row("Created", task.created_ago)
     table.add_row("Modified", task.modified_ago)
@@ -4088,8 +4101,13 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    # Load all tasks
-    all_tasks = load_tasks(tasks_dir)
+    stores = get_task_stores_or_usage_error()
+    if stores:
+        # GPTODO_TASKS_PATH: one queue over every store, named store:id, so
+        # equal ids in two stores neither collide nor satisfy each other's deps.
+        all_tasks, dep_dict = load_store_keyed_tasks(stores)
+    else:
+        all_tasks = load_tasks(tasks_dir)
     if not all_tasks:
         if output_json:
             print("No tasks found", file=sys.stderr)
@@ -4114,7 +4132,8 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
     # task's state and falsely unblock anything depending on that name.
     # Archived tasks are resolved on demand: parsing the whole archive eagerly
     # costs ~0.8s on a large task tree, while only a few names are referenced.
-    dep_dict = build_dependency_universe(tasks_dict, tasks_dir)
+    if not stores:
+        dep_dict = build_dependency_universe(tasks_dict, tasks_dir)
 
     # Load cache if requested
     issue_cache: Dict[str, Any] | None = None
@@ -4232,8 +4251,13 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
 
     # Show task using same format as show command
     console.print(f"\n[bold blue]🏃 Next Task:[/] (Priority: {next_task.priority or 'none'})")
-    # Call show command directly instead of using callback
-    show(next_task.name)
+    # Call show command directly instead of using callback. In multi-store mode
+    # the name is the synthetic ``store:id``, so read the task's own store
+    # directory and pass the bare file name.
+    if stores:
+        show(next_task.path.stem, tasks_dir=next_task.path.parent)
+    else:
+        show(next_task.name)
 
 
 def _render_next_sequence(
