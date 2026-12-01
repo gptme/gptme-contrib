@@ -50,6 +50,7 @@ Plugins extend gptme with custom tools and hooks ([gptme plugin docs](https://gp
 | [gptme-headroom-compressor](./plugins/gptme-headroom-compressor/) | Lossless compression of tool outputs to reclaim context headroom |
 | [gptme-hooks-examples](./plugins/gptme-hooks-examples/) | Example hook implementations |
 | [gptme-imagen](./plugins/gptme-imagen/) | Multi-provider image generation |
+| [gptme-moshi](./plugins/gptme-moshi/) | Moshi phone notifications when a session needs you |
 | [gptme-lsp](./plugins/gptme-lsp/) | Language Server Protocol integration for code intelligence |
 | [gptme-ralph](./plugins/gptme-ralph/) | Ralph Loop pattern — iterative execution with context reset |
 | [gptme-retrieval](./plugins/gptme-retrieval/) | Automatic context retrieval via semantic/keyword search |

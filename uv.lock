@@ -48,6 +48,7 @@ members = [
     "gptme-lessons-extras",
     "gptme-lessons-mcp",
     "gptme-lsp",
+    "gptme-moshi",
     "gptme-rag",
     "gptme-ralph",
     "gptme-redact",
@@ -2354,6 +2355,26 @@ requires-dist = [
     { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
     { name = "pytest-mock", marker = "extra == 'test'", specifier = ">=3.12.0" },
+]
+provides-extras = ["test"]
+
+[[package]]
+name = "gptme-moshi"
+version = "0.1.0"
+source = { editable = "plugins/gptme-moshi" }
+dependencies = [
+    { name = "gptme" },
+]
+
+[package.optional-dependencies]
+test = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
 ]
 provides-extras = ["test"]
 

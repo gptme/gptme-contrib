@@ -40,6 +40,7 @@ Plugins that add tools and hooks to [gptme](https://github.com/gptme/gptme): age
 | [gptme-warpgrep](./gptme-warpgrep/README.md) | Natural-language code search with Morph's warp-grep model, which drives local ripgrep/read/list operations (needs a Morph API key) | `gptme_warp_grep` | no |
 | [gptme-claude-code](./gptme-claude-code/README.md) | Delegate analyze/ask/fix/implement tasks to the Claude Code CLI (`claude -p`), synchronously or in background tmux sessions | `gptme_claude_code` | yes |
 | [gptme-consortium](./gptme-consortium/README.md) | Ask several LLMs the same question, then have an arbiter model synthesize one answer with a confidence score | `gptme_consortium` | no |
+| [gptme-moshi](./gptme-moshi/README.md) | Pushes a Moshi inbox notification when a session finishes its turn or blocks on a confirmation/question; quiet outside tmux/zellij and in non-interactive runs | `gptme_moshi` | yes |
 
 ### Voice and media
 
