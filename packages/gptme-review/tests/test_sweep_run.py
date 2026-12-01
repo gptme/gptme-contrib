@@ -227,3 +227,20 @@ def test_review_request_overrides_quarantine(candidates):
     )
     assert report.quarantined == []
     assert report.succeeded == 1
+
+
+@pytest.mark.parametrize("content", [b"", b'{"o/r#1": {"fail', b'{"a": "\xc3'])
+def test_unreadable_failure_state_starts_empty(tmp_path, capsys, content):
+    # A run killed mid-write must not stop every later sweep.
+    path = tmp_path / "state.json"
+    path.write_bytes(content)
+    assert sweep_run._load_state(path) == {}
+    assert "ignoring unreadable" in capsys.readouterr().err
+
+
+def test_save_state_replaces_atomically(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text("stale")
+    sweep_run._save_state(path, {"k": 1})
+    assert sweep_run._load_state(path) == {"k": 1}
+    assert [p.name for p in tmp_path.iterdir()] == ["state.json"]

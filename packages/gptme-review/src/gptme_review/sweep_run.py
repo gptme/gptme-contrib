@@ -276,7 +276,21 @@ def _load_state(path: Path | None) -> dict[str, object] | None:
         data = json.loads(path.read_text())
     except FileNotFoundError:
         return {}
+    except ValueError as exc:
+        # JSONDecodeError and UnicodeDecodeError are both ValueErrors. A
+        # truncated file must not stop every later sweep: start from empty
+        # backoff state instead (it only throttles retries; losing it costs
+        # one extra attempt per quarantined head).
+        print(f"warning: ignoring unreadable {path}: {exc}", file=sys.stderr)
+        return {}
     return data if isinstance(data, dict) else {}
+
+
+def _save_state(path: Path, state: dict[str, object]) -> None:
+    """Write via temp file + rename so a killed run cannot truncate the state."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    os.replace(tmp, path)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -334,7 +348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     state = _load_state(args.failure_state)
     report = run_sweep(config, GhCliHost(), failure_state=state)
     if args.failure_state is not None and state is not None:
-        args.failure_state.write_text(json.dumps(state, indent=2, sort_keys=True))
+        _save_state(args.failure_state, state)
     if report.listing_failures:
         print(f"LISTING FAILED: {', '.join(report.listing_failures)}", file=sys.stderr)
     for failure in report.failures:
