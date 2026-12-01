@@ -165,7 +165,8 @@ def test_quota_breaker_stops_before_the_rest_of_the_queue(candidates):
     assert report.stop_reason == "quota"
     assert report.attempted == 3
     assert report.all_failed_class == "rate_limited"
-    assert report.exit_code == 1
+    # Quota exhaustion clears on a clock; it must not turn the sweep unit red.
+    assert report.exit_code == 0
 
 
 def test_failure_state_quarantines_struck_out_heads_and_clears_on_success(

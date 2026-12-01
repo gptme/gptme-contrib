@@ -66,9 +66,13 @@ NAMESPACE_ENV = "AI_REVIEW_MARKER_NAMESPACE"
 DEFAULT_REVIEW_TIMEOUT = 900.0
 DEFAULT_DEADLINE_SECS = 3300.0
 
-#: All-failed classes that do not make the sweep exit non-zero: one failed PR
-#: is noise, and a PR too large to diff is a property of that PR.
-_NON_SYSTEMIC = frozenset({"singleton", "pr_local"})
+#: All-failed classes that do not make the sweep exit non-zero. Each is a
+#: transient or per-PR condition that clears on its own (one failed PR, an
+#: oversized diff, quota exhaustion, a consensus-capacity refusal, or a mix of
+#: those), matching the production sweep. Only ``systemic`` is a broken reviewer.
+_NON_SYSTEMIC = frozenset(
+    {"singleton", "pr_local", "rate_limited", "capacity", "transient_mix"}
+)
 
 Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
 

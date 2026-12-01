@@ -198,8 +198,8 @@ Success is the reviewer's exit status, not a run-ledger row. Sharded reviews
 skip the per-call `log_run` when a shard label is set, so the ledger cannot
 count reviews. Deferred and superseded runs are not failures. The sweep exits
 non-zero when every repository listing fails, or when every spent review failed
-for a reason other than a single PR or diffs too large to review. A quota
-breaker stops the queue after three consecutive quota failures with no success.
+for a reason no transient class explains (a single PR, diffs too large, quota
+exhaustion and capacity refusals all exit 0). A quota breaker stops the queue after three consecutive quota failures with no success.
 `--failure-state` enables per-head backoff and quarantine.
 
 REVIEW-key budget preflight, outage and subscription routing, fallback engines,
