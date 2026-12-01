@@ -410,10 +410,10 @@ class TestCostCommand:
             {"session_id": "abcd", "cost_usd": 0.25},
             {"session_id": "abcd", "cost_usd": 0.25},
         ]
+        # ``cost`` only reads the last few days, so the rows must be recent.
+        recent = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         (tmp_path / "session-records.jsonl").write_text(
-            "".join(
-                json.dumps({"timestamp": "2026-11-24T08:00:00+00:00", **row}) + "\n" for row in rows
-            )
+            "".join(json.dumps({"timestamp": recent, **row}) + "\n" for row in rows)
         )
 
         rc, out = _invoke(["cost", "--json"], tmp_path)
