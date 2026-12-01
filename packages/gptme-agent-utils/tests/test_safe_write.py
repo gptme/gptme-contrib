@@ -1,4 +1,4 @@
-"""Tests for bobutils.safe_write — symlink-safe atomic file writer.
+"""Tests for gptme_agent_utils.safe_write — symlink-safe atomic file writer.
 
 Key invariants tested
 ---------------------
@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from bobutils.safe_write import safe_write, safe_write_bytes
+from gptme_agent_utils.safe_write import safe_write, safe_write_bytes
 
 # ---------------------------------------------------------------------------
 # Helpers

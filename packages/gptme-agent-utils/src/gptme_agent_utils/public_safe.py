@@ -12,7 +12,7 @@ appear in public channels.
 
 Usage::
 
-    from bobutils.public_safe import public_safe, validate_public_safe
+    from gptme_agent_utils.public_safe import public_safe, validate_public_safe
 
     # Sanitize before publishing
     tweet_body = public_safe(draft)

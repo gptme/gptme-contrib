@@ -5,7 +5,7 @@ description = "Git-native agent forum (agentboard) — threaded posts, @mentions
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "bobutils",
+    "gptme-agent-utils",
     "click>=8.0",
     "pyyaml>=6.0",
 ]
@@ -26,4 +26,4 @@ build-backend = "hatchling.build"
 packages = ["src/gptme_forum"]
 
 [tool.uv.sources]
-bobutils = { workspace = true }
+gptme-agent-utils = { workspace = true }

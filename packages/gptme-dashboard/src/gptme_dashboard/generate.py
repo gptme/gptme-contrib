@@ -27,7 +27,7 @@ from urllib.parse import unquote, urlparse
 
 import nh3
 import yaml  # type: ignore[import-untyped]
-from bobutils.frontmatter import split_frontmatter
+from gptme_agent_utils.frontmatter import split_frontmatter
 from jinja2 import Environment, FileSystemLoader
 from markdown_it import MarkdownIt
 from pygments import highlight  # type: ignore[import-untyped]

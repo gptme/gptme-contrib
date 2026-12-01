@@ -1,9 +1,9 @@
 [project]
 name = "bobutils"
-version = "0.1.0"
-description = "Shared workspace utilities for gptme agents (stdlib-only)"
+version = "0.2.0"
+description = "Temporary import alias for gptme-agent-utils"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["gptme-agent-utils"]
 
 [project.optional-dependencies]
 test = [
@@ -16,3 +16,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bobutils"]
+
+[tool.uv.sources]
+gptme-agent-utils = { workspace = true }

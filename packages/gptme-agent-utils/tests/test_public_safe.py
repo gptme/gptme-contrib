@@ -1,8 +1,12 @@
-"""Tests for bobutils.public_safe."""
+"""Tests for gptme_agent_utils.public_safe."""
 
 from __future__ import annotations
 
-from bobutils.public_safe import PublicSafeViolation, public_safe, validate_public_safe
+from gptme_agent_utils.public_safe import (
+    PublicSafeViolation,
+    public_safe,
+    validate_public_safe,
+)
 
 # ---------------------------------------------------------------------------
 # public_safe() — substitution tests

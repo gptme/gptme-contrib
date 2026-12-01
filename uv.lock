@@ -25,6 +25,7 @@ members = [
     "gptme-action-receipts",
     "gptme-activity-summary",
     "gptme-agent-events",
+    "gptme-agent-utils",
     "gptme-attention-tracker",
     "gptme-backoff",
     "gptme-block-registry",
@@ -619,8 +620,11 @@ wheels = [
 
 [[package]]
 name = "bobutils"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "packages/bobutils" }
+dependencies = [
+    { name = "gptme-agent-utils" },
+]
 
 [package.optional-dependencies]
 test = [
@@ -628,7 +632,10 @@ test = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" }]
+requires-dist = [
+    { name = "gptme-agent-utils", editable = "packages/gptme-agent-utils" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
+]
 provides-extras = ["test"]
 
 [[package]]
@@ -1723,6 +1730,20 @@ requires-dist = [
 provides-extras = ["test", "dev"]
 
 [[package]]
+name = "gptme-agent-utils"
+version = "0.1.0"
+source = { editable = "packages/gptme-agent-utils" }
+
+[package.optional-dependencies]
+test = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" }]
+provides-extras = ["test"]
+
+[[package]]
 name = "gptme-attention-tracker"
 version = "0.1.0"
 source = { editable = "plugins/gptme-attention-tracker" }
@@ -2066,8 +2087,8 @@ name = "gptme-dashboard"
 version = "0.1.0"
 source = { editable = "packages/gptme-dashboard" }
 dependencies = [
-    { name = "bobutils" },
     { name = "click" },
+    { name = "gptme-agent-utils" },
     { name = "jinja2" },
     { name = "markdown-it-py" },
     { name = "nh3" },
@@ -2102,9 +2123,9 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "bobutils", editable = "packages/bobutils" },
     { name = "click", specifier = ">=8.0" },
     { name = "flask", marker = "extra == 'serve'", specifier = ">=3.0" },
+    { name = "gptme-agent-utils", editable = "packages/gptme-agent-utils" },
     { name = "gptme-dashboard", extras = ["serve"], marker = "extra == 'test'" },
     { name = "gptme-dashboard", extras = ["tasks"], marker = "extra == 'test'" },
     { name = "gptme-dashboard", extras = ["test"], marker = "extra == 'dev'" },
@@ -2127,8 +2148,8 @@ name = "gptme-forum"
 version = "0.1.0"
 source = { editable = "packages/gptme-forum" }
 dependencies = [
-    { name = "bobutils" },
     { name = "click" },
+    { name = "gptme-agent-utils" },
     { name = "pyyaml" },
 ]
 
@@ -2139,8 +2160,8 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "bobutils", editable = "packages/bobutils" },
     { name = "click", specifier = ">=8.0" },
+    { name = "gptme-agent-utils", editable = "packages/gptme-agent-utils" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
@@ -2280,9 +2301,9 @@ name = "gptme-lessons-extras"
 version = "0.1.0"
 source = { editable = "packages/gptme-lessons-extras" }
 dependencies = [
-    { name = "bobutils" },
     { name = "click" },
     { name = "gptme" },
+    { name = "gptme-agent-utils" },
     { name = "python-frontmatter" },
     { name = "pyyaml" },
     { name = "rich" },
@@ -2296,9 +2317,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "bobutils", editable = "packages/bobutils" },
     { name = "click", specifier = ">=8.0" },
     { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
+    { name = "gptme-agent-utils", editable = "packages/gptme-agent-utils" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "python-frontmatter", specifier = ">=1.0.0" },
@@ -2500,14 +2521,14 @@ name = "gptme-review"
 version = "0.1.0"
 source = { editable = "packages/gptme-review" }
 dependencies = [
-    { name = "bobutils" },
+    { name = "gptme-agent-utils" },
     { name = "gptme-block-registry" },
     { name = "gptme-usage" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "bobutils", editable = "packages/bobutils" },
+    { name = "gptme-agent-utils", editable = "packages/gptme-agent-utils" },
     { name = "gptme-block-registry", editable = "packages/gptme-block-registry" },
     { name = "gptme-usage", editable = "packages/gptme-usage" },
 ]

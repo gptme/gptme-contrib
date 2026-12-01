@@ -1,4 +1,4 @@
-"""Tests for bobutils.markdown GFM table-cell escaping.
+"""Tests for gptme_agent_utils.markdown GFM table-cell escaping.
 
 The escaper is only correct if it agrees with the consumer that refuses to
 rewrite a malformed table. Naive ``str.split('|')`` is the wrong oracle —
@@ -7,7 +7,7 @@ it does not understand ``\\|``.
 
 from __future__ import annotations
 
-from bobutils.markdown import escape_table_cell, split_table_row_cells
+from gptme_agent_utils.markdown import escape_table_cell, split_table_row_cells
 
 
 def test_escapes_bare_pipe() -> None:

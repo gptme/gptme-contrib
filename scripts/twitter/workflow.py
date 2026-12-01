@@ -57,11 +57,17 @@ import click
 import yaml
 from dotenv import load_dotenv
 
+# A checkout updated before its venv was re-synced must not lose public_safe: the
+# fallback below is a silent no-op, so offer the source tree first.
+sys.path.append(
+    str(Path(__file__).resolve().parents[2] / "packages/gptme-agent-utils/src")
+)
+
 try:
-    from bobutils.public_safe import public_safe
+    from gptme_agent_utils.public_safe import public_safe
 except ModuleNotFoundError:
-    # bobutils is a workspace-only package; a standalone gptme-contrib install
-    # won't have it. The no-op fallback is safe here because the patterns
+    # gptme-agent-utils is a workspace-only package; a standalone gptme-contrib
+    # install won't have it. The no-op fallback is safe here because the patterns
     # public_safe strips — workspace paths (/home/bob/bob/…), internal
     # hostnames (*.bjareho.lt), SSH remotes, and LXC container refs — are
     # specific to Bob's private deployment and will never appear in tweet drafts
@@ -69,7 +75,7 @@ except ModuleNotFoundError:
     # the script remains usable without the full workspace.
     def public_safe(text: str) -> str:
         logging.getLogger(__name__).warning(
-            "bobutils not installed — skipping public_safe sanitization"
+            "gptme-agent-utils not installed — skipping public_safe sanitization"
             " (safe: Bob-specific private-ref patterns not present in standalone env)"
         )
         return text

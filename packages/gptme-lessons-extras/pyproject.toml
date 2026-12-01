@@ -8,7 +8,7 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "bobutils",
+    "gptme-agent-utils",
     "PyYAML>=6.0",
     "click>=8.0",
     "python-frontmatter>=1.0.0",
@@ -34,4 +34,4 @@ build-backend = "hatchling.build"
 packages = ["src/gptme_lessons_extras"]
 
 [tool.uv.sources]
-bobutils = { workspace = true }
+gptme-agent-utils = { workspace = true }

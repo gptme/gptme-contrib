@@ -1,4 +1,4 @@
-"""Tests for bobutils.jsonl — canonical semantics for every equivalence class
+"""Tests for gptme_agent_utils.jsonl — canonical semantics for every equivalence class
 found in the #1043 duplicate inventory."""
 
 import gzip
@@ -8,7 +8,7 @@ import os
 from threading import Thread
 
 import pytest
-from bobutils.jsonl import iter_jsonl, load_jsonl
+from gptme_agent_utils.jsonl import iter_jsonl, load_jsonl
 
 
 @pytest.fixture
@@ -69,7 +69,7 @@ def test_raise_on_non_dict_row(tmp_path):
 
 
 def test_warn_on_invalid(dirty_file, caplog):
-    with caplog.at_level(logging.WARNING, logger="bobutils.jsonl"):
+    with caplog.at_level(logging.WARNING, logger="gptme_agent_utils.jsonl"):
         rows = load_jsonl(dirty_file, on_invalid="warn")
     assert rows == [{"a": 1}, {"b": 2}]
     assert len(caplog.records) == 3
@@ -155,7 +155,7 @@ def test_nonpositive_tail_preserves_diagnostics(dirty_file, caplog, tail, on_inv
         with pytest.raises(ValueError, match=r"dirty\.jsonl:2: invalid JSON"):
             load_jsonl(dirty_file, tail=tail, on_invalid=on_invalid)
     else:
-        with caplog.at_level(logging.WARNING, logger="bobutils.jsonl"):
+        with caplog.at_level(logging.WARNING, logger="gptme_agent_utils.jsonl"):
             assert load_jsonl(dirty_file, tail=tail, on_invalid=on_invalid) == []
         assert len(caplog.records) == 3
         assert "dirty.jsonl:2: invalid JSON" in caplog.records[0].getMessage()

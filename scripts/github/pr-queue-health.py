@@ -25,12 +25,14 @@ from pathlib import Path
 from typing import Any
 
 # Keep the documented direct-Python invocation working from a source checkout.
-# An installed workspace environment already exposes bobutils; a bare clone does not.
-_BOBUTILS_SRC = Path(__file__).resolve().parents[2] / "packages" / "bobutils" / "src"
-if _BOBUTILS_SRC.is_dir():
-    sys.path.insert(0, str(_BOBUTILS_SRC))
+# An installed workspace environment exposes gptme_agent_utils; a bare clone does not.
+_AGENT_UTILS_SRC = (
+    Path(__file__).resolve().parents[2] / "packages/gptme-agent-utils/src"
+)
+if _AGENT_UTILS_SRC.is_dir():
+    sys.path.insert(0, str(_AGENT_UTILS_SRC))
 
-from bobutils.datetimes import parse_datetime  # noqa: E402
+from gptme_agent_utils.datetimes import parse_datetime  # noqa: E402
 
 # Default repos to scan — override via GPTME_TRACKED_REPOS env var
 DEFAULT_TRACKED_REPOS = [

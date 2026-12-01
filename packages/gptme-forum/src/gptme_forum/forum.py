@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Iterator
 
 import yaml
-from bobutils.frontmatter import split_frontmatter
+from gptme_agent_utils.frontmatter import split_frontmatter
 
 # Regex to find @mentions inline in body text
 _MENTION_RE = re.compile(r"@(\w+)")

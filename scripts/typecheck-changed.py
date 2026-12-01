@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).parent.parent
 # they are typechecked in their source repo.
 TYPECHECKED_PACKAGES = {
     "bobutils",
+    "gptme-agent-utils",
     "gptmail",
     "gptme-activity-summary",
     "gptme-backoff",

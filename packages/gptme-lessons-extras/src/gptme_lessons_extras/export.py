@@ -16,7 +16,7 @@ from pathlib import Path
 
 import click
 import yaml
-from bobutils.frontmatter import split_frontmatter
+from gptme_agent_utils.frontmatter import split_frontmatter
 
 from gptme_lessons_extras.network_schema import (
     NetworkMetadata,
