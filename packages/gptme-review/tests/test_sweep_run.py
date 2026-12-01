@@ -268,6 +268,21 @@ def test_unreadable_failure_state_starts_empty(tmp_path, capsys, content):
     assert "ignoring unreadable" in capsys.readouterr().err
 
 
+def test_quota_phrase_in_review_text_does_not_count_as_rate_limited(candidates):
+    # stdout is the review text: a PR about rate limiting must not look like a
+    # quota failure, inflate the breaker, or class the run ``rate_limited``.
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner(
+        {
+            1: (1, "we document the HTTP 429 rate limit", "connection reset by peer"),
+            2: (1, "", "boom"),
+        }
+    )
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert [f["rate_limited"] for f in report.failures] == [False, False]
+    assert report.all_failed_class == "systemic"
+
+
 def test_state_is_saved_when_the_sweep_raises(tmp_path, monkeypatch, capsys):
     # Strikes recorded before an unexpected runner exception must survive; a lost
     # ledger re-reviews heads that should be quarantined.
@@ -293,3 +308,11 @@ def test_save_state_replaces_atomically(tmp_path):
     sweep_run._save_state(path, {"k": 1})
     assert sweep_run._load_state(path) == {"k": 1}
     assert [p.name for p in tmp_path.iterdir()] == ["state.json"]
+
+
+def test_save_state_creates_the_parent_directory(tmp_path):
+    # A --failure-state path in a directory that does not exist yet must not
+    # turn the finally-block save into an uncaught FileNotFoundError.
+    path = tmp_path / "state" / "nested" / "state.json"
+    sweep_run._save_state(path, {"k": 1})
+    assert sweep_run._load_state(path) == {"k": 1}

@@ -183,13 +183,15 @@ class _Executor:
         if is_superseded_head(stderr):
             report.superseded += 1
             return
-        text = f"{stderr}\n{stdout}"
+        # Classify from stderr, the reviewer's error channel. stdout carries the
+        # review text, so a PR that discusses rate limiting or ``too_large`` would
+        # otherwise be counted as a quota or oversized failure, trip the breaker,
+        # and strike its own head. Fall back to stdout only when stderr is blank,
+        # because a cause printed there must not be lost.
+        cause = stderr if stderr.strip() else stdout
         reason = failure_reason(rc, stdout, stderr)
-        limited = is_quota_limited(text)
-        # Only the reviewer's own marker, and only on stderr: stdout carries the
-        # review text, so a PR that mentions ``too_large`` would otherwise strike
-        # its own head and be classed ``pr_local`` instead of ``systemic``.
-        too_large = is_too_large_review(stderr)
+        limited = is_quota_limited(cause)
+        too_large = is_too_large_review(cause)
         self.consecutive_quota = self.consecutive_quota + 1 if limited else 0
         self.rate_limited += limited
         self.too_large += too_large
@@ -292,6 +294,7 @@ def _load_state(path: Path | None) -> dict[str, object] | None:
 
 def _save_state(path: Path, state: dict[str, object]) -> None:
     """Write via temp file + rename so a killed run cannot truncate the state."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
     os.replace(tmp, path)
