@@ -163,3 +163,61 @@ def test_keeps_only_packages_declared_in_the_filter_checkout(tmp_path: Path) -> 
 
     assert exit_code == 0
     assert json.loads((tmp_path / "out.json").read_text())["counts"] == {"gptodo": 1}
+
+
+def test_refuses_to_publish_when_the_filter_has_only_nameless_manifests(
+    tmp_path: Path, capsys
+) -> None:
+    """A uv workspace root with no [project].name must not make an empty allow-list."""
+    module = _load_script()
+    workspace = tmp_path / "workspace"
+    _write(
+        workspace / "pyproject.toml",
+        '[project]\nname = "root"\ndependencies = ["gptodo"]\n',
+    )
+    checkout = tmp_path / "checkout"
+    _write(checkout / "pyproject.toml", "[tool.uv.workspace]\nmembers = []\n")
+
+    exit_code = module.main(
+        [
+            "--workspace",
+            str(workspace),
+            "--filter-to",
+            str(checkout),
+            "--output",
+            str(tmp_path / "out.json"),
+        ]
+    )
+
+    assert exit_code == 1
+    assert "refusing to publish unfiltered counts" in capsys.readouterr().err
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_a_repeated_workspace_is_counted_once(tmp_path: Path) -> None:
+    module = _load_script()
+    workspace = tmp_path / "workspace"
+    _write(
+        workspace / "pyproject.toml",
+        '[project]\nname = "root"\ndependencies = ["gptodo"]\n',
+    )
+    checkout = tmp_path / "checkout"
+    _write(checkout / "pyproject.toml", '[project]\nname = "gptodo"\n')
+
+    exit_code = module.main(
+        [
+            "--workspace",
+            str(workspace),
+            "--workspace",
+            str(workspace),
+            "--filter-to",
+            str(checkout),
+            "--output",
+            str(tmp_path / "out.json"),
+        ]
+    )
+
+    assert exit_code == 0
+    out = json.loads((tmp_path / "out.json").read_text())
+    assert out["repos_scanned"] == 1
+    assert out["counts"] == {"gptodo": 1}

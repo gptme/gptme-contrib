@@ -84,7 +84,9 @@ def main(argv: list[str] | None = None) -> int:
     allowed: set[str] = set()
     if args.filter_to.is_dir():
         for manifest in _manifests(args.filter_to.resolve()):
-            allowed.add(_package_name(_read_project(manifest).get("name", "")))
+            name = _package_name(_read_project(manifest).get("name", ""))
+            if name:  # a nameless manifest (e.g. a uv workspace root) is not a package
+                allowed.add(name)
     if not allowed:
         # Publishing unfiltered counts would leak every third-party dependency
         # name the scanned workspaces declare, which is exactly what the filter
@@ -98,7 +100,12 @@ def main(argv: list[str] | None = None) -> int:
 
     total: Counter[str] = Counter()
     scanned = 0
-    for workspace in args.workspace:
+    filter_root = args.filter_to.resolve()
+    # Count each distinct workspace once, and never the checkout being filtered to
+    # (the collector in codesize_section.py excludes the scanned repo the same way).
+    for workspace in dict.fromkeys(w.resolve() for w in args.workspace):
+        if workspace == filter_root:
+            continue
         if not workspace.is_dir():
             print(f"skip: {workspace} is not a directory", file=sys.stderr)
             continue
