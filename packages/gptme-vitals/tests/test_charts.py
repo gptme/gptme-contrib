@@ -1,0 +1,162 @@
+"""Tests for gptme_vitals.charts: structure, escaping, gaps, stdlib-only contract."""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from gptme_vitals import charts as c
+
+DAYS = [f"11-{d:02d}" for d in range(1, 15)]
+
+
+def _assert_figure(html: str) -> None:
+    assert html.startswith('<figure class="viz">') or html.startswith('<div class="viz')
+    assert html.count("<svg") == html.count("</svg>")
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        c.line_chart(
+            "t", DAYS, [("a", list(range(14))), ("b", [None] * 3 + list(range(11)))]
+        ),
+        c.area_chart("t", DAYS, [1.5] * 14, unit="$"),
+        c.stacked_columns("t", DAYS, [("x", [1] * 14), ("y", [2] * 14)]),
+        c.column_chart("t", DAYS, list(range(14)), highlight_last=True),
+        c.ranked_bars("t", [("a", 3), ("b", 1)]),
+        c.segmented_bar("t", [("a", 3), ("b", 1)]),
+        c.heatmap("t", ["r1", "r2"], ["c1", "c2"], [[1, None], [0, 4]]),
+        c.diverging_bars("t", [("a", 3), ("b", -2)]),
+        c.dumbbell("t", [("a", 1, 2), ("b", None, 3)]),
+        c.waterfall("t", [("a", 10), ("b", 5), ("c", None)]),
+        c.dot_timeline(
+            "t", [{"name": "a", "age_days": 2}, {"name": "b", "age_days": None}]
+        ),
+        c.small_multiples("t", [{"name": "a", "values": [1, 2, 3]}]),
+    ],
+)
+def test_every_form_renders_a_figure_with_table_view(html: str) -> None:
+    _assert_figure(html)
+    assert "Table view" in html
+
+
+def test_stat_tiles_and_meters_render() -> None:
+    tiles = c.stat_tiles(
+        [
+            {
+                "label": "Cost",
+                "value": "$1",
+                "delta": "+1",
+                "good": False,
+                "trend": [1, 2],
+            }
+        ]
+    )
+    assert 'class="dlt bad"' in tiles and "<svg" in tiles
+    meters = c.meter_list(
+        "q",
+        [
+            {"name": "bob", "ratio": 0.97, "figure": "97%"},
+            {"name": "x", "ratio": None, "figure": "?"},
+        ],
+    )
+    assert "var(--viz-crit)" in meters and "97%" in meters
+
+
+def test_labels_are_escaped_everywhere() -> None:
+    evil = '<script>alert("x")</script>'
+    for html in (
+        c.ranked_bars(evil, [(evil, 1)]),
+        c.line_chart(evil, [evil, "b"], [(evil, [1, 2])]),
+        c.dot_timeline(evil, [{"name": evil, "age_days": 1, "detail": evil}]),
+        c.stat_tiles([{"label": evil, "value": evil}]),
+    ):
+        assert "<script>" not in html
+
+
+def test_legend_only_for_two_or_more_series() -> None:
+    assert "viz-legend" not in c.line_chart("t", DAYS, [("a", [1] * 14)])
+    assert "viz-legend" in c.line_chart("t", DAYS, [("a", [1] * 14), ("b", [2] * 14)])
+
+
+def test_series_cap_never_cycles_hues() -> None:
+    many = [(f"s{i}", [1] * 14) for i in range(9)]
+    html = c.line_chart("t", DAYS, many)
+    assert "var(--s7)" not in html and "s8" not in re.findall(
+        r"<span[^>]*>(s\d)</span>", html
+    )
+
+
+def test_ranked_bars_folds_tail_into_other() -> None:
+    html = c.ranked_bars("t", [(f"k{i}", 20 - i) for i in range(20)], limit=5)
+    assert "Other (16)" in html
+
+
+def test_waterfall_unknown_step_marks_total_as_lower_bound() -> None:
+    html = c.waterfall("t", [("a", 10), ("b", None)])
+    assert "≥ 10" in html and "unknown" in html
+
+
+def test_axis_ticks_are_round() -> None:
+    for raw in (0.96, 7.7, 25, 62.8, 114, 1248):
+        vmax = c._nice_max(raw)
+        assert vmax >= raw
+        for t in c._ticks(vmax):
+            assert float(f"{t:.6g}") == t
+
+
+def test_fmt_num_compacts_and_prefixes_dollars() -> None:
+    assert c.fmt_num(1284) == "1,284"
+    assert c.fmt_num(12900) == "12.9K"
+    assert c.fmt_num(4_200_000, "$") == "$4.2M"
+    assert c.fmt_num(-5, "$") == "-$5"
+    assert c.fmt_num(None) == "—"
+
+
+def test_new_forms_render_with_gaps_and_table_views() -> None:
+    labels = ["a", "b", "c"]
+    for html in (
+        c.stacked_area("t", labels, [("x", [1, None, 2]), ("y", [2, 2, 2])]),
+        c.horizon_chart("t", labels, [("r1", [1, None, 5]), ("r2", [0, 0, 0])]),
+        c.ridgeline("t", [("g1", [0.1, 0.2, 0.3]), ("g2", [0.5, 0.6])]),
+    ):
+        _assert_figure(html)
+        assert "Table view" in html
+    assert "no data" in c.ridgeline("t", [("g", [])])
+
+
+def test_stacked_area_breaks_at_fully_missing_periods() -> None:
+    html = c.stacked_area(
+        "t", ["a", "b", "c", "d"], [("x", [1, None, 2, 3]), ("y", [1, None, 1, 1])]
+    )
+    # two runs (a) and (c,d) per series -> 2 series x 2 runs fill paths
+    assert html.count('opacity="0.85"') == 4
+
+
+def test_charts_module_imports_only_stdlib() -> None:
+    import ast
+    import sys
+    from pathlib import Path
+
+    tree = ast.parse(Path(c.__file__).read_text())
+    modules = {
+        (n.module or "").split(".")[0]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ImportFrom)
+    } | {
+        a.name.split(".")[0]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Import)
+        for a in n.names
+    }
+    assert modules <= set(sys.stdlib_module_names) | {"__future__"}
+
+
+def test_chart_css_follows_os_theme_only_when_asked() -> None:
+    assert "prefers-color-scheme" in c.chart_css(follow_os_theme=True)
+    assert "prefers-color-scheme" not in c.chart_css(follow_os_theme=False)
+    assert c.CHART_CSS == c.chart_css(follow_os_theme=True)
+    # Ink and surfaces come from the page tokens, not hard-coded colours.
+    for token in ("var(--text", "var(--dim", "var(--card-bg"):
+        assert token in c.CHART_CSS
