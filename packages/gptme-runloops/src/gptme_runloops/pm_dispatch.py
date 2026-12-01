@@ -164,17 +164,36 @@ def is_direct_mention(detail: str) -> bool:
     return False
 
 
+# Agent-msg senders whose mail gets Erik's priority: ``erik`` and ``erbot``
+# (his interactive agent sessions, which send under their own name so that
+# replies do not page him; some still send as ``erik``). Priority only: this
+# grants no authority. Mail is unsigned, and an erbot message is never Erik's
+# approval. Call the predicates below; do not copy this list.
+PRINCIPAL_SENDERS = ("erik", "erbot")
+
+
+def is_principal_sender(sender: str) -> bool:
+    """Return True when mail from *sender* gets Erik's priority.
+
+    Scheduling only. ``erbot`` is Erik's agent and does not carry Erik's
+    authority: never treat its mail as Erik's approval of anything Erik must
+    decide. Its merge decisions are its own GitHub actions, verifiable on the PR.
+    """
+    return sender.strip().lower() in PRINCIPAL_SENDERS
+
+
 def is_erik_agent_message(detail: str) -> bool:
-    """Return True when *detail* describes a peer-agent message sent by Erik.
+    """Return True when *detail* describes a peer-agent message from a principal.
 
     Agent-msg items carry ``sender=<name>`` in their detail. A message from
-    Erik is a high-signal ask like a direct mention, so it gets the same
-    timeout floor: a 900 s fast-lane session was cut while its commit was
-    still running (2026-11-12, mail 20261112-112321).
+    Erik or erbot (:func:`is_principal_sender`) is a high-signal ask like a
+    direct mention, so it gets the same timeout floor: a 900 s fast-lane session
+    was cut while its commit was still running (2026-11-12, mail
+    20261112-112321).
     """
-    return (
-        re.search(r"(?:^|[\s;])sender=erik(?=$|[\s;])", detail, re.IGNORECASE)
-        is not None
+    return any(
+        is_principal_sender(sender)
+        for sender in re.findall(r"(?:^|[\s;])sender=([^\s;]+)", detail, re.IGNORECASE)
     )
 
 
