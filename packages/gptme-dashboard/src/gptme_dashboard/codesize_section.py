@@ -75,8 +75,10 @@ def load_dependent_counts(path: Path) -> dict:
         raise ValueError("dependent counts must be a JSON object")
     repos = data.get("repos_scanned")
     counts = data.get("counts")
-    if not isinstance(repos, int) or isinstance(repos, bool) or repos < 0:
-        raise ValueError("dependent counts need a non-negative integer 'repos_scanned'")
+    if not isinstance(repos, int) or isinstance(repos, bool) or repos < 1:
+        # Zero workspaces scanned is not "nothing depends on these packages": it
+        # would let every stale experimental package earn a false `Remove` flag.
+        raise ValueError("dependent counts need a positive integer 'repos_scanned'")
     if not isinstance(counts, dict):
         raise ValueError("dependent counts need a 'counts' object")
     normalized: dict[str, int] = {}

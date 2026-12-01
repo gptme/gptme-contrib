@@ -919,6 +919,13 @@ def test_load_dependent_counts_rejects_bad_shape(tmp_path: Path) -> None:
         load_dependent_counts(bad)
 
 
+def test_load_dependent_counts_rejects_zero_workspaces_scanned(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"repos_scanned": 0, "counts": {}}')
+    with pytest.raises(ValueError, match="positive integer"):
+        load_dependent_counts(empty)
+
+
 def test_load_dependent_counts_rejects_normalized_collision(tmp_path: Path) -> None:
     counts = tmp_path / "counts.json"
     counts.write_text('{"repos_scanned": 2, "counts": {"gptme_rag": 1, "gptme-rag": 2}}')
