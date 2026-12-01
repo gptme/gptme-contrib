@@ -17,7 +17,7 @@ gptme's `watch` tool (stream kind) or Claude Code's Monitor tool. --once suits a
 plain background command that wakes the session when it exits. Lines are prefixed:
   REVIEW / COMMENT / INLINE   new or edited review, PR comment, inline comment
   CI-FAIL                     a check finished not-ok (sent right away)
-  CI-DONE                     every check on the head commit finished (summary)
+  CI-DONE                     every check on the head finished, same set on two polls
   PUSH / STATE                head commit moved; PR merged or closed (stream ends)
   ERROR                       the watch itself failed and stopped (exit 1)
 Your own and codecov's comments are ignored (see --include-self, --ignore).
@@ -90,6 +90,20 @@ class GitHub:
             if len(items) < PER_PAGE:
                 return out
             page += 1
+
+
+def rate_limit_wait(e: Exception) -> float | None:
+    """Seconds to wait if e is a primary/secondary rate-limit response, else None."""
+    if not isinstance(e, urllib.error.HTTPError) or e.code not in (403, 429):
+        return None
+    h = e.headers
+    if h.get("Retry-After"):
+        return float(h["Retry-After"])
+    if h.get("X-RateLimit-Remaining") == "0" and h.get("X-RateLimit-Reset"):
+        return max(0.0, float(h["X-RateLimit-Reset"]) - time.time()) + 1
+    if e.code == 429:
+        return 60.0
+    return None  # a plain 403 (no access) is a real failure
 
 
 def first_line(s: str | None) -> str:
@@ -188,8 +202,15 @@ def events(old: dict, new: dict) -> list[str]:
         was = old["checks"].get(key) if same_head else None
         if done and concl not in OK and (was is None or not was[2]):
             out.append(f"CI-FAIL {name}={concl} on {new['sha']}")
-    if all_done(new) and not (same_head and all_done(old)):
+    # CI-DONE only once the same set of checks is complete on two polls in a row:
+    # producers register late (a second workflow, a workflow_run follow-up, a
+    # coverage status), so one all-complete poll can be premature. A check that
+    # appears after a report re-arms it.
+    same_checks = same_head and set(new["checks"]) == set(old["checks"])
+    new["ci_reported"] = old.get("ci_reported", False) if same_checks else False
+    if same_checks and all_done(new) and all_done(old) and not new["ci_reported"]:
         out.append(f"CI-DONE {ci_summary(new)}")
+        new["ci_reported"] = True
     if new["state"] != old["state"]:
         out.append(f"STATE PR is now {new['state']}")
     return out
@@ -248,6 +269,7 @@ def main() -> int:
         except Exception as e:
             print(f"ERROR can't watch {repo}#{num}: {e}", flush=True)
             return 1
+        cur["ci_reported"] = all_done(cur)  # already finished: nothing to report
         state[(repo, num)] = cur
         print(
             f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; {len(cur['items'])} comments/reviews so far",
@@ -271,6 +293,17 @@ def main() -> int:
             try:
                 new = snapshot(gh, repo, num, ignore)
             except Exception as e:
+                limited = rate_limit_wait(e)
+                if limited is not None:
+                    # Shared token ran out of quota: back off until reset, not a failure.
+                    pause = max(0.0, min(limited, deadline - time.time()))
+                    print(
+                        f"rate limited; waiting {pause:.0f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(pause)
+                    continue
                 failures[(repo, num)] = failures.get((repo, num), 0) + 1
                 fatal = isinstance(e, urllib.error.HTTPError) and e.code in (401, 404)
                 if fatal or failures[(repo, num)] >= MAX_FAILURES:
