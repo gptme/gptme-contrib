@@ -1,4 +1,4 @@
-"""Tests for bobutils.shell."""
+"""Tests for gptme_agent_utils.shell."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ import subprocess
 from typing import Any
 
 import pytest
-from bobutils import shell
-from bobutils.shell import gh_json, gh_paginated_list, run_cmd
+from gptme_agent_utils import shell
+from gptme_agent_utils.shell import gh_json, gh_paginated_list, run_cmd
 
 
 def test_run_cmd_basic() -> None:

@@ -260,7 +260,7 @@ def _frontmatter_scalars(text: str) -> dict[str, str]:
     ``frontmatter_compat.loads`` lives in the brain-repo ``scripts/`` tree and
     in ``gptodo``, neither of which an installed workspace package may import.
     Renaming (rather than delegating) keeps that dependency boundary explicit;
-    if a canonical frontmatter helper ever lands in ``bobutils``, this should
+    if a canonical frontmatter helper ever lands in ``gptme_agent_utils``, this should
     delegate to it.
     """
     match = _FRONTMATTER.match(text)

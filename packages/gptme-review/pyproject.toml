@@ -4,13 +4,13 @@ version = "0.1.0"
 description = "Self-hosted AI PR reviewer engine (lifted from ErikBjare/bob)"
 requires-python = ">=3.11"
 dependencies = [
-    "bobutils",
+    "gptme-agent-utils",
     "gptme-block-registry",
     "gptme-usage",
 ]
 
 [tool.uv.sources]
-bobutils = { workspace = true }
+gptme-agent-utils = { workspace = true }
 gptme-block-registry = { workspace = true }
 gptme-usage = { workspace = true }
 

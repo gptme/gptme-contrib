@@ -18,7 +18,7 @@ Usage
 -----
 ::
 
-    from bobutils.safe_write import safe_write, safe_write_bytes
+    from gptme_agent_utils.safe_write import safe_write, safe_write_bytes
 
     # Text write — resolves symlinks, writes atomically to the real target
     safe_write(Path("~/.claude/.credentials.json"), json_text, mode=0o600)

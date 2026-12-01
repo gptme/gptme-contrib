@@ -70,13 +70,13 @@ _REPO_ROOT = (
     else _find_brain_root()
 )
 
-# Add bobutils src to sys.path before the import so it resolves even when gptme
-# was reinstalled from a worktree (which displaces brain dev-installs from venv).
-_BOBUTILS_SRC = _REPO_ROOT / "gptme-contrib" / "packages" / "bobutils" / "src"
-if _BOBUTILS_SRC.is_dir() and str(_BOBUTILS_SRC) not in sys.path:
-    sys.path.append(str(_BOBUTILS_SRC))
+# Add gptme-agent-utils src to sys.path before the import so it resolves even when
+# gptme was reinstalled from a worktree (which displaces brain dev-installs).
+_AGENT_UTILS_SRC = _REPO_ROOT / "gptme-contrib/packages/gptme-agent-utils/src"
+if _AGENT_UTILS_SRC.is_dir() and str(_AGENT_UTILS_SRC) not in sys.path:
+    sys.path.append(str(_AGENT_UTILS_SRC))
 
-from bobutils.jsonl import iter_jsonl  # noqa: E402
+from gptme_agent_utils.jsonl import iter_jsonl  # noqa: E402
 from gptme_block_registry import BlockRegistry  # noqa: E402
 
 from gptme_review.policy import blocking_shortfall  # noqa: E402

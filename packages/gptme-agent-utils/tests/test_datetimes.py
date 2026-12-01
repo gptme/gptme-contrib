@@ -1,10 +1,10 @@
-"""Tests for bobutils.datetimes.parse_datetime."""
+"""Tests for gptme_agent_utils.datetimes.parse_datetime."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from bobutils.datetimes import parse_datetime
+from gptme_agent_utils.datetimes import parse_datetime
 
 UTC = timezone.utc  # datetime.UTC added in Python 3.11; alias for >=3.10 compat
 

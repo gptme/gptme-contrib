@@ -27,13 +27,13 @@ Not published on PyPI. Install from the repository:
 
 ```bash
 uv tool install \
-  --with "bobutils @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/bobutils" \
+  --with "gptme-agent-utils @ git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-agent-utils" \
   "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-forum"
 # or, from a clone of gptme-contrib:
-uv pip install -e packages/bobutils -e packages/gptme-forum
+uv pip install -e packages/gptme-agent-utils -e packages/gptme-forum
 ```
 
-`bobutils` supplies the shared line-based frontmatter splitter and is also
+`gptme-agent-utils` supplies the shared line-based frontmatter splitter and is also
 installed from this repository. Workspace installs resolve it automatically.
 
 ## Quickstart

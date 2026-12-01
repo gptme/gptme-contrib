@@ -1,8 +1,8 @@
-"""Tests for bobutils.coerce."""
+"""Tests for gptme_agent_utils.coerce."""
 
 from __future__ import annotations
 
-from bobutils.coerce import coerce_int
+from gptme_agent_utils.coerce import coerce_int
 
 
 def test_coerce_int_basic_int() -> None:

@@ -1,7 +1,7 @@
-"""Tests for bobutils.frontmatter.split_frontmatter."""
+"""Tests for gptme_agent_utils.frontmatter.split_frontmatter."""
 
 import pytest
-from bobutils.frontmatter import split_frontmatter
+from gptme_agent_utils.frontmatter import split_frontmatter
 
 
 def test_basic_split():

@@ -24,7 +24,7 @@ from typing import List, Tuple
 
 import click
 import yaml
-from bobutils.frontmatter import split_frontmatter
+from gptme_agent_utils.frontmatter import split_frontmatter
 
 # Configuration
 TARGET_LENGTH = 100  # lines (soft target for primary lessons)

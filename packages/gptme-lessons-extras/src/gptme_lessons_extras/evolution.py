@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from bobutils.safe_write import safe_write
+from gptme_agent_utils.safe_write import safe_write
 
 
 @dataclass

@@ -1,4 +1,4 @@
-"""Tests for bobutils.roots."""
+"""Tests for gptme_agent_utils.roots."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from bobutils.roots import find_repo_root
+from gptme_agent_utils.roots import find_repo_root
 
 
 def test_find_repo_root_returns_path_with_git(tmp_path: Path) -> None:

@@ -1,9 +1,9 @@
-"""Tests for bobutils.durations."""
+"""Tests for gptme_agent_utils.durations."""
 
 from datetime import timedelta
 
 import pytest
-from bobutils.durations import parse_duration
+from gptme_agent_utils.durations import parse_duration
 
 
 @pytest.mark.parametrize(

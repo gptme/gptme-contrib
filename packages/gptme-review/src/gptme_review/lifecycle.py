@@ -336,10 +336,13 @@ def main() -> int:
     import argparse
     import sys
 
-    source = Path(__file__).resolve().parents[2] / "gptme-contrib/packages/bobutils/src"
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "gptme-contrib/packages/gptme-agent-utils/src"
+    )
     if source.is_dir() and str(source) not in sys.path:
         sys.path.append(str(source))
-    from bobutils.jsonl import iter_jsonl
+    from gptme_agent_utils.jsonl import iter_jsonl
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(

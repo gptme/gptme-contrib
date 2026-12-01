@@ -1,8 +1,8 @@
-"""Tests for bobutils.slugs."""
+"""Tests for gptme_agent_utils.slugs."""
 
 from __future__ import annotations
 
-from bobutils.slugs import slugify
+from gptme_agent_utils.slugs import slugify
 
 
 def test_slugify_basic() -> None:
