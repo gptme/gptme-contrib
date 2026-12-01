@@ -124,7 +124,38 @@ def _parse_row(line: str, taken_ids: set[str]) -> SessionRecord:
             record.session_id = f"{base}-{copy}"
         record._store_invented["session_id"] = record.session_id
     taken_ids.add(record.session_id)
+    _remember_stored(record, line)
     return record
+
+
+def _remember_stored(record: SessionRecord, line: str) -> None:
+    """Keep the row this record object last matched, for ``rewrite()``.
+
+    A plain attribute rather than a dataclass field, so ``asdict()`` never
+    serializes it.
+    """
+    setattr(record, "_store_base", line.strip())
+
+
+def _rewrite_row(record: SessionRecord, disk: SessionRecord, disk_line: str) -> str:
+    """The row to write when ``record`` replaces the on-disk row ``disk``.
+
+    If the row changed since ``record`` was loaded, only the fields the caller
+    changed are applied to it, so a stale copy cannot undo another writer's
+    update. A record the store never saw replaces the row as a whole.
+    """
+    base: str | None = getattr(record, "_store_base", None)
+    if base is None or base == disk_line:
+        return _row_json(record)
+    loaded = json.loads(_row_json(_parse_row(base, set())))
+    ours = json.loads(_row_json(record))
+    merged = json.loads(_row_json(disk))
+    for key in loaded.keys() | ours.keys():
+        if key not in ours:
+            merged.pop(key, None)
+        elif key not in loaded or ours[key] != loaded[key]:
+            merged[key] = ours[key]
+    return json.dumps(merged, default=str)
 
 
 def _line_digest(line: str) -> str:
@@ -310,11 +341,13 @@ class SessionStore:
                 # ``_row_json`` keeps a store-invented "now" timestamp out of
                 # the file, so re-appending a loaded id-less row (e.g. a
                 # migration between stores) does not fabricate a creation time.
-                f.write(_row_json(record) + "\n")
+                row = _row_json(record)
+                f.write(row + "\n")
                 f.flush()
                 os.fsync(f.fileno())
             if created:
                 _fsync_directory(self.sessions_dir)
+            _remember_stored(record, row)
         return self.path
 
     def archive_paths(self) -> list[Path]:
@@ -404,7 +437,10 @@ class SessionStore:
         instance, where the reentrancy counter races and both could
         otherwise write the same temp.
 
-        ``records`` takes precedence for any session_id present in both.
+        ``records`` takes precedence for any session_id present in both, field
+        by field: if the row changed on disk after a record was loaded (or
+        appended) by this class, only the fields the caller changed since then
+        are written over it.
 
         **File order is preserved.** An updated record is written at the
         position of the next on-disk occurrence of its session_id. Excess
@@ -467,7 +503,7 @@ class SessionStore:
                                 # and its derived id; emit it only once.
                                 continue
                             emitted_indices.add(index)
-                            out_lines.append(_row_json(records[index]) + "\n")
+                            out_lines.append(_rewrite_row(records[index], rec, line) + "\n")
                         # Excess on-disk copies of an upserted id are superseded.
 
             for index, record in enumerate(records):
@@ -499,6 +535,9 @@ class SessionStore:
             # A rename has now landed, so retire its alias: the old derived id is
             # free again and a later row that derives it is a different session.
             for record in records:
+                # The caller's view, not the merged row: fields it still has
+                # not changed must keep losing to the file.
+                _remember_stored(record, _row_json(record))
                 if record._store_invented.get("session_id") not in (None, record.session_id):
                     del record._store_invented["session_id"]
                     record._store_invented.pop(_DERIVED_ID_FIELD, None)
