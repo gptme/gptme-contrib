@@ -21,7 +21,7 @@ plain background command that wakes the session when it exits. Lines are prefixe
   PUSH / STATE                head commit moved; PR merged or closed (stream ends)
   ERROR                       the watch itself failed and stopped (exit 1)
 Your own and codecov's comments are ignored, and so are pushes of commits you
-authored (see --include-self, --ignore): each line wakes the watching session,
+committed (see --include-self, --ignore): each line wakes the watching session,
 and those only echo what it just did. The startup WATCH line goes to stderr
 when streaming, for the same reason (--status prints it to stdout).
 Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
@@ -177,16 +177,19 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
     # names, so two workflows with a `test` job would collide; key by check suite
     # (one per workflow run) plus name. The endpoint returns the latest run per
     # name, so a re-run replaces its earlier attempt under the same key.
+    ids: dict[str, object] = {}  # key -> check-run/status id, to spot re-runs
     checks: dict[str, tuple[str, str, bool]] = {}
     for c in gh.get_all(f"repos/{repo}/commits/{sha}/check-runs", key="check_runs"):
         done = c["status"] == "completed"
         suite = (c.get("check_suite") or {}).get("id", "")
+        ids[f"run/{suite}/{c['name']}"] = c["id"]
         checks[f"run/{suite}/{c['name']}"] = (
             c["name"],
             (c["conclusion"] or c["status"]) if done else c["status"],
             done,
         )
     for s in gh.get(f"repos/{repo}/commits/{sha}/status")["statuses"]:
+        ids[f"status/{s['context']}"] = s.get("id")
         checks[f"status/{s['context']}"] = (
             s["context"],
             s["state"],
@@ -194,7 +197,13 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
         )
 
     state = "merged" if pr.get("merged") else pr["state"]
-    return {"state": state, "sha": sha[:7], "items": items, "checks": checks}
+    return {
+        "state": state,
+        "sha": sha[:7],
+        "items": items,
+        "checks": checks,
+        "check_ids": ids,
+    }
 
 
 def ci_summary(s: dict) -> str:
@@ -205,6 +214,10 @@ def ci_summary(s: dict) -> str:
         out += f"; running: {', '.join(pending)}"
     out += f"; not ok: {', '.join(bad)}" if bad else ("; all ok" if not pending else "")
     return out
+
+
+def has_failure(s: dict) -> bool:
+    return any(d and c not in OK for _, c, d in s["checks"].values())
 
 
 def all_done(s: dict) -> bool:
@@ -224,9 +237,15 @@ def events(old: dict, new: dict) -> list[str]:
                 f"{it['kind']} {verb} by {it['login']}{where}: {it['text']}  {it['url']}"
             )
     same_head = new["sha"] == old["sha"]
+    old_ids, new_ids = old.get("check_ids", {}), new.get("check_ids", {})
+    # A re-run gets a new id even when it finished between two polls.
+    reran = same_head and any(
+        k in old_ids and old_ids[k] != v for k, v in new_ids.items()
+    )
     for key, (name, concl, done) in new["checks"].items():
         was = old["checks"].get(key) if same_head else None
-        if done and concl not in OK and (was is None or not was[2]):
+        fresh = was is None or not was[2] or old_ids.get(key) != new_ids.get(key)
+        if done and concl not in OK and fresh:
             out.append(f"CI-FAIL {name}={concl} on {new['sha']}")
     # CI-DONE only once the same set of checks is complete on two polls in a row:
     # producers register late (a second workflow, a workflow_run follow-up, a
@@ -235,7 +254,7 @@ def events(old: dict, new: dict) -> list[str]:
     same_checks = same_head and set(new["checks"]) == set(old["checks"])
     # Re-arm when the check set changes or any check is running again (a re-run of a
     # failed job keeps its key, so the set alone would not notice).
-    rearm = not same_checks or not all_done(new)
+    rearm = not same_checks or not all_done(new) or reran
     new["ci_reported"] = False if rearm else old.get("ci_reported", False)
     if same_checks and all_done(new) and all_done(old) and not new["ci_reported"]:
         out.append(f"CI-DONE {ci_summary(new)}")
@@ -246,14 +265,16 @@ def events(old: dict, new: dict) -> list[str]:
 
 
 def pushed_by(gh: GitHub, repo: str, sha: str) -> str | None:
-    """Login of the head commit's author (GitHub has no pusher on a PR).
+    """Login of the head commit's committer (GitHub has no pusher on a PR).
 
     Fails open: unknown means the PUSH is reported."""
     try:
         commit = gh.get(f"repos/{repo}/commits/{sha}")
     except Exception:
         return None
-    return (commit.get("author") or {}).get("login")
+    # Committer, not author: a rebase by someone else (GitHub's "Update branch",
+    # a maintainer's force-push) keeps the author but changes the committer.
+    return (commit.get("committer") or {}).get("login")
 
 
 def main() -> int:
@@ -340,7 +361,8 @@ def main() -> int:
         state[(repo, num)] = cur
         print(
             f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; {len(cur['items'])} comments/reviews so far",
-            file=sys.stdout if a.status else sys.stderr,
+            # Quiet unless --status, or CI already failed: that must wake the watcher.
+            file=sys.stdout if a.status or has_failure(cur) else sys.stderr,
             flush=True,
         )
         if a.status:
