@@ -924,6 +924,13 @@ class VoiceServer:
         # Set by gptme-server when it runs this process as its voice sidecar:
         # /voice then requires the secret and accepts ?conversation_id=.
         self.browser_secret = _get_config_env("GPTME_VOICE_BROWSER_SECRET") or ""
+        # Gateway mode (gptme-cloud's shared voice gateway): /voice takes a
+        # single-use ?ticket= and redeems it here for the call's instance URL,
+        # token and conversation. See gateway.py.
+        self.gateway_redeem_url = (
+            _get_config_env("GPTME_VOICE_GATEWAY_REDEEM_URL") or ""
+        )
+        self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
         self.state_dir = Path(
             _get_config_env("GPTME_VOICE_STATE_DIR") or _DEFAULT_STATE_DIR
         )
