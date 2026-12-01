@@ -147,3 +147,54 @@ def test_complete_multiline_blob_is_fully_redacted() -> None:
     assert SECRET not in out
     assert "service_account" not in out
     assert "Bob" in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # PHP/Ruby formatters (Pint, php-cs-fixer, RuboCop) wrap long entries
+        # with the value on the line after ``=>``. Before the separator spanned
+        # newlines these leaked in full, while the JSON form
+        # ``"password":\n  "value"`` was already redacted.
+        "'password' =>\n    '" + SECRET + "',",
+        '"api_key" =>\r\n    "' + SECRET + '",',
+        ":access_token =>\n  '" + SECRET + "'",
+        "'db_password'\n    => '" + SECRET + "',",  # arrow-leading wrap
+        "'password' =>\n\n    '" + SECRET + "'",  # blank line in between
+        "$config = [\n    'secret_key' =>\n        '" + SECRET + "',\n];",
+    ],
+)
+def test_wrapped_hash_rocket_secret_is_redacted(text: str) -> None:
+    result = _result(text)
+    assert SECRET not in result.redacted
+    assert "[REDACTED:secret_assignment]" in result.redacted
+    assert result.blocked
+    findings = [f for f in result.findings if f.category == "secret_assignment"]
+    assert findings and all(f.severity == Severity.CRITICAL for f in findings)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A wrapped non-literal value is still not statically a secret.
+        "'token' =>\n    $request->bearerToken(),",
+        "'password' =>\n    Hash::make($input),",
+        ":password =>\n  params[:password]",
+        # Wrapped arrow functions stay quiet: the key is not a literal.
+        "items.map(token =>\n  token.trim())",
+        "const f = token =>\n  'Bearer ' + token",
+        "foreach ($tokens as $key =>\n    $token) {}",
+    ],
+)
+def test_wrapped_non_literal_or_arrow_does_not_fire(text: str) -> None:
+    result = _result(text)
+    assert "[REDACTED:secret_assignment]" not in result.redacted
+    assert not result.blocked, [(f.category, f.severity.name) for f in result.findings]
+
+
+def test_wrapped_entry_keeps_following_entry_readable() -> None:
+    out = _redacted(
+        "[\n    'password' =>\n        '" + SECRET + "',\n    'name' => 'Bob',\n]"
+    )
+    assert SECRET not in out
+    assert "'name' => 'Bob'" in out

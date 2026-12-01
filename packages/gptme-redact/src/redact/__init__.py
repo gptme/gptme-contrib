@@ -712,7 +712,12 @@ _PATTERNS: list[Pattern] = [
             r"|:(?!keys?\b)"
             r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
             r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b)"
-            r"[ \t]*=>[ \t]*"
+            # Like the JSON ``"key":`` separator, ``=>`` may be wrapped onto
+            # its own line or have the value wrapped below it: PHP and Ruby
+            # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
+            # ``'password' =>\n    'value'``. Safe because both the key and
+            # the value must still be literals.
+            r"[ \t\r\n]*=>[ \t\r\n]*"
             r"(?P<quote>['\"])(?P<value>"
             r"(?:(?:\\[\s\S]|(?!(?P=quote))[^\\])+(?=(?P=quote))"
             r"|(?:\\[^\r\n]|\\(?=[\r\n]|\Z)|(?!(?P=quote))[^\\\r\n])+)"
