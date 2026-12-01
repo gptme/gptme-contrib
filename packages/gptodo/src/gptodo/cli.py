@@ -124,6 +124,9 @@ from gptodo.utils import (
     count_subtasks,
     skipped_subtask_items,
     find_repo_root,
+    get_task_stores,
+    load_store_tasks,
+    task_store_key,
     get_blocking_reasons,
     # Cache
     get_cache_path,
@@ -748,11 +751,16 @@ def explain_readiness(task_id: str) -> None:
 def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, exclude_pool):
     """List all tasks in a table format."""
     console = Console()
-    repo_root = find_repo_root(Path.cwd())
-    tasks_dir = repo_root / "tasks"
-
-    # Load all tasks
-    all_tasks = load_tasks(tasks_dir)
+    try:
+        stores = get_task_stores()
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    if stores:
+        # GPTODO_TASKS_PATH: read every named store as one overlay
+        all_tasks = load_store_tasks(stores)
+    else:
+        repo_root = find_repo_root(Path.cwd())
+        all_tasks = load_tasks(repo_root / "tasks")
     if not all_tasks:
         if output_json:
             print("No tasks found", file=sys.stderr)
@@ -766,9 +774,17 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
 
     # Create stable enumerated ID mapping based on creation date for ALL tasks
     tasks_by_date = sorted(all_tasks, key=lambda t: t.created)
-    name_to_enum_id = {task.name: i for i, task in enumerate(tasks_by_date, 1)}
+    # Key by store:id so equal ids in different stores do not collide; in the
+    # single-store case the key is the plain id.
+    name_to_enum_id = {task_store_key(task): i for i, task in enumerate(tasks_by_date, 1)}
     # Keep a mapping of all task names for dependency resolution
-    all_tasks_dict = {task.name: task for task in all_tasks}
+    all_tasks_dict = {task_store_key(task): task for task in all_tasks}
+
+    def resolve_dep(task, dep: str) -> str:
+        """Plain ids resolve within the task's own store first."""
+        if task.store and f"{task.store}:{dep}" in all_tasks_dict:
+            return f"{task.store}:{dep}"
+        return dep
 
     # Filter tasks if active-only flag is set
     tasks = all_tasks
@@ -866,21 +882,23 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
     display_rows = []
     for task in tasks:
         # Get stable enumerated ID for task
-        enum_id = name_to_enum_id[task.name]
+        enum_id = name_to_enum_id[task_store_key(task)]
+        display_name = task_store_key(task)
 
         # Calculate completion info
         if task.subtasks.total > 0:
             completion_pct = (task.subtasks.completed / task.subtasks.total) * 100
             completion_str = f"{completion_pct:>3.0f}%"
-            name_with_count = f"{task.name} {task.subtasks}"
+            name_with_count = f"{display_name} {task.subtasks}"
         else:
             completion_str = "  -"
-            name_with_count = task.name
+            name_with_count = display_name
 
         # Format dependencies with enumerated IDs or task info
         if task.requires:
             dep_ids = []
             for dep in task.requires:
+                dep = resolve_dep(task, dep)
                 if dep in all_tasks_dict:
                     dep_task = all_tasks_dict[dep]
                     # If dependency is in filtered list, show its ID
@@ -937,12 +955,15 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
 
     # Print legend for tasks with dependencies
     if has_deps:
-        tasks_with_deps = [(task, name_to_enum_id[task.name]) for task in tasks if task.requires]
+        tasks_with_deps = [
+            (task, name_to_enum_id[task_store_key(task)]) for task in tasks if task.requires
+        ]
         if tasks_with_deps:
             console.print("\nDependencies:")
             for task, enum_id in tasks_with_deps:
                 dep_strs = []
                 for dep in task.requires:
+                    dep = resolve_dep(task, dep)
                     if dep in all_tasks_dict:
                         dep_task = all_tasks_dict[dep]
                         # If dependency is in filtered list, show its ID
@@ -955,7 +976,7 @@ def list_(sort, active_only, context, output_json, output_jsonl, pool_filter, ex
                     else:
                         dep_strs.append(f"{dep} (missing)")
                 dep_str = ", ".join(dep_strs)
-                console.print(f"  {task.name} ({enum_id}) -> {dep_str}")
+                console.print(f"  {task_store_key(task)} ({enum_id}) -> {dep_str}")
 
     # Print summary
     state_counts: Dict[str, int] = {}

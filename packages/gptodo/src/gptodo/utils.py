@@ -598,6 +598,9 @@ class TaskInfo:
     pool: str | None = (
         None  # Work pool: "frontier" for frontier-tier-only; None/"general" for general
     )
+    # Named task store this task was read from (GPTODO_TASKS_PATH overlay).
+    # None in the single-store case, which keeps its output unchanged.
+    store: str | None = None
 
     @property
     def id(self) -> str:
@@ -1626,6 +1629,68 @@ def _meta_str(val: Any) -> Optional[str]:
     return val if isinstance(val, str) else str(val)
 
 
+TASKS_PATH_ENV = "GPTODO_TASKS_PATH"
+
+
+def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
+    """Parse ``name1=dir1:name2=dir2`` (``os.pathsep``-separated) into named stores.
+
+    Raises ValueError on a malformed entry or a duplicate store name.
+    """
+    import os
+
+    stores: List[Tuple[str, Path]] = []
+    seen: set[str] = set()
+    for entry in value.split(os.pathsep):
+        entry = entry.strip()
+        if not entry:
+            continue
+        name, sep, directory = entry.partition("=")
+        name, directory = name.strip(), directory.strip()
+        if not sep or not name or not directory:
+            raise ValueError(f"{TASKS_PATH_ENV} entry {entry!r} must be NAME=DIR")
+        if ":" in name:
+            raise ValueError(f"{TASKS_PATH_ENV} store name {name!r} must not contain ':'")
+        if name in seen:
+            raise ValueError(f"{TASKS_PATH_ENV} store name {name!r} is listed twice")
+        seen.add(name)
+        stores.append((name, Path(directory).expanduser()))
+    return stores
+
+
+def get_task_stores() -> List[Tuple[str, Path]] | None:
+    """Named task stores from ``GPTODO_TASKS_PATH``, or None for the single-store case.
+
+    ``GPTODO_TASKS_DIR`` (also set by ``--tasks-dir``) keeps meaning "just this
+    one store" and takes precedence.
+    """
+    import os
+
+    if os.environ.get("GPTODO_TASKS_DIR"):
+        return None
+    value = os.environ.get(TASKS_PATH_ENV, "")
+    stores = parse_tasks_path(value)
+    return stores or None
+
+
+def load_store_tasks(stores: List[Tuple[str, Path]]) -> List[TaskInfo]:
+    """Read every store and tag each task with the store it came from.
+
+    Read-only overlay: tasks are not copied or moved between stores.
+    """
+    tasks: List[TaskInfo] = []
+    for name, directory in stores:
+        for task in load_tasks(directory):
+            task.store = name
+            tasks.append(task)
+    return tasks
+
+
+def task_store_key(task: TaskInfo) -> str:
+    """Address a task as ``store:id`` when it came from a named store."""
+    return f"{task.store}:{task.name}" if task.store else task.name
+
+
 def task_to_dict(task: TaskInfo) -> Dict[str, Any]:
     """Serialize TaskInfo to a JSON-compatible dictionary.
 
@@ -1658,9 +1723,10 @@ def task_to_dict(task: TaskInfo) -> Dict[str, Any]:
     - upstream_coordination_id: machine claim key for upstream coordination
     - erik_gate_class: credential | spend | access | public | physical | irreversible
     - workaround_surface: what to do while waiting
+    - store: owning store name (only present when GPTODO_TASKS_PATH is in use)
     """
     md = task.metadata
-    return {
+    result: Dict[str, Any] = {
         "id": task.id,
         "name": task.name,
         "state": task.state,
@@ -1716,6 +1782,9 @@ def task_to_dict(task: TaskInfo) -> Dict[str, Any]:
         "coordination_mode": task.coordination_mode,
         "pool": task_pool(task),
     }
+    if task.store is not None:
+        result["store"] = task.store
+    return result
 
 
 class _LazyArchiveTasks(Dict[str, TaskInfo]):
