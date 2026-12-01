@@ -3167,7 +3167,7 @@ class TestIsErikAgentMessage:
         assert is_erik_agent_message("subject=sender=erik") is False
         assert is_erik_agent_message("") is False
 
-    def test_erbot_carries_the_same_authority(self) -> None:
+    def test_erbot_gets_the_same_priority(self) -> None:
         from gptme_runloops.pm_dispatch import (
             is_erik_agent_message,
             is_principal_sender,

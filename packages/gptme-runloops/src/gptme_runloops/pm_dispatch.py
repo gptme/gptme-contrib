@@ -164,14 +164,21 @@ def is_direct_mention(detail: str) -> bool:
     return False
 
 
-# Agent-msg senders that carry Erik's authority: ``erik`` himself and ``erbot``
+# Agent-msg senders whose mail gets Erik's priority: ``erik`` and ``erbot``
 # (his interactive agent sessions, which send under their own name so that
-# replies do not page him). Call the predicates below; do not copy this list.
+# replies do not page him; some still send as ``erik``). Priority only: this
+# grants no authority. Mail is unsigned, and an erbot message is never Erik's
+# approval. Call the predicates below; do not copy this list.
 PRINCIPAL_SENDERS = ("erik", "erbot")
 
 
 def is_principal_sender(sender: str) -> bool:
-    """Return True when *sender* carries Erik's authority."""
+    """Return True when mail from *sender* gets Erik's priority.
+
+    Scheduling only. ``erbot`` is Erik's agent and does not carry Erik's
+    authority: never treat its mail as Erik's approval of anything Erik must
+    decide. Its merge decisions are its own GitHub actions, verifiable on the PR.
+    """
     return sender.strip().lower() in PRINCIPAL_SENDERS
 
 
