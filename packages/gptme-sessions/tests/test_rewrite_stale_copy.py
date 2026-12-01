@@ -73,3 +73,18 @@ def test_appended_object_does_not_undo_a_later_update(tmp_path):
 
     row = _by_id(store)["a"]
     assert (row.model, row.trajectory_grade) == ("m2", 0.7)
+
+
+def test_different_keys_of_a_dict_field_both_survive(tmp_path):
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(session_id="a", grades={"productivity": 0.5}))
+    stale = store.load_all()
+    other = store.load_all()
+    other[0].grades["alignment"] = 0.9
+    store.rewrite(other)
+    stale[0].grades["harm"] = 0.1
+    del stale[0].grades["productivity"]
+
+    store.rewrite(stale)
+
+    assert _by_id(store)["a"].grades == {"alignment": 0.9, "harm": 0.1}
