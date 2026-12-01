@@ -303,10 +303,27 @@ def test_rate_limit_block_file_unknown_reset(tmp_path) -> None:
     path, msg = write_rate_limit_block_file(
         tmp_path / "quota", "seven_day", "0", "", now=now
     )
-    assert path.name == "claude-code-rate-limited-until.txt"
+    # An empty suffix resolves to the container slot, never the unscoped name.
+    assert path.name == "claude-code-bob-rate-limited-until.txt"
     assert "blocked 6h" in msg
     until = datetime.fromisoformat(path.read_text().strip())
     assert (until - now).total_seconds() == 6 * 3600
+
+
+def test_rate_limit_block_file_empty_suffix_uses_configured_slot(
+    tmp_path, monkeypatch
+) -> None:
+    """A regular credentials file (no symlink suffix) still writes a scoped block.
+
+    2026-11-30: the unscoped name was read as fleet-global and blocked every
+    Claude overflow profile.
+    """
+    monkeypatch.setenv("BOB_SINGLE_SLOT_NAME", "alice")
+    path, _ = write_rate_limit_block_file(tmp_path / "quota", "seven_day", "0", "")
+    assert path.name == "claude-code-alice-rate-limited-until.txt"
+    monkeypatch.delenv("BOB_SINGLE_SLOT_NAME", raising=False)
+    path, _ = write_rate_limit_block_file(tmp_path / "quota", "seven_day", "0", "")
+    assert path.name == "claude-code-bob-rate-limited-until.txt"
 
 
 # --- RunItem parsing ---
@@ -1297,7 +1314,7 @@ def test_cc_rate_limit_confirmed_rejection_blocks(tmp_path) -> None:
     )
     plan = _fake_plan(tmp_path, sid)
     assert _handle_cc_rate_limit(plan, config) is True
-    block = config.resolved_backend_quota_dir / "claude-code-rate-limited-until.txt"
+    block = config.resolved_backend_quota_dir / "claude-code-bob-rate-limited-until.txt"
     assert block.is_file()
     assert not log.exists()  # log + ref removed, like the bash
     assert not (Path("/tmp") / f"cc-session-log-ref-{sid}.txt").exists()
@@ -1485,7 +1502,7 @@ def test_run_work_file_rate_limit_breaks_remaining_items(tmp_path) -> None:
     assert rc == 1
     # Only ONE runner call — the second item was skipped after the rejection
     assert len(run_cmd.find("/fake/run.sh")) == 1
-    block = config.resolved_backend_quota_dir / "claude-code-rate-limited-until.txt"
+    block = config.resolved_backend_quota_dir / "claude-code-bob-rate-limited-until.txt"
     assert block.is_file()
 
 
