@@ -109,3 +109,49 @@ class TestSessionRecordField:
         record = SessionRecord(session_id="x", lesson_events=events)
         restored = SessionRecord.from_dict(record.to_dict())
         assert restored.lesson_events == events
+
+
+def _write_receipts(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_gptme_lesson_events_from_item_receipts(tmp_path: Path) -> None:
+    from gptme_sessions.lesson_events import load_gptme_lesson_events
+
+    logdir = tmp_path / "gptme-logs-abc" / "run-x"
+    other = tmp_path / "gptme-logs-abc" / "run-x-sibling"
+    item = {"item_id": "/l/workflow/foo.md", "text": "secret prompt text"}
+    _write_receipts(
+        tmp_path / "lesson-items.jsonl",
+        [
+            {"session_id": str(other), "event_id": "o", "items": [item]},
+            {"session_id": str(logdir), "event_id": "e1", "items": [item]},
+            {"session_id": str(logdir), "event_id": "e2", "items": []},
+        ],
+    )
+    events = load_gptme_lesson_events(logdir, receipts_dir=str(tmp_path))
+    assert events == [
+        {
+            "lesson_file": "/l/workflow/foo.md",
+            "lesson_name": "foo",
+            "match_type": "keyword",
+            "injection_point": "STEP_PRE",
+            "sequence_order": 1,
+            "event_id": "e1",
+        }
+    ]
+    assert "secret" not in json.dumps(events)
+
+
+def test_gptme_lesson_events_tail_and_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gptme_sessions.lesson_events import load_gptme_lesson_events
+
+    logdir = tmp_path / "run"
+    row = {"session_id": str(logdir), "event_id": "e", "items": [{"item_id": "/a.md"}]}
+    _write_receipts(tmp_path / "lesson-items.jsonl", [row, {"pad": "x" * 500}])
+    assert load_gptme_lesson_events(logdir, receipts_dir=str(tmp_path), tail_bytes=100) == []
+    assert len(load_gptme_lesson_events(logdir, receipts_dir=str(tmp_path))) == 1
+    monkeypatch.delenv("GPTME_LESSONS_ITEM_RECEIPTS_DIR", raising=False)
+    assert load_gptme_lesson_events(logdir) == []

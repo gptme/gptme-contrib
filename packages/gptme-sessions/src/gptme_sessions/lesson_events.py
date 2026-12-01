@@ -91,3 +91,65 @@ def load_lesson_events(
         )
         events = events[:max_events]
     return events
+
+
+#: gptme appends per-item receipts to one shared store (opt-in via
+#: ``GPTME_LESSONS_ITEM_RECEIPTS_DIR``). Receipts carry the rendered prompt, so the
+#: store grows large; a just-finished session's receipts sit at its tail.
+#: Measured on Bob's store (2026-12-01): one session spans at most 2.3 MB.
+GPTME_RECEIPTS_TAIL_BYTES = 8 * 2**20
+
+
+def load_gptme_lesson_events(
+    logdir: Path,
+    *,
+    receipts_dir: str | None = None,
+    tail_bytes: int = GPTME_RECEIPTS_TAIL_BYTES,
+    max_events: int = MAX_LESSON_EVENTS,
+) -> list[dict[str, Any]]:
+    """Load lessons gptme injected into the session whose log dir is ``logdir``.
+
+    Reads only the tail of ``$GPTME_LESSONS_ITEM_RECEIPTS_DIR/lesson-items.jsonl``
+    and maps each item to the Claude Code event shape. Returns ``[]`` when item
+    receipts are not enabled, the store is missing, or the session has none.
+    """
+    directory = receipts_dir or os.environ.get("GPTME_LESSONS_ITEM_RECEIPTS_DIR") or ""
+    if not directory:
+        return []
+    path = Path(directory) / "lesson-items.jsonl"
+    session_id = str(logdir)
+    needle = json.dumps(session_id).encode("utf-8")
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            start = max(0, fh.tell() - tail_bytes)
+            fh.seek(start)
+            if start:
+                fh.readline()  # drop the partial first line
+            lines = [line for line in fh if needle in line]
+    except OSError:
+        return []
+
+    events: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            receipt = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(receipt, dict) or receipt.get("session_id") != session_id:
+            continue
+        items = receipt.get("items")
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict) or not item.get("item_id"):
+                continue
+            events.append(
+                {
+                    "lesson_file": item["item_id"],
+                    "lesson_name": Path(str(item["item_id"])).stem,
+                    "match_type": "keyword",
+                    "injection_point": "STEP_PRE",
+                    "sequence_order": len(events) + 1,
+                    "event_id": receipt.get("event_id"),
+                }
+            )
+    return events[:max_events]

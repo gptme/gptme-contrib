@@ -39,7 +39,7 @@ from .deliverables import (
 )
 from .discovery import extract_project, extract_session_name
 from .failure_capture import capture_session_failure
-from .lesson_events import load_lesson_events
+from .lesson_events import load_gptme_lesson_events, load_lesson_events
 from .record import (
     KNOWN_REASONING_EFFORTS,
     REASONING_PROFILES,
@@ -1382,6 +1382,9 @@ def post_session(
     # session. Defaults to $CC_SESSION_ID so callers inside the session's
     # process tree get this for free.
     lesson_events = load_lesson_events(harness_session_id)
+    if not lesson_events and harness == "gptme" and trajectory_path is not None:
+        # gptme receipts each injection under its log dir, the trajectory's parent.
+        lesson_events = load_gptme_lesson_events(trajectory_path.parent)
     if lesson_events:
         record_kwargs["lesson_events"] = lesson_events
 
