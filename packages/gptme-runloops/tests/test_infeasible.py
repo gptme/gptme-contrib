@@ -49,12 +49,26 @@ def test_no_need_is_never_infeasible():
 def test_dedup_key_is_timezone_independent():
     shifted = RESET.astimezone(timezone(timedelta(hours=2)))
     assert dedup_key("alice", RESET) == dedup_key("alice", shifted)
-    assert dedup_key("alice", RESET) == "alice.2bd806c9.20261208T1558Z"
+    assert dedup_key("alice", RESET) == "alice.2bd806c9.20261208T15Z"
+
+
+def test_dedup_key_tolerates_reset_instant_jitter():
+    """The scraped reset instant drifts by up to a minute between reads.
+
+    2026-12-01: reads gave 15:59:59.839Z and 15:58:59.662Z, minute-precision
+    keys differed, and the same account-week was mailed twice seven minutes
+    apart. Hour precision keeps one account-week on one key.
+    """
+    a = datetime(2026, 12, 1, 15, 59, 59, 839426, tzinfo=timezone.utc)
+    b = datetime(2026, 12, 1, 15, 58, 59, 662295, tzinfo=timezone.utc)
+    assert dedup_key("alice", a) == dedup_key("alice", b)
+    # Different weeks still differ.
+    assert dedup_key("alice", a) != dedup_key("alice", RESET)
 
 
 def test_dedup_key_sanitizes_account_names():
     assert dedup_key("claude/alice bob", RESET) == (
-        "claude-alice-bob.281b1191.20261208T1558Z"
+        "claude-alice-bob.281b1191.20261208T15Z"
     )
 
 

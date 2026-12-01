@@ -79,8 +79,14 @@ def dedup_key(account: str, reset_at: datetime) -> str:
     if reset.tzinfo is None:
         reset = reset.replace(tzinfo=timezone.utc)
     reset = reset.astimezone(timezone.utc)
+    # The reset instant is scraped from the provider's usage view and drifts by
+    # up to a minute between reads (2026-12-01: 15:59:59.839Z then
+    # 15:58:59.662Z), so minute precision re-mailed the same account-week seven
+    # minutes later. Floor to the hour: weekly resets are hours apart, so one
+    # account-week still maps to exactly one key.
+    reset = reset.replace(minute=0, second=0, microsecond=0)
     digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
-    return f"{_UNSAFE.sub('-', account)}.{digest}.{reset.strftime('%Y%m%dT%H%M')}Z"
+    return f"{_UNSAFE.sub('-', account)}.{digest}.{reset.strftime('%Y%m%dT%H')}Z"
 
 
 def marker_path(state_dir: Path, account: str, reset_at: datetime) -> Path:
