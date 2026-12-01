@@ -177,7 +177,9 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
     # names, so two workflows with a `test` job would collide; key by check suite
     # (one per workflow run) plus name. The endpoint returns the latest run per
     # name, so a re-run replaces its earlier attempt under the same key.
-    ids: dict[str, object] = {}  # key -> check-run/status id, to spot re-runs
+    # key -> check-run id, to spot re-runs. Not statuses: every re-post of a
+    # status (e.g. codecov on each upload) gets a new id without being a re-run.
+    ids: dict[str, object] = {}
     checks: dict[str, tuple[str, str, bool]] = {}
     for c in gh.get_all(f"repos/{repo}/commits/{sha}/check-runs", key="check_runs"):
         done = c["status"] == "completed"
@@ -189,7 +191,6 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
             done,
         )
     for s in gh.get(f"repos/{repo}/commits/{sha}/status")["statuses"]:
-        ids[f"status/{s['context']}"] = s.get("id")
         checks[f"status/{s['context']}"] = (
             s["context"],
             s["state"],
@@ -369,6 +370,9 @@ def main() -> int:
             for it in cur["items"].values():
                 print(f"  {it['kind']} by {it['login']}: {it['text']}")
     if a.status:
+        return 0
+    # --once wakes its caller by exiting; a failure already on stdout is that wake.
+    if a.once and any(has_failure(s) for s in state.values()):
         return 0
 
     tag = len(refs) > 1
