@@ -931,6 +931,8 @@ class VoiceServer:
             _get_config_env("GPTME_VOICE_GATEWAY_REDEEM_URL") or ""
         )
         self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
+        # Where each reply's provider usage is reported for billing.
+        self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
         self.state_dir = Path(
             _get_config_env("GPTME_VOICE_STATE_DIR") or _DEFAULT_STATE_DIR
         )

@@ -135,7 +135,10 @@ def test_gateway_call_binds_only_to_the_redeemed_ticket(
     ended: list[str] = []
     beats: list[gw.GatewayCall] = []
 
-    async def _redeem(url: str, token: str, ticket: str) -> gw.GatewayCall:
+    async def _redeem(
+        url: str, token: str, ticket: str, *, require_call_id: bool
+    ) -> gw.GatewayCall:
+        assert require_call_id is False  # no usage URL configured
         redeemed.append(ticket)
         return _CALL
 
@@ -208,7 +211,7 @@ def test_gateway_refuses_calls_it_cannot_redeem(
     server = _gateway_server(monkeypatch, tmp_path)
     server.gateway_token = token
 
-    async def _redeem(*_a) -> gw.GatewayCall:
+    async def _redeem(*_a, **_k) -> gw.GatewayCall:
         raise gw.TicketRejected("used")
 
     monkeypatch.setattr(gw, "redeem_ticket", _redeem)
@@ -223,7 +226,7 @@ def test_gateway_ends_the_call_when_the_conversation_cannot_be_loaded(
 ) -> None:
     server = _gateway_server(monkeypatch, tmp_path)
 
-    async def _redeem(*_a) -> gw.GatewayCall:
+    async def _redeem(*_a, **_k) -> gw.GatewayCall:
         return _CALL
 
     async def _fetch(*_a, **_k):
@@ -243,3 +246,227 @@ def test_gateway_ends_the_call_when_the_conversation_cannot_be_loaded(
     websocket = _ClosingSocket({"ticket": "t1"})
     asyncio.run(server.handle_browser_websocket(websocket))
     assert websocket.close_code == 1011
+
+
+_USAGE_CALL = gw.GatewayCall(
+    server_url="https://inst-1.gptme.ai",
+    token="inst-tok",
+    conversation_id="conv-1",
+    call_id="call-1",
+)
+_GA_USAGE = {
+    "total_tokens": 160,
+    "input_tokens": 100,
+    "output_tokens": 60,
+    "input_token_details": {"text_tokens": 30, "audio_tokens": 70, "cached_tokens": 20},
+    "output_token_details": {"text_tokens": 10, "audio_tokens": 50},
+}
+
+
+def test_redeem_requires_a_call_id_when_usage_is_reported() -> None:
+    body = {"instanceUrl": "https://i", "instanceToken": "x", "conversationId": "c"}
+
+    async def _run(data: dict, require: bool) -> gw.GatewayCall:
+        async with _client(lambda _r: httpx.Response(200, json=data)) as c:
+            return await gw.redeem_ticket(
+                "http://fo/redeem", "svc", "t1", require_call_id=require, client=c
+            )
+
+    with pytest.raises(gw.TicketRejected):
+        asyncio.run(_run(body, True))
+    assert asyncio.run(_run({**body, "callId": "call-9"}, True)).call_id == "call-9"
+    assert asyncio.run(_run(body, False)).call_id is None
+
+
+def test_usage_counts_splits_audio_and_text_and_tolerates_totals_only() -> None:
+    assert gw.usage_counts(_GA_USAGE) == {
+        "input_tokens": 100,
+        "output_tokens": 60,
+        "input_text_tokens": 30,
+        "input_audio_tokens": 70,
+        "input_cached_tokens": 20,
+        "output_text_tokens": 10,
+        "output_audio_tokens": 50,
+    }
+    totals = gw.usage_counts(
+        {"input_tokens": 5, "output_tokens": True, "input_token_details": "x"}
+    )
+    assert totals["input_tokens"] == 5
+    assert all(v == 0 for k, v in totals.items() if k != "input_tokens")
+
+
+def _run_reporter(
+    statuses: list, responses: list[dict]
+) -> tuple[list[dict], list[httpx.Request], list[str]]:
+    """Feed *responses* through a reporter whose endpoint answers *statuses*."""
+    replies = iter(statuses)
+    seen: list[httpx.Request] = []
+    ended: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        status, body = reply if isinstance(reply, tuple) else (reply, None)
+        return httpx.Response(status, json=body)
+
+    async def _on_end(reason: str) -> None:
+        ended.append(reason)
+
+    async def _run() -> None:
+        async with _client(handler) as c:
+            reporter = gw.UsageReporter(
+                "http://fo/usage",
+                "svc",
+                _USAGE_CALL,
+                provider="openai",
+                model="gpt-realtime-2",
+                on_end=_on_end,
+                client=c,
+                retry_delay=0,
+            )
+            for response in responses:
+                reporter.report(response)
+            await reporter.aclose()
+
+    asyncio.run(_run())
+    return [json.loads(r.content) for r in seen], seen, ended
+
+
+def test_usage_reporter_posts_each_reply_in_order_with_the_service_token() -> None:
+    payloads, seen, ended = _run_reporter(
+        [200, (200, {"continue": True})],
+        [
+            {"id": "resp_1", "status": "completed", "usage": _GA_USAGE},
+            {"id": "resp_2", "status": "cancelled", "usage": {"input_tokens": 3}},
+            {"id": "resp_3"},  # no usage: nothing to bill
+        ],
+    )
+    assert [p["responseId"] for p in payloads] == ["resp_1", "resp_2"]
+    assert payloads[0] == {
+        "callId": "call-1",
+        "conversationId": "conv-1",
+        "provider": "openai",
+        "model": "gpt-realtime-2",
+        "responseId": "resp_1",
+        "status": "completed",
+        "usage": gw.usage_counts(_GA_USAGE),
+    }
+    assert all(r.headers["authorization"] == "Bearer svc" for r in seen)
+    assert "inst-tok" not in json.dumps(payloads)
+    assert ended == []
+
+
+@pytest.mark.parametrize("stop", [402, (200, {"continue": False})])
+def test_usage_reporter_ends_the_call_once_when_billing_says_stop(stop) -> None:
+    payloads, _seen, ended = _run_reporter(
+        [stop, 402],
+        [{"id": f"r{i}", "usage": {"output_tokens": 1}} for i in range(2)],
+    )
+    # The reply already given is still reported; the call ends once.
+    assert len(payloads) == 2
+    assert ended == [gw.REASON_CREDITS]
+
+
+def test_usage_reporter_retries_transient_failures_with_the_same_response_id() -> None:
+    payloads, _seen, ended = _run_reporter(
+        [503, httpx.ConnectError("down"), 200],
+        [{"usage": {"output_tokens": 1}}],  # no provider id: one is made up
+    )
+    assert len(payloads) == 3
+    assert len({p["responseId"] for p in payloads}) == 1
+    assert payloads[0]["responseId"].startswith("gw-")
+    assert ended == []
+
+
+def test_usage_reporter_ends_the_call_when_billing_stays_unreachable() -> None:
+    n = gw.MAX_UNREPORTED_REPLIES
+    # A rejected report (400) is not retried; each reply counts once.
+    payloads, _seen, ended = _run_reporter(
+        [400] * n, [{"id": f"r{i}", "usage": {}} for i in range(n)]
+    )
+    assert len(payloads) == n
+    assert ended == [gw.REASON_BILLING_UNAVAILABLE]
+
+
+def test_usage_reporter_success_resets_the_unreported_count() -> None:
+    n = gw.MAX_UNREPORTED_REPLIES
+    statuses = [400] * (n - 1) + [200] + [400] * (n - 1)
+    _payloads, _seen, ended = _run_reporter(
+        statuses, [{"id": f"r{i}", "usage": {}} for i in range(len(statuses))]
+    )
+    assert ended == []
+
+
+def test_realtime_client_hands_finished_responses_to_the_usage_hook() -> None:
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    got: list[dict] = []
+    client = OpenAIRealtimeClient(api_key="k")
+    client.on_response_usage = got.append
+
+    async def _run() -> None:
+        response = {"id": "resp_1", "status": "completed", "usage": _GA_USAGE}
+        await client._handle_event({"type": "response.done", "response": response})
+        await client._handle_event({"type": "response.done", "response": {"id": "x"}})
+
+    asyncio.run(_run())
+    assert [r["id"] for r in got] == ["resp_1"]
+
+
+def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    server = _gateway_server(monkeypatch, tmp_path)
+    server.gateway_usage_url = "http://fleet-operator/internal/voice/usage"
+    redeem_kwargs: list[dict] = []
+    reporters: list[gw.UsageReporter] = []
+    closed: list[bool] = []
+    client = _FakeRealtimeClient()
+
+    async def _redeem(*_a, **kwargs) -> gw.GatewayCall:
+        redeem_kwargs.append(kwargs)
+        return _USAGE_CALL
+
+    async def _fetch(*_a, **_k):
+        return ConversationContext(instructions=None, workspace="/workspace")
+
+    async def _build(**_k) -> str:
+        return "You are Bob."
+
+    real_reporter = gw.UsageReporter
+
+    class _RecordingReporter(real_reporter):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            reporters.append(self)
+
+        async def aclose(self, timeout: float = gw.USAGE_FLUSH_SECONDS) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(gw, "redeem_ticket", _redeem)
+    monkeypatch.setattr(gw, "heartbeat", lambda *_a: asyncio.sleep(3600))
+    monkeypatch.setattr(gw, "UsageReporter", _RecordingReporter)
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.fetch_conversation_context", _fetch
+    )
+    monkeypatch.setattr(server, "_build_session_instructions", _build)
+    monkeypatch.setattr(server, "_make_client", lambda _c, **_k: client)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+
+    websocket = _ClosingSocket({"ticket": "t1"})
+    asyncio.run(server.handle_browser_websocket(websocket))
+
+    assert redeem_kwargs == [{"require_call_id": True}]
+    (reporter,) = reporters
+    assert client.on_response_usage == reporter.report
+    assert closed == [True]  # flushed at call end
+
+    # Billing ends the call: the browser learns why before the close.
+    asyncio.run(reporter._on_end(gw.REASON_CREDITS))
+    assert json.loads(websocket.text_messages[-1]) == {
+        "type": "ended",
+        "reason": gw.REASON_CREDITS,
+    }
+    assert websocket.close_code == 1008
