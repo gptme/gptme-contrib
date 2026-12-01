@@ -882,7 +882,7 @@ def test_dependent_counts_file_supplies_external_counts(tmp_path: Path) -> None:
     _git(repo, "commit", "-qm", "scaffold", date=old_date)
 
     counts = tmp_path / "counts.json"
-    counts.write_text('{"repos_scanned": 2, "counts": {"Core": 2, "core": 2}}')
+    counts.write_text('{"repos_scanned": 2, "counts": {"Core": 2}}')
 
     report = collect_codesize_section(repo, dependent_counts=load_dependent_counts(counts))
     rows = {row["name"]: row for row in report["packages"]}
@@ -917,3 +917,10 @@ def test_load_dependent_counts_rejects_bad_shape(tmp_path: Path) -> None:
     bad.write_text('{"counts": {"core": 1}}')
     with pytest.raises(ValueError, match="repos_scanned"):
         load_dependent_counts(bad)
+
+
+def test_load_dependent_counts_rejects_normalized_collision(tmp_path: Path) -> None:
+    counts = tmp_path / "counts.json"
+    counts.write_text('{"repos_scanned": 2, "counts": {"gptme_rag": 1, "gptme-rag": 3}}')
+    with pytest.raises(ValueError, match="more than once"):
+        load_dependent_counts(counts)

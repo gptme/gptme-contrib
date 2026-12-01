@@ -4,7 +4,8 @@
 The published contrib dashboard counts declared dependents of its packages, but
 CI only has the public checkout: the real workspaces are private. This script
 runs on an agent host, scans the local workspaces, and writes aggregate counts
-only — package name -> number of manifests declaring it — plus how many
+only — package name -> number of workspaces declaring it (a workspace that
+declares a package in several manifests still counts once) — plus how many
 workspaces were scanned. No workspace paths or repo names leave the host.
 
 Usage:
@@ -38,14 +39,22 @@ from gptme_dashboard.codesize_section import (
 
 
 def count_workspace(workspace: Path) -> Counter[str]:
+    """Count packages declared by at least one manifest in this workspace.
+
+    This mirrors the ``--dependent-repo`` path in ``collect_codesize_section``,
+    which unions the dependencies of every manifest in a repo before updating
+    the counter: each workspace adds at most one dependent per package. Counting
+    per manifest instead would inflate ``external_dependents`` and fire
+    ``Upstream`` for a single workspace that depends on a package twice.
+    """
     workspace = workspace.resolve()
-    counts: Counter[str] = Counter()
+    declared: set[str] = set()
     for manifest in _manifests(workspace):
         project = _read_project(manifest)
         deps = _dependencies(project)
         deps.discard(_package_name(project.get("name", "")))
-        counts.update(deps)
-    return counts
+        declared |= deps
+    return Counter(declared)
 
 
 def main(argv: list[str] | None = None) -> int:
