@@ -155,3 +155,28 @@ def test_gptme_lesson_events_tail_and_disabled(
     assert len(load_gptme_lesson_events(logdir, receipts_dir=str(tmp_path))) == 1
     monkeypatch.delenv("GPTME_LESSONS_ITEM_RECEIPTS_DIR", raising=False)
     assert load_gptme_lesson_events(logdir) == []
+
+
+def test_gptme_lesson_events_skip_line_truncated_mid_character(
+    tmp_path: Path,
+) -> None:
+    """A run killed mid-append leaves a line ending inside a multi-byte char.
+
+    ``json.loads`` on the raw bytes then raises ``UnicodeDecodeError``, which is
+    not a ``JSONDecodeError``; the bad line must be skipped, not abort the load.
+    """
+    from gptme_sessions.lesson_events import load_gptme_lesson_events
+
+    logdir = tmp_path / "run"
+    good = {"session_id": str(logdir), "event_id": "e1", "items": [{"item_id": "/a.md"}]}
+    path = tmp_path / "lesson-items.jsonl"
+    path.write_bytes(
+        json.dumps(good).encode("utf-8")
+        + b"\n"
+        + b'{"session_id": "'
+        + str(logdir).encode("utf-8")
+        + b'", "event_id": "e2", "note": "\xe2\x86'
+    )
+
+    events = load_gptme_lesson_events(logdir, receipts_dir=str(tmp_path))
+    assert [e["event_id"] for e in events] == ["e1"]

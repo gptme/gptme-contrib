@@ -134,7 +134,10 @@ def load_gptme_lesson_events(
     for line in lines:
         try:
             receipt = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # A run killed mid-append leaves a line ending inside a multi-byte
+            # character; decoding the raw bytes then raises UnicodeDecodeError,
+            # which is not a JSONDecodeError. Skip the line, never the session.
             continue
         if not isinstance(receipt, dict) or receipt.get("session_id") != session_id:
             continue
