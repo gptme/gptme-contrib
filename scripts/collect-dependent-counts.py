@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Collect per-package dependent counts from agent workspaces.
+
+The published contrib dashboard counts declared dependents of its packages, but
+CI only has the public checkout: the real workspaces are private. This script
+runs on an agent host, scans the local workspaces, and writes aggregate counts
+only — package name -> number of manifests declaring it — plus how many
+workspaces were scanned. No workspace paths or repo names leave the host.
+
+Usage:
+    scripts/collect-dependent-counts.py \
+        --workspace /home/bob/bob --workspace /home/bob/alice \
+        --output .github/dependent-counts.json
+
+The dashboard consumes the file via `gptme-dashboard generate --dependent-counts`.
+"""
+
+# mypy: disable-error-code=import-not-found
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parent.parent / "packages/gptme-dashboard/src")
+)
+
+from gptme_dashboard.codesize_section import (
+    _dependencies,
+    _manifests,
+    _package_name,
+    _read_project,
+)
+
+
+def count_workspace(workspace: Path) -> Counter[str]:
+    workspace = workspace.resolve()
+    counts: Counter[str] = Counter()
+    for manifest in _manifests(workspace):
+        project = _read_project(manifest)
+        deps = _dependencies(project)
+        deps.discard(_package_name(project.get("name", "")))
+        counts.update(deps)
+    return counts
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--workspace",
+        action="append",
+        type=Path,
+        required=True,
+        help="Agent workspace to scan (repeatable).",
+    )
+    parser.add_argument(
+        "--output", type=Path, help="Write JSON here instead of stdout."
+    )
+    parser.add_argument(
+        "--filter-to",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help=(
+            "Keep only packages declared in this checkout (default: the repo this "
+            "script lives in), so third-party dependency names are not published."
+        ),
+    )
+    args = parser.parse_args(argv)
+
+    allowed: set[str] = set()
+    if args.filter_to.is_dir():
+        for manifest in _manifests(args.filter_to.resolve()):
+            allowed.add(_package_name(_read_project(manifest).get("name", "")))
+    if not allowed:
+        print(f"warning: no package names found in {args.filter_to}", file=sys.stderr)
+
+    total: Counter[str] = Counter()
+    scanned = 0
+    for workspace in args.workspace:
+        if not workspace.is_dir():
+            print(f"skip: {workspace} is not a directory", file=sys.stderr)
+            continue
+        manifests = _manifests(workspace.resolve())
+        if not manifests:
+            print(f"skip: {workspace} has no Python project manifest", file=sys.stderr)
+            continue
+        total.update(count_workspace(workspace))
+        scanned += 1
+
+    counts = {name: n for name, n in total.items() if not allowed or name in allowed}
+    payload = {"repos_scanned": scanned, "counts": dict(sorted(counts.items()))}
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding="utf-8")
+        print(
+            f"wrote {args.output} ({scanned} workspace(s), {len(total)} package(s))",
+            file=sys.stderr,
+        )
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

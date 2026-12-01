@@ -14,6 +14,7 @@ on:
       - 'packages/**'
       - 'skills/**'
       - 'gptme.toml'
+      - '.github/dependent-counts.json'
       - '.github/workflows/dashboard.yml'
       - 'scripts/fetch-community-plugins.py'
   workflow_dispatch:
@@ -66,7 +67,13 @@ jobs:
       - name: Build dashboard
         run: |
           make --no-print-directory ci-list-packages-json > "$RUNNER_TEMP/ci-packages.json"
-          gptme-dashboard generate --workspace . --output _site --codesize --ci-packages "$RUNNER_TEMP/ci-packages.json"
+          # Dependent counts are scanned on an agent host (the real workspaces
+          # are private) and committed as aggregate counts only. Without this
+          # the Review column reports external dependents as unavailable and the
+          # Upstream/Remove flags can never fire.
+          gptme-dashboard generate --workspace . --output _site --codesize \
+            --ci-packages "$RUNNER_TEMP/ci-packages.json" \
+            --dependent-counts .github/dependent-counts.json
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

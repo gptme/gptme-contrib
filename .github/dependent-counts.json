@@ -1,0 +1,26 @@
+{
+  "counts": {
+    "bobutils": 3,
+    "credential-slots": 2,
+    "gptmail": 3,
+    "gptme-activity-summary": 1,
+    "gptme-agent-utils": 9,
+    "gptme-backoff": 1,
+    "gptme-block-registry": 2,
+    "gptme-body-protocol": 1,
+    "gptme-coordination": 2,
+    "gptme-daily-briefing": 1,
+    "gptme-dashboard": 1,
+    "gptme-lessons-extras": 1,
+    "gptme-rag": 2,
+    "gptme-redact": 2,
+    "gptme-review": 1,
+    "gptme-runloops": 2,
+    "gptme-sessions": 9,
+    "gptme-subscription": 2,
+    "gptme-usage": 3,
+    "gptme-vitals": 1,
+    "gptodo": 4
+  },
+  "repos_scanned": 2
+}
