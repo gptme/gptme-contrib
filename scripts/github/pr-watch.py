@@ -19,7 +19,10 @@ plain background command that wakes the session when it exits. Lines are prefixe
   CI-FAIL                     a check finished not-ok (sent right away)
   CI-DONE                     every check on the head commit finished (summary)
   PUSH / STATE                head commit moved; PR merged or closed (stream ends)
-Your own and codecov's comments are ignored (see --include-self, --ignore). Exit 0 normally, 1 on error.
+  ERROR                       the watch itself failed and stopped (exit 1)
+Your own and codecov's comments are ignored (see --include-self, --ignore).
+Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
+line (so the watcher wakes) and exits 1.
 """
 
 import argparse
@@ -35,6 +38,8 @@ from typing import Any
 API = "https://api.github.com"
 OK = {"success", "skipped", "neutral"}
 PER_PAGE = 100
+# Consecutive failed polls of one PR before the watch gives up (401/404 stop at once).
+MAX_FAILURES = 5
 # Bots whose comments never need action (coverage reports are re-edited on every push).
 NOISE_BOTS = {"codecov[bot]"}
 
@@ -128,23 +133,33 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
             f"{c['path']}:{c.get('line') or c.get('original_line')}",
         )
 
-    checks: dict[str, tuple[str, bool]] = {}
+    # key -> (display name, conclusion/state, done). Check-run names are bare job
+    # names, so two workflows with a `test` job would collide; key by check suite
+    # (one per workflow run) plus name. The endpoint returns the latest run per
+    # name, so a re-run replaces its earlier attempt under the same key.
+    checks: dict[str, tuple[str, str, bool]] = {}
     for c in gh.get_all(f"repos/{repo}/commits/{sha}/check-runs", key="check_runs"):
         done = c["status"] == "completed"
-        checks[c["name"]] = (
+        suite = (c.get("check_suite") or {}).get("id", "")
+        checks[f"run/{suite}/{c['name']}"] = (
+            c["name"],
             (c["conclusion"] or c["status"]) if done else c["status"],
             done,
         )
     for s in gh.get(f"repos/{repo}/commits/{sha}/status")["statuses"]:
-        checks[s["context"]] = (s["state"], s["state"] != "pending")
+        checks[f"status/{s['context']}"] = (
+            s["context"],
+            s["state"],
+            s["state"] != "pending",
+        )
 
     state = "merged" if pr.get("merged") else pr["state"]
     return {"state": state, "sha": sha[:7], "items": items, "checks": checks}
 
 
 def ci_summary(s: dict) -> str:
-    bad = [f"{n}={c}" for n, (c, d) in s["checks"].items() if d and c not in OK]
-    pending = [n for n, (_, d) in s["checks"].items() if not d]
+    bad = [f"{n}={c}" for n, c, d in s["checks"].values() if d and c not in OK]
+    pending = [n for n, _, d in s["checks"].values() if not d]
     out = f"{len(s['checks'])} checks on {s['sha']}"
     if pending:
         out += f"; running: {', '.join(pending)}"
@@ -153,7 +168,7 @@ def ci_summary(s: dict) -> str:
 
 
 def all_done(s: dict) -> bool:
-    return bool(s["checks"]) and all(d for _, d in s["checks"].values())
+    return bool(s["checks"]) and all(d for _, _, d in s["checks"].values())
 
 
 def events(old: dict, new: dict) -> list[str]:
@@ -169,9 +184,9 @@ def events(old: dict, new: dict) -> list[str]:
                 f"{it['kind']} {verb} by {it['login']}{where}: {it['text']}  {it['url']}"
             )
     same_head = new["sha"] == old["sha"]
-    for name, (concl, done) in new["checks"].items():
-        was = old["checks"].get(name) if same_head else None
-        if done and concl not in OK and (was is None or not was[1]):
+    for key, (name, concl, done) in new["checks"].items():
+        was = old["checks"].get(key) if same_head else None
+        if done and concl not in OK and (was is None or not was[2]):
             out.append(f"CI-FAIL {name}={concl} on {new['sha']}")
     if all_done(new) and not (same_head and all_done(old)):
         out.append(f"CI-DONE {ci_summary(new)}")
@@ -228,7 +243,11 @@ def main() -> int:
 
     state = {}
     for repo, num in refs:
-        cur = snapshot(gh, repo, num, ignore)
+        try:
+            cur = snapshot(gh, repo, num, ignore)
+        except Exception as e:
+            print(f"ERROR can't watch {repo}#{num}: {e}", flush=True)
+            return 1
         state[(repo, num)] = cur
         print(
             f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; {len(cur['items'])} comments/reviews so far",
@@ -241,6 +260,7 @@ def main() -> int:
         return 0
 
     tag = len(refs) > 1
+    failures: dict[tuple[str, int], int] = {}
     deadline = time.time() + a.timeout
     while any(s["state"] == "open" for s in state.values()) and time.time() < deadline:
         time.sleep(a.interval)
@@ -250,13 +270,24 @@ def main() -> int:
                 continue
             try:
                 new = snapshot(gh, repo, num, ignore)
-            except Exception as e:  # transient network/API errors: keep watching
+            except Exception as e:
+                failures[(repo, num)] = failures.get((repo, num), 0) + 1
+                fatal = isinstance(e, urllib.error.HTTPError) and e.code in (401, 404)
+                if fatal or failures[(repo, num)] >= MAX_FAILURES:
+                    # On stdout, so a watching agent is woken instead of left waiting.
+                    print(
+                        f"ERROR watch on {repo}#{num} stopped after "
+                        f"{failures[(repo, num)]} failed poll(s): {e}",
+                        flush=True,
+                    )
+                    return 1
                 print(
                     f"poll failed for {repo}#{num}, retrying: {e}",
                     file=sys.stderr,
                     flush=True,
                 )
                 continue
+            failures[(repo, num)] = 0
             state[(repo, num)] = new
             for ev in events(cur, new):
                 print(f"{repo}#{num} {ev}" if tag else ev, flush=True)
