@@ -1,0 +1,157 @@
+"""Named task stores (GPTODO_TASKS_PATH): routing commands to the owning store.
+
+Reads merge every store; writes act in the store that owns the task. See
+gptme-contrib#2667.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import click
+
+from gptodo.utils import DirectoryConfig, StateChecker, TaskInfo, get_task_stores
+
+
+def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str, Path]:
+    """Pick a store by name; without a name, the first store is the default.
+
+    Raises ValueError on an unknown name.
+    """
+    if name is None:
+        return stores[0]
+    for store in stores:
+        if store[0] == name:
+            return store
+    known = ", ".join(n for n, _ in stores)
+    raise ValueError(f"unknown store {name!r} (known: {known})")
+
+
+def route_task_ids(
+    task_ids: List[str], stores: List[Tuple[str, Path]]
+) -> Tuple[Tuple[str, Path], List[str]]:
+    """Find the one store that owns ``task_ids`` and return it with bare ids.
+
+    ``store:id`` names the store explicitly. A plain id resolves to the store
+    whose directory holds ``<id>.md``; an id in several stores is ambiguous.
+    A plain id found nowhere routes to the default (first) store, so the
+    command reports it as not found there. A ``.md`` path routes to the store
+    whose directory contains it. Writes act on one store per invocation, so
+    ids owned by different stores are refused.
+
+    Raises ValueError on an unknown store, an ambiguous id, or mixed stores.
+    """
+    owners: Dict[str, Tuple[str, Path]] = {}
+    bare_ids: List[str] = []
+    for task_id in task_ids:
+        name, sep, rest = task_id.partition(":")
+        if sep and not task_id.endswith(".md") and any(n == name for n, _ in stores):
+            store = select_store(stores, name)
+            bare_ids.append(rest)
+        elif task_id.endswith(".md"):
+            path = Path(task_id).expanduser().resolve()
+            matches = [s for s in stores if path.is_relative_to(s[1].expanduser().resolve())]
+            store = matches[0] if matches else stores[0]
+            bare_ids.append(task_id)
+        else:
+            matches = [s for s in stores if (s[1] / f"{task_id}.md").exists()]
+            if len(matches) > 1:
+                options = ", ".join(f"{n}:{task_id}" for n, _ in matches)
+                raise ValueError(
+                    f"task {task_id!r} exists in several stores; use one of: {options}"
+                )
+            store = matches[0] if matches else stores[0]
+            bare_ids.append(task_id)
+        owners[store[0]] = store
+    if len(owners) > 1:
+        names = ", ".join(sorted(owners))
+        raise ValueError(
+            f"these tasks live in different stores ({names}); edit one store at a time"
+        )
+    (store,) = owners.values()
+    return store, bare_ids
+
+
+def set_tasks_dir_for_command(directory: Path) -> None:
+    """Point GPTODO_TASKS_DIR at one store until the command finishes."""
+    if directory.name != "tasks":
+        # Every single-store command reads ``find_repo_root() / "tasks"``, so a
+        # store directory with another name would silently read the wrong place.
+        raise click.UsageError(
+            f"store directory {directory} must be named 'tasks' to be written to"
+        )
+    old = os.environ.get("GPTODO_TASKS_DIR")
+    os.environ["GPTODO_TASKS_DIR"] = str(directory)
+
+    def restore() -> None:
+        if old is None:
+            os.environ.pop("GPTODO_TASKS_DIR", None)
+        else:
+            os.environ["GPTODO_TASKS_DIR"] = old
+
+    click.get_current_context().call_on_close(restore)
+
+
+def use_owning_store(task_ids: list[str]) -> list[str]:
+    """Act on the store that owns ``task_ids`` (GPTODO_TASKS_PATH overlay).
+
+    Returns the ids with any ``store:`` prefix stripped. Without
+    GPTODO_TASKS_PATH this is a no-op, so the single-store case is unchanged.
+    """
+    try:
+        stores = get_task_stores()
+        if not stores:
+            return list(task_ids)
+        (_, directory), bare_ids = route_task_ids(list(task_ids), stores)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    set_tasks_dir_for_command(directory)
+    return bare_ids
+
+
+def get_task_stores_or_usage_error() -> list[tuple[str, Path]] | None:
+    try:
+        return get_task_stores()
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+
+
+def use_named_store(name: str | None) -> str | None:
+    """Act on ``--store NAME`` (default: the first store).
+
+    Returns the selected store's name, or None in the single-store case.
+    """
+    try:
+        stores = get_task_stores()
+        if not stores:
+            if name is not None:
+                raise ValueError("--store needs GPTODO_TASKS_PATH")
+            return None
+        selected, directory = select_store(stores, name)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    set_tasks_dir_for_command(directory)
+    return selected
+
+
+def check_all_stores(repo_root: Path, config: DirectoryConfig) -> Dict[str, List[TaskInfo]]:
+    """Categorize tasks by state; with GPTODO_TASKS_PATH, across every store.
+
+    Each store is checked on its own and the per-state lists are concatenated,
+    with every task tagged by its store. Other directory types are unchanged.
+    """
+    try:
+        stores = get_task_stores()
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    if not stores or config.type_name != "tasks":
+        return StateChecker(repo_root, config).check_all()
+    merged: Dict[str, List[TaskInfo]] = {}
+    for name, directory in stores:
+        for state, tasks in StateChecker(repo_root, config, base_dir=directory).check_all().items():
+            for task in tasks:
+                task.store = name
+            merged.setdefault(state, []).extend(tasks)
+    return merged

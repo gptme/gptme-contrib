@@ -100,6 +100,12 @@ from gptodo.gate import parse_gate
 
 # Import utilities directly from utils
 # Using absolute imports (not relative) for uv script compatibility
+from gptodo.stores import (
+    check_all_stores,
+    get_task_stores_or_usage_error,
+    use_named_store,
+    use_owning_store,
+)
 from gptodo.utils import (
     # Constants
     CONFIGS,
@@ -108,7 +114,6 @@ from gptodo.utils import (
     STATE_STYLES,
     # Data classes
     DirectoryConfig,
-    StateChecker,
     TaskInfo,
     # Phase 5: Effective state CLI (bob#240)
     compute_effective_state,
@@ -126,8 +131,6 @@ from gptodo.utils import (
     find_repo_root,
     get_task_stores,
     load_store_tasks,
-    route_task_ids,
-    select_store,
     task_store_key,
     get_blocking_reasons,
     # Cache
@@ -284,68 +287,6 @@ def cli(verbose, tasks_dir):
         click.get_current_context().call_on_close(_restore_tasks_dir_env)
 
 
-def _set_tasks_dir_for_command(directory: Path) -> None:
-    """Point GPTODO_TASKS_DIR at one store until the command finishes."""
-    if directory.name != "tasks":
-        # Every single-store command reads ``find_repo_root() / "tasks"``, so a
-        # store directory with another name would silently read the wrong place.
-        raise click.UsageError(
-            f"store directory {directory} must be named 'tasks' to be written to"
-        )
-    old = os.environ.get("GPTODO_TASKS_DIR")
-    os.environ["GPTODO_TASKS_DIR"] = str(directory)
-
-    def restore() -> None:
-        if old is None:
-            os.environ.pop("GPTODO_TASKS_DIR", None)
-        else:
-            os.environ["GPTODO_TASKS_DIR"] = old
-
-    click.get_current_context().call_on_close(restore)
-
-
-def _use_owning_store(task_ids: list[str]) -> list[str]:
-    """Act on the store that owns ``task_ids`` (GPTODO_TASKS_PATH overlay).
-
-    Returns the ids with any ``store:`` prefix stripped. Without
-    GPTODO_TASKS_PATH this is a no-op, so the single-store case is unchanged.
-    """
-    try:
-        stores = get_task_stores()
-        if not stores:
-            return list(task_ids)
-        (_, directory), bare_ids = route_task_ids(list(task_ids), stores)
-    except ValueError as e:
-        raise click.UsageError(str(e)) from e
-    _set_tasks_dir_for_command(directory)
-    return bare_ids
-
-
-def _get_task_stores_or_usage_error() -> list[tuple[str, Path]] | None:
-    try:
-        return get_task_stores()
-    except ValueError as e:
-        raise click.UsageError(str(e)) from e
-
-
-def _use_named_store(name: str | None) -> str | None:
-    """Act on ``--store NAME`` (default: the first store).
-
-    Returns the selected store's name, or None in the single-store case.
-    """
-    try:
-        stores = get_task_stores()
-        if not stores:
-            if name is not None:
-                raise ValueError("--store needs GPTODO_TASKS_PATH")
-            return None
-        selected, directory = select_store(stores, name)
-    except ValueError as e:
-        raise click.UsageError(str(e)) from e
-    _set_tasks_dir_for_command(directory)
-    return selected
-
-
 @cli.command("show")
 @click.argument("task_id", required=False)
 @click.option("--render/--raw", default=False, help="Render markdown content")
@@ -355,7 +296,7 @@ def show_(task_id, render):
     If task_id is not provided, it will show the first task found.
     """
     if task_id:
-        (task_id,) = _use_owning_store([task_id])
+        (task_id,) = use_owning_store([task_id])
     show(task_id, render=render)
 
 
@@ -1719,27 +1660,6 @@ def _filter_status_results_by_pool(
     return filtered
 
 
-def _check_all(repo_root: Path, config: DirectoryConfig) -> Dict[str, List[TaskInfo]]:
-    """Categorize tasks by state; with GPTODO_TASKS_PATH, across every store.
-
-    Each store is checked on its own and the per-state lists are concatenated,
-    with every task tagged by its store. Other directory types are unchanged.
-    """
-    try:
-        stores = get_task_stores()
-    except ValueError as e:
-        raise click.UsageError(str(e)) from e
-    if not stores or config.type_name != "tasks":
-        return StateChecker(repo_root, config).check_all()
-    merged: Dict[str, List[TaskInfo]] = {}
-    for name, directory in stores:
-        for state, tasks in StateChecker(repo_root, config, base_dir=directory).check_all().items():
-            for task in tasks:
-                task.store = name
-            merged.setdefault(state, []).extend(tasks)
-    return merged
-
-
 def check_directory(
     console: Console,
     dir_type: str,
@@ -1757,7 +1677,7 @@ def check_directory(
     second time.
     """
     config = CONFIGS[dir_type]
-    results = _check_all(repo_root, config)
+    results = check_all_stores(repo_root, config)
     results = _filter_status_results_by_pool(
         results,
         pool_filter=pool_filter,
@@ -2059,10 +1979,10 @@ def status(
         if all:
             payload: Dict[str, Any] = {"all": True, "types": {}}
             for type_name in CONFIGS.keys():
-                results = _check_all(repo_root, CONFIGS[type_name])
+                results = check_all_stores(repo_root, CONFIGS[type_name])
                 payload["types"][type_name] = _build_status_json(type_name, results)
         else:
-            results = _check_all(repo_root, CONFIGS[type])
+            results = check_all_stores(repo_root, CONFIGS[type])
             payload = _build_status_json(type, results)
         # Apply pool filter to JSON task list (post-processing; avoids touching check_all())
         if pool_filter is not None or exclude_pool is not None:
@@ -2424,7 +2344,7 @@ def check_waiting(fix: bool, verbose: bool):
 
     # With GPTODO_TASKS_PATH, check every store; --fix writes to task.path,
     # which is already the owning store.
-    stores = _get_task_stores_or_usage_error()
+    stores = get_task_stores_or_usage_error()
     if stores:
         all_tasks = load_store_tasks(stores)
     else:
@@ -2870,7 +2790,7 @@ def edit(
         - Date and time: 2025-05-05T10:00:00
         - With timezone: 2025-05-05T10:00:00+02:00
     """
-    task_ids = tuple(_use_owning_store(list(task_ids)))
+    task_ids = tuple(use_owning_store(list(task_ids)))
     console = Console(stderr=output_json)
 
     def refuse(message: str, *, task_id: str | None = None, click_error: bool = False) -> NoReturn:
@@ -3520,7 +3440,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
         gptodo claim my-task --agent bob
         gptodo claim my-task --agent bob --force  # take over from another owner
     """
-    (task_id,) = _use_owning_store([task_id])
+    (task_id,) = use_owning_store([task_id])
     console = Console()
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
@@ -4900,10 +4820,10 @@ def archive_cmd(
 
     # Archive moves files within one store. With several stores, name it rather
     # than silently sweeping only the first.
-    stores = _get_task_stores_or_usage_error()
+    stores = get_task_stores_or_usage_error()
     if store_name is None and stores and len(stores) > 1:
         raise click.UsageError("archive acts on one store; pass --store NAME")
-    _use_named_store(store_name)
+    use_named_store(store_name)
 
     days = ARCHIVE_DEFAULT_DAYS if older_than is None else older_than
     error = None
@@ -6176,7 +6096,7 @@ def add(
     """
     import re
 
-    store = _use_named_store(store_name)
+    store = use_named_store(store_name)
 
     # Initial-state contract: write the canonical state (aliases normalized),
     # and give a task born waiting or terminal the same metadata an edit into
