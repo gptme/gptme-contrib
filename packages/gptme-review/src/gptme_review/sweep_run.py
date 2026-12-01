@@ -53,6 +53,7 @@ from gptme_review.sweep_outcome import (
     failure_reason,
     is_deferred_review,
     is_quota_limited,
+    is_subscription_capacity_shortfall,
     is_superseded_head,
     is_too_large_review,
     quarantined_head,
@@ -140,6 +141,7 @@ class _Executor:
         self.consecutive_quota = 0
         self.rate_limited = 0
         self.too_large = 0
+        self.capacity = 0
 
     def admission(
         self, pr: dict, elapsed: float, already_started: bool
@@ -196,9 +198,11 @@ class _Executor:
         reason = failure_reason(rc, stdout, stderr)
         limited = is_quota_limited(cause)
         too_large = is_too_large_review(cause)
+        capacity = is_subscription_capacity_shortfall(cause)
         self.consecutive_quota = self.consecutive_quota + 1 if limited else 0
         self.rate_limited += limited
         self.too_large += too_large
+        self.capacity += capacity
         report.failures.append(
             {
                 "repo": pr["repo"],
@@ -208,6 +212,7 @@ class _Executor:
                 "reason": reason,
                 "rate_limited": limited,
                 "too_large": too_large,
+                "capacity": capacity,
             }
         )
         # Strike the head only when the failure belongs to this diff. A quota
@@ -275,6 +280,7 @@ def run_sweep(
         failures=len(report.failures),
         rate_limit_failures=executor.rate_limited,
         too_large_failures=executor.too_large,
+        capacity_failures=executor.capacity,
     )
     return report
 

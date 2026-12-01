@@ -158,6 +158,56 @@ def test_too_large_mentioned_in_output_does_not_strike_a_healthy_head(candidates
     assert state == {}
 
 
+def test_consensus_capacity_refusal_exits_zero(candidates):
+    # routing refuses before any spend when too few reviewer families are
+    # admitted; that is transient, not a broken reviewer.
+    refusal = "error: only 1 independent reviewer(s) are available, need 2"
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner({1: (2, "", refusal), 2: (2, "", refusal)})
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert [f["capacity"] for f in report.failures] == [True, True]
+    assert report.all_failed_class == "capacity"
+    assert report.exit_code == 0
+
+
+def test_capacity_mixed_with_quota_is_transient_mix(candidates):
+    refusal = "error: only 1 independent reviewer(s) are available, need 2"
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner({1: (2, "", refusal), 2: (1, "", "HTTP 429 rate limit")})
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert report.all_failed_class == "transient_mix"
+    assert report.exit_code == 0
+
+
+def test_marker_quoted_inside_a_stderr_line_does_not_strike_a_head(candidates):
+    # review_main echoes model-derived text on stderr; a finding that quotes
+    # the marker constant is not the marker line.
+    state: dict[str, object] = {}
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    quoted = f"dropped (quote not found): TOO_LARGE_MARKER = {TOO_LARGE_MARKER!r}\nerror: publish failed"
+    runner = Runner({1: (2, "", quoted), 2: (1, "", "boom")})
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, failure_state=state, runner=runner
+    )
+    assert [f["too_large"] for f in report.failures] == [False, False]
+    assert report.all_failed_class == "systemic"
+    assert state == {}
+
+
+def test_too_large_failure_reason_keeps_the_diagnostic(candidates):
+    # The marker precedes the error line, so failure_reason (last stderr line)
+    # still reports the size detail or the gh error.
+    candidates["o/r"] = [_pr(1)]
+    stderr = f"{TOO_LARGE_MARKER}\nerror: reviewable diff is 900KB (gate 600KB)"
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, runner=Runner({1: (2, "", stderr)})
+    )
+    assert (
+        report.failures[0]["reason"] == "error: reviewable diff is 900KB (gate 600KB)"
+    )
+    assert report.failures[0]["too_large"] is True
+
+
 def test_quota_breaker_stops_before_the_rest_of_the_queue(candidates):
     candidates["o/r"] = [_pr(n) for n in range(1, 6)]
     runner = Runner({n: (1, "", "HTTP 429 rate limit") for n in range(1, 6)})

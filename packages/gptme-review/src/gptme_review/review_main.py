@@ -421,11 +421,13 @@ def review_main(
                 _io.record_unreviewable(
                     args.repo, args.number, head_sha, existing, state, stderr_text
                 )
+            # Marker first: failure_reason takes the last stderr line, which
+            # must stay the diagnostic.
+            print(TOO_LARGE_MARKER, file=sys.stderr)
             print(
                 f"error: cannot fetch diff: {stderr_text[-300:]}",
                 file=sys.stderr,
             )
-            print(TOO_LARGE_MARKER, file=sys.stderr)
             return 2
         print(f"error: cannot fetch diff: {stderr_text[-300:]}", file=sys.stderr)
         return 2
@@ -493,8 +495,8 @@ def review_main(
                 oversize_detail,
                 reason="diff_too_large",
             )
-        print(f"error: {oversize_detail}", file=sys.stderr)
         print(TOO_LARGE_MARKER, file=sys.stderr)
+        print(f"error: {oversize_detail}", file=sys.stderr)
         return 2
     if shard_plan is None:
         print(f"shard plan: single prompt ({reviewable_bytes // 1024}KB reviewable)")

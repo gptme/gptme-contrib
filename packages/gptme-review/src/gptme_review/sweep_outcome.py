@@ -135,7 +135,12 @@ def is_superseded_head(stderr_text: str) -> bool:
 
 def is_too_large_review(stderr_text: str) -> bool:
     """Did the reviewer refuse this diff as permanently too large?"""
-    return TOO_LARGE_MARKER in (stderr_text or "")
+    # A whole line, not a substring: review_main echoes model-derived text
+    # (misquoted findings, suppressed bodies) on stderr, and a finding that
+    # quotes this constant must not strike a healthy head.
+    return any(
+        line.strip() == TOO_LARGE_MARKER for line in (stderr_text or "").splitlines()
+    )
 
 
 def failed_provider(stderr_text: str) -> str | None:
