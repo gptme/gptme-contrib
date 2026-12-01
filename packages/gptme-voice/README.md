@@ -289,6 +289,8 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 | `GPTME_VOICE_SUBAGENT_TIMEOUT_FAST_SECONDS` / `_SMART_SECONDS` | `60` / `120` | Subagent timeouts |
 | `GPTME_VOICE_SUBAGENT_PATH` | `gptme` on `PATH` | gptme binary used for subagents |
 | `GPTME_VOICE_LOOKUP_MODE` | `conversation` | Webui calls bound to a conversation run lookups as steps of that conversation (visible in the chat, its model, tools and workspace); `subagent` uses the separate gptme subprocess instead. Phone, local and probe calls always use the subprocess |
+| `GPTME_VOICE_GATEWAY_REDEEM_URL` | unset | Gateway mode (gptme-cloud's shared voice gateway): `/voice` requires a single-use `?ticket=`, redeemed here for the call's instance URL, token and conversation. Query parameters are ignored, lookups always run in the conversation, and the gateway's own workspace prompt, call history, handoffs, body/search tools and call records are off. Calls end when the instance answers 401/403/404 to the 30 s heartbeat |
+| `GPTME_VOICE_GATEWAY_TOKEN` | unset | Service token sent to the redeem endpoint (`Authorization: Bearer`). Gateway mode refuses calls without it |
 | `GPTME_VOICE_SUBAGENT_TRANSCRIPT_TAIL_MODE` | `prompt` | How the call transcript tail reaches the subagent: `prompt` sends it on the subprocess's stdin, which gptme appends to the prompt (never in argv); `flags` passes `--transcript-tail-file`/`--transcript-tail-turns` to a wrapper script that accepts them |
 | `GPTME_VOICE_RESUME_WINDOW_SECONDS` | `300` | Reconnects within this window resume the previous transcript |
 | `GPTME_VOICE_STATE_DIR` | `/tmp/gptme-voice-call-state` | Per-call state and transcript records |

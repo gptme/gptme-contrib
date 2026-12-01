@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 import websockets
 from starlette.websockets import WebSocketDisconnect
 
+from . import gateway as _gw
 from . import server as _srv
 from .conversation_link import ConversationLookup
 
@@ -130,10 +131,19 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     bound to the ``conversation_id`` it passes: the realtime model gets
     the conversation's recent history, tools run in its workspace, and
     transcript turns are appended to it live.
+
+    In gateway mode (``GPTME_VOICE_GATEWAY_REDEEM_URL``) the call is bound by
+    a single-use ``?ticket=`` instead, redeemed for the instance's URL, token
+    and conversation; see :mod:`gptme_voice.realtime.gateway`.
     """
     headers = getattr(websocket, "headers", None) or {}
+    gateway: _gw.GatewayCall | None = None
+    if server.gateway_redeem_url:
+        gateway = await _redeem_or_close(server, websocket)
+        if gateway is None:
+            return
     # Bytes: compare_digest raises TypeError on non-ASCII str arguments.
-    if server.browser_secret and not hmac.compare_digest(
+    elif server.browser_secret and not hmac.compare_digest(
         str(headers.get(_srv._BROWSER_SECRET_HEADER, "")).encode(),
         server.browser_secret.encode(),
     ):
@@ -146,21 +156,32 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
 
     await websocket.accept()
 
-    conversation_id = (
-        str(websocket.query_params.get("conversation_id") or "") or None
-        if server.browser_secret
-        else None
-    )
-    probe = _is_probe_call(websocket)
-    caller_id = (
-        _probe_caller_id()
-        if probe
-        else f"webui:{conversation_id}"
-        if conversation_id
-        else server._get_local_caller_id(websocket)
-    )
-    # A probe must not consume a real caller's pending handoff bootstrap.
-    handoff_id = None if probe else server._get_local_handoff_id(websocket)
+    server_url, server_key = server.gptme_server_url, server.gptme_server_key
+    if gateway is not None:
+        # Everything about a gateway call comes from the redeemed ticket; the
+        # query string is the browser's and is ignored. The caller id only
+        # labels logs: no local state is keyed by it (see below).
+        server_url, server_key = gateway.server_url, gateway.token
+        conversation_id: str | None = gateway.conversation_id
+        probe = False
+        caller_id = f"gateway:{conversation_id}"
+        handoff_id = None
+    else:
+        conversation_id = (
+            str(websocket.query_params.get("conversation_id") or "") or None
+            if server.browser_secret
+            else None
+        )
+        probe = _is_probe_call(websocket)
+        caller_id = (
+            _probe_caller_id()
+            if probe
+            else f"webui:{conversation_id}"
+            if conversation_id
+            else server._get_local_caller_id(websocket)
+        )
+        # A probe must not consume a real caller's pending handoff bootstrap.
+        handoff_id = None if probe else server._get_local_handoff_id(websocket)
     realtime_client: OpenAIRealtimeClient | None = None
     tool_bridge: _srv.GptmeToolBridge | None = None
     transcript: list[TranscriptTurn] = []
@@ -172,23 +193,35 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     same_workspace = True
     lookup_runner: ConversationLookup | None = None
     tool_workspace = server.workspace
+    heartbeat_task: asyncio.Task[None] | None = None
 
     try:
         context = None
         if (
             conversation_id
-            and server.gptme_server_url
-            and server.gptme_server_key
+            and server_url
+            and server_key
             and not probe  # a probe must not write into a real conversation
         ):
             context = await _srv.fetch_conversation_context(
-                server.gptme_server_url, server.gptme_server_key, conversation_id
+                server_url, server_key, conversation_id
             )
             if context.workspace:
                 tool_workspace = context.workspace
+        if gateway is not None and (context is None or not context.loaded):
+            # Without the conversation there is nowhere to post turns or run
+            # lookups, and a gateway has no local fallback: end the call.
+            _srv.logger.warning(
+                "Gateway call: conversation %s could not be loaded", conversation_id
+            )
+            await websocket.close(code=1011)
+            return
         # An unknown workspace (config unreadable) is not assumed to be the
-        # server's: fail closed for the server workspace's context.
-        workspace_known = context is None or context.workspace_known
+        # server's: fail closed for the server workspace's context. A gateway
+        # call's workspace is a path on the instance, never one here.
+        workspace_known = (
+            context is None or context.workspace_known
+        ) and gateway is None
         same_workspace = workspace_known and _same_dir(tool_workspace, server.workspace)
         if not workspace_known:
             # Lookups must not run in (or read) the server's workspace on a
@@ -220,24 +253,31 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             if context.instructions:
                 instructions = f"{instructions}\n\n{context.instructions}"
             live_sink = _srv.LiveTranscriptSink(
-                server_url=server.gptme_server_url,
-                api_key=server.gptme_server_key,
+                server_url=server_url,
+                api_key=server_key,
                 conversation_id=conversation_id,
                 call_sid=f"webui-{uuid.uuid4().hex[:12]}",
                 transcript=transcript,
                 call_metadata={"source": "webui", "provider": server.provider},
             )
-            if _lookups_in_conversation():
+            # A gateway cannot run lookups itself: always in the conversation.
+            if gateway is not None or _lookups_in_conversation():
                 lookup_runner = ConversationLookup(
-                    server_url=server.gptme_server_url,
-                    api_key=server.gptme_server_key,
+                    server_url=server_url,
+                    api_key=server_key,
                     conversation_id=conversation_id,
                     before_lookup=live_sink.flush,
                 )
-        body_adapter = server._body_adapter_for_websocket(
-            websocket, transport="browser"
+        body_adapter = (
+            None
+            if gateway is not None
+            else server._body_adapter_for_websocket(websocket, transport="browser")
         )
-        rag_for_ws = server._rag_for_websocket(websocket, transport="browser")
+        rag_for_ws = (
+            None
+            if gateway is not None
+            else server._rag_for_websocket(websocket, transport="browser")
+        )
         if rag_for_ws is not None and not same_workspace:
             # The index covers the server's workspace, not the conversation's:
             # searching it would answer (and leak) from an unrelated workspace.
@@ -292,13 +332,19 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             on_timeout=server._make_sound_cue_callback(websocket, "timeout"),
             on_cancel=server._make_sound_cue_callback(websocket, "cancel"),
             on_hangup=_browser_hangup,
-            on_handoff=server._make_handoff_callback([caller_id], transcript),
+            # A handoff writes this process's handoff state: not for tenants.
+            on_handoff=(
+                None
+                if gateway is not None
+                else server._make_handoff_callback([caller_id], transcript)
+            ),
             transcript_provider=lambda: transcript,
             body_adapter=body_adapter,
             rag=rag_for_ws,
             lookup_runner=lookup_runner,
         )
-        server._seed_bridge_from_prior_leg(tool_bridge, caller_id)
+        if gateway is None:
+            server._seed_bridge_from_prior_leg(tool_bridge, caller_id)
         realtime_client.on_function_call = tool_bridge.handle_function_call
         # A rejected session.update must end the call instead of leaving
         # the caller with an unconfigured (or silent) provider session.
@@ -307,6 +353,10 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         )
 
         await realtime_client.connect()
+        if gateway is not None:
+            heartbeat_task = asyncio.create_task(
+                _gw.heartbeat(gateway, lambda: _close_revoked(websocket))
+            )
         await websocket.send_text(
             json.dumps(
                 {
@@ -373,6 +423,9 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     except Exception as e:
         _srv.logger.exception("Error handling browser connection: %s", e)
     finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
         if typed_tasks:
             # A message typed just before hanging up is still delivered
             # and recorded; bounded, so a stuck provider can't hold teardown.
@@ -423,6 +476,36 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             },
             tool_bridge=tool_bridge,
         )
+
+
+async def _redeem_or_close(server: VoiceServer, websocket) -> _gw.GatewayCall | None:
+    """Redeem the call's ticket, or close the websocket and return None."""
+    if not server.gateway_token:
+        _srv.logger.error("Gateway mode needs GPTME_VOICE_GATEWAY_TOKEN; refusing call")
+        await websocket.close(code=1011)
+        return None
+    query_params = getattr(websocket, "query_params", {}) or {}
+    try:
+        return await _gw.redeem_ticket(
+            server.gateway_redeem_url,
+            server.gateway_token,
+            str(query_params.get("ticket") or ""),
+        )
+    except _gw.TicketRejected as exc:
+        _srv.logger.warning(
+            "Rejecting /voice client %s: %s",
+            _srv._websocket_peer_host(websocket) or "unknown",
+            exc,
+        )
+        await websocket.close(code=1008)
+        return None
+
+
+async def _close_revoked(websocket) -> None:
+    try:
+        await websocket.close(code=1008)
+    except RuntimeError:
+        pass  # already closed
 
 
 async def _typed_in_order(server, lock: asyncio.Lock, *args) -> None:
