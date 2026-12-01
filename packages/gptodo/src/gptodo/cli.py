@@ -103,6 +103,7 @@ from gptodo.gate import parse_gate
 from gptodo.stores import (
     check_all_stores,
     get_task_stores_or_usage_error,
+    load_store_keyed_tasks,
     use_named_store,
     use_owning_store,
 )
@@ -4088,8 +4089,13 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    # Load all tasks
-    all_tasks = load_tasks(tasks_dir)
+    stores = get_task_stores_or_usage_error()
+    if stores:
+        # GPTODO_TASKS_PATH: one queue over every store, named store:id, so
+        # equal ids in two stores neither collide nor satisfy each other's deps.
+        all_tasks, dep_dict = load_store_keyed_tasks(stores)
+    else:
+        all_tasks = load_tasks(tasks_dir)
     if not all_tasks:
         if output_json:
             print("No tasks found", file=sys.stderr)
@@ -4114,7 +4120,8 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
     # task's state and falsely unblock anything depending on that name.
     # Archived tasks are resolved on demand: parsing the whole archive eagerly
     # costs ~0.8s on a large task tree, while only a few names are referenced.
-    dep_dict = build_dependency_universe(tasks_dict, tasks_dir)
+    if not stores:
+        dep_dict = build_dependency_universe(tasks_dict, tasks_dir)
 
     # Load cache if requested
     issue_cache: Dict[str, Any] | None = None
