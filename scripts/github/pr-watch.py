@@ -103,6 +103,13 @@ def rate_limit_wait(e: Exception) -> float | None:
         return max(0.0, float(h["X-RateLimit-Reset"]) - time.time()) + 1
     if e.code == 429:
         return 60.0
+    # Secondary (abuse) limits can be a bare 403 with quota left; GitHub says wait >= 60 s.
+    try:
+        msg = e.read().decode("utf-8", "replace").lower()
+    except Exception:
+        msg = ""
+    if "rate limit" in msg:
+        return 60.0
     return None  # a plain 403 (no access) is a real failure
 
 
@@ -258,8 +265,29 @@ def main() -> int:
             print(f"can't parse PR ref: {ref}", file=sys.stderr)
             return 1
         refs.append((m.group(1), int(m.group(2))))
-    gh = GitHub()
-    ignore = set() if a.include_self else {gh.get("user")["login"]}
+    # Startup failures go to stdout too: a watcher only wakes on stdout lines.
+    try:
+        gh = GitHub()
+    except Exception as e:
+        print(f"ERROR can't get a GitHub token from `gh auth token`: {e}", flush=True)
+        return 1
+    ignore: set[str] = set()
+    if not a.include_self:
+        try:
+            ignore.add(gh.get("user")["login"])
+        except urllib.error.HTTPError as e:
+            if (
+                e.code != 403
+            ):  # app/installation tokens can't read /user: just don't filter
+                print(f"ERROR can't read the authenticated user: {e}", flush=True)
+                return 1
+            print(
+                "can't resolve own login (403); own comments will be reported",
+                file=sys.stderr,
+            )
+        except Exception as e:
+            print(f"ERROR can't read the authenticated user: {e}", flush=True)
+            return 1
     ignore |= NOISE_BOTS | set(a.ignore)
 
     state = {}
