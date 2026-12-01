@@ -129,7 +129,8 @@ def already_escalated(state_dir: Path, account: str, reset_at: datetime) -> bool
 
     A key-format change must not re-mail an account-week that was already
     escalated, so any marker for the same account whose reset instant is
-    within a day of this one counts. Neighbouring weeks are ~7 days away.
+    within two hours of this one counts. Reads of one reset instant differ by
+    at most a minute; the next weekly reset is ~7 days away.
     """
     if marker_path(state_dir, account, reset_at).exists():
         return True
@@ -138,7 +139,7 @@ def already_escalated(state_dir: Path, account: str, reset_at: datetime) -> bool
     bucket = _hour_bucket(reset_at)
     for candidate in Path(state_dir).glob(f"{prefix}*.json"):
         marked = _marker_reset_at(candidate)
-        if marked is not None and abs(marked - bucket) < timedelta(hours=24):
+        if marked is not None and abs(marked - bucket) < timedelta(hours=2):
             return True
     return False
 

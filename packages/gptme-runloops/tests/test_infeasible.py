@@ -83,6 +83,10 @@ def test_already_escalated_accepts_legacy_minute_precision_marker(tmp_path: Path
     assert pending_escalations([_row()], tmp_path) == []
     # A marker from the neighbouring week still does not count.
     assert already_escalated(tmp_path, "alice", RESET + timedelta(days=7)) is False
+    # Nor does one from a different reset instant hours away in the same week.
+    far = tmp_path / "infeasible-mail.alice.2bd806c9.20261208T10Z.json"
+    far.write_text("{}")
+    assert already_escalated(tmp_path, "alice", RESET + timedelta(hours=6)) is False
 
 
 def test_dedup_key_distinguishes_accounts_that_sanitize_alike():
