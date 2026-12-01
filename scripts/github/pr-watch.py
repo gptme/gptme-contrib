@@ -20,7 +20,10 @@ plain background command that wakes the session when it exits. Lines are prefixe
   CI-DONE                     every check on the head finished, same set on two polls
   PUSH / STATE                head commit moved; PR merged or closed (stream ends)
   ERROR                       the watch itself failed and stopped (exit 1)
-Your own and codecov's comments are ignored (see --include-self, --ignore).
+Your own and codecov's comments are ignored, and so are pushes of commits you
+authored (see --include-self, --ignore): each line wakes the watching session,
+and those only echo what it just did. The startup WATCH line goes to stderr
+when streaming, for the same reason (--status prints it to stdout).
 Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
 line (so the watcher wakes) and exits 1.
 """
@@ -242,6 +245,17 @@ def events(old: dict, new: dict) -> list[str]:
     return out
 
 
+def pushed_by(gh: GitHub, repo: str, sha: str) -> str | None:
+    """Login of the head commit's author (GitHub has no pusher on a PR).
+
+    Fails open: unknown means the PUSH is reported."""
+    try:
+        commit = gh.get(f"repos/{repo}/commits/{sha}")
+    except Exception:
+        return None
+    return (commit.get("author") or {}).get("login")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -266,7 +280,9 @@ def main() -> int:
         "--status", action="store_true", help="print current state and exit"
     )
     ap.add_argument(
-        "--include-self", action="store_true", help="also report your own comments"
+        "--include-self",
+        action="store_true",
+        help="also report your own comments and pushes",
     )
     ap.add_argument(
         "--ignore",
@@ -292,9 +308,12 @@ def main() -> int:
         print(f"ERROR can't get a GitHub token from `gh auth token`: {e}", flush=True)
         return 1
     ignore: set[str] = set()
+    me: str | None = None
     if not a.include_self:
         try:
-            ignore.add(with_backoff(lambda: gh.get("user")["login"], deadline))
+            login: str = with_backoff(lambda: gh.get("user")["login"], deadline)
+            me = login
+            ignore.add(login)
         except urllib.error.HTTPError as e:
             if (
                 e.code != 403
@@ -321,6 +340,7 @@ def main() -> int:
         state[(repo, num)] = cur
         print(
             f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; {len(cur['items'])} comments/reviews so far",
+            file=sys.stdout if a.status else sys.stderr,
             flush=True,
         )
         if a.status:
@@ -370,6 +390,13 @@ def main() -> int:
             failures[(repo, num)] = 0
             state[(repo, num)] = new
             for ev in events(cur, new):
+                if (
+                    ev.startswith("PUSH ")
+                    and me
+                    and pushed_by(gh, repo, new["sha"]) == me
+                ):
+                    print(ev, file=sys.stderr, flush=True)  # our own push: no wake
+                    continue
                 print(f"{repo}#{num} {ev}" if tag else ev, flush=True)
                 fired = True
         if fired and a.once:
