@@ -150,12 +150,25 @@ def _rewrite_row(record: SessionRecord, disk: SessionRecord, disk_line: str) -> 
     loaded = json.loads(_row_json(_parse_row(base, set())))
     ours = json.loads(_row_json(record))
     merged = json.loads(_row_json(disk))
+    _apply_changes(merged, loaded, ours)
+    return json.dumps(merged, default=str)
+
+
+def _apply_changes(merged: dict, loaded: dict, ours: dict) -> None:
+    """Apply to ``merged`` the keys that differ between ``loaded`` and ``ours``.
+
+    Dicts present on all three sides are merged key by key, so a caller that
+    sets ``grades["harm"]`` does not drop a ``grades["alignment"]`` another
+    writer added in the meantime.
+    """
     for key in loaded.keys() | ours.keys():
         if key not in ours:
             merged.pop(key, None)
         elif key not in loaded or ours[key] != loaded[key]:
-            merged[key] = ours[key]
-    return json.dumps(merged, default=str)
+            if all(isinstance(side.get(key), dict) for side in (merged, loaded, ours)):
+                _apply_changes(merged[key], loaded[key], ours[key])
+            else:
+                merged[key] = ours[key]
 
 
 def _line_digest(line: str) -> str:
