@@ -2422,12 +2422,13 @@ def check_waiting(fix: bool, verbose: bool):
 
     console = Console()
 
-    # Find repo root and tasks directory
-    repo_root = find_repo_root(Path.cwd())
-    tasks_dir = repo_root / "tasks"
-
-    # Load all tasks
-    all_tasks = load_tasks(tasks_dir)
+    # With GPTODO_TASKS_PATH, check every store; --fix writes to task.path,
+    # which is already the owning store.
+    stores = _get_task_stores_or_usage_error()
+    if stores:
+        all_tasks = load_store_tasks(stores)
+    else:
+        all_tasks = load_tasks(find_repo_root(Path.cwd()) / "tasks")
     if not all_tasks:
         console.print("[yellow]No tasks found in tasks directory![/]")
         return
@@ -2455,7 +2456,9 @@ def check_waiting(fix: bool, verbose: bool):
         if not checkable:
             skipped_count += 1
             if verbose:
-                console.print(f"[dim]{task.id}: Only task deps (handled by unblock.py)[/]")
+                console.print(
+                    f"[dim]{task_store_key(task)}: Only task deps (handled by unblock.py)[/]"
+                )
             continue
 
         # Check each condition
@@ -2476,17 +2479,19 @@ def check_waiting(fix: bool, verbose: bool):
             if fix:
                 if not clear_resolved_conditions(task.path, task.metadata.get("waiting_for")):
                     pending_count += 1
-                    console.print(f"[yellow]⏳ {task.id}: Conditions changed; recheck required[/]")
+                    console.print(
+                        f"[yellow]⏳ {task_store_key(task)}: Conditions changed; recheck required[/]"
+                    )
                     continue
-                changes_made.append(task.id)
+                changes_made.append(task_store_key(task))
                 console.print(
                     "  [cyan]→ Removed resolved external conditions; task deps retained[/]"
                 )
             resolved_count += 1
-            console.print(f"[green]✓ {task.id}[/]: {status_str}")
+            console.print(f"[green]✓ {task_store_key(task)}[/]: {status_str}")
         else:
             pending_count += 1
-            console.print(f"[yellow]⏳ {task.id}[/]: {status_str}")
+            console.print(f"[yellow]⏳ {task_store_key(task)}[/]: {status_str}")
 
     # Summary
     console.print("\n[bold]Summary:[/]")

@@ -63,3 +63,17 @@ def test_single_store_status_is_unchanged(tmp_path, monkeypatch):
     assert task["name"] == "only" and "store" not in task
     text = CliRunner().invoke(cli, ["status"], catch_exceptions=False).output
     assert "  only (" in text and ":only" not in text
+
+
+def test_check_waiting_fix_covers_every_store_and_writes_in_place(stores, tmp_path):
+    team = tmp_path / "team-inbox"
+    (team / "gated.md").write_text(
+        "---\nstate: waiting\ncreated: 2026-12-01T10:00:00+00:00\n"
+        "waiting_for:\n  - type: time\n    ref: '2020-01-01T00:00:00+00:00'\n"
+        "---\n\n# gated\n"
+    )
+    result = CliRunner().invoke(cli, ["check-waiting", "--fix"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert "team:gated" in result.output
+    assert "type: time" not in (team / "gated.md").read_text()
+    assert not (tmp_path / "personal" / "gated.md").exists()
