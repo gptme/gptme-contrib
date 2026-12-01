@@ -1108,7 +1108,7 @@ class AgentEmail:
         rewritten = header + separator + body
         path = self.email_dir / "drafts" / self._format_filename(message_id)
         try:
-            path.write_text(rewritten)
+            write_private_text(path, rewritten)
         except OSError as e:
             logger.warning("Failed to preserve the edited draft as %s: %s", path, e)
             return None
@@ -1516,7 +1516,7 @@ class AgentEmail:
             # bare rename that needs neither the draft file nor new disk space.
             staged_path = sent_path.with_name(f".{uuid.uuid4().hex}.tmp")
             try:
-                staged_path.write_text(content)
+                write_private_text(staged_path, content)
                 # Send via msmtp
                 subprocess.run(
                     msmtp_cmd,
