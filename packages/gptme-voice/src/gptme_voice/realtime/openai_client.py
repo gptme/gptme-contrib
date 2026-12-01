@@ -362,6 +362,9 @@ class OpenAIRealtimeClient:
         self.on_audio_end = on_audio_end
         self.on_response_start = on_response_start
         self.on_response_end = on_response_end
+        # Gets each finished response (with the provider's ``usage``) for
+        # billing; see gateway.UsageReporter. Must not block.
+        self.on_response_usage: Callable[[dict], Any] | None = None
         self.on_transcript = on_transcript
         self.on_ai_transcript = on_ai_transcript
         # Backward-compat: wrap a legacy 1-arg callback so the call site can
@@ -1393,6 +1396,13 @@ class OpenAIRealtimeClient:
             self._response_idle.set()
             if self.on_response_end:
                 await self._call_callback(self.on_response_end)
+            response = event.get("response")
+            if (
+                self.on_response_usage
+                and isinstance(response, dict)
+                and isinstance(response.get("usage"), dict)
+            ):
+                await self._call_callback(self.on_response_usage, response)
             status = event.get("response", {}).get("status", "")
             logger.debug(f"Response done: {status} (mic unmuted)")
 

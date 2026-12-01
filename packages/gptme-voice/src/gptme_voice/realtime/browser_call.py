@@ -194,6 +194,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     lookup_runner: ConversationLookup | None = None
     tool_workspace = server.workspace
     heartbeat_task: asyncio.Task[None] | None = None
+    usage_reporter: _gw.UsageReporter | None = None
 
     try:
         context = None
@@ -352,6 +353,27 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             _browser_hangup
         )
 
+        if gateway is not None and server.gateway_usage_url:
+            usage_reporter = _gw.UsageReporter(
+                server.gateway_usage_url,
+                server.gateway_token,
+                gateway,
+                provider=server.provider,
+                model=getattr(
+                    getattr(realtime_client, "session_config", None),
+                    "model",
+                    session_cfg.model,
+                ),
+                on_end=lambda reason: _close_billing(websocket, reason),
+            )
+            realtime_client.on_response_usage = usage_reporter.report
+        elif gateway is not None:
+            _srv.logger.warning(
+                "Gateway call %s: GPTME_VOICE_GATEWAY_USAGE_URL unset, usage "
+                "is not reported",
+                conversation_id,
+            )
+
         await realtime_client.connect()
         if gateway is not None:
             heartbeat_task = asyncio.create_task(
@@ -442,6 +464,9 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             except Exception:
                 # Still flush the transcript and record the call.
                 _srv.logger.exception("Error disconnecting the realtime client")
+        if usage_reporter is not None:
+            # After the provider session is closed: no more replies to bill.
+            await usage_reporter.aclose()
         if live_sink is not None:
             await live_sink.close()
         if unknown_workspace is not None:
@@ -490,6 +515,7 @@ async def _redeem_or_close(server: VoiceServer, websocket) -> _gw.GatewayCall | 
             server.gateway_redeem_url,
             server.gateway_token,
             str(query_params.get("ticket") or ""),
+            require_call_id=bool(server.gateway_usage_url),
         )
     except _gw.TicketRejected as exc:
         _srv.logger.warning(
@@ -506,6 +532,15 @@ async def _close_revoked(websocket) -> None:
         await websocket.close(code=1008)
     except RuntimeError:
         pass  # already closed
+
+
+async def _close_billing(websocket, reason: str) -> None:
+    """Billing ended the call: tell the browser why, then close."""
+    try:
+        await websocket.send_text(json.dumps({"type": "ended", "reason": reason}))
+    except Exception:
+        pass  # the browser may already be gone; still close
+    await _close_revoked(websocket)
 
 
 async def _typed_in_order(server, lock: asyncio.Lock, *args) -> None:
