@@ -3166,3 +3166,17 @@ class TestIsErikAgentMessage:
         assert is_erik_agent_message("sender=erikbot") is False
         assert is_erik_agent_message("subject=sender=erik") is False
         assert is_erik_agent_message("") is False
+
+    def test_erbot_carries_the_same_authority(self) -> None:
+        from gptme_runloops.pm_dispatch import (
+            is_erik_agent_message,
+            is_principal_sender,
+        )
+
+        assert is_erik_agent_message("file=m.md sender=erbot subject=Hi") is True
+        assert is_erik_agent_message("sender=ERBOT; human_activity") is True
+        assert is_erik_agent_message("sender=erbot2") is False
+        assert is_principal_sender("erik") is True
+        assert is_principal_sender(" Erbot ") is True
+        assert is_principal_sender("alice") is False
+        assert is_principal_sender("") is False

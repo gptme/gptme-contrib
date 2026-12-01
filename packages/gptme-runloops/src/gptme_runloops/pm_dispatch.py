@@ -164,17 +164,29 @@ def is_direct_mention(detail: str) -> bool:
     return False
 
 
+# Agent-msg senders that carry Erik's authority: ``erik`` himself and ``erbot``
+# (his interactive agent sessions, which send under their own name so that
+# replies do not page him). Call the predicates below; do not copy this list.
+PRINCIPAL_SENDERS = ("erik", "erbot")
+
+
+def is_principal_sender(sender: str) -> bool:
+    """Return True when *sender* carries Erik's authority."""
+    return sender.strip().lower() in PRINCIPAL_SENDERS
+
+
 def is_erik_agent_message(detail: str) -> bool:
-    """Return True when *detail* describes a peer-agent message sent by Erik.
+    """Return True when *detail* describes a peer-agent message from a principal.
 
     Agent-msg items carry ``sender=<name>`` in their detail. A message from
-    Erik is a high-signal ask like a direct mention, so it gets the same
-    timeout floor: a 900 s fast-lane session was cut while its commit was
-    still running (2026-11-12, mail 20261112-112321).
+    Erik or erbot (:func:`is_principal_sender`) is a high-signal ask like a
+    direct mention, so it gets the same timeout floor: a 900 s fast-lane session
+    was cut while its commit was still running (2026-11-12, mail
+    20261112-112321).
     """
-    return (
-        re.search(r"(?:^|[\s;])sender=erik(?=$|[\s;])", detail, re.IGNORECASE)
-        is not None
+    return any(
+        is_principal_sender(sender)
+        for sender in re.findall(r"(?:^|[\s;])sender=([^\s;]+)", detail, re.IGNORECASE)
     )
 
 
