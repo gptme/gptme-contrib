@@ -1,0 +1,148 @@
+"""Once-per-account-week infeasibility escalation (fleet capacity planner phase 5).
+
+An account is *infeasible* when the burn still needed to reach its linear
+``end_target`` by the weekly reset exceeds what its consumers can physically
+deliver.  At that point no amount of routing closes the gap, so the last-resort
+consumer (the highest-rank one) escalates **once** per ``(account, reset_at)``
+instead of re-deriving the same conclusion every sweep.
+
+This module holds only the decision, the dedup key and the mail rendering --
+pure functions, no I/O beyond the small marker-file helpers.  The caller owns
+transport (``gptmail``) and the timer.
+
+Design: ``knowledge/technical-designs/fleet-capacity-planner.md`` section 4.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+#: Weekly window, in hours. Matches ``WEEK_HOURS`` in the pacing math.
+WEEK_HOURS = 7 * 24
+
+_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+@dataclass(frozen=True)
+class AccountWeek:
+    """One account's pacing state at one point in its weekly window."""
+
+    account: str
+    reset_at: datetime
+    used: float
+    end_target: float
+    needed_burn_per_hour: float
+    achievable_burn_per_hour: float
+    hours_left: float
+    projected_stale: float = 0.0
+    consumers: tuple[str, ...] = ()
+
+    @property
+    def gap(self) -> float:
+        """Fraction of the week still to burn before the reset."""
+        return max(0.0, self.end_target - self.used)
+
+    @property
+    def shortfall_per_hour(self) -> float:
+        return max(0.0, self.needed_burn_per_hour - self.achievable_burn_per_hour)
+
+
+def is_infeasible(needed_burn_per_hour: float, achievable_burn_per_hour: float) -> bool:
+    """True when the required burn exceeds what consumers can deliver.
+
+    Equality is *feasible*: a consumer running exactly at its measured full
+    tilt still closes the gap, so escalating would be noise.
+    """
+    if needed_burn_per_hour <= 0.0:
+        return False
+    return needed_burn_per_hour > achievable_burn_per_hour
+
+
+def dedup_key(account: str, reset_at: datetime) -> str:
+    """Stable identity for one infeasible account-week.
+
+    Timezone-independent: the reset instant is normalized to UTC and rendered
+    at minute precision, so two readers of the same reset collide as intended
+    while a new week never does.
+
+    The sanitized account name is only a readable prefix: sanitization is not
+    injective (``team/a`` and ``team a`` both become ``team-a``), and two
+    accounts sharing a reset instant would then share a marker, so the second
+    one would never be escalated. A short hash of the raw account name keeps
+    the key distinct without losing readability.
+    """
+    reset = reset_at
+    if reset.tzinfo is None:
+        reset = reset.replace(tzinfo=timezone.utc)
+    reset = reset.astimezone(timezone.utc)
+    digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
+    return f"{_UNSAFE.sub('-', account)}.{digest}.{reset.strftime('%Y%m%dT%H%M')}Z"
+
+
+def marker_path(state_dir: Path, account: str, reset_at: datetime) -> Path:
+    """Marker file recording that this account-week was already escalated."""
+    return Path(state_dir) / f"infeasible-mail.{dedup_key(account, reset_at)}.json"
+
+
+def already_escalated(state_dir: Path, account: str, reset_at: datetime) -> bool:
+    return marker_path(state_dir, account, reset_at).exists()
+
+
+def pending_escalations(rows: list[AccountWeek], state_dir: Path) -> list[AccountWeek]:
+    """Infeasible account-weeks that have not been mailed yet."""
+    return [
+        row
+        for row in rows
+        if is_infeasible(row.needed_burn_per_hour, row.achievable_burn_per_hour)
+        and not already_escalated(state_dir, row.account, row.reset_at)
+    ]
+
+
+def _pct(value: float) -> str:
+    return f"{value * 100:.1f}%"
+
+
+def _per_hour(value: float) -> str:
+    return f"{value * 100:.2f}%/h"
+
+
+def render_mail(row: AccountWeek) -> tuple[str, str]:
+    """Subject and body of the escalation mail for one account-week."""
+    reset = row.reset_at
+    if reset.tzinfo is None:
+        reset = reset.replace(tzinfo=timezone.utc)
+    reset_utc = reset.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+    subject = (
+        f"Claude account '{row.account}' cannot reach its weekly target "
+        f"({_pct(row.used)} used, {_per_hour(row.shortfall_per_hour)} short)"
+    )
+    consumers = ", ".join(row.consumers) if row.consumers else "none recorded"
+    body = "\n".join(
+        [
+            f"Account: {row.account}",
+            f"Reset:   {reset_utc} ({row.hours_left:.1f}h left)",
+            "",
+            f"Used:            {_pct(row.used)}",
+            f"Linear target:   {_pct(row.end_target)}",
+            f"Gap:             {_pct(row.gap)} of the week",
+            f"Needed:          {_per_hour(row.needed_burn_per_hour)}",
+            f"Achievable:      {_per_hour(row.achievable_burn_per_hour)}",
+            f"Shortfall:       {_per_hour(row.shortfall_per_hour)}",
+            f"Projected stale: {_pct(row.projected_stale)} at reset",
+            f"Consumers asked: {consumers}",
+            "",
+            "Every consumer is already at full width for this account, so no",
+            "routing change closes the gap. One concrete ask, pick one:",
+            "",
+            "  1. add a consumer to this account,",
+            f"  2. accept {_pct(row.projected_stale)} going stale this week, or",
+            "  3. move the account to a host that has work.",
+            "",
+            "Sent once per account-week; this mail will not repeat before the reset.",
+        ]
+    )
+    return subject, body
