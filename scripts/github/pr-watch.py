@@ -33,7 +33,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable, TypeVar
+
+T = TypeVar("T")
 
 API = "https://api.github.com"
 OK = {"success", "skipped", "neutral"}
@@ -111,6 +113,20 @@ def rate_limit_wait(e: Exception) -> float | None:
     if "rate limit" in msg:
         return 60.0
     return None  # a plain 403 (no access) is a real failure
+
+
+def with_backoff(fn: Callable[[], T], deadline: float) -> T:
+    """Call fn, waiting out rate limits (startup calls share the poll loop's patience)."""
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            limited = rate_limit_wait(e)
+            if limited is None or time.time() >= deadline:
+                raise
+            pause = max(0.0, min(limited, deadline - time.time()))
+            print(f"rate limited; waiting {pause:.0f}s", file=sys.stderr, flush=True)
+            time.sleep(pause)
 
 
 def first_line(s: str | None) -> str:
@@ -214,7 +230,10 @@ def events(old: dict, new: dict) -> list[str]:
     # coverage status), so one all-complete poll can be premature. A check that
     # appears after a report re-arms it.
     same_checks = same_head and set(new["checks"]) == set(old["checks"])
-    new["ci_reported"] = old.get("ci_reported", False) if same_checks else False
+    # Re-arm when the check set changes or any check is running again (a re-run of a
+    # failed job keeps its key, so the set alone would not notice).
+    rearm = not same_checks or not all_done(new)
+    new["ci_reported"] = False if rearm else old.get("ci_reported", False)
     if same_checks and all_done(new) and all_done(old) and not new["ci_reported"]:
         out.append(f"CI-DONE {ci_summary(new)}")
         new["ci_reported"] = True
@@ -257,6 +276,7 @@ def main() -> int:
         help="also ignore comments by LOGIN (repeatable; codecov[bot] is always ignored)",
     )
     a = ap.parse_args()
+    deadline = time.time() + a.timeout
 
     refs = []
     for ref in a.prs:
@@ -274,7 +294,7 @@ def main() -> int:
     ignore: set[str] = set()
     if not a.include_self:
         try:
-            ignore.add(gh.get("user")["login"])
+            ignore.add(with_backoff(lambda: gh.get("user")["login"], deadline))
         except urllib.error.HTTPError as e:
             if (
                 e.code != 403
@@ -293,7 +313,7 @@ def main() -> int:
     state = {}
     for repo, num in refs:
         try:
-            cur = snapshot(gh, repo, num, ignore)
+            cur = with_backoff(lambda: snapshot(gh, repo, num, ignore), deadline)
         except Exception as e:
             print(f"ERROR can't watch {repo}#{num}: {e}", flush=True)
             return 1
@@ -311,7 +331,6 @@ def main() -> int:
 
     tag = len(refs) > 1
     failures: dict[tuple[str, int], int] = {}
-    deadline = time.time() + a.timeout
     while any(s["state"] == "open" for s in state.values()) and time.time() < deadline:
         time.sleep(a.interval)
         fired = False
