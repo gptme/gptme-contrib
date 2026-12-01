@@ -54,6 +54,7 @@ from gptme_review.sweep_outcome import (
     is_deferred_review,
     is_quota_limited,
     is_superseded_head,
+    is_too_large_review,
     quarantined_head,
     quota_breaker_tripped,
     record_failure,
@@ -185,7 +186,10 @@ class _Executor:
         text = f"{stderr}\n{stdout}"
         reason = failure_reason(rc, stdout, stderr)
         limited = is_quota_limited(text)
-        too_large = "too_large" in text.lower()
+        # Only the reviewer's own marker, and only on stderr: stdout carries the
+        # review text, so a PR that mentions ``too_large`` would otherwise strike
+        # its own head and be classed ``pr_local`` instead of ``systemic``.
+        too_large = is_too_large_review(stderr)
         self.consecutive_quota = self.consecutive_quota + 1 if limited else 0
         self.rate_limited += limited
         self.too_large += too_large
@@ -346,9 +350,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         deadline_secs=args.deadline_secs,
     )
     state = _load_state(args.failure_state)
-    report = run_sweep(config, GhCliHost(), failure_state=state)
-    if args.failure_state is not None and state is not None:
-        _save_state(args.failure_state, state)
+    try:
+        report = run_sweep(config, GhCliHost(), failure_state=state)
+    finally:
+        # Strikes and clears recorded before an unexpected runner exception must
+        # still be persisted, or the next sweep re-reviews heads that should be
+        # quarantined or backed off.
+        if args.failure_state is not None and state is not None:
+            _save_state(args.failure_state, state)
     if report.listing_failures:
         print(f"LISTING FAILED: {', '.join(report.listing_failures)}", file=sys.stderr)
     for failure in report.failures:

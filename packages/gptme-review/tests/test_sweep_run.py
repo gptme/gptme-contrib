@@ -12,7 +12,11 @@ import pytest
 from gptme_review import sweep_run
 from gptme_review.shard import DEFERRED_SENTINEL, EXIT_DEFERRED
 from gptme_review.sweep import SweepConfig, SweepHost, sweep_identity
-from gptme_review.sweep_outcome import SUPERSEDED_HEAD_MARKER, record_failure
+from gptme_review.sweep_outcome import (
+    SUPERSEDED_HEAD_MARKER,
+    TOO_LARGE_MARKER,
+    record_failure,
+)
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 # select_candidates is stubbed, so the host is never touched.
@@ -118,7 +122,13 @@ def test_all_failed_systemic_exits_nonzero(candidates):
     ("outcomes", "klass"),
     [
         ({1: (1, "", "boom")}, "singleton"),
-        ({1: (1, "", "diff too_large"), 2: (1, "", "too_large")}, "pr_local"),
+        (
+            {
+                1: (1, "", f"error: cannot fetch diff\n{TOO_LARGE_MARKER}"),
+                2: (1, "", TOO_LARGE_MARKER),
+            },
+            "pr_local",
+        ),
     ],
 )
 def test_noise_and_pr_local_failures_exit_zero(candidates, outcomes, klass):
@@ -126,6 +136,26 @@ def test_noise_and_pr_local_failures_exit_zero(candidates, outcomes, klass):
     report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=Runner(outcomes))
     assert report.all_failed_class == klass
     assert report.exit_code == 0
+
+
+def test_too_large_mentioned_in_output_does_not_strike_a_healthy_head(candidates):
+    # A traceback or review text that merely mentions ``too_large`` must not
+    # quarantine the head or turn a systemic collapse into ``pr_local``.
+    state: dict[str, object] = {}
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner(
+        {
+            1: (1, "the diff touches too_large handling", "connection reset by peer"),
+            2: (1, "", "boom"),
+        }
+    )
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, failure_state=state, runner=runner
+    )
+    assert [f["too_large"] for f in report.failures] == [False, False]
+    assert report.all_failed_class == "systemic"
+    assert report.exit_code == 1
+    assert state == {}
 
 
 def test_quota_breaker_stops_before_the_rest_of_the_queue(candidates):
@@ -236,6 +266,25 @@ def test_unreadable_failure_state_starts_empty(tmp_path, capsys, content):
     path.write_bytes(content)
     assert sweep_run._load_state(path) == {}
     assert "ignoring unreadable" in capsys.readouterr().err
+
+
+def test_state_is_saved_when_the_sweep_raises(tmp_path, monkeypatch, capsys):
+    # Strikes recorded before an unexpected runner exception must survive; a lost
+    # ledger re-reviews heads that should be quarantined.
+    path = tmp_path / "state.json"
+    path.write_text("{}")
+    monkeypatch.setenv(sweep_run.LOGIN_ENV, "PeerBot")
+    monkeypatch.setenv(sweep_run.NAMESPACE_ENV, "peer")
+
+    def boom(config, host, *, failure_state=None, **kw):
+        assert failure_state is not None
+        failure_state["o/r#1"] = {"count": 1}
+        raise OSError("reviewer command missing")
+
+    monkeypatch.setattr(sweep_run, "run_sweep", boom)
+    with pytest.raises(OSError):
+        sweep_run.main(["--repos", "o/r", "--failure-state", str(path)])
+    assert sweep_run._load_state(path) == {"o/r#1": {"count": 1}}
 
 
 def test_save_state_replaces_atomically(tmp_path):

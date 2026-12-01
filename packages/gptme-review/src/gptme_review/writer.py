@@ -118,6 +118,10 @@ from gptme_review.shard import (
 )
 from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
+#: Imported for ``review_main``, whose functions are cloned into this module's
+#: globals by :func:`bind_io` and so cannot see ``review_main``'s own imports.
+from gptme_review.sweep_outcome import TOO_LARGE_MARKER  # noqa: F401
+
 #: Imported for ``review_main``, which reaches them only through ``_io``: a peer
 #: bound with :func:`default_io` falls back to these module globals.
 _IO_FALLBACK_NAMES = (
