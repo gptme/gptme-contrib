@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8")
         print(
-            f"wrote {args.output} ({scanned} workspace(s), {len(total)} package(s))",
+            f"wrote {args.output} ({scanned} workspace(s), {len(counts)} package(s))",
             file=sys.stderr,
         )
     else:
