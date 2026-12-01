@@ -245,7 +245,12 @@ def events(old: dict, new: dict) -> list[str]:
     )
     for key, (name, concl, done) in new["checks"].items():
         was = old["checks"].get(key) if same_head else None
-        fresh = was is None or not was[2] or old_ids.get(key) != new_ids.get(key)
+        fresh = (
+            was is None
+            or not was[2]
+            or was[1] != concl  # e.g. a status re-posted success -> failure
+            or old_ids.get(key) != new_ids.get(key)
+        )
         if done and concl not in OK and fresh:
             out.append(f"CI-FAIL {name}={concl} on {new['sha']}")
     # CI-DONE only once the same set of checks is complete on two polls in a row:
@@ -255,7 +260,11 @@ def events(old: dict, new: dict) -> list[str]:
     same_checks = same_head and set(new["checks"]) == set(old["checks"])
     # Re-arm when the check set changes or any check is running again (a re-run of a
     # failed job keeps its key, so the set alone would not notice).
-    rearm = not same_checks or not all_done(new) or reran
+    flipped = same_head and any(
+        k in old["checks"] and old["checks"][k][1] != v[1]
+        for k, v in new["checks"].items()
+    )
+    rearm = not same_checks or not all_done(new) or reran or flipped
     new["ci_reported"] = False if rearm else old.get("ci_reported", False)
     if same_checks and all_done(new) and all_done(old) and not new["ci_reported"]:
         out.append(f"CI-DONE {ci_summary(new)}")
