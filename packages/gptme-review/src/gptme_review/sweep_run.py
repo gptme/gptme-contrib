@@ -66,6 +66,9 @@ LOGIN_ENV = "AI_REVIEW_REVIEWER_LOGIN"
 NAMESPACE_ENV = "AI_REVIEW_MARKER_NAMESPACE"
 DEFAULT_REVIEW_TIMEOUT = 900.0
 DEFAULT_DEADLINE_SECS = 3300.0
+#: Seconds the reviewer's own deadline ends before the sweep's hard kill, so a
+#: slow review winds down cleanly instead of dying mid-publish.
+RUN_TIMEOUT_GRACE_SECS = 120.0
 
 #: All-failed classes that do not make the sweep exit non-zero. Each is a
 #: transient or per-PR condition that clears on its own (one failed PR, an
@@ -167,6 +170,15 @@ class _Executor:
             str(pr["number"]),
             *self.config.reviewer_args,
         ]
+        # The reviewer keeps its own whole-review deadline (default 1800s). Left
+        # alone, the hard kill below would land mid-review, possibly mid-publish.
+        # Only the default reviewer is known to accept the flag.
+        if self.config.reviewer_cmd == default_reviewer_cmd() and not any(
+            a == "--run-timeout" or a.startswith("--run-timeout=")
+            for a in self.config.reviewer_args
+        ):
+            budget = max(self.config.review_timeout - RUN_TIMEOUT_GRACE_SECS, 1.0)
+            cmd += ["--run-timeout", f"{budget:g}"]
         try:
             proc = self.runner(cmd, self.config.review_timeout)
             rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr

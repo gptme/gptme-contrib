@@ -83,6 +83,39 @@ def test_default_reviewer_is_the_peer_entry_point():
     assert cmd == (sys.executable, "-m", "gptme_review.review")
 
 
+def test_default_reviewer_deadline_ends_before_the_hard_kill(candidates):
+    # The reviewer's own deadline (default 1800s) outlives the sweep's kill; the
+    # default reviewer is told to finish inside review_timeout minus a grace.
+    candidates["o/r"] = [_pr(1)]
+    calls: list[list[str]] = []
+
+    def runner(cmd, timeout):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    config = sweep_run.SweepRunConfig(
+        sweep=_config().sweep, repos=("o/r",), review_timeout=900.0
+    )
+    sweep_run.run_sweep(config, HOST, now=NOW, runner=runner)
+    assert calls[0][-2:] == ["--run-timeout", "780"]
+
+
+def test_explicit_run_timeout_is_not_overridden(candidates):
+    candidates["o/r"] = [_pr(1)]
+    calls: list[list[str]] = []
+
+    def runner(cmd, timeout):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    config = sweep_run.SweepRunConfig(
+        sweep=_config().sweep, repos=("o/r",), reviewer_args=("--run-timeout=60",)
+    )
+    sweep_run.run_sweep(config, HOST, now=NOW, runner=runner)
+    assert calls[0].count("--run-timeout") == 0
+    assert "--run-timeout=60" in calls[0]
+
+
 def test_success_is_counted_from_exit_status_not_a_run_ledger(candidates, tmp_path):
     # Alice's shard-ledger note: sharded reviews write no per-review ledger row
     # (llm_review_call skips log_run when a shard label is set), so a clean exit
