@@ -47,23 +47,42 @@ class GitHub:
             "Authorization": f"Bearer {tok}",
             "Accept": "application/vnd.github+json",
         }
-        self._cache: dict[str, tuple[str, Any]] = {}
+        # url -> (etag, body, next page url)
+        self._cache: dict[str, tuple[str, Any, str | None]] = {}
 
-    def get(self, path: str) -> Any:
-        """GET with ETag revalidation; unchanged resources come from the cache for free."""
+    def _fetch(self, url: str) -> tuple[Any, str | None]:
+        """GET with ETag revalidation; unchanged pages come from the cache for free."""
         headers = dict(self._headers)
-        if path in self._cache:
-            headers["If-None-Match"] = self._cache[path][0]
-        req = urllib.request.Request(f"{API}/{path}", headers=headers)
+        if url in self._cache:
+            headers["If-None-Match"] = self._cache[url][0]
+        req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 body = json.load(r)
-                self._cache[path] = (r.headers.get("ETag", ""), body)
-                return body
+                m = re.search(r'<([^>]+)>;\s*rel="next"', r.headers.get("Link", ""))
+                nxt = m.group(1) if m else None
+                self._cache[url] = (r.headers.get("ETag", ""), body, nxt)
+                return body, nxt
         except urllib.error.HTTPError as e:
             if e.code == 304:
-                return self._cache[path][1]
+                _, body, nxt = self._cache[url]
+                return body, nxt
             raise
+
+    def get(self, path: str) -> Any:
+        return self._fetch(f"{API}/{path}")[0]
+
+    def get_all(self, path: str, key: str | None = None) -> list[Any]:
+        """Every page of a list endpoint (following Link rel=next), each page ETag-cached.
+
+        New comments land on the last page, so stopping at page one would miss them.
+        """
+        out: list[Any] = []
+        url: str | None = f"{API}/{path}"
+        while url:
+            body, url = self._fetch(url)
+            out.extend(body[key] if key else body)
+        return out
 
 
 def first_line(s: str | None) -> str:
@@ -88,14 +107,14 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
             "url": node.get("html_url", ""),
         }
 
-    for c in gh.get(f"repos/{repo}/issues/{num}/comments?per_page=100"):
+    for c in gh.get_all(f"repos/{repo}/issues/{num}/comments?per_page=100"):
         add("COMMENT", f"c{c['id']}", c, c["updated_at"])
-    for r in gh.get(f"repos/{repo}/pulls/{num}/reviews?per_page=100"):
+    for r in gh.get_all(f"repos/{repo}/pulls/{num}/reviews?per_page=100"):
         # An empty COMMENTED review is only the wrapper for inline comments.
         if r["state"] == "COMMENTED" and not r.get("body"):
             continue
         add("REVIEW", f"r{r['id']}", r, r.get("submitted_at") or "", r["state"].lower())
-    for c in gh.get(f"repos/{repo}/pulls/{num}/comments?per_page=100"):
+    for c in gh.get_all(f"repos/{repo}/pulls/{num}/comments?per_page=100"):
         add(
             "INLINE",
             f"i{c['id']}",
@@ -105,9 +124,9 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
         )
 
     checks: dict[str, tuple[str, bool]] = {}
-    for c in gh.get(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")[
-        "check_runs"
-    ]:
+    for c in gh.get_all(
+        f"repos/{repo}/commits/{sha}/check-runs?per_page=100", key="check_runs"
+    ):
         done = c["status"] == "completed"
         checks[c["name"]] = (
             (c["conclusion"] or c["status"]) if done else c["status"],
