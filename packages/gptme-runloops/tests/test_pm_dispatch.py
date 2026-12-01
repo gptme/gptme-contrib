@@ -2799,6 +2799,11 @@ _AMBIENT_WORKER_ENV_READS: dict[str, str] = {
         "same ambient-tag fallback for the grok-build backend; the resolved model "
         "crosses the boundary explicitly"
     ),
+    "BOB_SINGLE_SLOT_NAME": (
+        "container identity, set in the user manager's environment "
+        "(environment.d/50-bob-single-slot.conf), which transient units inherit; "
+        "unset falls back to 'bob', the brain container's own slot"
+    ),
 }
 
 

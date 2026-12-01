@@ -11,7 +11,13 @@ import pytest
 # inside such a slot inherits them, which flips config defaults (e.g. the gptme
 # canary timeout) and the self-merge env precedence that tests assert on.
 INHERITED_ENV_PREFIXES = ("PM_", "PROJECT_MONITORING_")
-INHERITED_ENV_NAMES = ("WORKSPACE_REPO", "SELF_MERGE_ALLOWED_PATHS")
+# BOB_SINGLE_SLOT_NAME is the container's account slot (environment.d); the
+# rate-limit marker tests assert its unset default.
+INHERITED_ENV_NAMES = (
+    "WORKSPACE_REPO",
+    "SELF_MERGE_ALLOWED_PATHS",
+    "BOB_SINGLE_SLOT_NAME",
+)
 
 
 @pytest.fixture(autouse=True)

@@ -725,6 +725,21 @@ def resolve_cc_sub_suffix(credentials_path: Path) -> str:
     return f"{sub}-" if sub else ""
 
 
+def _default_profile_suffix() -> str:
+    """Profile suffix when the credential symlink carries none.
+
+    One account per container (2026-11-17): the live credentials are a regular
+    file, so there is no ``.credentials.json.<sub>`` suffix to read. Writing the
+    unscoped ``claude-code-rate-limited-until.txt`` made readers treat the block
+    as fleet-global and parked every overflow profile (2026-11-30). Fall back to
+    the configured container slot, matching ``cc-rate-limit-block-file.py``.
+    """
+    slot = (os.environ.get("BOB_SINGLE_SLOT_NAME") or "").strip() or "bob"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", slot):
+        slot = "bob"
+    return f"{slot}-"
+
+
 def write_rate_limit_block_file(
     quota_dir: Path,
     rate_limit_type: str,
@@ -738,9 +753,13 @@ def write_rate_limit_block_file(
     ``seven_day_sonnet`` is model-scoped → separate ``...sonnet-rate-limited``
     file preserves opus access. A parseable epoch ``resets_at`` writes that
     time; otherwise +6 hours. Returns ``(path, human message)``.
+
+    An empty ``sub_suffix`` never produces the unscoped fleet-global name: it
+    resolves to the configured container slot (see ``_default_profile_suffix``).
     """
     now = now or datetime.now(timezone.utc)
     quota_dir.mkdir(parents=True, exist_ok=True)
+    sub_suffix = sub_suffix or _default_profile_suffix()
     if rate_limit_type == "seven_day_sonnet":
         block_file = (
             quota_dir / f"claude-code-{sub_suffix}sonnet-rate-limited-until.txt"
