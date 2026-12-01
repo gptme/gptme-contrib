@@ -1378,16 +1378,17 @@ def post_session(
         if error is not None:
             record_kwargs["error"] = error
 
-    # Harness supply: lessons injected during this session. gptme receipts are
-    # keyed by the session's own log dir, so they take precedence: the CC loader
-    # falls back to $CC_SESSION_ID, which a gptme worker spawned inside a Claude
-    # Code process tree inherits, and that would attach another session's lessons.
-    lesson_events = (
-        load_gptme_lesson_events(trajectory_path.parent)
-        if harness == "gptme" and trajectory_path is not None
-        else []
-    )
-    if not lesson_events:
+    # Harness supply: lessons injected during this session. gptme injects its
+    # own lessons and receipts them under the session's log dir, so the CC
+    # loader is never consulted for it: that loader falls back to
+    # $CC_SESSION_ID, which a gptme worker spawned inside a Claude Code process
+    # tree inherits, and an empty receipt store would then attach the parent's
+    # lessons to this record.
+    if harness == "gptme":
+        lesson_events = (
+            load_gptme_lesson_events(trajectory_path.parent) if trajectory_path is not None else []
+        )
+    else:
         # Defaults to $CC_SESSION_ID so callers inside the session's process
         # tree get this for free.
         lesson_events = load_lesson_events(harness_session_id)

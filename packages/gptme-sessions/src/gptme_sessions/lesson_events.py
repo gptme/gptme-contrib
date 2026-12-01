@@ -127,7 +127,10 @@ def load_gptme_lesson_events(
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             start = max(0, fh.tell() - tail_bytes)
-            fh.seek(start)
+            # Back up one byte so a line that begins exactly at ``start`` is not
+            # dropped by the partial-line skip below; a boundary inside a line
+            # still drops only that line's remainder.
+            fh.seek(start - 1 if start else 0)
             if start:
                 fh.readline()  # drop the partial first line
             lines = [line for line in fh if any(n in line for n in needles)]

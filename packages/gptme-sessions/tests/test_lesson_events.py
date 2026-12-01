@@ -195,3 +195,24 @@ def test_gptme_lesson_events_accepts_symlinked_logdir(tmp_path: Path) -> None:
 
     events = load_gptme_lesson_events(link / "run", receipts_dir=str(tmp_path))
     assert [e["event_id"] for e in events] == ["e1"]
+
+
+def test_gptme_lesson_events_tail_boundary_keeps_complete_line(
+    tmp_path: Path,
+) -> None:
+    """A tail window that starts exactly on a line boundary keeps that line."""
+    from gptme_sessions.lesson_events import load_gptme_lesson_events
+
+    logdir = tmp_path / "run"
+    rows = [
+        {"session_id": str(logdir), "event_id": "e1", "items": [{"item_id": "/a.md"}]},
+        {"session_id": str(logdir), "event_id": "e2", "items": [{"item_id": "/b.md"}]},
+    ]
+    _write_receipts(tmp_path / "lesson-items.jsonl", rows)
+    second_line_len = len(json.dumps(rows[1]) + "\n")
+    events = load_gptme_lesson_events(
+        logdir, receipts_dir=str(tmp_path), tail_bytes=second_line_len
+    )
+    # The window starts exactly at e2's first byte, so e1 is out of range by
+    # design; dropping the partial first line must not also drop e2.
+    assert [e["event_id"] for e in events] == ["e2"]

@@ -59,3 +59,33 @@ def test_post_session_gptme_receipts_outrank_inherited_cc_session(
         )
     assert [e["lesson_name"] for e in result.record.lesson_events] == ["own"]
     inherited.assert_not_called()
+
+
+def test_post_session_gptme_never_reads_inherited_cc_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Receipts enabled but empty must not fall through to the CC loader."""
+    logdir = tmp_path / "logs" / "run"
+    logdir.mkdir(parents=True)
+    trajectory = logdir / "conversation.jsonl"
+    trajectory.write_text("{}\n", encoding="utf-8")
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    (receipts / "lesson-items.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setenv("GPTME_LESSONS_ITEM_RECEIPTS_DIR", str(receipts))
+
+    store = SessionStore(sessions_dir=tmp_path / "sessions")
+    with patch.object(
+        _post_session_mod,
+        "load_lesson_events",
+        return_value=[{"lesson_file": "/l/other.md", "lesson_name": "other"}],
+    ) as inherited:
+        result = post_session(
+            store=store,
+            harness="gptme",
+            model="sonnet",
+            duration_seconds=60,
+            trajectory_path=trajectory,
+        )
+    assert result.record.lesson_events == []
+    inherited.assert_not_called()
