@@ -1,0 +1,229 @@
+"""run_sweep: select, dispatch a reviewer subprocess, classify (writer-port slice 4)."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import cast
+
+import pytest
+from gptme_review import sweep_run
+from gptme_review.shard import DEFERRED_SENTINEL, EXIT_DEFERRED
+from gptme_review.sweep import SweepConfig, SweepHost, sweep_identity
+from gptme_review.sweep_outcome import SUPERSEDED_HEAD_MARKER, record_failure
+
+NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+# select_candidates is stubbed, so the host is never touched.
+HOST = cast(SweepHost, object())
+
+
+def _pr(number: int, repo: str = "o/r", **extra: object) -> dict:
+    return {"repo": repo, "number": number, "headRefOid": f"h{number}", **extra}
+
+
+def _config(repos: Sequence[str] = ("o/r",), **kw: object) -> sweep_run.SweepRunConfig:
+    sweep = SweepConfig(
+        identity=sweep_identity("PeerBot", "peer"),
+        authors=None,
+        consensus_upgrade_repos=frozenset(),
+    )
+    return sweep_run.SweepRunConfig(
+        sweep=sweep,
+        repos=tuple(repos),
+        reviewer_cmd=("reviewer",),
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+@pytest.fixture
+def candidates(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict] | None]:
+    by_repo: dict[str, list[dict] | None] = {}
+
+    def fake_select(repo, config, host, now, **_kw):
+        return by_repo.get(repo, [])
+
+    monkeypatch.setattr(sweep_run, "select_candidates", fake_select)
+    return by_repo
+
+
+class Runner:
+    """Scripted reviewer: (returncode, stdout, stderr) per PR number."""
+
+    def __init__(self, outcomes: dict[int, tuple[int, str, str]]) -> None:
+        self.outcomes = outcomes
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd, timeout):
+        self.calls.append(list(cmd))
+        rc, out, err = self.outcomes.get(int(cmd[2]), (0, "", ""))
+        return subprocess.CompletedProcess(list(cmd), rc, out, err)
+
+
+def test_reviews_each_candidate_with_the_reviewer_command(candidates):
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner({})
+    report = sweep_run.run_sweep(
+        _config(reviewer_args=("--verify",)), HOST, now=NOW, runner=runner
+    )
+    assert runner.calls == [
+        ["reviewer", "o/r", "1", "--verify"],
+        ["reviewer", "o/r", "2", "--verify"],
+    ]
+    assert (report.attempted, report.succeeded, report.exit_code) == (2, 2, 0)
+
+
+def test_default_reviewer_is_the_peer_entry_point():
+    cmd = sweep_run.default_reviewer_cmd()
+    assert cmd == (sys.executable, "-m", "gptme_review.review")
+
+
+def test_success_is_counted_from_exit_status_not_a_run_ledger(candidates, tmp_path):
+    # Alice's shard-ledger note: sharded reviews write no per-review ledger row
+    # (llm_review_call skips log_run when a shard label is set), so a clean exit
+    # alone must count as success.
+    candidates["o/r"] = [_pr(1)]
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, runner=Runner({1: (0, "", "")})
+    )
+    assert report.succeeded == 1
+    assert report.failures == []
+
+
+def test_deferred_and_superseded_are_not_failures(candidates):
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner(
+        {
+            1: (EXIT_DEFERRED, "", DEFERRED_SENTINEL),
+            2: (1, "", f"head moved {SUPERSEDED_HEAD_MARKER}"),
+        }
+    )
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert (report.deferred, report.superseded, report.failures) == (1, 1, [])
+    assert report.all_failed_class is None
+    assert report.exit_code == 0
+
+
+def test_all_failed_systemic_exits_nonzero(candidates):
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner({1: (1, "", "boom"), 2: (1, "", "boom")})
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert report.all_failed_class == "systemic"
+    assert report.exit_code == 1
+    assert [f["reason"] for f in report.failures] == ["boom", "boom"]
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "klass"),
+    [
+        ({1: (1, "", "boom")}, "singleton"),
+        ({1: (1, "", "diff too_large"), 2: (1, "", "too_large")}, "pr_local"),
+    ],
+)
+def test_noise_and_pr_local_failures_exit_zero(candidates, outcomes, klass):
+    candidates["o/r"] = [_pr(n) for n in outcomes]
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=Runner(outcomes))
+    assert report.all_failed_class == klass
+    assert report.exit_code == 0
+
+
+def test_quota_breaker_stops_before_the_rest_of_the_queue(candidates):
+    candidates["o/r"] = [_pr(n) for n in range(1, 6)]
+    runner = Runner({n: (1, "", "HTTP 429 rate limit") for n in range(1, 6)})
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert report.stop_reason == "quota"
+    assert report.attempted == 3
+    assert report.all_failed_class == "rate_limited"
+    assert report.exit_code == 1
+
+
+def test_failure_state_quarantines_struck_out_heads_and_clears_on_success(
+    candidates,
+):
+    state: dict[str, object] = {}
+    for _ in range(3):
+        record_failure(state, _pr(1), NOW)
+    record_failure(state, _pr(2), NOW)
+    candidates["o/r"] = [_pr(1), _pr(2), _pr(3)]
+    runner = Runner({3: (1, "", "model returned unparseable output")})
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, failure_state=state, runner=runner
+    )
+    assert report.quarantined == ["o/r#1"]
+    assert [c[2] for c in runner.calls] == ["2", "3"]
+    assert "o/r#2" not in state  # cleared by the success
+    assert state["o/r#3"]["count"] == 1  # type: ignore[index]
+
+
+def test_provider_failures_do_not_strike_the_head(candidates):
+    # A quota or transport failure says nothing about the diff; recording it
+    # would quarantine healthy heads during an outage.
+    state: dict[str, object] = {}
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    runner = Runner({1: (1, "", "HTTP 429 rate limit"), 2: (1, "", "connection reset")})
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, failure_state=state, runner=runner
+    )
+    assert len(report.failures) == 2
+    assert state == {}
+
+
+def test_unreviewable_and_max_reviews_trim_the_queue(candidates):
+    candidates["o/r"] = [_pr(1, unreviewable=True), _pr(2), _pr(3), _pr(4)]
+    runner = Runner({})
+    report = sweep_run.run_sweep(_config(max_reviews=2), HOST, now=NOW, runner=runner)
+    assert [c[2] for c in runner.calls] == ["2", "3"]
+    assert report.selected == 2
+
+
+def test_listing_failure_on_every_repo_exits_nonzero(candidates):
+    candidates["a/b"] = None
+    candidates["c/d"] = None
+    report = sweep_run.run_sweep(_config(repos=("a/b", "c/d")), HOST, now=NOW)
+    assert report.listing_failures == ["a/b", "c/d"]
+    assert report.exit_code == 1
+
+
+def test_timeout_is_a_failure_not_a_crash(candidates):
+    candidates["o/r"] = [_pr(1)]
+
+    def runner(cmd, timeout):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
+    assert report.failures[0]["reason"] == "reviewer timed out"
+
+
+def test_deadline_stops_admission_after_the_first_review(candidates):
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    ticks = iter([0.0, 0.0, 100.0, 100.0, 100.0, 100.0])
+    report = sweep_run.run_sweep(
+        _config(review_timeout=60, deadline_secs=120),
+        HOST,
+        now=NOW,
+        runner=Runner({}),
+        clock=lambda: next(ticks, 100.0),
+    )
+    assert report.attempted == 1
+    assert report.stop_reason == "deadline"
+
+
+def test_cli_requires_an_identity(monkeypatch, capsys):
+    monkeypatch.delenv(sweep_run.LOGIN_ENV, raising=False)
+    monkeypatch.delenv(sweep_run.NAMESPACE_ENV, raising=False)
+    assert sweep_run.main(["--repos", "o/r"]) == 2
+    assert "no default reviewer identity" in capsys.readouterr().err
+
+
+def test_review_request_overrides_quarantine(candidates):
+    state: dict[str, object] = {}
+    for _ in range(3):
+        record_failure(state, _pr(1), NOW)
+    candidates["o/r"] = [_pr(1, requested_by="Maintainer")]
+    runner = Runner({})
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, failure_state=state, runner=runner
+    )
+    assert report.quarantined == []
+    assert report.succeeded == 1
