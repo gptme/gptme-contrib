@@ -1,0 +1,23 @@
+[project]
+name = "gptme-moshi"
+version = "0.1.0"
+description = "Moshi inbox notifications when a gptme session needs the human"
+requires-python = ">=3.10"
+dependencies = [
+    "gptme>=0.29.0",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0.0",
+]
+
+[project.entry-points."gptme.plugins"]
+gptme_moshi = "gptme_moshi:plugin"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gptme_moshi"]
