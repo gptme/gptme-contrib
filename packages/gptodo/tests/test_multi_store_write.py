@@ -1,0 +1,124 @@
+"""GPTODO_TASKS_PATH writes: each command acts in the owning store (gptme-contrib#2667)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import frontmatter
+import pytest
+from click.testing import CliRunner
+
+from gptodo.cli import cli
+
+
+def _task(directory: Path, name: str, state: str = "todo") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.md"
+    path.write_text(f"---\nstate: {state}\ncreated: 2026-12-01T10:00:00+00:00\n---\n\n# {name}\n")
+    return path
+
+
+def _state(path: Path) -> str:
+    return str(frontmatter.load(path).metadata["state"])
+
+
+@pytest.fixture
+def stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    # Store dirs are named tasks/: single-store commands read find_repo_root()/"tasks".
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.delenv("TASKS_REPO_ROOT", raising=False)
+    monkeypatch.setenv("GPTODO_AGENT_NAME", "tester")
+    monkeypatch.chdir(tmp_path)
+    personal, team = tmp_path / "personal" / "tasks", tmp_path / "team" / "tasks"
+    _task(personal, "write-report")
+    _task(personal, "shared-name")
+    _task(team, "shared-name")
+    _task(team, "deploy")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={personal}{os.pathsep}team={team}")
+    return personal, team
+
+
+def _run(*args: str):
+    return CliRunner().invoke(cli, list(args), catch_exceptions=False)
+
+
+def test_edit_plain_id_acts_in_the_owning_store(stores):
+    personal, team = stores
+    result = _run("edit", "deploy", "--set", "priority", "high")
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(team / "deploy.md").metadata["priority"] == "high"
+    assert not (personal / "deploy.md").exists()
+    # The routing is per command: the env var is restored afterwards.
+    assert "GPTODO_TASKS_DIR" not in os.environ
+
+
+def test_store_prefix_addresses_a_colliding_id(stores):
+    personal, team = stores
+    result = _run("edit", "shared-name", "--set", "state", "active")
+    assert result.exit_code == 2
+    assert "me:shared-name" in result.output and "team:shared-name" in result.output
+
+    result = _run("edit", "team:shared-name", "--set", "state", "active")
+    assert result.exit_code == 0, result.output
+    assert _state(team / "shared-name.md") == "active"
+    assert _state(personal / "shared-name.md") == "todo"
+
+
+def test_edit_refuses_ids_from_different_stores(stores):
+    result = _run("edit", "write-report", "deploy", "--set", "priority", "low")
+    assert result.exit_code == 2
+    assert "different stores" in result.output
+
+
+def test_claim_and_show_route_to_the_owning_store(stores):
+    _, team = stores
+    result = _run("claim", "team:deploy")
+    assert result.exit_code == 0, result.output
+    assert _state(team / "deploy.md") == "active"
+    result = _run("show", "deploy")
+    assert result.exit_code == 0, result.output
+
+
+def test_add_store_creates_in_named_store_and_prints_store_id(stores):
+    personal, team = stores
+    result = CliRunner().invoke(cli, ["add", "New thing", "--store", "team"], input="")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == "team:new-thing"
+    assert (team / "new-thing.md").exists()
+
+    result = CliRunner().invoke(cli, ["add", "Default thing"], input="")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == "me:default-thing"
+    assert (personal / "default-thing.md").exists()
+
+    result = CliRunner().invoke(cli, ["add", "Nope", "--store", "nope"], input="")
+    assert result.exit_code == 2
+    assert "unknown store" in result.output
+
+
+def test_archive_requires_store_with_several_stores(stores):
+    result = _run("archive", "--dry-run")
+    assert result.exit_code == 2
+    assert "--store" in result.output
+    assert _run("archive", "--dry-run", "--store", "team").exit_code == 0
+
+
+def test_store_directory_not_named_tasks_is_refused_for_writes(tmp_path, monkeypatch):
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    _task(tmp_path / "inbox", "item")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"in={tmp_path / 'inbox'}")
+    result = _run("edit", "item", "--set", "priority", "low")
+    assert result.exit_code == 2
+    assert "must be named 'tasks'" in result.output
+
+
+def test_single_store_add_output_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(tmp_path / "tasks"))
+    result = CliRunner().invoke(cli, ["add", "Plain task"], input="")
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == "plain-task"
+    result = CliRunner().invoke(cli, ["add", "X", "--store", "a"], input="")
+    assert result.exit_code == 2

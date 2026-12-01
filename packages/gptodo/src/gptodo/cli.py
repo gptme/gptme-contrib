@@ -126,6 +126,8 @@ from gptodo.utils import (
     find_repo_root,
     get_task_stores,
     load_store_tasks,
+    route_task_ids,
+    select_store,
     task_store_key,
     get_blocking_reasons,
     # Cache
@@ -282,6 +284,68 @@ def cli(verbose, tasks_dir):
         click.get_current_context().call_on_close(_restore_tasks_dir_env)
 
 
+def _set_tasks_dir_for_command(directory: Path) -> None:
+    """Point GPTODO_TASKS_DIR at one store until the command finishes."""
+    if directory.name != "tasks":
+        # Every single-store command reads ``find_repo_root() / "tasks"``, so a
+        # store directory with another name would silently read the wrong place.
+        raise click.UsageError(
+            f"store directory {directory} must be named 'tasks' to be written to"
+        )
+    old = os.environ.get("GPTODO_TASKS_DIR")
+    os.environ["GPTODO_TASKS_DIR"] = str(directory)
+
+    def restore() -> None:
+        if old is None:
+            os.environ.pop("GPTODO_TASKS_DIR", None)
+        else:
+            os.environ["GPTODO_TASKS_DIR"] = old
+
+    click.get_current_context().call_on_close(restore)
+
+
+def _use_owning_store(task_ids: list[str]) -> list[str]:
+    """Act on the store that owns ``task_ids`` (GPTODO_TASKS_PATH overlay).
+
+    Returns the ids with any ``store:`` prefix stripped. Without
+    GPTODO_TASKS_PATH this is a no-op, so the single-store case is unchanged.
+    """
+    try:
+        stores = get_task_stores()
+        if not stores:
+            return list(task_ids)
+        (_, directory), bare_ids = route_task_ids(list(task_ids), stores)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    _set_tasks_dir_for_command(directory)
+    return bare_ids
+
+
+def _get_task_stores_or_usage_error() -> list[tuple[str, Path]] | None:
+    try:
+        return get_task_stores()
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+
+
+def _use_named_store(name: str | None) -> str | None:
+    """Act on ``--store NAME`` (default: the first store).
+
+    Returns the selected store's name, or None in the single-store case.
+    """
+    try:
+        stores = get_task_stores()
+        if not stores:
+            if name is not None:
+                raise ValueError("--store needs GPTODO_TASKS_PATH")
+            return None
+        selected, directory = select_store(stores, name)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    _set_tasks_dir_for_command(directory)
+    return selected
+
+
 @cli.command("show")
 @click.argument("task_id", required=False)
 @click.option("--render/--raw", default=False, help="Render markdown content")
@@ -290,6 +354,8 @@ def show_(task_id, render):
 
     If task_id is not provided, it will show the first task found.
     """
+    if task_id:
+        (task_id,) = _use_owning_store([task_id])
     show(task_id, render=render)
 
 
@@ -2777,6 +2843,7 @@ def edit(
         - Date and time: 2025-05-05T10:00:00
         - With timezone: 2025-05-05T10:00:00+02:00
     """
+    task_ids = tuple(_use_owning_store(list(task_ids)))
     console = Console(stderr=output_json)
 
     def refuse(message: str, *, task_id: str | None = None, click_error: bool = False) -> NoReturn:
@@ -3426,6 +3493,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
         gptodo claim my-task --agent bob
         gptodo claim my-task --agent bob --force  # take over from another owner
     """
+    (task_id,) = _use_owning_store([task_id])
     console = Console()
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
@@ -4760,12 +4828,19 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
     is_flag=True,
     help="Emit machine-readable JSON (stable contract for scripts).",
 )
+@click.option(
+    "--store",
+    "store_name",
+    default=None,
+    help="With GPTODO_TASKS_PATH listing several stores: the store to archive in (required).",
+)
 def archive_cmd(
     older_than: int | None,
     states: tuple[str, ...],
     limit: int,
     dry_run: bool,
     output_json: bool,
+    store_name: str | None,
 ):
     """Move old terminal tasks from tasks/ to tasks/archive/.
 
@@ -4795,6 +4870,13 @@ def archive_cmd(
         gptodo archive --json
     """
     from gptodo.archive import ARCHIVE_DEFAULT_DAYS, ARCHIVE_STATES, apply_archive, plan_archive
+
+    # Archive moves files within one store. With several stores, name it rather
+    # than silently sweeping only the first.
+    stores = _get_task_stores_or_usage_error()
+    if store_name is None and stores and len(stores) > 1:
+        raise click.UsageError("archive acts on one store; pass --store NAME")
+    _use_named_store(store_name)
 
     days = ARCHIVE_DEFAULT_DAYS if older_than is None else older_than
     error = None
@@ -6013,6 +6095,13 @@ def import_issues(
     help="Store a body that opens with a '---' block of task metadata keys as plain text "
     "instead of refusing it.",
 )
+@click.option(
+    "--store",
+    "store_name",
+    default=None,
+    help="With GPTODO_TASKS_PATH: the store to create the task in (default: the first). "
+    "The printed id is then store:id.",
+)
 def add(
     title: str,
     priority: str,
@@ -6024,6 +6113,7 @@ def add(
     wait_value: str | None,
     body_stdin: bool,
     allow_frontmatter_body: bool,
+    store_name: str | None,
 ):
     """Create a new task from title and optional stdin body.
 
@@ -6058,6 +6148,8 @@ def add(
         EOF
     """
     import re
+
+    store = _use_named_store(store_name)
 
     # Initial-state contract: write the canonical state (aliases normalized),
     # and give a task born waiting or terminal the same metadata an edit into
@@ -6205,7 +6297,7 @@ def add(
             attempt += 1
 
     console.print(f"[green]✓ Created task:[/] {filepath}")
-    print(filepath.stem)
+    print(f"{store}:{filepath.stem}" if store else filepath.stem)
     if state == "waiting":
         _print_park_self_check(filepath.stem)
 

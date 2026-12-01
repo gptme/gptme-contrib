@@ -1686,6 +1686,65 @@ def load_store_tasks(stores: List[Tuple[str, Path]]) -> List[TaskInfo]:
     return tasks
 
 
+def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str, Path]:
+    """Pick a store by name; without a name, the first store is the default.
+
+    Raises ValueError on an unknown name.
+    """
+    if name is None:
+        return stores[0]
+    for store in stores:
+        if store[0] == name:
+            return store
+    known = ", ".join(n for n, _ in stores)
+    raise ValueError(f"unknown store {name!r} (known: {known})")
+
+
+def route_task_ids(
+    task_ids: List[str], stores: List[Tuple[str, Path]]
+) -> Tuple[Tuple[str, Path], List[str]]:
+    """Find the one store that owns ``task_ids`` and return it with bare ids.
+
+    ``store:id`` names the store explicitly. A plain id resolves to the store
+    whose directory holds ``<id>.md``; an id in several stores is ambiguous.
+    A plain id found nowhere routes to the default (first) store, so the
+    command reports it as not found there. A ``.md`` path routes to the store
+    whose directory contains it. Writes act on one store per invocation, so
+    ids owned by different stores are refused.
+
+    Raises ValueError on an unknown store, an ambiguous id, or mixed stores.
+    """
+    owners: Dict[str, Tuple[str, Path]] = {}
+    bare_ids: List[str] = []
+    for task_id in task_ids:
+        name, sep, rest = task_id.partition(":")
+        if sep and not task_id.endswith(".md") and any(n == name for n, _ in stores):
+            store = select_store(stores, name)
+            bare_ids.append(rest)
+        elif task_id.endswith(".md"):
+            path = Path(task_id).expanduser().resolve()
+            matches = [s for s in stores if path.is_relative_to(s[1].expanduser().resolve())]
+            store = matches[0] if matches else stores[0]
+            bare_ids.append(task_id)
+        else:
+            matches = [s for s in stores if (s[1] / f"{task_id}.md").exists()]
+            if len(matches) > 1:
+                options = ", ".join(f"{n}:{task_id}" for n, _ in matches)
+                raise ValueError(
+                    f"task {task_id!r} exists in several stores; use one of: {options}"
+                )
+            store = matches[0] if matches else stores[0]
+            bare_ids.append(task_id)
+        owners[store[0]] = store
+    if len(owners) > 1:
+        names = ", ".join(sorted(owners))
+        raise ValueError(
+            f"these tasks live in different stores ({names}); edit one store at a time"
+        )
+    (store,) = owners.values()
+    return store, bare_ids
+
+
 def task_store_key(task: TaskInfo) -> str:
     """Address a task as ``store:id`` when it came from a named store."""
     return f"{task.store}:{task.name}" if task.store else task.name
