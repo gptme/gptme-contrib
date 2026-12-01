@@ -921,6 +921,15 @@ def test_load_dependent_counts_rejects_bad_shape(tmp_path: Path) -> None:
 
 def test_load_dependent_counts_rejects_normalized_collision(tmp_path: Path) -> None:
     counts = tmp_path / "counts.json"
-    counts.write_text('{"repos_scanned": 2, "counts": {"gptme_rag": 1, "gptme-rag": 3}}')
+    counts.write_text('{"repos_scanned": 2, "counts": {"gptme_rag": 1, "gptme-rag": 2}}')
     with pytest.raises(ValueError, match="more than once"):
+        load_dependent_counts(counts)
+
+
+def test_load_dependent_counts_rejects_more_dependents_than_workspaces(
+    tmp_path: Path,
+) -> None:
+    counts = tmp_path / "counts.json"
+    counts.write_text('{"repos_scanned": 1, "counts": {"gptmail": 5}}')
+    with pytest.raises(ValueError, match="workspace"):
         load_dependent_counts(counts)

@@ -109,6 +109,13 @@ def main(argv: list[str] | None = None) -> int:
         total.update(count_workspace(workspace))
         scanned += 1
 
+    if not scanned:
+        # `repos_scanned: 0` with an empty map is not "nothing depends on these
+        # packages" — it is a scan that never ran. Publishing it would let a
+        # mistyped --workspace mark every stale experimental package `Remove`.
+        print("error: no workspace was scanned; refusing to publish", file=sys.stderr)
+        return 1
+
     counts = {name: n for name, n in total.items() if name in allowed}
     payload = {"repos_scanned": scanned, "counts": dict(sorted(counts.items()))}
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"

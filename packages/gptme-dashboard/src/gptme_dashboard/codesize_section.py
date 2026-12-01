@@ -85,6 +85,11 @@ def load_dependent_counts(path: Path) -> dict:
             raise ValueError("dependent counts must map package names to integers")
         if value < 0:
             raise ValueError("dependent counts cannot be negative")
+        if value > repos:
+            raise ValueError(
+                f"dependent counts give {name!r} {value} dependents but only "
+                f"{repos} workspace(s) were scanned"
+            )
         key = _package_name(name)
         if key in normalized:
             # Silently overwriting would make the result depend on JSON key

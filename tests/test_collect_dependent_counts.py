@@ -117,6 +117,29 @@ def test_refuses_to_publish_when_the_filter_resolves_to_nothing(
     assert not (tmp_path / "out.json").exists()
 
 
+def test_refuses_to_publish_when_nothing_was_scanned(tmp_path: Path, capsys) -> None:
+    """A mistyped --workspace must not publish an authoritative empty scan."""
+    module = _load_script()
+    checkout = tmp_path / "checkout"
+    _write(checkout / "pyproject.toml", '[project]\nname = "gptodo"\n')
+    missing = tmp_path / "does-not-exist"
+
+    exit_code = module.main(
+        [
+            "--workspace",
+            str(missing),
+            "--filter-to",
+            str(checkout),
+            "--output",
+            str(tmp_path / "out.json"),
+        ]
+    )
+
+    assert exit_code == 1
+    assert "no workspace was scanned" in capsys.readouterr().err
+    assert not (tmp_path / "out.json").exists()
+
+
 def test_keeps_only_packages_declared_in_the_filter_checkout(tmp_path: Path) -> None:
     module = _load_script()
     workspace = tmp_path / "workspace"
