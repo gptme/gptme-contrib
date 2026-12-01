@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from gptme_review import sweep_run
@@ -27,7 +27,7 @@ def _pr(number: int, repo: str = "o/r", **extra: object) -> dict:
     return {"repo": repo, "number": number, "headRefOid": f"h{number}", **extra}
 
 
-def _config(repos: Sequence[str] = ("o/r",), **kw: object) -> sweep_run.SweepRunConfig:
+def _config(repos: Sequence[str] = ("o/r",), **kw: Any) -> sweep_run.SweepRunConfig:
     sweep = SweepConfig(
         identity=sweep_identity("PeerBot", "peer"),
         authors=None,
@@ -37,7 +37,7 @@ def _config(repos: Sequence[str] = ("o/r",), **kw: object) -> sweep_run.SweepRun
         sweep=sweep,
         repos=tuple(repos),
         reviewer_cmd=("reviewer",),
-        **kw,  # type: ignore[arg-type]
+        **kw,
     )
 
 
@@ -83,7 +83,8 @@ def test_default_reviewer_is_the_peer_entry_point():
     assert cmd == (sys.executable, "-m", "gptme_review.review")
 
 
-def test_default_reviewer_deadline_ends_before_the_hard_kill(candidates):
+def test_default_reviewer_deadline_ends_before_the_hard_kill(candidates, monkeypatch):
+    monkeypatch.delenv("AI_REVIEW_RUN_TIMEOUT_S", raising=False)
     # The reviewer's own deadline (default 1800s) outlives the sweep's kill; the
     # default reviewer is told to finish inside review_timeout minus a grace.
     candidates["o/r"] = [_pr(1)]
