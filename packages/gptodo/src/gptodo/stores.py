@@ -45,10 +45,11 @@ def route_task_ids(
     A plain id found nowhere routes to the default (first) store, so the
     command reports it as not found there. A numeric id is the number ``list``
     shows over the merged stores; it resolves to that task's store and name. A ``.md`` path routes to the store
-    whose directory contains it. Writes act on one store per invocation, so
+    whose directory contains it; a path outside every store is refused. Writes act on one store per invocation, so
     ids owned by different stores are refused.
 
-    Raises ValueError on an unknown store, an ambiguous id, or mixed stores.
+    Raises ValueError on an unknown store, an ambiguous id, a path outside
+    every store, or mixed stores.
     """
     owners: Dict[str, Tuple[str, Path]] = {}
     bare_ids: List[str] = []
@@ -74,7 +75,12 @@ def route_task_ids(
         elif task_id.endswith(".md"):
             path = Path(task_id).expanduser().resolve()
             matches = [s for s in stores if path.is_relative_to(s[1].expanduser().resolve())]
-            store = matches[0] if matches else stores[0]
+            if not matches:
+                # Commands resolve a path by its basename inside the store they
+                # act on, so a default-store fallback would edit a same-named
+                # task there instead of the file that was named.
+                raise ValueError(f"{task_id} is not inside any store in GPTODO_TASKS_PATH")
+            store = matches[0]
             bare_ids.append(task_id)
         else:
             matches = [s for s in stores if (s[1] / f"{task_id}.md").exists()]

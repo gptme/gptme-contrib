@@ -133,3 +133,15 @@ def test_show_numeric_id_matches_the_merged_list_numbering(stores):
     result = _run("show", number)
     assert result.exit_code == 0, result.output
     assert "deploy" in result.output
+
+
+def test_path_outside_every_store_is_refused(stores, tmp_path):
+    # Commands resolve a path by basename in the store they act on, so routing
+    # an outside path to the default store would edit me:write-report.
+    personal, _ = stores
+    outside = _task(tmp_path / "other" / "tasks", "write-report")
+    result = _run("edit", str(outside), "--set", "state", "active")
+    assert result.exit_code == 2
+    assert "not inside any store" in result.output
+    assert _state(personal / "write-report.md") == "todo"
+    assert _state(outside) == "todo"
