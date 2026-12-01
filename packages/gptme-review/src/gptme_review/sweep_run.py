@@ -178,6 +178,12 @@ class _Executor:
             for a in self.config.reviewer_args
         ):
             budget = max(self.config.review_timeout - RUN_TIMEOUT_GRACE_SECS, 1.0)
+            # An operator-configured shorter deadline still wins: the flag would
+            # otherwise override the reviewer's env default and raise it.
+            try:
+                budget = min(budget, float(os.environ["AI_REVIEW_RUN_TIMEOUT_S"]))
+            except (KeyError, ValueError):
+                pass
             cmd += ["--run-timeout", f"{budget:g}"]
         try:
             proc = self.runner(cmd, self.config.review_timeout)

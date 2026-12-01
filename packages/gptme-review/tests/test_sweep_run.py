@@ -100,6 +100,22 @@ def test_default_reviewer_deadline_ends_before_the_hard_kill(candidates):
     assert calls[0][-2:] == ["--run-timeout", "780"]
 
 
+def test_env_run_timeout_cap_is_kept_when_shorter(candidates, monkeypatch):
+    monkeypatch.setenv("AI_REVIEW_RUN_TIMEOUT_S", "300")
+    candidates["o/r"] = [_pr(1)]
+    calls: list[list[str]] = []
+
+    def runner(cmd, timeout):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    config = sweep_run.SweepRunConfig(
+        sweep=_config().sweep, repos=("o/r",), review_timeout=900.0
+    )
+    sweep_run.run_sweep(config, HOST, now=NOW, runner=runner)
+    assert calls[0][-2:] == ["--run-timeout", "300"]
+
+
 def test_explicit_run_timeout_is_not_overridden(candidates):
     candidates["o/r"] = [_pr(1)]
     calls: list[list[str]] = []
