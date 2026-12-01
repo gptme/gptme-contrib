@@ -34,13 +34,49 @@ _WORDS_PER_TOKEN = 0.75
 _BOOK_NOISE_RE = re.compile(
     r"^\s*(exercises?|bibliography|references|index|acknowledg)", re.IGNORECASE
 )
-# Markdown ATX headers: capture level + text.
-_BOOK_HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+# Markdown ATX headers: capture level + text. CommonMark allows up to three
+# leading spaces; four or more is an indented code block, where a leading "#"
+# is a comment, not a heading.
+_BOOK_HEADER_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*$")
 # Numbered section headers like "2.1.3 Foo" (chapter-style "1 Foo" excluded —
 # too easily confused with ordinary numbered prose).
 _BOOK_NUMBERED_RE = re.compile(r"^(\d+(?:\.\d+)+)\s+\S.*$")
-# Prose chapter markers ("Chapter 2: ...", "Part I ...").
-_BOOK_CHAPTER_RE = re.compile(r"^(chapter|part)\b", re.IGNORECASE)
+# Number words accepted as chapter numbers, so "Chapter One" and "Part Two"
+# stay chapters. A number (digit, Roman, or word) is required so prose like
+# "Part of the problem ..." is not treated as a chapter marker.
+_CHAPTER_NUMBER_WORDS = (
+    "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
+    "fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|"
+    "fifty|sixty|seventy|eighty|ninety|hundred"
+)
+# Prose chapter markers ("Chapter 2: ...", "Part I ...", "Chapter One").
+_BOOK_CHAPTER_RE = re.compile(
+    rf"^(chapter|part)\s+(\d+|[ivxlc]+|(?:{_CHAPTER_NUMBER_WORDS}))\b", re.IGNORECASE
+)
+# Fenced code blocks: ``` or ~~~ (three or more), indented by at most three
+# spaces like any other CommonMark block construct. Content inside is code, so
+# a leading "#" there is a comment, not a heading.
+_BOOK_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _chapter_marker(line: str) -> str | None:
+    """Return ``line`` if it looks like a prose chapter heading, else None.
+
+    A number token after "chapter"/"part" is not enough: hard-wrapped prose
+    such as "Chapter 3 showed how lists are mutable, so", "Part one of the
+    solution is to copy the list" or "Chapter 3 - the interpreter walks the
+    AST" also starts that way. Require the first letter of whatever follows
+    the number to be capitalised, i.e. a title rather than a sentence
+    continuation.
+    """
+    m = _BOOK_CHAPTER_RE.match(line)
+    if not m:
+        return None
+    rest = line[m.end() :].strip()
+    first_alpha = next((c for c in rest if c.isalpha()), "")
+    if first_alpha.islower():
+        return None
+    return line
 
 
 def estimate_tokens(text: str) -> int:
@@ -104,21 +140,41 @@ def parse_book_text(
             buf = []
             fresh = 0
 
+    # Keep the opening run: a close must use the same character, be at least
+    # as long, and have only spaces/tabs after it. Other runs are literal code.
+    fence: str | None = None
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
 
+        fm = _BOOK_FENCE_RE.match(raw_line)
+        if fm:
+            run, tail = fm.groups()
+            if fence is None:
+                # Backtick info strings cannot themselves contain backticks.
+                if run[0] != "`" or "`" not in tail:
+                    fence = run
+                    continue
+            elif run[0] == fence[0] and len(run) >= len(fence) and not tail.strip(" \t"):
+                fence = None
+                continue
+
         header_text: str | None = None
         is_chapter = False
-        hm = _BOOK_HEADER_RE.match(line)
-        if hm:
-            header_text = hm.group(2).strip()
-            is_chapter = len(hm.group(1)) <= 2
-        elif _BOOK_CHAPTER_RE.match(line):
-            header_text, is_chapter = line, True
-        elif _BOOK_NUMBERED_RE.match(line):
-            header_text, is_chapter = line, False
+        # Inside a fenced code block nothing is a heading: a column-0
+        # "# comment" in a listing is code, not an H1 chapter.
+        if fence is None:
+            # Markdown headers may be indented by up to three spaces; deeper
+            # indentation means a code listing, where "# ..." is a comment.
+            hm = _BOOK_HEADER_RE.match(raw_line)
+            if hm:
+                header_text = hm.group(2).strip()
+                is_chapter = len(hm.group(1)) <= 2
+            elif _chapter_marker(line):
+                header_text, is_chapter = line, True
+            elif _BOOK_NUMBERED_RE.match(line):
+                header_text, is_chapter = line, False
 
         if header_text is not None:
             skipping = bool(_BOOK_NOISE_RE.match(header_text))

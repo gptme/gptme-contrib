@@ -433,3 +433,181 @@ def test_punctuation_does_not_turn_query_into_a_phrase(tmp_path: Path, query: st
 def test_query_without_terms_returns_nothing(tmp_path: Path) -> None:
     with BookIndex(tmp_path / "w.db") as idx:
         assert idx.search("?!, -") == []
+
+
+def test_indented_code_comments_and_prose_are_not_chapters():
+    """An indented ``# comment`` in a code listing and prose starting with
+    "Part of" must not become chapter labels; real headers still do."""
+    body = " ".join(["word"] * 80)
+    text = "\n".join(
+        [
+            "# Chapter 1 Variables",
+            body,
+            "    # compute the percentage of the hour that has elapsed",
+            body,
+            "Part of the problem with lists is aliasing.",
+            body,
+            "Part II Advanced",
+            body,
+        ]
+    )
+    docs = parse_book_text(
+        text, source="t", title="T", url="u", target_tokens=5000, min_chunk_tokens=10
+    )
+    chapters = {d.chapter for d in docs}
+    assert chapters == {"Chapter 1 Variables", "Part II Advanced"}
+
+
+def test_spelled_out_chapter_numbers_and_indented_headings():
+    """ "Chapter One" is a chapter (word numerals count), and headings indented
+    by up to three spaces are ATX headings, not body text."""
+    body = " ".join(["word"] * 80)
+    text = "\n".join(
+        [
+            "Chapter One Getting Started",
+            body,
+            "   ### Section Inside",
+            body,
+            "    # not a heading: four spaces is an indented code comment",
+            body,
+            "Part Two Advanced",
+            body,
+        ]
+    )
+    docs = parse_book_text(
+        text, source="t", title="T", url="u", target_tokens=5000, min_chunk_tokens=10
+    )
+    chapters = {d.chapter for d in docs}
+    assert chapters == {"Chapter One Getting Started", "Part Two Advanced"}
+    sections = {d.section for d in docs}
+    assert "Section Inside" in sections
+    # The indented comment stays body text, not a section boundary.
+    assert not any("not a heading" in s for s in sections)
+
+
+def test_wrapped_prose_chapter_references_are_not_chapters():
+    """A hard-wrapped prose line starting with "Chapter 3"/"Part one" is body
+    text, not a chapter heading: a heading's title is capitalised or follows a
+    separator, while prose continues in lower case."""
+    body = " ".join(["word"] * 80)
+    text = "\n".join(
+        [
+            "# Chapter 1 Variables",
+            body,
+            "Chapter 3 showed how lists are mutable, so",
+            body,
+            "Part one of the solution is to copy the list.",
+            body,
+            "Chapter 4, the interpreter evaluates the expression.",
+            body,
+            "Chapter 3 - the interpreter walks the AST",
+            body,
+            "Chapter 2.5 covers the design",
+            body,
+            "Chapter 2: Core Concepts",
+            body,
+            "Part Two Advanced Topics",
+            body,
+        ]
+    )
+    docs = parse_book_text(
+        text, source="t", title="T", url="u", target_tokens=5000, min_chunk_tokens=10
+    )
+    chapters = {d.chapter for d in docs}
+    assert chapters == {
+        "Chapter 1 Variables",
+        "Chapter 2: Core Concepts",
+        "Part Two Advanced Topics",
+    }
+    # The prose lines stay in the body instead of being dropped as headings.
+    contents = " ".join(d.content for d in docs)
+    assert "showed how lists are mutable" in contents
+    assert "solution is to copy the list" in contents
+    assert "walks the AST" in contents
+    assert "covers the design" in contents
+
+
+def test_fenced_code_comment_is_not_a_chapter():
+    """A column-0 "# comment" inside a fenced code block is code, not an H1
+    chapter; headings resume after the fence closes."""
+    body = " ".join(["word"] * 80)
+    text = "\n".join(
+        [
+            "# Chapter 1 Variables",
+            body,
+            "```python",
+            "# compute the percentage of the hour that has elapsed",
+            "minutes = 100",
+            "~~~",
+            "# a tilde line does not close a backtick fence",
+            "```",
+            body,
+            "~~~",
+            "# not a heading either",
+            "~~~",
+            body,
+            "    ```",
+            "# Chapter 2 Core Concepts",
+            body,
+        ]
+    )
+    docs = parse_book_text(
+        text, source="t", title="T", url="u", target_tokens=5000, min_chunk_tokens=10
+    )
+    chapters = {d.chapter for d in docs}
+    # The four-space-indented fence is an indented code block, not a fence, so
+    # the heading that follows it is still recognised.
+    assert chapters == {"Chapter 1 Variables", "Chapter 2 Core Concepts"}
+    contents = " ".join(d.content for d in docs)
+    assert "compute the percentage of the hour" in contents
+    assert "a tilde line does not close" in contents
+    assert "not a heading either" in contents
+    # Fence markers are syntax, not prose (an indented one is code, so kept).
+    assert "```python" not in contents
+    assert "~~~" in contents  # A mismatched fence inside code is literal content.
+
+
+@pytest.mark.parametrize(
+    ("opening", "literal", "closing"),
+    [
+        ("````python", "```", "````"),
+        ("~~~~python", "~~~", "~~~~"),
+        ("```python", "```not a closing fence", "```"),
+        ("~~~python", "~~~not a closing fence", "~~~"),
+        ("```python", "~~~", "````` \t"),
+        ("~~~python", "```", "~~~~~ \t"),
+    ],
+)
+def test_fences_require_matching_length_and_whitespace_close(opening, literal, closing):
+    text = "\n".join(
+        [
+            "# Chapter 1",
+            opening,
+            literal,
+            "# literal code comment",
+            closing,
+            "# Chapter 2",
+            "Body after the real closing fence.",
+            "# Exercises",
+            "This exercise must be skipped.",
+        ]
+    )
+    docs = parse_book_text(text, source="t", title="T", url="u", min_chunk_tokens=1)
+    assert [d.chapter for d in docs] == ["Chapter 1", "Chapter 2"]
+    assert literal in docs[0].content
+    assert "# literal code comment" in docs[0].content
+    assert not any("exercise must" in d.content for d in docs)
+
+
+def test_backtick_info_string_cannot_contain_backticks():
+    text = "\n".join(
+        [
+            "# Chapter 1",
+            "```x``` is inline code",
+            "# Chapter 2",
+            "Body after inline code, not inside a fence.",
+        ]
+    )
+    docs = parse_book_text(text, source="t", title="T", url="u", min_chunk_tokens=1)
+    assert [d.chapter for d in docs] == ["Chapter 1", "Chapter 2"]
+    assert "```x``` is inline code" in docs[0].content
