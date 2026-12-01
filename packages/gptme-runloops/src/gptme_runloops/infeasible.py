@@ -70,10 +70,10 @@ def dedup_key(account: str, reset_at: datetime) -> str:
     while a new week never does.
 
     The sanitized account name is only a readable prefix: sanitization is not
-    injective (``claude/alice`` and ``claude alice`` both become
-    ``claude-alice``), and two accounts sharing a reset instant would then
-    share a marker, so the second one would never be escalated. A short hash
-    of the raw account name keeps the key distinct without losing readability.
+    injective (``team/a`` and ``team a`` both become ``team-a``), and two
+    accounts sharing a reset instant would then share a marker, so the second
+    one would never be escalated. A short hash of the raw account name keeps
+    the key distinct without losing readability.
     """
     reset = reset_at
     if reset.tzinfo is None:
