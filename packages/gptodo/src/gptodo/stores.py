@@ -12,7 +12,13 @@ from typing import Dict, List, Tuple
 
 import click
 
-from gptodo.utils import DirectoryConfig, StateChecker, TaskInfo, get_task_stores
+from gptodo.utils import (
+    DirectoryConfig,
+    StateChecker,
+    TaskInfo,
+    get_task_stores,
+    load_store_tasks,
+)
 
 
 def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str, Path]:
@@ -37,7 +43,8 @@ def route_task_ids(
     ``store:id`` names the store explicitly. A plain id resolves to the store
     whose directory holds ``<id>.md``; an id in several stores is ambiguous.
     A plain id found nowhere routes to the default (first) store, so the
-    command reports it as not found there. A ``.md`` path routes to the store
+    command reports it as not found there. A numeric id is the number ``list``
+    shows over the merged stores; it resolves to that task's store and name. A ``.md`` path routes to the store
     whose directory contains it. Writes act on one store per invocation, so
     ids owned by different stores are refused.
 
@@ -45,9 +52,23 @@ def route_task_ids(
     """
     owners: Dict[str, Tuple[str, Path]] = {}
     bare_ids: List[str] = []
+    by_date: List[TaskInfo] | None = None
     for task_id in task_ids:
         name, sep, rest = task_id.partition(":")
-        if sep and not task_id.endswith(".md") and any(n == name for n, _ in stores):
+        if task_id.isdigit():
+            # ``list`` numbers the merged tasks of every store by creation date,
+            # so resolve the number the same way and route to its owner.
+            if by_date is None:
+                by_date = sorted(load_store_tasks(stores), key=lambda t: t.created)
+            idx = int(task_id) - 1
+            if 0 <= idx < len(by_date):
+                task = by_date[idx]
+                store = select_store(stores, task.store)
+                bare_ids.append(task.name)
+            else:
+                store = stores[0]
+                bare_ids.append(task_id)
+        elif sep and not task_id.endswith(".md") and any(n == name for n, _ in stores):
             store = select_store(stores, name)
             bare_ids.append(rest)
         elif task_id.endswith(".md"):

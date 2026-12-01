@@ -122,3 +122,14 @@ def test_single_store_add_output_is_unchanged(tmp_path, monkeypatch):
     assert result.stdout.strip() == "plain-task"
     result = CliRunner().invoke(cli, ["add", "X", "--store", "a"], input="")
     assert result.exit_code == 2
+
+
+def test_show_numeric_id_matches_the_merged_list_numbering(stores):
+    # ``list`` numbers the tasks of every store together; ``show N`` must open
+    # the task ``list`` printed as N, even when it lives in a later store.
+    listing = _run("list").output
+    line = next(ln for ln in listing.splitlines() if "team:deploy" in ln)
+    number = next(tok for tok in line.replace(".", " ").split() if tok.isdigit())
+    result = _run("show", number)
+    assert result.exit_code == 0, result.output
+    assert "deploy" in result.output
