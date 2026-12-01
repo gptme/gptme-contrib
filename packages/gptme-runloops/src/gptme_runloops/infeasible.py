@@ -15,6 +15,7 @@ Design: ``knowledge/technical-designs/fleet-capacity-planner.md`` section 4.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -67,12 +68,19 @@ def dedup_key(account: str, reset_at: datetime) -> str:
     Timezone-independent: the reset instant is normalized to UTC and rendered
     at minute precision, so two readers of the same reset collide as intended
     while a new week never does.
+
+    The sanitized account name is only a readable prefix: sanitization is not
+    injective (``claude/alice`` and ``claude alice`` both become
+    ``claude-alice``), and two accounts sharing a reset instant would then
+    share a marker, so the second one would never be escalated. A short hash
+    of the raw account name keeps the key distinct without losing readability.
     """
     reset = reset_at
     if reset.tzinfo is None:
         reset = reset.replace(tzinfo=timezone.utc)
     reset = reset.astimezone(timezone.utc)
-    return f"{_UNSAFE.sub('-', account)}.{reset.strftime('%Y%m%dT%H%M')}Z"
+    digest = hashlib.sha256(account.encode("utf-8")).hexdigest()[:8]
+    return f"{_UNSAFE.sub('-', account)}.{digest}.{reset.strftime('%Y%m%dT%H%M')}Z"
 
 
 def marker_path(state_dir: Path, account: str, reset_at: datetime) -> Path:

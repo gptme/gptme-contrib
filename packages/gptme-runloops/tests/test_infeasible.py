@@ -49,11 +49,22 @@ def test_no_need_is_never_infeasible():
 def test_dedup_key_is_timezone_independent():
     shifted = RESET.astimezone(timezone(timedelta(hours=2)))
     assert dedup_key("alice", RESET) == dedup_key("alice", shifted)
-    assert dedup_key("alice", RESET) == "alice.20261208T1558Z"
+    assert dedup_key("alice", RESET) == "alice.2bd806c9.20261208T1558Z"
 
 
 def test_dedup_key_sanitizes_account_names():
-    assert dedup_key("claude/alice bob", RESET) == "claude-alice-bob.20261208T1558Z"
+    assert dedup_key("claude/alice bob", RESET) == (
+        "claude-alice-bob.281b1191.20261208T1558Z"
+    )
+
+
+def test_dedup_key_distinguishes_accounts_that_sanitize_alike():
+    """Sanitization is not injective; a shared reset must not merge accounts."""
+    keys = {
+        dedup_key(name, RESET)
+        for name in ("claude/alice", "claude alice", "claude-alice", "claude:alice")
+    }
+    assert len(keys) == 4
 
 
 def test_dedup_key_changes_with_reset():
