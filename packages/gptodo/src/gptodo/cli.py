@@ -301,8 +301,13 @@ def show_(task_id, render):
     show(task_id, render=render)
 
 
-def show(task_id, render=False):
-    """Show detailed information about a task."""
+def show(task_id, render=False, tasks_dir: Path | None = None):
+    """Show detailed information about a task.
+
+    ``tasks_dir`` overrides the auto-detected ``tasks/`` directory, for callers
+    that already know which store owns the task (``next`` over
+    ``GPTODO_TASKS_PATH``, where a store need not be named ``tasks``).
+    """
     if render:
         from rich.theme import Theme
 
@@ -326,7 +331,8 @@ def show(task_id, render=False):
     else:
         console = Console()
     repo_root = find_repo_root(Path.cwd())
-    tasks_dir = repo_root / "tasks"
+    if tasks_dir is None:
+        tasks_dir = repo_root / "tasks"
 
     if not task_id:
         console.print("[red]Error: Task ID or filename required[/]")
@@ -379,8 +385,14 @@ def show(task_id, render=False):
     table.add_column("Key", style="bold")
     table.add_column("Value")
 
-    # Add metadata rows
-    table.add_row("File", str(task.path.relative_to(repo_root)))
+    # Add metadata rows. A store outside the repo root (GPTODO_TASKS_PATH) has
+    # no relative path, so show it in full rather than raising.
+    file_display = (
+        str(task.path.relative_to(repo_root))
+        if task.path.is_relative_to(repo_root)
+        else str(task.path)
+    )
+    table.add_row("File", file_display)
     table.add_row("State", task.state or "unknown")
     table.add_row("Created", task.created_ago)
     table.add_row("Modified", task.modified_ago)
@@ -4239,8 +4251,13 @@ def next_(output_json, use_cache, pool_filter, exclude_pool, limit, order):
 
     # Show task using same format as show command
     console.print(f"\n[bold blue]🏃 Next Task:[/] (Priority: {next_task.priority or 'none'})")
-    # Call show command directly instead of using callback
-    show(next_task.name)
+    # Call show command directly instead of using callback. In multi-store mode
+    # the name is the synthetic ``store:id``, so read the task's own store
+    # directory and pass the bare file name.
+    if stores:
+        show(next_task.path.stem, tasks_dir=next_task.path.parent)
+    else:
+        show(next_task.name)
 
 
 def _render_next_sequence(

@@ -97,6 +97,20 @@ def test_limit_simulation_unblocks_within_a_store(dirs):
     assert result["reachable"] == 2
 
 
+def test_plain_next_shows_the_task_from_its_store(dirs):
+    """The human-readable path must not hand the synthetic ``store:id`` to ``show``."""
+    personal, team = dirs
+    _task(personal, "write-report", priority="low")
+    _task(team, "deploy", priority="high")
+    result = CliRunner().invoke(cli, ["next"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert "Next Task" in result.output
+    assert "not found" not in result.output
+    assert "# deploy" in result.output
+    # The File row points at the owning store's file, not the default tasks/.
+    assert "team-inbox/deploy.md" in result.output
+
+
 def test_single_store_next_is_unchanged(tmp_path, monkeypatch):
     monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
     tasks_dir = tmp_path / "tasks"
