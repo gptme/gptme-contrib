@@ -100,6 +100,12 @@ from gptodo.gate import parse_gate
 
 # Import utilities directly from utils
 # Using absolute imports (not relative) for uv script compatibility
+from gptodo.stores import (
+    check_all_stores,
+    get_task_stores_or_usage_error,
+    use_named_store,
+    use_owning_store,
+)
 from gptodo.utils import (
     # Constants
     CONFIGS,
@@ -108,7 +114,6 @@ from gptodo.utils import (
     STATE_STYLES,
     # Data classes
     DirectoryConfig,
-    StateChecker,
     TaskInfo,
     # Phase 5: Effective state CLI (bob#240)
     compute_effective_state,
@@ -290,6 +295,8 @@ def show_(task_id, render):
 
     If task_id is not provided, it will show the first task found.
     """
+    if task_id:
+        (task_id,) = use_owning_store([task_id])
     show(task_id, render=render)
 
 
@@ -1507,7 +1514,9 @@ def print_status_section(
             state_info = f", {state_text}"
 
         # Print task info
-        console.print(f"  {task.name}{subtask_str}{priority_str} ({task.created_ago}{state_info})")
+        console.print(
+            f"  {task_store_key(task)}{subtask_str}{priority_str} ({task.created_ago}{state_info})"
+        )
 
         # Show issues inline
         if task.issues:
@@ -1668,8 +1677,7 @@ def check_directory(
     second time.
     """
     config = CONFIGS[dir_type]
-    checker = StateChecker(repo_root, config)
-    results = checker.check_all()
+    results = check_all_stores(repo_root, config)
     results = _filter_status_results_by_pool(
         results,
         pool_filter=pool_filter,
@@ -1971,10 +1979,10 @@ def status(
         if all:
             payload: Dict[str, Any] = {"all": True, "types": {}}
             for type_name in CONFIGS.keys():
-                results = StateChecker(repo_root, CONFIGS[type_name]).check_all()
+                results = check_all_stores(repo_root, CONFIGS[type_name])
                 payload["types"][type_name] = _build_status_json(type_name, results)
         else:
-            results = StateChecker(repo_root, CONFIGS[type]).check_all()
+            results = check_all_stores(repo_root, CONFIGS[type])
             payload = _build_status_json(type, results)
         # Apply pool filter to JSON task list (post-processing; avoids touching check_all())
         if pool_filter is not None or exclude_pool is not None:
@@ -2051,7 +2059,7 @@ def status(
                 config = CONFIGS[dir_type]
                 console.print(f"\n{config.emoji} {dir_type.title()} Issues:")
                 for item in issue_items:
-                    console.print(f"  • {item.name}: {', '.join(item.issues)}")
+                    console.print(f"  • {task_store_key(item)}: {', '.join(item.issues)}")
 
         if not has_issues:
             console.print("\n[green]No issues found![/]")
@@ -2334,12 +2342,13 @@ def check_waiting(fix: bool, verbose: bool):
 
     console = Console()
 
-    # Find repo root and tasks directory
-    repo_root = find_repo_root(Path.cwd())
-    tasks_dir = repo_root / "tasks"
-
-    # Load all tasks
-    all_tasks = load_tasks(tasks_dir)
+    # With GPTODO_TASKS_PATH, check every store; --fix writes to task.path,
+    # which is already the owning store.
+    stores = get_task_stores_or_usage_error()
+    if stores:
+        all_tasks = load_store_tasks(stores)
+    else:
+        all_tasks = load_tasks(find_repo_root(Path.cwd()) / "tasks")
     if not all_tasks:
         console.print("[yellow]No tasks found in tasks directory![/]")
         return
@@ -2367,7 +2376,9 @@ def check_waiting(fix: bool, verbose: bool):
         if not checkable:
             skipped_count += 1
             if verbose:
-                console.print(f"[dim]{task.id}: Only task deps (handled by unblock.py)[/]")
+                console.print(
+                    f"[dim]{task_store_key(task)}: Only task deps (handled by unblock.py)[/]"
+                )
             continue
 
         # Check each condition
@@ -2388,17 +2399,19 @@ def check_waiting(fix: bool, verbose: bool):
             if fix:
                 if not clear_resolved_conditions(task.path, task.metadata.get("waiting_for")):
                     pending_count += 1
-                    console.print(f"[yellow]⏳ {task.id}: Conditions changed; recheck required[/]")
+                    console.print(
+                        f"[yellow]⏳ {task_store_key(task)}: Conditions changed; recheck required[/]"
+                    )
                     continue
-                changes_made.append(task.id)
+                changes_made.append(task_store_key(task))
                 console.print(
                     "  [cyan]→ Removed resolved external conditions; task deps retained[/]"
                 )
             resolved_count += 1
-            console.print(f"[green]✓ {task.id}[/]: {status_str}")
+            console.print(f"[green]✓ {task_store_key(task)}[/]: {status_str}")
         else:
             pending_count += 1
-            console.print(f"[yellow]⏳ {task.id}[/]: {status_str}")
+            console.print(f"[yellow]⏳ {task_store_key(task)}[/]: {status_str}")
 
     # Summary
     console.print("\n[bold]Summary:[/]")
@@ -2777,6 +2790,7 @@ def edit(
         - Date and time: 2025-05-05T10:00:00
         - With timezone: 2025-05-05T10:00:00+02:00
     """
+    task_ids = tuple(use_owning_store(list(task_ids)))
     console = Console(stderr=output_json)
 
     def refuse(message: str, *, task_id: str | None = None, click_error: bool = False) -> NoReturn:
@@ -3426,6 +3440,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
         gptodo claim my-task --agent bob
         gptodo claim my-task --agent bob --force  # take over from another owner
     """
+    (task_id,) = use_owning_store([task_id])
     console = Console()
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
@@ -4760,12 +4775,19 @@ def expire(days: int, states: tuple[str, ...], dry_run: bool, output_json: bool)
     is_flag=True,
     help="Emit machine-readable JSON (stable contract for scripts).",
 )
+@click.option(
+    "--store",
+    "store_name",
+    default=None,
+    help="With GPTODO_TASKS_PATH listing several stores: the store to archive in (required).",
+)
 def archive_cmd(
     older_than: int | None,
     states: tuple[str, ...],
     limit: int,
     dry_run: bool,
     output_json: bool,
+    store_name: str | None,
 ):
     """Move old terminal tasks from tasks/ to tasks/archive/.
 
@@ -4795,6 +4817,13 @@ def archive_cmd(
         gptodo archive --json
     """
     from gptodo.archive import ARCHIVE_DEFAULT_DAYS, ARCHIVE_STATES, apply_archive, plan_archive
+
+    # Archive moves files within one store. With several stores, name it rather
+    # than silently sweeping only the first.
+    stores = get_task_stores_or_usage_error()
+    if store_name is None and stores and len(stores) > 1:
+        raise click.UsageError("archive acts on one store; pass --store NAME")
+    use_named_store(store_name)
 
     days = ARCHIVE_DEFAULT_DAYS if older_than is None else older_than
     error = None
@@ -6013,6 +6042,13 @@ def import_issues(
     help="Store a body that opens with a '---' block of task metadata keys as plain text "
     "instead of refusing it.",
 )
+@click.option(
+    "--store",
+    "store_name",
+    default=None,
+    help="With GPTODO_TASKS_PATH: the store to create the task in (default: the first). "
+    "The printed id is then store:id.",
+)
 def add(
     title: str,
     priority: str,
@@ -6024,6 +6060,7 @@ def add(
     wait_value: str | None,
     body_stdin: bool,
     allow_frontmatter_body: bool,
+    store_name: str | None,
 ):
     """Create a new task from title and optional stdin body.
 
@@ -6058,6 +6095,8 @@ def add(
         EOF
     """
     import re
+
+    store = use_named_store(store_name)
 
     # Initial-state contract: write the canonical state (aliases normalized),
     # and give a task born waiting or terminal the same metadata an edit into
@@ -6205,7 +6244,7 @@ def add(
             attempt += 1
 
     console.print(f"[green]✓ Created task:[/] {filepath}")
-    print(filepath.stem)
+    print(f"{store}:{filepath.stem}" if store else filepath.stem)
     if state == "waiting":
         _print_park_self_check(filepath.stem)
 
