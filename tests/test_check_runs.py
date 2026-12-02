@@ -107,6 +107,59 @@ def test_latest_checks_treats_unix_epoch_start_as_unset() -> None:
     assert queued in kept
 
 
+def test_latest_checks_queued_rerun_wins_regardless_of_input_order() -> None:
+    # The rollup's order is not a contract; a pending run must win the context
+    # in either order so the caller cannot be handed the superseded success.
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "0001-01-01T00:00:00Z",
+    }
+    older = _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z")
+    for order in ([older, queued], [queued, older]):
+        kept = latest_checks(order)
+        assert kept == [queued]
+
+
+def test_latest_checks_drops_a_run_cancelled_before_it_started() -> None:
+    # A re-triggered workflow cancels jobs that were still queued; those carry
+    # conclusion CANCELLED, an unset startedAt and a real completedAt. They are
+    # the *older* run and must not keep CI red after the rerun succeeds.
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:53Z",
+    }
+    kept = latest_checks(
+        [
+            cancelled_before_start,
+            _check("Detect changes", "SUCCESS", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_keeps_a_lone_run_cancelled_before_it_started() -> None:
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:53Z",
+    }
+    kept = latest_checks([cancelled_before_start])
+    assert [c["conclusion"] for c in kept] == ["CANCELLED"]
+
+
 def test_latest_checks_does_not_collapse_same_job_in_different_workflows() -> None:
     # Two workflows can both have a "Detect changes" job; a cancelled one is
     # not superseded by a success in a different workflow.

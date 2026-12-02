@@ -5,19 +5,36 @@ from __future__ import annotations
 from typing import Any
 
 # Go serialises an unset ``time.Time`` as its zero value, and ``gh`` passes that
-# through verbatim for a CheckRun that has not started yet (QUEUED/PENDING).
-# Comparing it as a timestamp would sort it *before* every real run, so an
-# older completed entry would win the context and hide the queued rerun — a
-# fail-open. Treat both the zero value and the Unix epoch as "no start time".
-_UNSET_START_PREFIXES = ("0001-01-01", "1970-01-01")
+# through verbatim. A CheckRun that never started (still queued, or cancelled
+# before its first job ran) carries this instead of a real timestamp. Comparing
+# it as a string would sort it *before* every real run, which is wrong in both
+# directions, so it is never used as a timestamp.
+_UNSET_TIME_PREFIXES = ("0001-01-01", "1970-01-01")
 
 
-def _started_at(check: dict[str, Any]) -> str:
-    """Return the check's start time, or ``""`` when it has not started."""
-    started = str(check.get("startedAt") or check.get("started_at") or "")
-    if started.startswith(_UNSET_START_PREFIXES):
+def _real_time(value: Any) -> str:
+    """Return an ISO timestamp, or ``""`` for unset/zero values."""
+    text = str(value or "")
+    if text.startswith(_UNSET_TIME_PREFIXES):
         return ""
-    return started
+    return text
+
+
+def _recency(check: dict[str, Any]) -> tuple[int, str]:
+    """Sort key ordering a check's run against others in the same context.
+
+    Prefer ``startedAt``; fall back to ``completedAt`` so a run cancelled before
+    it started (start unset, completion real) still sorts by when it happened
+    rather than before everything. A run with no usable timestamp at all is
+    treated as the *newest*: it has not started yet, so it must not be outranked
+    by an older completed run — the caller then sees its pending status and
+    fails closed.
+    """
+    for field in ("startedAt", "started_at", "completedAt", "completed_at"):
+        stamp = _real_time(check.get(field))
+        if stamp:
+            return (0, stamp)
+    return (1, "")
 
 
 def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -31,10 +48,9 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     become eligible. Grouping by workflow keeps two workflows that share a job
     name (e.g. ``Detect changes``) as separate contexts.
 
-    Entries without a name/context or a start time (legacy StatusContexts, and
-    check runs that have not started yet) are returned untouched. A queued run
-    therefore stays visible to the caller's status/conclusion checks and fails
-    closed instead of being outranked by an older completed run.
+    Entries without a name/context (legacy StatusContexts) are returned
+    untouched. Entries with a name always collapse, including ones that never
+    started: see :func:`_recency` for why that is the fail-closed choice.
     """
     latest: dict[tuple[str, str], dict[str, Any]] = {}
     passthrough: list[dict[str, Any]] = []
@@ -43,13 +59,11 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             passthrough.append(check)
             continue
         name = check.get("name") or check.get("context")
-        started = _started_at(check)
-        if not name or not started:
+        if not name:
             passthrough.append(check)
             continue
         key = (str(check.get("workflowName") or ""), str(name))
         previous = latest.get(key)
-        previous_started = _started_at(previous) if previous is not None else ""
-        if previous is None or started > previous_started:
+        if previous is None or _recency(check) > _recency(previous):
             latest[key] = check
     return passthrough + list(latest.values())
