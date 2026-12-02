@@ -841,14 +841,23 @@ def test_adjudication_runs_full_consensus_whatever_the_caller_asked_for(
     assert _published_history(calls, w)[-1]["adjudicated"] is True
 
 
-def test_adjudication_is_not_stamped_on_a_one_pass_outage_run(
-    monkeypatch, capsys, tmp_path
+@pytest.mark.parametrize(
+    "flags",
+    [
+        [
+            *("--outage-single-pass", "--passes", "1"),
+            *("--min-agreement", "1", "--engine", "subscription"),
+        ],
+        ["--engine", "agent"],
+    ],
+    ids=["one-pass-outage", "agent-engine"],
+)
+def test_adjudication_is_not_stamped_on_a_run_without_consensus(
+    monkeypatch, capsys, tmp_path, flags
 ):
     calls: list = []
     io = _capped_io(calls, [_blocking(c) for c in "bcde"], monkeypatch, tmp_path)
     w = writer.bind_io(io)
-    argv = ["alice/repo", "7", "--outage-single-pass", "--passes", "1"]
-    argv += ["--min-agreement", "1", "--engine", "subscription"]
-    assert w.review_main(argv) == 0
+    assert w.review_main(["alice/repo", "7", *flags]) == 0
     assert "review_round_cap" in capsys.readouterr().out
     assert [c for c in calls if c[0] == "cap"] == [("cap", "a" * 12)]
