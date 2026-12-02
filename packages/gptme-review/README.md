@@ -206,6 +206,11 @@ count reviews. Deferred and superseded runs are not failures. The sweep exits
 non-zero when every repository listing fails, or when every spent review failed
 for a reason no transient class explains (a single PR, diffs too large, quota
 exhaustion and capacity refusals all exit 0). A quota breaker stops the queue after three consecutive quota failures with no success.
+Superseded, quota, capacity and too-large outcomes are read from marker lines
+the reviewer prints on stderr (`sweep_outcome.*_MARKER`), matched as whole
+lines. A custom reviewer command must print them too, or its failures count as
+unexplained.
+
 `--failure-state` enables per-head backoff and quarantine.
 
 REVIEW-key budget preflight, outage and subscription routing, fallback engines,

@@ -13,7 +13,10 @@ from gptme_review import sweep_run
 from gptme_review.shard import DEFERRED_SENTINEL, EXIT_DEFERRED
 from gptme_review.sweep import SweepConfig, SweepHost, sweep_identity
 from gptme_review.sweep_outcome import (
+    CAPACITY_MARKER,
+    QUOTA_MARKER,
     SUPERSEDED_HEAD_MARKER,
+    SUPERSEDED_MARKER,
     TOO_LARGE_MARKER,
     record_failure,
 )
@@ -150,7 +153,7 @@ def test_deferred_and_superseded_are_not_failures(candidates):
     runner = Runner(
         {
             1: (EXIT_DEFERRED, "", DEFERRED_SENTINEL),
-            2: (1, "", f"head moved {SUPERSEDED_HEAD_MARKER}"),
+            2: (2, "", f"{SUPERSEDED_MARKER}\nerror: head moved"),
         }
     )
     report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
@@ -211,7 +214,10 @@ def test_too_large_mentioned_in_output_does_not_strike_a_healthy_head(candidates
 def test_consensus_capacity_refusal_exits_zero(candidates):
     # routing refuses before any spend when too few reviewer families are
     # admitted; that is transient, not a broken reviewer.
-    refusal = "error: only 1 independent reviewer(s) are available, need 2"
+    refusal = (
+        f"{CAPACITY_MARKER}\n"
+        "error: only 1 independent reviewer(s) are available, need 2"
+    )
     candidates["o/r"] = [_pr(1), _pr(2)]
     runner = Runner({1: (2, "", refusal), 2: (2, "", refusal)})
     report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
@@ -221,9 +227,12 @@ def test_consensus_capacity_refusal_exits_zero(candidates):
 
 
 def test_capacity_mixed_with_quota_is_transient_mix(candidates):
-    refusal = "error: only 1 independent reviewer(s) are available, need 2"
+    refusal = (
+        f"{CAPACITY_MARKER}\n"
+        "error: only 1 independent reviewer(s) are available, need 2"
+    )
     candidates["o/r"] = [_pr(1), _pr(2)]
-    runner = Runner({1: (2, "", refusal), 2: (1, "", "HTTP 429 rate limit")})
+    runner = Runner({1: (2, "", refusal), 2: (1, "", f"{QUOTA_MARKER}\nHTTP 429")})
     report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
     assert report.all_failed_class == "transient_mix"
     assert report.exit_code == 0
@@ -260,7 +269,7 @@ def test_too_large_failure_reason_keeps_the_diagnostic(candidates):
 
 def test_quota_breaker_stops_before_the_rest_of_the_queue(candidates):
     candidates["o/r"] = [_pr(n) for n in range(1, 6)]
-    runner = Runner({n: (1, "", "HTTP 429 rate limit") for n in range(1, 6)})
+    runner = Runner({n: (1, "", f"{QUOTA_MARKER}\nHTTP 429") for n in range(1, 6)})
     report = sweep_run.run_sweep(_config(), HOST, now=NOW, runner=runner)
     assert report.stop_reason == "quota"
     assert report.attempted == 3
@@ -292,7 +301,9 @@ def test_provider_failures_do_not_strike_the_head(candidates):
     # would quarantine healthy heads during an outage.
     state: dict[str, object] = {}
     candidates["o/r"] = [_pr(1), _pr(2)]
-    runner = Runner({1: (1, "", "HTTP 429 rate limit"), 2: (1, "", "connection reset")})
+    runner = Runner(
+        {1: (1, "", f"{QUOTA_MARKER}\nHTTP 429"), 2: (1, "", "connection reset")}
+    )
     report = sweep_run.run_sweep(
         _config(), HOST, now=NOW, failure_state=state, runner=runner
     )
@@ -456,3 +467,48 @@ def test_save_state_creates_the_parent_directory(tmp_path):
     path = tmp_path / "state" / "nested" / "state.json"
     sweep_run._save_state(path, {"k": 1})
     assert sweep_run._load_state(path) == {"k": 1}
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        f"  dropped (quote not found in a.py): '{SUPERSEDED_HEAD_MARKER}'",
+        f"  dropped (quote not found in a.py): '{SUPERSEDED_MARKER}'",
+        f"  dropped (quote not found in a.py): '{QUOTA_MARKER}'",
+        "  verifier dropped (x): a.py:1 retries on HTTP 429 and the rate limit",
+        "  suppressed: only 1 independent reviewer(s) are available",
+    ],
+)
+@pytest.mark.parametrize("marker_on_stdout", [False, True])
+def test_echoed_finding_text_does_not_reclassify_a_failure(
+    candidates, echo, marker_on_stdout
+):
+    """#2693: model-derived text must not hide a systemic collapse."""
+    state: dict[str, object] = {}
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    # A dry-run review body on stdout may hold a marker on a line of its own.
+    stdout = f"{SUPERSEDED_MARKER}\n{QUOTA_MARKER}\n" if marker_on_stdout else ""
+    failed = (2, stdout, f"{echo}\nerror: publish failed")
+    report = sweep_run.run_sweep(
+        _config(),
+        HOST,
+        now=NOW,
+        failure_state=state,
+        runner=Runner({1: failed, 2: failed}),
+    )
+    assert report.superseded == 0
+    assert [(f["rate_limited"], f["capacity"]) for f in report.failures] == [
+        (False, False),
+        (False, False),
+    ]
+    assert report.all_failed_class == "systemic"
+    assert report.exit_code == 1
+
+
+def test_marker_on_stdout_with_blank_stderr_is_not_trusted(candidates):
+    candidates["o/r"] = [_pr(1), _pr(2)]
+    failed = (1, f"{QUOTA_MARKER}\n{CAPACITY_MARKER}\n{TOO_LARGE_MARKER}\n", "")
+    report = sweep_run.run_sweep(
+        _config(), HOST, now=NOW, runner=Runner({1: failed, 2: failed})
+    )
+    assert report.all_failed_class == "systemic"

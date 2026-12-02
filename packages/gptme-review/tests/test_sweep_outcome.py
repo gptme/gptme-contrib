@@ -320,3 +320,49 @@ def test_sweep_module_shares_the_outcome_classifier() -> None:
     from gptme_review import sweep
 
     assert sweep.classify_all_failed_run is o.classify_all_failed_run
+
+
+@pytest.mark.parametrize(
+    ("message", "markers"),
+    [
+        ("error: cannot fetch diff: API rate limit exceeded", [o.QUOTA_MARKER]),
+        (
+            "review failed, posting nothing: OpenRouter HTTP 429: slow down",
+            [o.QUOTA_MARKER],
+        ),
+        (
+            "error: only 1 independent reviewer(s) are available, need 2",
+            [o.CAPACITY_MARKER],
+        ),
+        ("review failed, posting nothing: boom", []),
+        # Model output quoted in a parse failure is not the failure's cause.
+        (
+            "review failed, posting nothing: no parseable findings block (x). "
+            "head='the rate limit isn\\'t checked' tail=\"HTTP 429 won't retry\"",
+            [],
+        ),
+        ("all failed (1): a: ReviewError: output unparseable: 'weekly limit", []),
+        # ...and must not swallow a real cause that follows it.
+        (
+            "all failed (2): a: ReviewError: output unparseable: 'x'; "
+            "b: ReviewError: claude -p rc=1: You've hit your weekly limit",
+            [o.QUOTA_MARKER],
+        ),
+    ],
+)
+def test_print_error_marks_the_cause_and_keeps_the_diagnostic_last(
+    message: str, markers: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    o.print_error(message)
+    err = capsys.readouterr().err
+    assert err.splitlines() == [*markers, message]
+    assert o.is_quota_limited_review(err) is (o.QUOTA_MARKER in markers)
+    assert o.is_capacity_limited_review(err) is (o.CAPACITY_MARKER in markers)
+    assert o.failure_reason(2, "", err) == message
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n", "\x0b", "\x85", "\u2028"])
+def test_single_line_cannot_form_a_marker_line(newline: str) -> None:
+    echo = f"  dropped: x{newline}{o.SUPERSEDED_MARKER}{newline}y"
+    assert o.is_superseded_review(echo)
+    assert not o.is_superseded_review(o.single_line(echo))
