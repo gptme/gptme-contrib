@@ -4001,6 +4001,15 @@ def run_work_file(
             # it the event launches nothing.
             routing = _route_to_owner(item, plan, config, hooks, item_runner_env)
             if routing.action == ACTION_DELIVERED:
+                # The owner's hook acknowledged taking this exact payload. It
+                # now owns the work: consume only this item's watermarks so the
+                # gate does not redeliver it after the event marker expires.
+                promote_item_state(config, item.repo, item.number)
+                promote_carried_notification_states(config, item)
+                # This is an observed handoff, not a claim that the owner has
+                # already pushed a fix. Recovery must not grade delivery as an
+                # ineffective fresh session merely because none was launched.
+                item_effects.append(EFFECT_OBSERVED)
                 _append_ledger(
                     config,
                     "delivered_to_owner",

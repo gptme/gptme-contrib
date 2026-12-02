@@ -7,9 +7,11 @@ import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
+from gptme_runloops import run_item
 from gptme_runloops.pr_owner import Owner, RouteDecision
 from gptme_runloops.pr_resume import deliver_message, lock_owner
 from gptme_runloops.run_item import (
@@ -22,6 +24,17 @@ from gptme_runloops.run_item import (
 
 OWNER = "11111111-2222-3333-4444-555555555555"
 HOOK = Path(__file__).parents[3] / "scripts/claude-code-hooks/pr-event-inbox.py"
+
+
+@pytest.fixture(autouse=True)
+def isolated_cc_failure_logs(tmp_path, monkeypatch):
+    # Exercise the real failure classifier without reading or unlinking a live
+    # runner's /tmp/cc-last-session-log.txt or its referenced stream.
+    monkeypatch.setattr(
+        run_item,
+        "_inspect_cc_failure",
+        partial(run_item._inspect_cc_failure, tmp_dir=tmp_path),
+    )
 
 
 def run_hook(inbox: Path, **payload) -> str:
@@ -192,6 +205,24 @@ def test_event_during_a_resume_is_queued_not_run(tmp_path) -> None:
 def test_running_owner_takes_the_message_through_the_hook(tmp_path) -> None:
     config, work, resolve = setup(tmp_path, "message", pr_owner_message_wait_sec=30)
     inbox = config.resolved_pr_owner_state_dir / "inbox"
+    config.pending_state_dir.mkdir()
+    pending = {
+        "o-r-pr-7.state": "head-sha",
+        "o-r-issue-7.state": "issue-watermark",
+        "notif-123.state": "2026-12-02T18:00:00Z",
+        "notif-123.map": "o/r#7",
+        "o-r-pr-8.state": "sibling-head",
+        "notif-456.state": "2026-12-02T19:00:00Z",
+        "notif-456.map": "o/r#8",
+    }
+    for name, value in pending.items():
+        (config.pending_state_dir / name).write_text(value)
+    payload = json.loads(work.read_text())
+    # The carried watermark is newer than the shared pending snapshot.
+    payload["notification_states"] = [
+        {"id": "123", "updated_at": "2026-12-02T18:30:00Z"}
+    ]
+    work.write_text(json.dumps(payload) + "\n")
     seen: list[str] = []
 
     def owner_session() -> None:
@@ -211,6 +242,15 @@ def test_running_owner_takes_the_message_through_the_hook(tmp_path) -> None:
     context = json.loads(seen[0])["hookSpecificOutput"]["additionalContext"]
     assert "o/r#7" in context and "review comment" in context
     assert "delivered_to_owner" in phases(config)
+    for name in ("o-r-pr-7.state", "o-r-issue-7.state", "notif-123.map"):
+        assert (config.state_dir / name).read_text() == pending[name]
+    assert (config.state_dir / "notif-123.state").read_text() == "2026-12-02T18:30:00Z"
+    for name in ("o-r-pr-8.state", "notif-456.state", "notif-456.map"):
+        assert not (config.state_dir / name).exists()
+    completed = json.loads(config.resolved_dispatch_ledger.read_text().splitlines()[-1])
+    assert completed["phase"] == "completed"
+    assert completed["effect"] == "observed"
+    assert completed["outcome"] == "succeeded"
 
 
 def test_unread_message_is_withdrawn_and_runs_fresh(tmp_path) -> None:
