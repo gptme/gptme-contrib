@@ -878,11 +878,18 @@ def detect(
                     created = _resolve(init_dirs[0], base) if init_dirs else base
                     # Re-running init in an existing repo is a harmless no-op,
                     # so only a directory without a `.git` yet becomes fresh.
+                    # An existing directory inside a guarded repo doesn't
+                    # either: the init may never run (`git rev-parse ||
+                    # git init`), and then the add goes to the outer repo.
                     if (
                         created != UNKNOWN_DIR
                         and "--help" not in init_longs
                         and "h" not in init_shorts
                         and not os.path.lexists(created / ".git")
+                        and not (
+                            created.is_dir()
+                            and (shared_checkout(created) or broad_staging(created))
+                        )
                     ):
                         fresh.add(created)
                 rule, stack_write = _classify(sub, args, configs, base)

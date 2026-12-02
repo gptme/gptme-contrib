@@ -299,6 +299,28 @@ def test_git_init_in_an_existing_repo_is_not_fresh(
     assert guard.detect(command, repo) is not None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git rev-parse --git-dir || git init; git add -A",
+        "git status || git init; git commit -am x",
+        "if ! git rev-parse; then git init; fi; git add -A",
+        "git init --separate-git-dir=../.git && git add -A",
+        "git init && git add -A",
+    ],
+)
+def test_init_in_an_existing_subdir_of_a_repo_is_not_fresh(
+    tmp_path, monkeypatch, command
+):
+    # The init may never run, and then the add stages the outer repo.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    sub = repo / "sub"
+    sub.mkdir()
+    assert guard.detect(command, sub) is not None
+
+
 def test_git_init_of_a_new_dir_from_a_real_repo_is_fresh(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
