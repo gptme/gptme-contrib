@@ -22,9 +22,11 @@ import json
 import os
 import tempfile
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
-from gptme_vitals.envelope import ENVELOPE_SCHEMA, PageEnvelope
+from gptme_vitals.envelope import ENVELOPE_SCHEMA, PageEnvelope, Status
 from gptme_vitals.routes import DashboardRoute, RouteRegistry
 
 
@@ -33,7 +35,15 @@ class PublishError(ValueError):
 
 
 def check_roots(private_root: Path, public_root: Path) -> None:
-    """Require disjoint roots and a served tree without symlink aliases."""
+    """Require disjoint roots and a served tree without symlink aliases.
+
+    Raises :class:`PublishError` when the resolved roots overlap, or when
+    ``public_root`` contains **any** symlink: to a file or a directory, dangling
+    or not, and even when its target is inside the served tree. Copy shared
+    assets (stylesheets, scripts, images) into the public root instead of
+    symlinking them. ``public_root`` itself may be a symlink; nothing below it
+    may be.
+    """
     private, public = private_root.resolve(), public_root.resolve()
     if (
         private == public
@@ -294,6 +304,10 @@ def load_envelope(route: DashboardRoute, root: str | Path) -> PageEnvelope | Non
     healthy. A file carrying an unrecognised status is also blind rather than
     raising, so one corrupt page cannot stop every other page being rebuilt.
     ``detail`` is never loaded.
+
+    The stored status is returned whatever its age; :func:`load_envelopes` adds
+    the age check. The exception is a missing or non-string ``generated_at``,
+    which can never be age-checked: it loads as ``""`` and is marked stale here.
     """
     try:
         path = summary_path(route, Path(root))
@@ -310,17 +324,75 @@ def load_envelope(route: DashboardRoute, root: str | Path) -> PageEnvelope | Non
     core = data.get("core")
     if core is not None and not isinstance(core, dict):
         return None
+    stamp = data.get("generated_at")
     try:
-        return PageEnvelope(
+        envelope = PageEnvelope(
             slug=route.slug,
             status=data["status"],
             headline=data["headline"],
-            generated_at=data["generated_at"],
+            generated_at=stamp if isinstance(stamp, str) else "",
             lines=tuple(lines),
             core=core,
         )
     except (KeyError, TypeError, ValueError):
         return None
+    return envelope if isinstance(stamp, str) else _as_stale(envelope)
+
+
+#: An envelope older than this many refresh intervals is stale. Three allows one
+#: missed run plus a slow one before a page is called stale.
+STALE_AFTER_INTERVALS = 3
+
+#: Clock skew tolerated before a future ``generated_at`` counts as unusable.
+#: Same allowance as ``fleet_view``.
+MAX_CLOCK_SKEW = timedelta(seconds=60)
+
+#: Statuses ranked worse than stale; age must not make a page look better.
+_WORSE_THAN_STALE = (Status.DOWN, Status.DEGRADED)
+
+
+def _as_stale(envelope: PageEnvelope) -> PageEnvelope:
+    if envelope.status in _WORSE_THAN_STALE:
+        return envelope
+    return replace(envelope, status=Status.STALE)
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    """``value`` as an aware UTC datetime, or ``None`` if it names no instant."""
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.utcoffset() is None:
+            return None
+        return stamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def mark_stale(
+    envelope: PageEnvelope, route: DashboardRoute, *, now: datetime | None = None
+) -> PageEnvelope:
+    """``envelope`` with status ``stale`` when its age exceeds ``route``'s cadence.
+
+    Stale means older than :data:`STALE_AFTER_INTERVALS` refresh intervals. A
+    timestamp that is unparsable, has no timezone, or is more than
+    :data:`MAX_CLOCK_SKEW` in the future proves no age, so it is stale too,
+    whatever the cadence. ``manual`` and ``n/a`` routes have no interval and so
+    never become stale by age. ``down`` and ``degraded`` are kept: they rank
+    worse than ``stale``. Nothing but the status changes.
+    """
+    now = datetime.now(timezone.utc) if now is None else now
+    if now.utcoffset() is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    stamp = _parse_timestamp(envelope.generated_at)
+    if stamp is None:
+        return _as_stale(envelope)
+    age = now - stamp
+    interval = route.cadence.interval
+    if age < -MAX_CLOCK_SKEW or (
+        interval is not None and age > STALE_AFTER_INTERVALS * interval
+    ):
+        return _as_stale(envelope)
+    return envelope
 
 
 def load_envelopes(
@@ -328,12 +400,20 @@ def load_envelopes(
     root: str | Path,
     *,
     exclude: Iterable[str] = (),
+    now: datetime | None = None,
 ) -> list[PageEnvelope]:
-    """Every usable stored envelope under ``root``, minus the slugs in ``exclude``."""
+    """Every usable stored envelope under ``root``, minus the slugs in ``exclude``.
+
+    Each is passed through :func:`mark_stale`, so a page whose emitter died
+    stops reading as healthy. The stored files are not changed.
+    """
     skip = set(exclude)
-    loaded = (
-        load_envelope(route, root)
-        for route in registry.envelope_routes()
-        if route.slug not in skip
-    )
-    return [env for env in loaded if env is not None]
+    now = datetime.now(timezone.utc) if now is None else now
+    loaded: list[PageEnvelope] = []
+    for route in registry.envelope_routes():
+        if route.slug in skip:
+            continue
+        envelope = load_envelope(route, root)
+        if envelope is not None:
+            loaded.append(mark_stale(envelope, route, now=now))
+    return loaded

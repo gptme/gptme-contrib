@@ -426,6 +426,16 @@ unparsable, wrongly-shaped or unrecognised-status file is a *blind* page (`None`
 which `derive_core` counts in `pages_unknown`; one corrupt page never stops the
 others rebuilding.
 
+`load_envelopes` also checks age, so a page whose emitter died stops reading as
+healthy. An envelope older than three of its route's refresh intervals
+(`STALE_AFTER_INTERVALS`) loads as `stale`. It fails closed: a `generated_at`
+that is missing, unparsable, without a timezone, or more than 60 seconds in the
+future is `stale` as well. `manual` and `n/a` routes have no interval and never
+become stale by age. `down` and `degraded` are kept, because they rank worse than
+`stale`. Only the loaded status changes, never the stored file, so a served
+`summary.json` still carries the last published status; read `core.json` for the
+age-checked one. `mark_stale` is the same check for a single envelope.
+
 ## `gptme-vitals build [page...]`
 
 ```txt
@@ -483,8 +493,11 @@ rollback can require operator recovery.
 A failing emitter is reported, the other pages still publish, and the failed
 page keeps its previous file. Exit status is 1 if any page or the derived files
 failed, 2 for a usage error (unknown page, bad `module:ATTR`, overlapping roots).
-A page that fails stays at its last published status; it does not turn `stale`
-by itself, so schedule a freshness check on `generated_at` if that matters.
+A page that fails keeps its last published status until it is older than three
+refresh intervals; the next build of *any* page then shows it as `stale` in the
+portal, its envelope page and `core.json`. Nothing is re-derived while no build runs
+at all, so an agent whose every timer stopped still needs a freshness check on
+`core.json`'s `generated_at` (`gptme-vitals fleet` does this for the fleet view).
 
 ## Per-page timers
 

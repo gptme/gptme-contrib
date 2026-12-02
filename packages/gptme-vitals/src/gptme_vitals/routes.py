@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from enum import StrEnum
 from html import escape
 from pathlib import Path, PurePosixPath
@@ -61,6 +62,21 @@ class RefreshCadence(StrEnum):
     HOURLY = "hourly"
     MANUAL = "manual"
     N_A = "n/a"
+
+    @property
+    def interval(self) -> timedelta | None:
+        """Time between refreshes, or ``None`` when there is no schedule."""
+        return _INTERVALS.get(self)
+
+
+_INTERVALS: dict[RefreshCadence, timedelta] = {
+    RefreshCadence.FIVE_MIN: timedelta(minutes=5),
+    RefreshCadence.TEN_MIN: timedelta(minutes=10),
+    RefreshCadence.FIFTEEN_MIN: timedelta(minutes=15),
+    RefreshCadence.TWENTY_MIN: timedelta(minutes=20),
+    RefreshCadence.THIRTY_MIN: timedelta(minutes=30),
+    RefreshCadence.HOURLY: timedelta(hours=1),
+}
 
 
 class Visibility(StrEnum):

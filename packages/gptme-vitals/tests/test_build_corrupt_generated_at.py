@@ -53,7 +53,7 @@ def _build(tmp_path: Path, emitters: dict, pages=()) -> int:
     )
 
 
-def test_corrupt_private_generated_at_is_a_blind_page_not_a_crash(
+def test_corrupt_private_generated_at_is_a_stale_page_not_a_crash(
     tmp_path: Path,
 ) -> None:
     emitters = {
@@ -71,6 +71,7 @@ def test_corrupt_private_generated_at_is_a_blind_page_not_a_crash(
     _build(tmp_path, emitters, pages=("services",))  # must not raise
     core = json.loads((tmp_path / "pub/core.json").read_text())
     assert core["services"]["status"] == "down"
+    assert core["activity"]["status"] == "stale"
 
 
 def test_emitter_with_epoch_generated_at_does_not_wedge_every_later_build(
