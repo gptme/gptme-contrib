@@ -341,8 +341,6 @@ class OpenAIRealtimeClient:
     # ``session.*`` field, or any error before the session is ready) tears the
     # provider connection down instead of letting an unconfigured model answer.
     _FAIL_CLOSED_ON_SESSION_ERROR: bool = True
-    # The provider returns response.create metadata on response.created.
-    _ECHOES_RESPONSE_METADATA: bool = True
 
     def __init__(
         self,
@@ -913,15 +911,12 @@ class OpenAIRealtimeClient:
             )
             return True
         self._response_started.clear()
-        payload: dict[str, Any] = {}
-        if self._ECHOES_RESPONSE_METADATA:
-            self._typed_response_tag = uuid.uuid4().hex
-            payload = {
-                "response": {
-                    "metadata": {_TYPED_RESPONSE_KEY: self._typed_response_tag}
-                }
-            }
-        await self._send_event("response.create", payload)
+        # OpenAI and xAI both return this metadata on response.created.
+        self._typed_response_tag = uuid.uuid4().hex
+        await self._send_event(
+            "response.create",
+            {"response": {"metadata": {_TYPED_RESPONSE_KEY: self._typed_response_tag}}},
+        )
         # Hold until the provider acknowledges the reply (bounded): typed
         # messages are serialized, and the next one must see this reply as
         # active (and cancel it) instead of sending a rejected response.create.
