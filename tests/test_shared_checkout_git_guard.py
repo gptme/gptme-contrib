@@ -241,6 +241,18 @@ def test_broad_staging_predicate(tmp_path, monkeypatch):
     assert guard.detect("git add -A", repo) is None
 
 
+def test_broken_head_is_not_the_initial_import(tmp_path, monkeypatch):
+    # A ref pointing at a missing commit must fail closed, not read as
+    # "no commits yet".
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    (repo / ".git" / "refs" / "heads" / "main").write_text("1" * 40 + "\n")
+    assert guard.broad_staging_guarded(repo) is True
+
+
 def test_git_dash_c_targets_the_named_repo():
     assert detect(f"git -C {SHARED} reset --hard", cwd=OTHER) is not None
     assert detect(f"git -C {OTHER} reset --hard", cwd=SHARED) is None

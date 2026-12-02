@@ -142,8 +142,10 @@ def broad_staging_guarded(cwd: Path) -> bool:
             text=True,
             timeout=5,
         )
-        head = subprocess.run(
-            ["git", "-C", where, "rev-parse", "--verify", "--quiet", "HEAD"],
+        # Any commit reachable from any ref (HEAD included)? A corrupt or
+        # dangling ref makes this fail, which must not read as "no commits".
+        commits = subprocess.run(
+            ["git", "-C", where, "rev-list", "-n", "1", "--all"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -152,8 +154,8 @@ def broad_staging_guarded(cwd: Path) -> bool:
         return True  # inside a repo but can't ask git: fail closed
     if opt_out.returncode == 0 and opt_out.stdout.strip() == "true":
         return False
-    # rev-parse --verify --quiet exits 1 with no output for an unborn HEAD.
-    return not (head.returncode == 1 and not head.stdout.strip())
+    no_commits = commits.returncode == 0 and not commits.stdout.strip()
+    return not no_commits
 
 
 def autostash_enabled(cwd: Path, subcommand: str) -> bool:
@@ -776,8 +778,8 @@ def _stack_reason(target: Path) -> str:
 def _unknown_reason(rule: str) -> str:
     return (
         f"Blocked `{rule}`: it runs in a directory given by a shell variable or "
-        "substitution, so the guard cannot tell whether that is a shared "
-        "checkout (fail closed). Use a literal path (`cd /path/to/repo && ...` "
+        "substitution, so the guard cannot tell which repository it targets "
+        "or whether the rule applies there (fail closed). Use a literal path (`cd /path/to/repo && ...` "
         "or `git -C /path/to/repo ...`)."
     )
 
