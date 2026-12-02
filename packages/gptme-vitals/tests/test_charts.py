@@ -135,6 +135,19 @@ def test_stacked_area_breaks_at_fully_missing_periods() -> None:
     assert html.count('opacity="0.85"') == 4
 
 
+def test_stacked_area_missing_period_total_is_gap_not_zero() -> None:
+    html = c.stacked_area(
+        "t", ["a", "b", "c"], [("x", [1, None, 2]), ("y", [2, None, 2])]
+    )
+    # period b is fully missing: layers and Total must be em-dash, never 0
+    assert "<td>b</td><td>—</td><td>—</td><td>—</td>" in html
+    assert "<td>b</td><td>—</td><td>—</td><td>0</td>" not in html
+    assert "<td>a</td><td>1</td><td>2</td><td>3</td>" in html
+    # tooltip is json.dumps'd into data-rows (ensure_ascii), so the dash is \u2014
+    assert r"\u2014  total" in html
+    assert r"0  total" not in html
+
+
 def test_charts_module_imports_only_stdlib() -> None:
     import ast
     import sys

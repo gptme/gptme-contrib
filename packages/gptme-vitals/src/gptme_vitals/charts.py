@@ -1356,7 +1356,7 @@ def stacked_area(
         lines = [lab]
         for name, vs in reversed(series):
             lines.append(f"{fmt_num(vs[i] if i < len(vs) else None, unit)}  {name}")
-        lines.append(f"{fmt_num(cum[-1][i], unit)}  total")
+        lines.append(f"{fmt_num(cum[-1][i] if present[i] else None, unit)}  total")
         rows.append("\n".join(lines))
     svg = (
         f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, quote=True)}" '
@@ -1369,7 +1369,7 @@ def stacked_area(
             [
                 lab,
                 *[fmt_num(vs[i] if i < len(vs) else None, unit) for _, vs in series],
-                fmt_num(cum[-1][i], unit),
+                fmt_num(cum[-1][i] if present[i] else None, unit),
             ]
             for i, lab in enumerate(labels)
         ],
