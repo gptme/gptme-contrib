@@ -13,8 +13,13 @@
 #
 # Usage: git-safe-commit file1.py file2.py -m "feat: description"
 #        git-safe-commit --all-staged -m "chore: commit intentional staged set"
+#        git-safe-commit --scope-only file1.py file2.py -m "fix: scoped recovery"
 #        GIT_SAFE_COMMIT_AUTO_FORMAT=1 git-safe-commit file.py -m "feat: change"
-#        (same arguments as `git commit`, plus optional --all-staged guard)
+#        (same arguments as `git commit`, plus --all-staged and --scope-only)
+#
+# --scope-only commits exactly the named paths from a worktree that other
+# sessions have left dirty. pre-commit checks see only those paths and never
+# stash; commit-msg and the other commit hooks still run.
 #
 # See: https://github.com/ErikBjare/bob/issues/465
 
@@ -31,6 +36,9 @@ LOCKFILE="$GIT_DIR/commit.lock"
 NO_VERIFY=0
 ALLOW_ALL_STAGED=0
 ALLOW_EMPTY=0
+SCOPE_ONLY=0
+SCOPE_AMEND=0
+SCOPE_EXCLUSION=0
 PATHSPEC_COUNT=0
 PATHSPECS=()
 PARSE_AFTER_DASHDASH=0
@@ -40,6 +48,8 @@ PATHSPEC_FROM_FILE_NEXT=0
 PATHSPEC_FROM_FILE=""
 PATHSPEC_FILE_NUL=0
 FORWARD_ARGS=()
+COMMIT_OPTIONS=()   # FORWARD_ARGS without pathspecs (and without --)
+SCOPE_TMP_DIR=""
 PATHSPEC_STDIN_TMP=""
 MATERIALIZED_PATHSPEC_FILE=""
 
@@ -267,6 +277,9 @@ unstage_abandoned_pathspecs() {
 on_exit_cleanup() {
     unstage_abandoned_pathspecs
     cleanup_pathspec_stdin_tmp
+    if [ -n "$SCOPE_TMP_DIR" ]; then
+        rm -rf "$SCOPE_TMP_DIR"
+    fi
     gsc_release_index_lock
 }
 trap on_exit_cleanup EXIT
@@ -390,6 +403,7 @@ for arg in "$@"; do
     if [ "$SKIP_NEXT_ARG" -eq 1 ]; then
         SKIP_NEXT_ARG=0
         FORWARD_ARGS+=("$arg")
+        COMMIT_OPTIONS+=("$arg")
         continue
     fi
 
@@ -399,6 +413,7 @@ for arg in "$@"; do
         SKIP_NEXT_OPTIONAL_ARG=0
         if [[ "$arg" != -* ]]; then
             FORWARD_ARGS+=("$arg")
+            COMMIT_OPTIONS+=("$arg")
             continue
         fi
         # Arg starts with '-': it's a new flag, not a value — fall through
@@ -418,6 +433,11 @@ for arg in "$@"; do
         continue
     fi
 
+    if [ "$arg" = "--scope-only" ] && [ "$PARSE_AFTER_DASHDASH" -ne 1 ]; then
+        SCOPE_ONLY=1
+        continue
+    fi
+
     if [ "$arg" = "--no-verify" ] || [ "$arg" = "-n" ]; then
         NO_VERIFY=1
     fi
@@ -432,8 +452,18 @@ for arg in "$@"; do
         if ! is_exclusion_only_pathspec "$arg"; then
             PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
             PATHSPECS+=("$arg")
+        else
+            SCOPE_EXCLUSION=1
         fi
         continue
+    fi
+
+    # git accepts unambiguous abbreviations of long options.
+    case "$arg" in
+        --am|--ame|--amen|--amend) SCOPE_AMEND=1 ;;
+    esac
+    if [[ "$arg" == -* ]] && [ "$arg" != "--" ]; then
+        COMMIT_OPTIONS+=("$arg")
     fi
 
     case "$arg" in
@@ -468,10 +498,26 @@ for arg in "$@"; do
             if ! is_exclusion_only_pathspec "$arg"; then
                 PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
                 PATHSPECS+=("$arg")
+            else
+                SCOPE_EXCLUSION=1
             fi
             ;;
     esac
 done
+
+if [ "$SCOPE_ONLY" -eq 1 ]; then
+    scope_refuse() {
+        echo "error: --scope-only $1" >&2
+        exit 1
+    }
+    [ "$ALLOW_ALL_STAGED" -eq 0 ] || scope_refuse "cannot be combined with --all-staged"
+    [ "$ALLOW_EMPTY" -eq 0 ] || scope_refuse "cannot be combined with --allow-empty"
+    [ "$NO_VERIFY" -eq 0 ] || scope_refuse "cannot be combined with --no-verify; it runs the checks on the named paths only"
+    [ "$SCOPE_AMEND" -eq 0 ] || scope_refuse "cannot be combined with --amend; HEAD may be another session's commit"
+    [ -z "$PATHSPEC_FROM_FILE" ] || scope_refuse "does not support --pathspec-from-file; pass explicit paths"
+    [ "$SCOPE_EXCLUSION" -eq 0 ] || scope_refuse "does not support exclusion pathspecs; pass explicit paths"
+    [ "$PATHSPEC_COUNT" -gt 0 ] || scope_refuse "requires explicit path arguments"
+fi
 
 # Validate --pathspec-from-file after the full parse so --pathspec-file-nul
 # is honored regardless of flag order.
@@ -713,7 +759,10 @@ check_clean_worktree_for_hooks() {
         echo "   In this shared repo, prek/pre-commit may stash+restore unrelated files" >&2
         echo "   and corrupt the index (issue #642)." >&2
         echo "" >&2
-        echo "   Clean the worktree first, or after manual verification rerun with:" >&2
+        echo "   To check and commit only your own paths:" >&2
+        echo "     git-safe-commit --scope-only <your-files> -m 'your message'" >&2
+        echo "" >&2
+        echo "   Or clean the worktree first, or after manual verification rerun with:" >&2
         echo "     git-safe-commit ... --no-verify" >&2
         echo "" >&2
         echo "   Sample dirty paths:" >&2
@@ -1149,6 +1198,203 @@ resolve_pre_commit_hook() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
+# --scope-only
+# ---------------------------------------------------------------------------
+
+# How can the installed pre-commit hook be limited to the scoped paths?
+#   none       no hook installed
+#   scoped     hook already runs `--files <staged>`; run it as is
+#   generated  prek/pre-commit shim that stashes; run the runner with --files
+#   unknown    anything else
+scope_hook_kind() {
+    local hook_path="$1"
+
+    if [ -z "$hook_path" ]; then
+        echo none
+    elif hook_allows_untracked_dirty_guard_relaxation "$hook_path" || \
+         grep -Fq "gptme-contrib: owns-generated-precommit-checks" "$hook_path" 2>/dev/null; then
+        echo scoped
+    elif grep -Eq '^# File generated by (prek|pre-commit)' "$hook_path" 2>/dev/null; then
+        echo generated
+    else
+        echo unknown
+    fi
+}
+
+# Run the pre-commit checks against $1 (a private index that differs from HEAD
+# only by the scoped paths). Must be called with cwd at the repository root.
+scope_run_precommit() {
+    local index="$1" hook_path="$2" kind runner="" config
+    local -a runner_args=() files=()
+
+    kind="$(scope_hook_kind "$hook_path")"
+    if [ "$kind" = unknown ] && [ "${GIT_SAFE_COMMIT_DIRTY_GUARD:-default}" = "off" ]; then
+        kind=scoped
+    fi
+
+    case "$kind" in
+        none)
+            return 0
+            ;;
+        scoped)
+            env GIT_INDEX_FILE="$index" \
+                GIT_SAFE_COMMIT_LOCK_HELD=1 \
+                GIT_SAFE_COMMIT_MANUAL_PRECOMMIT=1 \
+                "$hook_path"
+            return $?
+            ;;
+        unknown)
+            echo "error: --scope-only cannot limit the checks in '$hook_path' to the named paths" >&2
+            echo "   It is neither a prek/pre-commit hook nor one that runs on staged files only." >&2
+            echo "   Install one with scripts/git/setup-shared-checkout.sh, or, if that hook never" >&2
+            echo "   stashes or rewrites other files, rerun with GIT_SAFE_COMMIT_DIRTY_GUARD=off." >&2
+            return 1
+            ;;
+    esac
+
+    # generated: honor the shim's config, default to .pre-commit-config.yaml.
+    config="$(sed -n "s/.*--config=[\"']\{0,1\}\([^\"' )]*\).*/\1/p" "$hook_path" | head -n 1)"
+    if [ -n "$config" ] && [ "$config" != ".pre-commit-config.yaml" ]; then
+        runner_args+=(--config "$config")
+    fi
+    config="${config:-.pre-commit-config.yaml}"
+    if [ ! -f "$config" ] && grep -Fq -- "--skip-on-missing-config" "$hook_path"; then
+        return 0
+    fi
+    # The runner reads its policy from the worktree; another session's
+    # in-flight config edit must not decide whether this commit passes.
+    if ! GIT_INDEX_FILE="$index" git diff --quiet -- ":(literal)$config"; then
+        echo "error: --scope-only refuses to check against uncommitted changes to $config" >&2
+        echo "   Add it to the scope, or commit it first." >&2
+        return 1
+    fi
+    for runner in prek pre-commit ""; do
+        [ -n "$runner" ] && command -v "$runner" >/dev/null 2>&1 && break
+    done
+    if [ -z "$runner" ]; then
+        echo "error: --scope-only needs prek or pre-commit on PATH to run the installed checks" >&2
+        return 1
+    fi
+    mapfile -d '' -t files < <(scope_changed_paths "$index")
+    # --files never stashes. Both runners drop deleted paths themselves and
+    # still run always_run hooks.
+    env GIT_INDEX_FILE="$index" GIT_SAFE_COMMIT_LOCK_HELD=1 \
+        "$runner" run "${runner_args[@]}" --files "${files[@]}"
+}
+
+# NUL-delimited, root-relative paths where index $1 differs from HEAD.
+# --no-renames so both halves of a rename are listed.
+scope_changed_paths() {
+    GIT_INDEX_FILE="$1" git diff --cached --name-only --no-renames -z \
+        --ignore-submodules=none "$SCOPE_BASE_TREE" --
+}
+
+# Build a hooks directory with every installed hook except pre-commit, which
+# already ran. Hooks are exec'd by their real path, so $0-relative lookups keep
+# working, and they see the caller's git config instead of our hooksPath.
+# `git commit --no-verify` is not equivalent: it also skips commit-msg.
+scope_prepare_hooks_dir() {
+    local src="$1" dest="$2" hook name restore
+
+    mkdir "$dest" || return 1
+    if [ -n "${GIT_CONFIG_PARAMETERS:-}" ]; then
+        printf -v restore 'export GIT_CONFIG_PARAMETERS=%q' "$GIT_CONFIG_PARAMETERS"
+    else
+        restore="unset GIT_CONFIG_PARAMETERS"
+    fi
+    for hook in "$src"/*; do
+        name="${hook##*/}"
+        if [ ! -f "$hook" ] || [ ! -x "$hook" ] || [ "$name" = pre-commit ]; then
+            continue
+        fi
+        printf '#!/usr/bin/env bash\n%s\nexec %q "$@"\n' "$restore" "$hook" > "$dest/$name" || return 1
+        chmod +x "$dest/$name" || return 1
+    done
+}
+
+# Commit exactly PATHSPECS. The caller holds the commit lock and has staged
+# them. Returns git commit's status.
+run_scope_only_commit() {
+    local toplevel git_dir_abs hooks_dir hook_path="" index path entry
+
+    toplevel="$(git rev-parse --show-toplevel)" || return 1
+    git_dir_abs="$(cd "$GIT_DIR" && pwd -P)" || return 1
+    # Inside the git dir rather than $TMPDIR: on a noexec /tmp git would
+    # silently skip every hook.
+    SCOPE_TMP_DIR="$(mktemp -d "$git_dir_abs/gsc-scope.XXXXXX")" || return 1
+    index="$SCOPE_TMP_DIR/index"
+
+    SCOPE_BASE_TREE="$(git rev-parse --verify --quiet 'HEAD^{tree}')" || \
+        SCOPE_BASE_TREE="$(git hash-object -t tree /dev/null)" || return 1
+
+    # Private index = HEAD + the scoped entries from the shared index, so that
+    # checks reading `git diff --cached` see this commit and nothing another
+    # session has staged.
+    if git rev-parse --verify --quiet HEAD >/dev/null; then
+        GIT_INDEX_FILE="$index" git read-tree HEAD || return 1
+    else
+        GIT_INDEX_FILE="$index" git read-tree --empty || return 1
+    fi
+    GIT_INDEX_FILE="$index" git ls-files --full-name -z -- "${PATHSPECS[@]}" > "$SCOPE_TMP_DIR/drop" || return 1
+    git ls-files --full-name --stage -z -- "${PATHSPECS[@]}" > "$SCOPE_TMP_DIR/entries" || return 1
+    while IFS= read -r -d '' entry; do
+        # "<mode> <sha> <stage>\t<path>"; a conflict has no stage-0 entry.
+        path="${entry%%$'\t'*}"
+        if [ "${path##* }" != 0 ]; then
+            echo "error: --scope-only path is unmerged: ${entry#*$'\t'}" >&2
+            return 1
+        fi
+    done < "$SCOPE_TMP_DIR/entries"
+    (cd "$toplevel" && GIT_INDEX_FILE="$index" git update-index -z --force-remove --stdin < "$SCOPE_TMP_DIR/drop") || return 1
+    (cd "$toplevel" && GIT_INDEX_FILE="$index" git update-index -z --index-info < "$SCOPE_TMP_DIR/entries") || return 1
+    GIT_INDEX_FILE="$index" git update-index -q --refresh >/dev/null 2>&1 || true
+
+    scope_changed_paths "$index" > "$SCOPE_TMP_DIR/paths" || return 1
+    if [ ! -s "$SCOPE_TMP_DIR/paths" ]; then
+        echo "error: --scope-only: the named paths have no changes to commit" >&2
+        return 1
+    fi
+
+    hooks_dir="$(cd "$toplevel" && git rev-parse --path-format=absolute --git-path hooks)" || return 1
+    if [ -f "$hooks_dir/pre-commit" ] && [ -x "$hooks_dir/pre-commit" ]; then
+        hook_path="$hooks_dir/pre-commit"
+    fi
+    # git runs hooks from the top of the worktree.
+    if ! (cd "$toplevel" && scope_run_precommit "$index" "$hook_path"); then
+        echo "error: --scope-only checks failed; nothing was committed" >&2
+        echo "   Review the output above and any files the checks rewrote, then rerun." >&2
+        return 1
+    fi
+
+    # A hook may have staged formatter fixes into the private index, so list
+    # again, and commit only what was checked.
+    scope_changed_paths "$index" > "$SCOPE_TMP_DIR/paths" || return 1
+    if [ ! -s "$SCOPE_TMP_DIR/paths" ]; then
+        echo "error: --scope-only: the checks left no changes to commit" >&2
+        return 1
+    fi
+    : > "$SCOPE_TMP_DIR/pathspecs"
+    while IFS= read -r -d '' path; do
+        # `git commit --only` re-reads the worktree; refuse if a path changed
+        # after it was checked. git diff ignores untracked files, so a deleted
+        # path that is back on disk needs its own test.
+        if ! GIT_INDEX_FILE="$index" git diff --quiet --ignore-submodules=dirty -- ":(top,literal)$path" || \
+           { [ -z "$(GIT_INDEX_FILE="$index" git ls-files -- ":(top,literal)$path")" ] && \
+             { [ -e "$toplevel/$path" ] || [ -L "$toplevel/$path" ]; }; }; then
+            echo "error: --scope-only path changed while its checks ran: $path" >&2
+            return 1
+        fi
+        printf ':(top,literal)%s\0' "$path" >> "$SCOPE_TMP_DIR/pathspecs"
+    done < "$SCOPE_TMP_DIR/paths"
+
+    scope_prepare_hooks_dir "$hooks_dir" "$SCOPE_TMP_DIR/hooks" || return 1
+    # Explicit --only also makes git reject -a, -i/--include and -p.
+    env GIT_SAFE_COMMIT_LOCK_HELD=1 git -c core.hooksPath="$SCOPE_TMP_DIR/hooks" \
+        commit "${COMMIT_OPTIONS[@]}" --only \
+        --pathspec-from-file="$SCOPE_TMP_DIR/pathspecs" --pathspec-file-nul
+}
+
 # A lock timeout with no diagnostics forces a manual `ps -ef | grep git-safe-commit`
 # hunt while every other session in the shared worktree is also stuck on the same
 # flock. get_commit_lock_holder_pids/lslocks/lsof degrade gracefully when the
@@ -1342,7 +1588,7 @@ check_index_corruption
 stage_explicit_pathspecs || exit $?
 
 MANUAL_PRECOMMIT_RAN=0
-if [ "$NO_VERIFY" -ne 1 ]; then
+if [ "$NO_VERIFY" -ne 1 ] && [ "$SCOPE_ONLY" -ne 1 ]; then
     PRE_COMMIT_HOOK=""
     ALLOW_UNTRACKED_FOR_HOOK=0
     if PRE_COMMIT_HOOK="$(resolve_pre_commit_hook)"; then
@@ -1375,7 +1621,9 @@ if [ "$NO_VERIFY" -ne 1 ]; then
     fi
 fi
 
-if [ "$NO_VERIFY" -ne 1 ] && [ "$MANUAL_PRECOMMIT_RAN" -eq 1 ]; then
+if [ "$SCOPE_ONLY" -eq 1 ]; then
+    run_scope_only_commit
+elif [ "$NO_VERIFY" -ne 1 ] && [ "$MANUAL_PRECOMMIT_RAN" -eq 1 ]; then
     # pre-commit already ran directly under the lock; use --no-verify so git
     # does not redispatch the pre-commit hook. prepare-commit-msg still runs
     # (--no-verify only skips pre-commit and commit-msg, not prepare-commit-msg).

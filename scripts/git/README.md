@@ -17,6 +17,27 @@ existing different hook is kept as `pre-commit.bak.<timestamp>`; `--check`
 reports what is missing and exits 1. All four helpers need `flock`
 (macOS: `brew install flock`). See `lessons/workflow/shared-checkout-git-safety.md`.
 
+## Committing from a dirty shared checkout
+
+`git-safe-commit` refuses to run pre-commit while other files have unstaged
+changes. `git-safe-commit --scope-only <paths> -m "..."` commits exactly those
+paths instead of waiting for the other sessions:
+
+- Checks run against a private index (HEAD plus the named paths), so they do not
+  see what other sessions have staged. A generated prek/pre-commit hook is
+  replaced by `prek run --files <paths>` (or `pre-commit`), which never stashes.
+  `pre-commit-auto-stage` and the dotfiles hook already work that way and run as
+  they are. Any other pre-commit hook is refused unless
+  `GIT_SAFE_COMMIT_DIRTY_GUARD=off` says it is safe.
+- Only `pre-commit` is skipped in the commit itself. `commit-msg` and the other
+  hooks still run, unlike with `--no-verify`.
+- A path that changes after its checks, or an uncommitted check config, aborts
+  the commit. An abort unstages what the run staged.
+- `--all-staged`, `--allow-empty`, `--no-verify`, `--amend`,
+  `--pathspec-from-file` and exclusion pathspecs are refused.
+
+Paths are committed whole: check that nobody else is editing the same file.
+
 ## Safe-push publication and local materialization
 
 `git-safe-push-master` derives the remote/trunk, fetches, and publishes either a

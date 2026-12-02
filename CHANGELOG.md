@@ -43,6 +43,11 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-02 - git-safe-commit --scope-only
+
+- **Action:** optional
+- **Do:** To commit your own paths from a checkout other sessions have left dirty, run `git-safe-commit --scope-only <paths> -m "..."` instead of `--no-verify`. See `scripts/git/README.md`.
+
 ## 2026-11-27 - Agent changelog convention
 
 - **Action:** recommended

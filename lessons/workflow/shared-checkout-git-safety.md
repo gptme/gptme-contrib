@@ -38,7 +38,7 @@ git reset --hard origin/master
 
 # ✅ Scoped to your own paths
 git add path/to/my_file.py docs/my_doc.md
-git commit -m "fix: thing" -- path/to/my_file.py docs/my_doc.md   # or git-safe-commit <paths>
+git commit -m "fix: thing" -- path/to/my_file.py docs/my_doc.md   # or git-safe-commit --scope-only <paths>
 git pull --ff-only                                                 # or git-safe-pull
 
 # ✅ Need a clean tree or a baseline? Use a worktree or git show
