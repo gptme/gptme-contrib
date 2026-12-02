@@ -67,6 +67,15 @@ def existing_finding_roots(
         comments = pages
     else:
         comments = [c for page in pages if isinstance(page, list) for c in page]
+    # ``in_reply_to_id`` names the comment being replied to, which for a reply
+    # to a reply is an intermediate comment, not the thread root. Walk the
+    # chain so a nested reply still resolves to the id GraphQL reports as
+    # ``root_comment_id``.
+    parent_of: dict[int, int | None] = {
+        c["id"]: c.get("in_reply_to_id")
+        for c in comments
+        if isinstance(c.get("id"), int)
+    }
     roots: dict[str, set[int | None]] = {}
     for comment in comments:
         # GitHub moves ``commit_id`` forward as the PR head moves; only
@@ -80,11 +89,28 @@ def existing_finding_roots(
         entry = thread_entry(str(comment.get("body") or ""))
         if entry and entry.get("fp"):
             # A reply belongs to its root's thread; only roots have one.
-            root = comment.get("in_reply_to_id") or comment.get("id")
-            roots.setdefault(str(entry["fp"]), set()).add(
-                root if isinstance(root, int) else None
-            )
+            root = _thread_root(comment, parent_of)
+            roots.setdefault(str(entry["fp"]), set()).add(root)
     return roots
+
+
+def _thread_root(
+    comment: Mapping[str, object], parent_of: Mapping[int, int | None]
+) -> int | None:
+    """The thread's root comment id, walking nested replies to the top.
+
+    ``None`` is a comment without a readable id. A parent missing from
+    ``parent_of`` (for example a root older than the fetched pages) is treated
+    as the root: it is the closest ancestor we can prove.
+    """
+    parent = comment.get("in_reply_to_id")
+    root = comment.get("id")
+    seen: set[int] = set()
+    while isinstance(parent, int) and parent not in seen:
+        seen.add(parent)
+        root = parent
+        parent = parent_of.get(parent)
+    return root if isinstance(root, int) else None
 
 
 def live_finding_fps(

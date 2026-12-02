@@ -106,6 +106,20 @@ def test_a_reply_quoting_the_finding_follows_its_root():
     assert len(posted) == 1
 
 
+def test_a_nested_reply_quoting_the_finding_follows_the_true_root():
+    # A reply to a reply carries the intermediate comment's id in
+    # ``in_reply_to_id``, not the thread root's. GraphQL reports the root, so
+    # the collected id must walk the chain or the resolved state is never found.
+    existing = [
+        _existing(11),
+        _existing(12, in_reply_to_id=11),
+        _existing(13, in_reply_to_id=12),
+    ]
+    threads = [_thread(11, resolved=True)]
+    _, posted = _publish([_finding()], existing, lambda: threads)
+    assert len(posted) == 1
+
+
 def test_a_raising_thread_read_keeps_the_dedupe(capsys):
     def boom():
         raise RuntimeError("graphql down")
