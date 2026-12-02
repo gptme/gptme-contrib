@@ -40,12 +40,16 @@ Paths are committed whole: check that nobody else is editing the same file.
 
 ## Safe-push publication and local materialization
 
-`git-safe-push-master` derives the remote/trunk, fetches, and publishes either a
-linear fast-forward or an off-tree squash. A squash preserves the resulting
-committed tree but collapses the local commit window. Local trunk moves only
-after successful publication, using a compare-and-swap ref update.
+`git-safe-push-master` derives the remote/trunk, fetches, and publishes a linear
+fast-forward when it can. On divergence it replays the local commits off-tree onto
+the remote trunk, keeping each message, trailer and author, and falls back to one
+squash commit only when the replay cannot reproduce the merged tree exactly (a
+conflicting pick, or a local merge carrying content of its own). A squash
+preserves the resulting committed tree but collapses the local commit window.
+Local trunk moves only after successful publication, using a compare-and-swap
+ref update.
 
-After a squash, the helper separately attempts to materialize upstream changes
+After a replay or squash, the helper separately attempts to materialize upstream changes
 into the index and working tree. Publication success does **not** mean every
 local path now matches the published tree. The summary reports updated,
 skipped and failed groups, including an all-skipped run.

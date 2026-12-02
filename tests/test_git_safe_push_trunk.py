@@ -626,3 +626,164 @@ def test_merge_only_content_falls_back_to_squash(remote_and_clone):
     assert body.startswith("sync: squash 2 local commit(s)")
     assert _git("show", f"{head}:x.txt", cwd=bare).stdout == "only in the merge\n"
     assert "Squashed 2 commit(s)" in res.stdout
+
+
+def _published(clone: Path, upstream: str) -> list[str]:
+    """Bodies of the commits published on top of *upstream*, oldest first."""
+    bare = clone.parent / "remote-main.git"
+    log = _git(
+        "log", "--reverse", "--format=%B%x00", f"{upstream}..main", cwd=bare
+    ).stdout
+    return [b.strip() for b in log.split("\0") if b.strip()]
+
+
+def test_single_commit_with_merge_only_content_squashes(remote_and_clone):
+    """One commit plus a local merge that adds content of its own: that content
+    must not be published under the commit's identity (it keeps the squash with
+    both session ids)."""
+    clone = remote_and_clone("main")
+    _commit(clone, "a.txt", "a\n", "feat: a\n\nGit-Session-Id: s-a")
+    # Auto-sync style: merge upstream locally, and the merge adds content of its own.
+    _advance_remote(clone, "main", "upstream1.txt", "up1\n")
+    _git("fetch", "-q", "origin", cwd=clone, check=True)
+    _git("merge", "-q", "--no-ff", "--no-commit", "origin/main", cwd=clone, check=True)
+    (clone / "x.txt").write_text("x\n")
+    _git("add", "x.txt", cwd=clone, check=True)
+    _git(
+        "commit", "-q", "-m", "merge\n\nGit-Session-Id: s-merge", cwd=clone, check=True
+    )
+    _advance_remote(clone, "main", "upstream2.txt", "up2\n")
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    (body,) = _published(clone, upstream)
+    assert body.startswith("sync: squash 1 local commit(s)")
+    assert "Git-Session-Ids: s-a, s-merge" in body
+    bare = clone.parent / "remote-main.git"
+    assert _git("show", "main:x.txt", cwd=bare).stdout == "x\n"
+    assert "Squashed" in res.stdout
+
+
+def test_pick_already_upstream_is_dropped(remote_and_clone):
+    clone = remote_and_clone("main")
+    _commit(clone, "a.txt", "a\n", "feat: a")
+    _commit(clone, "b.txt", "b\n", "feat: b")
+    _advance_remote(clone, "main", "a.txt", "a\n")  # same change, published elsewhere
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    assert _published(clone, upstream) == ["feat: b"]
+
+
+def test_intentionally_empty_commit_is_kept(remote_and_clone):
+    clone = remote_and_clone("main")
+    _git(
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "chore: marker\n\nGit-Session-Id: s-e",
+        cwd=clone,
+        check=True,
+    )
+    _commit(clone, "b.txt", "b\n", "feat: b")
+    _advance_remote(clone, "main", "upstream.txt", "up\n")
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    assert _published(clone, upstream) == [
+        "chore: marker\n\nGit-Session-Id: s-e",
+        "feat: b",
+    ]
+
+
+def test_conflicting_pick_falls_back_to_squash(remote_and_clone):
+    """Local changes README and reverts it; upstream also changes README. The merge
+    is clean (no net local change) but replaying the first pick conflicts."""
+    clone = remote_and_clone("main")
+    _commit(clone, "README.md", "local\n", "feat: try")
+    _commit(clone, "README.md", "init\n", "revert: try")
+    _commit(clone, "b.txt", "b\n", "feat: b")
+    other = clone.parent / "other-conflict"
+    _git(
+        "clone",
+        str(clone.parent / "remote-main.git"),
+        str(other),
+        cwd=clone.parent,
+        check=True,
+    )
+    _git("config", "core.hooksPath", "/dev/null", cwd=other, check=True)
+    _git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "noop",
+        cwd=other,
+        check=True,
+    )
+    (other / "README.md").write_text("upstream\n")
+    _git("add", "README.md", cwd=other, check=True)
+    _git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        "up",
+        cwd=other,
+        check=True,
+    )
+    _git("push", "-q", "origin", "main", cwd=other, check=True)
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    (body,) = _published(clone, upstream)
+    assert body.startswith("sync: squash 3 local commit(s)")
+    bare = clone.parent / "remote-main.git"
+    assert _git("show", "main:README.md", cwd=bare).stdout == "upstream\n"
+    assert _git("show", "main:b.txt", cwd=bare).stdout == "b\n"
+
+
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="needs ssh-keygen")
+def test_show_signature_config_does_not_break_replay(remote_and_clone, tmp_path):
+    """log.showSignature=true prints verification text into `git log --format`
+    output; the script must not read it as author or message."""
+    clone = remote_and_clone("main")
+    key = tmp_path / "signkey"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True
+    )
+    allowed = tmp_path / "allowed"
+    allowed.write_text(f"test@test.com {(tmp_path / 'signkey.pub').read_text()}")
+    for k, v in {
+        "gpg.format": "ssh",
+        "user.signingkey": str(key),
+        "gpg.ssh.allowedSignersFile": str(allowed),
+        "log.showSignature": "true",
+    }.items():
+        _git("config", k, v, cwd=clone, check=True)
+    (clone / "a.txt").write_text("a\n")
+    _git("add", "a.txt", cwd=clone, check=True)
+    _git("commit", "-q", "-S", "-m", "feat: signed", cwd=clone, check=True)
+    _advance_remote(clone, "main", "upstream.txt", "up\n")
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    assert _published(clone, upstream) == ["feat: signed"]
+    bare = clone.parent / "remote-main.git"
+    assert (
+        _git("log", "-1", "--format=%an <%ae>", "main", cwd=bare).stdout.strip()
+        == "Test <test@test.com>"
+    )

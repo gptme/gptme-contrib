@@ -43,20 +43,15 @@
 # A timeout preserves local commits but leaves remote publication uncertain (an acknowledgement may
 # have been lost after the ref update); inspect the remote before retrying.
 #
-# Design: creates a single squash commit (one parent = remote trunk) to avoid merge
-# commits, which are prohibited by some repository rulesets. The squash collapses
-# multiple local commits into one "sync" commit in the remote's history, but
-# correctly preserves all file content. The local trunk is updated only AFTER a
-# successful push — this prevents merge-commit accumulation from failed pushes.
-#
-# Exception: local commits are published as themselves (message, trailers and author
-# kept, as an off-tree rebase) whenever that reproduces the merged tree exactly; the
-# squash is the fallback for conflicts and auto-sync merge content.
-#
-# Known trade-off: individual commit granularity is not preserved on the remote
-# trunk. This is acceptable for a shared hot-trunk model where many sessions
-# commit concurrently. A cherry-pick approach would preserve history but fails on
-# empty-commit scenarios caused by auto-sync merge commit content.
+# Design: never publishes a merge commit (some repository rulesets prohibit them).
+# On divergence, local commits are replayed off-tree onto the remote trunk, one by
+# one like `git rebase`, keeping each message, trailer and author. When that cannot
+# reproduce the merged tree exactly (a pick conflicts, or a local auto-sync merge
+# carries content no single commit has), the fallback is one squash commit with the
+# remote trunk as its only parent: it preserves all file content and lists the
+# subjects and Git-Session-Ids, but collapses the commit window. The local trunk is
+# updated only AFTER a successful push, which prevents merge-commit accumulation
+# from failed pushes.
 
 set -uo pipefail
 
@@ -427,7 +422,7 @@ if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
 fi
 
 # Get count of local non-merge commits to report
-LOCAL_COMMIT_COUNT=$(git log --no-merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
+LOCAL_COMMIT_COUNT=$(git log --no-show-signature --no-merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
 
 if [ "$LOCAL_COMMIT_COUNT" -eq 0 ]; then
     if git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA" 2>/dev/null; then
@@ -560,7 +555,7 @@ exit_if_already_published() {
 
 # Fast path: if local has no merge commits and is a simple descendant, try direct push.
 # Keep failure output until a refetch proves whether this was a real race.
-LOCAL_MERGE_COUNT=$(git log --merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
+LOCAL_MERGE_COUNT=$(git log --no-show-signature --merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
 if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
     if [ "$DRY_RUN" -eq 1 ]; then
         MERGE_TREE=$(git merge-tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
@@ -595,7 +590,7 @@ if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" 
     echo "  (remote advanced during direct push; falling back to squash path)" >&2
 fi
 
-echo "  Squashing $LOCAL_COMMIT_COUNT local commit(s) onto $REMOTE/$TRUNK..." >&2
+echo "  Publishing $LOCAL_COMMIT_COUNT local commit(s) onto $REMOTE/$TRUNK (replay, else squash)..." >&2
 
 # Compute the merged tree off-tree (no working directory mutation)
 MERGE_OUTPUT=$(git merge-tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
@@ -620,25 +615,12 @@ fi
 # Rebuild from the current source range on every attempt: a competing push may
 # publish some local commits, changing both the summary and the session set.
 build_commit_message() {
-    local subjects session_ids single
+    local subjects session_ids
     LOCAL_COMMIT_COUNT=$(git rev-list --count --no-merges "$REMOTE_SHA".."$LOCAL_SHA") || return 1
-    KEEP_AUTHOR=0
-    if [ "$LOCAL_COMMIT_COUNT" -eq 1 ]; then
-        # One real commit (plus any auto-sync merges): publish it as itself, with its
-        # own message, trailers and author, as a rebase would. Only the parent and tree
-        # change. A "sync: squash 1 commit" wrapper would throw that away for nothing.
-        single=$(git rev-list --no-merges "$REMOTE_SHA".."$LOCAL_SHA") || return 1
-        COMMIT_MSG=$(git log -1 --format=%B "$single") || return 1
-        KEEP_AUTHOR_NAME=$(git log -1 --format=%an "$single") || return 1
-        KEEP_AUTHOR_EMAIL=$(git log -1 --format=%ae "$single") || return 1
-        KEEP_AUTHOR_DATE=$(git log -1 --format=%aI "$single") || return 1
-        KEEP_AUTHOR=1
-        return 0
-    fi
-    subjects=$(git log --reverse --no-merges --format="  %s" "$REMOTE_SHA".."$LOCAL_SHA") || return 1
+    subjects=$(git log --no-show-signature --topo-order --reverse --no-merges --format="  %s" "$REMOTE_SHA".."$LOCAL_SHA") || return 1
     # Git parses only the actual trailer block, excluding body examples. Include
     # plural provenance from earlier squashes and deduplicate in source order.
-    session_ids=$(git log --reverse \
+    session_ids=$(git log --no-show-signature --topo-order --reverse \
         --format='%(trailers:key=Git-Session-Id,key=Git-Session-Ids,valueonly,unfold)' \
         "$REMOTE_SHA".."$LOCAL_SHA" | awk '
         BEGIN { FS = "[,[:space:]]+" }
@@ -666,21 +648,29 @@ Git-Session-Ids: $session_ids"
     fi
 }
 
-# Off-tree rebase: cherry-pick each local non-merge commit onto the previous result
-# with merge-tree, keeping its message, trailers and author. Picks whose change is
-# already upstream are dropped, as `git rebase` would. Returns 1 (use the squash) on
-# a conflict, when nothing is left, or when the result's tree differs from the
-# merged tree: auto-sync merge commits can carry content no single commit has.
+# Off-tree rebase: cherry-pick each local non-merge commit (topological order) onto
+# the previous result with merge-tree, keeping its message, trailers and author.
+# Like `git rebase`, a pick that *becomes* empty (its change is already upstream) is
+# dropped, while a commit that was empty to begin with is kept. Returns 1 (use the
+# squash) on a conflict, an unusable identity, when nothing is left, or when the
+# result's tree differs from the merged tree: auto-sync merge commits can carry
+# content no single commit has, and that must not be attributed to one of them.
 replay_local_commits() {
-    local head="$REMOTE_SHA" commit tree
-    for commit in $(git rev-list --reverse --no-merges "$REMOTE_SHA".."$LOCAL_SHA"); do
+    local head="$REMOTE_SHA" commit tree meta name email date msg
+    for commit in $(git rev-list --topo-order --reverse --no-merges "$REMOTE_SHA".."$LOCAL_SHA"); do
         tree=$(git merge-tree --write-tree --merge-base="$commit^" "$head" "$commit" 2>/dev/null) || return 1
-        [ "$tree" = "$(git rev-parse "$head^{tree}")" ] && continue
+        if [ "$tree" = "$(git rev-parse "$head^{tree}")" ] &&
+            [ "$(git rev-parse "$commit^{tree}")" != "$(git rev-parse "$commit^^{tree}")" ]; then
+            continue
+        fi
+        meta=$(git log --no-show-signature -1 --format='%an%x00%ae%x00%aI' "$commit" | tr '\0' '\n') || return 1
+        name=$(sed -n 1p <<<"$meta")
+        email=$(sed -n 2p <<<"$meta")
+        date=$(sed -n 3p <<<"$meta")
+        msg=$(git log --no-show-signature -1 --format=%B "$commit") || return 1
         head=$(
-            GIT_AUTHOR_NAME="$(git log -1 --format=%an "$commit")" \
-                GIT_AUTHOR_EMAIL="$(git log -1 --format=%ae "$commit")" \
-                GIT_AUTHOR_DATE="$(git log -1 --format=%aI "$commit")" \
-                git commit-tree -p "$head" -m "$(git log -1 --format=%B "$commit")" "$tree" 2>/dev/null
+            GIT_AUTHOR_NAME="$name" GIT_AUTHOR_EMAIL="$email" GIT_AUTHOR_DATE="$date" \
+                git commit-tree -p "$head" -m "$msg" "$tree" 2>/dev/null
         ) || return 1
     done
     [ "$head" != "$REMOTE_SHA" ] || return 1
@@ -689,19 +679,9 @@ replay_local_commits() {
 }
 
 # Create the publish commit(s) on top of REMOTE_SHA (never a merge commit) and set
-# SQUASH_COMMIT and PUBLISH_MODE. A single local commit keeps its own message and
-# author on the merged tree; several are replayed individually when that reproduces
-# the merged tree exactly, and squashed otherwise.
+# SQUASH_COMMIT and PUBLISH_MODE: replay when it reproduces the merged tree exactly,
+# squash otherwise.
 create_publish_commit() {
-    if [ "$KEEP_AUTHOR" -eq 1 ]; then
-        PUBLISH_MODE=single
-        SQUASH_COMMIT=$(
-            GIT_AUTHOR_NAME="$KEEP_AUTHOR_NAME" GIT_AUTHOR_EMAIL="$KEEP_AUTHOR_EMAIL" \
-                GIT_AUTHOR_DATE="$KEEP_AUTHOR_DATE" \
-                git commit-tree -p "$REMOTE_SHA" -m "$COMMIT_MSG" "$MERGE_TREE" 2>/dev/null
-        )
-        return
-    fi
     if replay_local_commits; then
         PUBLISH_MODE=replay
         return 0
@@ -785,7 +765,6 @@ materialize_local "$LOCAL_SHA" "$SQUASH_COMMIT"
 MERGE_SKIPPED=$((LOCAL_MERGE_COUNT + 0))
 echo "✓ Published $(git rev-parse --short "$SQUASH_COMMIT" 2>/dev/null) to $REMOTE/$TRUNK"
 case "$PUBLISH_MODE" in
-    single) echo "  Rebased 1 commit, message and author kept$([ "$MERGE_SKIPPED" -gt 0 ] && echo " (skipped $MERGE_SKIPPED local merge commit(s))" || true)" ;;
     replay) echo "  Rebased $(git rev-list --count "$REMOTE_SHA".."$SQUASH_COMMIT") commit(s), messages and authors kept$([ "$MERGE_SKIPPED" -gt 0 ] && echo " (skipped $MERGE_SKIPPED local merge commit(s))" || true)" ;;
     *) echo "  Squashed $LOCAL_COMMIT_COUNT commit(s)$([ "$MERGE_SKIPPED" -gt 0 ] && echo " (skipped $MERGE_SKIPPED local merge commit(s))" || true)" ;;
 esac
