@@ -79,7 +79,7 @@ def test_category_source_comes_from_the_query_fetch(client, monkeypatch):
 @pytest.mark.parametrize("reverse", [False, True])
 def test_auto_host_does_not_borrow_other_host_watchers(client, reverse):
     sources = [
-        ("aw-watcher-window_A", "currentwindow", "A", 3600, {"app": "Code"}),
+        ("aw-watcher-window_A", "currentwindow", "A", 3600, {"app": "Google-chrome"}),
         ("aw-watcher-afk_B", "afkstatus", "B", 600, {"status": "not-afk"}),
         ("aw-watcher-afk_A", "afkstatus", "A", 3600, {"status": "not-afk"}),
         ("aw-watcher-web-chrome_B", "web.tab.current", "B", 600, {"$domain": "other.test"}),
@@ -219,14 +219,14 @@ def test_ordinary_browser_urls_reduce_to_domains_in_raw_human_report(client, mon
     if with_afk:
         client.add("afk-A", "afkstatus", "A", 1800, {"status": "not-afk"})
     client.add(
-        "browser-B",
+        "aw-watcher-web-firefox_B",
         "web.tab.current",
         "B",
         3600,
         {"url": "https://foreign.test/FOREIGN_PATH", "title": "FOREIGN_TITLE"},
     )
     client.add(
-        "browser-A",
+        "aw-watcher-web-firefox_A",
         "web.tab.current",
         "A",
         1200,
@@ -235,7 +235,7 @@ def test_ordinary_browser_urls_reduce_to_domains_in_raw_human_report(client, mon
             "title": "TITLE_SENTINEL",
         },
     )
-    client.store["browser-A"].insert(
+    client.store["aw-watcher-web-firefox_A"].insert(
         Event(
             timestamp=datetime(2026, 10, 21, 9, 20, tzinfo=timezone.utc),
             duration=timedelta(seconds=1200),
@@ -277,15 +277,99 @@ def test_ordinary_browser_urls_reduce_to_domains_in_raw_human_report(client, mon
             "FOREIGN_TITLE",
         ]:
             assert private_detail not in output
-    assert all('"browser-B"' not in source for source in client.queries)
+    assert all('"aw-watcher-web-firefox_B"' not in source for source in client.queries)
     assert all('"afk-B"' not in source for source in client.queries)
 
 
 @pytest.mark.parametrize("url", ["", "not a URL", "about:blank"])
 def test_browser_urls_without_a_domain_are_omitted(client, url):
     client.add("window-A", "currentwindow", "A", 3600, {"app": "Firefox"})
-    client.add("browser-A", "web.tab.current", "A", 1200, {"url": url, "title": "PRIVATE_TITLE"})
+    client.add(
+        "aw-watcher-web-firefox_A",
+        "web.tab.current",
+        "A",
+        1200,
+        {"url": url, "title": "PRIVATE_TITLE"},
+    )
     activity = aw_data.fetch_aw_activity(DAY, DAY)
     assert not activity.top_domains
     assert "Top Websites" not in aw_data.format_aw_activity_for_prompt(activity)
     assert "PRIVATE_TITLE" not in aw_data.format_aw_activity_for_prompt(activity)
+
+
+def test_canonical_queries_are_pinned_to_exact_bucket_ids(client):
+    """find_bucket() substring-matches: host A must not read host AB's watchers."""
+    client.add("window-A", "currentwindow", "A", 3600, {"app": "Google-chrome"})
+    client.add("afk-A", "afkstatus", "A", 3600, {"status": "not-afk"})
+    client.add("aw-watcher-web-chrome_A", "web.tab.current", "A", 1800, {"url": "https://a.test/x"})
+    client.add("window-AB", "currentwindow", "AB", 7200, {"app": "Google-chrome"})
+    client.add("afk-AB", "afkstatus", "AB", 7200, {"status": "not-afk"})
+    client.add(
+        "aw-watcher-web-chrome_AB", "web.tab.current", "AB", 7200, {"url": "https://ab.test/x"}
+    )
+
+    activity = aw_data.fetch_aw_activity(DAY, DAY, hostname="A")
+
+    assert activity.total_active_seconds == 3600
+    assert [(d.domain, d.duration) for d in activity.top_domains] == [("a.test", 1800)]
+    assert client.queries
+    assert all("find_bucket(" not in source for source in client.queries)
+
+
+def test_no_afk_bucket_uses_flooded_window_events_and_browser_focus(client):
+    client.add("window-A", "currentwindow", "A", 3600, {"app": "Firefox"})
+    client.add("aw-watcher-web-firefox_A", "web.tab.current", "A", 1200, {"url": "https://a.test"})
+
+    activity = aw_data.fetch_aw_activity(DAY, DAY)
+
+    assert not activity.afk_filtered
+    assert activity.total_active_seconds == 3600
+    assert [(d.domain, d.duration) for d in activity.top_domains] == [("a.test", 1200)]
+    assert all("flood(" in source for source in client.queries)
+
+
+def test_browser_time_only_counts_while_the_browser_is_focused(client):
+    """canonicalEvents semantics (shared with aw-webui): background tabs don't count."""
+    client.add("window-A", "currentwindow", "A", 3600, {"app": "Code"})
+    client.add("aw-watcher-web-firefox_A", "web.tab.current", "A", 1200, {"url": "https://a.test"})
+
+    activity = aw_data.fetch_aw_activity(DAY, DAY)
+
+    assert activity.total_active_seconds == 3600
+    assert activity.top_domains == []
+
+
+def test_unrecognised_browser_bucket_is_skipped_with_a_warning(client, caplog):
+    client.add("window-A", "currentwindow", "A", 3600, {"app": "Firefox"})
+    client.add("custom-web-watcher_A", "web.tab.current", "A", 1200, {"url": "https://a.test"})
+
+    with caplog.at_level("WARNING"):
+        activity = aw_data.fetch_aw_activity(DAY, DAY)
+
+    assert activity.top_domains == []
+    assert activity.total_active_seconds == 3600
+    assert "custom-web-watcher_A" in caplog.text
+
+
+def test_category_rules_match_through_the_real_query_engine(client, monkeypatch):
+    """Non-ASCII names/regexes and regex backslashes survive the canonical query."""
+    rules = [
+        [["Läsning"], {"type": "regex", "regex": "kafé"}],
+        [["Dots"], {"type": "regex", "regex": "foo\\.bar"}],
+    ]
+    monkeypatch.setattr(aw_data, "_fetch_category_rules_with_source", lambda: (rules, "test"))
+    client.add("window-A", "currentwindow", "A", 3600, {"app": "x", "title": "kafé"})
+    client.store["window-A"].insert(
+        Event(
+            timestamp=datetime(2026, 10, 21, 11, tzinfo=timezone.utc),
+            duration=timedelta(seconds=1800),
+            data={"app": "y", "title": "foo.bar"},
+        )
+    )
+
+    activity = aw_data.fetch_aw_activity(DAY, DAY, hostname="A")
+
+    assert sorted((c.name, c.duration) for c in activity.categories) == [
+        ("Dots", 1800),
+        ("Läsning", 3600),
+    ]

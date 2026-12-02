@@ -16,6 +16,8 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
+from aw_client import queries as _aw_queries  # canonicalEvents needs aw-client >= 0.5.8
+
 try:  # aw-client has shipped these defaults for a long time; stay defensive
     from aw_client.classes import default_classes as _AW_DEFAULT_CLASSES
 except Exception:  # pragma: no cover - only without a usable aw-client
@@ -300,26 +302,11 @@ def _fetch_app_usage(
     Returns:
         Tuple of (app_usage_list, total_active_seconds)
     """
-    if afk_bucket:
-        # Filter window events to only include time when user was not AFK.
-        # This is the standard AW pattern used by aw-webui.
-        query = [
-            f"afk_events = query_bucket({json.dumps(afk_bucket)});",
-            'afk_events = filter_keyvals(afk_events, "status", ["not-afk"]);',
-            f"window_events = query_bucket({json.dumps(window_bucket)});",
-            "events = filter_period_intersect(window_events, afk_events);",
-            'events = merge_events_by_keys(events, ["app"]);',
-            "events = sort_by_duration(events);",
-            "RETURN = events;",
-        ]
-    else:
-        # No AFK bucket — fall back to raw window events
-        query = [
-            f"events = query_bucket({json.dumps(window_bucket)});",
-            'events = merge_events_by_keys(events, ["app"]);',
-            "events = sort_by_duration(events);",
-            "RETURN = events;",
-        ]
+    query = _canonical_events_query(window_bucket, afk_bucket) + [
+        'events = merge_events_by_keys(events, ["app"]);',
+        "events = sort_by_duration(events);",
+        "RETURN = events;",
+    ]
 
     results = _run_aw_query(client, query, timeperiod)
     if results is None:
@@ -343,28 +330,33 @@ def _fetch_app_usage(
 
 
 def _fetch_browser_domains(
-    client: Any, web_bucket: str, afk_bucket: str | None, timeperiod: tuple[datetime, datetime]
+    client: Any,
+    window_bucket: str,
+    web_bucket: str,
+    afk_bucket: str | None,
+    timeperiod: tuple[datetime, datetime],
 ) -> list[BrowserDomain]:
-    """Fetch top domains from aw-watcher-web, with optional AFK filtering."""
-    if afk_bucket:
-        query = [
-            f"afk_events = query_bucket({json.dumps(afk_bucket)});",
-            'afk_events = filter_keyvals(afk_events, "status", ["not-afk"]);',
-            f"web_events = query_bucket({json.dumps(web_bucket)});",
-            "events = filter_period_intersect(web_events, afk_events);",
-            "events = split_url_events(events);",
-            'events = merge_events_by_keys(events, ["$domain"]);',
-            "events = sort_by_duration(events);",
-            "RETURN = events;",
-        ]
-    else:
-        query = [
-            f"web_events = query_bucket({json.dumps(web_bucket)});",
-            "events = split_url_events(web_events);",
-            'events = merge_events_by_keys(events, ["$domain"]);',
-            "events = sort_by_duration(events);",
-            "RETURN = events;",
-        ]
+    """Fetch top domains from aw-watcher-web, with optional AFK filtering.
+
+    Browser events come from aw-client's canonical query, so they only count time
+    the browser was the focused window (matching aw-webui), which is why the
+    window bucket is needed here.
+    """
+    if not _aw_queries.browsersWithBuckets([web_bucket]):
+        # canonicalEvents only picks up browser buckets named after a known browser.
+        logger.warning("Browser source %r is not a recognised browser bucket; skipping", web_bucket)
+        return []
+    query = _canonical_events_query(window_bucket, afk_bucket, web_bucket=web_bucket) + [
+        # canonicalEvents leaves browser events unfiltered by AFK; keep time away out.
+        *(
+            ["browser_events = filter_period_intersect(browser_events, not_afk);"]
+            if afk_bucket
+            else []
+        ),
+        'events = merge_events_by_keys(browser_events, ["$domain"]);',
+        "events = sort_by_duration(events);",
+        "RETURN = events;",
+    ]
 
     results = _run_aw_query(client, query, timeperiod)
     if results is None:
@@ -382,6 +374,46 @@ def _fetch_browser_domains(
         domains.append(BrowserDomain(domain=domain, duration=duration))
 
     return domains
+
+
+def _canonical_events_query(
+    window_bucket: str, afk_bucket: str | None, web_bucket: str | None = None
+) -> list[str]:
+    """Build the canonical-events AQL prelude via aw-client's ``canonicalEvents``.
+
+    ``canonicalEvents`` is the query aw-webui and aw-mcp run, so window events
+    are flooded and AFK-intersected the same way here. It leaves ``events``
+    (window events) and, when ``web_bucket`` is given, ``browser_events`` bound.
+
+    Categorization is deliberately not delegated (``classes=[]``): canonicalEvents
+    JSON-encodes rules with ``ensure_ascii=True`` and AQL does not decode
+    ``\\uXXXX``, so non-ASCII rules would silently stop matching. Callers append
+    ``categorize()`` with ``_aql_category_rules`` instead.
+
+    Without an AFK bucket ``canonicalEvents`` cannot be used (it always queries
+    one), so the same flooded window events are selected directly. Bucket lookups
+    are pinned to the exact ids (see the ``find_bucket`` note below).
+    """
+    params = _aw_queries.DesktopQueryParams(
+        bid_window=window_bucket,
+        bid_afk=afk_bucket or "",
+        bid_browsers=[web_bucket] if web_bucket else [],
+        classes=[],
+    )
+    if afk_bucket:
+        query = _aw_queries.canonicalEvents(params)
+    else:
+        query = f'events = flood(query_bucket(find_bucket("{window_bucket}")));'
+        if web_bucket:
+            query += "\n" + _aw_queries.browserEvents(params)
+    # find_bucket() substring-matches, so host "A" would also read host "AB"'s
+    # bucket. Every bucket id here was already selected exactly; pin the query to it.
+    for bucket in (window_bucket, afk_bucket, web_bucket):
+        if bucket:
+            query = query.replace(f'find_bucket("{bucket}")', f'"{bucket}"')
+    if "find_bucket(" in query:  # pragma: no cover - guards against aw-client changes
+        raise RuntimeError("canonicalEvents emitted an unpinned find_bucket()")
+    return [query]
 
 
 def _aql_category_rules(rules: list[list[Any]]) -> str:
@@ -420,26 +452,12 @@ def _fetch_category_usage(
     """
     if rules is None:
         rules = _fetch_category_rules()
-    category_rules = _aql_category_rules(rules)
-    if afk_bucket:
-        query = [
-            f"afk_events = query_bucket({json.dumps(afk_bucket)});",
-            'afk_events = filter_keyvals(afk_events, "status", ["not-afk"]);',
-            f"window_events = query_bucket({json.dumps(window_bucket)});",
-            "events = filter_period_intersect(window_events, afk_events);",
-            f"events = categorize(events, {category_rules});",
-            'events = merge_events_by_keys(events, ["$category"]);',
-            "events = sort_by_duration(events);",
-            "RETURN = events;",
-        ]
-    else:
-        query = [
-            f"window_events = query_bucket({json.dumps(window_bucket)});",
-            f"events = categorize(window_events, {category_rules});",
-            'events = merge_events_by_keys(events, ["$category"]);',
-            "events = sort_by_duration(events);",
-            "RETURN = events;",
-        ]
+    query = _canonical_events_query(window_bucket, afk_bucket) + [
+        f"events = categorize(events, {_aql_category_rules(rules)});",
+        'events = merge_events_by_keys(events, ["$category"]);',
+        "events = sort_by_duration(events);",
+        "RETURN = events;",
+    ]
 
     results = _run_aw_query(client, query, timeperiod)
     if results is None:
@@ -540,7 +558,9 @@ def fetch_aw_activity(start: date, end: date, hostname: str | None = None) -> AW
 
     # Fetch browser domains (optional — only if web watcher is present)
     if web_bucket:
-        activity.top_domains = _fetch_browser_domains(client, web_bucket, afk_bucket, timeperiod)
+        activity.top_domains = _fetch_browser_domains(
+            client, window_bucket, web_bucket, afk_bucket, timeperiod
+        )
 
     # Fetch category breakdown (always fetched; conditionality is in the display layer —
     # unmatched events come back as ["Uncategorized"], and a breakdown with no named
