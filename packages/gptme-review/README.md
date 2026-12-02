@@ -190,9 +190,15 @@ outcomes. The identity comes from `AI_REVIEW_REVIEWER_LOGIN` and
 
 ```txt
 AI_REVIEW_REVIEWER_LOGIN=reviewer-bot AI_REVIEW_MARKER_NAMESPACE=agent \
-  python -m gptme_review.sweep_run --repos owner/repo --authors any \
+  python -m gptme_review.sweep_run --repos owner/repo --authors any --post \
   --failure-state ~/.local/state/agent-review-failures.json
 ```
+
+Without `--post` the sweep is a dry run: each review runs with `--dry-run`,
+nothing is published, and `--failure-state` is never written, so an accidental
+manual run across `--repos` cannot post or strike a head. The state is still
+read, so the preview quarantines and backs off the same heads a real sweep
+would instead of re-reviewing them.
 
 Success is the reviewer's exit status, not a run-ledger row. Sharded reviews
 skip the per-call `log_run` when a shard label is set, so the ledger cannot
