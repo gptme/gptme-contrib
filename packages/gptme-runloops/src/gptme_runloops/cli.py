@@ -1053,9 +1053,13 @@ def pr_owner_cmd(
                 cold_max_context_tokens=cold_max_context_tokens,
             ),
         )
-    except (subprocess.SubprocessError, FileNotFoundError) as e:
+    except subprocess.SubprocessError as e:
         detail = (getattr(e, "stderr", None) or "").strip()
         raise click.ClickException(f"GitHub read failed: {detail or e}")
+    except FileNotFoundError as e:
+        # gh_json already turns a missing ``gh`` into SubprocessError, so a raw
+        # FileNotFoundError here is a local read failure, not a GitHub one.
+        raise click.ClickException(f"Local session state unreadable: {e}")
     click.echo(_json.dumps(decision.to_dict()))
 
 

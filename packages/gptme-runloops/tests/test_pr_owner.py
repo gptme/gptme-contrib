@@ -154,6 +154,13 @@ def test_deleted_trajectory_means_no_resume_handle(tmp_path):
             ResumePolicy(),
             ("fresh", "owner-end-time-unknown"),
         ),
+        # An end time in the future (clock skew) must not read as "warm".
+        (
+            {"ended_at": (NOW + timedelta(minutes=5)).isoformat()},
+            False,
+            ResumePolicy(),
+            ("fresh", "cold-and-no-measured-threshold"),
+        ),
     ],
 )
 def test_decide_route(kwargs, live, policy, expected):
@@ -201,6 +208,15 @@ def test_liveness_recognizes_python_module_launch(tmp_path):
     # ``python -m gptme`` names the agent third, not in argv[:2].
     _proc(tmp_path, "12", ["/usr/bin/python3", "-m", "gptme"], {"BOB_SESSION_ID": SID})
     assert session_is_live(SID, tmp_path)
+
+
+def test_liveness_recognizes_wrapper_launch(tmp_path):
+    # ``pipx run claude`` / ``npm exec claude`` put the agent third behind a
+    # wrapper verb; a live session must not be missed and resumed twice.
+    _proc(tmp_path, "13", ["pipx", "run", "claude"], {"CC_SESSION_ID": SID})
+    assert session_is_live(SID, tmp_path)
+    _proc(tmp_path, "14", ["npm", "exec", "gptme"], {"BOB_SESSION_ID": OTHER})
+    assert session_is_live(OTHER, tmp_path)
 
 
 # --- gh_json pagination ---
@@ -352,4 +368,29 @@ def test_cli_reports_a_missing_gh_as_a_clean_error(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.main, args)
     assert result.exit_code == 1, result.output
     assert "GitHub read failed" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_cli_does_not_misreport_a_local_state_error_as_github(tmp_path, monkeypatch):
+    from gptme_sessions.store import SessionStore
+
+    monkeypatch.setattr(
+        pr_owner.route_pr_event,
+        "__kwdefaults__",
+        {
+            **pr_owner.route_pr_event.__kwdefaults__,
+            "fetch": _fetch([commit(SID)]),
+            "is_live": lambda _sid: False,
+        },
+    )
+
+    def boom(self, *a, **k):
+        raise FileNotFoundError("state/sessions")
+
+    monkeypatch.setattr(SessionStore, "load_all", boom)
+    args = ["pr-owner", REF, "--workspace", str(tmp_path), "--trusted-author", "Bot"]
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == 1, result.output
+    assert "Local session state unreadable" in result.output
+    assert "GitHub read failed" not in result.output
     assert "Traceback" not in result.output

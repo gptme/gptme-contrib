@@ -207,7 +207,14 @@ def _launches_agent(argv: Sequence[str]) -> bool:
         return False
     if any(os.path.basename(arg) in _AGENT_BINARIES for arg in argv[:2]):
         return True
-    return len(argv) >= 3 and argv[1] == "-m" and argv[2] in _AGENT_BINARIES
+    # Wrapper and module forms put the agent third: ``pipx run claude``,
+    # ``npm exec claude``, ``python3 -m gptme``. A bare ``uvx claude`` /
+    # ``bunx claude`` is already caught above (binary is argv[1]).
+    return (
+        len(argv) >= 3
+        and not argv[2].startswith("-")
+        and os.path.basename(argv[2]) in _AGENT_BINARIES
+    )
 
 
 def session_is_live(session_id: str, proc_root: Path = Path("/proc")) -> bool:
@@ -254,7 +261,9 @@ def decide_route(
     ended = _parse_ts(owner.ended_at)
     if ended is None:
         return ROUTE_FRESH, "owner-end-time-unknown"
-    if now - ended <= policy.cache_ttl:
+    # ``ended`` in the future means clock skew (or a later activity timestamp):
+    # never let a negative age read as "warm" and resume an old session.
+    if ended <= now and now - ended <= policy.cache_ttl:
         return ROUTE_RESUME, "cache-warm"
     limit = policy.cold_max_context_tokens
     if limit is None:
