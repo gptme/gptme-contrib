@@ -70,8 +70,8 @@ MAX_SERIES = 6
 
 _BASE_CSS = """
 /* Ink, surface and grid follow the page's own tokens, so a chart matches its page
-   whichever theme the page runs (Bob's script pages are dark-only; gptme-vitals
-   pages follow the OS). The light series steps follow an explicit light theme, and the OS setting
+   whichever theme the page runs (dark-only pages vs pages that follow the OS).
+   The light series steps follow an explicit light theme, and the OS setting
    too when follow_os_theme is set (pages whose own tokens follow the OS). */
 .viz { margin: 8px 0 16px; --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05;
   --s5:#e24d8b; --s6:#0aac23;
