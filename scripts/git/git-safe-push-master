@@ -533,6 +533,27 @@ push_failure_or_retry_race() {
     return 0
 }
 
+# After a lost race the refreshed remote may already contain every local commit (a
+# sibling pushed them). Publishing then would add an empty "squash 0" commit.
+exit_if_already_published() {
+    local remaining
+    if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
+        echo "✓ Already in sync with $REMOTE/$TRUNK (after retry)"
+        exit 0
+    fi
+    remaining=$(git rev-list --count --no-merges "$REMOTE_SHA".."$LOCAL_SHA") || {
+        echo "error: could not compare local $TRUNK with $REMOTE/$TRUNK" >&2
+        exit 2
+    }
+    [ "$remaining" -eq 0 ] || return 0
+    if git update-ref -m "git-safe-push-master: commits already published by sibling" \
+        "refs/heads/$TRUNK" "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
+        materialize_local "$LOCAL_SHA" "$REMOTE_SHA"
+    fi
+    echo "✓ Commits already published by sibling session (after retry)"
+    exit 0
+}
+
 # Fast path: if local has no merge commits and is a simple descendant, try direct push.
 # Keep failure output until a refetch proves whether this was a real race.
 LOCAL_MERGE_COUNT=$(git log --merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
@@ -566,6 +587,7 @@ if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" 
         exit "$status"
     fi
     rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+    exit_if_already_published
     echo "  (remote advanced during direct push; falling back to squash path)" >&2
 fi
 
@@ -674,20 +696,7 @@ while [ "$PUSH_ATTEMPT" -lt "$MAX_PUSH_RETRIES" ]; do
         exit 2
     fi
     sleep "${GIT_SAFE_PUSH_RETRY_SLEEP:-$((PUSH_ATTEMPT * 2))}"
-    if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
-        echo "✓ Already in sync with $REMOTE/$TRUNK (after retry)"
-        exit 0
-    fi
-    REMAINING=$(git log --no-merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
-    if [ "$REMAINING" -eq 0 ]; then
-        # Our commits were already published by a sibling session in their squash
-        if git update-ref -m "git-safe-push-master: commits already published by sibling" \
-            "refs/heads/$TRUNK" "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
-            materialize_local "$LOCAL_SHA" "$REMOTE_SHA"
-        fi
-        echo "✓ Commits already published by sibling session (after retry)"
-        exit 0
-    fi
+    exit_if_already_published
     MERGE_TREE=$(git merge-tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
         echo "error: merge conflict on retry $PUSH_ATTEMPT" >&2
         exit 1
