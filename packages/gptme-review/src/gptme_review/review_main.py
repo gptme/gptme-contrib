@@ -331,10 +331,11 @@ def review_main(
         # review to merge on; repeating it makes the cap stop nothing, so a
         # head of a streak that already had one, or a --force rerun of the
         # adjudicated head, stays capped and escalates.
+        # A one-pass outage run cannot be consensus, and a verdict stamped
+        # adjudicated without consensus is evidence the merge gate refuses.
         and not (
-            adjudicating := _round_cap_adjudication_due(
-                args.repo, args.number, history, head_sha
-            )
+            adjudicating := not args.outage_single_pass
+            and _round_cap_adjudication_due(args.repo, args.number, history, head_sha)
         )
     ):
         # The subscription fallback passes --force on every attempt, so --force
@@ -354,6 +355,14 @@ def review_main(
             "(split or adjudication) instead of another round"
         )
         return 0
+
+    if adjudicating:
+        # The adjudication verdict ends a failed-round streak, so the merge gate
+        # must accept it: full consensus whatever --passes/--until-dry asked for
+        # (the sweep passes the same reviewer args to every PR).
+        args.passes = max(args.passes, _io.CONSENSUS_PASSES)
+        args.min_agreement = max(args.min_agreement, _io.CONSENSUS_MIN_AGREEMENT)
+        args.until_dry = False
 
     # Admit transport, privacy and the complete evidence request before fetching
     # a diff. Automatic outages are independent of the panel promotion flag.

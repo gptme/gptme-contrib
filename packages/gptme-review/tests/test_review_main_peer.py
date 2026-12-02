@@ -817,3 +817,38 @@ def test_adjudication_from_an_earlier_streak_does_not_count():
     assert adjudication_spent(
         [_blocking("b", adjudicated=True), _blocking("e")], "f" * 40
     )
+
+
+def test_adjudication_runs_full_consensus_whatever_the_caller_asked_for(
+    monkeypatch, capsys, tmp_path
+):
+    """The sweep passes the same reviewer args to every PR; the verdict must still
+    be consensus evidence, or the gate refuses the head it was stamped for."""
+    calls: list = []
+    io = _capped_io(calls, [_blocking(c) for c in "bcde"], monkeypatch, tmp_path)
+    seen: list = []
+    inner = io.llm_review_call
+
+    def spy(args, *a, **kw):
+        seen.append((args.passes, args.min_agreement, args.until_dry))
+        return inner(args, *a, **kw)
+
+    io.llm_review_call = spy
+    w = writer.bind_io(io)
+    assert w.review_main(["alice/repo", "7", "--passes", "1", "--until-dry"]) == 0
+    capsys.readouterr()
+    assert seen == [(3, 2, False)]
+    assert _published_history(calls, w)[-1]["adjudicated"] is True
+
+
+def test_adjudication_is_not_stamped_on_a_one_pass_outage_run(
+    monkeypatch, capsys, tmp_path
+):
+    calls: list = []
+    io = _capped_io(calls, [_blocking(c) for c in "bcde"], monkeypatch, tmp_path)
+    w = writer.bind_io(io)
+    argv = ["alice/repo", "7", "--outage-single-pass", "--passes", "1"]
+    argv += ["--min-agreement", "1", "--engine", "subscription"]
+    assert w.review_main(argv) == 0
+    assert "review_round_cap" in capsys.readouterr().out
+    assert [c for c in calls if c[0] == "cap"] == [("cap", "a" * 12)]
