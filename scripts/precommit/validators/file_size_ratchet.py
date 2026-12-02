@@ -137,14 +137,42 @@ def is_checked(path: str, exclude: list[str]) -> bool:
     )
 
 
-def load_baseline(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
+def is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def parse_baseline(text: str | bytes, source: str) -> dict:
+    """Parse and type-check a baseline; a malformed one raises ``ValueError``.
+
+    Values are rejected rather than coerced: a string ``exclude`` would be read
+    as one pattern per character, and its ``*`` would skip every file.
+    """
+    data = json.loads(text)
     if not isinstance(data, dict) or not isinstance(data.get("files", {}), dict):
-        raise ValueError(f"{path}: expected an object with a 'files' mapping")
+        raise ValueError(f"{source}: expected an object with a 'files' mapping")
     data.setdefault("threshold", DEFAULT_THRESHOLD)
     data.setdefault("exclude", [])
     data.setdefault("files", {})
+    if not is_int(data["threshold"]):
+        raise ValueError(
+            f"{source}: 'threshold' must be an integer, got {data['threshold']!r}"
+        )
+    exclude = data["exclude"]
+    if not isinstance(exclude, list) or not all(isinstance(p, str) for p in exclude):
+        raise ValueError(
+            f"{source}: 'exclude' must be a list of strings, got {exclude!r}"
+        )
+    for rel, lines in data["files"].items():
+        if not is_int(lines):
+            raise ValueError(
+                f"{source}: 'files' entry {rel!r} must be an integer line count, "
+                f"got {lines!r}"
+            )
     return data
+
+
+def load_baseline(path: Path) -> dict:
+    return parse_baseline(path.read_text(encoding="utf-8"), str(path))
 
 
 def save_baseline(path: Path, data: dict) -> None:
@@ -164,9 +192,10 @@ def staged_entries(baseline_path: Path) -> dict[str, int]:
     )
     if result.returncode != 0:
         return {}
-    data = json.loads(result.stdout)
-    files = data.get("files") if isinstance(data, dict) else None
-    return files if isinstance(files, dict) else {}
+    files: dict[str, int] = parse_baseline(
+        result.stdout, f"{baseline_path} (staged copy)"
+    )["files"]
+    return files
 
 
 def tracked_files() -> list[str]:
@@ -281,7 +310,7 @@ def check(
         data = load_baseline(baseline_path)
     else:
         data = {"threshold": default_threshold, "exclude": [], "files": {}}
-    threshold = int(data["threshold"])
+    threshold: int = data["threshold"]
     files: dict[str, int] = data["files"]
     errors: list[str] = []
     changed = False
@@ -295,7 +324,9 @@ def check(
         )
     added: tuple[int, int] | None = None
 
-    for rel in dict.fromkeys(paths):
+    # Path drops a leading "./", so "./big.py" matches its baseline entry, the
+    # exclude globs and the tracked names, all of which are written without it.
+    for rel in dict.fromkeys(Path(path).as_posix() for path in paths):
         file = Path(rel)
         if (
             not is_checked(rel, data["exclude"])
