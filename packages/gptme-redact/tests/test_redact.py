@@ -458,6 +458,28 @@ def test_pypi_token_redacted_and_blocked():
     assert any(f.category == "pypi_token" for f in result.findings)
 
 
+def test_pypi_slug_is_not_a_token():
+    for text in (
+        "/blog/the-pypi-attack-that-missed-me/",
+        "pypi-trusted-publishing-2026 notes",
+    ):
+        result = redact(text)
+        assert result.redacted == text
+        assert not any(f.category == "pypi_token" for f in result.findings)
+
+
+def test_pypi_token_with_hyphens_still_blocked():
+    for token in (
+        "pypi-AgEIcHlwaS5vcmcCJ-abc-def-ghi_jkl",
+        "pypi-abc-def-ghi-jkl-mnopQ",
+        "pypi-abc-def-ghi-jkl_mnop",
+    ):
+        result = redact(f"observed {token}.")
+        assert token not in result.redacted
+        assert result.blocked is True
+        assert any(f.category == "pypi_token" for f in result.findings)
+
+
 def test_github_app_token_found_but_not_blocked_by_default():
     # HIGH severity — below the CRITICAL default block threshold.
     ghs = "ghs_" + "a" * 36

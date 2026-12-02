@@ -329,9 +329,13 @@ _PATTERNS: list[Pattern] = [
         "npm_token",
     ),
     # PyPI upload tokens (pypi- + base64url payload). Leak lets an attacker
-    # publish malicious package releases.
+    # publish malicious package releases. The lookahead skips an all-lowercase
+    # hyphenated slug ("pypi-attack-that-missed-me"): a real payload is base64
+    # starting "AgE", so it always has an uppercase letter.
     Pattern(
-        re.compile(r"pypi-[A-Za-z0-9_-]{16,}"),
+        re.compile(
+            r"pypi-(?![a-z0-9]+(?:-[a-z0-9]+)+(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{16,}"
+        ),
         Severity.CRITICAL,
         "pypi_token",
     ),
