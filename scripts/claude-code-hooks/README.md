@@ -3,6 +3,12 @@
 Claude Code hook scripts that bring gptme's lesson injection system into
 Claude Code sessions.
 
+## `pr-event-inbox.py` — PR events for a running session
+
+Hands a running session the PR events that `gptme-runloops run-item` posts for
+it. Register for `PostToolUse` and `Stop`; see
+[gptme-runloops](../../packages/gptme-runloops/README.md#routing-pr-events-to-the-owner-run-item).
+
 ## `match-lessons.py` — Keyword-based Lesson Injection
 
 Brings gptme's lesson injection system into Claude Code sessions. Keyword

@@ -10,9 +10,10 @@ the session that wrote the PR already knew. This module answers, read-only:
    the policy says that is cheap, else ``fresh`` (today's behaviour). Every
    decision carries a reason, and a doubt always resolves to ``fresh``.
 
-Nothing here launches, resumes or messages a session, and project monitoring
-does not call it yet; ``gptme-runloops pr-owner`` exposes it so resume and
-fresh can be compared on real events first (gptme/gptme-contrib#2692).
+Nothing here launches, resumes or messages a session.
+``gptme-runloops pr-owner`` exposes the decision;
+:mod:`gptme_runloops.pr_resume` acts on it from ``run-item`` when a workspace
+opts in (gptme/gptme-contrib#2692).
 
 Trailers are PR-supplied text. A trailer only names an owner on a PR opened by
 a trusted author, and only if it matches a local session record or live
