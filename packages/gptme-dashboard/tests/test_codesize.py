@@ -19,6 +19,7 @@ from gptme_dashboard.codesize import (
     detect_profile,
     render_markdown,
 )
+from gptme_dashboard.codesize_section import collect_codesize_section, load_dependent_counts
 
 
 def _git(repo: Path, *args: str, date: str | None = None) -> None:
@@ -863,3 +864,79 @@ def test_unreadable_ratchet_baseline_is_a_warning(tmp_path: Path) -> None:
     report = build_report(repo, history_weeks=0)
     assert report.thresholds == [1500, 3000]
     assert any("file-size-baseline.json" in w for w in report.warnings)
+
+
+def test_dependent_counts_file_supplies_external_counts(tmp_path: Path) -> None:
+    repo = tmp_path / "workspace"
+    _init_repo(repo)
+    _write(repo, "packages/core/src/logic.py", 10)
+    _write(repo, "packages/idle/src/logic.py", 10)
+    (repo / "packages/core/pyproject.toml").write_text(
+        '[project]\nname = "core"\nclassifiers = ["Development Status :: 5 - Production/Stable"]\n'
+    )
+    (repo / "packages/idle/pyproject.toml").write_text(
+        '[project]\nname = "idle"\nclassifiers = ["Development Status :: 3 - Alpha"]\n'
+    )
+    _git(repo, "add", "-A")
+    old_date = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
+    _git(repo, "commit", "-qm", "scaffold", date=old_date)
+
+    counts = tmp_path / "counts.json"
+    counts.write_text('{"repos_scanned": 2, "counts": {"Core": 2}}')
+
+    report = collect_codesize_section(repo, dependent_counts=load_dependent_counts(counts))
+    rows = {row["name"]: row for row in report["packages"]}
+    assert report["agent_repos_scanned"] == 2
+    assert rows["core"]["external_dependents"] == 2
+    assert rows["core"]["flags"] == ["Upstream"]
+    # A scan exists, so an experimental package with no dependents can be flagged.
+    assert rows["idle"]["external_dependents"] == 0
+    assert rows["idle"]["flags"] == ["Remove"]
+
+
+def test_dependent_counts_and_repos_are_mutually_exclusive(tmp_path: Path) -> None:
+    repo = tmp_path / "workspace"
+    _init_repo(repo)
+    _write(repo, "packages/core/src/logic.py", 10)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "scaffold")
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    (agent / "pyproject.toml").write_text('[project]\nname = "agent"\n')
+
+    with pytest.raises(ValueError, match="not both"):
+        collect_codesize_section(
+            repo,
+            agent_repos=(agent,),
+            dependent_counts={"repos_scanned": 1, "counts": {}},
+        )
+
+
+def test_load_dependent_counts_rejects_bad_shape(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"counts": {"core": 1}}')
+    with pytest.raises(ValueError, match="repos_scanned"):
+        load_dependent_counts(bad)
+
+
+def test_load_dependent_counts_rejects_zero_workspaces_scanned(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.json"
+    empty.write_text('{"repos_scanned": 0, "counts": {}}')
+    with pytest.raises(ValueError, match="positive integer"):
+        load_dependent_counts(empty)
+
+
+def test_load_dependent_counts_rejects_normalized_collision(tmp_path: Path) -> None:
+    counts = tmp_path / "counts.json"
+    counts.write_text('{"repos_scanned": 2, "counts": {"gptme_rag": 1, "gptme-rag": 2}}')
+    with pytest.raises(ValueError, match="more than once"):
+        load_dependent_counts(counts)
+
+
+def test_load_dependent_counts_rejects_more_dependents_than_workspaces(
+    tmp_path: Path,
+) -> None:
+    counts = tmp_path / "counts.json"
+    counts.write_text('{"repos_scanned": 1, "counts": {"gptmail": 5}}')
+    with pytest.raises(ValueError, match="workspace"):
+        load_dependent_counts(counts)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from collections import Counter
@@ -59,11 +60,56 @@ def _maturity(project: dict) -> str:
     return "unspecified"
 
 
+def load_dependent_counts(path: Path) -> dict:
+    """Read a pre-scanned dependent-counts file written by an agent workspace.
+
+    The shape is ``{"repos_scanned": N, "counts": {"package-name": N}}``. Only
+    aggregate counts cross the boundary — private workspace names and paths stay
+    with the scanning agent.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("dependent counts must be a JSON object")
+    repos = data.get("repos_scanned")
+    counts = data.get("counts")
+    if not isinstance(repos, int) or isinstance(repos, bool) or repos < 1:
+        # Zero workspaces scanned is not "nothing depends on these packages": it
+        # would let every stale experimental package earn a false `Remove` flag.
+        raise ValueError("dependent counts need a positive integer 'repos_scanned'")
+    if not isinstance(counts, dict):
+        raise ValueError("dependent counts need a 'counts' object")
+    normalized: dict[str, int] = {}
+    for name, value in counts.items():
+        if not isinstance(name, str) or not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError("dependent counts must map package names to integers")
+        if value < 0:
+            raise ValueError("dependent counts cannot be negative")
+        if value > repos:
+            raise ValueError(
+                f"dependent counts give {name!r} {value} dependents but only "
+                f"{repos} workspace(s) were scanned"
+            )
+        key = _package_name(name)
+        if key in normalized:
+            # Silently overwriting would make the result depend on JSON key
+            # order and could drop dependents, suppressing the Upstream flag.
+            raise ValueError(
+                f"dependent counts list {key!r} more than once "
+                f"(raw names {name!r} and an earlier key normalize to the same package)"
+            )
+        normalized[key] = value
+    return {"repos_scanned": repos, "counts": normalized}
+
+
 def collect_codesize_section(
     workspace: Path,
     *,
     agent_repos: tuple[Path, ...] = (),
     ci_packages: set[str] | None = None,
+    dependent_counts: dict | None = None,
 ) -> dict:
     """Use declared Python dependencies as evidence for package review."""
     workspace = workspace.resolve()
@@ -90,11 +136,19 @@ def collect_codesize_section(
 
     external: Counter[str] = Counter()
     checked_repos = {path.resolve() for path in agent_repos} - {workspace}
+    if checked_repos and dependent_counts is not None:
+        raise ValueError("pass either --dependent-repo or --dependent-counts, not both")
     for repo in sorted(checked_repos):
         manifests = _manifests(repo)
         if not manifests:
             raise ValueError("each --dependent-repo must contain a Python project manifest")
         external.update(set().union(*(_dependencies(_read_project(p)) for p in manifests)))
+    if dependent_counts is not None:
+        external.update(dependent_counts["counts"])
+        scanned_repos = dependent_counts["repos_scanned"]
+    else:
+        scanned_repos = len(checked_repos)
+    scanned = bool(checked_repos) or dependent_counts is not None
 
     threshold = DEFAULT_THRESHOLDS[0]
     oversized = report.over_threshold[str(threshold)]
@@ -115,7 +169,7 @@ def collect_codesize_section(
         if external[name] >= 2 and maturity == "stable":
             flags.append("Upstream")
         if (
-            checked_repos
+            scanned
             and not internal[name]
             and not external[name]
             and maturity == "experimental"
@@ -135,7 +189,7 @@ def collect_codesize_section(
                     else None
                 ),
                 "internal_dependents": internal[name],
-                "external_dependents": external[name] if checked_repos else None,
+                "external_dependents": external[name] if scanned else None,
                 "ci_selected": (
                     Path(group["path"]).name in ci_packages if ci_packages is not None else None
                 ),
@@ -143,6 +197,6 @@ def collect_codesize_section(
             }
         )
     data["packages"] = package_rows
-    data["agent_repos_scanned"] = len(checked_repos)
+    data["agent_repos_scanned"] = scanned_repos
     data["comparison_week"] = prior_sample.week if prior_sample is not None else None
     return data

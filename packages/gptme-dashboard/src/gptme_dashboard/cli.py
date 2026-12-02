@@ -101,6 +101,14 @@ def main() -> None:
     help="Count declared dependents in this agent checkout (repeatable, requires --codesize).",
 )
 @click.option(
+    "--dependent-counts",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=(
+        "Pre-scanned dependent counts: JSON {repos_scanned, counts} from an agent "
+        "workspace (requires --codesize; mutually exclusive with --dependent-repo)."
+    ),
+)
+@click.option(
     "--ci-packages",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="JSON array of package directories selected by CI (requires --codesize).",
@@ -116,6 +124,7 @@ def generate(
     include_terminal_tasks: bool,
     include_codesize: bool,
     dependent_repos: tuple[Path, ...],
+    dependent_counts: Path | None,
     ci_packages: Path | None,
 ) -> None:
     """Generate a static dashboard and JSON data dump for a gptme workspace."""
@@ -126,8 +135,10 @@ def generate(
     tmpl = Path(templates) if templates is not None else None
     omit_terminal = not include_terminal_tasks
 
-    if not include_codesize and (dependent_repos or ci_packages is not None):
-        raise click.UsageError("--dependent-repo and --ci-packages require --codesize")
+    if not include_codesize and (dependent_repos or dependent_counts or ci_packages is not None):
+        raise click.UsageError(
+            "--dependent-repo, --dependent-counts and --ci-packages require --codesize"
+        )
     codesize_data = None
     if include_codesize:
         from gptme_dashboard.codesize_section import collect_codesize_section
@@ -141,9 +152,17 @@ def generate(
                 matrix = set(names)
             except (OSError, ValueError) as exc:
                 raise click.BadParameter(str(exc), param_hint="--ci-packages") from exc
+        counts = None
+        if dependent_counts is not None:
+            from gptme_dashboard.codesize_section import load_dependent_counts
+
+            try:
+                counts = load_dependent_counts(dependent_counts)
+            except ValueError as exc:
+                raise click.BadParameter(str(exc), param_hint="--dependent-counts") from exc
         try:
             codesize_data = collect_codesize_section(
-                ws, agent_repos=dependent_repos, ci_packages=matrix
+                ws, agent_repos=dependent_repos, ci_packages=matrix, dependent_counts=counts
             )
         except (OSError, ValueError) as exc:
             raise click.ClickException(f"Code-size section: {exc}") from exc
