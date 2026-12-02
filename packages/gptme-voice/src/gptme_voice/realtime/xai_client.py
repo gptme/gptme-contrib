@@ -47,6 +47,8 @@ class XAIRealtimeClient(OpenAIRealtimeClient):
     """
 
     WS_URL = "wss://api.x.ai/v1/realtime"
+    # Not verified for xAI: keep accepting any response.created as the reply.
+    _ECHOES_RESPONSE_METADATA = False
 
     def __init__(
         self,
