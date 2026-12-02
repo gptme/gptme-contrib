@@ -608,7 +608,7 @@ MERGE_OUTPUT=$(git merge-tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
 
 MERGE_TREE="$MERGE_OUTPUT"
 if [ "$DRY_RUN" -eq 1 ]; then
-    echo "Dry-run: squash $LOCAL_COMMIT_COUNT commit(s) onto $REMOTE/$TRUNK (tree $MERGE_TREE); no changes made"
+    echo "Dry-run: replay or squash $LOCAL_COMMIT_COUNT commit(s) onto $REMOTE/$TRUNK (tree $MERGE_TREE); no changes made"
     exit 0
 fi
 
@@ -667,10 +667,12 @@ replay_local_commits() {
         name=$(sed -n 1p <<<"$meta")
         email=$(sed -n 2p <<<"$meta")
         date=$(sed -n 3p <<<"$meta")
+        # An empty message is valid; </dev/null below stops commit-tree from then
+        # reading one from (or blocking on) the caller's stdin under commit.lock.
         msg=$(git log --no-show-signature -1 --format=%B "$commit") || return 1
         head=$(
             GIT_AUTHOR_NAME="$name" GIT_AUTHOR_EMAIL="$email" GIT_AUTHOR_DATE="$date" \
-                git commit-tree -p "$head" -m "$msg" "$tree" 2>/dev/null
+                git commit-tree -p "$head" -m "$msg" "$tree" 2>/dev/null </dev/null
         ) || return 1
     done
     [ "$head" != "$REMOTE_SHA" ] || return 1
@@ -687,7 +689,7 @@ create_publish_commit() {
         return 0
     fi
     PUBLISH_MODE=squash
-    SQUASH_COMMIT=$(git commit-tree -p "$REMOTE_SHA" -m "$COMMIT_MSG" "$MERGE_TREE" 2>/dev/null)
+    SQUASH_COMMIT=$(git commit-tree -p "$REMOTE_SHA" -m "$COMMIT_MSG" "$MERGE_TREE" 2>/dev/null </dev/null)
 }
 
 build_commit_message || {

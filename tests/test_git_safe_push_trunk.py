@@ -787,3 +787,33 @@ def test_show_signature_config_does_not_break_replay(remote_and_clone, tmp_path)
         _git("log", "-1", "--format=%an <%ae>", "main", cwd=bare).stdout.strip()
         == "Test <test@test.com>"
     )
+
+
+def test_empty_message_commit_never_reads_caller_stdin(remote_and_clone):
+    """`commit-tree -m ""` falls back to reading stdin: an empty-message commit must
+    be published with its empty message, not the caller's stdin (or hang on it)."""
+    clone = remote_and_clone("main")
+    (clone / "a.txt").write_text("a\n")
+    _git("add", "a.txt", cwd=clone, check=True)
+    _git("commit", "-q", "--allow-empty-message", "-m", "", cwd=clone, check=True)
+    _advance_remote(clone, "main", "upstream.txt", "up\n")
+    upstream = _bare_head(clone, "main")
+
+    env = os.environ.copy()
+    env["GIT_SAFE_PUSH_LOCK_TIMEOUT"] = "10"
+    res = subprocess.run(
+        [str(SAFE_PUSH)],
+        cwd=clone,
+        capture_output=True,
+        text=True,
+        env=env,
+        input="text from caller stdin\n",
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    bare = clone.parent / "remote-main.git"
+    assert (
+        _git("rev-list", "--count", f"{upstream}..main", cwd=bare).stdout.strip() == "1"
+    )
+    assert _git("log", "-1", "--format=%B", "main", cwd=bare).stdout.strip() == ""
+    assert _git("show", "main:a.txt", cwd=bare).stdout == "a\n"
