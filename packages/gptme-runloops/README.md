@@ -103,6 +103,16 @@ When `on`, for `claude-code` owners and runs:
 | being resumed for another event | The item is deferred to the next dispatcher cycle |
 | anything else, or any error | Fresh session, as before. So is a resume that never starts |
 
+The dispatch-slot lock still takes precedence over owner routing. If the running owner is itself
+a `run-item` session holding the same slot, the new dispatch defers through the existing lock-busy
+path (clearing its event marker for retry); it does not message that owner mid-run. Inbox delivery
+is for owners running outside that slot, such as the session that created the PR. This opt-in does
+not bypass slot serialization.
+
+An acknowledged inbox handoff consumes the item's pre-delivery gate snapshot and its carried
+notification watermarks, not the shared pending state as it exists after waiting. The completed
+ledger reports an observed **handoff**, not proof that the owner has already fixed the PR.
+
 Message delivery needs this in the owner sessions' Claude Code settings, for both `PostToolUse`
 and `Stop`:
 

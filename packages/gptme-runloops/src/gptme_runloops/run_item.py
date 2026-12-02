@@ -3999,13 +3999,31 @@ def run_work_file(
 
             # Before the claim: a running owner may itself hold it, and handing
             # it the event launches nothing.
-            routing = _route_to_owner(item, plan, config, hooks, item_runner_env)
+            # Freeze this item's gate snapshot before waiting for a hook. The
+            # parent sweep may replace pending_state_dir while delivery waits;
+            # acknowledging this payload must not consume a later event.
+            with tempfile.TemporaryDirectory(prefix="pr-owner-state.") as snapshot:
+                snapshot_dir = Path(snapshot)
+                if config.pr_owner_mode == "on":
+                    promote_item_state(
+                        replace(config, state_dir=snapshot_dir),
+                        item.repo,
+                        item.number,
+                        reset_redelivery_counter=False,
+                        include_notifications=not bool(item.notification_states),
+                    )
+                routing = _route_to_owner(item, plan, config, hooks, item_runner_env)
+                if routing.action == ACTION_DELIVERED:
+                    promote_item_state(
+                        replace(config, pending_state_dir=snapshot_dir),
+                        item.repo,
+                        item.number,
+                    )
+                    promote_carried_notification_states(config, item)
             if routing.action == ACTION_DELIVERED:
                 # The owner's hook acknowledged taking this exact payload. It
                 # now owns the work: consume only this item's watermarks so the
                 # gate does not redeliver it after the event marker expires.
-                promote_item_state(config, item.repo, item.number)
-                promote_carried_notification_states(config, item)
                 # This is an observed handoff, not a claim that the owner has
                 # already pushed a fix. Recovery must not grade delivery as an
                 # ineffective fresh session merely because none was launched.

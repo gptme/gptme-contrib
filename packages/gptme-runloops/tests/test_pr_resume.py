@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from gptme_runloops.run_item import (
     RunItem,
     RunItemConfig,
     RunItemHooks,
+    derive_lock_paths,
     predict_cc_trajectory_path,
     run_work_file,
 )
@@ -202,7 +204,8 @@ def test_event_during_a_resume_is_queued_not_run(tmp_path) -> None:
     assert len(runner.calls) == 1
 
 
-def test_running_owner_takes_the_message_through_the_hook(tmp_path) -> None:
+@pytest.mark.parametrize("carried", [True, False])
+def test_running_owner_takes_the_message_through_the_hook(tmp_path, carried) -> None:
     config, work, resolve = setup(tmp_path, "message", pr_owner_message_wait_sec=30)
     inbox = config.resolved_pr_owner_state_dir / "inbox"
     config.pending_state_dir.mkdir()
@@ -219,9 +222,10 @@ def test_running_owner_takes_the_message_through_the_hook(tmp_path) -> None:
         (config.pending_state_dir / name).write_text(value)
     payload = json.loads(work.read_text())
     # The carried watermark is newer than the shared pending snapshot.
-    payload["notification_states"] = [
-        {"id": "123", "updated_at": "2026-12-02T18:30:00Z"}
-    ]
+    if carried:
+        payload["notification_states"] = [
+            {"id": "123", "updated_at": "2026-12-02T18:30:00Z"}
+        ]
     work.write_text(json.dumps(payload) + "\n")
     seen: list[str] = []
 
@@ -230,6 +234,12 @@ def test_running_owner_takes_the_message_through_the_hook(tmp_path) -> None:
         while time.monotonic() < deadline and not seen:
             out = run_hook(inbox, hook_event_name="PostToolUse", session_id=OWNER)
             if out:
+                # A parent sweep advanced the shared pending snapshot while
+                # delivery waited. Only the dispatched watermark was handled.
+                (config.pending_state_dir / "o-r-pr-7.state").write_text("new-head")
+                (config.pending_state_dir / "notif-123.state").write_text(
+                    "2026-12-02T19:30:00Z"
+                )
                 seen.append(out)
             time.sleep(0.1)
 
@@ -244,13 +254,36 @@ def test_running_owner_takes_the_message_through_the_hook(tmp_path) -> None:
     assert "delivered_to_owner" in phases(config)
     for name in ("o-r-pr-7.state", "o-r-issue-7.state", "notif-123.map"):
         assert (config.state_dir / name).read_text() == pending[name]
-    assert (config.state_dir / "notif-123.state").read_text() == "2026-12-02T18:30:00Z"
+    expected = "2026-12-02T18:30:00Z" if carried else pending["notif-123.state"]
+    assert (config.state_dir / "notif-123.state").read_text() == expected
     for name in ("o-r-pr-8.state", "notif-456.state", "notif-456.map"):
         assert not (config.state_dir / name).exists()
     completed = json.loads(config.resolved_dispatch_ledger.read_text().splitlines()[-1])
     assert completed["phase"] == "completed"
     assert completed["effect"] == "observed"
     assert completed["outcome"] == "succeeded"
+
+
+def test_running_owner_in_same_slot_defers_without_consuming_state(tmp_path) -> None:
+    config, work, resolve = setup(tmp_path, "message", pr_owner_message_wait_sec=30)
+    config.pending_state_dir.mkdir()
+    name = "o-r-pr-7.state"
+    (config.pending_state_dir / name).write_text("pending-head")
+    lock_file, _ = derive_lock_paths(config, "o-r-7")
+    runner = Runner(config)
+    with lock_file.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        hooks = RunItemHooks(
+            runner=["/fake/run.sh"], run_cmd=runner, resolve_pr_owner=resolve
+        )
+        assert (
+            run_work_file(work, config, hooks, backend="claude-code", slot_key="o-r-7")
+            == 0
+        )
+    assert not runner.calls
+    assert not (config.state_dir / name).exists()
+    assert (config.pending_state_dir / name).read_text() == "pending-head"
+    assert not (config.resolved_pr_owner_state_dir / "inbox").exists()
 
 
 def test_unread_message_is_withdrawn_and_runs_fresh(tmp_path) -> None:
