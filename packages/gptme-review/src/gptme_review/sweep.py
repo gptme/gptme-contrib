@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 from typing import NamedTuple, Protocol
 
 from gptme_review.core import blocking_shortfall, is_review_only_blocker
+from gptme_review.round_cap import adjudication_spent
 
 # Re-exported: one classifier for hosts that import it from either module.
 from gptme_review.sweep_outcome import (
@@ -853,15 +854,19 @@ def select_candidates(
                 or (review_carried and marker_sha.startswith(u_sha))
             )
         ):
-            # A round-capped head with green CI gets one adjudication review
-            # instead of waiting for a maintainer: review_main lifts the cap on
-            # the same condition. Other unreviewable reasons stay quarantined.
-            if not (
+            # A round-capped head with green CI gets ONE adjudication review per
+            # blocking streak instead of waiting for a maintainer: review_main
+            # lifts the cap on the same condition. Other unreviewable reasons
+            # stay quarantined, and so does a streak that already had its one.
+            if (
                 unreviewable.get("reason") == "review_round_cap"
+                and not adjudication_spent(marker.get("history") or [], head)
                 and host.is_review_only_blocker(
                     host.pr_mergeability(repo, int(pr["number"]))
                 )
             ):
+                item["round_cap_adjudication"] = True
+            else:
                 item["unreviewable"] = unreviewable
         item["marker_comment_id"] = (marker_comment or {}).get("id")
         item["request_comment_id"] = (requested or {}).get("id")

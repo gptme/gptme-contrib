@@ -725,3 +725,95 @@ def test_e2e_misquoted_finding_cannot_forge_a_marker(monkeypatch, capsys, tmp_pa
     assert outcome.SUPERSEDED_MARKER in err, "the misquote drop must be exercised"
     assert not outcome.is_superseded_review(err)
     assert not outcome.is_quota_limited_review(err)
+
+
+# --- round cap: one adjudication review per blocking streak ------------------
+
+_GREEN = {
+    "mergeable": "MERGEABLE",
+    "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+}
+_P1 = {"file": "app.py", "line": 3, "severity": "P1", "body": "returns the wrong value"}
+
+
+def _blocking(sha, **extra):
+    return {"sha": sha * 12, "score": 2, **extra}
+
+
+def _capped_io(calls, history, monkeypatch, tmp_path, *, head="a" * 40):
+    """A host whose marker already holds ``history``, with green, mergeable CI."""
+    from gptme_review.round_cap import blocking_streak_entries
+
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    monkeypatch.setattr("gptme_review.core.fetch_pr_mergeability", lambda r, n: _GREEN)
+    io = _e2e_io(calls, findings=[_P1])
+    state = {"sha": history[-1]["sha"], "score": 2, "history": history}
+    io.find_marker_comment = lambda *a, **kw: {"id": 9, "body": "old"}
+    io.marker_state = lambda body: dict(state)
+    io.blocking_round_streak = lambda h, sha: [
+        e["score"] for e in blocking_streak_entries(h, sha)
+    ]
+    io.REVIEW_ROUND_CAP = 4
+    io.explicit_review_pending = lambda *a, **kw: False
+    io.record_round_cap = lambda *a, **kw: calls.append(("cap", a[2])) or True
+    return io
+
+
+def _published_history(calls, w):
+    bodies = [
+        arg
+        for c in calls
+        if c[0] == "run"
+        for arg in c[1]
+        if isinstance(arg, str) and "alice-ai-review {" in arg
+    ]
+    return w.marker_state(bodies[-1])["history"]
+
+
+def test_round_cap_is_lifted_once_and_the_review_is_marked(
+    monkeypatch, capsys, tmp_path
+):
+    calls: list = []
+    io = _capped_io(calls, [_blocking(c) for c in "bcde"], monkeypatch, tmp_path)
+    w = writer.bind_io(io)
+    assert w.review_main(["alice/repo", "7"]) == 0
+    assert "round cap lifted once" in capsys.readouterr().out
+    assert not [c for c in calls if c[0] == "cap"]
+    history = _published_history(calls, w)
+    assert history[-1]["sha"] == "a" * 12 and history[-1]["adjudicated"] is True
+
+
+def test_round_cap_is_not_lifted_again_after_a_failed_adjudication(
+    monkeypatch, capsys, tmp_path
+):
+    """Green CI on every new head must not buy another review ('push until it passes')."""
+    calls: list = []
+    history = [_blocking(c) for c in "bcd"] + [_blocking("e", adjudicated=True)]
+    io = _capped_io(calls, history, monkeypatch, tmp_path)
+    assert writer.bind_io(io).review_main(["alice/repo", "7"]) == 0
+    assert "review_round_cap" in capsys.readouterr().out
+    assert [c for c in calls if c[0] == "cap"] == [("cap", "a" * 12)]
+    assert not [c for c in calls if c[0] == "run" and "pr" in c[1] and "diff" in c[1]]
+
+
+def test_round_cap_is_not_lifted_for_a_forced_rerun_of_the_adjudicated_head(
+    monkeypatch, capsys, tmp_path
+):
+    calls: list = []
+    history = [_blocking(c) for c in "bcde"] + [_blocking("a", adjudicated=True)]
+    # A "--force" rerun of the adjudicated head skips the already-reviewed check.
+    io = _capped_io(calls, history, monkeypatch, tmp_path)
+    assert writer.bind_io(io).review_main(["alice/repo", "7", "--force"]) == 0
+    capsys.readouterr()
+    assert [c for c in calls if c[0] == "cap"] == [("cap", "a" * 12)]
+
+
+def test_adjudication_from_an_earlier_streak_does_not_count():
+    from gptme_review.round_cap import adjudication_spent
+
+    # A clean head (score 5) ended the streak the old adjudication belonged to.
+    old = [_blocking("b", adjudicated=True), {"sha": "c" * 12, "score": 5}]
+    assert not adjudication_spent(old + [_blocking("d"), _blocking("e")], "f" * 40)
+    assert adjudication_spent(
+        [_blocking("b", adjudicated=True), _blocking("e")], "f" * 40
+    )

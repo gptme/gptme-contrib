@@ -5429,6 +5429,8 @@ class ReviewTargetState:
     recall_boost: int | None = None
     never_attempted: bool = False
     findings_nonblocking: bool = False
+    #: A round-capped head whose cap was lifted once for CI-green adjudication.
+    round_cap_adjudication: bool = False
 
 
 def check_status_is_green(item: Mapping[str, object]) -> bool:
@@ -5815,6 +5817,16 @@ class ProductionReviewPolicy:
                 until_dry=False,
                 force=True,
                 mode="consensus-upgrade",
+            )
+        if state.round_cap_adjudication:
+            # The verdict ends a failed-round streak, so the merge gate must be
+            # able to accept it: full consensus, not the cheaper until-dry. No
+            # --force: a rerun of the adjudicated head must stay capped.
+            return ReviewConfig(
+                passes=CONSENSUS_PASSES,
+                min_agreement=CONSENSUS_MIN_AGREEMENT,
+                until_dry=False,
+                mode="round-cap-adjudication",
             )
         if state.recall_boost:
             return ReviewConfig(

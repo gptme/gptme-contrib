@@ -1458,6 +1458,27 @@ def test_round_capped_head_with_green_ci_is_selected_for_adjudication(
     found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
     assert _numbers(found) == [1]
     assert found is not None and ("unreviewable" in found[0]) is expected
+    assert found[0].get("round_cap_adjudication", False) is (
+        reason == "review_round_cap" and green
+    )
+
+
+def test_round_cap_adjudication_is_not_offered_twice_in_a_streak() -> None:
+    history = [
+        {"sha": "b" * 12, "score": 2},
+        {"sha": "c" * 12, "score": 2, "adjudicated": True},
+    ]
+    host = _carried_review_host(
+        {
+            "consensus": {},
+            "history": history,
+            "unreviewable": {"sha": "old-head", "reason": "review_round_cap"},
+        }
+    )
+    host.review_only = True
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert found is not None and "unreviewable" in found[0]
+    assert "round_cap_adjudication" not in found[0]
 
 
 @pytest.mark.parametrize(
@@ -1621,3 +1642,20 @@ def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts(
         core.ReviewTargetState(**green, never_attempted=True, consensus_upgrade=True),
     ):
         assert core.PRODUCTION.resolve(state).passes == core.CONSENSUS_PASSES
+
+
+def test_round_cap_adjudication_runs_full_consensus_without_force() -> None:
+    """Until-dry is single-pass: the merge gate would refuse its verdict.
+
+    No --force either, or a rerun of the adjudicated head would not stay capped.
+    """
+    for green in (True, False):
+        config = core.PRODUCTION.resolve(
+            core.ReviewTargetState(
+                ci_green_mergeable=green, round_cap_adjudication=True
+            )
+        )
+        assert config.passes == core.CONSENSUS_PASSES
+        assert config.min_agreement == core.CONSENSUS_MIN_AGREEMENT
+        assert not config.until_dry and not config.force
+        assert config.mode == "round-cap-adjudication"
