@@ -192,6 +192,31 @@ def test_wrapped_non_literal_or_arrow_does_not_fire(text: str) -> None:
     assert not result.blocked, [(f.category, f.severity.name) for f in result.findings]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        'irb> name = "access_token"\n=> "access_token"',
+        "[1] pry(main)> x = 'password'\n=> \"password\"",
+        "irb> k = 'db_password'\r\n=> \"db_password\"",
+        "irb> x = :password\n=> 'Bob'",
+        "irb> h = 'password'\n\n=> \"password\"",
+    ],
+)
+def test_repl_result_echo_does_not_fire(text: str) -> None:
+    # irb/pry print each result on its own line starting with ``=> `` at
+    # column 0. That is not a wrapped hash entry (review P2, #2686).
+    result = _result(text)
+    assert result.redacted == text
+    assert not result.blocked
+
+
+@pytest.mark.parametrize("indent", [" ", "\t", "        "])
+def test_indented_arrow_leading_wrap_still_fires(indent: str) -> None:
+    result = _result("'password'\n" + indent + "=> '" + SECRET + "',")
+    assert SECRET not in result.redacted
+    assert result.blocked
+
+
 def test_wrapped_entry_keeps_following_entry_readable() -> None:
     out = _redacted(
         "[\n    'password' =>\n        '" + SECRET + "',\n    'name' => 'Bob',\n]"
