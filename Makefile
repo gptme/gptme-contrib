@@ -46,7 +46,7 @@ test-unit:  ## Run unit tests (tests/ excluding tests/integration/)
 		--ignore=tests/integration/ \
 		-v
 
-typecheck: typecheck-packages typecheck-scripts  ## Run all type checks (mypy; ty is opt-in via typecheck-fast)
+typecheck: typecheck-packages typecheck-scripts  ## Run all type checks
 
 # Hook scripts are consumed by the brain repo through symlinks and typechecked
 # there with gptme-rag importable. Without this target, a signature drift in an
