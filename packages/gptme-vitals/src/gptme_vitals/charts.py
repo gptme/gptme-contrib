@@ -218,6 +218,27 @@ def fmt_num(value: float | None, unit: str = "", digits: int | None = None) -> s
     return body + unit
 
 
+def _finite(value: object) -> bool:
+    """True when ``value`` is a real, finite number (not None/NaN/inf)."""
+    if value is None:
+        return False
+    try:
+        return math.isfinite(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+
+
+def _num(value: object) -> float:
+    """A finite float; None/NaN/inf collapse to 0.0 for stacking arithmetic."""
+    if value is None:
+        return 0.0
+    try:
+        f = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
 def _nice_step(raw: float) -> float:
     exp = 10.0 ** math.floor(math.log10(raw))
     for m in (1.0, 2.0, 2.5, 5.0, 10.0):
@@ -378,25 +399,46 @@ def _y_axis_range(
 def sparkline(
     values: Sequence[float | None], width: int = 140, height: int = 28
 ) -> str:
-    """Inline trend: de-emphasis line, last point in the accent."""
-    pts = [(i, v) for i, v in enumerate(values) if v is not None]
+    """Inline trend: de-emphasis line, last point in the accent.
+
+    A ``None`` (or non-finite) value breaks the line into runs instead of
+    being bridged across, matching the module's "gap, never a zero" contract.
+    """
+    pts = [
+        (i, float(v))
+        for i, v in enumerate(values)
+        if v is not None and math.isfinite(float(v))
+    ]
     if len(pts) < 2:
         return ""
     lo = min(v for _, v in pts)
     hi = max(v for _, v in pts)
     span = (hi - lo) or 1.0
     n = max(len(values) - 1, 1)
-    coords = [
-        (2 + (width - 4) * i / n, height - 3 - (height - 6) * (v - lo) / span)
-        for i, v in pts
-    ]
-    d = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in coords)
-    lx, ly = coords[-1]
+
+    def xy(i: int, v: float) -> tuple[float, float]:
+        return 2 + (width - 4) * i / n, height - 3 - (height - 6) * (v - lo) / span
+
+    runs: list[list[tuple[float, float]]] = []
+    prev_i: int | None = None
+    for i, v in pts:
+        pt = xy(i, v)
+        if runs and prev_i is not None and i == prev_i + 1:
+            runs[-1].append(pt)
+        else:
+            runs.append([pt])
+        prev_i = i
+    paths = "".join(
+        f'<path d="M{" L".join(f"{x:.1f},{y:.1f}" for x, y in run)}" fill="none" '
+        'stroke="var(--viz-deemph)" stroke-width="1.5" stroke-linejoin="round" '
+        'stroke-linecap="round"/>'
+        for run in runs
+        if len(run) > 1
+    )
+    lx, ly = xy(*pts[-1])
     return (
         f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" aria-hidden="true">'
-        f'<path d="{d}" fill="none" stroke="var(--viz-deemph)" stroke-width="1.5" '
-        'stroke-linejoin="round" stroke-linecap="round"/>'
-        f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="3" fill="var(--s1)"/></svg>'
+        f'{paths}<circle cx="{lx:.1f}" cy="{ly:.1f}" r="3" fill="var(--s1)"/></svg>'
     )
 
 
@@ -435,7 +477,12 @@ def line_chart(
     """Trend over time; 1-4 series; crosshair tooltip lists every series."""
     series = list(series)[:MAX_SERIES]
     W, H, L, R, T, B = 880, height, 48, 16, 12, height - 24
-    values = [v for _, vs in series for v in vs if v is not None]
+    values = [
+        float(v)
+        for _, vs in series
+        for v in vs
+        if v is not None and math.isfinite(float(v))
+    ]
     if baseline is not None:
         values.append(baseline)
     if values and min(values) < 0:
@@ -466,12 +513,12 @@ def line_chart(
         cur: list[tuple[float, float]] = []
         runs = []
         for i, v in enumerate(vs):
-            if v is None:
+            if i >= len(xs) or v is None or not math.isfinite(float(v)):
                 if cur:
                     runs.append(cur)
                 cur = []
             else:
-                cur.append((xs[i], y(v)))
+                cur.append((xs[i], y(float(v))))
         if cur:
             runs.append(cur)
         for run in runs:
@@ -547,13 +594,24 @@ def stacked_columns(
     height: int = 200,
     totals: bool = True,
 ) -> str:
-    """Columns per period, stacked by part (2px surface gap between segments)."""
+    """Columns per period, stacked by part (2px surface gap between segments).
+
+    A period where any part is missing (``None``/non-finite) is drawn as an
+    empty gap with a ``?`` marker, never as a shorter column: a missing part
+    must not read as a zero contribution.
+    """
     series = list(series)[:MAX_SERIES]
     W, H, L, R, T, B = 880, height, 48, 8, 14, height - 24
-    sums = [
-        sum((vs[i] or 0) for _, vs in series if i < len(vs)) for i in range(len(labels))
+    missing = [
+        any(i >= len(vs) or not _finite(vs[i]) for _, vs in series)
+        for i in range(len(labels))
     ]
-    vmax = _nice_max(max(sums) if sums else 1)
+    sums: list[float | None] = [
+        None if missing[i] else sum(_num(vs[i]) for _, vs in series if i < len(vs))
+        for i in range(len(labels))
+    ]
+    known = [s for s in sums if s is not None]
+    vmax = _nice_max(max(known) if known else 1)
     slot = (W - L - R) / max(len(labels), 1)
     bw = min(24.0, slot * 0.7)
     parts = [_y_axis(vmax, T, B, L, W - R, unit)]
@@ -561,6 +619,14 @@ def stacked_columns(
     for i, lab in enumerate(labels):
         cx = L + slot * (i + 0.5)
         xs.append(cx)
+        if missing[i]:
+            parts.append(
+                f'<rect x="{cx - bw / 2:.1f}" y="{T}" width="{bw:.1f}" height="{B - T:.1f}" rx="3" '
+                f'fill="none" stroke="var(--viz-ink2)" stroke-dasharray="4 3" '
+                f'data-tip="{_tip(lab, "unknown")}" tabindex="0"/>'
+                f'<text class="viz-val" x="{cx:.1f}" y="{T + 14}" text-anchor="middle">?</text>'
+            )
+            continue
         y0: float = B
         nonzero = [
             (si, vs[i]) for si, (_, vs) in enumerate(series) if i < len(vs) and vs[i]
@@ -627,26 +693,41 @@ def column_chart(
             totals=len(labels) <= 12,
         )
     W, H, L, R, T, B = 880, height, 48, 8, 14, height - 24
-    vmax = _nice_max(max((v or 0) for v in values) if values else 1)
+    clean: list[float | None] = [
+        None if v is None or not math.isfinite(float(v)) else float(v) for v in values
+    ]
+    known = [v for v in clean if v is not None]
+    vmax = _nice_max(max(known) if known else 1)
     slot = (W - L - R) / max(len(labels), 1)
     bw = min(24.0, slot * 0.7)
     parts = [_y_axis(vmax, T, B, L, W - R, unit)]
     xs = []
-    for i, (lab, v) in enumerate(zip(labels, values)):
+    last_i = min(len(clean), len(labels)) - 1
+    for i, lab in enumerate(labels):
         cx = L + slot * (i + 0.5)
         xs.append(cx)
-        h = (B - T) * (v or 0) / vmax
-        color = "var(--s1)" if i == len(values) - 1 else "var(--viz-deemph)"
+        v = clean[i] if i < len(clean) else None
+        if v is None:
+            parts.append(
+                f'<rect x="{cx - bw / 2:.1f}" y="{T}" width="{bw:.1f}" height="{B - T:.1f}" rx="3" '
+                f'fill="none" stroke="var(--viz-ink2)" stroke-dasharray="4 3" '
+                f'data-tip="{_tip(lab, "unknown")}" tabindex="0"/>'
+                f'<text class="viz-val" x="{cx:.1f}" y="{T + 14}" text-anchor="middle">?</text>'
+            )
+            continue
+        h = (B - T) * v / vmax
+        color = "var(--s1)" if i == last_i else "var(--viz-deemph)"
         parts.append(
             f'<path d="{_bar_path(cx - bw / 2, B - h, bw, h)}" fill="{color}" '
             f'data-tip="{_tip(lab, fmt_num(v, unit))}" tabindex="0"/>'
         )
-    lv = values[-1] if values else None
-    if values:
-        h = (B - T) * (lv or 0) / vmax
-        parts.append(
-            f'<text class="viz-val" x="{xs[-1]:.1f}" y="{B - h - 4:.1f}" text-anchor="middle">{escape(fmt_num(lv, unit))}</text>'
-        )
+    if last_i >= 0:
+        lv = clean[last_i]
+        if lv is not None:
+            h = (B - T) * lv / vmax
+            parts.append(
+                f'<text class="viz-val" x="{xs[last_i]:.1f}" y="{B - h - 4:.1f}" text-anchor="middle">{escape(fmt_num(lv, unit))}</text>'
+            )
     parts.append(_x_labels(labels, xs, H - 6, max_labels=14))
     svg = f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, quote=True)}">{"".join(parts)}</svg>'
     return _figure(
@@ -675,11 +756,13 @@ def ranked_bars(
         items = items[: limit - 1] + [(f"Other ({len(items) - limit + 1})", rest)]
     W, L, R, rowh, bh = 880, 150, 70, 26, 14
     H = rowh * len(items) + 6
-    vmax = max((v for _, v in items), default=1) or 1
+    # A magnitude chart: scale by the largest absolute value and clamp
+    # negatives to a hairline rather than inverting the bar widths.
+    vmax = max((abs(v) for _, v in items), default=1) or 1
     parts = []
     for i, (name, v) in enumerate(items):
         y = 4 + i * rowh
-        w = (W - L - R) * v / vmax
+        w = (W - L - R) * max(v, 0.0) / vmax
         color = "var(--s1)" if emphasize in (None, name) else "var(--viz-deemph)"
         label = name if len(name) <= 22 else name[:21] + "…"
         parts.append(
@@ -810,7 +893,7 @@ def heatmap(
             f'<text x="{L - 6}" y="{T + i * cell + cell / 2 + 4:.1f}" text-anchor="end">{escape(rl)}</text>'
         )
         for j, _c in enumerate(col_labels):
-            v = matrix[i][j] if j < len(matrix[i]) else None
+            v = matrix[i][j] if i < len(matrix) and j < len(matrix[i]) else None
             if v is None:
                 fill = "var(--viz-track)"
             else:
@@ -837,7 +920,18 @@ def heatmap(
     table = _table(
         ["", *col_labels],
         [
-            [rl, *[fmt_num(v, unit) for v in matrix[i]]]
+            [
+                rl,
+                *[
+                    fmt_num(
+                        matrix[i][j]
+                        if i < len(matrix) and j < len(matrix[i])
+                        else None,
+                        unit,
+                    )
+                    for j in range(len(col_labels))
+                ],
+            ]
             for i, rl in enumerate(row_labels)
         ],
     )
@@ -915,14 +1009,21 @@ def dumbbell(
     """Before -> after per item: a light dot, a dark dot, a connecting rule."""
     W, L, R, rowh = 880, 150, 60, 24
     H = rowh * len(items) + 24
-    vals = [v for _, a, b in items for v in (a, b) if v is not None]
-    vmax = _nice_max(max(vals) if vals else 1)
+    vals = [float(v) for _, a, b in items for v in (a, b) if v is not None]
+    # Include zero so a negative before/after value stays inside the viewBox
+    # instead of being drawn left of the axis.
+    if vals and min(vals) < 0:
+        vmin, vmax, ticks = _axis_span(min(vals), max(vals))
+    else:
+        vmin, vmax, ticks = 0.0, _nice_max(max(vals) if vals else 1), None
+    ticks = ticks if ticks is not None else _ticks(vmax)
+    span = (vmax - vmin) or 1.0
 
     def x(v: float) -> float:
-        return L + (W - L - R) * v / vmax
+        return L + (W - L - R) * ((v - vmin) / span)
 
     out = []
-    for t in _ticks(vmax):
+    for t in ticks:
         out.append(
             f'<line class="viz-grid" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="0" y2="{H - 20}"/>'
         )
@@ -1007,7 +1108,7 @@ def waterfall(
         xs.append(cx)
         if v is None:
             out.append(
-                f'<rect x="{cx - bw / 2:.1f}" y="{T}" width="{bw:.1f}" height="{y(base) - T:.1f}" rx="4" '
+                f'<rect x="{cx - bw / 2:.1f}" y="{T}" width="{bw:.1f}" height="{max(y(base) - T, 1.0):.1f}" rx="4" '
                 f'fill="none" stroke="var(--viz-ink2)" stroke-dasharray="4 3" data-tip="{_tip(name, "unknown")}" tabindex="0"/>'
                 f'<text class="viz-val" x="{cx:.1f}" y="{T + 14}" text-anchor="middle">?</text>'
             )
@@ -1067,7 +1168,7 @@ def dot_timeline(
     W, L, R, rowh = 880, 170, 60, 22
     H = rowh * len(items) + 26
     span = W - L - R
-    scale = math.log1p(horizon_days)
+    scale = math.log1p(max(horizon_days, 1.0))
 
     def x(days: float) -> float:
         return L + span * min(math.log1p(max(days, 0)) / scale, 1.0)
@@ -1188,8 +1289,9 @@ def stacked_area(
 ) -> str:
     """Allocation over time on a flat baseline (the readable streamgraph).
 
-    Layers stack bottom-up in series order; a None counts as 0 for stacking
-    but shows as "—" in the tooltip and table, so a gap is never read as zero.
+    Layers stack bottom-up in series order. A period where any layer is
+    missing breaks the area into runs, so a gap is never bridged or read as a
+    zero contribution; the tooltip and table show "—" for that period.
     """
     series = list(series)[:MAX_SERIES]
     W, H, L, R, T, B = 880, height, 48, 16, 12, height - 24
@@ -1197,9 +1299,7 @@ def stacked_area(
     cum = [[0.0] * n]
     for _, vs in series:
         prev = cum[-1]
-        cum.append(
-            [prev[i] + float((vs[i] if i < len(vs) else 0) or 0) for i in range(n)]
-        )
+        cum.append([prev[i] + _num(vs[i] if i < len(vs) else None) for i in range(n)])
     vmax = _nice_max(max(cum[-1]) if n else 1)
     xs = [L + (W - L - R) * i / max(n - 1, 1) for i in range(n)]
 
@@ -1207,10 +1307,10 @@ def stacked_area(
         return B - (B - T) * v / vmax
 
     parts = [_y_axis(vmax, T, B, L, W - R, unit)]
-    # Indices where at least one series has data; a fully missing period
-    # breaks the area into runs instead of dipping to zero.
+    # A period is present only when every layer has a finite value; any gap
+    # breaks the area into runs instead of being bridged or dipped to zero.
     present = [
-        any(i < len(vs) and vs[i] is not None for _, vs in series) for i in range(n)
+        all(i < len(vs) and _finite(vs[i]) for _, vs in series) for i in range(n)
     ]
     runs: list[list[int]] = []
     for i in range(n):
@@ -1281,7 +1381,12 @@ def horizon_chart(
     one scale (the max across rows), so rows are comparable. Gaps stay empty."""
     W, L, R = 880, 130, 8
     n = len(labels)
-    vals = [float(v) for _, vs in rows for v in vs if v is not None]
+    vals = [
+        float(v)
+        for _, vs in rows
+        for v in vs
+        if v is not None and math.isfinite(float(v))
+    ]
     vmax = max(vals) if vals else 1.0
     band = (vmax / bands) or 1.0
     xs = [L + (W - L - R) * i / max(n - 1, 1) for i in range(n)]
@@ -1302,7 +1407,9 @@ def horizon_chart(
             pts = []
             for i in range(n):
                 v = vs[i] if i < len(vs) else None
-                part = 0.0 if v is None else min(max(float(v) - b * band, 0.0), band)
+                part = (
+                    0.0 if not _finite(v) else min(max(float(v) - b * band, 0.0), band)  # type: ignore[arg-type]
+                )
                 pts.append((xs[i], base - (row_height - 2) * part / band))
             if all(py >= base - 0.01 for _, py in pts):
                 continue

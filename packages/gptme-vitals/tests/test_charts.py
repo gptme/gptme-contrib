@@ -167,11 +167,13 @@ def test_waterfall_negative_step_is_a_visible_signed_bar() -> None:
     assert "+-" not in html
     assert "-30" in html
     # The refunds bar spans 100 -> 70, so its screen height must not collapse
-    # to the 1px floor that the pre-fix code clamped it to.
-    d = re.search(r'<path d="(M[^"]+)" fill="var\(--s1\)"', html)
-    assert d is not None
-    ys = [float(y) for _, y in re.findall(r"(-?\d+\.\d+),(-?\d+\.\d+)", d.group(1))]
+    # to the 1px floor that the pre-fix code clamped it to. The first s1 path
+    # is the gross step; the second is refunds.
+    paths = re.findall(r'<path d="(M[^"]+)" fill="var\(--s1\)"', html)
+    assert len(paths) == 2
+    ys = [float(y) for _, y in re.findall(r"(-?\d+\.\d+),(-?\d+\.\d+)", paths[1])]
     assert max(ys) - min(ys) >= 20
+    assert max(ys) - min(ys) <= 60
 
 
 def test_line_chart_negative_values_stay_inside_the_viewbox() -> None:
@@ -190,3 +192,34 @@ def test_heatmap_distinguishes_measured_zero_from_missing() -> None:
     assert "var(--viz-seq1)" in html
     assert "<td>0</td>" in html and "<td>—</td>" in html
     assert "no data" in html
+
+
+def test_line_chart_clips_a_series_longer_than_its_labels() -> None:
+    html = c.line_chart("t", ["a", "b"], [("s", [1, 2, 3, 4])])
+    assert html.count("<svg") == 1
+    d = re.search(r'<path d="(M[^"]+)" fill="none"', html)
+    assert d is not None and d.group(1).count("L") == 1
+
+
+def test_sparkline_breaks_at_missing_values() -> None:
+    one_run = c.sparkline([1, 2, 3])
+    two_runs = c.sparkline([1, 2, None, 4, 5])
+    assert one_run.count("<path") == 1
+    assert two_runs.count("<path") == 2
+
+
+def test_stacked_columns_mark_a_partial_period_as_unknown() -> None:
+    html = c.stacked_columns("t", ["a", "b"], [("x", [1, 2]), ("y", [1, None])])
+    # Period b has a missing part: a hatched marker, not a short column.
+    assert "unknown" in html and ">" + "?" + "<" in html
+
+
+def test_column_chart_with_fewer_values_than_labels_renders() -> None:
+    html = c.column_chart("t", ["a", "b", "c"], [1, 2], highlight_last=True)
+    assert html.count("<svg") == 1
+
+
+def test_heatmap_with_fewer_matrix_rows_than_labels_renders() -> None:
+    html = c.heatmap("t", ["r1", "r2"], ["c1", "c2"], [[1, 2]])
+    assert html.count("<svg") == 1
+    assert "<td>—</td>" in html
