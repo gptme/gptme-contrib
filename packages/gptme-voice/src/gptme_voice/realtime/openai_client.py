@@ -10,6 +10,7 @@ import base64
 import contextlib
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Sequence
@@ -45,6 +46,8 @@ _MAX_PENDING_AUDIO_CHUNKS = 500
 # turns so a missing ready event cannot pin a /local connection forever.
 # How long a typed message waits for an interrupted reply to end.
 _TYPED_CANCEL_WAIT_SECONDS = 2.0
+# response.create metadata key that identifies a typed message's own reply.
+_TYPED_RESPONSE_KEY = "typed_message"
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
 # Realtime API reference may still enumerate the older generic alias instead.
@@ -311,6 +314,13 @@ class SessionConfig:
             self.output_sample_rate = 8000
 
 
+def _typed_response_tag(event: dict) -> str | None:
+    """The typed-message tag echoed on a response event, if any."""
+    response = event.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    return metadata.get(_TYPED_RESPONSE_KEY) if isinstance(metadata, dict) else None
+
+
 class OpenAIRealtimeClient:
     """
     WebSocket client for OpenAI Realtime API.
@@ -331,6 +341,8 @@ class OpenAIRealtimeClient:
     # ``session.*`` field, or any error before the session is ready) tears the
     # provider connection down instead of letting an unconfigured model answer.
     _FAIL_CLOSED_ON_SESSION_ERROR: bool = True
+    # The provider returns response.create metadata on response.created.
+    _ECHOES_RESPONSE_METADATA: bool = True
 
     def __init__(
         self,
@@ -475,6 +487,9 @@ class OpenAIRealtimeClient:
         # Set on response.created; lets a typed message wait for its own reply
         # to be acknowledged before the next one is allowed through.
         self._response_started = asyncio.Event()
+        # Metadata tag of the typed reply being waited for, so an injected
+        # reply's response.created isn't taken for it. None: accept any.
+        self._typed_response_tag: str | None = None
 
         # Audio arriving before the session is ready would be forwarded to a
         # session that is not configured yet, causing silent calls (observed on
@@ -898,7 +913,15 @@ class OpenAIRealtimeClient:
             )
             return True
         self._response_started.clear()
-        await self._send_event("response.create", {})
+        payload: dict[str, Any] = {}
+        if self._ECHOES_RESPONSE_METADATA:
+            self._typed_response_tag = uuid.uuid4().hex
+            payload = {
+                "response": {
+                    "metadata": {_TYPED_RESPONSE_KEY: self._typed_response_tag}
+                }
+            }
+        await self._send_event("response.create", payload)
         # Hold until the provider acknowledges the reply (bounded): typed
         # messages are serialized, and the next one must see this reply as
         # active (and cancel it) instead of sending a rejected response.create.
@@ -908,6 +931,8 @@ class OpenAIRealtimeClient:
             )
         except asyncio.TimeoutError:
             logger.warning("No response.created for the typed message's reply")
+        finally:
+            self._typed_response_tag = None
         return interrupted
 
     async def _cancel_until_idle(self, deadline: float) -> bool:
@@ -1386,7 +1411,8 @@ class OpenAIRealtimeClient:
             self._responding = True
             self._response_requested = False
             self._response_idle.clear()
-            self._response_started.set()
+            if self._typed_response_tag in (None, _typed_response_tag(event)):
+                self._response_started.set()
             if self.on_response_start:
                 await self._call_callback(self.on_response_start)
             logger.debug("Response started (mic muted)")

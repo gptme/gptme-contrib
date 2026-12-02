@@ -252,7 +252,8 @@ def test_back_to_back_typed_messages_dont_send_a_rejected_response_create() -> N
                     await client._handle_event(event)
 
                 if event_type == "response.create":
-                    asyncio.ensure_future(_later({"type": "response.created"}))
+                    created = {"type": "response.created", **data}
+                    asyncio.ensure_future(_later(created))
                 elif event_type == "response.cancel":
                     asyncio.ensure_future(
                         _later(
@@ -413,13 +414,68 @@ def test_typed_message_waits_for_a_requested_reply_and_cancels_it() -> None:
             assert [e["type"] for e in fake_ws.sent[baseline:]] == []  # waiting
             await client._handle_event({"type": "response.created"})
             await asyncio.sleep(0.1)
-            await client._handle_event({"type": "response.created"})  # typed's own
+            own = fake_ws.sent[-1]["response"]
+            await client._handle_event({"type": "response.created", "response": own})
             assert await typed is True
             assert [e["type"] for e in fake_ws.sent[baseline:]] == [
                 "response.cancel",
                 "conversation.item.create",
                 "response.create",
             ]
+            await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize("echoes_metadata", [True, False])
+def test_typed_message_waits_for_its_own_reply(echoes_metadata: bool) -> None:
+    """An injected reply's response.created doesn't acknowledge the typed one,
+    unless the provider doesn't echo metadata (nothing to tell them apart)."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            mp.setattr(
+                OpenAIRealtimeClient, "_ECHOES_RESPONSE_METADATA", echoes_metadata
+            )
+            client = OpenAIRealtimeClient(api_key="test-key")
+            await client.connect()
+            await client._handle_event({"type": "session.updated"})
+            typed = asyncio.create_task(client.send_typed_message("hello"))
+            await asyncio.sleep(0.02)
+            create = fake_ws.sent[-1]
+            assert create["type"] == "response.create"
+
+            # The injected reply starts first; it carries no metadata.
+            await client._handle_event(
+                {"type": "response.created", "response": {"metadata": None}}
+            )
+            await asyncio.sleep(0.02)
+            assert typed.done() is not echoes_metadata
+            if echoes_metadata:
+                metadata = create["response"]["metadata"]
+                await client._handle_event(
+                    {
+                        "type": "response.created",
+                        "response": {"metadata": {"typed_message": "another"}},
+                    }
+                )
+                await asyncio.sleep(0.02)
+                assert not typed.done()
+                await client._handle_event(
+                    {"type": "response.created", "response": {"metadata": metadata}}
+                )
+            else:
+                assert "response" not in create
+            assert await asyncio.wait_for(typed, 1) is False
+            assert client._typed_response_tag is None
             await client.disconnect()
 
     asyncio.run(_exercise())
