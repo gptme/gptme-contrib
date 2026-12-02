@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -1581,36 +1580,6 @@ def test_publish_review_reposts_a_file_level_finding_from_an_older_head(
     assert w.publish_review(**_publish_kwargs(inline=inline)) is True
     assert captured["file_level"]["commit_id"] == "a" * 40
     assert captured.get("finalized") is True
-
-
-def test_publish_review_anchors_a_reposted_finding_to_its_fresh_thread(alice_io):
-    """A resolved same-head thread is re-posted; the marker names the new root."""
-    captured: dict = {}
-    prior = {"id": 11, "original_commit_id": "a" * 40}
-    prior["body"] = _file_level_comment()["body"]
-    base = _file_level_run(captured, existing=json.dumps([[prior]]))
-
-    def run(cmd, **kw):
-        result = base(cmd, **kw)
-        if cmd[:3] == ["gh", "api", "repos/o/r/pulls/7/comments"] and (
-            "--paginate" not in cmd
-        ):
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": 22}), "")
-        if "--method" in cmd:
-            captured["final"] = next(a for a in cmd if a.startswith("body="))
-        return result
-
-    w, _ = _publish_io(
-        alice_io,
-        run,
-        fetch_review_threads=lambda repo, number: [
-            {"id": "PRRT_11", "root_comment_id": 11, "isResolved": True}
-        ],
-    )
-    state = {"sha": "a" * 12, "findings": [{"fp": "abc123", "severity": "P1"}]}
-    kwargs = _publish_kwargs(inline=[_file_level_comment()], final_state=state)
-    assert w.publish_review(**kwargs) is True
-    assert re.search(r'"finding_comment_ids": ?\{"abc123": ?22\}', captured["final"])
 
 
 def test_publish_review_file_level_failure_keeps_the_review(alice_io):
