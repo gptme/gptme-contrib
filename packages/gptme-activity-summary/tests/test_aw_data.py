@@ -397,10 +397,7 @@ def test_fetch_category_usage_inlines_saved_category_rules():
 
     query_text = "\n".join(captured["query"])
     assert "$categories" not in query_text
-    assert (
-        'categorize(window_events, [[["Coding"], {"type": "regex", "regex": "nvim"}]])'
-        in query_text
-    )
+    assert 'categorize(events, [[["Coding"], {"type": "regex", "regex": "nvim"}]])' in query_text
 
 
 def test_fetch_category_usage_keeps_rule_regex_backslashes_single():
