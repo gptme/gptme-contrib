@@ -69,6 +69,19 @@ is only the final message, which a delegated run can reduce to a closing line ("
 Other options: `--prompt-file`, `--timeout` (default 1800 s); `--backend` defaults to
 `$AGENT_BACKEND`, else `gptme`. Exit code is 0 on success, 1 on an error result, 2 on usage errors.
 
+### Which session owns a PR?
+
+```bash
+gptme-runloops pr-owner OWNER/REPO#N --trusted-author <agent login>
+```
+
+Read-only. Prints which session last pushed to the PR (from its `Git-Session-Id` trailer) and whether
+an event should be sent as a `message` to it, `resume` it, or start `fresh`, with the reason. Idle
+owners are resumed only while cache-warm unless `--cold-max-context-tokens` is given. A gptme owner
+also reports `logs_home`: set `GPTME_LOGS_HOME` to it, or `--resume` will not find the conversation.
+Project monitoring does not act on this yet
+([#2692](https://github.com/gptme/gptme-contrib/issues/2692)).
+
 ## Commands
 
 | Command | Description |
