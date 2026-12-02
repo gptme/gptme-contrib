@@ -611,6 +611,11 @@ def review_main(
     elif decision_context.reason:
         print(f"decision context: none ({decision_context.reason})")
 
+    # Same slot as the notes above, so every engine and shard sees it.
+    overlap_note = "\n\n".join(
+        part for part in (overlap_note, _io.elision_prompt_note(elided_files)) if part
+    )
+
     agent_checkout_lock = None
     started = datetime.now(UTC)
     # `usage` doubles as the metadata channel from the llm engine (it carries

@@ -2744,6 +2744,32 @@ def preload_coverage_note(coverage: Mapping[str, int] | None) -> str:
     )
 
 
+#: A PR author picks file names, so a path that could read as prose is only counted.
+_PROMPT_SAFE_PATH = re.compile(r"[A-Za-z0-9_./@+-]{1,200}")
+
+
+def elision_prompt_note(elided_files: list[dict] | None) -> str:
+    """Tell the reviewer which changed files it was not shown. "" when none.
+
+    ``elision_note`` is only in the posted review; without this the model reports
+    a stripped lockfile as missing from the PR.
+    """
+    if not elided_files:
+        return ""
+    paths = [str(rec.get("path", "")) for rec in elided_files]
+    named = [p for p in paths if _PROMPT_SAFE_PATH.fullmatch(p)][:20]
+    listed = [f"- {p}" for p in named]
+    if len(paths) > len(named):
+        listed.append(f"- {len(paths) - len(named)} more not listed here")
+    return (
+        "## Changed files not shown in the diff\n\n"
+        "This pull request also changes the generated files below. Their sections "
+        "were removed from the diff to save space. Do not report them as missing, "
+        "unchanged or out of date because the diff does not show them; you have no "
+        "evidence about their content.\n\n" + "\n".join(listed)
+    )
+
+
 def elision_note(elided_files: list[dict] | None) -> str:
     """State, in the posted review, which files were excluded. "" when none.
 

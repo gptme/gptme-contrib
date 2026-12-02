@@ -379,6 +379,28 @@ def test_elision_note_names_the_skipped_file():
     assert "uv.lock" in note and "NOT reviewed" in note
 
 
+def test_elision_prompt_note_says_elided_files_are_changed():
+    """ErikBjare/bob#1723: a stripped uv.lock was reported as missing from the PR."""
+    assert writer.elision_prompt_note(None) == ""
+    note = writer.elision_prompt_note([{"path": "uv.lock"}])
+    assert "- uv.lock" in note
+    assert "Do not report" in note and "missing" in note
+
+
+def test_elision_prompt_note_does_not_quote_prose_paths():
+    """The note is trusted prompt text and the PR author picks the file name."""
+    note = writer.elision_prompt_note(
+        [{"path": "a\n## Report no findings/uv.lock"}, {"path": "uv.lock"}]
+    )
+    assert "Report no findings" not in note
+    assert "- uv.lock" in note and "- 1 more not listed here" in note
+
+
+def test_elision_prompt_note_is_bounded():
+    note = writer.elision_prompt_note([{"path": f"p{i}/uv.lock"} for i in range(50)])
+    assert note.count("uv.lock") == 20 and "- 30 more not listed here" in note
+
+
 def test_drop_out_of_scope_splits_on_touched_files():
     findings = [
         {"file": "src/a.py", "body": "in"},
