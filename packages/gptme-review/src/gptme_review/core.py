@@ -1665,8 +1665,8 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
 def rank_changed_paths_by_hunks(diff: str) -> list[str]:
     """Changed post-image paths ordered by diff-hunk count, then diff order.
 
-    Lockfiles go last: a condensed one has many small hunks, and its full
-    content is the least useful thing to spend preload budget on.
+    Lockfiles are left out unless nothing else changed: the diff already shows
+    the lines that matter, and the raw file would fill the preload budget.
     """
     order: list[str] = []
     counts: dict[str, int] = {}
@@ -1685,9 +1685,8 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
         elif path is not None and _HUNK_RE.match(raw):
             counts[path] += 1
     position = {path: index for index, path in enumerate(order)}
-    return sorted(
-        order, key=lambda item: (is_lockfile(item), -counts[item], position[item])
-    )
+    ranked = sorted(order, key=lambda item: (-counts[item], position[item]))
+    return [item for item in ranked if not is_lockfile(item)] or ranked
 
 
 def changed_paths(diff: str) -> list[str]:

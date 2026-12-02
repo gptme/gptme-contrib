@@ -188,13 +188,14 @@ def test_notes_say_shown_in_part(tmp_path):
     assert "reviewed in part" in both and "excluded and NOT reviewed" in both
 
 
-def test_lockfiles_are_preloaded_last(tmp_path):
+def test_lockfiles_are_not_preloaded_beside_code(tmp_path):
     diff = lock_diff(
         tmp_path,
         package("a", "1") + "\n" * 9 + package("b", "1"),
         package("a", "2") + "\n" * 9 + package("b", "2"),
     )
-    assert rank_changed_paths_by_hunks(diff + CODE) == ["src/a.py", "uv.lock"]
+    assert rank_changed_paths_by_hunks(diff + CODE) == ["src/a.py"]
+    assert rank_changed_paths_by_hunks(diff) == ["uv.lock"]
 
 
 HEADER = ["diff --git a/uv.lock b/uv.lock\n", "--- a/uv.lock\n", "+++ b/uv.lock\n"]

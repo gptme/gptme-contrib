@@ -2838,8 +2838,8 @@ def elision_note(elided_files: list[dict] | None) -> str:
     if partial:
         n = len(partial)
         notes.append(
-            f"> ⚠️ **{n} lockfile{'' if n == 1 else 's'} reviewed in part:** "
-            f"{describe(partial)}. Hash lines and repeated artifact lines (in a "
+            f"> ⚠️ **{n} lockfile{'' if n == 1 else 's'} reviewed in part** "
+            f"(whole-file sizes): {describe(partial)}. Hash lines and repeated artifact lines (in a "
             "large lockfile, everything but package origins) were removed before "
             "review and are NOT reviewed."
         )
