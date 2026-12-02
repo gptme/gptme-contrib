@@ -24,6 +24,7 @@ uv run python -c "import gptme_review"
 | `lifecycle` | Append-only, best-effort review lifecycle ledger; `python -m gptme_review.lifecycle` prints a read-only per-run JSON summary |
 | `sweep` | Sweep candidate selection, marker policy and bounded dispatch; see below |
 | `sweep_outcome` | Classifies one sweep attempt: quota exhaustion vs. broken reviewer, superseded head, deferred review, failure counts |
+| `sweep_run` | One end-to-end peer sweep: select, review each PR with `python -m gptme_review.review`, classify; see below |
 | `sweep_fallback` | Retries selected primary-engine failures on a fallback engine, skipping heads already reviewed and diffs too large to retry |
 | `shard` | Shard planning for diffs larger than one review prompt; see below |
 
@@ -178,6 +179,31 @@ python -m gptme_review.sweep --login reviewer-bot --marker-namespace agent-ai-re
 a production sweep: it does not run reviews. If every repository listing fails,
 the CLI exits non-zero rather than reporting an empty successful sweep. Partial
 listing failures are reported on stderr while available repositories still run.
+
+### Running a sweep (`sweep_run`)
+
+`python -m gptme_review.sweep_run` is the turnkey peer sweep. It selects
+candidates, reviews each one in a subprocess (`python -m gptme_review.review
+OWNER/REPO N` by default) under a deadline and worker cap, and classifies the
+outcomes. The identity comes from `AI_REVIEW_REVIEWER_LOGIN` and
+`AI_REVIEW_MARKER_NAMESPACE`, the same variables the per-PR entry point reads:
+
+```txt
+AI_REVIEW_REVIEWER_LOGIN=reviewer-bot AI_REVIEW_MARKER_NAMESPACE=agent \
+  python -m gptme_review.sweep_run --repos owner/repo --authors any \
+  --failure-state ~/.local/state/agent-review-failures.json
+```
+
+Success is the reviewer's exit status, not a run-ledger row. Sharded reviews
+skip the per-call `log_run` when a shard label is set, so the ledger cannot
+count reviews. Deferred and superseded runs are not failures. The sweep exits
+non-zero when every repository listing fails, or when every spent review failed
+for a reason no transient class explains (a single PR, diffs too large, quota
+exhaustion and capacity refusals all exit 0). A quota breaker stops the queue after three consecutive quota failures with no success.
+`--failure-state` enables per-head backoff and quarantine.
+
+REVIEW-key budget preflight, outage and subscription routing, fallback engines,
+alerts and self-merge stay host policy.
 
 ## Large-diff shard planning
 

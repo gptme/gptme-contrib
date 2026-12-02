@@ -21,6 +21,7 @@ from typing import cast
 
 from gptme_review import lifecycle
 from gptme_review.shard import Shard
+from gptme_review.sweep_outcome import TOO_LARGE_MARKER
 from gptme_review.writer import _io
 
 
@@ -420,6 +421,9 @@ def review_main(
                 _io.record_unreviewable(
                     args.repo, args.number, head_sha, existing, state, stderr_text
                 )
+            # Marker first: failure_reason takes the last stderr line, which
+            # must stay the diagnostic.
+            print(TOO_LARGE_MARKER, file=sys.stderr)
             print(
                 f"error: cannot fetch diff: {stderr_text[-300:]}",
                 file=sys.stderr,
@@ -491,6 +495,7 @@ def review_main(
                 oversize_detail,
                 reason="diff_too_large",
             )
+        print(TOO_LARGE_MARKER, file=sys.stderr)
         print(f"error: {oversize_detail}", file=sys.stderr)
         return 2
     if shard_plan is None:

@@ -85,6 +85,12 @@ _FAILED_PROVIDER_RE = re.compile(r"provider \('([^']+)'\)")
 #: reviewer working correctly; the next sweep reviews the new head.
 SUPERSEDED_HEAD_MARKER = "while this review was running"
 
+#: The per-PR reviewer prints this line when a head is permanently unreviewable
+#: because its diff is too large. Match this dedicated marker instead of scanning
+#: arbitrary output for ``too_large``: a traceback, a logged prompt or the review
+#: text of a PR that touches this code must not strike a healthy head.
+TOO_LARGE_MARKER = "gptme-review: unreviewable too_large"
+
 #: How long a failed head is deprioritized, and how many failures on one head
 #: quarantine it until the backoff lapses.
 DEFAULT_FAILURE_BACKOFF = timedelta(hours=6)
@@ -125,6 +131,16 @@ def quota_breaker_tripped(consecutive_quota_failures: int, successes: int) -> bo
 
 def is_superseded_head(stderr_text: str) -> bool:
     return SUPERSEDED_HEAD_MARKER in (stderr_text or "")
+
+
+def is_too_large_review(stderr_text: str) -> bool:
+    """Did the reviewer refuse this diff as permanently too large?"""
+    # A whole line, not a substring: review_main echoes model-derived text
+    # (misquoted findings, suppressed bodies) on stderr, and a finding that
+    # quotes this constant must not strike a healthy head.
+    return any(
+        line.strip() == TOO_LARGE_MARKER for line in (stderr_text or "").splitlines()
+    )
 
 
 def failed_provider(stderr_text: str) -> str | None:
