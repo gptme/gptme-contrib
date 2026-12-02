@@ -51,6 +51,24 @@ def thread_attachment(
     return {"path": fallback} if fallback else None
 
 
+def _round_cap_adjudication_due(
+    repo: str, number: int, history: list[dict], head_sha: str
+) -> bool:
+    """True when a capped head gets its ONE adjudication review.
+
+    Not spent for this streak or head, CI green and the PR mergeable. Imported
+    here, not at module level: ``bind_io`` clones this module's functions into
+    a host scope that cannot see module-level imports.
+    """
+    from gptme_review.core import fetch_pr_mergeability, is_review_only_blocker
+    from gptme_review.round_cap import adjudication_spent
+
+    # The history check is local; the GitHub read comes second.
+    return not adjudication_spent(history, head_sha) and is_review_only_blocker(
+        fetch_pr_mergeability(repo, number)
+    )
+
+
 def review_main(
     argv: Sequence[str] | None = None, *, description: str | None = None
 ) -> int:
@@ -298,6 +316,7 @@ def review_main(
         print(f"skip: {args.repo}#{args.number} already reviewed at {head_sha}")
         return 0
     streak = _io.blocking_round_streak(history, head_sha)
+    adjudicating = False
     if (
         existing
         # A provisional marker is a crashed publish; recovery owns it, and
@@ -306,6 +325,18 @@ def review_main(
         and len(streak) >= _io.REVIEW_ROUND_CAP
         and not args.past_round_cap
         and not _io.explicit_review_pending(args.repo, args.number, existing, state)
+        # Last, because it costs a GitHub read: a capped head whose CI is green
+        # and mergeable gets ONE adjudication review per blocking streak
+        # (Erik, 2026-12-02). Skipping it parks the PR for a human with no
+        # review to merge on; repeating it makes the cap stop nothing, so a
+        # head of a streak that already had one, or a --force rerun of the
+        # adjudicated head, stays capped and escalates.
+        # A one-pass outage run cannot be consensus, and a verdict stamped
+        # adjudicated without consensus is evidence the merge gate refuses.
+        and not (
+            adjudicating := not args.outage_single_pass
+            and _round_cap_adjudication_due(args.repo, args.number, history, head_sha)
+        )
     ):
         # The subscription fallback passes --force on every attempt, so --force
         # does not lift the cap: only the flag or a pending maintainer request.
@@ -324,6 +355,14 @@ def review_main(
             "(split or adjudication) instead of another round"
         )
         return 0
+
+    if adjudicating:
+        # The adjudication verdict ends a failed-round streak, so the merge gate
+        # must accept it: full consensus whatever --passes/--until-dry asked for
+        # (the sweep passes the same reviewer args to every PR).
+        args.passes = max(args.passes, _io.CONSENSUS_PASSES)
+        args.min_agreement = max(args.min_agreement, _io.CONSENSUS_MIN_AGREEMENT)
+        args.until_dry = False
 
     # Admit transport, privacy and the complete evidence request before fetching
     # a diff. Automatic outages are independent of the panel promotion flag.
@@ -348,6 +387,12 @@ def review_main(
         else None
     )
     args.review_role = "fallback" if args.engine == "subscription" else "primary"
+    if adjudicating:
+        print(
+            f"round cap lifted once for {args.repo}#{args.number}: CI is green and "
+            "the PR mergeable, so this head gets one adjudication review"
+        )
+
     route_override = (
         _io.WRITER_HOST.route_override(args)
         if requested_engine == "auto" and args.engine == "llm" and not args.model
@@ -1517,6 +1562,7 @@ def review_main(
             "findings": len(findings),
             "engine": args.engine,
             "at": started.strftime("%Y-%m-%d %H:%M UTC"),
+            **({"adjudicated": True} if adjudicating else {}),
             **({"shards": len(shard_plan)} if shard_plan is not None else {}),
         },
         consensus_record,
