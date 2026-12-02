@@ -1644,11 +1644,16 @@ def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts(
         assert core.PRODUCTION.resolve(state).passes == core.CONSENSUS_PASSES
 
 
-def test_round_cap_adjudication_runs_full_consensus_without_force() -> None:
+def test_round_cap_adjudication_runs_full_consensus_without_force(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Until-dry is single-pass: the merge gate would refuse its verdict.
 
     No --force either, or a rerun of the adjudicated head would not stay capped.
     """
+    quota = tmp_path / "harness-quota.toml"
+    quota.write_text('[model_routes]\nreview = "openrouter/example/model"\n')
+    monkeypatch.setenv("BOB_HARNESS_QUOTA", str(quota))
     for green in (True, False):
         config = core.PRODUCTION.resolve(
             core.ReviewTargetState(
