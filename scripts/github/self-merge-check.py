@@ -166,10 +166,12 @@ if TYPE_CHECKING:
     # Types only: the runtime modules are loaded by path above to avoid the
     # heavy gptme_review/__init__. mypy resolves annotations from the package.
     from gptme_review import merge_policy  # noqa: F401
+    from gptme_review.check_runs import latest_checks  # noqa: F401
     from gptme_review.policy import blocking_shortfall  # noqa: F401
 else:
     blocking_shortfall = _load_review_module("policy").blocking_shortfall
     merge_policy = _load_review_module("merge_policy")
+    latest_checks = _load_review_module("check_runs").latest_checks
 
 MAX_GRAPHQL_PAGE_SIZE = 100
 DEFAULT_MIN_GREPTILE_SCORE = 5
@@ -2343,6 +2345,10 @@ def checks_green(status_checks: list[dict[str, Any]]) -> bool:
     absence of CI as neutral rather than failing. Individual checks with no
     status and no conclusion are treated as indeterminate, not passing.
 
+    Repeated check contexts are collapsed to the newest run first (see
+    :func:`gptme_review.check_runs.latest_checks`), matching how branch
+    protection evaluates them.
+
     Handles both check shapes in ``statusCheckRollup``:
     - ``CheckRun`` (GitHub Actions) — result in ``status``/``conclusion``
     - ``StatusContext`` (legacy commit statuses, e.g. ``codecov/patch``) —
@@ -2353,7 +2359,7 @@ def checks_green(status_checks: list[dict[str, Any]]) -> bool:
     if not status_checks:
         return True
     allowed = {"SUCCESS", "SKIPPED", "NEUTRAL"}
-    for check in status_checks:
+    for check in latest_checks(status_checks):
         conclusion = (check.get("conclusion") or "").upper()
         status = (check.get("status") or "").upper()
         state = (check.get("state") or "").upper()

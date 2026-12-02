@@ -110,6 +110,58 @@ def test_checks_green_mixed_checkrun_and_statuscontext() -> None:
     )
 
 
+def test_checks_green_does_not_pass_on_a_superseded_run_while_a_rerun_is_queued() -> (
+    None
+):
+    # A rerun that has not started yet carries Go's zero time. It must not be
+    # collapsed away by the older completed SUCCESS in the same context: the
+    # pending run means CI has not finished for the current merge result.
+    assert not self_merge_check.checks_green(
+        [
+            {
+                "name": "test-workspace",
+                "workflowName": "Tests",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-01T22:37:25Z",
+            },
+            {
+                "name": "test-workspace",
+                "workflowName": "Tests",
+                "status": "QUEUED",
+                "conclusion": "",
+                "startedAt": "0001-01-01T00:00:00Z",
+            },
+        ]
+    )
+
+
+def test_checks_green_passes_when_the_rerun_replaced_a_cancelled_before_start() -> None:
+    # The scenario the gate exists to fix: the superseded job was still queued
+    # when the rerun cancelled it, so its startedAt is Go's zero time. The
+    # completed rerun is the newer run and must decide the context.
+    assert self_merge_check.checks_green(
+        [
+            {
+                "name": "Detect changes",
+                "workflowName": "Tests",
+                "status": "COMPLETED",
+                "conclusion": "CANCELLED",
+                "startedAt": "0001-01-01T00:00:00Z",
+                "completedAt": "2026-12-01T22:36:53Z",
+            },
+            {
+                "name": "Detect changes",
+                "workflowName": "Tests",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-02T00:41:17Z",
+                "completedAt": "2026-12-02T00:43:00Z",
+            },
+        ]
+    )
+
+
 def test_parse_pr_target_rejects_malformed_url() -> None:
     """Malformed URL missing owner/repo path segments must raise ValueError."""
     import pytest

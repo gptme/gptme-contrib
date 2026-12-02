@@ -1,0 +1,425 @@
+"""Tests for gptme_review.check_runs.latest_checks."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Any
+
+MODULE_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "packages"
+    / "gptme-review"
+    / "src"
+    / "gptme_review"
+    / "check_runs.py"
+)
+spec = importlib.util.spec_from_file_location("gptme_review_check_runs", MODULE_PATH)
+assert spec is not None and spec.loader is not None
+check_runs = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = check_runs
+spec.loader.exec_module(check_runs)
+
+latest_checks = check_runs.latest_checks
+
+
+def _check(
+    name: str,
+    conclusion: str,
+    started_at: str,
+    workflow: str = "Tests",
+) -> dict[str, Any]:
+    return {
+        "__typename": "CheckRun",
+        "name": name,
+        "workflowName": workflow,
+        "status": "COMPLETED",
+        "conclusion": conclusion,
+        "startedAt": started_at,
+        "completedAt": started_at,
+    }
+
+
+def test_latest_checks_ignores_superseded_cancelled_run() -> None:
+    # A second pull_request run at the same head cancels the first; branch
+    # protection only evaluates the newest run per context.
+    kept = latest_checks(
+        [
+            _check("Detect changes", "CANCELLED", "2026-12-01T22:36:53Z"),
+            _check("Detect changes", "SUCCESS", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_keeps_unsuperseded_cancelled_run() -> None:
+    kept = latest_checks(
+        [_check("test-workspace", "CANCELLED", "2026-12-01T22:37:25Z")]
+    )
+    assert [c["conclusion"] for c in kept] == ["CANCELLED"]
+
+
+def test_latest_checks_keeps_newest_failure() -> None:
+    # Latest run wins: an older success does not mask a newer failure.
+    kept = latest_checks(
+        [
+            _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"),
+            _check("test-workspace", "FAILURE", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_keeps_a_queued_rerun_with_unset_start_time() -> None:
+    # A queued CheckRun serialises its unset start as Go's zero time. It must
+    # not be outranked by the older completed run in the same context: the
+    # caller has to see the pending run and fail closed, not report green on
+    # the superseded result.
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "0001-01-01T00:00:00Z",
+    }
+    kept = latest_checks(
+        [_check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"), queued]
+    )
+    assert queued in kept
+    assert any(c.get("status") != "COMPLETED" for c in kept)
+
+
+def test_latest_checks_treats_unix_epoch_start_as_unset() -> None:
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "1970-01-01T00:00:00Z",
+    }
+    kept = latest_checks(
+        [_check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"), queued]
+    )
+    assert queued in kept
+
+
+def test_latest_checks_queued_rerun_wins_regardless_of_input_order() -> None:
+    # The rollup's order is not a contract; a pending run must win the context
+    # in either order so the caller cannot be handed the superseded success.
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "0001-01-01T00:00:00Z",
+    }
+    older = _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z")
+    for order in ([older, queued], [queued, older]):
+        kept = latest_checks(order)
+        assert kept == [queued]
+
+
+def test_latest_checks_drops_a_run_cancelled_before_it_started() -> None:
+    # A re-triggered workflow cancels jobs that were still queued; those carry
+    # conclusion CANCELLED, an unset startedAt and a real completedAt. They are
+    # the *older* run and must not keep CI red after the rerun succeeds.
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:53Z",
+    }
+    kept = latest_checks(
+        [
+            cancelled_before_start,
+            _check("Detect changes", "SUCCESS", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_orders_by_run_id_when_lifecycles_overlap() -> None:
+    # A re-trigger can start the new job before GitHub cancels the old queued
+    # one, so the new run's startedAt precedes the old run's completedAt. The
+    # creation-ordered job id decides; comparing mixed timestamps would keep
+    # the superseded CANCELLED run and re-deadlock CI.
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:55Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/1/job/100",
+    }
+    rerun = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "startedAt": "2026-12-01T22:36:51Z",
+        "completedAt": "2026-12-01T22:38:00Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/2/job/200",
+    }
+    for order in ([cancelled_before_start, rerun], [rerun, cancelled_before_start]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_orders_overlap_without_run_ids() -> None:
+    # Same overlapping lifecycles as the run-id test, but the rollup exposes no
+    # databaseId/detailsUrl. The old run was cancelled while still queued, which
+    # GitHub only does when a newer run supersedes it; its completedAt must not
+    # be compared against the new run's startedAt and keep CI red.
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:55Z",
+    }
+    rerun = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "startedAt": "2026-12-01T22:36:51Z",
+        "completedAt": "2026-12-01T22:38:00Z",
+    }
+    for order in ([cancelled_before_start, rerun], [rerun, cancelled_before_start]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_never_mixes_start_and_completion_instants() -> None:
+    # Two runs that both started: creation order is preserved by startedAt, so
+    # a later start wins even when the older run completed later.
+    older = _check("test-workspace", "SUCCESS", "2026-12-01T22:36:51Z")
+    older["completedAt"] = "2026-12-01T22:40:00Z"
+    newer = _check("test-workspace", "FAILURE", "2026-12-01T22:39:00Z")
+    newer["completedAt"] = "2026-12-01T22:39:30Z"
+    for order in ([older, newer], [newer, older]):
+        assert [c["conclusion"] for c in latest_checks(order)] == ["FAILURE"]
+
+
+def test_latest_checks_run_id_keeps_a_pending_rerun() -> None:
+    older = dict(
+        _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"),
+        detailsUrl="https://github.com/o/r/actions/runs/1/job/100",
+    )
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/2/job/200",
+    }
+    for order in ([older, queued], [queued, older]):
+        assert latest_checks(order) == [queued]
+
+
+def test_latest_checks_keeps_a_lone_run_cancelled_before_it_started() -> None:
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:53Z",
+    }
+    kept = latest_checks([cancelled_before_start])
+    assert [c["conclusion"] for c in kept] == ["CANCELLED"]
+
+
+def test_latest_checks_never_collapses_a_statuscontext_into_a_check_run() -> None:
+    # A legacy StatusContext carries `context`, not `name`. It must pass through
+    # untouched so a green status cannot shadow a failing check run that happens
+    # to share its label (and whose check suite has no workflowName).
+    status = {
+        "__typename": "StatusContext",
+        "context": "test-workspace",
+        "state": "SUCCESS",
+    }
+    failing = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "",
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+        "startedAt": "2026-12-01T22:37:25Z",
+        "completedAt": "2026-12-01T22:39:00Z",
+    }
+    for order in ([status, failing], [failing, status]):
+        kept = latest_checks(order)
+        assert status in kept
+        assert failing in kept
+
+
+def test_latest_checks_does_not_collapse_same_job_in_different_workflows() -> None:
+    # Two workflows can both have a "Detect changes" job; a cancelled one is
+    # not superseded by a success in a different workflow.
+    kept = latest_checks(
+        [
+            _check("Detect changes", "CANCELLED", "2026-12-01T22:36:53Z", "Pre-commit"),
+            _check("Detect changes", "SUCCESS", "2026-12-01T22:36:54Z", "Tests"),
+        ]
+    )
+    assert len(kept) == 2
+
+
+def test_latest_checks_keeps_a_rerun_cancelled_by_hand() -> None:
+    # A queued rerun can be cancelled manually, with no newer sibling behind it.
+    # Branch protection then evaluates the CANCELLED run, so the gate must keep
+    # it and fail closed instead of reporting the older success as current.
+    older = _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z")
+    older["completedAt"] = "2026-12-01T22:40:00Z"
+    cancelled_rerun = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:41:00Z",
+    }
+    for order in ([older, cancelled_rerun], [cancelled_rerun, older]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["CANCELLED"]
+
+
+def _ids(name: str, conclusion: str, started_at: str, url: str) -> dict[str, Any]:
+    return {**_check(name, conclusion, started_at), "detailsUrl": url}
+
+
+def test_latest_checks_newer_skipped_does_not_launder_older_failure() -> None:
+    for order in (1, -1):
+        kept = latest_checks(
+            [
+                _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+                _check("test", "SKIPPED", "2026-12-02T00:41:17Z"),
+            ][::order]
+        )
+        assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_newer_neutral_does_not_launder_older_failure() -> None:
+    for order in (1, -1):
+        kept = latest_checks(
+            [
+                _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+                _check("test", "NEUTRAL", "2026-12-02T00:41:17Z"),
+            ][::order]
+        )
+        assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_newer_success_replaces_older_failure() -> None:
+    kept = latest_checks(
+        [
+            _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+            _check("test", "SUCCESS", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_newer_skipped_replaces_older_cancelled() -> None:
+    kept = latest_checks(
+        [
+            _check("test", "CANCELLED", "2026-12-01T22:37:25Z"),
+            _check("test", "SKIPPED", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["SKIPPED"]
+
+
+def test_latest_checks_never_compares_a_job_id_with_a_run_id() -> None:
+    # Job ids and run ids are different sequences: a large run id must not
+    # outrank a small-but-newer job id. Fall back to timestamps instead.
+    older = _ids(
+        "test",
+        "SUCCESS",
+        "2026-12-01T22:37:25Z",
+        "https://github.com/o/r/actions/runs/900000000",
+    )
+    newer = _ids(
+        "test",
+        "FAILURE",
+        "2026-12-02T00:41:17Z",
+        "https://github.com/o/r/actions/runs/1/job/5",
+    )
+    kept = latest_checks([older, newer])
+    assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_keeps_the_newest_failure_in_every_order() -> None:
+    # Regression: a pairwise fold kept an older failure when the newest run was
+    # also a failure (a failure-to-failure swap was refused), so that older run
+    # became the comparison point and an intermediate SUCCESS won in some
+    # rollup orders. The newest run is the failure, so every order must report
+    # FAILURE.
+    from itertools import permutations
+
+    runs = [
+        _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+        _check("test", "SUCCESS", "2026-12-01T23:10:00Z"),
+        _check("test", "FAILURE", "2026-12-02T00:41:17Z"),
+    ]
+    for order in permutations(runs):
+        kept = latest_checks(list(order))
+        assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_newer_skipped_keeps_an_intervening_success() -> None:
+    # A skip must not launder an older failure, but a SUCCESS between them is a
+    # real pass: the newest skip inherits the newest verdict-bearing run.
+    runs = [
+        _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+        _check("test", "SUCCESS", "2026-12-01T23:10:00Z"),
+        _check("test", "SKIPPED", "2026-12-02T00:41:17Z"),
+    ]
+    for order in (runs, runs[::-1]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_is_order_independent_with_a_superseded_cancel() -> None:
+    # A cancellation instant and a start instant are different keys, so a
+    # pairwise comparator can cycle: superseded-cancel A (cancelled 12:00),
+    # FAILURE B (started 12-01, completed 18:00) and SUCCESS C (started 06:00)
+    # made every input order pick a different run. The context is decided per
+    # set: A was superseded (cancelled before B completed), and C started last.
+    from itertools import permutations
+
+    cancelled = {
+        "__typename": "CheckRun",
+        "name": "test",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-02T12:00:00Z",
+    }
+    failure = _check("test", "FAILURE", "2026-12-01T00:00:00Z")
+    failure["completedAt"] = "2026-12-02T18:00:00Z"
+    success = _check("test", "SUCCESS", "2026-12-02T06:00:00Z")
+    success["completedAt"] = "2026-12-02T06:30:00Z"
+    for order in permutations([cancelled, failure, success]):
+        kept = latest_checks(list(order))
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]

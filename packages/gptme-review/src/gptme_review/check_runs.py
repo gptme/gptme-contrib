@@ -1,0 +1,230 @@
+"""Helpers for reading a PR's ``statusCheckRollup``."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Callable
+
+# Go serialises an unset ``time.Time`` as its zero value, and ``gh`` passes that
+# through verbatim. A CheckRun that never started (still queued, or cancelled
+# before its first job ran) carries this instead of a real timestamp.
+_UNSET_TIME_PREFIXES = ("0001-01-01", "1970-01-01")
+
+# ``detailsUrl`` for a GitHub Actions check run ends in ``/job/<id>``; job ids
+# are allocated in creation order, so they order two runs of one context even
+# when their timestamps overlap (a re-trigger can start the new job before
+# GitHub finishes cancelling the old one).
+_JOB_ID_RE = re.compile(r"/job/(\d+)")
+_RUN_ID_RE = re.compile(r"/runs/(\d+)")
+
+
+def _real_time(value: Any) -> str:
+    """Return an ISO timestamp, or ``""`` for unset/zero values."""
+    text = str(value or "")
+    if text.startswith(_UNSET_TIME_PREFIXES):
+        return ""
+    return text
+
+
+def _run_id(check: dict[str, Any]) -> tuple[str, int] | None:
+    """Creation-ordered ``(kind, id)`` for a check run, when the rollup has one.
+
+    Job ids, workflow-run ids and ``databaseId`` come from different sequences,
+    so :func:`_selection_key` compares ids only within one kind.
+    """
+    for field in ("databaseId", "database_id"):
+        value = check.get(field)
+        if isinstance(value, int) and value > 0:
+            return ("database", value)
+    url = str(check.get("detailsUrl") or check.get("details_url") or "")
+    match = _JOB_ID_RE.search(url)
+    if match:
+        return ("job", int(match.group(1)))
+    match = _RUN_ID_RE.search(url)
+    return ("run", int(match.group(1))) if match else None
+
+
+def _field_time(check: dict[str, Any], *fields: str) -> str:
+    """A real timestamp from the first populated field, else ``""``."""
+    for field in fields:
+        stamp = _real_time(check.get(field))
+        if stamp:
+            return stamp
+    return ""
+
+
+def _is_superseded_cancel(check: dict[str, Any]) -> bool:
+    """A run that completed as ``CANCELLED`` without ever starting.
+
+    A re-triggered workflow cancels the superseded run's queued jobs, so this is
+    the usual shape of the *older* run in a context. It is not sufficient on its
+    own — a queued rerun can also be cancelled by hand — so
+    :func:`_drop_superseded_cancels` only lets it lose when its cancellation
+    instant precedes a sibling's completion.
+    """
+    status = str(check.get("status") or "").upper()
+    conclusion = str(check.get("conclusion") or "").upper()
+    if status != "COMPLETED" or conclusion != "CANCELLED":
+        return False
+    return not _field_time(check, "startedAt", "started_at")
+
+
+def _drop_superseded_cancels(
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop runs cancelled while queued that a sibling run superseded.
+
+    A re-triggered workflow cancels the superseded run's queued jobs, so a run
+    with ``CANCELLED``, ``COMPLETED`` and no ``startedAt`` is the usual shape of
+    the *older* run in a context. It is not sufficient on its own — a queued
+    rerun can also be cancelled by hand — so it only loses when its cancellation
+    instant precedes another run's completion: GitHub cancels a superseded
+    queued job before the newer run finishes, so a cancellation that lands after
+    every sibling has completed means nothing superseded it (a manual cancel of
+    a queued rerun) and it stays, making the caller fail closed.
+
+    Deciding this per context instead of pairwise keeps the outcome independent
+    of ``statusCheckRollup`` order, which a pairwise comparator cannot do (a
+    cancellation instant and a start instant are different keys, so the
+    relation can cycle).
+    """
+    completions = {
+        id(entry): _field_time(entry, "completedAt", "completed_at")
+        for entry in entries
+    }
+    kept: list[dict[str, Any]] = []
+    for entry in entries:
+        if _is_superseded_cancel(entry):
+            cancel_at = completions[id(entry)]
+            others = [
+                stamp
+                for other_id, stamp in completions.items()
+                if other_id != id(entry) and stamp
+            ]
+            if cancel_at and others and max(others) > cancel_at:
+                continue
+        kept.append(entry)
+    return kept
+
+
+# A run with no usable instant (queued, never started) must not be outranked by
+# an older completed run, so the caller sees it and fails closed.
+_NO_INSTANT = "9999-12-31T23:59:59Z"
+
+
+def _creation_key(check: dict[str, Any]) -> str:
+    """Best available creation instant: start, else completion, else ``+inf``.
+
+    A start instant is preferred so a later start always wins, even when the
+    older run completed later. A run that never started only has its completion
+    (the cancellation instant) as a bound, which is exactly what decides a
+    hand-cancelled queued rerun.
+    """
+    stamp = _field_time(check, "startedAt", "started_at")
+    if stamp:
+        return stamp
+    return _field_time(check, "completedAt", "completed_at") or _NO_INSTANT
+
+
+def _tie_break(check: dict[str, Any]) -> int:
+    """Deterministic tie-break: on an equal instant, report the non-pass."""
+    return 0 if str(check.get("conclusion") or "").upper() == "SUCCESS" else 1
+
+
+def _selection_key(
+    entries: list[dict[str, Any]],
+) -> Callable[[dict[str, Any]], tuple[Any, ...]]:
+    """A total order over one context's runs, matching GitHub's evaluation.
+
+    Creation-ordered run ids decide when every run exposes one of the same kind:
+    they do not confuse one run's start with another run's completion (a
+    re-trigger can start the new job before the old queued job is cancelled).
+    Otherwise timestamps decide, and every entry is compared on the same key, so
+    the relation is transitive and the result cannot depend on rollup order.
+    """
+    ids = [_run_id(entry) for entry in entries]
+    use_ids = (
+        all(rid is not None for rid in ids) and len({rid[0] for rid in ids if rid}) == 1
+    )
+    if use_ids:
+        return lambda entry: (
+            (_run_id(entry) or ("", 0))[1],
+            _tie_break(entry),
+        )
+    return lambda entry: (_creation_key(entry), _tie_break(entry))
+
+
+_SKIPS = {"SKIPPED", "NEUTRAL"}
+
+
+def _is_skip(check: dict[str, Any]) -> bool:
+    """A completed run that was skipped or reported neutral: no verdict."""
+    return str(check.get("conclusion") or "").upper() in _SKIPS
+
+
+def _is_cancelled(check: dict[str, Any]) -> bool:
+    """A run that ended ``CANCELLED``: aborted, so not a verdict either."""
+    return str(check.get("conclusion") or "").upper() == "CANCELLED"
+
+
+def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse repeated check contexts to the run GitHub evaluates.
+
+    A re-triggered workflow leaves the superseded run's checks on the same
+    head. Branch protection evaluates only the most recent check run per
+    ``(workflow, name)`` context, so an older ``CANCELLED`` that a later run
+    replaced must not keep CI red — otherwise a PR whose CI was re-run at the
+    same head (base-branch change, a second ``pull_request`` event) can never
+    become eligible. Grouping by workflow keeps two workflows that share a job
+    name (e.g. ``Detect changes``) as separate contexts.
+
+    Only ``CheckRun`` entries (identified by ``name``) are collapsed; legacy
+    ``StatusContext`` entries carry a ``context`` instead and are returned
+    untouched, so a commit status can never shadow a same-named check run. A
+    check run that never started still collapses: see :func:`_creation_key` for
+    why treating it as newest is the fail-closed choice.
+
+    Selection is order-independent. A pairwise fold that kept an older run
+    whenever a newer one could not stand in for it made the verdict depend on
+    the order of ``statusCheckRollup``: once a newer non-passing run failed to
+    replace an older failure, that older run became the comparison point for
+    the rest, so an intermediate ``SUCCESS`` could win and hide the newest
+    failure. A pairwise comparator cannot fix that either, because a
+    cancellation instant and a start instant are different keys and the
+    relation can cycle. Runs are therefore reduced with one total key per
+    context (:func:`_selection_key`), and the newest run is reported as-is,
+    except for a newest ``SKIPPED``/``NEUTRAL`` run: that carries no verdict of
+    its own, so the newest verdict-bearing run is reported instead — a skip
+    cannot launder an older failure, while an intervening ``SUCCESS`` still
+    counts. A newest ``CANCELLED`` run is kept and fails closed.
+    """
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    passthrough: list[dict[str, Any]] = []
+    for check in status_checks:
+        if not isinstance(check, dict):
+            passthrough.append(check)
+            continue
+        name = check.get("name")
+        if not name:
+            passthrough.append(check)
+            continue
+        key = (str(check.get("workflowName") or ""), str(name))
+        groups.setdefault(key, []).append(check)
+    latest: list[dict[str, Any]] = []
+    for entries in groups.values():
+        entries = _drop_superseded_cancels(entries)
+        selection = _selection_key(entries)
+        chosen = max(entries, key=selection)
+        if _is_skip(chosen):
+            # A skip/neutral run carries no verdict of its own. Report the
+            # newest run that does, so an older failure stays visible and the
+            # result never depends on iteration order.
+            verdicts = [
+                entry
+                for entry in entries
+                if not _is_skip(entry) and not _is_cancelled(entry)
+            ]
+            if verdicts:
+                chosen = max(verdicts, key=selection)
+        latest.append(chosen)
+    return passthrough + latest
