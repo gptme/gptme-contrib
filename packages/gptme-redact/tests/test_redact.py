@@ -474,9 +474,10 @@ def test_pypi_token_with_hyphens_still_blocked():
         "pypi-abc-def-ghi-jkl-mnopQ",
         "pypi-abc-def-ghi-jkl_mnop",
     ):
-        result = redact(f"password={token}.")
+        result = redact(f"observed {token}.")
         assert token not in result.redacted
         assert result.blocked is True
+        assert any(f.category == "pypi_token" for f in result.findings)
 
 
 def test_github_app_token_found_but_not_blocked_by_default():
