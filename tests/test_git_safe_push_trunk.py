@@ -541,3 +541,88 @@ def test_skipped_locally_edited_path_leaves_unreconciled_marker(remote_and_clone
     rows = [line.split("\t") for line in marker.read_text().splitlines()]
     assert [row[0] for row in rows] == ["shared.txt"]
     assert rows[0][1] != rows[0][2]
+
+
+def test_diverged_single_commit_keeps_message_and_author(remote_and_clone):
+    """One local commit on a diverged trunk is published as itself (rebased), not
+    wrapped in "sync: squash 1 local commit(s)": message, trailers, author survive."""
+    clone = remote_and_clone("main")
+    msg = "feat: local work\n\nWhy it matters.\n\nGit-Session-Id: sess-123"
+    (clone / "feature.txt").write_text("work\n")
+    _git("add", "feature.txt", cwd=clone, check=True)
+    _git(
+        "-c",
+        "user.name=Original Author",
+        "-c",
+        "user.email=orig@example.com",
+        "commit",
+        "-m",
+        msg,
+        "--date",
+        "2020-01-02T03:04:05+00:00",
+        cwd=clone,
+        check=True,
+    )
+    _advance_remote(clone, "main", "upstream.txt", "up\n")
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    head = _bare_head(clone, "main")
+    bare = clone.parent / "remote-main.git"
+    show = lambda fmt: _git("log", "-1", f"--format={fmt}", head, cwd=bare).stdout  # noqa: E731
+    assert show("%B").strip() == msg
+    assert show("%an <%ae>").strip() == "Original Author <orig@example.com>"
+    assert show("%at").strip() == "1577934245"  # 2020-01-02T03:04:05Z
+    assert show("%P").strip() == upstream
+    assert "Rebased 1 commit" in res.stdout and "Squashed" not in res.stdout
+
+
+def test_diverged_multiple_commits_are_replayed_individually(remote_and_clone):
+    """Several local commits are rebased one by one with their own messages and
+    trailers, not folded into one "sync: squash" commit."""
+    clone = remote_and_clone("main")
+    _commit(clone, "a.txt", "a\n", "feat: a\n\nGit-Session-Id: s-a")
+    _commit(clone, "b.txt", "b\n", "feat: b\n\nGit-Session-Id: s-b")
+    _advance_remote(clone, "main", "upstream.txt", "up\n")
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    bare = clone.parent / "remote-main.git"
+    log = _git("log", "--format=%B%x00", f"{upstream}..main", cwd=bare).stdout
+    bodies = [b.strip() for b in log.split("\0") if b.strip()]
+    assert bodies == [
+        "feat: b\n\nGit-Session-Id: s-b",
+        "feat: a\n\nGit-Session-Id: s-a",
+    ]
+    assert (
+        _git("log", "--merges", "--format=%H", f"{upstream}..main", cwd=bare).stdout
+        == ""
+    )
+    assert "Rebased 2 commit(s)" in res.stdout
+
+
+def test_merge_only_content_falls_back_to_squash(remote_and_clone):
+    """A local merge whose tree has content no single commit has (an evil merge)
+    cannot be replayed faithfully: publish the squash so no content is lost."""
+    clone = remote_and_clone("main")
+    base = _git("rev-parse", "HEAD", cwd=clone, check=True).stdout.strip()
+    _commit(clone, "a.txt", "a\n", "feat: a")
+    _git("checkout", "-q", "-b", "side", base, cwd=clone, check=True)
+    _commit(clone, "s.txt", "s\n", "feat: s")
+    _git("checkout", "-q", "main", cwd=clone, check=True)
+    _git("merge", "-q", "--no-ff", "--no-commit", "side", cwd=clone, check=True)
+    (clone / "x.txt").write_text("only in the merge\n")
+    _git("add", "x.txt", cwd=clone, check=True)
+    _git("commit", "-q", "-m", "merge side", cwd=clone, check=True)
+    _advance_remote(clone, "main", "upstream.txt", "up\n")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    bare = clone.parent / "remote-main.git"
+    head = _bare_head(clone, "main")
+    body = _git("log", "-1", "--format=%B", head, cwd=bare).stdout
+    assert body.startswith("sync: squash 2 local commit(s)")
+    assert _git("show", f"{head}:x.txt", cwd=bare).stdout == "only in the merge\n"
+    assert "Squashed 2 commit(s)" in res.stdout
