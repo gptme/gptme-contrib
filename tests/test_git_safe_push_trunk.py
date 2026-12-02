@@ -482,6 +482,47 @@ def test_discarding_merge_only_commits_materializes_index_and_worktree(
     assert "git-safe-push-master" in reflog
 
 
+@pytest.mark.parametrize("extra_upstream", [False, True])
+def test_fast_path_race_already_published_adds_no_empty_squash(
+    remote_and_clone, tmp_path: Path, extra_upstream: bool
+):
+    """A sibling that publishes our commit while the direct push is in flight makes
+    that push lose the race. Nothing is left to publish: no empty "squash 0" commit."""
+    clone = remote_and_clone("main")
+    _commit(clone, "feature.txt", "work\n", "feat: local work")
+    local = _git("rev-parse", "HEAD", cwd=clone, check=True).stdout.strip()
+    seed = tmp_path / "seed-main"
+    publish = "git -c core.hooksPath=/dev/null push -q origin main\n"
+    if extra_upstream:
+        publish += (
+            f"unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE\ncd '{seed}'\n"
+            "git pull -q origin main\necho up > upstream.txt\n"
+            "git add upstream.txt\ngit commit -q -m 'feat: upstream'\n"
+            "git -c core.hooksPath=/dev/null push -q origin main\n"
+        )
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-push"
+    hook.write_text("#!/bin/sh\nset -e\n" + publish)
+    hook.chmod(0o755)
+    _git("config", "core.hooksPath", str(hooks), cwd=clone, check=True)
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    bare = clone.parent / "remote-main.git"
+    subjects = _git("log", "--format=%s", "main", cwd=bare).stdout.splitlines()
+    expected = ["feat: local work", "init"]
+    if extra_upstream:
+        expected.insert(0, "feat: upstream")
+    assert subjects == expected
+    assert _git("merge-base", "--is-ancestor", local, "main", cwd=bare).returncode == 0
+    # The local trunk, index and worktree follow the remote.
+    head = _git("rev-parse", "HEAD", cwd=clone, check=True).stdout.strip()
+    assert head == _bare_head(clone, "main")
+    assert _git("status", "--porcelain", cwd=clone, check=True).stdout == ""
+    assert (clone / "upstream.txt").exists() is extra_upstream
+
+
 def test_skipped_locally_edited_path_leaves_unreconciled_marker(remote_and_clone):
     """A path the materializer skips (the session is editing it) must be recorded
     where that session's next commit can see it, not only in the journal."""
