@@ -425,20 +425,40 @@ jobs:
           make typecheck-packages
           make typecheck-scripts
 
-      # Metric only (see `make typecheck-coverage`); the gate is the step above.
-      # Default `success()` condition on purpose: a typecheck failure must not
-      # publish a report from that commit, or the Codecov baseline for
-      # subsequent PRs would move to a broken tree. `continue-on-error` keeps a
-      # broken metric (e.g. a mypy crash that writes no report) a loud warning
-      # instead of a red check on an unrelated PR.
-      # Skipped in the merge queue (metric only; the queue branch is temporary).
+  # Metric only (see `make typecheck-coverage`), so it stays out of the typecheck
+  # job: as a step there it held `Packages / required` back by about a minute.
+  # `needs: typecheck` with the default success() condition on purpose: a
+  # typecheck failure must not publish a report from that commit, or the Codecov
+  # baseline for subsequent PRs would move to a broken tree. `continue-on-error`
+  # keeps a broken metric (e.g. a mypy crash that writes no report) a loud warning
+  # instead of a red check on an unrelated PR.
+  # Skipped in the merge queue (metric only; the queue branch is temporary).
+  type-coverage:
+    needs: typecheck
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          uv sync --all-packages
+
       - name: Generate type coverage report
-        if: github.event_name != 'merge_group'
         continue-on-error: true
         run: make typecheck-coverage
 
       - name: Upload type coverage to Codecov
-        if: ${{ github.event_name != 'merge_group' && hashFiles('.mypy_coverage_report/cobertura.xml') != '' }}
+        if: ${{ hashFiles('.mypy_coverage_report/cobertura.xml') != '' }}
         uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -479,7 +499,7 @@ jobs:
   # (a PR touching no packages must be mergeable); failed or cancelled ones
   # fail. always(), not !cancelled(): a skipped required check counts as
   # passing, so this job must run (and fail) even when the run is cancelled.
-  # coverage is left out on purpose: it is metric-only and never gates.
+  # coverage and type-coverage are left out on purpose: metric-only, never gate.
   required:
     name: Packages / required
     needs: [changes, discover, test, rag-lightweight, typecheck, install-size]
