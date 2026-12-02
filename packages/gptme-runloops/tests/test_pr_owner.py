@@ -206,7 +206,9 @@ def test_liveness_counts_agents_not_daemons_they_left_behind(tmp_path):
 
 def test_liveness_recognizes_python_module_launch(tmp_path):
     # ``python -m gptme`` names the agent third, not in argv[:2].
-    _proc(tmp_path, "12", ["/usr/bin/python3", "-m", "gptme"], {"BOB_SESSION_ID": SID})
+    _proc(
+        tmp_path, "12", ["/usr/bin/python3", "-m", "gptme"], {"AGENT_SESSION_ID": SID}
+    )
     assert session_is_live(SID, tmp_path)
 
 
@@ -215,7 +217,7 @@ def test_liveness_recognizes_wrapper_launch(tmp_path):
     # wrapper verb; a live session must not be missed and resumed twice.
     _proc(tmp_path, "13", ["pipx", "run", "claude"], {"CC_SESSION_ID": SID})
     assert session_is_live(SID, tmp_path)
-    _proc(tmp_path, "14", ["npm", "exec", "gptme"], {"BOB_SESSION_ID": OTHER})
+    _proc(tmp_path, "14", ["npm", "exec", "gptme"], {"AGENT_SESSION_ID": OTHER})
     assert session_is_live(OTHER, tmp_path)
 
 

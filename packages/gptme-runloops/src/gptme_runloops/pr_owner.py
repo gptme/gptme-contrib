@@ -48,7 +48,6 @@ _UUID_RE = re.compile(
 )
 _SESSION_ENV = (
     "AGENT_SESSION_ID",
-    "BOB_SESSION_ID",
     "CC_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "GROK_BUILD_SESSION_ID",
