@@ -103,7 +103,9 @@ from gptodo.gate import parse_gate
 from gptodo.stores import (
     check_all_stores,
     get_task_stores_or_usage_error,
+    is_claimed,
     load_store_keyed_tasks,
+    owning_store_id,
     use_named_store,
     use_owning_store,
 )
@@ -2811,7 +2813,11 @@ def edit(
         if output_json:
             if task_id is None and len(task_ids) == 1:
                 task_id = task_ids[0]
-            print(json.dumps({"id": task_id, "error": message, "exit": 1}))
+            print(
+                json.dumps(
+                    {"id": task_id and owning_store_id(task_id), "error": message, "exit": 1}
+                )
+            )
         elif click_error:
             raise click.ClickException(message)
         else:
@@ -3308,7 +3314,7 @@ def edit(
                 completion_paths.append(task.path)
             if output_json:
                 task_result: dict = {
-                    "id": task.name,
+                    "id": owning_store_id(task.name),
                     "changes": {
                         field: {"from": current, "to": new_val}
                         for field, (current, new_val) in sorted(result.changed_fields.items())
@@ -3829,12 +3835,16 @@ def ready(
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
 
-    # Load all tasks
-    all_tasks = load_tasks(tasks_dir)
+    stores = get_task_stores_or_usage_error()
+    if stores:
+        # GPTODO_TASKS_PATH: one queue over every store, as in ``next``.
+        all_tasks, dep_dict = load_store_keyed_tasks(stores)
+    else:
+        all_tasks = load_tasks(tasks_dir)
     if overdue:
         if skip_claimed:
             claimed = _get_claimed_task_ids(repo_root)
-            all_tasks = [task for task in all_tasks if task.name not in claimed]
+            all_tasks = [task for task in all_tasks if not is_claimed(task, claimed)]
         _print_overdue_waiting(all_tasks, output_json, output_jsonl, pool_filter, exclude_pool)
         return
 
@@ -3860,7 +3870,8 @@ def ready(
     # task's state and falsely unblock anything depending on that name.
     # Archived tasks are resolved on demand: parsing the whole archive eagerly
     # costs ~0.8s on a large task tree, while only a few names are referenced.
-    dep_dict = build_dependency_universe(tasks_dict, tasks_dir)
+    if not stores:
+        dep_dict = build_dependency_universe(tasks_dict, tasks_dir)
 
     # Load cache if requested
     issue_cache: Dict[str, Any] | None = None
@@ -3949,7 +3960,7 @@ def ready(
     if skip_claimed:
         claimed = _get_claimed_task_ids(repo_root)
         if claimed:
-            ready_tasks = [t for t in ready_tasks if t.name not in claimed]
+            ready_tasks = [t for t in ready_tasks if not is_claimed(t, claimed)]
         if not ready_tasks:
             if output_json:
                 print("No ready tasks found", file=sys.stderr)

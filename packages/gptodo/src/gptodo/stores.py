@@ -25,6 +25,9 @@ from gptodo.utils import (
 )
 
 
+_OWNING_STORE = "gptodo.owning_store"
+
+
 def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str, Path]:
     """Pick a store by name; without a name, the first store is the default.
 
@@ -39,6 +42,16 @@ def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str,
     raise ValueError(f"unknown store {name!r} (known: {known})")
 
 
+def _is_bare_filename(task_id: str, stores: List[Tuple[str, Path]]) -> bool:
+    """True for ``deploy.md`` typed as a name rather than as a path to a file."""
+    if not task_id.endswith(".md") or Path(task_id).name != task_id:
+        return False
+    path = Path(task_id).resolve()
+    return not (
+        path.exists() and any(path.is_relative_to(d.expanduser().resolve()) for _, d in stores)
+    )
+
+
 def route_task_ids(
     task_ids: List[str], stores: List[Tuple[str, Path]]
 ) -> Tuple[Tuple[str, Path], List[str]]:
@@ -49,8 +62,9 @@ def route_task_ids(
     A plain id found nowhere routes to the default (first) store, so the
     command reports it as not found there. A numeric id is the number ``list``
     shows over the merged stores; it resolves to that task's store and name. A ``.md`` path routes to the store
-    whose directory contains it; a path outside every store is refused. Writes act on one store per invocation, so
-    ids owned by different stores are refused.
+    whose directory contains it; a path outside every store is refused. A bare ``<id>.md`` that is not a file in
+    a store is a name, resolved like the plain id. Writes act on one store per invocation, so ids owned by
+    different stores are refused.
 
     Raises ValueError on an unknown store, an ambiguous id, a path outside
     every store, or mixed stores.
@@ -59,6 +73,8 @@ def route_task_ids(
     bare_ids: List[str] = []
     by_date: List[TaskInfo] | None = None
     for task_id in task_ids:
+        if _is_bare_filename(task_id, stores):
+            task_id = task_id.removesuffix(".md")
         name, sep, rest = task_id.partition(":")
         if task_id.isdigit():
             # ``list`` numbers the merged tasks of every store by creation date,
@@ -135,11 +151,32 @@ def use_owning_store(task_ids: list[str]) -> list[str]:
         stores = get_task_stores()
         if not stores:
             return list(task_ids)
-        (_, directory), bare_ids = route_task_ids(list(task_ids), stores)
+        (name, directory), bare_ids = route_task_ids(list(task_ids), stores)
     except ValueError as e:
         raise click.UsageError(str(e)) from e
     set_tasks_dir_for_command(directory)
+    click.get_current_context().meta[_OWNING_STORE] = name
     return bare_ids
+
+
+def owning_store_id(task_id: str) -> str:
+    """``store:id`` for the store this command was routed to, else the plain id.
+
+    Matches the id ``add`` prints, so callers can correlate request and response.
+    """
+    store = click.get_current_context().meta.get(_OWNING_STORE)
+    return f"{store}:{task_id}" if store else task_id
+
+
+def is_claimed(task: TaskInfo, claimed: set[str]) -> bool:
+    """Whether a coordination claim covers ``task``.
+
+    Claims are keyed by plain id, so a store-keyed task also matches its bare
+    name. An equal id in another store is hidden too: skipping a free task is
+    cheaper than two sessions working one.
+    """
+    bare = task.name.removeprefix(f"{task.store}:") if task.store else task.name
+    return task.name in claimed or bare in claimed
 
 
 def get_task_stores_or_usage_error() -> list[tuple[str, Path]] | None:
