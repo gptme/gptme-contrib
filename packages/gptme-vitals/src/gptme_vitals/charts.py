@@ -38,6 +38,7 @@ import json
 import math
 from collections.abc import Sequence
 from html import escape
+from typing import Any
 
 __all__ = [
     "CHART_CSS",
@@ -325,13 +326,43 @@ def _x_labels(
     )
 
 
+def _axis_span(
+    vmin: float, vmax: float, n: int = 4
+) -> tuple[float, float, list[float]]:
+    """Round axis bounds and ticks covering ``[vmin, vmax]``; zero is always
+    included, so a chart that can go negative keeps a visible baseline."""
+    lo = min(vmin, 0.0)
+    hi = max(vmax, 0.0)
+    if hi <= lo:
+        hi = lo + 1.0
+    step = _nice_step((hi - lo) / n)
+    lo = step * math.floor(lo / step + 1e-9)
+    hi = step * math.ceil(hi / step - 1e-9)
+    count = max(1, round((hi - lo) / step))
+    return lo, hi, [lo + step * i for i in range(count + 1)]
+
+
 def _y_axis(
     vmax: float, top: float, bottom: float, left: float, right: float, unit: str
 ) -> str:
+    return _y_axis_range(0.0, vmax, _ticks(vmax), top, bottom, left, right, unit)
+
+
+def _y_axis_range(
+    lo: float,
+    hi: float,
+    ticks: Sequence[float],
+    top: float,
+    bottom: float,
+    left: float,
+    right: float,
+    unit: str,
+) -> str:
+    span = (hi - lo) or 1.0
     out = []
-    for t in _ticks(vmax):
-        y = bottom - (bottom - top) * (t / vmax if vmax else 0)
-        cls = "viz-axis" if t == 0 else "viz-grid"
+    for t in ticks:
+        y = bottom - (bottom - top) * ((t - lo) / span)
+        cls = "viz-axis" if abs(t) < 1e-9 else "viz-grid"
         out.append(
             f'<line class="{cls}" x1="{left}" x2="{right}" y1="{y:.1f}" y2="{y:.1f}"/>'
         )
@@ -407,14 +438,22 @@ def line_chart(
     values = [v for _, vs in series for v in vs if v is not None]
     if baseline is not None:
         values.append(baseline)
-    vmax = _nice_max(max(values) if values else 1)
+    if values and min(values) < 0:
+        vmin, vmax, ticks = _axis_span(min(values), max(values))
+    else:
+        vmin, vmax, ticks = 0.0, _nice_max(max(values) if values else 1), None
+    span = (vmax - vmin) or 1.0
     n = max(len(labels) - 1, 1)
     xs = [L + (W - L - R) * i / n for i in range(len(labels))]
 
     def y(v: float) -> float:
-        return B - (B - T) * v / vmax
+        return B - (B - T) * ((v - vmin) / span)
 
-    parts = [_y_axis(vmax, T, B, L, W - R, unit)]
+    parts = [
+        _y_axis(vmax, T, B, L, W - R, unit)
+        if ticks is None
+        else _y_axis_range(vmin, vmax, ticks, T, B, L, W - R, unit)
+    ]
     if baseline is not None:
         by = y(baseline)
         parts.append(
@@ -438,8 +477,9 @@ def line_chart(
         for run in runs:
             d = "M" + " L".join(f"{px:.1f},{py:.1f}" for px, py in run)
             if area and len(series) == 1 and len(run) > 1:
+                zero = y(0.0)
                 seg.append(
-                    f'<path d="{d} L{run[-1][0]:.1f},{B} L{run[0][0]:.1f},{B}Z" '
+                    f'<path d="{d} L{run[-1][0]:.1f},{zero:.1f} L{run[0][0]:.1f},{zero:.1f}Z" '
                     f'fill="{_color(si)}" opacity="0.12"/>'
                 )
             seg.append(
@@ -490,7 +530,7 @@ def line_chart(
 
 
 def area_chart(
-    title: str, labels: Sequence[str], values: Sequence[float | None], **kw
+    title: str, labels: Sequence[str], values: Sequence[float | None], **kw: Any
 ) -> str:
     """A single series over time with a light wash beneath the line."""
     name = kw.pop("name", title)
@@ -771,9 +811,11 @@ def heatmap(
         )
         for j, _c in enumerate(col_labels):
             v = matrix[i][j] if j < len(matrix[i]) else None
-            if v is None or v == 0:
+            if v is None:
                 fill = "var(--viz-track)"
             else:
+                # A measured zero is the lowest ramp step, distinct from "no
+                # data" (the track fill) — the table and tooltip agree.
                 level = min(6, 1 + int(5 * v / vmax)) if vmax else 1
                 fill = f"var(--viz-seq{level})"
             out.append(
@@ -790,12 +832,12 @@ def heatmap(
             f'<span style="--k:var(--viz-seq{k})">{"low" if k == 1 else "high" if k == 6 else ""}</span>'
             for k in range(1, 7)
         )
-        + f'<span style="--k:var(--viz-track)">none</span> max {escape(fmt_num(vmax, unit))}</div>'
+        + f'<span style="--k:var(--viz-track)">no data</span> max {escape(fmt_num(vmax, unit))}</div>'
     )
     table = _table(
         ["", *col_labels],
         [
-            [rl, *[fmt_num(v, unit) if v else "" for v in matrix[i]]]
+            [rl, *[fmt_num(v, unit) for v in matrix[i]]]
             for i, rl in enumerate(row_labels)
         ],
     )
@@ -941,14 +983,23 @@ def waterfall(
         else:
             running += v
             tops.append(running)
-    vmax = _nice_max(max(tops + [running]) if tops else 1)
+    span_vals = (tops + [running]) if tops else [1.0]
+    if min(span_vals) < 0:
+        vmin, vmax, ticks = _axis_span(min(span_vals), max(span_vals))
+    else:
+        vmin, vmax, ticks = 0.0, _nice_max(max(span_vals)), None
+    axis_span = (vmax - vmin) or 1.0
     slot = (W - L - R) / (len(steps) + 1)
     bw = min(48.0, slot * 0.6)
-    out = [_y_axis(vmax, T, B, L, W - R, unit)]
+    out = [
+        _y_axis(vmax, T, B, L, W - R, unit)
+        if ticks is None
+        else _y_axis_range(vmin, vmax, ticks, T, B, L, W - R, unit)
+    ]
     base = 0.0
 
     def y(v: float) -> float:
-        return B - (B - T) * v / vmax
+        return B - (B - T) * ((v - vmin) / axis_span)
 
     xs = []
     for i, (name, v) in enumerate(steps):
@@ -961,25 +1012,31 @@ def waterfall(
                 f'<text class="viz-val" x="{cx:.1f}" y="{T + 14}" text-anchor="middle">?</text>'
             )
             continue
-        y_top, y_bot = y(base + v), y(base)
+        # A negative step's bar hangs below its base, so take the screen-space
+        # top/bottom from the ordered values rather than assuming an increase.
+        y_top, y_bot = y(max(base, base + v)), y(min(base, base + v))
+        sign = "+" if i and v > 0 else ""
+        label_y = y_top - 4 if v >= 0 else y_bot + 12
         out.append(
-            f'<path d="{_bar_path(cx - bw / 2, y_top, bw, max(y_bot - y_top, 1))}" fill="var(--s1)" '
-            f'data-tip="{_tip(name, "+" + fmt_num(v, unit) if i else fmt_num(v, unit), f"running {fmt_num(base + v, unit)}")}" tabindex="0"/>'
-            f'<text class="viz-val" x="{cx:.1f}" y="{y_top - 4:.1f}" text-anchor="middle">{escape(("+" if i else "") + fmt_num(v, unit))}</text>'
+            f'<path d="{_bar_path(cx - bw / 2, y_top, bw, max(y_bot - y_top, 1), up=v >= 0)}" fill="var(--s1)" '
+            f'data-tip="{_tip(name, sign + fmt_num(v, unit), f"running {fmt_num(base + v, unit)}")}" tabindex="0"/>'
+            f'<text class="viz-val" x="{cx:.1f}" y="{label_y:.1f}" text-anchor="middle">{escape(sign + fmt_num(v, unit))}</text>'
         )
         if i + 1 < len(steps):
             nx = L + slot * (i + 1.5)
             out.append(
-                f'<line x1="{cx + bw / 2:.1f}" x2="{nx - bw / 2:.1f}" y1="{y_top:.1f}" y2="{y_top:.1f}" class="viz-axis"/>'
+                f'<line x1="{cx + bw / 2:.1f}" x2="{nx - bw / 2:.1f}" y1="{y(base + v):.1f}" y2="{y(base + v):.1f}" class="viz-axis"/>'
             )
         base += v
     cx = L + slot * (len(steps) + 0.5)
     xs.append(cx)
     label = total_label + ("" if known else " (known part)")
+    tot_top, tot_bot = y(max(running, 0.0)), y(min(running, 0.0))
+    tot_label_y = tot_top - 4 if running >= 0 else tot_bot + 12
     out.append(
-        f'<path d="{_bar_path(cx - bw / 2, y(running), bw, B - y(running))}" fill="var(--viz-ink2)" '
+        f'<path d="{_bar_path(cx - bw / 2, tot_top, bw, max(tot_bot - tot_top, 1), up=running >= 0)}" fill="var(--viz-ink2)" '
         f'data-tip="{_tip(label, fmt_num(running, unit))}" tabindex="0"/>'
-        f'<text class="viz-val" x="{cx:.1f}" y="{y(running) - 4:.1f}" text-anchor="middle">{escape(("≥ " if not known else "") + fmt_num(running, unit))}</text>'
+        f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{escape(("≥ " if not known else "") + fmt_num(running, unit))}</text>'
     )
     out.append(
         _x_labels([n for n, _ in steps] + [total_label], xs, H - 6, max_labels=20)

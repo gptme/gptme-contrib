@@ -160,3 +160,33 @@ def test_chart_css_follows_os_theme_only_when_asked() -> None:
     # Ink and surfaces come from the page tokens, not hard-coded colours.
     for token in ("var(--text", "var(--dim", "var(--card-bg"):
         assert token in c.CHART_CSS
+
+
+def test_waterfall_negative_step_is_a_visible_signed_bar() -> None:
+    html = c.waterfall("t", [("gross", 100), ("refunds", -30)])
+    assert "+-" not in html
+    assert "-30" in html
+    # The refunds bar spans 100 -> 70, so its screen height must not collapse
+    # to the 1px floor that the pre-fix code clamped it to.
+    d = re.search(r'<path d="(M[^"]+)" fill="var\(--s1\)"', html)
+    assert d is not None
+    ys = [float(y) for _, y in re.findall(r"(-?\d+\.\d+),(-?\d+\.\d+)", d.group(1))]
+    assert max(ys) - min(ys) >= 20
+
+
+def test_line_chart_negative_values_stay_inside_the_viewbox() -> None:
+    html = c.line_chart("t", ["a", "b", "c"], [("s", [-5, -2, 3])], height=200)
+    d = re.search(r'<path d="(M[^"]+)" fill="none"', html)
+    assert d is not None
+    ys = [float(y) for _, y in re.findall(r"(-?\d+\.\d+),(-?\d+\.\d+)", d.group(1))]
+    assert ys and min(ys) >= 0 and max(ys) <= 200
+    # Negative ticks are drawn, so the axis describes the whole domain.
+    assert "-4" in html or "-6" in html
+
+
+def test_heatmap_distinguishes_measured_zero_from_missing() -> None:
+    html = c.heatmap("t", ["r"], ["c0", "c1"], [[0, None]])
+    assert html.count('fill="var(--viz-track)"') == 1
+    assert "var(--viz-seq1)" in html
+    assert "<td>0</td>" in html and "<td>—</td>" in html
+    assert "no data" in html
