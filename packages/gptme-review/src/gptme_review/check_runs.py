@@ -58,11 +58,11 @@ def _field_time(check: dict[str, Any], *fields: str) -> str:
 def _is_superseded_cancel(check: dict[str, Any]) -> bool:
     """A run that completed as ``CANCELLED`` without ever starting.
 
-    GitHub only cancels a job that is still queued when a newer run for the same
-    context supersedes it, so the presence of such an entry means its sibling is
-    the newer run. This resolves the overlapping-lifecycle case even when the
-    rollup exposes no run id: the cancelled entry's ``completedAt`` is a
-    *cancellation* instant from the old run, not evidence it is newer.
+    A re-triggered workflow cancels the superseded run's queued jobs, so this is
+    the usual shape of the *older* run in a context. It is not sufficient on its
+    own — a queued rerun can also be cancelled by hand — so :func:`_is_newer`
+    only lets it lose when its cancellation instant precedes its sibling's
+    completion.
     """
     status = str(check.get("status") or "").upper()
     conclusion = str(check.get("conclusion") or "").upper()
@@ -81,10 +81,13 @@ def _is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
     Without ids, timestamps are only compared like for like — a start instant is
     never weighed against another run's completion instant, which is what made a
     superseded ``CANCELLED`` look newest. When one entry is a run cancelled while
-    still queued, its sibling wins. Failing that, an entry with no usable
-    timestamp at all is treated as newest: a run that has not started yet must
-    not be outranked by an older completed run, so the caller sees it and fails
-    closed.
+    still queued, its cancellation instant decides: GitHub cancels a superseded
+    queued job before the newer run finishes, so a cancellation that lands after
+    its sibling's completion means nothing superseded it (a manual cancel of a
+    queued rerun) and it is the newest run — the caller then fails closed.
+    Failing that, an entry with no usable timestamp at all is treated as newest:
+    a run that has not started yet must not be outranked by an older completed
+    run, so the caller sees it and fails closed.
     """
     candidate_id = _run_id(candidate)
     current_id = _run_id(current)
@@ -93,6 +96,13 @@ def _is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
     candidate_superseded = _is_superseded_cancel(candidate)
     current_superseded = _is_superseded_cancel(current)
     if candidate_superseded != current_superseded:
+        cancelled = candidate if candidate_superseded else current
+        other = current if candidate_superseded else candidate
+        cancel_at = _field_time(cancelled, "completedAt", "completed_at")
+        other_at = _field_time(other, "completedAt", "completed_at")
+        if cancel_at and other_at and cancel_at > other_at:
+            # Cancelled after the sibling finished: no newer run superseded it.
+            return candidate_superseded
         return current_superseded
     for candidate_fields, current_fields in (
         (("startedAt", "started_at"), ("startedAt", "started_at")),

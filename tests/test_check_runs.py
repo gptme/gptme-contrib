@@ -281,3 +281,23 @@ def test_latest_checks_does_not_collapse_same_job_in_different_workflows() -> No
         ]
     )
     assert len(kept) == 2
+
+
+def test_latest_checks_keeps_a_rerun_cancelled_by_hand() -> None:
+    # A queued rerun can be cancelled manually, with no newer sibling behind it.
+    # Branch protection then evaluates the CANCELLED run, so the gate must keep
+    # it and fail closed instead of reporting the older success as current.
+    older = _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z")
+    older["completedAt"] = "2026-12-01T22:40:00Z"
+    cancelled_rerun = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:41:00Z",
+    }
+    for order in ([older, cancelled_rerun], [cancelled_rerun, older]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["CANCELLED"]
