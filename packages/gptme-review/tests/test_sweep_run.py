@@ -347,6 +347,42 @@ def test_cli_requires_an_identity(monkeypatch, capsys):
     assert "no default reviewer identity" in capsys.readouterr().err
 
 
+def _capture_config(monkeypatch):
+    monkeypatch.setenv(sweep_run.LOGIN_ENV, "PeerBot")
+    monkeypatch.setenv(sweep_run.NAMESPACE_ENV, "peer")
+    seen = {}
+
+    def fake(config, host, *, failure_state=None, **kw):
+        seen["config"] = config
+        seen["state"] = failure_state
+        return sweep_run.SweepRunReport()
+
+    monkeypatch.setattr(sweep_run, "run_sweep", fake)
+    return seen
+
+
+def test_cli_is_a_dry_run_without_post(tmp_path, monkeypatch, capsys):
+    seen = _capture_config(monkeypatch)
+    path = tmp_path / "state.json"
+    path.write_text('{"o/r#1": {"count": 1}}')
+    assert sweep_run.main(["--repos", "o/r", "--failure-state", str(path)]) == 0
+    assert seen["config"].reviewer_args == ("--dry-run",)
+    assert seen["state"] is None
+    assert path.read_text() == '{"o/r#1": {"count": 1}}'
+    assert "dry run" in capsys.readouterr().err
+
+
+def test_cli_post_publishes(tmp_path, monkeypatch, capsys):
+    seen = _capture_config(monkeypatch)
+    path = tmp_path / "state.json"
+    assert (
+        sweep_run.main(["--repos", "o/r", "--post", "--failure-state", str(path)]) == 0
+    )
+    assert seen["config"].reviewer_args == ()
+    assert seen["state"] == {}
+    assert "dry run" not in capsys.readouterr().err
+
+
 def test_review_request_overrides_quarantine(candidates):
     state: dict[str, object] = {}
     for _ in range(3):
@@ -399,7 +435,7 @@ def test_state_is_saved_when_the_sweep_raises(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(sweep_run, "run_sweep", boom)
     with pytest.raises(OSError):
-        sweep_run.main(["--repos", "o/r", "--failure-state", str(path)])
+        sweep_run.main(["--repos", "o/r", "--post", "--failure-state", str(path)])
     assert sweep_run._load_state(path) == {"o/r#1": {"count": 1}}
 
 

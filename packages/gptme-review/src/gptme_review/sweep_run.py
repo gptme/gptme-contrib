@@ -18,7 +18,10 @@ budget preflight, OpenRouter outage and subscription routing, fallback engines,
 alerts, reactions on success and self-merge.
 
     AI_REVIEW_REVIEWER_LOGIN=TimeToLearnAlice AI_REVIEW_MARKER_NAMESPACE=alice \\
-        python -m gptme_review.sweep_run --repos ErikBjare/alice --authors any
+        python -m gptme_review.sweep_run --repos ErikBjare/alice --authors any --post
+
+Without ``--post`` the sweep is a dry run: each review runs with ``--dry-run``
+and nothing is published.
 """
 
 from __future__ import annotations
@@ -351,6 +354,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="JSON file of per-head failures; enables backoff/quarantine",
     )
+    parser.add_argument(
+        "--post",
+        action="store_true",
+        help="Publish the reviews. Without it the sweep is a dry run: every "
+        "reviewer gets --dry-run and nothing is posted; --failure-state is "
+        "neither read nor written",
+    )
     args = parser.parse_args(argv)
     login = os.environ.get(LOGIN_ENV, "").strip()
     namespace = os.environ.get(NAMESPACE_ENV, "").strip()
@@ -375,20 +385,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_age_secs=args.min_age_secs,
         ),
         repos=tuple(args.repos),
+        reviewer_args=() if args.post else ("--dry-run",),
         workers=args.workers,
         max_reviews=args.max_reviews,
         review_timeout=args.review_timeout,
         deadline_secs=args.deadline_secs,
     )
-    state = _load_state(args.failure_state)
+    if not args.post:
+        print("dry run: nothing is posted; pass --post to publish", file=sys.stderr)
+    # A dry run neither strikes nor clears heads: its outcomes are not real reviews.
+    failure_path = args.failure_state if args.post else None
+    state = _load_state(failure_path)
     try:
         report = run_sweep(config, GhCliHost(), failure_state=state)
     finally:
         # Strikes and clears recorded before an unexpected runner exception must
         # still be persisted, or the next sweep re-reviews heads that should be
         # quarantined or backed off.
-        if args.failure_state is not None and state is not None:
-            _save_state(args.failure_state, state)
+        if failure_path is not None and state is not None:
+            _save_state(failure_path, state)
     if report.listing_failures:
         print(f"LISTING FAILED: {', '.join(report.listing_failures)}", file=sys.stderr)
     for failure in report.failures:
