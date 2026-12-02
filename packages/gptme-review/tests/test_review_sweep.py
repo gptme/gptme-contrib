@@ -1531,8 +1531,13 @@ def test_current_provisional_does_not_upgrade_older_finished_marker(
     assert select_candidates("o/r", _config(), actual, NOW, dry_run=True) == []
 
 
-def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts() -> None:
+def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Three passes only to satisfy a count were 145 heads and $304 in four days."""
+    quota = tmp_path / "harness-quota.toml"
+    quota.write_text('[model_routes]\nreview = "openrouter/example/model"\n')
+    monkeypatch.setenv("BOB_HARNESS_QUOTA", str(quota))
     green = {"ci_green_mergeable": True}
     first = core.PRODUCTION.resolve(
         core.ReviewTargetState(**green, never_attempted=True)
