@@ -46,20 +46,62 @@ def _run_id(check: dict[str, Any]) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _field_time(check: dict[str, Any], *fields: str) -> str:
+    """A real timestamp from the first populated field, else ``""``."""
+    for field in fields:
+        stamp = _real_time(check.get(field))
+        if stamp:
+            return stamp
+    return ""
+
+
+def _is_superseded_cancel(check: dict[str, Any]) -> bool:
+    """A run that completed as ``CANCELLED`` without ever starting.
+
+    GitHub only cancels a job that is still queued when a newer run for the same
+    context supersedes it, so the presence of such an entry means its sibling is
+    the newer run. This resolves the overlapping-lifecycle case even when the
+    rollup exposes no run id: the cancelled entry's ``completedAt`` is a
+    *cancellation* instant from the old run, not evidence it is newer.
+    """
+    status = str(check.get("status") or "").upper()
+    conclusion = str(check.get("conclusion") or "").upper()
+    if status != "COMPLETED" or conclusion != "CANCELLED":
+        return False
+    return not _field_time(check, "startedAt", "started_at")
+
+
 def _is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
     """Whether ``candidate`` is the run GitHub would evaluate for its context.
 
     Run ids decide when both entries have one: they are allocated in creation
     order, so they do not confuse one run's start with another run's completion
     (a re-trigger can start the new job before the old queued job is cancelled).
-    Without ids, fall back to timestamps, and treat an entry with no usable
-    timestamp as the newest — a run that has not started yet must not be
-    outranked by an older completed run, so the caller sees it and fails closed.
+
+    Without ids, timestamps are only compared like for like — a start instant is
+    never weighed against another run's completion instant, which is what made a
+    superseded ``CANCELLED`` look newest. When one entry is a run cancelled while
+    still queued, its sibling wins. Failing that, an entry with no usable
+    timestamp at all is treated as newest: a run that has not started yet must
+    not be outranked by an older completed run, so the caller sees it and fails
+    closed.
     """
     candidate_id = _run_id(candidate)
     current_id = _run_id(current)
     if candidate_id is not None and current_id is not None:
         return candidate_id > current_id
+    candidate_superseded = _is_superseded_cancel(candidate)
+    current_superseded = _is_superseded_cancel(current)
+    if candidate_superseded != current_superseded:
+        return current_superseded
+    for candidate_fields, current_fields in (
+        (("startedAt", "started_at"), ("startedAt", "started_at")),
+        (("completedAt", "completed_at"), ("completedAt", "completed_at")),
+    ):
+        candidate_time = _field_time(candidate, *candidate_fields)
+        current_time = _field_time(current, *current_fields)
+        if candidate_time and current_time:
+            return candidate_time > current_time
     candidate_time = _time_key(candidate)
     current_time = _time_key(current)
     if not candidate_time:

@@ -176,6 +176,45 @@ def test_latest_checks_orders_by_run_id_when_lifecycles_overlap() -> None:
         assert [c["conclusion"] for c in kept] == ["SUCCESS"]
 
 
+def test_latest_checks_orders_overlap_without_run_ids() -> None:
+    # Same overlapping lifecycles as the run-id test, but the rollup exposes no
+    # databaseId/detailsUrl. The old run was cancelled while still queued, which
+    # GitHub only does when a newer run supersedes it; its completedAt must not
+    # be compared against the new run's startedAt and keep CI red.
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:55Z",
+    }
+    rerun = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "startedAt": "2026-12-01T22:36:51Z",
+        "completedAt": "2026-12-01T22:38:00Z",
+    }
+    for order in ([cancelled_before_start, rerun], [rerun, cancelled_before_start]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_never_mixes_start_and_completion_instants() -> None:
+    # Two runs that both started: creation order is preserved by startedAt, so
+    # a later start wins even when the older run completed later.
+    older = _check("test-workspace", "SUCCESS", "2026-12-01T22:36:51Z")
+    older["completedAt"] = "2026-12-01T22:40:00Z"
+    newer = _check("test-workspace", "FAILURE", "2026-12-01T22:39:00Z")
+    newer["completedAt"] = "2026-12-01T22:39:30Z"
+    for order in ([older, newer], [newer, older]):
+        assert [c["conclusion"] for c in latest_checks(order)] == ["FAILURE"]
+
+
 def test_latest_checks_run_id_keeps_a_pending_rerun() -> None:
     older = dict(
         _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"),
