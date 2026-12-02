@@ -174,6 +174,34 @@ and badges meet WCAG AA (4.5:1) on every surface in both schemes. The light
 accent is `#9c5204`, darker than a straight inversion would give, because the
 first draft measured 4.46:1 on the tile surface.
 
+## Charts
+
+`gptme_vitals.charts` is a stdlib-only chart kit for sub-dashboards (never the
+portal). Every chart form returns an HTML string: a `<figure class="viz">` with
+the chart, a legend when there are two or more series, hover/focus tooltips
+and a collapsed table view of every value. `stat_tiles` is the exception: a KPI
+tile row (`<div class="viz viz-tiles">`) whose values are plain text rather than
+a visual encoding, so it has no table. Missing data is drawn as a gap, never a
+zero.
+
+```python
+from gptme_vitals import charts
+
+page_css = charts.CHART_CSS            # or charts.chart_css(follow_os_theme=False) on a dark-only page
+body = charts.line_chart("Is MRR growing?", days, [("MRR", values)], unit="$")
+body += charts.waterfall("What builds up to the monthly cost?", steps, unit="$")
+html = f"<style>{page_css}</style>{body}{charts.CHART_JS}"
+```
+
+Forms, chosen by the job the data does: `stat_tiles` (+ `sparkline`),
+`line_chart`, `area_chart`, `column_chart`, `stacked_columns`, `stacked_area`
+(flat baseline), `ranked_bars`, `segmented_bar`, `meter_list`, `heatmap`,
+`horizon_chart`, `ridgeline`, `diverging_bars`, `dumbbell`, `waterfall`,
+`dot_timeline`, `small_multiples`. Ink, surface and grid read the page tokens
+above; the six categorical series hues were checked for colour-vision
+separation and contrast on the card surfaces in both schemes. Series are
+capped at six and never cycle colours: fold the tail into "Other".
+
 ## Standard private pages
 
 Use the source tools' native JSON exports; the viewer does not collect or reparse
