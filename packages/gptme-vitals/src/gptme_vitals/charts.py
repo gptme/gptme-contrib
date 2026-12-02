@@ -1209,24 +1209,27 @@ def dot_timeline(
         30: "1mo",
         horizon_days: f"{horizon_days:.0f}d+",
     }
-    # A band edge always gets its own tick, and a standard tick too close to
-    # one gives way so the two labels never overlap.
+    # Labels are placed greedily in priority order: the axis anchors first (they
+    # define the scale and cannot be inferred from the shading), then band
+    # edges, then the standard ticks. A label landing within 28px of one
+    # already placed gives way, so no two labels overlap — including
+    # edge-vs-edge and edge-vs-anchor. A dropped edge is still visible as its
+    # shaded band.
     edges = [d for d in (warn_days, crit_days) if d is not None and d <= horizon_days]
-    for edge in edges:
-        ticks = {
-            d: lab
-            for d, lab in ticks.items()
-            if d in edges or d in (0, horizon_days) or abs(x(d) - x(edge)) >= 28
-        }
-        ticks.setdefault(edge, f"{edge:g}d")
-    for d, lab in sorted(ticks.items()):
-        if d <= horizon_days:
-            out.append(
-                f'<line class="viz-grid" x1="{x(d):.1f}" x2="{x(d):.1f}" y1="0" y2="{H - 20}"/>'
-            )
-            out.append(
-                f'<text x="{x(d):.1f}" y="{H - 6}" text-anchor="middle">{lab}</text>'
-            )
+    placed: dict[float, str] = {}
+    for d in [0, horizon_days, *edges, 1, 7, 30]:
+        if d > horizon_days or d in placed:
+            continue
+        if any(abs(x(d) - x(p)) < 28 for p in placed):
+            continue
+        placed[d] = ticks.get(d, f"{d:g}d")
+    for d, lab in sorted(placed.items()):
+        out.append(
+            f'<line class="viz-grid" x1="{x(d):.1f}" x2="{x(d):.1f}" y1="0" y2="{H - 20}"/>'
+        )
+        out.append(
+            f'<text x="{x(d):.1f}" y="{H - 6}" text-anchor="middle">{lab}</text>'
+        )
     if warn_days is not None:
         x2 = x(crit_days) if crit_days is not None else W - R
         out.append(
