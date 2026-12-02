@@ -366,3 +366,14 @@ def test_single_line_cannot_form_a_marker_line(newline: str) -> None:
     echo = f"  dropped: x{newline}{o.SUPERSEDED_MARKER}{newline}y"
     assert o.is_superseded_review(echo)
     assert not o.is_superseded_review(o.single_line(echo))
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", " "])
+def test_print_error_cannot_carry_a_marker_line_in_the_message(
+    newline: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An error echoing model text must not forge a classification marker."""
+    o.print_error(f"error: boom{newline}{o.SUPERSEDED_MARKER}{newline}tail")
+    err = capsys.readouterr().err
+    assert not o.is_superseded_review(err)
+    assert len(err.splitlines()) == 1

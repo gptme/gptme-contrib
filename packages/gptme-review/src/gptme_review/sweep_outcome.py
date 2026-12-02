@@ -27,7 +27,7 @@ import sys
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import datetime, timedelta
 
-from gptme_review.core import is_model_refusal
+from gptme_review.core import is_model_refusal, single_line  # noqa: F401
 from gptme_review.shard import DEFERRED_SENTINEL, EXIT_DEFERRED
 
 #: Quota exhaustion is transient infrastructure state, not a broken reviewer.
@@ -178,11 +178,6 @@ def is_capacity_limited_review(stderr_text: str) -> bool:
     return _has_marker_line(stderr_text, CAPACITY_MARKER)
 
 
-def single_line(text: str) -> str:
-    """Flatten model-derived text so none of it can form a marker line."""
-    return " ".join(text.splitlines())
-
-
 def print_error(message: str) -> None:
     """Print a fatal reviewer error to stderr, preceded by its marker lines.
 
@@ -195,7 +190,7 @@ def print_error(message: str) -> None:
         print(QUOTA_MARKER, file=sys.stderr)
     if is_subscription_capacity_shortfall(prose):
         print(CAPACITY_MARKER, file=sys.stderr)
-    print(message, file=sys.stderr)
+    print(single_line(message), file=sys.stderr)
 
 
 def failed_provider(stderr_text: str) -> str | None:

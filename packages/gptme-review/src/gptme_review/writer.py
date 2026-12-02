@@ -1161,7 +1161,7 @@ def publish_review(
                 # closed: the body re-read fallback is forgeable because the
                 # reviewer shares the PR author's login (Erik, 2026-11-30).
                 print(
-                    f"warning: cannot read created review comments: {exc}",
+                    f"warning: cannot read created review comments: {single_line(str(exc))}",
                     file=sys.stderr,
                 )
                 created_read_failed = True
