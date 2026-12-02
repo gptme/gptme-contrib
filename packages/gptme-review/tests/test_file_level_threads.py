@@ -120,6 +120,41 @@ def test_a_nested_reply_quoting_the_finding_follows_the_true_root():
     assert len(posted) == 1
 
 
+def test_a_reply_at_this_head_to_an_older_root_does_not_suppress_a_repost():
+    # GitHub stamps a reply with the head current when it was written, so a
+    # reply quoting the finding on an old thread looks like a same-head thread
+    # unless provenance is taken from the thread root.
+    existing = [
+        _existing(11, head="b" * 40),
+        {
+            "id": 12,
+            "body": _finding()["body"],
+            "original_commit_id": None,
+            "commit_id": HEAD,
+            "in_reply_to_id": 11,
+        },
+    ]
+    _, posted = _publish([_finding()], existing, lambda: [_thread(11, resolved=False)])
+    assert posted == [_finding()["body"]]
+
+
+def test_omitting_the_thread_fetch_keeps_the_dedupe():
+    """A host on the older signature still dedupes instead of re-posting."""
+    posted: list[str] = []
+
+    def run(cmd, **kw):
+        if "--paginate" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps([[_existing(11)]]), ""
+            )
+        posted.append(json.loads(kw["input"])["body"])
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": 22}), "")
+
+    result = post_file_level_comments(run, "o/r", 7, HEAD, [_finding()], _entry, _Error)
+    assert posted == []
+    assert result == (0, 0, {})
+
+
 def test_a_raising_thread_read_keeps_the_dedupe(capsys):
     def boom():
         raise RuntimeError("graphql down")

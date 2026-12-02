@@ -76,21 +76,36 @@ def existing_finding_roots(
         for c in comments
         if isinstance(c.get("id"), int)
     }
+    by_id: dict[int, Mapping[str, object]] = {
+        c["id"]: c for c in comments if isinstance(c.get("id"), int)
+    }
     roots: dict[str, set[int | None]] = {}
     for comment in comments:
+        entry = thread_entry(str(comment.get("body") or ""))
+        if not (entry and entry.get("fp")):
+            continue
+        # A reply belongs to its root's thread; only roots have one.
+        root = _thread_root(comment, parent_of)
+        # Head provenance comes from the thread ROOT, never from the reply.
+        # GitHub stamps a reply with the head current when the reply was
+        # written, so a reply to an older thread would otherwise be attributed
+        # to this head and suppress re-posting a still-reproducing finding.
+        source = by_id.get(root) if root is not None else None
+        if source is None and comment.get("in_reply_to_id") is not None:
+            # Reply whose root was not in the fetched pages: its own head is
+            # not the thread's, so it cannot prove a same-head thread. Skip it
+            # rather than dedupe against an unprovable ancestor.
+            continue
+        source = source or comment
         # GitHub moves ``commit_id`` forward as the PR head moves; only
         # ``original_commit_id`` is immutable provenance for the head the
         # thread was posted against (see writer._comment_posting_heads).
         posted_head = str(
-            comment.get("original_commit_id") or comment.get("commit_id") or ""
+            source.get("original_commit_id") or source.get("commit_id") or ""
         )
         if posted_head != full_sha:
             continue
-        entry = thread_entry(str(comment.get("body") or ""))
-        if entry and entry.get("fp"):
-            # A reply belongs to its root's thread; only roots have one.
-            root = _thread_root(comment, parent_of)
-            roots.setdefault(str(entry["fp"]), set()).add(root)
+        roots.setdefault(str(entry["fp"]), set()).add(root)
     return roots
 
 
@@ -118,7 +133,7 @@ def live_finding_fps(
     wanted: Collection[str],
     fetch_threads: Callable[[], Sequence[Mapping[str, object]]],
 ) -> set[str]:
-    """Fingerprints in *roots* that must not be posted again.
+    """Fingerprints in *wanted* that are already posted and must not be re-posted.
 
     A fingerprint is dropped only when EVERY thread carrying it at this head is
     positively resolved: a finding that still reproduces then has no live thread
@@ -134,9 +149,10 @@ def live_finding_fps(
     A thread whose state cannot be read counts as live: "could not read" must
     not become permission to stack a duplicate thread.
     """
+    relevant = set(roots) & set(wanted)
     colliding = {fp for fp in wanted if fp in roots}
     if not colliding:
-        return set(roots)
+        return relevant
     try:
         threads = fetch_threads()
     except Exception as exc:  # noqa: BLE001 - must not abort a publication
@@ -157,7 +173,7 @@ def live_finding_fps(
     reposting = {
         fp for fp in colliding if all(resolved.get(root, False) for root in roots[fp])
     }
-    return set(roots) - reposting
+    return relevant - reposting
 
 
 def post_file_level_comments(
@@ -168,9 +184,13 @@ def post_file_level_comments(
     comments: Sequence[Mapping[str, object]],
     thread_entry: Callable[[str], dict | None],
     error: type[Exception],
-    fetch_threads: Callable[[], Sequence[Mapping[str, object]]],
+    fetch_threads: Callable[[], Sequence[Mapping[str, object]]] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Post unanchored findings as file-level review comments.
+
+    ``fetch_threads`` is optional so a host that does not need live-thread
+    resolution keeps calling this with the older signature; without it every
+    colliding fingerprint counts as unreadable and keeps deduping (fail-closed).
 
     A finding with a live thread at this head is skipped; one whose same-head
     threads are all resolved gets a fresh thread (see :func:`live_finding_fps`).
@@ -192,7 +212,7 @@ def post_file_level_comments(
         return 0, len(comments), {}
     entries = [thread_entry(str(comment.get("body") or "")) for comment in comments]
     wanted = {str(e["fp"]) for e in entries if e and e.get("fp")}
-    already = live_finding_fps(roots, wanted, fetch_threads)
+    already = live_finding_fps(roots, wanted, fetch_threads or (lambda: []))
     posted = failed = 0
     created_ids: dict[str, int] = {}
     for comment, entry in zip(comments, entries):
