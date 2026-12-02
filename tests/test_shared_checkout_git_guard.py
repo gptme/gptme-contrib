@@ -330,6 +330,12 @@ def test_git_init_of_a_new_dir_from_a_real_repo_is_fresh(tmp_path, monkeypatch):
         guard.detect(f"mkdir {new} && cd {new} && git init && git add .", repo) is None
     )
     assert guard.detect(f"git init {new} && git -C {new} add -A", repo) is None
+    # A nested repo created by this same command, inside the outer one.
+    nested = repo / "nested"
+    assert (
+        guard.detect(f"mkdir {nested} && cd {nested} && git init && git add -A", repo)
+        is None
+    )
 
 
 def test_commit_dash_n_is_no_verify_not_dry_run():
