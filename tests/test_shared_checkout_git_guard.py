@@ -310,12 +310,18 @@ def test_git_init_of_a_new_dir_from_a_real_repo_is_fresh(tmp_path, monkeypatch):
     assert guard.detect(f"git init {new} && git -C {new} add -A", repo) is None
 
 
+def test_commit_dash_n_is_no_verify_not_dry_run():
+    assert detect("git commit -n -a -m x", cwd=OTHER, broad_staging=True) is not None
+
+
 def test_deny_message_does_not_advertise_the_opt_out():
     reason = detect("git add -A", cwd=OTHER, broad_staging=True)
     assert reason is not None and "allowBroadStaging" not in reason
 
 
-@pytest.mark.parametrize("command", ["git add -n .", "git add --dry-run -A"])
+@pytest.mark.parametrize(
+    "command", ["git add -n .", "git add --dry-run -A", "git commit --dry-run -a"]
+)
 def test_dry_run_add_is_allowed(command):
     assert detect(command, cwd=OTHER, broad_staging=True) is None
 

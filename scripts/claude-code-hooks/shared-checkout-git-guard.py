@@ -729,7 +729,8 @@ def _classify(
             ),
             short_attached_value="Su",
         )
-        if "--all" in longs or "a" in shorts:
+        # `commit -n` is --no-verify, so only the long form is a dry run.
+        if ("--all" in longs or "a" in shorts) and "--dry-run" not in longs:
             return _BROAD_STAGING_COMMIT, False
         return None, False
     if sub in ("pull", "rebase", "merge"):
