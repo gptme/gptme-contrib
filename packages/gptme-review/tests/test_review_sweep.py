@@ -1543,21 +1543,36 @@ def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts(
         core.ReviewTargetState(**green, never_attempted=True)
     )
     assert first.cli_args() == ["--passes", "1", "--min-agreement", "1"]
+    # A fan-out single pass runs one job per aspect, so the engine records three
+    # requested and answered jobs, not one. Derive the record from
+    # ``consensus_state()`` so this pins the shape ``fanout_llm_review`` actually
+    # writes; a hand-built 1/1 record would pass even if the real marker read as
+    # degraded and bought back the consensus upgrade this PR removes.
+    usage = {
+        "consensus_requested_passes": first.passes,
+        "consensus_passes": 1,
+        "consensus_requested_jobs": 3,
+        "consensus_answered_jobs": 3,
+        "consensus_min_agreement_requested": first.min_agreement,
+        "consensus_min_agreement": 1,
+    }
+    consensus = core.consensus_state(usage)
+    assert consensus is not None
+    assert consensus["jobs_requested"] == consensus["jobs_answered"] == 3
     marker: dict[str, object] = {
         "sha": "abc",
         "score": 5,
         "findings": [],
-        "consensus": {
-            "requested": first.passes,
-            "answered": 1,
-            "jobs_requested": 1,
-            "jobs_answered": 1,
-            "min_agreement": 1,
-            "min_agreement_requested": first.min_agreement,
-        },
+        "consensus": consensus,
     }
     assert sweep.self_merge_eligible_from_marker(marker)
     assert not sweep.needs_consensus_upgrade(marker, "abc")
+
+    # Losing one aspect job makes the same record degraded, so the gate must
+    # refuse it — otherwise the fan-out shape would read as evidence regardless.
+    degraded = core.consensus_state({**usage, "consensus_answered_jobs": 2})
+    assert degraded is not None
+    assert not sweep.self_merge_eligible_from_marker({**marker, "consensus": degraded})
 
     for state in (
         core.ReviewTargetState(**green, findings_nonblocking=True),
