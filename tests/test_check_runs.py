@@ -397,3 +397,29 @@ def test_latest_checks_newer_skipped_keeps_an_intervening_success() -> None:
     for order in (runs, runs[::-1]):
         kept = latest_checks(order)
         assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_is_order_independent_with_a_superseded_cancel() -> None:
+    # A cancellation instant and a start instant are different keys, so a
+    # pairwise comparator can cycle: superseded-cancel A (cancelled 12:00),
+    # FAILURE B (started 12-01, completed 18:00) and SUCCESS C (started 06:00)
+    # made every input order pick a different run. The context is decided per
+    # set: A was superseded (cancelled before B completed), and C started last.
+    from itertools import permutations
+
+    cancelled = {
+        "__typename": "CheckRun",
+        "name": "test",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-02T12:00:00Z",
+    }
+    failure = _check("test", "FAILURE", "2026-12-01T00:00:00Z")
+    failure["completedAt"] = "2026-12-02T18:00:00Z"
+    success = _check("test", "SUCCESS", "2026-12-02T06:00:00Z")
+    success["completedAt"] = "2026-12-02T06:30:00Z"
+    for order in permutations([cancelled, failure, success]):
+        kept = latest_checks(list(order))
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
