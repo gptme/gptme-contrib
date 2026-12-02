@@ -1138,6 +1138,7 @@ def publish_review(
                 file_level_comments,
                 _thread_entry,
                 ReviewError,
+                lambda: _io.fetch_review_threads(repo, number),
             )
             print(f"posted {posted} file-level finding thread(s)")
             if failed:
