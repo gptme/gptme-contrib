@@ -419,3 +419,42 @@ def test_unmerged_path_is_refused(repo, env):
     assert result.returncode != 0
     assert git(repo, "rev-parse", "HEAD") == head
     assert len(git(repo, "ls-files", "-u").splitlines()) == 3
+
+
+def test_grouped_short_option_value_is_not_a_pathspec(repo, env):
+    # -qm msg means -q -m msg; "msg" is the message, not a pathspec.
+    result = safe_commit(repo, env, "--scope-only", "-qm", "grouped", "mine.txt")
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == ["mine.txt"]
+    assert git(repo, "log", "-1", "--format=%s").strip() == "grouped"
+    assert_sibling_untouched(repo)
+
+
+def test_grouped_short_option_with_attached_value(repo, env):
+    result = safe_commit(repo, env, "--scope-only", "-qmattached", "mine.txt")
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == ["mine.txt"]
+    assert git(repo, "log", "-1", "--format=%s").strip() == "attached"
+
+
+def test_abbreviated_long_option_value_is_not_a_pathspec(repo, env):
+    # git accepts --mess as an unambiguous abbreviation of --message.
+    result = safe_commit(repo, env, "--scope-only", "--mess", "abbrev", "mine.txt")
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == ["mine.txt"]
+    assert git(repo, "log", "-1", "--format=%s").strip() == "abbrev"
+
+
+def test_cleanup_value_is_not_a_pathspec(repo, env):
+    result = safe_commit(
+        repo, env, "--scope-only", "--cleanup", "verbatim", "-m", "x", "mine.txt"
+    )
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == ["mine.txt"]
+
+
+def test_template_value_is_not_a_pathspec(repo, env):
+    (repo / "tmpl").write_text("templated\n")
+    result = safe_commit(repo, env, "--scope-only", "-t", "tmpl", "-m", "x", "mine.txt")
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == ["mine.txt"]

@@ -53,6 +53,45 @@ SCOPE_TMP_DIR=""
 PATHSPEC_STDIN_TMP=""
 MATERIALIZED_PATHSPEC_FILE=""
 
+# Long options that consume a value from the next argument (or an attached
+# value after '='). git accepts unambiguous abbreviations of these, so
+# --mess and --auth must be recognised as value-taking too.
+VALUE_LONG_OPTIONS=(
+    message file reedit-message reuse-message fixup squash author date
+    trailer template cleanup
+)
+
+# Prints "next" when $1 (a long option without '=') is a unique abbreviation of
+# a value-taking long option, i.e. the following argument is its value.
+# Prints nothing otherwise (unknown or ambiguous forms fall through).
+long_option_takes_next_arg() {
+    local name="${1#--}" cand matches=()
+    for cand in "${VALUE_LONG_OPTIONS[@]}"; do
+        [[ "$cand" == "$name"* ]] && matches+=("$cand")
+    done
+    if [ "${#matches[@]}" -eq 1 ]; then
+        echo next
+    fi
+}
+
+# True when a grouped short-option argument (-sm, -qm, -am) ends its option
+# run with a value-taking letter and has no attached value, so the next
+# argument is that option's value. Attached values (-smhello) consume nothing.
+short_group_takes_next_arg() {
+    local group="${1#-}" i ch
+    [[ "$1" == --* ]] && return 1
+    for ((i = 0; i < ${#group}; i++)); do
+        ch="${group:i:1}"
+        case "$ch" in
+            m|F|c|C|t)
+                [ $((i + 1)) -lt ${#group} ] && return 1
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
 # Invoked via trap; shellcheck cannot see the indirect call.
 # shellcheck disable=SC2317
 cleanup_pathspec_stdin_tmp() {
@@ -470,13 +509,21 @@ for arg in "$@"; do
         --)
             PARSE_AFTER_DASHDASH=1
             ;;
-        -m|--message|-F|--file|-c|--reedit-message|-C|--reuse-message|--fixup|--squash|--author|--date|--trailer)
+        -m|--message|-F|--file|-c|--reedit-message|-C|--reuse-message|--fixup|--squash|--author|--date|--trailer|-t|--template|--cleanup)
             SKIP_NEXT_ARG=1
             ;;
         -S|--gpg-sign)
             # -S/--gpg-sign has an optional key-id value; use the optional-skip
             # path so we don't miscount the key as a pathspec.
             SKIP_NEXT_OPTIONAL_ARG=1
+            ;;
+        -[!-]*)
+            # Grouped short options: git parses -sm msg as -s -m msg. When the
+            # run ends in a value-taking letter with no attached value, the next
+            # argument is that value, not a pathspec.
+            if short_group_takes_next_arg "$arg"; then
+                SKIP_NEXT_ARG=1
+            fi
             ;;
         --pathspec-from-file)
             # Value is the next arg; defer counting until all flags are known.
@@ -489,6 +536,17 @@ for arg in "$@"; do
             ;;
         --pathspec-from-file=*)
             PATHSPEC_FROM_FILE="${arg#--pathspec-from-file=}"
+            ;;
+        --*=*)
+            # Attached value (--message=x, --cleanup=verbatim, or an
+            # abbreviation thereof); nothing to skip.
+            ;;
+        --*)
+            # Long options may be abbreviated; consume the next argument only
+            # when it is unambiguously a value-taking option.
+            if [ "$(long_option_takes_next_arg "$arg")" = next ]; then
+                SKIP_NEXT_ARG=1
+            fi
             ;;
         -*)
             ;;
