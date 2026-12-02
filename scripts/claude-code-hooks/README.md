@@ -273,8 +273,10 @@ A PreToolUse hook for the Bash tool. In a checkout marked with
 `git config safety.sharedCheckout true` (see `scripts/git/setup-shared-checkout.sh`)
 it denies whole-tree operations (stash writes, `reset --hard`, a `reset`
 without paths, `--autostash`, forced `clean`, `checkout`/`restore` of `.`,
-forced `checkout`/`switch`) and broad staging (`add -A`/`-u`/`.`, `commit -a`).
-In any repo with linked worktrees it denies writes to the shared stash stack
+forced `checkout`/`switch`). In any repo it denies broad staging
+(`add -A`/`-u`/`.`, `commit -a`), except in a repo with no commits yet (the
+initial import) or one that opted out with
+`git config safety.allowBroadStaging true`. In any repo with linked worktrees it denies writes to the shared stash stack
 (`stash list|show|create` and `stash apply <sha>` stay allowed).
 
 The command is tokenized like a shell would: quotes, escapes, `#` comments,
@@ -291,7 +293,7 @@ tool). It guards against common mistakes, not a determined bypass: git hidden
 behind another program (`bash -c`, `xargs`, aliases) is out of scope.
 
 Register it in `~/.claude/settings.json` (user-level, so it covers every repo;
-unmarked repos are unaffected apart from the stash-stack rule):
+unmarked repos are unaffected apart from the broad-staging and stash-stack rules):
 
 ```json
 {

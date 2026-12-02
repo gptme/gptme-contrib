@@ -26,13 +26,20 @@ SHARED = Path("/repo/shared")
 OTHER = Path("/repo/other")
 
 
-def detect(command: str, cwd: Path = SHARED, *, worktrees: bool = False):
+def detect(
+    command: str,
+    cwd: Path = SHARED,
+    *,
+    worktrees: bool = False,
+    broad_staging: bool = False,
+):
     return guard.detect(
         command,
         cwd,
         shared_checkout=lambda p: SHARED in (p, *p.parents),
         stash_stack_shared=lambda p: worktrees,
         autostash=lambda p, sub: False,
+        broad_staging=lambda p: broad_staging,
     )
 
 
@@ -183,6 +190,55 @@ def test_shared_checkout_allows_scoped_operations(command):
 def test_unmarked_repo_is_not_guarded():
     assert detect("git reset --hard", cwd=OTHER) is None
     assert detect("git add -A", cwd=OTHER) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git add -A", "git add .", "git add --all", "git add -u", "git commit -am wip"],
+)
+def test_broad_staging_is_denied_in_any_repo(command):
+    reason = detect(command, cwd=OTHER, broad_staging=True)
+    assert reason is not None and "stages everything" in reason
+    # Whole-tree rules other than staging stay scoped to shared checkouts.
+    assert detect("git reset --hard", cwd=OTHER, broad_staging=True) is None
+    assert detect("git add src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert detect("git commit -m x -- src/a.py", cwd=OTHER, broad_staging=True) is None
+
+
+def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():
+    reason = detect('cd "$X" && git add -A', cwd=OTHER, broad_staging=True)
+    assert reason is not None and "cannot tell" in reason
+    assert detect('cd "$X" && git add -A', cwd=OTHER) is None
+
+
+def test_broad_staging_predicate(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    assert guard.broad_staging_guarded(tmp_path) is False  # not a repo
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    # No commits yet: `git init && git add .` is the initial import.
+    assert guard.broad_staging_guarded(repo) is False
+    assert guard.detect("git add .", repo) is None
+    _git(
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+        cwd=repo,
+    )
+    assert guard.broad_staging_guarded(repo) is True
+    assert guard.broad_staging_guarded(repo / "not-yet-created") is True
+    assert guard.detect("git add -A", repo) is not None
+    _git("config", "safety.allowBroadStaging", "true", cwd=repo)
+    assert guard.broad_staging_guarded(repo) is False
+    assert guard.detect("git add -A", repo) is None
 
 
 def test_git_dash_c_targets_the_named_repo():
