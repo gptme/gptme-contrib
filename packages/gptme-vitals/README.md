@@ -177,10 +177,12 @@ first draft measured 4.46:1 on the tile surface.
 ## Charts
 
 `gptme_vitals.charts` is a stdlib-only chart kit for sub-dashboards (never the
-portal). Every function returns an HTML string: a `<figure class="viz">` with
+portal). Every chart form returns an HTML string: a `<figure class="viz">` with
 the chart, a legend when there are two or more series, hover/focus tooltips
-and a collapsed table view of every value. Missing data is drawn as a gap,
-never a zero.
+and a collapsed table view of every value. `stat_tiles` is the exception: a KPI
+tile row (`<div class="viz viz-tiles">`) whose values are plain text rather than
+a visual encoding, so it has no table. Missing data is drawn as a gap, never a
+zero.
 
 ```python
 from gptme_vitals import charts

@@ -1,9 +1,11 @@
 """Dependency-free SVG/HTML chart kit for agent dashboards.
 
-Every function returns an HTML string: a ``<figure class="viz">`` holding the
+Every chart form returns an HTML string: a ``<figure class="viz">`` holding the
 chart, a legend when there are two or more series, and a collapsed table view
 with every value (tooltips enhance, never gate; the table is also the
-contrast relief for the light-mode hues below 3:1).
+contrast relief for the light-mode hues below 3:1). :func:`stat_tiles` is the
+one exception: it is a KPI tile row (``<div class="viz viz-tiles">``) whose
+values are plain text rather than a visual encoding, so it needs no table.
 
 Include :data:`CHART_CSS` (or :func:`chart_css` for a dark-only page) once
 in the page's ``<style>`` and
@@ -862,7 +864,18 @@ def meter_list(
             f'<div class="track" data-tip="{tip}" tabindex="0">{fill}</div><div class="fig">{fig}</div>'
         )
     body = f'<div class="viz-meters">{"".join(cells)}</div>'
-    return _figure(title, body, note=note)
+    table = _table(
+        ["", "Ratio", "Value"],
+        [
+            [
+                r.get("name", ""),
+                fmt_num(r.get("ratio")) if r.get("ratio") is not None else "—",
+                r.get("figure", ""),
+            ]
+            for r in rows
+        ],
+    )
+    return _figure(title, body, note=note, table=table)
 
 
 def heatmap(

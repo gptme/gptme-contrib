@@ -62,6 +62,7 @@ def test_stat_tiles_and_meters_render() -> None:
         ],
     )
     assert "var(--viz-crit)" in meters and "97%" in meters
+    assert "Table view" in meters
 
 
 def test_labels_are_escaped_everywhere() -> None:
