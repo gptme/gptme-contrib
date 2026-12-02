@@ -317,13 +317,13 @@ def test_submodule_addition_and_deletion_are_pointer_only(adding):
 
 
 def test_generated_files_are_elided_unless_the_diff_is_only_them():
-    mixed = _CODE_DIFF + _LOCK_DIFF
+    mixed = _CODE_DIFF + _LOCK_DIFF.replace("uv.lock", "a.min.js")
     touched, reviewable, _, elided = writer.extract_touched_files_and_reviewable_diff(
         mixed
     )
     assert touched == {"src/a.py"}
-    assert "uv.lock" not in reviewable
-    assert [e["path"] for e in elided] == ["uv.lock"]
+    assert "a.min.js" not in reviewable
+    assert [e["path"] for e in elided] == ["a.min.js"]
     # lockfile-only stays whole so a 5/5 cannot launder an unexamined change
     touched, reviewable, _, elided = writer.extract_touched_files_and_reviewable_diff(
         _LOCK_DIFF
@@ -356,7 +356,7 @@ def test_diff_paths_decode_real_git_quoting(tmp_path, path, delete):
         source.unlink()
     else:
         source.write_text("after\n")
-    lock = tmp_path / "déps" / "uv.lock"
+    lock = tmp_path / "déps" / "x.min.js"
     lock.parent.mkdir()
     lock.write_text("generated\n")
     git("add", "-A")
@@ -365,7 +365,7 @@ def test_diff_paths_decode_real_git_quoting(tmp_path, path, delete):
         writer.extract_touched_files_and_reviewable_diff(diff)
     )
     assert touched == {path}
-    assert [e["path"] for e in elided] == ["déps/uv.lock"]
+    assert [e["path"] for e in elided] == ["déps/x.min.js"]
     assert size == len(reviewable.encode())
     finding = {"file": path, "body": "in scope"}
     assert writer.drop_out_of_scope_findings([finding], touched) == ([finding], [])

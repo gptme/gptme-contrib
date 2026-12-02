@@ -79,6 +79,7 @@ if _AGENT_UTILS_SRC.is_dir() and str(_AGENT_UTILS_SRC) not in sys.path:
 from gptme_agent_utils.jsonl import iter_jsonl  # noqa: E402
 from gptme_block_registry import BlockRegistry  # noqa: E402
 
+from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
 
 FindingRow = Mapping[str, object]
@@ -1662,7 +1663,11 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
 
 
 def rank_changed_paths_by_hunks(diff: str) -> list[str]:
-    """Changed post-image paths ordered by diff-hunk count, then diff order."""
+    """Changed post-image paths ordered by diff-hunk count, then diff order.
+
+    Lockfiles go last: a condensed one has many small hunks, and its full
+    content is the least useful thing to spend preload budget on.
+    """
     order: list[str] = []
     counts: dict[str, int] = {}
     path: str | None = None
@@ -1680,7 +1685,9 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
         elif path is not None and _HUNK_RE.match(raw):
             counts[path] += 1
     position = {path: index for index, path in enumerate(order)}
-    return sorted(order, key=lambda item: (-counts[item], position[item]))
+    return sorted(
+        order, key=lambda item: (is_lockfile(item), -counts[item], position[item])
+    )
 
 
 def changed_paths(diff: str) -> list[str]:
