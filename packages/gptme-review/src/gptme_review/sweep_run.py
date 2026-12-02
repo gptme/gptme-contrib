@@ -21,7 +21,8 @@ alerts, reactions on success and self-merge.
         python -m gptme_review.sweep_run --repos ErikBjare/alice --authors any --post
 
 Without ``--post`` the sweep is a dry run: each review runs with ``--dry-run``
-and nothing is published.
+and nothing is published. ``--failure-state`` is read so the preview quarantines
+and backs off exactly as a real sweep would, but it is never written.
 """
 
 from __future__ import annotations
@@ -359,7 +360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Publish the reviews. Without it the sweep is a dry run: every "
         "reviewer gets --dry-run and nothing is posted; --failure-state is "
-        "neither read nor written",
+        "read for quarantine/backoff but never written",
     )
     args = parser.parse_args(argv)
     login = os.environ.get(LOGIN_ENV, "").strip()
@@ -393,17 +394,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if not args.post:
         print("dry run: nothing is posted; pass --post to publish", file=sys.stderr)
-    # A dry run neither strikes nor clears heads: its outcomes are not real reviews.
-    failure_path = args.failure_state if args.post else None
-    state = _load_state(failure_path)
+    # A dry run reads the failure state so its selection, quarantine and summary
+    # match a real sweep, but never writes it: its outcomes are not real reviews.
+    state = _load_state(args.failure_state)
     try:
         report = run_sweep(config, GhCliHost(), failure_state=state)
     finally:
         # Strikes and clears recorded before an unexpected runner exception must
         # still be persisted, or the next sweep re-reviews heads that should be
         # quarantined or backed off.
-        if failure_path is not None and state is not None:
-            _save_state(failure_path, state)
+        if args.post and args.failure_state is not None and state is not None:
+            _save_state(args.failure_state, state)
     if report.listing_failures:
         print(f"LISTING FAILED: {', '.join(report.listing_failures)}", file=sys.stderr)
     for failure in report.failures:

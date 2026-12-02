@@ -364,11 +364,14 @@ def _capture_config(monkeypatch):
 def test_cli_is_a_dry_run_without_post(tmp_path, monkeypatch, capsys):
     seen = _capture_config(monkeypatch)
     path = tmp_path / "state.json"
-    path.write_text('{"o/r#1": {"count": 1}}')
+    original = '{"o/r#1": {"count": 1}}'
+    path.write_text(original)
     assert sweep_run.main(["--repos", "o/r", "--failure-state", str(path)]) == 0
     assert seen["config"].reviewer_args == ("--dry-run",)
-    assert seen["state"] is None
-    assert path.read_text() == '{"o/r#1": {"count": 1}}'
+    # The state is read so quarantine/backoff match a real sweep...
+    assert seen["state"] == {"o/r#1": {"count": 1}}
+    # ...but a dry run never writes it.
+    assert path.read_text() == original
     assert "dry run" in capsys.readouterr().err
 
 
