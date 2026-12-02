@@ -105,6 +105,48 @@ def test_gptme_owner_carries_its_per_run_logs_home(tmp_path):
     assert (found.resume_id, found.logs_home) == (conv.name, str(conv.parent))
 
 
+def test_codex_owner_resumes_by_rollout_thread_id(tmp_path):
+    traj = tmp_path / f"rollout-2026-12-02T07-50-34-{OTHER}.jsonl"
+    traj.write_text("{}\n")
+    rec = record(tmp_path, harness="codex", trajectory_path=str(traj))
+    found = owner_from_records(SID, REF, [rec])
+    assert found is not None
+    # The thread id, not the run id from the trailer and not the filename stem.
+    assert (found.resume_id, found.logs_home) == (OTHER, None)
+    decision = _route([rec])
+    assert (decision.route, decision.reason) == ("resume", "cache-warm")
+
+
+@pytest.mark.parametrize(
+    "stem", [SID, "rollout-2026-12-02T07-50-34", f"{OTHER}-rollout", f"x-{OTHER}"]
+)
+def test_unrecognized_codex_trajectory_name_means_no_resume_handle(tmp_path, stem):
+    traj = tmp_path / f"{stem}.jsonl"
+    traj.write_text("{}\n")
+    rec = record(tmp_path, harness="codex", trajectory_path=str(traj))
+    assert _route([rec]).reason == "resume-state-missing"
+
+
+@pytest.mark.parametrize("end_time", [None, "", "not-a-time"])
+def test_record_creation_time_is_not_the_end_time(tmp_path, end_time):
+    # Created two minutes ago: warm if creation time were mistaken for the end.
+    rec = record(tmp_path, end_time=end_time)
+    found = owner_from_records(SID, REF, [rec])
+    assert found is not None and found.ended_at is None
+    decision = _route([rec])
+    assert (decision.route, decision.reason) == ("fresh", "owner-end-time-unknown")
+
+
+def test_creation_time_still_orders_records_without_an_end_time(tmp_path):
+    ended = record(tmp_path, end_time="2026-12-02T07:56:00+00:00", model="old")
+    unended = record(tmp_path, end_time=None, model="new")
+    for rows in ([ended, unended], [unended, ended]):
+        found = owner_from_records(SID, REF, rows)
+        assert found is not None
+        # The newer row wins, and does not borrow the older row's end time.
+        assert (found.model, found.ended_at) == ("new", None)
+
+
 def test_newest_record_wins_and_unrelated_rows_are_ignored(tmp_path):
     old = record(tmp_path, end_time="2026-12-01T00:00:00+00:00", model="old")
     new = record(tmp_path, model="new")

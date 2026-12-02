@@ -46,6 +46,12 @@ _TRAILER_RE = re.compile(
 _UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
 )
+# A Codex rollout is named after its start time and native thread id; only the
+# id is what ``codex exec resume`` takes.
+_CODEX_ROLLOUT_RE = re.compile(
+    rf"rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-({_UUID_RE.pattern})",
+    re.IGNORECASE,
+)
 _SESSION_ENV = (
     "AGENT_SESSION_ID",
     "CC_SESSION_ID",
@@ -152,6 +158,9 @@ def _resume_handle(
         return path.stem, None
     if harness == "gptme":
         return path.parent.name, str(path.parent.parent)
+    if harness == "codex":
+        match = _CODEX_ROLLOUT_RE.fullmatch(path.stem)
+        return (match[1] if match else None), None
     return None, None
 
 
@@ -163,9 +172,13 @@ def owner_from_records(
     Takes ``gptme_sessions`` ``SessionRecord`` objects. The id is matched against
     ``session_id`` and ``cc_session_uuid``; PM runs write a second, short-id row
     per session that must not be matched by anything looser.
+
+    A record without an end time is ordered by its creation time, but that time
+    is never reported as ``ended_at``: it says nothing about when the session,
+    and with it the prompt cache, was last active.
     """
     best: Any = None
-    best_ended: datetime | None = None
+    best_order: datetime | None = None
     for record in records:
         ids = {
             str(getattr(record, name, None) or "").lower()
@@ -173,20 +186,21 @@ def owner_from_records(
         }
         if session_id not in ids:
             continue
-        ended = _parse_ts(record.end_time) or _parse_ts(record.timestamp)
+        order = _parse_ts(record.end_time) or _parse_ts(record.timestamp)
         if best is None or (
-            ended is not None and (best_ended is None or ended >= best_ended)
+            order is not None and (best_order is None or order >= best_order)
         ):
-            best, best_ended = record, ended
+            best, best_order = record, order
     if best is None:
         return None
+    ended = _parse_ts(best.end_time)
     cause = best.dispatch_cause if isinstance(best.dispatch_cause, dict) else {}
     resume_id, logs_home = _resume_handle(best.harness, best.trajectory_path)
     return Owner(
         session_id=session_id,
         harness=best.harness,
         model=best.model,
-        ended_at=best_ended.isoformat() if best_ended else None,
+        ended_at=ended.isoformat() if ended else None,
         context_peak_tokens=best.context_peak_tokens,
         summarized=bool(best.summarizer_fired),
         bound_to_pr=str(cause.get("pr") or "").lower() == ref.lower(),
