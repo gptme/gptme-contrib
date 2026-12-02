@@ -137,7 +137,7 @@ from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Iterator, Sequence, cast
+from typing import TYPE_CHECKING, Any, Collection, Iterator, Sequence, cast
 
 _REVIEW_PKG_SRC = (
     Path(__file__).resolve().parents[2] / "packages" / "gptme-review" / "src"
@@ -168,10 +168,14 @@ if TYPE_CHECKING:
     from gptme_review import merge_policy  # noqa: F401
     from gptme_review.check_runs import latest_checks  # noqa: F401
     from gptme_review.policy import blocking_shortfall  # noqa: F401
+    from gptme_review.release_notes_exemption import verbatim_release_notes
 else:
     blocking_shortfall = _load_review_module("policy").blocking_shortfall
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
+    verbatim_release_notes = _load_review_module(
+        "release_notes_exemption"
+    ).verbatim_release_notes
 
 MAX_GRAPHQL_PAGE_SIZE = 100
 DEFAULT_MIN_GREPTILE_SCORE = 5
@@ -3050,7 +3054,10 @@ def _gptme_core_added_lines(patch: str | None) -> list[str]:
 
 
 def gptme_core_route_to_erik_reasons(
-    title: str, body: str, file_shapes: list[dict[str, Any]]
+    title: str,
+    body: str,
+    file_shapes: list[dict[str, Any]],
+    verbatim_pages: Collection[str] = (),
 ) -> list[str]:
     """Diff-shape checks that route a gptme/gptme PR to Erik.
 
@@ -3094,7 +3101,11 @@ def gptme_core_route_to_erik_reasons(
             and _GPTME_CORE_NEW_MODULE_RE.match(path)
         ):
             new_modules.add(path)
-        if status == "added" and path.startswith("docs/"):
+        if (
+            status == "added"
+            and path.startswith("docs/")
+            and path not in verbatim_pages
+        ):
             new_docs_pages.add(path)
 
     if new_click_surface or new_cli_files:
@@ -5105,8 +5116,18 @@ def evaluate_pr(
                     + "; the CLI-flag and config-key detectors cannot inspect it"
                 )
             else:
+                verbatim = verbatim_release_notes(
+                    repo,
+                    result.head_sha,
+                    file_shapes,
+                    read_text=run_gh_checked,
+                    read_bytes=run_gh_bytes,
+                )
+                if verbatim:
+                    pages = ", ".join(sorted(verbatim))
+                    result.warnings.append(f"Release notes identical to tag: {pages}")
                 shape_reasons = gptme_core_route_to_erik_reasons(
-                    title, cast("str", pr.get("body") or ""), file_shapes
+                    title, cast("str", pr.get("body") or ""), file_shapes, verbatim
                 )
                 if shape_reasons:
                     result.category = None
