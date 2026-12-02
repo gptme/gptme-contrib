@@ -79,6 +79,7 @@ if _AGENT_UTILS_SRC.is_dir() and str(_AGENT_UTILS_SRC) not in sys.path:
 from gptme_agent_utils.jsonl import iter_jsonl  # noqa: E402
 from gptme_block_registry import BlockRegistry  # noqa: E402
 
+from gptme_review.lockfile_diff import is_lockfile  # noqa: E402
 from gptme_review.policy import blocking_shortfall  # noqa: E402
 
 FindingRow = Mapping[str, object]
@@ -1662,7 +1663,14 @@ def _changed_lines(diff: str, *, old_side: bool) -> dict[str, set[int]]:
 
 
 def rank_changed_paths_by_hunks(diff: str) -> list[str]:
-    """Changed post-image paths ordered by diff-hunk count, then diff order."""
+    """Changed post-image paths ordered by diff-hunk count, then diff order.
+
+    Lockfiles are left out unless nothing else changed: the diff already shows
+    the lines that matter, and the raw file would fill the preload budget.
+    """
+    # shard imports core, so reuse its Git path decoder after module loading.
+    from .shard import _unquote_path
+
     order: list[str] = []
     counts: dict[str, int] = {}
     path: str | None = None
@@ -1670,7 +1678,7 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith("+++ "):
-            target = raw[4:].strip().split("\t", 1)[0]
+            target = _unquote_path(raw[4:].strip().split("\t", 1)[0])
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
@@ -1680,7 +1688,8 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
         elif path is not None and _HUNK_RE.match(raw):
             counts[path] += 1
     position = {path: index for index, path in enumerate(order)}
-    return sorted(order, key=lambda item: (-counts[item], position[item]))
+    ranked = sorted(order, key=lambda item: (-counts[item], position[item]))
+    return [item for item in ranked if not is_lockfile(item)] or ranked
 
 
 def changed_paths(diff: str) -> list[str]:

@@ -99,6 +99,11 @@ from gptme_review.finding_anchors import (
 from gptme_review.finding_anchors import (
     review_id_from_create_response as _review_id_from_create_response,
 )
+from gptme_review.lockfile_diff import (
+    LOCKFILE_PATTERNS,
+    condense_lockfile_section,
+    is_lockfile,
+)
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -2626,18 +2631,7 @@ def is_submodule_only_diff(diff: str) -> bool:
 #: alike but could never express `*.min.css`, and a substring rule on paths is
 #: the kind that quietly grows false positives.
 GENERATED_FILE_PATTERNS: tuple[str, ...] = (
-    "uv.lock",
-    "poetry.lock",
-    "Pipfile.lock",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "Cargo.lock",
-    "composer.lock",
-    "Gemfile.lock",
-    "go.sum",
-    "flake.lock",
+    *LOCKFILE_PATTERNS,
     "*.min.js",
     "*.min.css",
 )
@@ -2659,11 +2653,14 @@ def extract_touched_files_and_reviewable_diff(
 
     Returns:
         - set of reviewable file paths touched by the PR (generated files are
-          omitted unless the diff contains nothing else and is kept whole)
-        - diff text with generated file changes removed
+          omitted unless the diff contains nothing else and is kept whole, or
+          a lockfile has lines worth reviewing)
+        - diff text with generated file changes removed, and lockfile changes
+          reduced by :func:`condense_lockfile_section`
         - size in bytes of the reviewable diff
         - one record per excluded file: ``path``, ``added``, ``removed``,
-          ``bytes`` — the input to :func:`elision_note`, which is what puts the
+          ``bytes``, plus ``condensed`` when part of it is still shown — the
+          input to :func:`elision_note`, which is what puts the
           exclusion in front of a human. Excluding a file from review without
           saying so makes the review claim coverage it does not have, which is
           worse than the size-gate bug this exclusion exists to fix.
@@ -2681,23 +2678,36 @@ def extract_touched_files_and_reviewable_diff(
     sections = split_file_sections(diff)
     reviewable_lines: list[str] = []
     excluded: dict[str, list[str]] = {}
+    only_generated = True
     for section in sections:
         lines = section.text.splitlines(keepends=True)
         path = section.path
         if path is None:
             # Keep malformed preambles reviewable rather than guessing a path
             # and risking a fail-open exclusion.
+            only_generated = False
             reviewable_lines.extend(lines)
             continue
         if _is_generated_file(path):
-            excluded.setdefault(path, []).extend(lines)
+            shown = condense_lockfile_section(lines) if is_lockfile(path) else []
+            if shown:
+                touched.add(path)
+                reviewable_lines.extend(shown)
+            if len(shown) < len(lines):
+                excluded.setdefault(path, []).extend(lines)
         else:
+            only_generated = False
             touched.add(path)
             reviewable_lines.extend(lines)
 
     # Nothing reviewable would survive: keep the diff whole. See docstring.
-    if excluded and not reviewable_lines:
-        return set(excluded), diff, len(diff.encode("utf-8", errors="replace")), []
+    if only_generated and (touched or excluded):
+        return (
+            touched | set(excluded),
+            diff,
+            len(diff.encode("utf-8", errors="replace")),
+            [],
+        )
 
     reviewable_diff = "".join(reviewable_lines)
     reviewable_bytes = len(reviewable_diff.encode("utf-8", errors="replace"))
@@ -2707,6 +2717,7 @@ def extract_touched_files_and_reviewable_diff(
             "path": path,
             "bytes": len("".join(lines).encode("utf-8", errors="replace")),
             **_count_changed_lines(lines),
+            **({"condensed": True} if path in touched else {}),
         }
         for path, lines in excluded.items()
     ]
@@ -2754,17 +2765,38 @@ def elision_prompt_note(elided_files: list[dict] | None) -> str:
     """
     if not elided_files:
         return ""
-    paths = [str(rec.get("path", "")) for rec in elided_files]
-    named = [p for p in paths if _PROMPT_SAFE_PATH.fullmatch(p)][:20]
-    listed = [f"- {p}" for p in named]
-    if len(paths) > len(named):
-        listed.append(f"- {len(paths) - len(named)} more not listed here")
+
+    def listing(records: list[dict]) -> str:
+        paths = [str(rec.get("path", "")) for rec in records]
+        named = [p for p in paths if _PROMPT_SAFE_PATH.fullmatch(p)][:20]
+        listed = [f"- {p}" for p in named]
+        if len(paths) > len(named):
+            listed.append(f"- {len(paths) - len(named)} more not listed here")
+        return "\n".join(listed)
+
+    partial = [rec for rec in elided_files if rec.get("condensed")]
+    omitted = [rec for rec in elided_files if not rec.get("condensed")]
+    notes = []
+    if partial:
+        notes.append(
+            "## Lockfiles shown in part\n\n"
+            "Hash lines and repeated artifact lines were removed from these "
+            "lockfiles in the diff. Do not report them as missing. Review what is "
+            "left: a source, registry, URL or package that the pull request does "
+            "not explain is a finding.\n\n" + listing(partial)
+        )
+    if omitted:
+        notes.append(_omitted_files_note(listing(omitted)))
+    return "\n\n".join(notes)
+
+
+def _omitted_files_note(listed: str) -> str:
     return (
         "## Changed files not shown in the diff\n\n"
         "This pull request also changes the generated files below. Their sections "
         "were removed from the diff to save space. Do not report them as missing, "
         "unchanged or out of date because the diff does not show them; you have no "
-        "evidence about their content.\n\n" + "\n".join(listed)
+        "evidence about their content.\n\n" + listed
     )
 
 
@@ -2781,22 +2813,35 @@ def elision_note(elided_files: list[dict] | None) -> str:
     """
     if not elided_files:
         return ""
-    parts = [
-        (
+
+    def describe(records: list[dict]) -> str:
+        return ", ".join(
             f"``{rec.get('path', '?')}`` "
             f"(+{rec.get('added', 0)}/-{rec.get('removed', 0)} lines, "
             f"{int(rec.get('bytes', 0)) // 1024}KB)"
+            for rec in records
         )
-        for rec in elided_files
-    ]
-    n = len(parts)
-    return (
-        f"> ⚠️ **{n} generated file{'' if n == 1 else 's'} excluded and NOT "
-        f"reviewed:** {', '.join(parts)}. Machine-generated output is removed "
-        "from the diff before review — from what the model sees and from the "
-        f"size gate alike — so nothing below says anything about "
-        f"{'it' if n == 1 else 'them'}."
-    )
+
+    partial = [rec for rec in elided_files if rec.get("condensed")]
+    omitted = [rec for rec in elided_files if not rec.get("condensed")]
+    notes = []
+    if omitted:
+        n = len(omitted)
+        notes.append(
+            f"> ⚠️ **{n} generated file{'' if n == 1 else 's'} excluded and NOT "
+            f"reviewed:** {describe(omitted)}. Machine-generated output is removed "
+            "from the diff before review — from what the model sees and from the "
+            f"size gate alike — so nothing below says anything about "
+            f"{'it' if n == 1 else 'them'}."
+        )
+    if partial:
+        n = len(partial)
+        notes.append(
+            f"> ⚠️ **{n} lockfile{'' if n == 1 else 's'} reviewed in part** "
+            f"(whole-file sizes): {describe(partial)}. Hash lines and repeated artifact lines were "
+            "removed before review and are NOT reviewed."
+        )
+    return "\n>\n".join(notes)
 
 
 #: Why a finding was dropped by POLICY, and how to say so. Keyed by the

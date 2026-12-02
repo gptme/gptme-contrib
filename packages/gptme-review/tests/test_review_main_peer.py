@@ -633,7 +633,7 @@ def test_e2e_failed_file_level_post_keeps_the_finding_in_summary_and_marker(
 
 def test_reviewer_is_told_which_changed_files_the_diff_omits():
     """The posted review always said so; the model did not (ErikBjare/bob#1723)."""
-    lock = "diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n"
+    lock = "diff --git a/x.min.js b/x.min.js\n--- a/x.min.js\n+++ b/x.min.js\n"
     lock += "@@ -1 +1 @@\n-old\n+new\n"
     io = _peer_io([])
 
@@ -656,8 +656,8 @@ def test_reviewer_is_told_which_changed_files_the_diff_omits():
     )
     io.llm_review_call = llm_review_call
     writer.bind_io(io).review_main(["alice/repo", "7", "--engine", "llm", "--dry-run"])
-    assert "uv.lock" not in seen["diff"]
-    assert "- uv.lock" in seen["note"]
+    assert "x.min.js" not in seen["diff"]
+    assert "- x.min.js" in seen["note"]
 
 
 def _moved_head_gh_json(io):
