@@ -6,10 +6,12 @@ pointed at another index lives here and nowhere else. So this drops only lines
 it can prove are noise and keeps everything else verbatim. An unknown shape is
 kept, never dropped (gptme/gptme-contrib#2724).
 
-A section still over :data:`MAX_SECTION_CHARS` after that is reduced to package
-origins, so a regenerated lockfile cannot push the code next to it over the size
-gate (gptme/gptme-contrib#1416). Origins have no cap: too many of them leaves
-the pull request unreviewable rather than unreviewed.
+There is no second, lossier pass for a big section. An origin-only fallback
+above a size cap hid a package swap on the default registry, a ``rev`` change and
+a ``resolved_reference`` change behind one benign git line. A regenerated
+lockfile that is still too big after the noise is gone makes the pull request
+too large to review (the size gate says so and the merge gate holds) rather than
+reviewed in part by a filter an author can steer.
 """
 
 from __future__ import annotations
@@ -34,7 +36,6 @@ LOCKFILE_PATTERNS: tuple[str, ...] = (
     "flake.lock",
 )
 
-MAX_SECTION_CHARS = 60_000
 #: Unchanged lines kept on each side of a shown change.
 _CONTEXT_LINES = 3
 
@@ -57,21 +58,6 @@ _ARTIFACT = re.compile(
     r'[0-9a-f/]+/|file = ")([A-Za-z0-9_.+!-]+?)(\.whl|\.tar\.gz|\.zip)" ?\},?\s*'
 )
 
-#: A line that can say where a package comes from...
-_ORIGIN = re.compile(
-    r"://|@|\b(?:source|registry|git|url|path|file|link|editable|virtual|directory"
-    r"|resolved|remote|owner|repo|index)\b",
-    re.IGNORECASE,
-)
-#: ...unless the whole line names the ecosystem's default index.
-_DEFAULT_ORIGIN = re.compile(
-    r"\s*(?:"
-    r'source = \{ registry = "https://pypi\.org/simple" \}'
-    r'|source = "registry\+https://github\.com/rust-lang/crates\.io-index"'
-    r'|"resolved": "https://registry\.npmjs\.org/[A-Za-z0-9@%._/+-]+\.tgz",?'
-    r")\s*"
-)
-
 
 def is_lockfile(path: str) -> bool:
     name = path.rsplit("/", 1)[-1]
@@ -88,7 +74,7 @@ def _artifact_release(entry: str) -> tuple[str, str] | None:
     return project.lower().replace("_", "-"), rest.split("-", 1)[0]
 
 
-def _noise_in_run(run: Sequence[str], origins_only: bool) -> set[int]:
+def _noise_in_run(run: Sequence[str]) -> set[int]:
     """Indexes of droppable lines in one block of consecutive ``+``/``-`` lines."""
     noise: set[int] = set()
     entries = {i: _HASH_FIELD.sub("", ln[1:]) for i, ln in enumerate(run)}
@@ -111,14 +97,10 @@ def _noise_in_run(run: Sequence[str], origins_only: bool) -> set[int]:
             if (sign, release) in seen:
                 noise.add(i)
             seen.add((sign, release))
-        if origins_only and (
-            not _ORIGIN.search(entry) or _DEFAULT_ORIGIN.fullmatch(entry)
-        ):
-            noise.add(i)
     return noise
 
 
-def _condense_hunk(header: str, body: Sequence[str], origins_only: bool) -> list[str]:
+def _condense_hunk(header: str, body: Sequence[str]) -> list[str]:
     m = _HUNK_RE.match(header.rstrip("\r\n"))
     if not m:
         return [header, *body]
@@ -130,7 +112,7 @@ def _condense_hunk(header: str, body: Sequence[str], origins_only: bool) -> list
             j += 1
         if j > i:
             run = [ln.rstrip("\r\n") for ln in body[i:j]]
-            drop |= {i + k for k in _noise_in_run(run, origins_only)}
+            drop |= {i + k for k in _noise_in_run(run)}
         i = max(j, i + 1)
     shown = [k for k, ln in enumerate(body) if ln[:1] in ("+", "-") and k not in drop]
     near = {k + d for k in shown for d in range(-_CONTEXT_LINES, _CONTEXT_LINES + 1)}
@@ -173,10 +155,7 @@ def condense_lockfile_section(lines: Sequence[str]) -> list[str]:
     starts = [i for i, ln in enumerate(lines) if ln.startswith("@@ ")]
     if not starts:
         return list(lines)
-    for origins_only in (False, True):
-        kept: list[str] = []
-        for start, end in zip(starts, [*starts[1:], len(lines)], strict=True):
-            kept += _condense_hunk(lines[start], lines[start + 1 : end], origins_only)
-        if sum(map(len, kept)) <= MAX_SECTION_CHARS:
-            break
+    kept: list[str] = []
+    for start, end in zip(starts, [*starts[1:], len(lines)], strict=True):
+        kept += _condense_hunk(lines[start], lines[start + 1 : end])
     return [*lines[: starts[0]], *kept] if kept else []

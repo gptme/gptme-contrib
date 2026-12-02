@@ -233,34 +233,69 @@ def big_lock(version, *, extra=""):
     return body + extra + "".join(package(n, version) for n in names[2000:])
 
 
-def test_big_lockfile_does_not_crowd_out_the_code(tmp_path):
-    """gptme/gptme-contrib#1416: 98% lockfile must not make the PR unreviewable."""
+def test_big_lockfile_is_reviewed_whole_not_in_part(tmp_path):
+    """No size cap turns a big lockfile into an origins-only (hole-prone) view.
+
+    gptme/gptme-contrib#1416 is answered by the size gate (``diff_too_large``,
+    sharding), not by a lossier filter.
+    """
     diff = lock_diff(tmp_path, big_lock("1"), big_lock("2"))
     assert len(diff) > 300_000
-    _, reviewable, size, elided = shown(diff)
-    assert reviewable == CODE
-    assert [e["path"] for e in elided] == ["uv.lock"]
+    _, reviewable, _, _ = shown(diff)
+    assert reviewable.startswith(CODE)
+    assert reviewable.count('+version = "2"') == 4000
+
+
+def filler(version):
+    # >60k chars of ordinary version bumps (the old origins-only cap).
+    return big_lock(version, extra="").replace("pkg", "pkgfiller")
+
+
+# A benign git origin line the old fallback kept, so the section looked
+# "reviewed" while the lines below it were dropped.
+BENIGN = 'source = { git = "https://github.com/ok/ok.git?rev=a#b" }'
+
+
+def test_default_registry_name_swap_survives_a_big_npm_lockfile(tmp_path):
+    def lock(pkg, version):
+        entry = (
+            f'    "node_modules/lodash": {{\n      "version": "4.17.21",\n'
+            f'      "resolved": "https://registry.npmjs.org/{pkg}/-/{pkg}-4.17.21.tgz",\n'
+            f'      "integrity": "sha512-{"a" * 86}=="\n    }},\n'
+        )
+        return filler(version) + entry + BENIGN + "\n"
+
+    swapped = lock("lodash-evil", "2")
+    diff = lock_diff(tmp_path, lock("lodash", "1"), swapped, name="package-lock.json")
+    assert len(diff) > 60_000
+    _, reviewable, _, _ = shown(diff)
+    assert '+      "resolved": "https://registry.npmjs.org/lodash-evil/' in reviewable
 
 
 @pytest.mark.parametrize(
-    "source",
+    ("name", "before", "after"),
     [
-        'source = { git = "https://evil.example/x.git?rev=1#0" }',
-        'source = { registry = "https://evil.example/simple" }',
-        'source = { registry = "https://pypi.org/simple@evil" }',
-        'source = { path = "../x" }',
-        'resolved = "git+ssh://git@evil.example/x.git"',
+        ("flake.lock", '"rev": "0123456789abcdef"', '"rev": "fedcba9876543210"'),
+        (
+            "poetry.lock",
+            'resolved_reference = "0123456789abcdef"',
+            'resolved_reference = "fedcba9876543210"',
+        ),
     ],
 )
-def test_source_swap_shows_in_a_big_lockfile(tmp_path, source):
+def test_rev_and_reference_changes_survive_a_big_lockfile(
+    tmp_path, name, before, after
+):
     diff = lock_diff(
         tmp_path,
-        big_lock("1", extra=package("victim", "1")),
-        big_lock("2", extra=package("victim", "2", source=source)),
+        filler("1") + before + "\n" + BENIGN + "\n",
+        filler("2") + after + "\n" + BENIGN + "\n",
+        name=name,
     )
-    _, reviewable, size, _ = shown(diff)
-    assert f"+{source}" in reviewable
-    assert size < 10_000
+    assert len(diff) > 60_000
+    _, reviewable, _, _ = shown(diff)
+    assert f"+{after}" in reviewable
+    assert f"-{before}" in reviewable
 
 
 def test_c_quoted_lockfile_path_is_not_preloaded_beside_code():

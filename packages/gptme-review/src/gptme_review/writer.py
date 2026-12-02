@@ -2781,8 +2781,7 @@ def elision_prompt_note(elided_files: list[dict] | None) -> str:
         notes.append(
             "## Lockfiles shown in part\n\n"
             "Hash lines and repeated artifact lines were removed from these "
-            "lockfiles in the diff, and from a large one everything but package "
-            "origins. Do not report them as missing. Review what is "
+            "lockfiles in the diff. Do not report them as missing. Review what is "
             "left: a source, registry, URL or package that the pull request does "
             "not explain is a finding.\n\n" + listing(partial)
         )
@@ -2839,9 +2838,8 @@ def elision_note(elided_files: list[dict] | None) -> str:
         n = len(partial)
         notes.append(
             f"> ⚠️ **{n} lockfile{'' if n == 1 else 's'} reviewed in part** "
-            f"(whole-file sizes): {describe(partial)}. Hash lines and repeated artifact lines (in a "
-            "large lockfile, everything but package origins) were removed before "
-            "review and are NOT reviewed."
+            f"(whole-file sizes): {describe(partial)}. Hash lines and repeated artifact lines were "
+            "removed before review and are NOT reviewed."
         )
     return "\n>\n".join(notes)
 
