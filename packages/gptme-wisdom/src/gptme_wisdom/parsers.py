@@ -79,6 +79,55 @@ def _chapter_marker(line: str) -> str | None:
     return line
 
 
+def _fence_open(raw_line: str) -> str | None:
+    """Return the fence run if ``raw_line`` can open a fenced code block."""
+    fm = _BOOK_FENCE_RE.match(raw_line)
+    if not fm:
+        return None
+    run, tail = fm.groups()
+    # Backtick info strings cannot themselves contain backticks.
+    if run[0] == "`" and "`" in tail:
+        return None
+    return run
+
+
+def _fence_closes(raw_line: str, run: str) -> bool:
+    """A close uses the opening character, is at least as long as the opening
+    run, and has only spaces/tabs after it. Other runs are literal code."""
+    fm = _BOOK_FENCE_RE.match(raw_line)
+    if not fm:
+        return False
+    close, tail = fm.groups()
+    return close[0] == run[0] and len(close) >= len(run) and not tail.strip(" \t")
+
+
+def _closed_fences(lines: list[str]) -> dict[int, int]:
+    """Map each fence-opening line index to the index of its closing line.
+
+    Unlike CommonMark, an opener with no close before the end of input is not a
+    fence. In plain-text and PDF dumps a lone "~~~~" run is a decorative
+    separator far more often than a code block that runs to the end of the
+    book, and treating it as one would stop all later heading detection; after
+    an "Exercises" heading it would silently drop every later chapter.
+    """
+    # Every close is also a valid opener, so only these lines need scanning.
+    runs = [(i, run) for i, raw in enumerate(lines) if (run := _fence_open(raw))]
+    fences: dict[int, int] = {}
+    pos = 0
+    while pos < len(runs):
+        start, run = runs[pos]
+        close = next(
+            (p for p in range(pos + 1, len(runs)) if _fence_closes(lines[runs[p][0]], run)),
+            None,
+        )
+        if close is None:
+            pos += 1
+            continue
+        fences[start] = runs[close][0]
+        pos = close + 1
+    return fences
+
+
 def estimate_tokens(text: str) -> int:
     """Estimate token count using a words-per-token heuristic."""
     words = len(text.split())
@@ -140,31 +189,27 @@ def parse_book_text(
             buf = []
             fresh = 0
 
-    # Keep the opening run: a close must use the same character, be at least
-    # as long, and have only spaces/tabs after it. Other runs are literal code.
-    fence: str | None = None
-    for raw_line in text.splitlines():
+    lines = text.splitlines()
+    fences = _closed_fences(lines)
+    # Index of the line closing the fenced block we are inside, if any.
+    fence_end: int | None = None
+    for i, raw_line in enumerate(lines):
         line = raw_line.strip()
         if not line:
             continue
 
-        fm = _BOOK_FENCE_RE.match(raw_line)
-        if fm:
-            run, tail = fm.groups()
-            if fence is None:
-                # Backtick info strings cannot themselves contain backticks.
-                if run[0] != "`" or "`" not in tail:
-                    fence = run
-                    continue
-            elif run[0] == fence[0] and len(run) >= len(fence) and not tail.strip(" \t"):
-                fence = None
-                continue
+        if fence_end is None and i in fences:
+            fence_end = fences[i]
+            continue
+        if i == fence_end:
+            fence_end = None
+            continue
 
         header_text: str | None = None
         is_chapter = False
         # Inside a fenced code block nothing is a heading: a column-0
         # "# comment" in a listing is code, not an H1 chapter.
-        if fence is None:
+        if fence_end is None:
             # Markdown headers may be indented by up to three spaces; deeper
             # indentation means a code listing, where "# ..." is a comment.
             hm = _BOOK_HEADER_RE.match(raw_line)

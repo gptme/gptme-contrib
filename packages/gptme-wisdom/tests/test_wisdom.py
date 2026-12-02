@@ -611,3 +611,28 @@ def test_backtick_info_string_cannot_contain_backticks():
     docs = parse_book_text(text, source="t", title="T", url="u", min_chunk_tokens=1)
     assert [d.chapter for d in docs] == ["Chapter 1", "Chapter 2"]
     assert "```x``` is inline code" in docs[0].content
+
+
+@pytest.mark.parametrize("separator", ["~~~~~~~~", "~~~ * ~~~", "```"])
+def test_unclosed_fence_is_literal_text(separator):
+    """A fence run that never closes is a decorative separator, not a code
+    block to the end of the book: later headings are still recognised, and
+    a stray run after a noise heading must not drop every later chapter."""
+    text = "\n".join(
+        [
+            "# Chapter 1",
+            "Body of chapter one.",
+            "## Exercises",
+            separator,
+            "This exercise must be skipped.",
+            "# Chapter 2",
+            "Body of chapter two.",
+            "~~~ Part II ~~~",
+            "# Chapter 3",
+            "Body of chapter three.",
+        ]
+    )
+    docs = parse_book_text(text, source="t", title="T", url="u", min_chunk_tokens=1)
+    assert [d.chapter for d in docs] == ["Chapter 1", "Chapter 2", "Chapter 3"]
+    assert "Body of chapter three." in docs[2].content
+    assert not any("exercise must" in d.content for d in docs)
