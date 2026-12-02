@@ -71,6 +71,42 @@ def test_latest_checks_keeps_newest_failure() -> None:
     assert [c["conclusion"] for c in kept] == ["FAILURE"]
 
 
+def test_latest_checks_keeps_a_queued_rerun_with_unset_start_time() -> None:
+    # A queued CheckRun serialises its unset start as Go's zero time. It must
+    # not be outranked by the older completed run in the same context: the
+    # caller has to see the pending run and fail closed, not report green on
+    # the superseded result.
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "0001-01-01T00:00:00Z",
+    }
+    kept = latest_checks(
+        [_check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"), queued]
+    )
+    assert queued in kept
+    assert any(c.get("status") != "COMPLETED" for c in kept)
+
+
+def test_latest_checks_treats_unix_epoch_start_as_unset() -> None:
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "1970-01-01T00:00:00Z",
+    }
+    kept = latest_checks(
+        [_check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"), queued]
+    )
+    assert queued in kept
+
+
 def test_latest_checks_does_not_collapse_same_job_in_different_workflows() -> None:
     # Two workflows can both have a "Detect changes" job; a cancelled one is
     # not superseded by a success in a different workflow.
