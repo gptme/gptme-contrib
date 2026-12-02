@@ -331,10 +331,13 @@ def review_main(
         # review to merge on; repeating it makes the cap stop nothing, so a
         # head of a streak that already had one, or a --force rerun of the
         # adjudicated head, stays capped and escalates.
-        # A one-pass outage run cannot be consensus, and a verdict stamped
-        # adjudicated without consensus is evidence the merge gate refuses.
+        # A one-pass outage run cannot be consensus, nor can the agent engine
+        # (it has no consensus stage), and a verdict stamped adjudicated
+        # without consensus is evidence the merge gate refuses. Only an
+        # explicit --engine agent reaches it; auto never routes there.
         and not (
             adjudicating := not args.outage_single_pass
+            and args.engine != "agent"
             and _round_cap_adjudication_due(args.repo, args.number, history, head_sha)
         )
     ):
