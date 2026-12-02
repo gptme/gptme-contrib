@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -28,7 +29,11 @@ RANK = {name: i for i, name in enumerate(ACTIONS)}
 HEADING = re.compile(r"^## (\d{4}-\d{2}-\d{2})\s+[—–-]\s+(.+)$")
 ANY_HEADING = re.compile(r"^(?:#{1,6}\s|##)")
 FIELD = re.compile(r"^\s*-\s+\*\*(Action|Do):\*\*\s+(.+?)\s*$", re.IGNORECASE)
-FENCE = re.compile(r"^(`{3,}|~{3,})")
+# CommonMark: a backtick fence's info string cannot contain a backtick, so
+# "```make hooks``` then restart" is an inline code span, not an opening fence.
+FENCE = re.compile(r"^(`{3,}(?=[^`]*$)|~{3,})")
+# Git exports these from hooks; an explicit GIT_DIR beats `git -C <repo>`.
+GIT_REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 
 
 @dataclass(frozen=True)
@@ -127,6 +132,7 @@ def run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         text=True,
         encoding="utf-8",
         timeout=20,
+        env={k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV},
     )
 
 
