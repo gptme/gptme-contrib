@@ -21,6 +21,7 @@ from gptme_vitals.publish import (
     PublishError,
     load_envelope,
     load_envelopes,
+    mark_stale,
     publish_page,
 )
 from gptme_vitals.routes import (
@@ -53,6 +54,7 @@ __all__ = [
     "PublishError",
     "load_envelope",
     "load_envelopes",
+    "mark_stale",
     "publish_page",
     "TimerError",
     "UnitPair",

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from gptme_vitals.cli import UsageError, main, run_build
-from gptme_vitals.envelope import PageEnvelope, Status
+from gptme_vitals.envelope import PageEnvelope, Status, utcnow_rfc3339
 from gptme_vitals.routes import (
     DashboardRoute,
     RefreshCadence,
@@ -20,7 +20,8 @@ from gptme_vitals.routes import (
     Visibility,
 )
 
-NOW = "2026-11-07T20:00:00Z"
+# Live: a build reads pages back age-checked, so a fixed stamp would go stale.
+NOW = utcnow_rfc3339()
 BASE_URL = "https://bob.example/"
 
 
