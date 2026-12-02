@@ -62,12 +62,13 @@ def _env(
     *,
     core: dict | None = None,
     detail: dict | None = None,
+    generated_at: str = NOW,
 ) -> PageEnvelope:
     return PageEnvelope(
         slug=slug,
         status=status,
         headline=f"{slug} headline",
-        generated_at=NOW,
+        generated_at=generated_at,
         core=core,
         detail=detail,
     )
@@ -96,11 +97,13 @@ def test_rolls_up_per_dimension_with_blind_page_counts() -> None:
         "status": "degraded",
         "pages_total": 2,
         "pages_unknown": 0,
+        "source_timestamp": NOW,
     }
     assert core["activity"] == {
         "status": "healthy",
         "pages_total": 1,
         "pages_unknown": 0,
+        "source_timestamp": NOW,
     }
     assert core["status"] == "degraded"
 
@@ -113,12 +116,14 @@ def test_missing_envelope_is_a_counted_blind_page_not_a_green_one() -> None:
         "status": "healthy",
         "pages_total": 2,
         "pages_unknown": 1,
+        "source_timestamp": None,
     }
     # sessions is the dimension's only page and it is blind: unknown, not healthy.
     assert core["activity"] == {
         "status": "unknown",
         "pages_total": 1,
         "pages_unknown": 1,
+        "source_timestamp": None,
     }
 
 
@@ -151,6 +156,7 @@ def test_dimension_carries_only_the_allowlisted_core_projection() -> None:
         "status": "healthy",
         "pages_total": 2,
         "pages_unknown": 0,
+        "source_timestamp": NOW,
     }
     blob = json.dumps([core, headline])
     assert "secret_hostname" not in blob and "sk-canary" not in blob
@@ -431,3 +437,87 @@ def test_envelope_headline_links_the_portal() -> None:
     )
     assert headline["link"] == "https://alice.example/ops/"
     assert core["activity"]["status"] == "healthy"  # type: ignore[index]
+
+
+def test_dimension_keeps_source_age_when_core_is_rebuilt() -> None:
+    earlier = "2026-11-07T19:00:00Z"
+    core, _ = _derive(
+        [
+            _env("services", Status.HEALTHY),
+            _env("ci", Status.HEALTHY),
+            _env("sessions", Status.HEALTHY, generated_at=earlier),
+        ]
+    )
+    assert core["generated_at"] == NOW
+    assert core["activity"]["source_timestamp"] == earlier
+    assert core["services"]["source_timestamp"] == NOW
+
+
+def test_dimension_source_age_uses_oldest_instant_across_timezones() -> None:
+    core, _ = _derive(
+        [
+            _env("services", Status.HEALTHY, generated_at="2026-11-07T18:00:00-03:00"),
+            _env("ci", Status.HEALTHY, generated_at="2026-11-07T20:00:00+02:00"),
+        ]
+    )
+    # 20:00+02:00 is 18:00Z, three hours older than the lexically smaller time.
+    assert core["services"]["source_timestamp"] == "2026-11-07T20:00:00+02:00"
+
+
+def test_existing_source_timestamp_survives_a_newer_envelope() -> None:
+    earlier = "2026-11-07T18:00:00Z"
+    core, _ = _derive(
+        [
+            _env("services", Status.HEALTHY, core={"source_timestamp": earlier}),
+            _env("ci", Status.HEALTHY, core={"source_timestamp": NOW}),
+        ]
+    )
+    assert core["services"]["source_timestamp"] == earlier
+
+
+def test_newer_projected_source_cannot_refresh_an_older_envelope() -> None:
+    earlier = "2026-11-07T18:00:00Z"
+    core, _ = _derive(
+        [
+            _env(
+                "services",
+                Status.HEALTHY,
+                core={"source_timestamp": NOW},
+                generated_at=earlier,
+            ),
+            _env("ci", Status.HEALTHY),
+        ]
+    )
+    assert core["services"]["source_timestamp"] == earlier
+
+
+def test_missing_page_does_not_inherit_the_build_time_or_sibling_age() -> None:
+    core, _ = _derive([_env("services", Status.HEALTHY)])
+    assert core["services"]["source_timestamp"] is None
+    assert core["activity"]["source_timestamp"] is None
+    assert core["services"]["status"] == "healthy"
+    assert core["services"]["pages_unknown"] == 1
+
+
+@pytest.mark.parametrize("stamp", ["", "not-a-date", "2026-11-07T19:00:00"])
+def test_invalid_envelope_age_stays_unknown_alongside_a_valid_page(stamp: str) -> None:
+    core, _ = _derive(
+        [
+            _env("services", Status.HEALTHY, generated_at=stamp),
+            _env("ci", Status.HEALTHY),
+        ]
+    )
+    assert core["services"]["source_timestamp"] is None
+
+
+@pytest.mark.parametrize("stamp", [None, "", "bad", "2026-11-07T19:00:00", 123])
+def test_explicit_unknown_source_age_does_not_fall_back_to_envelope(
+    stamp: object,
+) -> None:
+    core, _ = _derive(
+        [
+            _env("services", Status.HEALTHY, core={"source_timestamp": stamp}),
+            _env("ci", Status.HEALTHY),
+        ]
+    )
+    assert core["services"]["source_timestamp"] is None
