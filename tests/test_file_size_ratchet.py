@@ -252,6 +252,98 @@ def test_malformed_baseline_fails(repo, capsys):
     assert "expected an object" in capsys.readouterr().err
 
 
+MALFORMED = [
+    ({"exclude": "generated/**"}, "'exclude' must be a list of strings"),
+    ({"exclude": [1]}, "'exclude' must be a list of strings"),
+    ({"exclude": None}, "'exclude' must be a list of strings"),
+    ({"files": {"big.py": "2450"}}, "'files' entry 'big.py' must be an integer"),
+    ({"files": {"big.py": None}}, "'files' entry 'big.py' must be an integer"),
+    ({"files": {"big.py": True}}, "'files' entry 'big.py' must be an integer"),
+    ({"threshold": "10"}, "'threshold' must be an integer"),
+    ({"threshold": 10.5}, "'threshold' must be an integer"),
+    ({"threshold": None}, "'threshold' must be an integer"),
+    ({"threshold": True}, "'threshold' must be an integer"),
+]
+
+
+@pytest.mark.parametrize("growth", ["error", "warn", "budget", "off"])
+@pytest.mark.parametrize(("bad", "message"), MALFORMED)
+def test_mistyped_baseline_fails_closed(repo, capsys, growth, bad, message):
+    data = {"threshold": THRESHOLD, "exclude": [], "files": {}, **bad}
+    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data))
+    # Small enough to pass, so only the baseline itself can fail the run.
+    assert ratchet.main([f"--growth={growth}", write("small.py", 1)]) == 1
+    assert message in capsys.readouterr().err
+    assert read_baseline() == data
+
+
+def test_string_exclude_does_not_skip_a_new_oversized_file(repo, capsys):
+    baseline({}, exclude="generated/**")
+    assert ratchet.main([write("big.py", THRESHOLD)]) == 1
+    assert "'exclude' must be a list of strings" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("bad", "message"), [*MALFORMED, ({"files": []}, "expected")])
+def test_mistyped_staged_baseline_fails_closed(repo, capsys, bad, message):
+    # The staged copy is what the commit records; fixing only the working copy
+    # must not let it through.
+    data = {"threshold": THRESHOLD, "exclude": [], "files": {}, **bad}
+    Path(ratchet.DEFAULT_BASELINE).write_text(json.dumps(data))
+    subprocess.run(["git", "add", ratchet.DEFAULT_BASELINE], check=True)
+    baseline({"big.py": 15})
+    assert ratchet.main([write("big.py", 15)]) == 1
+    err = capsys.readouterr().err
+    assert "(staged copy)" in err
+    assert message in err
+    subprocess.run(["git", "add", ratchet.DEFAULT_BASELINE], check=True)
+    assert ratchet.main(["big.py"]) == 0
+
+
+def test_baseline_fields_are_optional(repo):
+    Path(ratchet.DEFAULT_BASELINE).write_text("{}")
+    subprocess.run(["git", "add", ratchet.DEFAULT_BASELINE], check=True)
+    assert ratchet.main([write("big.py", ratchet.DEFAULT_THRESHOLD - 1)]) == 0
+    assert ratchet.main([write("big.py", ratchet.DEFAULT_THRESHOLD)]) == 1
+
+
+def test_dot_slash_path_matches_its_baseline_entry(repo, capsys):
+    baseline({"src/big.py": 15})
+    write("src/big.py", 15)
+    assert ratchet.main(["./src/big.py"]) == 0
+    write("src/big.py", 16)
+    assert ratchet.main(["./src/big.py", "src/big.py"]) == 1
+    # Reported once, as growth of a listed file rather than as a new file.
+    assert capsys.readouterr().err.count("src/big.py: grew from 15 to 16") == 1
+    write("src/big.py", 12)
+    assert ratchet.main(["./src/big.py"]) == 0
+    assert read_baseline()["files"] == {"src/big.py": 12}
+
+
+def test_dot_slash_shrink_still_requires_staging_the_baseline(repo, capsys):
+    baseline({"big.py": 15})
+    subprocess.run(["git", "add", ratchet.DEFAULT_BASELINE], check=True)
+    write("big.py", 12)
+    assert ratchet.main(["./big.py"]) == 1
+    assert "staged copy is not lowered for big.py" in capsys.readouterr().err
+
+
+def test_dot_slash_path_matches_excludes(repo):
+    baseline({}, exclude=["gen/*.py"])
+    paths = [write("gen/schema.py", 50), write("dist/app.js", 50)]
+    assert ratchet.main([f"./{path}" for path in paths]) == 0
+
+
+def test_dot_slash_budget_growth_is_measured_from_the_base(repo, capsys):
+    baseline({"big.py": 15})
+    write("big.py", 15)
+    commit()
+    write("big.py", 18)
+    assert ratchet.main([*BUDGET, "./big.py"]) == 0
+    assert "grew by 3 lines (from 15 to 18)" in capsys.readouterr().out
+    write("big.py", 19)
+    assert ratchet.main([*BUDGET, "./big.py"]) == 1
+
+
 def test_line_count_matches_codesize_rule(repo):
     Path("a.py").write_text("one\ntwo")  # no trailing newline still counts
     Path("b.py").write_bytes(b"\x00binary\n")
