@@ -21,7 +21,12 @@ from typing import cast
 
 from gptme_review import lifecycle
 from gptme_review.shard import Shard
-from gptme_review.sweep_outcome import TOO_LARGE_MARKER
+from gptme_review.sweep_outcome import (
+    SUPERSEDED_MARKER,
+    TOO_LARGE_MARKER,
+    print_error,
+    single_line,
+)
 from gptme_review.writer import _io
 
 
@@ -332,7 +337,7 @@ def review_main(
             min_agreement=args.min_agreement,
         )
     except _io.ReviewError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print_error(f"error: {exc}")
         return 2
     args.engine = resolved_route.engine
     if args.outage_single_pass and args.engine != "subscription":
@@ -362,7 +367,7 @@ def review_main(
                     min_agreement=args.min_agreement,
                 )
             except _io.ReviewError as exc:
-                print(f"error: {exc}", file=sys.stderr)
+                print_error(f"error: {exc}")
                 return 2
             args.panel_available = (admitted.reviewers, admitted.skipped)
 
@@ -370,7 +375,7 @@ def review_main(
         try:
             plan = _io.configure_subscription_plan(args)
         except _io.ReviewError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            print_error(f"error: {exc}")
             return 2
         # Contract: the hook returns the plan and sets args.panel_reviewers to
         # the selected reviewer objects (the plan only carries their keys).
@@ -429,7 +434,7 @@ def review_main(
                 file=sys.stderr,
             )
             return 2
-        print(f"error: cannot fetch diff: {stderr_text[-300:]}", file=sys.stderr)
+        print_error(f"error: cannot fetch diff: {stderr_text[-300:]}")
         return 2
 
     # Size gate. Generated files (lockfiles, minified JS) are excluded from
@@ -547,7 +552,7 @@ def review_main(
         try:
             model, why = _io.pick_model(args.model, args.engine)
         except _io.ReviewError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+            print_error(f"error: {exc}")
             return 2
     print(f"engine: {args.engine} · model: {model} ({why})")
     args.deadline = _io.ReviewDeadline(args.run_timeout)
@@ -829,7 +834,7 @@ def review_main(
             # `capture_output=True` and prints stderr only on a non-zero exit.
             # A degraded-but-successful run threw its own diagnosis away.
             for reason in usage.get("pass_failures") or []:
-                print(f"  pass failed: {reason}", file=sys.stderr)
+                print(single_line(f"  pass failed: {reason}"), file=sys.stderr)
     except _io.ReviewError as exc:
         # Posting nothing is correct here. A wrong review is worse than none.
         cause: BaseException | None = exc
@@ -843,7 +848,7 @@ def review_main(
             request_run.set_outcome(
                 "timed_out" if timed_out else "failed", error_type=type(exc).__name__
             )
-        print(f"review failed, posting nothing: {exc}", file=sys.stderr)
+        print_error(f"review failed, posting nothing: {exc}")
         return 1
     except subprocess.TimeoutExpired:
         if request_run is not None:
@@ -875,9 +880,11 @@ def review_main(
     unverified_absence = finalized.dropped["unverified_absence"]
     for finding in unverified_absence:
         print(
-            "  dropped (unverified absence claim; incomplete files: "
-            f"{', '.join(finding.get('preload_missing_files') or [])}): "
-            f"{str(finding.get('title') or finding.get('file'))[:60]}",
+            single_line(
+                "  dropped (unverified absence claim; incomplete files: "
+                f"{', '.join(finding.get('preload_missing_files') or [])}): "
+                f"{str(finding.get('title') or finding.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     if unverified_absence:
@@ -895,8 +902,10 @@ def review_main(
     misquoted = finalized.dropped["misquoted"]
     for f in misquoted:
         print(
-            f"  dropped (quote not found in {f.get('file')}): "
-            f"{str(f.get('quote'))[:70]}",
+            single_line(
+                f"  dropped (quote not found in {f.get('file')}): "
+                f"{str(f.get('quote'))[:70]}"
+            ),
             file=sys.stderr,
         )
     if misquoted:
@@ -908,8 +917,10 @@ def review_main(
     disclaiming = finalized.dropped["self_disclaiming"]
     for f in disclaiming:
         print(
-            f"  dropped (retracts itself: {str(f.get('disclaim_phrase'))[:50]!r}): "
-            f"{str(f.get('title') or f.get('file'))[:60]}",
+            single_line(
+                f"  dropped (retracts itself: {str(f.get('disclaim_phrase'))[:50]!r}): "
+                f"{str(f.get('title') or f.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     if disclaiming:
@@ -924,8 +935,10 @@ def review_main(
     coverage_nits = finalized.dropped["coverage_nits"]
     for f in coverage_nits:
         print(
-            f"  dropped (coverage nit: {str(f.get('coverage_nit_phrase'))[:50]!r}): "
-            f"{str(f.get('title') or f.get('file'))[:60]}",
+            single_line(
+                f"  dropped (coverage nit: {str(f.get('coverage_nit_phrase'))[:50]!r}): "
+                f"{str(f.get('title') or f.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     if coverage_nits:
@@ -938,8 +951,10 @@ def review_main(
     for f in self_nits:
         why = str(f.get("self_graded_nit_phrase"))[:50]
         print(
-            f"  dropped (self-graded nit: {why!r}): "
-            f"{str(f.get('title') or f.get('file'))[:60]}",
+            single_line(
+                f"  dropped (self-graded nit: {why!r}): "
+                f"{str(f.get('title') or f.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     if self_nits:
@@ -952,8 +967,10 @@ def review_main(
     for f in iso_nits:
         why = str(f.get("test_isolation_nit_phrase"))[:50]
         print(
-            f"  dropped (test-isolation nit: {why!r}): "
-            f"{str(f.get('title') or f.get('file'))[:60]}",
+            single_line(
+                f"  dropped (test-isolation nit: {why!r}): "
+                f"{str(f.get('title') or f.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     if iso_nits:
@@ -965,8 +982,10 @@ def review_main(
     for f in friendly_nits:
         why = str(f.get("friendly_error_nit_phrase"))[:50]
         print(
-            f"  dropped (friendly-error nit: {why!r}): "
-            f"{str(f.get('title') or f.get('file'))[:60]}",
+            single_line(
+                f"  dropped (friendly-error nit: {why!r}): "
+                f"{str(f.get('title') or f.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     if friendly_nits:
@@ -980,8 +999,10 @@ def review_main(
     unverified = finalized.dropped["unverified_runtime"]
     for f in unverified:
         print(
-            f"  dropped (unverified runtime claim): "
-            f"{str(f.get('title') or f.get('file'))[:60]}",
+            single_line(
+                f"  dropped (unverified runtime claim): "
+                f"{str(f.get('title') or f.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     if unverified:
@@ -1007,8 +1028,10 @@ def review_main(
     )
     for f in nonexistent_paths:
         print(
-            f"  dropped (path absent at head: {f.get('file')}): "
-            f"{str(f.get('title') or f.get('body') or '')[:70]}",
+            single_line(
+                f"  dropped (path absent at head: {f.get('file')}): "
+                f"{str(f.get('title') or f.get('body') or '')[:70]}"
+            ),
             file=sys.stderr,
         )
     if nonexistent_paths:
@@ -1020,7 +1043,9 @@ def review_main(
         f["suppressed_reason"] = "out_of_scope"
         informational_findings.append(f)
         print(
-            f"  out-of-scope (informational: {f.get('file')}): {str(f.get('title'))[:70]}",
+            single_line(
+                f"  out-of-scope (informational: {f.get('file')}): {str(f.get('title'))[:70]}"
+            ),
             file=sys.stderr,
         )
     if out_of_scope:
@@ -1124,8 +1149,10 @@ def review_main(
         )
         for f in muted:
             print(
-                f"  suppressed (dismissed on an earlier round): "
-                f"{f.get('file')}:{f.get('line')} {str(f.get('body'))[:60]}",
+                single_line(
+                    f"  suppressed (dismissed on an earlier round): "
+                    f"{f.get('file')}:{f.get('line')} {str(f.get('body'))[:60]}"
+                ),
                 file=sys.stderr,
             )
         if muted:
@@ -1212,9 +1239,11 @@ def review_main(
             )
         for rec in verifier_dropped:
             print(
-                f"  verifier dropped ({rec.get('reason')}): "
-                f"{rec.get('file')}:{rec.get('line')} "
-                f"{str(rec.get('rationale') or rec.get('body') or '')[:70]}",
+                single_line(
+                    f"  verifier dropped ({rec.get('reason')}): "
+                    f"{rec.get('file')}:{rec.get('line')} "
+                    f"{str(rec.get('rationale') or rec.get('body') or '')[:70]}"
+                ),
                 file=sys.stderr,
             )
         print(
@@ -1260,7 +1289,10 @@ def review_main(
         raw_summary if isinstance(raw_summary, dict) else None, reviewable_diff
     )
     for invented_path in invented:
-        print(f"  dropped file row (not in diff): {invented_path}", file=sys.stderr)
+        print(
+            single_line(f"  dropped file row (not in diff): {invented_path}"),
+            file=sys.stderr,
+        )
     if change_summary["files"] or change_summary["summary"]:
         print(
             f"change description: {len(change_summary['files'])} file row(s), "
@@ -1630,6 +1662,7 @@ def review_main(
         if args.dry_run:
             print(f"would skip publish: {detail}")
         else:
+            print(SUPERSEDED_MARKER, file=sys.stderr)
             print(f"error: {detail}", file=sys.stderr)
         return 2
 

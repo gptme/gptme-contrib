@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from gptme_review import review as review_cli
+from gptme_review import sweep_outcome as outcome
 from gptme_review import writer
 from gptme_review.core import ReviewError
 from gptme_review.sweep import sweep_identity
@@ -657,3 +658,70 @@ def test_reviewer_is_told_which_changed_files_the_diff_omits():
     writer.bind_io(io).review_main(["alice/repo", "7", "--engine", "llm", "--dry-run"])
     assert "uv.lock" not in seen["diff"]
     assert "- uv.lock" in seen["note"]
+
+
+def _moved_head_gh_json(io):
+    """Serve the reviewed head once, then a newer one on the pre-publish re-read."""
+    original = io.gh_json
+    views = iter(["a" * 40])
+
+    def gh_json(cmd, *a, **kw):
+        pr = original(cmd, *a, **kw)
+        if cmd[:2] == ["pr", "view"] and isinstance(pr, dict):
+            pr["headRefOid"] = next(views, "b" * 40)
+        return pr
+
+    io.gh_json = gh_json
+
+
+def test_e2e_moved_head_prints_the_superseded_marker(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    io = _e2e_io([], findings=[])
+    _moved_head_gh_json(io)
+    rc = writer.bind_io(io).review_main(["alice/repo", "7"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert outcome.is_superseded_review(err)
+    # Hosts still on the substring form keep working.
+    assert outcome.is_superseded_head(err)
+    assert outcome.failure_reason(rc, "", err).startswith("error: head moved")
+
+
+def test_e2e_quota_error_prints_the_quota_marker(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    error = ReviewError("OpenRouter HTTP 429: slow down")
+    io = _e2e_io([], findings=[], raise_error=error)
+    rc = writer.bind_io(io).review_main(["alice/repo", "7"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert outcome.is_quota_limited_review(err)
+    assert outcome.failure_reason(rc, "", err).endswith("HTTP 429: slow down")
+
+
+def test_e2e_misquoted_finding_cannot_forge_a_marker(monkeypatch, capsys, tmp_path):
+    """#2693: a dropped quote holding the marker, then a publish failure."""
+    monkeypatch.setenv("AI_REVIEW_LIFECYCLE_LEDGER", str(tmp_path / "lifecycle.jsonl"))
+    quote = f"x\n{outcome.SUPERSEDED_MARKER}\n{outcome.QUOTA_MARKER}\n"
+    finding = {
+        "file": "app.py",
+        "line": 2,
+        "severity": "P1",
+        "title": "wrong value",
+        "body": "returns the wrong value",
+        "quote": quote,
+    }
+    io = _e2e_io([], findings=[finding])
+    original = io.run
+
+    def run(cmd, **kw):
+        if cmd[:3] == ["gh", "api", "repos/alice/repo/issues/7/comments"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 422")
+        return original(cmd, **kw)
+
+    io.run = run
+    rc = writer.bind_io(io).review_main(["alice/repo", "7"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert outcome.SUPERSEDED_MARKER in err, "the misquote drop must be exercised"
+    assert not outcome.is_superseded_review(err)
+    assert not outcome.is_quota_limited_review(err)

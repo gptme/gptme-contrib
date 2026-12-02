@@ -23,10 +23,11 @@ import os
 import re
 import signal
 import subprocess
+import sys
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import datetime, timedelta
 
-from gptme_review.core import is_model_refusal
+from gptme_review.core import is_model_refusal, single_line  # noqa: F401
 from gptme_review.shard import DEFERRED_SENTINEL, EXIT_DEFERRED
 
 #: Quota exhaustion is transient infrastructure state, not a broken reviewer.
@@ -82,7 +83,9 @@ QUOTA_BREAKER_CONSECUTIVE = 3
 _FAILED_PROVIDER_RE = re.compile(r"provider \('([^']+)'\)")
 
 #: The reviewer refuses to publish when the PR head moves mid-review. That is the
-#: reviewer working correctly; the next sweep reviews the new head.
+#: reviewer working correctly; the next sweep reviews the new head. This is the
+#: prose of that refusal, matched as a substring by :func:`is_superseded_head`;
+#: new hosts match :data:`SUPERSEDED_MARKER` via :func:`is_superseded_review`.
 SUPERSEDED_HEAD_MARKER = "while this review was running"
 
 #: The per-PR reviewer prints this line when a head is permanently unreviewable
@@ -90,6 +93,29 @@ SUPERSEDED_HEAD_MARKER = "while this review was running"
 #: arbitrary output for ``too_large``: a traceback, a logged prompt or the review
 #: text of a PR that touches this code must not strike a healthy head.
 TOO_LARGE_MARKER = "gptme-review: unreviewable too_large"
+
+#: Printed the same way, for the same reason, where the failure is raised: the
+#: head moved, quota ran out, or routing found too few reviewer families.
+SUPERSEDED_MARKER = "gptme-review: superseded head"
+QUOTA_MARKER = "gptme-review: quota limited"
+CAPACITY_MARKER = "gptme-review: capacity shortfall"
+
+#: Model output quoted (as a ``repr``) inside a reviewer error. A response that
+#: discusses rate limits but fails to parse is not a quota failure.
+_BALANCED_EXCERPT_RE = re.compile(
+    r"""(?:\b(?:head|tail)=|output unparseable: )(?P<q>['"])(?:\\.|(?!(?P=q)).)*(?P=q)""",
+    re.DOTALL,
+)
+
+#: The same, for an excerpt whose closing quote was lost to message truncation.
+#: Bounded at a clause separator or a newline: an unclosed excerpt must not
+#: swallow a sibling provider's real cause in an aggregated error
+#: (``"... 'x; b: ... rate limit exceeded"``). The balanced form runs first, so
+#: a quoted ``;`` inside a complete excerpt is never mistaken for that boundary.
+_UNCLOSED_EXCERPT_RE = re.compile(
+    r"""(?:\b(?:head|tail)=|output unparseable: )(?P<q>['"])(?:\\.|(?!(?P=q)).)*?(?=;|\n|\Z)""",
+    re.DOTALL,
+)
 
 #: How long a failed head is deprioritized, and how many failures on one head
 #: quarantine it until the backoff lapses.
@@ -130,17 +156,51 @@ def quota_breaker_tripped(consecutive_quota_failures: int, successes: int) -> bo
 
 
 def is_superseded_head(stderr_text: str) -> bool:
+    """Substring form, for hosts that predate :func:`is_superseded_review`."""
     return SUPERSEDED_HEAD_MARKER in (stderr_text or "")
+
+
+def _has_marker_line(stderr_text: str, marker: str) -> bool:
+    # A whole line, not a substring: review_main echoes model-derived text
+    # (misquoted findings, suppressed bodies) on stderr, and a finding that
+    # quotes a marker must not change how the run is classified.
+    return any(line.strip() == marker for line in (stderr_text or "").splitlines())
 
 
 def is_too_large_review(stderr_text: str) -> bool:
     """Did the reviewer refuse this diff as permanently too large?"""
-    # A whole line, not a substring: review_main echoes model-derived text
-    # (misquoted findings, suppressed bodies) on stderr, and a finding that
-    # quotes this constant must not strike a healthy head.
-    return any(
-        line.strip() == TOO_LARGE_MARKER for line in (stderr_text or "").splitlines()
-    )
+    return _has_marker_line(stderr_text, TOO_LARGE_MARKER)
+
+
+def is_superseded_review(stderr_text: str) -> bool:
+    """Did the reviewer refuse to publish because the head moved?"""
+    return _has_marker_line(stderr_text, SUPERSEDED_MARKER)
+
+
+def is_quota_limited_review(stderr_text: str) -> bool:
+    """Did the reviewer report that quota or a rate limit stopped it?"""
+    return _has_marker_line(stderr_text, QUOTA_MARKER)
+
+
+def is_capacity_limited_review(stderr_text: str) -> bool:
+    """Did the reviewer report too few independent reviewer families?"""
+    return _has_marker_line(stderr_text, CAPACITY_MARKER)
+
+
+def print_error(message: str) -> None:
+    """Print a fatal reviewer error to stderr, preceded by its marker lines.
+
+    Only for error text: prose classification is safe here, where the message is
+    known to be the failure, and nowhere downstream. Markers come first because
+    :func:`failure_reason` reports the last stderr line.
+    """
+    prose = _BALANCED_EXCERPT_RE.sub("", message)
+    prose = _UNCLOSED_EXCERPT_RE.sub("", prose)
+    if is_quota_limited(prose):
+        print(QUOTA_MARKER, file=sys.stderr)
+    if is_subscription_capacity_shortfall(prose):
+        print(CAPACITY_MARKER, file=sys.stderr)
+    print(single_line(message), file=sys.stderr)
 
 
 def failed_provider(stderr_text: str) -> str | None:

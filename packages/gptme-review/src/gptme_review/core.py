@@ -1995,6 +1995,11 @@ def _is_unparseable_phantom_no_diff(text: str) -> bool:
     return is_phantom_no_diff(text) and parse_review(text) is None
 
 
+def single_line(text: str) -> str:
+    """Flatten model-derived text so none of it can form a marker line."""
+    return " ".join(text.splitlines())
+
+
 def is_model_refusal(text: str) -> bool:
     """True when a completion is a refusal rather than a review attempt."""
     lowered = (text or "").casefold()
@@ -3816,7 +3821,7 @@ def openrouter_completion(
                 ignored.append(blamed)
                 how = "re-routing"
             print(
-                f"  provider {blamed!r} failed ({exc}); {how} "
+                f"  provider {blamed!r} failed ({single_line(str(exc))}); {how} "
                 f"({provider_reroutes}/{PROVIDER_ERROR_RETRIES})",
                 file=sys.stderr,
             )
@@ -4041,7 +4046,7 @@ def openrouter_review(
                     ignored.append(blamed)
                     how = "re-routing"
                 print(
-                    f"  provider {blamed!r} failed ({exc}); {how} "
+                    f"  provider {blamed!r} failed ({single_line(str(exc))}); {how} "
                     f"({provider_reroutes}/{PROVIDER_ERROR_RETRIES})",
                     file=sys.stderr,
                 )
@@ -4069,7 +4074,7 @@ def openrouter_review(
             print(
                 f"  WARNING: provider rejected response_format="
                 f"{response_format_mode!r}; falling back to the prompt contract "
-                f"(no JSON guarantee on this call): {exc}",
+                f"(no JSON guarantee on this call): {single_line(str(exc))}",
                 file=sys.stderr,
             )
             downgraded_from = response_format_mode

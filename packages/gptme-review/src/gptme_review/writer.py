@@ -120,7 +120,12 @@ from gptme_review.sweep import SweepIdentity, _is_reviewer_comment
 
 #: Imported for ``review_main``, whose functions are cloned into this module's
 #: globals by :func:`bind_io` and so cannot see ``review_main``'s own imports.
-from gptme_review.sweep_outcome import TOO_LARGE_MARKER  # noqa: F401
+from gptme_review.sweep_outcome import (  # noqa: F401
+    SUPERSEDED_MARKER,
+    TOO_LARGE_MARKER,
+    print_error,
+    single_line,
+)
 
 #: Imported for ``review_main``, which reaches them only through ``_io``: a peer
 #: bound with :func:`default_io` falls back to these module globals.
@@ -986,7 +991,7 @@ def publish_review(
         except ReviewError as exc:
             # Unreadable is not vanished, and on a first publish it is not
             # absent either: posting now could stack a duplicate marker.
-            print(f"error: {exc}; not publishing this run", file=sys.stderr)
+            print_error(f"error: {exc}; not publishing this run")
             return False
         initial_body = str((existing or {}).get("body") or "")
         required_served_through = final_state.get("served_through")
@@ -1056,9 +1061,8 @@ def publish_review(
                 except ValueError:
                     summary_id = None
         if provisional.returncode != 0 or summary_id is None:
-            print(
-                f"error posting provisional summary: {provisional.stderr[-300:]}",
-                file=sys.stderr,
+            print_error(
+                f"error posting provisional summary: {provisional.stderr[-300:]}"
             )
             return False
 
@@ -1075,7 +1079,7 @@ def publish_review(
                     repo, number, full_sha, review_body
                 )
             except ReviewError as exc:
-                print(f"error: {exc}", file=sys.stderr)
+                print_error(f"error: {exc}")
                 return False
 
         review_id: int | None = None
@@ -1110,10 +1114,7 @@ def publish_review(
                 input=json.dumps(payload),
             )
             if review.returncode != 0:
-                print(
-                    f"error posting native review: {review.stderr[-300:]}",
-                    file=sys.stderr,
-                )
+                print_error(f"error posting native review: {review.stderr[-300:]}")
                 return False
             review_id = _review_id_from_create_response(review.stdout)
             print(f"posted native review with {len(line_comments)} inline comment(s)")
@@ -1160,7 +1161,7 @@ def publish_review(
                 # closed: the body re-read fallback is forgeable because the
                 # reviewer shares the PR author's login (Erik, 2026-11-30).
                 print(
-                    f"warning: cannot read created review comments: {exc}",
+                    f"warning: cannot read created review comments: {single_line(str(exc))}",
                     file=sys.stderr,
                 )
                 created_read_failed = True
@@ -1195,10 +1196,7 @@ def publish_review(
             ]
         )
         if final.returncode != 0:
-            print(
-                f"error finalizing review summary: {final.stderr[-300:]}",
-                file=sys.stderr,
-            )
+            print_error(f"error finalizing review summary: {final.stderr[-300:]}")
             return False
         print(f"finalized: {final.stdout.strip()}")
         # Both production and local-artifact reviews publish here. Capture the
@@ -4689,9 +4687,11 @@ def _drop_unverified_absence_in_shard(
     kept, dropped = _io.drop_unverified_absence_findings(findings, fully_preloaded)
     for finding in dropped:
         print(
-            f"  {label}dropped (unverified absence claim; incomplete files: "
-            f"{', '.join(finding.get('preload_missing_files') or [])}): "
-            f"{str(finding.get('title') or finding.get('file'))[:60]}",
+            single_line(
+                f"  {label}dropped (unverified absence claim; incomplete files: "
+                f"{', '.join(finding.get('preload_missing_files') or [])}): "
+                f"{str(finding.get('title') or finding.get('file'))[:60]}"
+            ),
             file=sys.stderr,
         )
     return kept

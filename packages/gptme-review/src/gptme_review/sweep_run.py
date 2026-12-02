@@ -55,10 +55,10 @@ from gptme_review.sweep_outcome import (
     classify_all_failed_run,
     clear_failure,
     failure_reason,
+    is_capacity_limited_review,
     is_deferred_review,
-    is_quota_limited,
-    is_subscription_capacity_shortfall,
-    is_superseded_head,
+    is_quota_limited_review,
+    is_superseded_review,
     is_too_large_review,
     quarantined_head,
     quota_breaker_tripped,
@@ -208,19 +208,17 @@ class _Executor:
         if is_deferred_review(rc, stderr):
             report.deferred += 1
             return
-        if is_superseded_head(stderr):
+        if is_superseded_review(stderr):
             report.superseded += 1
             return
-        # Classify from stderr, the reviewer's error channel. stdout carries the
-        # review text, so a PR that discusses rate limiting or ``too_large`` would
-        # otherwise be counted as a quota or oversized failure, trip the breaker,
-        # and strike its own head. Fall back to stdout only when stderr is blank,
-        # because a cause printed there must not be lost.
-        cause = stderr if stderr.strip() else stdout
+        # Classify from the reviewer's marker lines on stderr. Everything else on
+        # either stream may be model-derived text: a PR that discusses rate
+        # limiting must not trip the breaker, and one that quotes the superseded
+        # message must not hide its own failure.
         reason = failure_reason(rc, stdout, stderr)
-        limited = is_quota_limited(cause)
-        too_large = is_too_large_review(cause)
-        capacity = is_subscription_capacity_shortfall(cause)
+        limited = is_quota_limited_review(stderr)
+        too_large = is_too_large_review(stderr)
+        capacity = is_capacity_limited_review(stderr)
         self.consecutive_quota = self.consecutive_quota + 1 if limited else 0
         self.rate_limited += limited
         self.too_large += too_large
