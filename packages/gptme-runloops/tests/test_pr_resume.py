@@ -191,14 +191,46 @@ def test_resume_that_never_starts_falls_back_to_fresh(tmp_path) -> None:
     assert ["--claude-args" in argv for argv in runner.calls] == [True, False]
 
 
+def test_stale_fork_does_not_count_as_a_started_resume(tmp_path, monkeypatch) -> None:
+    config, work, resolve = setup(tmp_path, "resume")
+    monkeypatch.setattr(run_item.time, "time", lambda: 1800000000.0)
+    first = Runner(config)
+    assert run(config, work, resolve, first) == 0
+    second = Runner(config, exits=[1, 0], starts=False)
+    assert run(config, work, resolve, second) == 0
+    assert ["--claude-args" in argv for argv in second.calls] == [True, False]
+    assert routes(config)[-1]["started"] is False
+
+
+def test_snapshot_failure_runs_fresh_without_delivering(tmp_path, monkeypatch) -> None:
+    config, work, resolve = setup(tmp_path, "message", pr_owner_message_wait_sec=30)
+    original = run_item.promote_item_state
+
+    def missing_snapshot(config_, *args, **kwargs):
+        if config_.state_dir != config.state_dir:
+            raise FileNotFoundError("pending snapshot was replaced")
+        return original(config_, *args, **kwargs)
+
+    monkeypatch.setattr(run_item, "promote_item_state", missing_snapshot)
+    runner = Runner(config)
+    assert run(config, work, resolve, runner) == 0
+    assert len(runner.calls) == 1
+    assert "--claude-args" not in runner.calls[0]
+    assert not (config.resolved_pr_owner_state_dir / "inbox").exists()
+    assert phases(config)[-1] == "completed"
+
+
 def test_event_during_a_resume_is_queued_not_run(tmp_path) -> None:
     config, work, resolve = setup(tmp_path, "resume")
     held = lock_owner(config.resolved_pr_owner_state_dir, OWNER)
     assert held is not None
     runner = Runner(config)
-    assert run(config, work, resolve, runner) == 0
+    assert run(config, work, resolve, runner) == 75
     assert runner.calls == []
     assert routes(config)[0]["action"] == "defer"
+    completed = json.loads(config.resolved_dispatch_ledger.read_text().splitlines()[-1])
+    assert completed["exit_code"] == 75
+    assert completed["failures"] == 0
     held.close()
     assert run(config, work, resolve, runner) == 0
     assert len(runner.calls) == 1

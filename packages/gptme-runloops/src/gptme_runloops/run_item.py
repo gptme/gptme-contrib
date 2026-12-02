@@ -3761,9 +3761,11 @@ def _execute_routed(
         _log(f"WARN: owner transcript unreadable ({exc}); starting fresh")
         return plan, execute_plan(plan, item, config, hooks, **kwargs)
     resumed = with_prompt(plan, owner.resume_id, f"{plan.repo}#{plan.number}")
+    fork_pre = snapshot_cc_predicted(str(fork))
     outcome = execute_plan(resumed, item, config, hooks, **kwargs)
     state_dir = config.resolved_pr_owner_state_dir
-    started = fork.is_file()
+    fork_post = snapshot_cc_predicted(str(fork))
+    started = fork_post is not None and fork_post != fork_pre
     log_route(
         state_dir,
         {
@@ -4004,15 +4006,22 @@ def run_work_file(
             # acknowledging this payload must not consume a later event.
             with tempfile.TemporaryDirectory(prefix="pr-owner-state.") as snapshot:
                 snapshot_dir = Path(snapshot)
-                if config.pr_owner_mode == "on":
-                    promote_item_state(
-                        replace(config, state_dir=snapshot_dir),
-                        item.repo,
-                        item.number,
-                        reset_redelivery_counter=False,
-                        include_notifications=not bool(item.notification_states),
+                try:
+                    if config.pr_owner_mode == "on":
+                        promote_item_state(
+                            replace(config, state_dir=snapshot_dir),
+                            item.repo,
+                            item.number,
+                            reset_redelivery_counter=False,
+                            include_notifications=not bool(item.notification_states),
+                        )
+                except OSError as exc:
+                    _log(f"WARN: owner gate snapshot failed ({exc}); starting fresh")
+                    routing = Routing(ACTION_FRESH, "snapshot-error")
+                else:
+                    routing = _route_to_owner(
+                        item, plan, config, hooks, item_runner_env
                     )
-                routing = _route_to_owner(item, plan, config, hooks, item_runner_env)
                 if routing.action == ACTION_DELIVERED:
                     promote_item_state(
                         replace(config, pending_state_dir=snapshot_dir),
@@ -4038,8 +4047,11 @@ def run_work_file(
                 )
                 continue
             if routing.action == ACTION_DEFER:
-                # Queue behind the in-flight resume: re-emit next cycle.
+                # Queue behind the in-flight resume: re-emit next cycle, with
+                # the same lock-busy exit signal as a runner-level defer.
                 deferred_items += 1
+                if _exit_severity(overall_exit) < _exit_severity(75):
+                    overall_exit = 75
                 clear_slot_event_markers(
                     config, resolve_slot_key(config, item, fallback=slot_key)
                 )
