@@ -80,9 +80,11 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     become eligible. Grouping by workflow keeps two workflows that share a job
     name (e.g. ``Detect changes``) as separate contexts.
 
-    Entries without a name/context (legacy StatusContexts) are returned
-    untouched. Entries with a name always collapse, including ones that never
-    started: see :func:`_is_newer` for why that is the fail-closed choice.
+    Only ``CheckRun`` entries (identified by ``name``) are collapsed; legacy
+    ``StatusContext`` entries carry a ``context`` instead and are returned
+    untouched, so a commit status can never shadow a same-named check run. A
+    check run that never started still collapses: see :func:`_is_newer` for why
+    treating it as newest is the fail-closed choice.
     """
     latest: dict[tuple[str, str], dict[str, Any]] = {}
     passthrough: list[dict[str, Any]] = []
@@ -90,7 +92,7 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not isinstance(check, dict):
             passthrough.append(check)
             continue
-        name = check.get("name") or check.get("context")
+        name = check.get("name")
         if not name:
             passthrough.append(check)
             continue

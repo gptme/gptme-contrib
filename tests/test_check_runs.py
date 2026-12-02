@@ -208,6 +208,30 @@ def test_latest_checks_keeps_a_lone_run_cancelled_before_it_started() -> None:
     assert [c["conclusion"] for c in kept] == ["CANCELLED"]
 
 
+def test_latest_checks_never_collapses_a_statuscontext_into_a_check_run() -> None:
+    # A legacy StatusContext carries `context`, not `name`. It must pass through
+    # untouched so a green status cannot shadow a failing check run that happens
+    # to share its label (and whose check suite has no workflowName).
+    status = {
+        "__typename": "StatusContext",
+        "context": "test-workspace",
+        "state": "SUCCESS",
+    }
+    failing = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "",
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+        "startedAt": "2026-12-01T22:37:25Z",
+        "completedAt": "2026-12-01T22:39:00Z",
+    }
+    for order in ([status, failing], [failing, status]):
+        kept = latest_checks(order)
+        assert status in kept
+        assert failing in kept
+
+
 def test_latest_checks_does_not_collapse_same_job_in_different_workflows() -> None:
     # Two workflows can both have a "Detect changes" job; a cancelled one is
     # not superseded by a success in a different workflow.
