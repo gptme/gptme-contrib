@@ -197,6 +197,49 @@ def test_liveness_counts_agents_not_daemons_they_left_behind(tmp_path):
     assert not session_is_live(SID, tmp_path / "missing")
 
 
+def test_liveness_recognizes_python_module_launch(tmp_path):
+    # ``python -m gptme`` names the agent third, not in argv[:2].
+    _proc(tmp_path, "12", ["/usr/bin/python3", "-m", "gptme"], {"BOB_SESSION_ID": SID})
+    assert session_is_live(SID, tmp_path)
+
+
+# --- gh_json pagination ---
+
+
+class _Proc:
+    def __init__(self, stdout: str) -> None:
+        self.stdout = stdout
+
+
+def _gh_stdout(monkeypatch, payload) -> None:
+    monkeypatch.setattr(
+        pr_owner.subprocess, "run", lambda *a, **k: _Proc(json.dumps(payload))
+    )
+
+
+def test_gh_json_returns_single_object_endpoint(monkeypatch):
+    # `--slurp` wraps each page: a single-object endpoint yields [object].
+    _gh_stdout(monkeypatch, [{"number": 1}])
+    assert pr_owner.gh_json("repos/o/r/pulls/1") == {"number": 1}
+
+
+def test_gh_json_flattens_list_endpoint_pages(monkeypatch):
+    # A list endpoint yields [page, page]; rows are flattened across pages.
+    _gh_stdout(monkeypatch, [[{"sha": "a"}], [{"sha": "b"}]])
+    assert pr_owner.gh_json("repos/o/r/pulls/1/commits?per_page=100") == [
+        {"sha": "a"},
+        {"sha": "b"},
+    ]
+
+
+def test_gh_json_single_page_list_endpoint(monkeypatch):
+    _gh_stdout(monkeypatch, [[{"sha": "a"}, {"sha": "b"}]])
+    assert [c["sha"] for c in pr_owner.gh_json("repos/o/r/pulls/1/commits")] == [
+        "a",
+        "b",
+    ]
+
+
 # --- end to end ---
 
 

@@ -196,6 +196,20 @@ def owner_from_records(
     )
 
 
+def _launches_agent(argv: Sequence[str]) -> bool:
+    """Does this command line launch an agent binary?
+
+    Covers direct invocations (``claude``, ``node /usr/bin/claude``) and the
+    module form (``python -m gptme``, ``python3 -m claude``) where the binary
+    name is the third token, not the first two.
+    """
+    if not argv:
+        return False
+    if any(os.path.basename(arg) in _AGENT_BINARIES for arg in argv[:2]):
+        return True
+    return len(argv) >= 3 and argv[1] == "-m" and argv[2] in _AGENT_BINARIES
+
+
 def session_is_live(session_id: str, proc_root: Path = Path("/proc")) -> bool:
     """Is an agent process of this session still running?
 
@@ -210,8 +224,7 @@ def session_is_live(session_id: str, proc_root: Path = Path("/proc")) -> bool:
     for entry in pids:
         try:
             argv = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
-            # argv[1] too: ``python /path/to/gptme``, ``node /path/to/claude``.
-            if not any(os.path.basename(arg) in _AGENT_BINARIES for arg in argv[:2]):
+            if not _launches_agent(argv):
                 continue
             environ = (
                 (entry / "environ").read_bytes().decode(errors="replace").split("\0")
