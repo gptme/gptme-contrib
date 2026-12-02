@@ -959,3 +959,10 @@ def test_cli_workdir_is_private_and_removed(
         transport(reviewer, "PROMPT", 5)
     assert len(seen) == 1
     assert not seen[0].exists()
+
+
+def test_transport_error_falls_back_to_stdout_when_stderr_is_blank() -> None:
+    proc = subprocess.CompletedProcess(["codex"], 1, "usage limit reached\n", "\n")
+    assert str(panel._transport_error("codex", proc)) == (
+        "codex rc=1: usage limit reached"
+    )

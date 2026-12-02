@@ -219,7 +219,7 @@ def run_fallback(
             result.recovered += 1
             host.on_recovered(pr, proc)
             continue
-        stderr_text = (proc.stderr or proc.stdout or "").strip()
+        stderr_text = (proc.stderr or "").strip() or (proc.stdout or "").strip()
         row: dict[str, object] = {
             "pr": label,
             "engine": engine,

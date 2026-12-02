@@ -322,7 +322,8 @@ def _run_bounded(
 
 
 def _transport_error(name: str, proc: subprocess.CompletedProcess[str]) -> ReviewError:
-    tail = " ".join((proc.stderr or proc.stdout or "").split())[-300:]
+    text = (proc.stderr or "").strip() or (proc.stdout or "")
+    tail = " ".join(text.split())[-300:]
     return ReviewError(f"{name} rc={proc.returncode}: {tail}")
 
 

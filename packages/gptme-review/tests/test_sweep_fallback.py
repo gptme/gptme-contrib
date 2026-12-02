@@ -193,6 +193,16 @@ def test_failed_attempt_replaces_row_with_classified_failure() -> None:
     assert host.failed == ["o/r#1"]
 
 
+def test_whitespace_stderr_still_classifies_stdout_cause() -> None:
+    # A bare newline on stderr is truthy; the cause on stdout must still count.
+    host = FakeHost(
+        procs={"o/r#1": _proc(1, stderr="\n", stdout="OpenRouter HTTP 429 rate limit")}
+    )
+    result = run_fallback(_failures(1), _prs(1), host, engine="subscription")
+    (row,) = result.added
+    assert row["rate_limited"] is True
+
+
 def test_failed_attempt_without_output_keeps_exit_status() -> None:
     host = FakeHost(procs={"o/r#1": _proc(-9)})
     result = run_fallback(_failures(1), _prs(1), host, engine="subscription")
