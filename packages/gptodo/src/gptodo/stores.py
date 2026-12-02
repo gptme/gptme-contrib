@@ -42,14 +42,19 @@ def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str,
     raise ValueError(f"unknown store {name!r} (known: {known})")
 
 
-def _is_bare_filename(task_id: str, stores: List[Tuple[str, Path]]) -> bool:
-    """True for ``deploy.md`` typed as a name rather than as a path to a file."""
+def _is_bare_filename(task_id: str) -> bool:
+    """True for ``deploy.md`` typed as a name rather than as a path to a file.
+
+    Only a name that names no existing file is rewritten. A real file outside
+    every store stays a path, so it is refused instead of silently editing a
+    same-named task in a store. A numeric ``<n>.md`` is never rewritten: a
+    ``.md`` suffix marks a file, not a ``list`` row number.
+    """
     if not task_id.endswith(".md") or Path(task_id).name != task_id:
         return False
-    path = Path(task_id).resolve()
-    return not (
-        path.exists() and any(path.is_relative_to(d.expanduser().resolve()) for _, d in stores)
-    )
+    if task_id.removesuffix(".md").isdigit():
+        return False
+    return not Path(task_id).expanduser().exists()
 
 
 def route_task_ids(
@@ -62,8 +67,8 @@ def route_task_ids(
     A plain id found nowhere routes to the default (first) store, so the
     command reports it as not found there. A numeric id is the number ``list``
     shows over the merged stores; it resolves to that task's store and name. A ``.md`` path routes to the store
-    whose directory contains it; a path outside every store is refused. A bare ``<id>.md`` that is not a file in
-    a store is a name, resolved like the plain id. Writes act on one store per invocation, so ids owned by
+    whose directory contains it; a path outside every store is refused. A bare ``<id>.md`` that names no
+    existing file is a name, resolved like the plain id. Writes act on one store per invocation, so ids owned by
     different stores are refused.
 
     Raises ValueError on an unknown store, an ambiguous id, a path outside
@@ -73,7 +78,7 @@ def route_task_ids(
     bare_ids: List[str] = []
     by_date: List[TaskInfo] | None = None
     for task_id in task_ids:
-        if _is_bare_filename(task_id, stores):
+        if _is_bare_filename(task_id):
             task_id = task_id.removesuffix(".md")
         name, sep, rest = task_id.partition(":")
         if task_id.isdigit():
@@ -165,7 +170,10 @@ def owning_store_id(task_id: str) -> str:
     Matches the id ``add`` prints, so callers can correlate request and response.
     """
     store = click.get_current_context().meta.get(_OWNING_STORE)
-    return f"{store}:{task_id}" if store else task_id
+    # A path selector (``team/tasks/deploy.md``) names the same task as the
+    # success path's ``deploy``, so both report the same id.
+    name = Path(task_id).stem if task_id.endswith(".md") else task_id
+    return f"{store}:{name}" if store else name
 
 
 def is_claimed(task: TaskInfo, claimed: set[str]) -> bool:
