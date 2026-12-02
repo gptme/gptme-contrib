@@ -261,3 +261,13 @@ def test_source_swap_shows_in_a_big_lockfile(tmp_path, source):
     _, reviewable, size, _ = shown(diff)
     assert f"+{source}" in reviewable
     assert size < 10_000
+
+
+def test_c_quoted_lockfile_path_is_not_preloaded_beside_code():
+    lock = (
+        'diff --git "a/d\\303\\251ps/uv.lock" "b/d\\303\\251ps/uv.lock"\n'
+        '--- "a/d\\303\\251ps/uv.lock"\n+++ "b/d\\303\\251ps/uv.lock"\n'
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    assert rank_changed_paths_by_hunks(lock + CODE) == ["src/a.py"]
+    assert rank_changed_paths_by_hunks(lock) == ["déps/uv.lock"]

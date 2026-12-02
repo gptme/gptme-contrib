@@ -1668,6 +1668,9 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
     Lockfiles are left out unless nothing else changed: the diff already shows
     the lines that matter, and the raw file would fill the preload budget.
     """
+    # shard imports core, so reuse its Git path decoder after module loading.
+    from .shard import _unquote_path
+
     order: list[str] = []
     counts: dict[str, int] = {}
     path: str | None = None
@@ -1675,7 +1678,7 @@ def rank_changed_paths_by_hunks(diff: str) -> list[str]:
         if raw.startswith("diff --git "):
             path = None
         elif raw.startswith("+++ "):
-            target = raw[4:].strip().split("\t", 1)[0]
+            target = _unquote_path(raw[4:].strip().split("\t", 1)[0])
             path = target.removeprefix("b/")
             if path == "/dev/null":
                 path = None
