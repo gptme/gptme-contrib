@@ -348,6 +348,23 @@ def test_sweep_module_shares_the_outcome_classifier() -> None:
             "b: ReviewError: claude -p rc=1: You've hit your weekly limit",
             [o.QUOTA_MARKER],
         ),
+        # A truncated excerpt (no closing quote) must not swallow a sibling
+        # provider's real cause either; the boundary is the clause separator.
+        (
+            "all failed (2): a: ReviewError: output unparseable: 'x truncated; "
+            "b: ReviewError: claude -p rc=1: rate limit exceeded",
+            [o.QUOTA_MARKER],
+        ),
+        (
+            "all failed (2): a: ReviewError: output unparseable: 'x truncated; "
+            "b: ReviewError: only 1 independent reviewer(s) are available, need 2",
+            [o.CAPACITY_MARKER],
+        ),
+        # A balanced excerpt may contain ';' without ending early.
+        (
+            "review failed: head='foo; rate limit exceeded' tail='bar'",
+            [],
+        ),
     ],
 )
 def test_print_error_marks_the_cause_and_keeps_the_diagnostic_last(

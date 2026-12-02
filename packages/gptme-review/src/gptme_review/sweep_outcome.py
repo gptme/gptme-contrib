@@ -101,10 +101,19 @@ QUOTA_MARKER = "gptme-review: quota limited"
 CAPACITY_MARKER = "gptme-review: capacity shortfall"
 
 #: Model output quoted (as a ``repr``) inside a reviewer error. A response that
-#: discusses rate limits but fails to parse is not a quota failure. The closing
-#: quote is optional because callers truncate error text.
-_MODEL_EXCERPT_RE = re.compile(
-    r"""(?:\b(?:head|tail)=|output unparseable: )(?P<q>['"])(?:\\.|(?!(?P=q)).)*(?P=q)?""",
+#: discusses rate limits but fails to parse is not a quota failure.
+_BALANCED_EXCERPT_RE = re.compile(
+    r"""(?:\b(?:head|tail)=|output unparseable: )(?P<q>['"])(?:\\.|(?!(?P=q)).)*(?P=q)""",
+    re.DOTALL,
+)
+
+#: The same, for an excerpt whose closing quote was lost to message truncation.
+#: Bounded at a clause separator or a newline: an unclosed excerpt must not
+#: swallow a sibling provider's real cause in an aggregated error
+#: (``"... 'x; b: ... rate limit exceeded"``). The balanced form runs first, so
+#: a quoted ``;`` inside a complete excerpt is never mistaken for that boundary.
+_UNCLOSED_EXCERPT_RE = re.compile(
+    r"""(?:\b(?:head|tail)=|output unparseable: )(?P<q>['"])(?:\\.|(?!(?P=q)).)*?(?=;|\n|\Z)""",
     re.DOTALL,
 )
 
@@ -185,7 +194,8 @@ def print_error(message: str) -> None:
     known to be the failure, and nowhere downstream. Markers come first because
     :func:`failure_reason` reports the last stderr line.
     """
-    prose = _MODEL_EXCERPT_RE.sub("", message)
+    prose = _BALANCED_EXCERPT_RE.sub("", message)
+    prose = _UNCLOSED_EXCERPT_RE.sub("", prose)
     if is_quota_limited(prose):
         print(QUOTA_MARKER, file=sys.stderr)
     if is_subscription_capacity_shortfall(prose):
