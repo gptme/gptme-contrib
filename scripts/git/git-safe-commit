@@ -43,7 +43,6 @@ PATHSPEC_COUNT=0
 PATHSPECS=()
 PARSE_AFTER_DASHDASH=0
 SKIP_NEXT_ARG=0
-SKIP_NEXT_OPTIONAL_ARG=0
 PATHSPEC_FROM_FILE_NEXT=0
 PATHSPEC_FROM_FILE=""
 PATHSPEC_FILE_NUL=0
@@ -86,6 +85,11 @@ short_group_takes_next_arg() {
             m|F|c|C|t)
                 [ $((i + 1)) -lt ${#group} ] && return 1
                 return 0
+                ;;
+            S|u)
+                # Optional value, attached only: the rest of the group is the
+                # value (-SDEADBEEF, -uno) and the next argument never is.
+                return 1
                 ;;
         esac
     done
@@ -446,18 +450,6 @@ for arg in "$@"; do
         continue
     fi
 
-    # -S/--gpg-sign takes an optional value; only consume the next arg as a key
-    # if it doesn't look like a new option flag.
-    if [ "$SKIP_NEXT_OPTIONAL_ARG" -eq 1 ]; then
-        SKIP_NEXT_OPTIONAL_ARG=0
-        if [[ "$arg" != -* ]]; then
-            FORWARD_ARGS+=("$arg")
-            COMMIT_OPTIONS+=("$arg")
-            continue
-        fi
-        # Arg starts with '-': it's a new flag, not a value — fall through
-    fi
-
     # --pathspec-from-file <file>: record the path; validate after all flags
     # so --pathspec-file-nul can appear before or after the file argument.
     if [ "$PATHSPEC_FROM_FILE_NEXT" -eq 1 ]; then
@@ -511,11 +503,6 @@ for arg in "$@"; do
             ;;
         -m|--message|-F|--file|-c|--reedit-message|-C|--reuse-message|--fixup|--squash|--author|--date|--trailer|-t|--template|--cleanup)
             SKIP_NEXT_ARG=1
-            ;;
-        -S|--gpg-sign)
-            # -S/--gpg-sign has an optional key-id value; use the optional-skip
-            # path so we don't miscount the key as a pathspec.
-            SKIP_NEXT_OPTIONAL_ARG=1
             ;;
         -[!-]*)
             # Grouped short options: git parses -sm msg as -s -m msg. When the

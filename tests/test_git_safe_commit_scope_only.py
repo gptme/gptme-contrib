@@ -458,3 +458,33 @@ def test_template_value_is_not_a_pathspec(repo, env):
     result = safe_commit(repo, env, "--scope-only", "-t", "tmpl", "-m", "x", "mine.txt")
     assert result.returncode == 0, result.stderr
     assert committed(repo) == ["mine.txt"]
+
+
+@pytest.mark.parametrize("sign", ["-S", "-qS", "-SDEADBEEF", "-SABEC", "--gpg-sign"])
+def test_gpg_sign_value_is_attached_only(repo, env, tmp_path, sign):
+    # git takes the key id only when attached, so the next argument is a path
+    # even if the id ends in a letter that is a value-taking option (F, C, c).
+    gpg = tmp_path / "gpg"
+    gpg.write_text(
+        "#!/bin/sh\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED D' >&2\n"
+        "echo '-----BEGIN PGP SIGNATURE-----'\necho '-----END PGP SIGNATURE-----'\n"
+    )
+    gpg.chmod(0o755)
+    git(repo, "config", "gpg.program", str(gpg))
+    result = safe_commit(repo, env, "--scope-only", sign, "mine.txt", "-m", "signed")
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == ["mine.txt"]
+    assert git(repo, "log", "-1", "--format=%s").strip() == "signed"
+    assert_sibling_untouched(repo)
+
+
+def test_git_side_ambiguous_abbreviation_commits_nothing(repo, env):
+    # --s matches only --squash among the value-taking options, but git also has
+    # --status/--short/--signoff and rejects it.
+    head = git(repo, "rev-parse", "HEAD")
+    result = safe_commit(
+        repo, env, "--scope-only", "--s", "x", "mine.txt", "-m", "never"
+    )
+    assert result.returncode != 0
+    assert git(repo, "rev-parse", "HEAD") == head
+    assert_sibling_untouched(repo)
