@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from gptme_review import core, sweep
 from gptme_review.sweep import (
     GhCliHost,
     SweepConfig,
@@ -1528,3 +1529,34 @@ def test_current_provisional_does_not_upgrade_older_finished_marker(
     host.comments[1].append(provisional)
     actual = host if with_carry_host else FakeHost(host.prs, host.comments)
     assert select_candidates("o/r", _config(), actual, NOW, dry_run=True) == []
+
+
+def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts() -> None:
+    """Three passes only to satisfy a count were 145 heads and $304 in four days."""
+    green = {"ci_green_mergeable": True}
+    first = core.PRODUCTION.resolve(
+        core.ReviewTargetState(**green, never_attempted=True)
+    )
+    assert first.cli_args() == ["--passes", "1", "--min-agreement", "1"]
+    marker: dict[str, object] = {
+        "sha": "abc",
+        "score": 5,
+        "findings": [],
+        "consensus": {
+            "requested": first.passes,
+            "answered": 1,
+            "jobs_requested": 1,
+            "jobs_answered": 1,
+            "min_agreement": 1,
+            "min_agreement_requested": first.min_agreement,
+        },
+    }
+    assert sweep.self_merge_eligible_from_marker(marker)
+    assert not sweep.needs_consensus_upgrade(marker, "abc")
+
+    for state in (
+        core.ReviewTargetState(**green, findings_nonblocking=True),
+        core.ReviewTargetState(**green, never_attempted=True, requested=True),
+        core.ReviewTargetState(**green, never_attempted=True, consensus_upgrade=True),
+    ):
+        assert core.PRODUCTION.resolve(state).passes == core.CONSENSUS_PASSES
