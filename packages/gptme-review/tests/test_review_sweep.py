@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from gptme_review import core, sweep
 from gptme_review.sweep import (
     GhCliHost,
     SweepConfig,
@@ -1528,3 +1529,75 @@ def test_current_provisional_does_not_upgrade_older_finished_marker(
     host.comments[1].append(provisional)
     actual = host if with_carry_host else FakeHost(host.prs, host.comments)
     assert select_candidates("o/r", _config(), actual, NOW, dry_run=True) == []
+
+
+def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Three passes only to satisfy a count were 145 heads and $304 in four days."""
+    quota = tmp_path / "harness-quota.toml"
+    quota.write_text('[model_routes]\nreview = "openrouter/example/model"\n')
+    monkeypatch.setenv("BOB_HARNESS_QUOTA", str(quota))
+    green = {"ci_green_mergeable": True}
+    first = core.PRODUCTION.resolve(
+        core.ReviewTargetState(**green, never_attempted=True)
+    )
+    assert first.cli_args() == ["--passes", "1", "--min-agreement", "1"]
+
+    # Run the producer instead of hand-building the record. A fan-out single
+    # pass dispatches one job per selected aspect, so the marker the engine
+    # writes carries as many jobs as ``select_aspects`` returns — not one.
+    # Stubbing only the transport keeps this a test of the accounting
+    # (``fanout_llm_review`` -> ``consensus_state``) that the merge gate reads,
+    # so a regression to a 1-job record for a single pass fails here.
+    diff = "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+    aspects = core.select_aspects(diff, repo="gptme/gptme-contrib")
+    assert len(aspects) > 1, "a fan-out single pass runs more than one aspect job"
+
+    def _no_findings(prompt: str, **kwargs: object) -> tuple[list[dict], dict]:
+        return [], {}
+
+    # ``fanout_llm_review`` derives ``no_train`` from ``repo_is_sensitive``,
+    # which shells out to ``gh repo view``. Stub it so the test stays hermetic.
+    monkeypatch.setattr(core, "repo_is_sensitive", lambda _repo: False)
+    monkeypatch.setattr(core, "openrouter_review", _no_findings)
+    _, usage = core.fanout_llm_review(
+        owner="gptme",
+        repo="gptme-contrib",
+        pr_number=2709,
+        pr_title="t",
+        pr_body="b",
+        diff=diff,
+        model="openrouter/example/model",
+        api_key="unused",
+        timeout=10,
+        aspects=aspects,
+        passes=first.passes,
+        min_agreement=first.min_agreement,
+    )
+    consensus = core.consensus_state(usage)
+    assert consensus is not None
+    assert consensus["jobs_requested"] == consensus["jobs_answered"] == len(aspects)
+    marker: dict[str, object] = {
+        "sha": "abc",
+        "score": 5,
+        "findings": [],
+        "consensus": consensus,
+    }
+    assert sweep.self_merge_eligible_from_marker(marker)
+    assert not sweep.needs_consensus_upgrade(marker, "abc")
+
+    # Losing one aspect job makes the same record degraded, so the gate must
+    # refuse it — otherwise the fan-out shape would read as evidence regardless.
+    degraded = core.consensus_state(
+        {**usage, "consensus_answered_jobs": len(aspects) - 1}
+    )
+    assert degraded is not None
+    assert not sweep.self_merge_eligible_from_marker({**marker, "consensus": degraded})
+
+    for state in (
+        core.ReviewTargetState(**green, findings_nonblocking=True),
+        core.ReviewTargetState(**green, never_attempted=True, requested=True),
+        core.ReviewTargetState(**green, never_attempted=True, consensus_upgrade=True),
+    ):
+        assert core.PRODUCTION.resolve(state).passes == core.CONSENSUS_PASSES

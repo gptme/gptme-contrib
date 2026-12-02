@@ -5202,7 +5202,8 @@ UNTIL_DRY_MAX_PASSES = 5
 # place that turns that state into flags.
 #
 # Polarity (post ai-review-sweep-consensus-first-on-green-prs):
-#   green + mergeable → 3-pass consensus (merge-gate evidence, requested >= 2)
+#   green + mergeable, no review yet → one complete pass (merge-gate evidence)
+#   green + mergeable, findings disposed → 3-pass consensus
 #   red / pending CI  → until-dry (1-pass waves; 77% vs 59% recall on the
 #                       fix path, and the review cannot unblock a merge yet)
 # A parked next_action once inverted this. Live sweep policy + the dependency
@@ -5785,9 +5786,11 @@ def is_review_only_blocker(mergeability: Mapping[str, object]) -> bool:
 class ProductionReviewPolicy:
     """The one production review configuration.
 
-    Green-CI + mergeable emits 3-pass consensus so a published marker satisfies
-    the self-merge gate. Red/pending CI emits until-dry. Operator ``@review``
-    requests and explicit consensus-upgrade/recall-boost remain overrides.
+    The first review of a green, mergeable PR is one complete pass: the merge
+    gate accepts it as evidence, and three passes only to satisfy a count cost
+    three times as much. A disposed marker still gets 3-pass consensus.
+    Red/pending CI emits until-dry. Operator ``@review`` requests and explicit
+    consensus-upgrade/recall-boost remain overrides.
     """
 
     def resolve(self, state: ReviewTargetState | None = None) -> ReviewConfig:
@@ -5815,14 +5818,15 @@ class ProductionReviewPolicy:
                 until_dry=False,
                 mode=f"recall-boost-{state.recall_boost}",
             )
-        if state.ci_green_mergeable and (
-            state.never_attempted or state.findings_nonblocking
-        ):
-            mode = (
-                "consensus-first"
-                if state.never_attempted
-                else "consensus-first-disposed"
+        if state.ci_green_mergeable and state.never_attempted:
+            # Agreement 1 of 1 *requested*: a 2 clamped to 1 reads as degraded.
+            return ReviewConfig(
+                passes=1,
+                min_agreement=1,
+                until_dry=False,
+                mode="single-pass-first",
             )
+        if state.ci_green_mergeable and state.findings_nonblocking:
             # A disposed marker usually sits at the current head. Without
             # --force, ai-review.py exits "already reviewed", the marker keeps
             # requested=1, and the sweep re-admits the PR every run: on
@@ -5833,8 +5837,8 @@ class ProductionReviewPolicy:
                 passes=CONSENSUS_PASSES,
                 min_agreement=CONSENSUS_MIN_AGREEMENT,
                 until_dry=False,
-                force=mode == "consensus-first-disposed",
-                mode=mode,
+                force=True,
+                mode="consensus-first-disposed",
             )
         return ReviewConfig(
             passes=1,
