@@ -32,10 +32,13 @@ def take(inbox: Path, session_id: str) -> list[str]:
     for pending in sorted((inbox / session_id.lower()).glob("*.pending")):
         taken = pending.with_suffix(".taken")
         try:
+            # Read first: the rename tells the sender the event was delivered, so
+            # an unreadable message must stay pending for it to withdraw.
+            text = pending.read_text(encoding="utf-8")
             pending.rename(taken)
-            texts.append(taken.read_text(encoding="utf-8"))
-        except OSError:
-            continue  # withdrawn, or taken by a parallel hook
+        except (OSError, UnicodeDecodeError):
+            continue  # withdrawn, taken by a parallel hook, or unreadable
+        texts.append(text)
     return texts
 
 

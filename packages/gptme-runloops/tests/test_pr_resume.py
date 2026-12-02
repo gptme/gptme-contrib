@@ -345,3 +345,19 @@ def test_hook_stop_blocks_and_subagents_do_not_consume(tmp_path) -> None:
     )
     assert outputs[0] == ""
     assert json.loads(outputs[1])["decision"] == "block"
+
+
+def test_hook_leaves_an_unreadable_message_for_the_sender(tmp_path) -> None:
+    """Renaming before reading reported an unread message as delivered (#2736)."""
+    box = tmp_path / OWNER
+    box.mkdir()
+    (box / "1.pending").write_text("readable")
+    (box / "2.pending").write_bytes(b"\xff")
+    (box / "3.pending").mkdir()  # read raises an OSError
+    out = run_hook(tmp_path, hook_event_name="PostToolUse", session_id=OWNER)
+    assert "readable" in out
+    assert sorted(p.name for p in box.iterdir()) == [
+        "1.taken",
+        "2.pending",
+        "3.pending",
+    ]
