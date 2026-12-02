@@ -628,3 +628,32 @@ def test_e2e_failed_file_level_post_keeps_the_finding_in_summary_and_marker(
     state = w.marker_state(final)
     assert state.get("findings"), state
     assert any(f.get("severity") == "P1" for f in state["findings"]), state
+
+
+def test_reviewer_is_told_which_changed_files_the_diff_omits():
+    """The posted review always said so; the model did not (ErikBjare/bob#1723)."""
+    lock = "diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n"
+    lock += "@@ -1 +1 @@\n-old\n+new\n"
+    io = _peer_io([])
+
+    def run(cmd, **kw):
+        out = DIFF + lock if cmd[:3] == ["gh", "pr", "diff"] else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    seen: dict = {}
+
+    def llm_review_call(*a, **kw):
+        seen.update(kw)
+        raise ReviewError("stop after the prompt inputs are known")
+
+    io.run = run
+    io.review_key = lambda: "k"
+    io.preload_files = lambda *a, **kw: (
+        {},
+        set(),
+        {"files_in_diff": 1, "files_preloaded": 0, "files_truncated": 1},
+    )
+    io.llm_review_call = llm_review_call
+    writer.bind_io(io).review_main(["alice/repo", "7", "--engine", "llm", "--dry-run"])
+    assert "uv.lock" not in seen["diff"]
+    assert "- uv.lock" in seen["note"]
