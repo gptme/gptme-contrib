@@ -201,3 +201,58 @@ def test_threads_are_read_only_on_a_collision(existing, reads):
 
     _publish([_finding()], existing, fetch)
     assert len(calls) == reads
+
+
+def _reply(id, parent, body, login):
+    return {
+        "id": id,
+        "in_reply_to_id": parent,
+        "body": body,
+        "user": {"login": login},
+        "original_commit_id": HEAD,
+    }
+
+
+@pytest.mark.parametrize(
+    ("login", "body", "reposts"),
+    [
+        pytest.param(
+            "ErikBjare", "erbot review: Follow-up, not blocking.", False, id="trusted"
+        ),
+        pytest.param(
+            "ErikBjare", "Accepted as follow-up.", False, id="trusted-follow-up"
+        ),
+        pytest.param(
+            "TimeToBuildBob", "erbot review: not blocking.", True, id="pr-author"
+        ),
+        pytest.param("ErikBjare", "Good catch, fixing.", True, id="trusted-no-accept"),
+    ],
+)
+def test_only_a_trusted_disposition_suppresses_a_resolved_repost(login, body, reposts):
+    """A resolved finding stays down only when a trusted reviewer accepted it."""
+    _, posted = _publish(
+        [_finding()],
+        [_existing(11), _reply(12, 11, body, login)],
+        lambda: [_thread(11, resolved=True)],
+    )
+    assert bool(posted) is reposts
+
+
+def test_a_trusted_disposition_on_a_nested_reply_counts():
+    existing = [
+        _existing(11),
+        _reply(12, 11, "why?", "TimeToBuildBob"),
+        _reply(13, 12, "not blocking", "ErikBjare"),
+    ]
+    _, posted = _publish([_finding()], existing, lambda: [_thread(11, resolved=True)])
+    assert posted == []
+
+
+def test_a_disposition_on_another_finding_does_not_suppress():
+    existing = [
+        _existing(11),
+        _existing(20, fp="other"),
+        _reply(21, 20, "not blocking", "ErikBjare"),
+    ]
+    _, posted = _publish([_finding()], existing, lambda: [_thread(11, resolved=True)])
+    assert posted == [_finding()["body"]]

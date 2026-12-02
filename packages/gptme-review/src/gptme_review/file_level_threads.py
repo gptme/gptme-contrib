@@ -17,6 +17,39 @@ import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Any
 
+#: Logins whose reply can settle a finding as accepted. Identity, not
+#: ``author_association``: the PR author (``TimeToBuildBob``) is also a ``member``,
+#: so an association test would let the author wave through its own findings.
+#: ``ErikBjare`` is the maintainer account erbot replies from ("erbot review: ...").
+TRUSTED_DISPOSITION_LOGINS = frozenset({"ErikBjare"})
+
+#: Phrases in a trusted reply that accept a finding without requiring a fix.
+DISPOSITION_PHRASES = (
+    "not blocking",
+    "non-blocking",
+    "accepted as follow-up",
+    "accepted as a follow-up",
+    "accepted as followup",
+    "follow-up owed",
+    "won't fix",
+    "wontfix",
+    "wont fix",
+)
+
+
+def is_trusted_disposition(comment: Mapping[str, object]) -> bool:
+    """Whether a reply is a trusted reviewer's acceptance of the finding it answers.
+
+    Bound to the comment author's login, never to the body alone: the same text
+    from the PR author must not settle a finding.
+    """
+    user = comment.get("user")
+    login = user.get("login") if isinstance(user, Mapping) else None
+    if login not in TRUSTED_DISPOSITION_LOGINS:
+        return False
+    lowered = str(comment.get("body") or "").lower()
+    return any(p in lowered for p in DISPOSITION_PHRASES)
+
 
 def existing_finding_roots(
     run: Callable[..., Any],
@@ -25,8 +58,11 @@ def existing_finding_roots(
     full_sha: str,
     thread_entry: Callable[[str], dict | None],
     error: type[Exception],
-) -> dict[str, set[int | None]]:
-    """``fp -> thread root ids`` for findings already posted at ``full_sha``.
+) -> tuple[dict[str, set[int | None]], set[int]]:
+    """``(fp -> thread root ids, dispositioned root ids)`` at ``full_sha``.
+
+    The second element holds the thread roots carrying a reply from a trusted
+    reviewer identity that accepts the finding (:func:`is_trusted_disposition`).
 
     Scoped to the current head on purpose. A fingerprint from an older commit
     must not suppress re-posting: a still-reproducing finding whose earlier
@@ -80,7 +116,14 @@ def existing_finding_roots(
         c["id"]: c for c in comments if isinstance(c.get("id"), int)
     }
     roots: dict[str, set[int | None]] = {}
+    dispositioned: set[int] = set()
     for comment in comments:
+        if comment.get("in_reply_to_id") is not None and is_trusted_disposition(
+            comment
+        ):
+            reply_root = _thread_root(comment, parent_of)
+            if reply_root is not None:
+                dispositioned.add(reply_root)
         entry = thread_entry(str(comment.get("body") or ""))
         if not (entry and entry.get("fp")):
             continue
@@ -112,7 +155,7 @@ def existing_finding_roots(
         if posted_head != full_sha:
             continue
         roots.setdefault(str(entry["fp"]), set()).add(root)
-    return roots
+    return roots, dispositioned
 
 
 def _thread_root(
@@ -138,6 +181,7 @@ def live_finding_fps(
     roots: Mapping[str, Collection[int | None]],
     wanted: Collection[str],
     fetch_threads: Callable[[], Sequence[Mapping[str, object]]],
+    dispositioned: Collection[int] = (),
 ) -> set[str]:
     """Fingerprints in *wanted* that are already posted and must not be re-posted.
 
@@ -152,11 +196,19 @@ def live_finding_fps(
     time rather than reused from the start of the review, which can be tens of
     minutes older.
 
+    A fingerprint with a thread in *dispositioned* (a trusted reviewer accepted
+    it) is never re-posted, resolved or not: re-raising it would turn a finding
+    the reviewer already accepted as a follow-up back into a merge blocker.
+
     A thread whose state cannot be read counts as live: "could not read" must
     not become permission to stack a duplicate thread.
     """
     relevant = set(roots) & set(wanted)
-    colliding = {fp for fp in wanted if fp in roots}
+    colliding = {
+        fp
+        for fp in wanted
+        if fp in roots and not any(r in dispositioned for r in roots[fp])
+    }
     if not colliding:
         return relevant
     try:
@@ -208,7 +260,9 @@ def post_file_level_comments(
     raised, so one bad comment cannot discard the whole publication.
     """
     try:
-        roots = existing_finding_roots(run, repo, number, full_sha, thread_entry, error)
+        roots, dispositioned = existing_finding_roots(
+            run, repo, number, full_sha, thread_entry, error
+        )
     except error as exc:
         print(
             f"warning: {exc}; leaving {len(comments)} file-level finding(s) in "
@@ -218,7 +272,9 @@ def post_file_level_comments(
         return 0, len(comments), {}
     entries = [thread_entry(str(comment.get("body") or "")) for comment in comments]
     wanted = {str(e["fp"]) for e in entries if e and e.get("fp")}
-    already = live_finding_fps(roots, wanted, fetch_threads or (lambda: []))
+    already = live_finding_fps(
+        roots, wanted, fetch_threads or (lambda: []), dispositioned
+    )
     posted = failed = 0
     created_ids: dict[str, int] = {}
     for comment, entry in zip(comments, entries):
