@@ -1557,6 +1557,9 @@ def test_first_review_of_a_green_pr_is_one_pass_the_gate_accepts(
     def _no_findings(prompt: str, **kwargs: object) -> tuple[list[dict], dict]:
         return [], {}
 
+    # ``fanout_llm_review`` derives ``no_train`` from ``repo_is_sensitive``,
+    # which shells out to ``gh repo view``. Stub it so the test stays hermetic.
+    monkeypatch.setattr(core, "repo_is_sensitive", lambda _repo: False)
     monkeypatch.setattr(core, "openrouter_review", _no_findings)
     _, usage = core.fanout_llm_review(
         owner="gptme",
