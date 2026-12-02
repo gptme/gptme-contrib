@@ -716,8 +716,10 @@ _PATTERNS: list[Pattern] = [
             # its own line or have the value wrapped below it: PHP and Ruby
             # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
             # ``'password' =>\n    'value'``. Safe because both the key and
-            # the value must still be literals.
-            r"[ \t\r\n]*=>[ \t\r\n]*"
+            # the value must still be literals. A wrapped ``=>`` must be indented:
+            # at column 0 it is an irb/pry result echo (``x = "password"`` then
+            # ``=> "password"``), not a hash entry (review P2, #2686).
+            r"[ \t\r\n]*(?<![\r\n])=>[ \t\r\n]*"
             r"(?P<quote>['\"])(?P<value>"
             r"(?:(?:\\[\s\S]|(?!(?P=quote))[^\\])+(?=(?P=quote))"
             r"|(?:\\[^\r\n]|\\(?=[\r\n]|\Z)|(?!(?P=quote))[^\\\r\n])+)"
