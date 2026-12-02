@@ -6,6 +6,7 @@ import pytest
 from gptme_voice.realtime.openai_client import (
     OpenAIRealtimeClient,
 )
+from gptme_voice.realtime.xai_client import XAIRealtimeClient
 
 from .voice_fakes import _FakeWebSocket
 
@@ -427,10 +428,16 @@ def test_typed_message_waits_for_a_requested_reply_and_cancels_it() -> None:
     asyncio.run(_exercise())
 
 
-@pytest.mark.parametrize("echoes_metadata", [True, False])
-def test_typed_message_waits_for_its_own_reply(echoes_metadata: bool) -> None:
-    """An injected reply's response.created doesn't acknowledge the typed one,
-    unless the provider doesn't echo metadata (nothing to tell them apart)."""
+# How each provider reports a reply requested without metadata (seen live):
+# OpenAI sends null, xAI leaves the key out.
+@pytest.mark.parametrize(
+    ("client_cls", "untagged_response"),
+    [(OpenAIRealtimeClient, {"metadata": None}), (XAIRealtimeClient, {})],
+)
+def test_typed_message_waits_for_its_own_reply(
+    client_cls: type[OpenAIRealtimeClient], untagged_response: dict
+) -> None:
+    """An injected reply's response.created doesn't acknowledge the typed one."""
 
     async def _exercise() -> None:
         fake_ws = _FakeWebSocket()
@@ -442,10 +449,7 @@ def test_typed_message_waits_for_its_own_reply(echoes_metadata: bool) -> None:
             mp.setattr(
                 "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
             )
-            mp.setattr(
-                OpenAIRealtimeClient, "_ECHOES_RESPONSE_METADATA", echoes_metadata
-            )
-            client = OpenAIRealtimeClient(api_key="test-key")
+            client = client_cls(api_key="test-key")
             await client.connect()
             await client._handle_event({"type": "session.updated"})
             typed = asyncio.create_task(client.send_typed_message("hello"))
@@ -455,25 +459,24 @@ def test_typed_message_waits_for_its_own_reply(echoes_metadata: bool) -> None:
 
             # The injected reply starts first; it carries no metadata.
             await client._handle_event(
-                {"type": "response.created", "response": {"metadata": None}}
+                {"type": "response.created", "response": untagged_response}
             )
             await asyncio.sleep(0.02)
-            assert typed.done() is not echoes_metadata
-            if echoes_metadata:
-                metadata = create["response"]["metadata"]
-                await client._handle_event(
-                    {
-                        "type": "response.created",
-                        "response": {"metadata": {"typed_message": "another"}},
-                    }
-                )
-                await asyncio.sleep(0.02)
-                assert not typed.done()
-                await client._handle_event(
-                    {"type": "response.created", "response": {"metadata": metadata}}
-                )
-            else:
-                assert "response" not in create
+            assert not typed.done()
+            await client._handle_event(
+                {
+                    "type": "response.created",
+                    "response": {"metadata": {"typed_message": "another"}},
+                }
+            )
+            await asyncio.sleep(0.02)
+            assert not typed.done()
+            await client._handle_event(
+                {
+                    "type": "response.created",
+                    "response": {"metadata": create["response"]["metadata"]},
+                }
+            )
             assert await asyncio.wait_for(typed, 1) is False
             assert client._typed_response_tag is None
             await client.disconnect()
