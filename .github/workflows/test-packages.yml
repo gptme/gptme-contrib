@@ -435,8 +435,10 @@ jobs:
   # and a failed run: `discover` only takes push baselines from successful runs.
   # Skipped in the merge queue (metric only; the queue branch is temporary).
   type-coverage:
-    needs: typecheck
-    if: github.event_name != 'merge_group'
+    needs: [typecheck, changes]
+    # Same gate as `typecheck`: a skipped dependency counts as success(), so
+    # without this the metric would run on PRs that changed no package code.
+    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs.changes.outputs.packages == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
