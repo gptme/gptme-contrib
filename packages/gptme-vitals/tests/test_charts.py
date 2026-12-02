@@ -280,3 +280,44 @@ def test_meter_good_high_flags_low_ratios(ratio: float, color: str) -> None:
 def test_column_chart_without_highlight_uses_one_colour() -> None:
     html = c.column_chart("t", DAYS, list(range(1, 15)))
     assert "var(--s1)" in html and "var(--viz-deemph)" not in html
+
+
+def _tick_labels(html: str) -> list[tuple[float, str]]:
+    """(x, label) for every centred text — in dot_timeline those are the ticks."""
+    return [
+        (float(x), lab)
+        for x, lab in re.findall(
+            r'<text x="([\d.]+)" y="[\d.]+" text-anchor="middle">([^<]+)</text>', html
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"warn_days": 7, "crit_days": 7.1},
+        {"crit_days": 6, "horizon_days": 7},
+        {"warn_days": 58, "horizon_days": 60},
+        {"warn_days": 0.1},
+        {"warn_days": 3, "crit_days": 6},
+    ],
+)
+def test_dot_timeline_ticks_never_overlap(kwargs: dict) -> None:
+    html = c.dot_timeline("t", [{"name": "a", "age_days": 2}], **kwargs)
+    xs = sorted(x for x, _ in _tick_labels(html))
+    assert len(xs) >= 2
+    for left, right in zip(xs, xs[1:]):
+        assert right - left >= 28, f"labels {left:.1f} and {right:.1f} overlap"
+
+
+def test_dot_timeline_keeps_axis_anchors_over_colliding_edges() -> None:
+    # A band edge within 28px of an anchor gives way; the anchor stays labelled.
+    # At horizon=60, x(58) and x(60) are ~5px apart.
+    html = c.dot_timeline("t", [{"name": "a", "age_days": 2}], warn_days=58)
+    labels = [lab for _, lab in _tick_labels(html)]
+    assert "60d+" in labels and "58d" not in labels
+
+    # At horizon=60, x(0) and x(0.1) are ~15px apart.
+    html = c.dot_timeline("t", [{"name": "a", "age_days": 2}], warn_days=0.1)
+    labels = [lab for _, lab in _tick_labels(html)]
+    assert "now" in labels and "0.1d" not in labels
