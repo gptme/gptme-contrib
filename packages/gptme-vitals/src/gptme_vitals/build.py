@@ -17,6 +17,7 @@ import json
 import os
 import tempfile
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -78,6 +79,33 @@ def headline_link(
     return link
 
 
+def _dimension_source_timestamp(pages: Iterable[PageEnvelope | None]) -> str | None:
+    """Oldest contributing observation, or unknown if any source age is unknown.
+
+    An existing projection can name evidence older than its page envelope. Keep
+    that age too, rather than making an old observation fresh when rerendered.
+    """
+    oldest: tuple[datetime, str] | None = None
+    for page in pages:
+        if page is None:
+            return None
+        values = [page.generated_at]
+        if page.core and "source_timestamp" in page.core:
+            values.append(page.core["source_timestamp"])
+        for value in values:
+            if not isinstance(value, str):
+                return None
+            try:
+                stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if stamp.tzinfo is None or stamp.utcoffset() is None:
+                return None
+            if oldest is None or stamp < oldest[0]:
+                oldest = stamp, value
+    return oldest[1] if oldest is not None else None
+
+
 def derive_core(
     registry: RouteRegistry,
     envelopes: Iterable[PageEnvelope],
@@ -130,6 +158,10 @@ def derive_core(
         owners: dict[str, str] = {}
         for page in pages:
             for key, value in (page.core or {}).items():
+                if key == "source_timestamp":
+                    # Provenance is combined below, not an ordinary projection
+                    # key that must have a single owner within the dimension.
+                    continue
                 if key in RESERVED_DIMENSION_KEYS:
                     raise BuildError(
                         f"{page.slug}: core key {key!r} is computed by the rollup"
@@ -148,6 +180,9 @@ def derive_core(
             "status": str(rollup.status),
             "pages_total": rollup.pages_total,
             "pages_unknown": rollup.pages_unknown,
+            "source_timestamp": _dimension_source_timestamp(
+                by_slug.get(route.slug) for route in routes
+            ),
         }
         statuses.append(
             PageEnvelope(

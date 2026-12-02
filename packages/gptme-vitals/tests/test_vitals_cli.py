@@ -105,6 +105,7 @@ def test_full_build_writes_pages_and_derived_files(tmp_path: Path) -> None:
         "status": "healthy",
         "pages_total": 1,
         "pages_unknown": 0,
+        "source_timestamp": NOW,
     }
     assert (
         json.loads((tmp_path / "public/headline.json").read_text())["value"]
@@ -181,10 +182,16 @@ def test_envelope_page_failure_exits_nonzero_and_keeps_publishing(
         assert not target.exists()
 
 
-def test_partial_build_keeps_the_other_pages_in_core(tmp_path: Path) -> None:
+def test_partial_build_keeps_the_other_pages_in_core(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gptme_vitals.build as build
+
     _run(tmp_path, _all(sessions=_emitter("sessions", Status.DOWN)))
     assert _core(tmp_path)["status"] == "down"
-    # Rebuild only `services`: the stored `sessions: down` must still count.
+    # Rebuild only `services`: the stored `sessions: down` and its age still count.
+    later = "2026-11-07T21:00:00Z"
+    monkeypatch.setattr(build, "utcnow_rfc3339", lambda: later)
     code, lines = _run(tmp_path, _all(), pages=("services",))
     assert code == 0
     assert not any(
@@ -192,6 +199,8 @@ def test_partial_build_keeps_the_other_pages_in_core(tmp_path: Path) -> None:
     )
     assert _core(tmp_path)["status"] == "down"
     assert _core(tmp_path)["activity"]["status"] == "down"
+    assert _core(tmp_path)["activity"]["source_timestamp"] == NOW
+    assert _core(tmp_path)["generated_at"] == later
 
 
 def test_private_page_counts_the_same_on_a_partial_rebuild(tmp_path: Path) -> None:

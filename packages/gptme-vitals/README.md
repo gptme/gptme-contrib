@@ -360,9 +360,18 @@ write_core_files("state/vitals", core, headline)
 ```
 
 - A dimension is `{**allowlisted page core projections, status, pages_total,
-  pages_unknown}`. The computed fields are written last and a page's `core`
-  may not set them; two pages in one dimension may not share a key. `detail`
-  never takes part, so the file is safe to pull across agents by construction.
+  pages_unknown, source_timestamp}`. Status and page counts are reserved computed
+  fields; two pages in one dimension may not share an ordinary projection key.
+  `detail` never takes part, so the file is safe to pull across agents by construction.
+- `source_timestamp` preserves the oldest contributing page's `generated_at`,
+  compared as timezone-aware instants. Pages may also project `source_timestamp`
+  when their evidence is older than their envelope; the oldest of those dates and
+  the envelope dates wins. Multiple pages may supply this provenance field.
+  A missing page, invalid/timezone-naive envelope date, or explicitly unknown or
+  invalid projected date makes the dimension timestamp `null`. A known sibling
+  cannot hide an unknown source age. Root `generated_at` remains the build time;
+  rebuilding another page cannot refresh a dimension's observation time. This
+  provenance field does not change statuses or infer staleness thresholds.
 - A route that declares a dimension but emitted no envelope is a **counted blind
   page**: it raises `pages_total` and `pages_unknown`, and a dimension whose
   pages are all blind is `unknown`, never `healthy`. The overall status is the
