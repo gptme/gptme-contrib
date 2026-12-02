@@ -366,3 +366,34 @@ def test_latest_checks_never_compares_a_job_id_with_a_run_id() -> None:
     )
     kept = latest_checks([older, newer])
     assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_keeps_the_newest_failure_in_every_order() -> None:
+    # Regression: a pairwise fold kept an older failure when the newest run was
+    # also a failure (a failure-to-failure swap was refused), so that older run
+    # became the comparison point and an intermediate SUCCESS won in some
+    # rollup orders. The newest run is the failure, so every order must report
+    # FAILURE.
+    from itertools import permutations
+
+    runs = [
+        _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+        _check("test", "SUCCESS", "2026-12-01T23:10:00Z"),
+        _check("test", "FAILURE", "2026-12-02T00:41:17Z"),
+    ]
+    for order in permutations(runs):
+        kept = latest_checks(list(order))
+        assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_newer_skipped_keeps_an_intervening_success() -> None:
+    # A skip must not launder an older failure, but a SUCCESS between them is a
+    # real pass: the newest skip inherits the newest verdict-bearing run.
+    runs = [
+        _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+        _check("test", "SUCCESS", "2026-12-01T23:10:00Z"),
+        _check("test", "SKIPPED", "2026-12-02T00:41:17Z"),
+    ]
+    for order in (runs, runs[::-1]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]

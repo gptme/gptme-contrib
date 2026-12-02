@@ -132,29 +132,17 @@ def _is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
     return candidate_time > current_time
 
 
-_PASSING = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+_SKIPS = {"SKIPPED", "NEUTRAL"}
 
 
-def _may_replace(newer: dict[str, Any], older: dict[str, Any]) -> bool:
-    """Whether a newer run may stand in for an older one of the same context.
+def _is_skip(check: dict[str, Any]) -> bool:
+    """A completed run that was skipped or reported neutral: no verdict."""
+    return str(check.get("conclusion") or "").upper() in _SKIPS
 
-    A newer run that is not a real pass (``SKIPPED``/``NEUTRAL``, or anything
-    else) must not launder an older non-passing run: a second run at the same
-    head whose ``if:``/change-detection resolves differently (label, reopen,
-    base change) can skip a job that failed an earlier time. Only ``SUCCESS``
-    clears an older failure; an older ``CANCELLED`` is the superseded-run shape
-    and is replaced by any newer run.
-    """
-    older_conclusion = str(older.get("conclusion") or "").upper()
-    older_status = str(older.get("status") or "").upper()
-    if older_status == "COMPLETED" and (
-        older_conclusion in _PASSING or older_conclusion == "CANCELLED"
-    ):
-        return True
-    return (
-        str(newer.get("status") or "").upper() == "COMPLETED"
-        and str(newer.get("conclusion") or "").upper() == "SUCCESS"
-    )
+
+def _is_cancelled(check: dict[str, Any]) -> bool:
+    """A run that ended ``CANCELLED``: aborted, so not a verdict either."""
+    return str(check.get("conclusion") or "").upper() == "CANCELLED"
 
 
 def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -173,8 +161,19 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     untouched, so a commit status can never shadow a same-named check run. A
     check run that never started still collapses: see :func:`_is_newer` for why
     treating it as newest is the fail-closed choice.
+
+    Selection is order-independent. A pairwise fold that kept an older run
+    whenever a newer one could not stand in for it made the verdict depend on
+    the order of ``statusCheckRollup``: once a newer non-passing run failed to
+    replace an older failure, that older run became the comparison point for
+    the rest, so an intermediate ``SUCCESS`` could win and hide the newest
+    failure. The newest run per context is therefore chosen first and reported
+    as-is, except for a newest ``SKIPPED``/``NEUTRAL`` run: that carries no
+    verdict of its own, so the newest verdict-bearing run is reported instead —
+    a skip cannot launder an older failure, while an intervening ``SUCCESS``
+    still counts. A newest ``CANCELLED`` run is kept and fails closed.
     """
-    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     passthrough: list[dict[str, Any]] = []
     for check in status_checks:
         if not isinstance(check, dict):
@@ -185,12 +184,22 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             passthrough.append(check)
             continue
         key = (str(check.get("workflowName") or ""), str(name))
-        previous = latest.get(key)
-        if previous is None:
-            latest[key] = check
-        elif _is_newer(check, previous):
-            latest[key] = check if _may_replace(check, previous) else previous
-        elif not _may_replace(previous, check):
-            # ``check`` is the older run and ``previous`` may not replace it.
-            latest[key] = check
-    return passthrough + list(latest.values())
+        groups.setdefault(key, []).append(check)
+    latest: list[dict[str, Any]] = []
+    for entries in groups.values():
+        newest = entries[0]
+        for entry in entries[1:]:
+            if _is_newer(entry, newest):
+                newest = entry
+        chosen = newest
+        if _is_skip(newest):
+            # A skip/neutral run carries no verdict of its own. Report the
+            # newest run that does, so the result never depends on iteration
+            # order and an older failure stays visible.
+            for entry in entries:
+                if entry is newest or _is_skip(entry) or _is_cancelled(entry):
+                    continue
+                if chosen is newest or _is_newer(entry, chosen):
+                    chosen = entry
+        latest.append(chosen)
+    return passthrough + latest
