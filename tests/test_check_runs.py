@@ -301,3 +301,68 @@ def test_latest_checks_keeps_a_rerun_cancelled_by_hand() -> None:
     for order in ([older, cancelled_rerun], [cancelled_rerun, older]):
         kept = latest_checks(order)
         assert [c["conclusion"] for c in kept] == ["CANCELLED"]
+
+
+def _ids(name: str, conclusion: str, started_at: str, url: str) -> dict[str, Any]:
+    return {**_check(name, conclusion, started_at), "detailsUrl": url}
+
+
+def test_latest_checks_newer_skipped_does_not_launder_older_failure() -> None:
+    for order in (1, -1):
+        kept = latest_checks(
+            [
+                _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+                _check("test", "SKIPPED", "2026-12-02T00:41:17Z"),
+            ][::order]
+        )
+        assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_newer_neutral_does_not_launder_older_failure() -> None:
+    for order in (1, -1):
+        kept = latest_checks(
+            [
+                _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+                _check("test", "NEUTRAL", "2026-12-02T00:41:17Z"),
+            ][::order]
+        )
+        assert [c["conclusion"] for c in kept] == ["FAILURE"]
+
+
+def test_latest_checks_newer_success_replaces_older_failure() -> None:
+    kept = latest_checks(
+        [
+            _check("test", "FAILURE", "2026-12-01T22:37:25Z"),
+            _check("test", "SUCCESS", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_newer_skipped_replaces_older_cancelled() -> None:
+    kept = latest_checks(
+        [
+            _check("test", "CANCELLED", "2026-12-01T22:37:25Z"),
+            _check("test", "SKIPPED", "2026-12-02T00:41:17Z"),
+        ]
+    )
+    assert [c["conclusion"] for c in kept] == ["SKIPPED"]
+
+
+def test_latest_checks_never_compares_a_job_id_with_a_run_id() -> None:
+    # Job ids and run ids are different sequences: a large run id must not
+    # outrank a small-but-newer job id. Fall back to timestamps instead.
+    older = _ids(
+        "test",
+        "SUCCESS",
+        "2026-12-01T22:37:25Z",
+        "https://github.com/o/r/actions/runs/900000000",
+    )
+    newer = _ids(
+        "test",
+        "FAILURE",
+        "2026-12-02T00:41:17Z",
+        "https://github.com/o/r/actions/runs/1/job/5",
+    )
+    kept = latest_checks([older, newer])
+    assert [c["conclusion"] for c in kept] == ["FAILURE"]

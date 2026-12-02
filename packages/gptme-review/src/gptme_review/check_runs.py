@@ -35,15 +35,22 @@ def _time_key(check: dict[str, Any]) -> str:
     return ""
 
 
-def _run_id(check: dict[str, Any]) -> int | None:
-    """Creation-ordered id for a check run, when the rollup exposes one."""
+def _run_id(check: dict[str, Any]) -> tuple[str, int] | None:
+    """Creation-ordered ``(kind, id)`` for a check run, when the rollup has one.
+
+    Job ids, workflow-run ids and ``databaseId`` come from different sequences,
+    so :func:`_is_newer` compares an id only against one of the same kind.
+    """
     for field in ("databaseId", "database_id"):
         value = check.get(field)
         if isinstance(value, int) and value > 0:
-            return value
+            return ("database", value)
     url = str(check.get("detailsUrl") or check.get("details_url") or "")
-    match = _JOB_ID_RE.search(url) or _RUN_ID_RE.search(url)
-    return int(match.group(1)) if match else None
+    match = _JOB_ID_RE.search(url)
+    if match:
+        return ("job", int(match.group(1)))
+    match = _RUN_ID_RE.search(url)
+    return ("run", int(match.group(1))) if match else None
 
 
 def _field_time(check: dict[str, Any], *fields: str) -> str:
@@ -91,8 +98,12 @@ def _is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
     """
     candidate_id = _run_id(candidate)
     current_id = _run_id(current)
-    if candidate_id is not None and current_id is not None:
-        return candidate_id > current_id
+    if (
+        candidate_id is not None
+        and current_id is not None
+        and candidate_id[0] == current_id[0]
+    ):
+        return candidate_id[1] > current_id[1]
     candidate_superseded = _is_superseded_cancel(candidate)
     current_superseded = _is_superseded_cancel(current)
     if candidate_superseded != current_superseded:
@@ -119,6 +130,31 @@ def _is_newer(candidate: dict[str, Any], current: dict[str, Any]) -> bool:
     if not current_time:
         return False
     return candidate_time > current_time
+
+
+_PASSING = {"SUCCESS", "SKIPPED", "NEUTRAL"}
+
+
+def _may_replace(newer: dict[str, Any], older: dict[str, Any]) -> bool:
+    """Whether a newer run may stand in for an older one of the same context.
+
+    A newer run that is not a real pass (``SKIPPED``/``NEUTRAL``, or anything
+    else) must not launder an older non-passing run: a second run at the same
+    head whose ``if:``/change-detection resolves differently (label, reopen,
+    base change) can skip a job that failed an earlier time. Only ``SUCCESS``
+    clears an older failure; an older ``CANCELLED`` is the superseded-run shape
+    and is replaced by any newer run.
+    """
+    older_conclusion = str(older.get("conclusion") or "").upper()
+    older_status = str(older.get("status") or "").upper()
+    if older_status == "COMPLETED" and (
+        older_conclusion in _PASSING or older_conclusion == "CANCELLED"
+    ):
+        return True
+    return (
+        str(newer.get("status") or "").upper() == "COMPLETED"
+        and str(newer.get("conclusion") or "").upper() == "SUCCESS"
+    )
 
 
 def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -150,6 +186,11 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         key = (str(check.get("workflowName") or ""), str(name))
         previous = latest.get(key)
-        if previous is None or _is_newer(check, previous):
+        if previous is None:
+            latest[key] = check
+        elif _is_newer(check, previous):
+            latest[key] = check if _may_replace(check, previous) else previous
+        elif not _may_replace(previous, check):
+            # ``check`` is the older run and ``previous`` may not replace it.
             latest[key] = check
     return passthrough + list(latest.values())
