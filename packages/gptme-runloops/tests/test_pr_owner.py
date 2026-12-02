@@ -240,6 +240,29 @@ def test_gh_json_single_page_list_endpoint(monkeypatch):
     ]
 
 
+def test_gh_json_empty_list_endpoint_is_not_indexed(monkeypatch):
+    # A PR with no commits yields `[]`; `pages[0]` must not raise IndexError.
+    _gh_stdout(monkeypatch, [])
+    assert pr_owner.gh_json("repos/o/r/pulls/1/commits") == []
+
+
+def test_gh_json_non_json_output_raises_subprocess_error(monkeypatch):
+    monkeypatch.setattr(
+        pr_owner.subprocess, "run", lambda *a, **k: _Proc("not json at all")
+    )
+    with pytest.raises(pr_owner.subprocess.SubprocessError, match="non-JSON"):
+        pr_owner.gh_json("repos/o/r/pulls/1")
+
+
+def test_gh_json_missing_binary_raises_subprocess_error(monkeypatch):
+    def boom(*a, **k):
+        raise FileNotFoundError("gh")
+
+    monkeypatch.setattr(pr_owner.subprocess, "run", boom)
+    with pytest.raises(pr_owner.subprocess.SubprocessError, match="not found"):
+        pr_owner.gh_json("repos/o/r/pulls/1")
+
+
 # --- end to end ---
 
 
@@ -318,3 +341,15 @@ def test_cli_prints_the_decision(tmp_path, monkeypatch):
     assert json.loads(result.output)["route"] == "resume"
     bad = CliRunner().invoke(cli.main, [*args[:1], "nonsense", *args[2:]])
     assert bad.exit_code == 2
+
+
+def test_cli_reports_a_missing_gh_as_a_clean_error(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise FileNotFoundError("gh")
+
+    monkeypatch.setattr(pr_owner.subprocess, "run", boom)
+    args = ["pr-owner", REF, "--workspace", str(tmp_path), "--trusted-author", "Bot"]
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == 1, result.output
+    assert "GitHub read failed" in result.output
+    assert "Traceback" not in result.output

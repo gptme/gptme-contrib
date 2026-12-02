@@ -267,18 +267,35 @@ def decide_route(
 
 
 def gh_json(path: str) -> Any:
-    """GET a (possibly paginated) GitHub API path."""
-    proc = subprocess.run(
-        ["gh", "api", "--paginate", "--slurp", path],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
-    )
-    pages = json.loads(proc.stdout)
-    if pages and isinstance(pages[0], list):
+    """GET a (possibly paginated) GitHub API path.
+
+    Failures surface as ``subprocess.SubprocessError`` so the CLI can turn them
+    into one readable error: a missing ``gh`` binary, a non-zero exit, or a
+    response that is not JSON all mean "could not read GitHub", not a crash.
+    """
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "--paginate", "--slurp", path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+    except FileNotFoundError as e:
+        raise subprocess.SubprocessError("gh executable not found") from e
+    try:
+        pages = json.loads(proc.stdout)
+    except json.JSONDecodeError as e:
+        raise subprocess.SubprocessError(
+            f"gh returned non-JSON output: {proc.stdout[:200]!r}"
+        ) from e
+    if isinstance(pages, list) and pages and isinstance(pages[0], list):
         return [row for page in pages for row in page]
-    return pages[0]
+    # A single-object endpoint yields ``[object]``; an empty list endpoint
+    # (e.g. a PR with no commits) yields ``[]`` and must not be indexed.
+    if isinstance(pages, list):
+        return pages[0] if pages else []
+    return pages
 
 
 def route_pr_event(

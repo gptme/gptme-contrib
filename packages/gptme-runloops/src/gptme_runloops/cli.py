@@ -1053,7 +1053,7 @@ def pr_owner_cmd(
                 cold_max_context_tokens=cold_max_context_tokens,
             ),
         )
-    except subprocess.SubprocessError as e:
+    except (subprocess.SubprocessError, FileNotFoundError) as e:
         detail = (getattr(e, "stderr", None) or "").strip()
         raise click.ClickException(f"GitHub read failed: {detail or e}")
     click.echo(_json.dumps(decision.to_dict()))
