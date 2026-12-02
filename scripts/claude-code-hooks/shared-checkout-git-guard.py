@@ -700,6 +700,8 @@ def _classify(
         longs, paths, shorts = _split_args(
             args, "", ("--chmod", "--pathspec-from-file")
         )
+        if "--dry-run" in longs or "n" in shorts:
+            return None, False
         if (("--all" in longs or "A" in shorts) and not paths) or _whole_tree(
             paths, base
         ):
@@ -758,9 +760,7 @@ def _staging_reason(rule: str, target: Path) -> str:
         f"Blocked `{rule}` in {target}: it stages everything in the tree, "
         "including other sessions' edits, generated files and anything "
         "secret that isn't ignored. Stage the paths you changed "
-        "(`git add <paths>`, `git commit <paths>`). A repo that really needs "
-        "broad staging can opt out with "
-        "`git config safety.allowBroadStaging true`."
+        "(`git add <paths>`, `git commit <paths>`)."
     )
 
 
@@ -823,6 +823,9 @@ def detect(
     # Every known directory the command passes through: an unresolvable
     # path reached from any of them may be inside it.
     seen: set[Path] = {cwd}
+    # Repos created by `git init` earlier in this command (only when the init
+    # ran in a single known directory): their initial import may stage broadly.
+    fresh: set[Path] = set()
     for kind, argv, separator in _split_commands(tokens):
         if kind == "(":  # a subshell: its cd's end with it
             scopes.append((list(dirs), list(fallback)))
@@ -859,7 +862,22 @@ def detect(
                     argv, dirs, {**exported, **env}, seen
                 )
                 base = next((t for t in targets if t != UNKNOWN_DIR), None)
+                if sub == "init" and len(targets) == 1 and base is not None:
+                    _l, init_dirs, _s = _split_args(
+                        args,
+                        "b",
+                        (
+                            "--initial-branch",
+                            "--template",
+                            "--separate-git-dir",
+                            "--object-format",
+                            "--ref-format",
+                        ),
+                    )
+                    fresh.add(_resolve(init_dirs[0], base) if init_dirs else base)
                 rule, stack_write = _classify(sub, args, configs, base)
+                if rule in _BROAD_STAGING and targets and set(targets) <= fresh:
+                    rule = None
                 if (
                     rule is None
                     and sub in ("pull", "rebase", "merge")

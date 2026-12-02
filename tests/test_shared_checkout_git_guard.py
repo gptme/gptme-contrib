@@ -241,16 +241,78 @@ def test_broad_staging_predicate(tmp_path, monkeypatch):
     assert guard.detect("git add -A", repo) is None
 
 
-def test_broken_head_is_not_the_initial_import(tmp_path, monkeypatch):
-    # A ref pointing at a missing commit must fail closed, not read as
-    # "no commits yet".
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+def _repo_with_history(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git("init", "-q", "-b", "main", cwd=repo)
-    (repo / ".git" / "refs" / "heads" / "main").write_text("1" * 40 + "\n")
+    _git(
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+        cwd=repo,
+    )
+    return repo
+
+
+def test_orphan_branch_in_a_repo_with_history_is_guarded(tmp_path, monkeypatch):
+    # HEAD is unborn, but the repo has history: not an initial import.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    _git("checkout", "-q", "--orphan", "x", cwd=repo)
     assert guard.broad_staging_guarded(repo) is True
+
+
+def test_corrupt_ref_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / ".git" / "refs" / "heads" / "main").write_text("")
+    assert guard.broad_staging_guarded(repo) is True
+
+
+def test_deny_message_does_not_advertise_the_opt_out():
+    reason = detect("git add -A", cwd=OTHER, broad_staging=True)
+    assert reason is not None and "allowBroadStaging" not in reason
+
+
+@pytest.mark.parametrize("command", ["git add -n .", "git add --dry-run -A"])
+def test_dry_run_add_is_allowed(command):
+    assert detect(command, cwd=OTHER, broad_staging=True) is None
+
+
+def test_git_init_in_the_same_command_allows_the_initial_import():
+    new = OTHER / "new"
+    assert (
+        detect(
+            f"mkdir {new} && cd {new} && git init && git add .",
+            cwd=OTHER,
+            broad_staging=True,
+        )
+        is None
+    )
+    assert (
+        detect(
+            f"git init {new} && cd {new} && git add -A", cwd=OTHER, broad_staging=True
+        )
+        is None
+    )
+    # With `;` the add may run in the starting repo too (if the cd failed).
+    assert (
+        detect(f"cd {new}; git init; git add .", cwd=OTHER, broad_staging=True)
+        is not None
+    )
+    # A fresh repo elsewhere doesn't exempt this one.
+    assert (
+        detect(f"git init {new} && git add -A", cwd=OTHER, broad_staging=True)
+        is not None
+    )
 
 
 def test_git_dash_c_targets_the_named_repo():
