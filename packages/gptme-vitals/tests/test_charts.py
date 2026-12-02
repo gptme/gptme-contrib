@@ -237,3 +237,46 @@ def test_heatmap_with_fewer_matrix_rows_than_labels_renders() -> None:
     html = c.heatmap("t", ["r1", "r2"], ["c1", "c2"], [[1, 2]])
     assert html.count("<svg") == 1
     assert "<td>—</td>" in html
+
+
+def test_heatmap_never_scales_past_its_natural_size() -> None:
+    html = c.heatmap("t", ["r"], [str(i) for i in range(26)], [[1] * 26])
+    width = re.search(r'viewBox="0 0 (\d+) ', html)
+    assert width and f"max-width:{width.group(1)}px" in html
+
+
+def test_dot_timeline_labels_both_band_edges() -> None:
+    html = c.dot_timeline("t", [{"name": "a", "age_days": 2}], warn_days=3, crit_days=6)
+    assert ">3d</text>" in html and ">6d</text>" in html
+    # 1w would overlap the 6d edge label, so it gives way.
+    assert ">1w</text>" not in html and ">1mo</text>" in html
+
+
+def test_dot_timeline_edges_on_standard_ticks_keep_their_labels() -> None:
+    html = c.dot_timeline(
+        "t", [{"name": "a", "age_days": 2}], warn_days=7, crit_days=30
+    )
+    for label in ("now", "1d", "1w", "1mo", "60d+"):
+        assert html.count(f">{label}</text>") == 1
+    plain = c.dot_timeline("t", [{"name": "a", "age_days": 2}])
+    assert plain.count(">1w</text>") == 1
+
+
+@pytest.mark.parametrize(
+    ("ratio", "color"),
+    [
+        (1.0, "--s1"),
+        (0.81, "--s1"),
+        (0.8, "--viz-warn"),
+        (0.5, "--viz-crit"),
+        (0, "--viz-crit"),
+    ],
+)
+def test_meter_good_high_flags_low_ratios(ratio: float, color: str) -> None:
+    row = {"name": "a", "ratio": ratio, "figure": "x", "good_high": True}
+    assert f"background:var({color})" in c.meter_list("t", [row])
+
+
+def test_column_chart_without_highlight_uses_one_colour() -> None:
+    html = c.column_chart("t", DAYS, list(range(1, 15)))
+    assert "var(--s1)" in html and "var(--viz-deemph)" not in html

@@ -683,7 +683,11 @@ def column_chart(
     height: int = 180,
     highlight_last: bool = False,
 ) -> str:
-    """Magnitude per period, one series; optionally emphasise the latest column."""
+    """Magnitude per period, one series in one colour.
+
+    ``highlight_last=True`` greys every column but the latest. Use it for a
+    partial current period; leave it off for a neutral single-colour chart.
+    """
     if not highlight_last:
         return stacked_columns(
             title,
@@ -839,7 +843,10 @@ def meter_list(
 ) -> str:
     """Ratios against their own limits. Row: name, ratio (0..1+), figure (str),
     warn/crit thresholds (defaults .8/.95). Fill carries severity; an icon-free
-    figure always states the number, so colour is never the only channel."""
+    figure always states the number, so colour is never the only channel.
+
+    ``good_high=True`` on a row (coverage, uptime) flips the direction: at or
+    below warn is amber and at or below crit is red (defaults .8/.5)."""
     cells = []
     for r in rows:
         ratio = r.get("ratio")
@@ -847,12 +854,15 @@ def meter_list(
         if ratio is None:
             fill = ""
         else:
-            warn, crit = r.get("warn", 0.8), r.get("crit", 0.95)
+            good_high = bool(r.get("good_high"))
+            warn, crit = r.get("warn", 0.8), r.get("crit", 0.5 if good_high else 0.95)
+            # Negating both sides turns "at or above" into "at or below".
+            sign = -1 if good_high else 1
             color = (
                 "var(--viz-crit)"
-                if ratio >= crit
+                if sign * ratio >= sign * crit
                 else "var(--viz-warn)"
-                if ratio >= warn
+                if sign * ratio >= sign * warn
                 else "var(--s1)"
             )
             fill = f'<div class="fill" style="width:{min(max(ratio, 0), 1) * 100:.1f}%;background:{color}"></div>'
@@ -888,7 +898,12 @@ def heatmap(
     note: str = "",
     cell: int = 18,
 ) -> str:
-    """Magnitude on a grid, one sequential hue (six steps), empty cells recede."""
+    """Magnitude on a grid, one sequential hue (six steps), empty cells recede.
+
+    The ramp follows the surface: on a dark page lighter is higher, on a light
+    page darker is higher. The drawing never scales past its natural size, so
+    axis labels keep the size of every other chart's.
+    """
     vals = [v for row in matrix for v in row if v is not None]
     vmax = max(vals) if vals else 1
     L, T = 86, 18
@@ -919,7 +934,7 @@ def heatmap(
                 f'rx="3" fill="{fill}" data-tip="{_tip(f"{rl} · {col_labels[j]}", fmt_num(v, unit))}" tabindex="0"/>'
             )
     svg = (
-        f'<svg viewBox="0 0 {W} {H}" style="max-width:{W * 1.4:.0f}px" role="img" '
+        f'<svg viewBox="0 0 {W} {H}" style="max-width:{W}px" role="img" '
         f'aria-label="{escape(title, quote=True)}">{"".join(out)}</svg>'
     )
     scale = (
@@ -1187,13 +1202,24 @@ def dot_timeline(
         return L + span * min(math.log1p(max(days, 0)) / scale, 1.0)
 
     out = []
-    for d, lab in (
-        (0, "now"),
-        (1, "1d"),
-        (7, "1w"),
-        (30, "1mo"),
-        (horizon_days, f"{horizon_days:.0f}d+"),
-    ):
+    ticks: dict[float, str] = {
+        0: "now",
+        1: "1d",
+        7: "1w",
+        30: "1mo",
+        horizon_days: f"{horizon_days:.0f}d+",
+    }
+    # A band edge always gets its own tick, and a standard tick too close to
+    # one gives way so the two labels never overlap.
+    edges = [d for d in (warn_days, crit_days) if d is not None and d <= horizon_days]
+    for edge in edges:
+        ticks = {
+            d: lab
+            for d, lab in ticks.items()
+            if d in edges or d in (0, horizon_days) or abs(x(d) - x(edge)) >= 28
+        }
+        ticks.setdefault(edge, f"{edge:g}d")
+    for d, lab in sorted(ticks.items()):
         if d <= horizon_days:
             out.append(
                 f'<line class="viz-grid" x1="{x(d):.1f}" x2="{x(d):.1f}" y1="0" y2="{H - 20}"/>'
