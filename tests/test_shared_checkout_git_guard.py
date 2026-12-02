@@ -277,6 +277,39 @@ def test_corrupt_ref_fails_closed(tmp_path, monkeypatch):
     assert guard.broad_staging_guarded(repo) is True
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git init && git add -A",
+        "git init; git add -u",
+        "git init && git commit -a -m x",
+        "git init --help && git add -A",
+    ],
+)
+@pytest.mark.parametrize("shared", [False, True])
+def test_git_init_in_an_existing_repo_is_not_fresh(
+    tmp_path, monkeypatch, command, shared
+):
+    # Re-initializing an existing repo must not switch the rule off.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    if shared:
+        _git("config", "safety.sharedCheckout", "true", cwd=repo)
+    assert guard.detect(command, repo) is not None
+
+
+def test_git_init_of_a_new_dir_from_a_real_repo_is_fresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    new = tmp_path / "new"
+    assert (
+        guard.detect(f"mkdir {new} && cd {new} && git init && git add .", repo) is None
+    )
+    assert guard.detect(f"git init {new} && git -C {new} add -A", repo) is None
+
+
 def test_deny_message_does_not_advertise_the_opt_out():
     reason = detect("git add -A", cwd=OTHER, broad_staging=True)
     assert reason is not None and "allowBroadStaging" not in reason

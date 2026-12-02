@@ -863,7 +863,7 @@ def detect(
                 )
                 base = next((t for t in targets if t != UNKNOWN_DIR), None)
                 if sub == "init" and len(targets) == 1 and base is not None:
-                    _l, init_dirs, _s = _split_args(
+                    init_longs, init_dirs, init_shorts = _split_args(
                         args,
                         "b",
                         (
@@ -874,7 +874,16 @@ def detect(
                             "--ref-format",
                         ),
                     )
-                    fresh.add(_resolve(init_dirs[0], base) if init_dirs else base)
+                    created = _resolve(init_dirs[0], base) if init_dirs else base
+                    # Re-running init in an existing repo is a harmless no-op,
+                    # so only a directory without a `.git` yet becomes fresh.
+                    if (
+                        created != UNKNOWN_DIR
+                        and "--help" not in init_longs
+                        and "h" not in init_shorts
+                        and not os.path.lexists(created / ".git")
+                    ):
+                        fresh.add(created)
                 rule, stack_write = _classify(sub, args, configs, base)
                 if rule in _BROAD_STAGING and targets and set(targets) <= fresh:
                     rule = None
