@@ -137,6 +137,32 @@ def test_bare_filename_of_a_file_in_the_cwd_store_is_that_file(dirs, monkeypatch
     assert "priority: low" not in (personal / "deploy.md").read_text()
 
 
+def test_existing_file_outside_every_store_is_not_a_name(dirs):
+    personal, team = dirs
+    _task(team, "README")
+    (personal.parent.parent / "README.md").write_text("# notes\n")
+    result = _run("edit", "README.md", "--set", "priority", "low")
+    assert result.exit_code == 2
+    assert "not inside any store" in result.output
+    assert "priority" not in (team / "README.md").read_text()
+
+
+def test_numeric_md_filename_is_not_a_list_number(dirs):
+    _, team = dirs
+    _task(team, "deploy")
+    result = _run("show", "1.md")
+    assert result.exit_code == 2
+    assert "not inside any store" in result.output
+
+
+def test_edit_json_error_id_for_path_selector_names_the_store(dirs):
+    _, team = dirs
+    _task(team, "deploy")
+    result = _run("edit", str(team / "deploy.md"), "--set", "nope", "x", "--json")
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["id"] == "team:deploy"
+
+
 @pytest.mark.parametrize("given", ["deploy", "team:deploy"])
 def test_edit_json_id_names_the_store(dirs, given):
     _, team = dirs
