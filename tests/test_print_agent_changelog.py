@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -57,11 +58,17 @@ Prose, not an entry.
 """
 
 
+def clean_env() -> dict[str, str]:
+    """Process env minus the repo-selecting vars git exports to hooks."""
+    return {k: v for k, v in os.environ.items() if k not in mod.GIT_REPO_ENV}
+
+
 def git(repo: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(repo), *args],
         text=True,
         stderr=subprocess.PIPE,
+        env=clean_env(),
     ).strip()
 
 
@@ -111,6 +118,28 @@ def test_parse_skips_prose_and_fenced_example():
     assert "HOOKS_PATH" in entries[0].do
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "```txt example```",
+        "```make hooks``` then restart",
+        "````a```` b",
+    ],
+)
+def test_inline_span_triple_backtick_is_not_a_fence(line: str):
+    text = f"## 2026-01-01 - t\n- **Action:** required\n- **Do:** x\n{line}\n"
+    entries = mod.parse_entries(text)
+    assert [e.title for e in entries] == ["t"]
+    assert entries[0].do.startswith("x ")
+
+
+@pytest.mark.parametrize("opener", ["```", "```txt", "~~~", "~~~ a`b"])
+def test_real_fence_openers_still_open_a_fence(opener: str):
+    text = f"## 2026-01-01 - t\n- **Action:** required\n- **Do:** x\n{opener}\n"
+    with pytest.raises(RuntimeError, match="unclosed code fence"):
+        mod.parse_entries(text)
+
+
 def test_filter_defaults_to_recommended():
     entries = mod.parse_entries(SAMPLE)
     kept = mod.filter_action(entries, "recommended")
@@ -134,9 +163,7 @@ def test_backticked_action_parses():
 
 def test_unparseable_action_is_an_error():
     text = (
-        "## 2026-11-27 - hook\n\n"
-        "- **Action:** requried\n"
-        "- **Do:** Install the guard.\n"
+        "## 2026-11-27 - hook\n\n- **Action:** requried\n- **Do:** Install the guard.\n"
     )
     with pytest.raises(RuntimeError, match="unparseable Action"):
         mod.parse_entries(text)
@@ -348,3 +375,28 @@ def test_cli_json_and_text(repo: Path):
         text=True,
     )
     assert json.loads(empty) == []
+
+
+def test_inherited_git_dir_does_not_override_repo(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    old = commit(repo, "CHANGELOG.md", SAMPLE)
+    updated = SAMPLE + (
+        "\n## 2026-11-29 - new hook\n\n"
+        "- **Action:** recommended\n"
+        "- **Do:** Install the guard.\n"
+    )
+    new = commit(repo, "CHANGELOG.md", updated)
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-qb", "master")
+    # What a git hook exports: points at a different repository.
+    env = {**os.environ, "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--repo", str(repo), "--json", old, new],
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert [r["title"] for r in json.loads(proc.stdout)] == ["new hook"]
