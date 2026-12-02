@@ -91,11 +91,17 @@ def existing_finding_roots(
         # written, so a reply to an older thread would otherwise be attributed
         # to this head and suppress re-posting a still-reproducing finding.
         source = by_id.get(root) if root is not None else None
-        if source is None and comment.get("in_reply_to_id") is not None:
-            # Reply whose root was not in the fetched pages: its own head is
-            # not the thread's, so it cannot prove a same-head thread. Skip it
-            # rather than dedupe against an unprovable ancestor.
-            continue
+        if comment.get("in_reply_to_id") is not None:
+            # A reply is evidence about THIS finding's thread only when its root
+            # carries the same fingerprint. Otherwise it is a quote of our
+            # marker on an unrelated (possibly human) thread, and attributing
+            # the fingerprint to that root would suppress or spuriously re-post
+            # the finding based on a thread that is not its own.
+            root_entry = thread_entry(str(source.get("body") or "")) if source else None
+            # A root absent from the fetched pages yields no entry, so a reply
+            # to an unprovable ancestor is dropped here too.
+            if not (root_entry and str(root_entry.get("fp")) == str(entry["fp"])):
+                continue
         source = source or comment
         # GitHub moves ``commit_id`` forward as the PR head moves; only
         # ``original_commit_id`` is immutable provenance for the head the

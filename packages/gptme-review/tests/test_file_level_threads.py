@@ -138,6 +138,23 @@ def test_a_reply_at_this_head_to_an_older_root_does_not_suppress_a_repost():
     assert posted == [_finding()["body"]]
 
 
+def test_a_quote_reply_on_an_unrelated_thread_does_not_claim_the_finding():
+    # A reply that merely quotes our marker on a thread about something else is
+    # not evidence of a same-head thread for this finding.
+    other_root = _existing(11, fp="other")
+    reply = {
+        "id": 12,
+        "body": _finding()["body"],
+        "original_commit_id": None,
+        "commit_id": HEAD,
+        "in_reply_to_id": 11,
+    }
+    _, posted = _publish(
+        [_finding()], [other_root, reply], lambda: [_thread(11, resolved=False)]
+    )
+    assert posted == [_finding()["body"]]
+
+
 def test_omitting_the_thread_fetch_keeps_the_dedupe():
     """A host on the older signature still dedupes instead of re-posting."""
     posted: list[str] = []
