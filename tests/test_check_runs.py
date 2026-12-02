@@ -146,6 +146,54 @@ def test_latest_checks_drops_a_run_cancelled_before_it_started() -> None:
     assert [c["conclusion"] for c in kept] == ["SUCCESS"]
 
 
+def test_latest_checks_orders_by_run_id_when_lifecycles_overlap() -> None:
+    # A re-trigger can start the new job before GitHub cancels the old queued
+    # one, so the new run's startedAt precedes the old run's completedAt. The
+    # creation-ordered job id decides; comparing mixed timestamps would keep
+    # the superseded CANCELLED run and re-deadlock CI.
+    cancelled_before_start = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": "2026-12-01T22:36:55Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/1/job/100",
+    }
+    rerun = {
+        "__typename": "CheckRun",
+        "name": "Detect changes",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "startedAt": "2026-12-01T22:36:51Z",
+        "completedAt": "2026-12-01T22:38:00Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/2/job/200",
+    }
+    for order in ([cancelled_before_start, rerun], [rerun, cancelled_before_start]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def test_latest_checks_run_id_keeps_a_pending_rerun() -> None:
+    older = dict(
+        _check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"),
+        detailsUrl="https://github.com/o/r/actions/runs/1/job/100",
+    )
+    queued = {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "QUEUED",
+        "conclusion": "",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/2/job/200",
+    }
+    for order in ([older, queued], [queued, older]):
+        assert latest_checks(order) == [queued]
+
+
 def test_latest_checks_keeps_a_lone_run_cancelled_before_it_started() -> None:
     cancelled_before_start = {
         "__typename": "CheckRun",
