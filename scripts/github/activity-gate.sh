@@ -1203,6 +1203,9 @@ _list_default_branch_runs() {
         "[]"
 }
 
+# shellcheck source=activity-gate-cancelled-only.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-cancelled-only.sh"
+
 # Check for master/main branch CI failures (state-tracked by conclusion hash)
 # These indicate regressions that slipped through — not tied to any specific PR.
 check_master_ci() {
@@ -1266,6 +1269,7 @@ check_master_ci() {
               )
           ]
     ')
+    failures=$(_filter_cancelled_only_master_failures "$repo" "$failures")
     local state_file
     state_file="$STATE_DIR/${repo//\//-}-master-ci.state"
 

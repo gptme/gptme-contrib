@@ -48,12 +48,24 @@ if argv[:2] in (["pr", "list"], ["issue", "list"]):
     print("[]")
     raise SystemExit(0)
 if argv and argv[0] == "api":
+    path = argv[1] if len(argv) > 1 else ""
+    jobs_by_run = json.loads(os.environ.get("TEST_MASTER_JOBS", "{}"))
+    marker = "/actions/runs/"
+    if marker in path and path.rstrip("/").endswith("/jobs"):
+        run_id = path.split(marker, 1)[1].split("/", 1)[0]
+        payload = jobs_by_run.get(run_id)
+        if payload is not None:
+            print(json.dumps(payload))
     raise SystemExit(0)
 raise SystemExit(0)
 """
 
 
-def _run_gate(tmp_path: Path, runs: list[dict]) -> subprocess.CompletedProcess[str]:
+def _run_gate(
+    tmp_path: Path,
+    runs: list[dict],
+    jobs: dict[int | str, dict] | None = None,
+) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp_path / "gh"
     fake_gh.write_text(FAKE_GH)
     fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
@@ -62,6 +74,8 @@ def _run_gate(tmp_path: Path, runs: list[dict]) -> subprocess.CompletedProcess[s
     env["PATH"] = f"{tmp_path}:{env['PATH']}"
     env["TEST_MASTER_RUNS"] = json.dumps(runs)
     env["GH_CACHE_TTL_RUN"] = "0"
+    if jobs is not None:
+        env["TEST_MASTER_JOBS"] = json.dumps({str(k): v for k, v in jobs.items()})
     return subprocess.run(
         [
             str(SCRIPT),
@@ -521,3 +535,101 @@ def test_stale_observation_does_not_rewind_failure_timestamp(tmp_path: Path) -> 
         612, "push", name="Tests", conclusion="success", created_at=_ts(7200)
     )
     assert _run_gate(tmp_path, [newest, earlier_success]).stdout == ""
+
+
+def _jobs(*entries: tuple[str, list[str]]) -> dict:
+    """Build a ``gh api .../jobs`` payload from (conclusion, step_conclusions)."""
+    jobs = []
+    for i, (conclusion, step_conclusions) in enumerate(entries):
+        jobs.append(
+            {
+                "name": f"job-{i}",
+                "status": "completed",
+                "conclusion": conclusion,
+                "steps": [
+                    {"name": f"step-{j}", "conclusion": c}
+                    for j, c in enumerate(step_conclusions)
+                ],
+            }
+        )
+    return {"jobs": jobs}
+
+
+# Shape of gptme/gptme Build run 46727157158 (2026-12-01): macOS PyInstaller
+# cancelled in queue (no steps), Ubuntu+Docker succeeded, change-detect skipped.
+_CANCELLED_ONLY = _jobs(
+    ("cancelled", []),
+    ("success", ["success"]),
+    ("skipped", []),
+)
+_REAL_FAILURE = _jobs(
+    ("failure", ["success", "failure"]),
+    ("skipped", []),
+)
+
+
+def test_cancelled_only_never_started_is_not_master_ci(tmp_path: Path) -> None:
+    """A superseded queued leg is infra, not a master regression."""
+    runs = [_run(701, "push", name="Build")]
+    result = _run_gate(tmp_path, runs, jobs={701: _CANCELLED_ONLY})
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+
+
+def test_cancelled_only_does_not_occupy_workflow_state(tmp_path: Path) -> None:
+    """Filtering must happen before state write, or a later real failure is silent."""
+    cancelled = _run(801, "push", name="Build", created_at=_ts(7200))
+    first = _run_gate(tmp_path, [cancelled], jobs={801: _CANCELLED_ONLY})
+    assert first.stdout == ""
+
+    real = _run(802, "push", name="Build", created_at=_ts(60))
+    second = _run_gate(
+        tmp_path,
+        [cancelled, real],
+        jobs={801: _CANCELLED_ONLY, 802: _REAL_FAILURE},
+    )
+    assert _emitted(second) == [802]
+
+
+def test_genuine_failure_job_still_emits(tmp_path: Path) -> None:
+    """Docs run 46650450571 shape: a job concluded failure keeps the emit."""
+    runs = [_run(901, "push", name="Docs")]
+    result = _run_gate(tmp_path, runs, jobs={901: _REAL_FAILURE})
+    assert _emitted(result) == [901]
+
+
+def test_cancelled_job_that_ran_a_step_still_emits(tmp_path: Path) -> None:
+    """A mid-run cancel (step conclusions present) is not the queued-leg case."""
+    mid_run = _jobs(
+        ("cancelled", ["success", "cancelled"]),
+        ("success", ["success"]),
+    )
+    result = _run_gate(tmp_path, [_run(911, "push", name="Build")], jobs={911: mid_run})
+    assert _emitted(result) == [911]
+
+
+def test_cancelled_without_a_success_still_emits(tmp_path: Path) -> None:
+    """No successful job means the run verified nothing — keep the signal."""
+    all_cancelled = _jobs(("cancelled", []), ("cancelled", []))
+    result = _run_gate(
+        tmp_path,
+        [_run(921, "push", name="Build")],
+        jobs={921: all_cancelled},
+    )
+    assert _emitted(result) == [921]
+
+
+def test_failure_sibling_of_a_cancelled_job_still_emits(tmp_path: Path) -> None:
+    mixed = _jobs(
+        ("failure", ["failure"]),
+        ("cancelled", []),
+        ("success", ["success"]),
+    )
+    result = _run_gate(tmp_path, [_run(931, "push", name="Build")], jobs={931: mixed})
+    assert _emitted(result) == [931]
+
+
+def test_empty_jobs_payload_fails_closed(tmp_path: Path) -> None:
+    """Jobs API miss must not hide a conclusion=failure run (existing tests rely on this)."""
+    result = _run_gate(tmp_path, [_run(941, "push", name="Build")])
+    assert _emitted(result) == [941]
