@@ -853,7 +853,16 @@ def select_candidates(
                 or (review_carried and marker_sha.startswith(u_sha))
             )
         ):
-            item["unreviewable"] = unreviewable
+            # A round-capped head with green CI gets one adjudication review
+            # instead of waiting for a maintainer: review_main lifts the cap on
+            # the same condition. Other unreviewable reasons stay quarantined.
+            if not (
+                unreviewable.get("reason") == "review_round_cap"
+                and host.is_review_only_blocker(
+                    host.pr_mergeability(repo, int(pr["number"]))
+                )
+            ):
+                item["unreviewable"] = unreviewable
         item["marker_comment_id"] = (marker_comment or {}).get("id")
         item["request_comment_id"] = (requested or {}).get("id")
         if not dry_run:

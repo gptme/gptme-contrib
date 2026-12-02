@@ -1441,6 +1441,26 @@ def test_carried_unreviewable_must_belong_to_carried_marker(
 
 
 @pytest.mark.parametrize(
+    "reason, green, expected",
+    [
+        ("review_round_cap", True, False),
+        ("review_round_cap", False, True),
+        ("diff_too_large", True, True),
+    ],
+)
+def test_round_capped_head_with_green_ci_is_selected_for_adjudication(
+    reason: str, green: bool, expected: bool
+) -> None:
+    host = _carried_review_host(
+        {"consensus": {}, "unreviewable": {"sha": "old-head", "reason": reason}}
+    )
+    host.review_only = green
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert _numbers(found) == [1]
+    assert found is not None and ("unreviewable" in found[0]) is expected
+
+
+@pytest.mark.parametrize(
     "deferred_head, expected", [("old-head", [1]), ("new-head", [])]
 )
 def test_subscription_deferrals_remain_exact_head_bound(

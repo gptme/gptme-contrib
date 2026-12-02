@@ -51,6 +51,17 @@ def thread_attachment(
     return {"path": fallback} if fallback else None
 
 
+def _round_cap_adjudication_due(repo: str, number: int) -> bool:
+    """True when CI is green and the PR mergeable, so the cap yields one review.
+
+    Imported here, not at module level: ``bind_io`` clones this module's
+    functions into a host scope that cannot see module-level imports.
+    """
+    from gptme_review.core import fetch_pr_mergeability, is_review_only_blocker
+
+    return is_review_only_blocker(fetch_pr_mergeability(repo, number))
+
+
 def review_main(
     argv: Sequence[str] | None = None, *, description: str | None = None
 ) -> int:
@@ -306,6 +317,10 @@ def review_main(
         and len(streak) >= _io.REVIEW_ROUND_CAP
         and not args.past_round_cap
         and not _io.explicit_review_pending(args.repo, args.number, existing, state)
+        # Last, because it costs a GitHub read: a capped head whose CI is green
+        # and mergeable gets one adjudication review (Erik, 2026-12-02). Skipping
+        # it parks the PR for a human with no review to merge on.
+        and not _round_cap_adjudication_due(args.repo, args.number)
     ):
         # The subscription fallback passes --force on every attempt, so --force
         # does not lift the cap: only the flag or a pending maintainer request.
