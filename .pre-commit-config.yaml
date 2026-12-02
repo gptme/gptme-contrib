@@ -150,3 +150,16 @@ repos:
     language: system
     types: [markdown]
     pass_filenames: true
+
+  # Opt-in: `prek run ty-typecheck-fast --all-files --hook-stage manual`
+  # or `make typecheck-fast`. Not a gate — ty 1.0 is ~120x faster than the
+  # per-package mypy loop but currently reports ~187 dict-literal false
+  # positives. stages: [manual] keeps it off local commits and off CI.
+  - id: ty-typecheck-fast
+    name: ty typecheck-fast (opt-in, not a gate)
+    description: Fast whole-tree ty check. Opt-in only; mypy remains the blocking type gate.
+    entry: make typecheck-fast
+    language: system
+    pass_filenames: false
+    always_run: true
+    stages: [manual]

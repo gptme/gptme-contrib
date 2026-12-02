@@ -1,4 +1,4 @@
-.PHONY: help test typecheck typecheck-coverage typecheck-scripts test-packages test-changed-packages typecheck-packages test-plugins test-integration test-unit check-names list-packages list-plugins
+.PHONY: help test typecheck typecheck-coverage typecheck-scripts test-packages test-changed-packages typecheck-packages typecheck-fast test-plugins test-integration test-unit check-names list-packages list-plugins
 
 # Plugins not yet CI-ready (tests exist but weren't validated before dynamic discovery)
 # TODO: Fix these tests and remove from exclude list - see GitHub issue tracking
@@ -152,6 +152,19 @@ typecheck-packages:  ## Run mypy for all packages
 		fi \
 	done; \
 	if [ -n "$$failed" ]; then exit 1; fi
+
+# Opt-in ty 1.0 whole-tree pass. ~120x faster than the per-package mypy loop
+# (1.44s vs 173.5s, 2026-12-02) but not gate-ready: default settings report
+# ~187 errors that are mostly dict-literal inference false positives. Keep
+# mypy as the blocking gate. Re-evaluate when those settle.
+# Install: uv tool install ty
+typecheck-fast:  ## Fast whole-tree ty check (opt-in; not a gate)
+	@command -v ty >/dev/null || { echo "ty not found. Install with: uv tool install ty"; exit 1; }
+	@targets=$$(for d in packages/*/src; do \
+		[ -n "$$(find "$$d" -name '*.py' -print -quit 2>/dev/null)" ] && echo "$$d"; \
+	done); \
+	echo "Running ty check (advisory) on:"; echo "$$targets" | tr ' ' '\n'; \
+	ty check $$targets
 
 # ============================================================
 # Plugin targets (dynamically discovered)
