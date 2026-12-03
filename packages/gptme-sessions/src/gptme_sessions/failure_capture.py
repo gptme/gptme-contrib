@@ -31,11 +31,11 @@ _OVERLOAD_MARKERS = (
 )
 
 
-# The provider's safety policy stopped the session. Anchored to a line start, in
-# the shapes the harnesses print, so a session that only talks about refusals
-# (a quoted message, a grep hit) is not read as one.
+# The provider's safety policy stopped the session. Match harness error shapes,
+# not inline mentions. Trajectory extraction separately excludes assistant prose
+# so a standalone quoted refusal cannot become harness failure evidence.
 _PROVIDER_REFUSAL_RE = re.compile(
-    r"^\s*(?:error:\s*)?(?:"
+    r"^\s*(?:error(?:\s*:\s*|\s+))?(?:"
     r"responses stream error: cyber_policy\b"
     r"|codex_error_info:cyber_policy\b"
     r"|this content was flagged for possible cybersecurity risk\b"
@@ -396,6 +396,11 @@ def _extract_trajectory_error_line(trajectory_path: Path | None) -> str | None:
                 if _record_is_assistant(rec) or is_error_record:
                     content = _record_content_text(rec)
                     for part in (part.strip() for part in content.splitlines()):
+                        # A provider refusal is a harness signal, not something
+                        # inferred from assistant prose (including code examples).
+                        # Explicit error records still carry genuine failures.
+                        if not is_error_record and _PROVIDER_REFUSAL_RE.search(part):
+                            continue
                         if part and _ERROR_LINE_RE.search(part):
                             last_content_match = part[:500]
                     budget_match = _OPENROUTER_WORKSPACE_BUDGET_RE.search(content)

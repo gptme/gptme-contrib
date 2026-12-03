@@ -1399,3 +1399,56 @@ def test_capture_provider_refusal_from_trajectory(tmp_path, terminal):
     )
     assert reason == "provider_refusal"
     assert detail and "cyber_policy" in detail
+
+
+@pytest.mark.parametrize("prefix", ["ERROR ", "ERROR: ", "error\t"])
+@pytest.mark.parametrize("with_trajectory", [False, True])
+def test_capture_provider_refusal_from_harness_stderr(tmp_path, prefix, with_trajectory):
+    message = f"Responses stream error: cyber_policy: {_REFUSAL}"
+    stderr = tmp_path / "stderr.log"
+    stderr.write_text(f"{prefix}{message}\n")
+    trajectory = tmp_path / "conversation.jsonl"
+    trajectory.write_text(
+        json.dumps({"role": "system", "content": message, "metadata": {"error": True}}) + "\n"
+    )
+    reason, detail = capture_session_failure(
+        exit_code=1,
+        duration_seconds=400,
+        input_tokens=1000,
+        trajectory_path=trajectory if with_trajectory else None,
+        harness_stderr_path=stderr,
+    )
+    assert reason == "provider_refusal"
+    assert detail == f"{prefix}{message}"
+
+
+@pytest.mark.parametrize(
+    "assistant",
+    [
+        {
+            "role": "assistant",
+            "content": f"Example:\n```text\nResponses stream error: cyber_policy: {_REFUSAL}\n```",
+        },
+        {"role": "assistant", "content": f"Responses stream error: cyber_policy: {_REFUSAL}"},
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": f"ERROR: {_REFUSAL}"}]},
+        },
+    ],
+)
+@pytest.mark.parametrize("stderr_text", [None, "ERROR llm_openai: list index out of range\n"])
+def test_assistant_refusal_example_is_not_failure_evidence(tmp_path, assistant, stderr_text):
+    trajectory = tmp_path / "conversation.jsonl"
+    trajectory.write_text(json.dumps(assistant) + "\n")
+    stderr = tmp_path / "stderr.log"
+    if stderr_text:
+        stderr.write_text(stderr_text)
+    reason, detail = capture_session_failure(
+        exit_code=1,
+        duration_seconds=400,
+        input_tokens=1000,
+        trajectory_path=trajectory,
+        harness_stderr_path=stderr if stderr_text else None,
+    )
+    assert reason == ("model_stream_crash" if stderr_text else "nonzero_exit_unclassified")
+    assert detail == (stderr_text.strip() if stderr_text else None)
