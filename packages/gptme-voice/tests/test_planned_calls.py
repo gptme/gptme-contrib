@@ -544,7 +544,14 @@ async def test_a_goodbye_before_the_brief_does_not_spend_the_question():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "during_grace,ends",
-    [("nothing", True), ("asked", False), ("caller speaks", False), ("fails", True)],
+    [
+        ("nothing", True),
+        ("asked", False),
+        ("caller speaks", False),
+        ("fails", True),
+        ("recheck fails", True),
+        ("recheck fails while caller speaks", False),
+    ],
 )
 async def test_transcript_fallback_waits_for_an_owed_question_but_still_ends(
     monkeypatch, during_grace, ends
@@ -555,12 +562,13 @@ async def test_transcript_fallback_waits_for_an_owed_question_but_still_ends(
 
     server = module.VoiceServer()
     ended, questions = [], [QUESTION]
+    failing = during_grace == "fails"
 
     async def schedule(*_args, **kwargs):
         ended.append(kwargs["source"])
 
     def owed():
-        if during_grace == "fails":
+        if failing:
             raise OSError("unreadable receipt")
         return questions[0] if questions else None
 
@@ -578,9 +586,10 @@ async def test_transcript_fallback_waits_for_an_owed_question_but_still_ends(
     await asyncio.sleep(0)
     # A failing check must not keep the line open, so it ends at once.
     assert bool(ended) is (during_grace == "fails")
+    failing = "fails" in during_grace
     if during_grace == "asked":
         questions.clear()
-    elif during_grace == "caller speaks":
+    elif "caller speaks" in during_grace:
         on_user("Wait, one more thing.", "item-2")
     await asyncio.sleep(0.15)
     assert ended == (["twilio:transcript-fallback"] if ends else [])
