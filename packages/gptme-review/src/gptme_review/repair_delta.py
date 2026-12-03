@@ -102,7 +102,12 @@ def plan_review(
     if not isinstance(expected, list) or len(expected) != len(prior):
         return full("incomplete prior finding evidence")
     if any(
-        not isinstance(e, dict) or not any(matches_entry(f, e) for f in prior)
+        not isinstance(e, dict)
+        or not any(
+            matches_entry(f, e)
+            or (e.get("fp") and f.get("repair_thread_fp") == e["fp"])
+            for f in prior
+        )
         for e in expected
     ):
         return full("prior finding identity mismatch")

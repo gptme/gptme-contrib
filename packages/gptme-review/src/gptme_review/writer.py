@@ -2139,7 +2139,9 @@ def reconcile_inline_threads(
                 and t.get("severity") != "P0"
             ):
                 continue  # replace the weaker thread; never publish P0 as P1/P2
-            if matches_entry(f, t["entry"]):
+            if f.get("repair_thread_fp") == t["entry"]["fp"] or matches_entry(
+                f, t["entry"]
+            ):
                 claimed.add(t["id"])
                 kept[i] = {
                     "fp": str(t["entry"]["fp"]),
@@ -2235,6 +2237,10 @@ def apply_kept_identities(
         identity = kept.get(index)
         if isinstance(identity, Mapping) and identity.get("severity"):
             finding["severity"] = str(identity["severity"])
+            if identity.get("fp"):
+                # Preserve the live identity in repair baselines even when the
+                # latest wording hashes differently and carry clears its line.
+                finding["repair_thread_fp"] = str(identity["fp"])
 
 
 _RESOLVE_MUTATION = (

@@ -80,3 +80,61 @@ def test_critical_escalation_replaces_weaker_thread_instead_of_downgrading(alice
     w.apply_kept_identities([finding], kept)
     assert finding["severity"] == "P0"
     assert confidence_score([finding]) == 1
+
+
+def test_reworded_prior_carry_reuses_original_thread(alice_io):
+    import json
+
+    from gptme_review import core, repair_delta
+
+    w = writer.bind_io(alice_io)
+    original = {
+        "file": "app.py",
+        "line": 3,
+        "body": "The callee loses the result and corrupts the caller state.",
+        "severity": "P1",
+    }
+    reworded = {**original, "body": str(original["body"]) + " on retries"}
+    entry = core.suppression_entry(original)
+    assert core.finding_fingerprint(reworded) != entry["fp"]
+    thread = {
+        "id": "original-thread",
+        "isResolved": False,
+        "body": (
+            f"{w.inline_finding_marker()}\n"
+            f"<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
+            f"❌ **P1** — {original['body']}"
+        ),
+    }
+    kept, stale = w.reconcile_inline_threads([reworded], [thread])
+    assert kept[0]["fp"] == entry["fp"] and not stale
+    w.apply_kept_identities([reworded], kept)
+    # The published baseline retains the live thread identity, not merely the
+    # latest model wording. Carry clears coordinates without losing that link.
+    plan = repair_delta.ReviewPlan(
+        "repair_delta", "repair", "b" * 40, "a" * 40, "", (reworded,)
+    )
+    carried, _, _ = repair_delta.reconcile(plan, [], [], {})
+    assert carried[0]["line"] is None
+    diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old()\n+new()\n"
+    next_plan = repair_delta.plan_review(
+        state={
+            "sha": "b" * 12,
+            "findings": [{"fp": entry["fp"], "severity": "P1"}],
+            "repair_baseline": {
+                "head": "b" * 40,
+                "pr_base": "d" * 40,
+                "paths": ["app.py"],
+                "findings": [reworded],
+            },
+        },
+        head="c" * 40,
+        full_diff=diff + "# full context\n",
+        delta_for=lambda old, new: diff,
+        supported=True,
+        pr_base="d" * 40,
+    )
+    assert next_plan.mode == "repair_delta"
+    kept, stale = w.reconcile_inline_threads(carried, [thread])
+    assert kept[0]["fp"] == entry["fp"]
+    assert not stale
