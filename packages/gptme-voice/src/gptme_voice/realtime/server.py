@@ -220,6 +220,7 @@ def _http_post_sync(url: str, payload: bytes, api_key: str) -> None:
 
 # Legacy local/browser transports have no playback acknowledgement.
 _HANGUP_FAREWELL_DELAY_SECONDS = 0.5
+_OWED_QUESTION_GRACE_SECONDS = 8.0
 # Termination ignores cancellation, so the REST kill needs its own bound or a
 # stalled request would block call-end teardown.
 _TWILIO_REST_TIMEOUT_SECONDS = 10.0
@@ -3329,6 +3330,16 @@ class VoiceServer:
         hangup_task: asyncio.Task[None] | None = None
         # The hangup tool asks an owed question; do not tear down under it.
         defer_fallback = DeferOnce(pending_hangup_question)
+        deferred_fallback: asyncio.Task[None] | None = None
+
+        async def _hang_up_unless_asked(reason: str) -> None:
+            turns = sum(turn.role == "user" for turn in transcript)
+            await asyncio.sleep(_OWED_QUESTION_GRACE_SECONDS)
+            # No longer owed means the tool asked it; a new turn means the caller
+            # is talking. Otherwise nobody acted, so end the call as announced.
+            if turns == sum(turn.role == "user" for turn in transcript):
+                if DeferOnce(pending_hangup_question)():
+                    _request_hangup("transcript-fallback", reason)
 
         def _request_hangup(trigger: str, reason: str | None) -> None:
             nonlocal hangup_task
@@ -3365,18 +3376,19 @@ class VoiceServer:
             _append_transcript_turn(
                 transcript, "assistant", text, allow_continuation=False
             )
-            if (
-                _should_trigger_hangup_transcript_fallback(transcript, text)
-                and not defer_fallback()
-            ):
+            if _should_trigger_hangup_transcript_fallback(transcript, text):
                 logger.warning(
                     "Assistant committed to hanging up without tool; scheduling transcript fallback: %s",
                     text,
                 )
-                _request_hangup(
-                    "transcript-fallback",
-                    f"assistant said: {text[:120]}",
-                )
+                nonlocal deferred_fallback
+                reason = f"assistant said: {text[:120]}"
+                if defer_fallback():
+                    deferred_fallback = asyncio.create_task(
+                        _hang_up_unless_asked(reason)
+                    )
+                else:
+                    _request_hangup("transcript-fallback", reason)
 
         def _on_user_transcript(text: str, item_id: str | None = None) -> None:
             _append_transcript_turn(transcript, "user", text, item_id=item_id)

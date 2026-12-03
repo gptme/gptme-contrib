@@ -542,28 +542,33 @@ async def test_a_goodbye_before_the_brief_does_not_spend_the_question():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing", [False, True])
-async def test_transcript_fallback_waits_once_for_an_owed_question(
-    monkeypatch, failing
+@pytest.mark.parametrize(
+    "during_grace,ends",
+    [("nothing", True), ("asked", False), ("caller speaks", False), ("fails", True)],
+)
+async def test_transcript_fallback_waits_for_an_owed_question_but_still_ends(
+    monkeypatch, during_grace, ends
 ):
     import asyncio
 
-    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+    import gptme_voice.realtime.server as module
 
-    server = VoiceServer()
-    ended = []
+    server = module.VoiceServer()
+    ended, questions = [], [QUESTION]
 
     async def schedule(*_args, **kwargs):
         ended.append(kwargs["source"])
 
     def owed():
-        if failing:
+        if during_grace == "fails":
             raise OSError("unreadable receipt")
-        return QUESTION
+        return questions[0] if questions else None
 
     monkeypatch.setattr(server, "_schedule_hangup", schedule)
-    on_ai, _, _ = server._make_transcript_callbacks(
-        transcript=[TranscriptTurn(role="user", text="Goodbye.")],
+    monkeypatch.setattr(module, "_OWED_QUESTION_GRACE_SECONDS", 0.05)
+    transcript = [module.TranscriptTurn(role="user", text="Goodbye.")]
+    on_ai, on_user, _ = server._make_transcript_callbacks(
+        transcript=transcript,
         websocket=object(),
         source="twilio",
         call_sid="CA1",
@@ -571,8 +576,11 @@ async def test_transcript_fallback_waits_once_for_an_owed_question(
     )
     await on_ai("I'll end the call now.")
     await asyncio.sleep(0)
-    # A failing check must not keep the line open.
-    assert len(ended) == (1 if failing else 0)
-    await on_ai("Calling hangup tool now.")
-    await asyncio.sleep(0)
-    assert ended[-1] == "twilio:transcript-fallback"
+    # A failing check must not keep the line open, so it ends at once.
+    assert bool(ended) is (during_grace == "fails")
+    if during_grace == "asked":
+        questions.clear()
+    elif during_grace == "caller speaks":
+        on_user("Wait, one more thing.", "item-2")
+    await asyncio.sleep(0.15)
+    assert ended == (["twilio:transcript-fallback"] if ends else [])
