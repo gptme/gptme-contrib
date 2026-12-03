@@ -274,6 +274,8 @@ class RecentCallRecord:
     archive_record_paths: list[str] = field(default_factory=list)
     pending_post_call_unit: str | None = None
     call_group_id: str | None = None
+    # Wall-clock time the call began; None for records written before it was tracked.
+    started_at: float | None = None
 
 
 @dataclass
@@ -1425,6 +1427,8 @@ class VoiceServer:
             "transcript": [asdict(turn) for turn in record.transcript],
             "metadata": record.metadata,
         }
+        if record.started_at is not None:
+            payload["started_at"] = record.started_at
         if record.subagent_timings:
             payload["subagent_timings"] = record.subagent_timings
         if include_pending_state and record.archive_record_paths:
@@ -1488,6 +1492,7 @@ class VoiceServer:
                     dict(item) for item in raw_timings if isinstance(item, dict)
                 ]
                 raw_archive_paths = payload.get("archive_record_paths") or []
+                raw_started_at = payload.get("started_at")
                 return RecentCallRecord(
                     caller_id=payload["caller_id"],
                     source=payload.get("source", "unknown"),
@@ -1514,6 +1519,12 @@ class VoiceServer:
                         payload.get("call_group_id")
                         if isinstance(payload.get("call_group_id"), str)
                         and payload.get("call_group_id")
+                        else None
+                    ),
+                    started_at=(
+                        float(raw_started_at)
+                        if isinstance(raw_started_at, int | float)
+                        and not isinstance(raw_started_at, bool)
                         else None
                     ),
                 )
@@ -2512,6 +2523,7 @@ class VoiceServer:
         transcript: list[TranscriptTurn],
         metadata: dict[str, str],
         tool_bridge: GptmeToolBridge | None = None,
+        started_at: float | None = None,
     ) -> None:
         if not caller_id:
             return
@@ -2523,6 +2535,7 @@ class VoiceServer:
                 transcript,
                 metadata,
                 tool_bridge=tool_bridge,
+                started_at=started_at,
             )
 
     async def _on_call_end_locked(
@@ -2532,6 +2545,7 @@ class VoiceServer:
         transcript: list[TranscriptTurn],
         metadata: dict[str, str],
         tool_bridge: GptmeToolBridge | None = None,
+        started_at: float | None = None,
     ) -> None:
         subagent_timings: list[dict[str, object]] = []
         if tool_bridge is not None:
@@ -2551,6 +2565,7 @@ class VoiceServer:
             transcript=transcript,
             metadata=cleaned_metadata,
             subagent_timings=subagent_timings,
+            started_at=started_at,
         )
         call_group_id = self._pending_call_groups.get(caller_id)
         if call_group_id:
@@ -2765,6 +2780,7 @@ class VoiceServer:
         g711_passthrough = self.openai_g711_passthrough
         stop_received = False
         playback: TwilioPlayback | None = None
+        started_at: float | None = None
 
         try:
             async for message in websocket.iter_text():
@@ -2785,6 +2801,8 @@ class VoiceServer:
                         continue
                     if not call_sid:
                         call_sid = stream_sid
+                    if started_at is None:
+                        started_at = time.time()
 
                     # Inject caller context into instructions (phone + name lookup)
                     custom_params = start.get("customParameters") or {}
@@ -3202,6 +3220,7 @@ class VoiceServer:
                 transcript,
                 metadata,
                 tool_bridge=tool_bridge,
+                started_at=started_at,
             )
 
     async def _send_to_twilio(self, websocket, stream_sid: str, audio_data: bytes):
@@ -3379,6 +3398,7 @@ class VoiceServer:
             return
 
         await websocket.accept()
+        started_at = time.time()
 
         probe = _is_probe_call(websocket)
         # A probe gets a caller id of its own, so it never resumes (and thereby
@@ -3528,6 +3548,7 @@ class VoiceServer:
                     **({"handoff_id": handoff_id} if handoff_id else {}),
                 },
                 tool_bridge=tool_bridge,
+                started_at=started_at,
             )
 
     async def _schedule_hangup(

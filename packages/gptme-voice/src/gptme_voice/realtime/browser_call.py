@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -155,6 +156,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         return
 
     await websocket.accept()
+    started_at = time.time()
 
     server_url, server_key = server.gptme_server_url, server.gptme_server_key
     if gateway is not None:
@@ -500,6 +502,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 **({"transcript_posted_live": "1"} if live_sink else {}),
             },
             tool_bridge=tool_bridge,
+            started_at=started_at,
         )
 
 
