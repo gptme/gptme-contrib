@@ -519,6 +519,7 @@ def review_main(
             and args.passes == 1
             and not args.until_dry
             and not args.fanout
+            and not args.no_preload
         ),
     )
     reviewable_diff = repair_plan.diff

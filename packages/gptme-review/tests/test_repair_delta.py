@@ -354,3 +354,21 @@ def test_removed_prior_path_gets_full_review_even_with_additions_elsewhere():
     )
     assert p.mode == "full"
     assert p.diff == full_diff
+
+
+def test_added_increment_expression_is_source_not_a_diff_header():
+    delta = DIFF.replace("fixed()", "++refcount;")
+    p = plan(delta=delta)
+    assert p.mode == "repair_delta"
+    check = {
+        "fp": core.finding_fingerprint(FINDING),
+        "head": HEAD,
+        "status": "fixed",
+        "file": "app.py",
+        "quote": "++refcount;",
+        "evidence": "Incrementing the reference count restores ownership.",
+    }
+    findings, _, receipt = repair_delta.reconcile(
+        p, [], [check], {"app.py": "++refcount;"}
+    )
+    assert not findings and receipt["fixed"] == [check["fp"]]

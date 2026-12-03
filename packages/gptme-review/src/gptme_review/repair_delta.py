@@ -7,7 +7,7 @@ A missing recheck is unknown, never evidence that a previous finding was fixed.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from gptme_review.core import (
@@ -16,6 +16,17 @@ from gptme_review.core import (
     matches_entry,
     suppression_entry,
 )
+
+
+def _added_source_lines(diff: str) -> Iterator[str]:
+    in_hunk = False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            yield line[1:]
 
 
 @dataclass(frozen=True)
@@ -136,10 +147,7 @@ def plan_review(
     delta_paths = set(commentable_lines(delta))
     if not delta_paths or not delta_paths.issubset(set(paths)):
         return full("expanded repair scope")
-    added = sum(
-        line.startswith("+") and not line.startswith("+++")
-        for line in delta.splitlines()
-    )
+    added = sum(1 for _ in _added_source_lines(delta))
     if not added:
         return full("deletion-only repair requires full re-evaluation")
     if len(delta) >= len(full_diff) or len(delta) > 60_000 or added > 200:
@@ -206,9 +214,8 @@ def reconcile(
                 and bool(quote.strip())
                 and quote in contents.get(str(path), "")
                 and any(
-                    quote.strip() == line[1:].strip()
-                    for line in sections.get(str(path), "").splitlines()
-                    if line.startswith("+") and not line.startswith("+++")
+                    quote.strip() == line.strip()
+                    for line in _added_source_lines(sections.get(str(path), ""))
                 )
                 and path in hunks
             )

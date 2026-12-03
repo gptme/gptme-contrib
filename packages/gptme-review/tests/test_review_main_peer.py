@@ -1066,8 +1066,8 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
         assert len(marker["advisories"]) == 1
 
 
-@pytest.mark.parametrize("mode", ["--until-dry", "--fanout"])
-def test_multi_job_repair_requires_full_scope(mode, monkeypatch):
+@pytest.mark.parametrize("mode", ["--until-dry", "--fanout", "--no-preload"])
+def test_unsupported_repair_execution_requires_full_scope(mode, monkeypatch):
     from gptme_review import repair_delta
 
     io = _peer_io([])

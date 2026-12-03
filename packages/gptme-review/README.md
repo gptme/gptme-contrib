@@ -35,7 +35,9 @@ repairs. The previous published marker must include a complete `repair_baseline`
 (full head, unchanged PR base, reviewed paths and finding payloads). Legacy or
 incomplete evidence, rewritten history, changed base, new paths, structural
 changes, and repairs no smaller than the full PR use a labelled full review.
-Agent-engine and multi-pass/sharded repair execution also retain full scope.
+Agent-engine, multi-pass/sharded, fan-out, until-dry and `--no-preload` repair
+execution also retain full scope. A prior finding whose file has left the PR
+scope forces full re-evaluation rather than carrying a blocker onto another file.
 
 Every prior finding is supplied for explicit `repair_rechecks`, and its current
 source file is preloaded even outside the repair. A fix response must name the
@@ -43,8 +45,9 @@ current full head and fingerprint, explain the fix, and quote a complete added
 line in the repaired file's current-head delta. The repaired file may differ
 from the original finding's file (for example, a callee fixing a caller defect).
 Missing, duplicate or ungrounded responses carry the prior finding and severity
-forward after ordinary filters. Carried evidence uses file-level threads, never
-stale baseline line coordinates. A delta that carried findings forces the next
+forward after ordinary filters. Carried evidence reuses its live thread identity
+across rewordings; a newly posted carry uses a file-level thread, never stale
+baseline line coordinates. A delta that carried findings forces the next
 head to full review, so uncertainty cannot perpetuate a fixed blocker through
 an indefinite chain of deltas. Deletion-only repairs use full review immediately.
 The host's test-finding round policy is applied after carry-forward, so carried
