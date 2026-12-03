@@ -110,6 +110,11 @@ class Extractor:
         # call id -> (tool name, kinds to emit on success, command, cwd)
         self._pending: dict[str, tuple[str, list[str], str | None, str | None]] = {}
 
+    @property
+    def has_open_calls(self) -> bool:
+        """Whether a tool call was seen whose result has not arrived yet."""
+        return bool(self._pending)
+
     def feed(self, rec: dict[str, Any]) -> list[AgentEvent]:
         raise NotImplementedError
 
