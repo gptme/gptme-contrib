@@ -1452,3 +1452,20 @@ def test_assistant_refusal_example_is_not_failure_evidence(tmp_path, assistant, 
     )
     assert reason == ("model_stream_crash" if stderr_text else "nonzero_exit_unclassified")
     assert detail == (stderr_text.strip() if stderr_text else None)
+
+
+@pytest.mark.parametrize("message", [_REFUSAL, f"error: {_REFUSAL}"])
+def test_capture_bare_refusal_from_explicit_error_record(tmp_path, message):
+    trajectory = tmp_path / "conversation.jsonl"
+    trajectory.write_text(
+        json.dumps({"role": "system", "content": message, "metadata": {"error": True}}) + "\n"
+    )
+    reason, detail = capture_session_failure(
+        exit_code=1,
+        duration_seconds=400,
+        input_tokens=1000,
+        trajectory_path=trajectory,
+        harness_stderr_path=None,
+    )
+    assert reason == "provider_refusal"
+    assert detail == message

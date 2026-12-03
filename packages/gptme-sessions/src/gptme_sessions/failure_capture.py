@@ -399,9 +399,10 @@ def _extract_trajectory_error_line(trajectory_path: Path | None) -> str | None:
                         # A provider refusal is a harness signal, not something
                         # inferred from assistant prose (including code examples).
                         # Explicit error records still carry genuine failures.
-                        if not is_error_record and _PROVIDER_REFUSAL_RE.search(part):
+                        refusal_match = _PROVIDER_REFUSAL_RE.search(part)
+                        if refusal_match and not is_error_record:
                             continue
-                        if part and _ERROR_LINE_RE.search(part):
+                        if part and (refusal_match or _ERROR_LINE_RE.search(part)):
                             last_content_match = part[:500]
                     budget_match = _OPENROUTER_WORKSPACE_BUDGET_RE.search(content)
                     if budget_match:
