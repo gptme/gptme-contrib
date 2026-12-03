@@ -71,6 +71,7 @@ from .openai_client import (
     _load_project_instructions,
 )
 from .planned_calls import (
+    DeferOnce,
     fulfill_planned_call,
     fulfillment_tool_schema,
     load_pending_planned_calls,
@@ -3326,23 +3327,8 @@ class VoiceServer:
         pending_hangup_question: Callable[[], str | None] | None = None,
     ):
         hangup_task: asyncio.Task[None] | None = None
-        fallback_deferred = False
-
-        def _defer_fallback() -> bool:
-            """Hold the fallback once while a question is still owed.
-
-            The hangup tool asks it. Tearing down here would cut the caller off
-            mid-question. Once only, so a model that never calls the tool still
-            ends the call on its next announcement.
-            """
-            nonlocal fallback_deferred
-            if pending_hangup_question is None or fallback_deferred:
-                return False
-            try:
-                fallback_deferred = bool(pending_hangup_question())
-            except Exception:
-                logger.exception("Pre-hangup question check failed")
-            return fallback_deferred
+        # The hangup tool asks an owed question; do not tear down under it.
+        defer_fallback = DeferOnce(pending_hangup_question)
 
         def _request_hangup(trigger: str, reason: str | None) -> None:
             nonlocal hangup_task
@@ -3381,7 +3367,7 @@ class VoiceServer:
             )
             if (
                 _should_trigger_hangup_transcript_fallback(transcript, text)
-                and not _defer_fallback()
+                and not defer_fallback()
             ):
                 logger.warning(
                     "Assistant committed to hanging up without tool; scheduling transcript fallback: %s",

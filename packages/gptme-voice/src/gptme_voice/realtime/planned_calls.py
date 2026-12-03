@@ -5,12 +5,15 @@ bound to a plan offered during an authenticated call can write the receipt.
 """
 
 import json
+import logging
 import os
 import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
+
+logger = logging.getLogger(__name__)
 
 MAX_PLAN_AGE = timedelta(hours=24)
 MAX_CONTEXT_BYTES = 16000
@@ -228,6 +231,29 @@ def unasked_skip_question(
         ):
             return skip_question(plan)
     return None
+
+
+class DeferOnce:
+    """Yield an owed question once, so it can delay a hangup but never trap a caller.
+
+    Only a question actually returned spends it, so a goodbye before the brief
+    does not use it up. A failing check yields nothing and the hangup proceeds.
+    """
+
+    def __init__(self, check: Callable[[], str | None] | None):
+        self._check = check
+
+    def __call__(self) -> str | None:
+        if self._check is None:
+            return None
+        try:
+            question = self._check()
+        except Exception:
+            logger.exception("Pre-hangup question check failed")
+            return None
+        if question:
+            self._check = None
+        return question
 
 
 def planned_call_guidance(plans: list[dict]) -> str:
