@@ -861,3 +861,113 @@ def test_adjudication_is_not_stamped_on_a_run_without_consensus(
     assert w.review_main(["alice/repo", "7", *flags]) == 0
     assert "review_round_cap" in capsys.readouterr().out
     assert [c for c in calls if c[0] == "cap"] == [("cap", "a" * 12)]
+
+
+@pytest.mark.parametrize(
+    "fixed,revived", [(False, False), (True, False), (False, True)]
+)
+def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, revived):
+    """Real writer pipeline: a smaller model input must not manufacture 5/5."""
+    from gptme_review.core import finding_fingerprint
+
+    prior = {
+        "file": "app.py",
+        "line": 2,
+        "severity": "P1",
+        "class": "bug",
+        "body": "The returned counter is lost and breaks the downstream caller.",
+        "quote": "return 1",
+        "verification": "read caller",
+        "security": False,
+    }
+    old, head = "b" * 40, "a" * 40
+    checks = (
+        [
+            {
+                "fp": finding_fingerprint(prior),
+                "head": head,
+                "status": "fixed",
+                "file": "app.py",
+                "quote": "return 2",
+                "evidence": "The return now preserves the expected result.",
+            }
+        ]
+        if fixed
+        else []
+    )
+    calls: list = []
+    io = _e2e_io(
+        calls,
+        findings=[],
+        usage={
+            "change_summary": {
+                "summary": "Repair return value.",
+                "files": [],
+                "repair_rechecks": checks,
+            }
+        },
+    )
+    state = {
+        "sha": old[:12],
+        "score": 3,
+        "findings": [{"fp": finding_fingerprint(prior), "severity": "P1"}],
+        "repair_baseline": {
+            "head": old,
+            "pr_base": "c" * 40,
+            "paths": ["app.py"],
+            "findings": [prior],
+        },
+    }
+    io.find_marker_comment = lambda *a, **kw: {"id": 5, "body": json.dumps(state)}
+    io.marker_state = lambda body: json.loads(body)
+    if revived:
+        from gptme_review.core import suppression_entry
+
+        state["suppressed"] = [{**suppression_entry(prior), "head": "d" * 40}]
+        # The ordinary guarded policy revives this previously dismissed claim.
+        # An unconditional filter here would silently drop the carried P1.
+        io.guarded_filter_suppressed = lambda findings, suppressed, **kw: (
+            list(findings),
+            [],
+        )
+    original_gh = io.gh_json
+
+    def gh(cmd, *a, **kw):
+        result = original_gh(cmd, *a, **kw)
+        if cmd[:2] == ["pr", "view"]:
+            result["baseRefOid"] = "c" * 40
+        return result
+
+    io.gh_json = gh
+    delta = DIFF.replace("+# done\n", "")
+    io.incremental_diff = lambda repo, base, current: delta
+    prompts = []
+    original_call = io.llm_review_call
+
+    def call(*args, **kwargs):
+        prompts.append(kwargs)
+        return original_call(*args, **kwargs)
+
+    io.llm_review_call = call
+    published: list[dict] = []
+
+    def publish(**kw):
+        published.append(kw)
+        return True
+
+    io.publish_review = publish
+    assert (
+        writer.bind_io(io).review_main(
+            ["alice/repo", "7", "--engine", "llm", "--passes", "1"]
+        )
+        == 0
+    )
+    assert prompts[0]["diff"] == delta
+    assert finding_fingerprint(prior) in prompts[0]["note"]
+    marker = published[0]["final_state"]
+    assert marker["sha"] == head[:12]
+    assert marker["review_scope"]["head"] == head
+    assert marker["review_scope"]["base"] == old
+    assert marker["review_scope"]["mode"] == "repair_delta"
+    assert marker["score"] == (5 if fixed else 3)
+    assert len(marker["findings"]) == (0 if fixed else 1)

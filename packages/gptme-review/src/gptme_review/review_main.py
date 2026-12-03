@@ -290,7 +290,7 @@ def review_main(
             "--repo",
             args.repo,
             "--json",
-            "headRefOid,state,title,body,author",
+            "headRefOid,baseRefOid,state,title,body,author",
         ]
     )
     if not isinstance(pr, dict):
@@ -502,6 +502,20 @@ def review_main(
     touched_files, reviewable_diff, reviewable_bytes, elided_files = (
         _io.extract_touched_files_and_reviewable_diff(diff)
     )
+    from gptme_review.repair_delta import plan_review, reconcile
+
+    full_reviewable_diff = reviewable_diff
+    repair_plan = plan_review(
+        state=state,
+        head=str(pr.get("headRefOid") or ""),
+        full_diff=reviewable_diff,
+        pr_base=str(pr.get("baseRefOid") or ""),
+        delta_for=lambda base, head: _io.incremental_diff(args.repo, base, head),
+        supported=args.engine != "agent" and args.passes == 1,
+    )
+    reviewable_diff = repair_plan.diff
+    reviewable_bytes = len(reviewable_diff.encode("utf-8"))
+    print(f"review scope: {repair_plan.mode} ({repair_plan.reason})")
 
     # Report what was excluded. This print is for the operator reading a sweep
     # log; the PR itself is told by elision_note() inside render(), because a
@@ -666,7 +680,13 @@ def review_main(
 
     # Same slot as the notes above, so every engine and shard sees it.
     overlap_note = "\n\n".join(
-        part for part in (overlap_note, _io.elision_prompt_note(elided_files)) if part
+        part
+        for part in (
+            overlap_note,
+            _io.elision_prompt_note(elided_files),
+            repair_plan.prompt_note(),
+        )
+        if part
     )
 
     agent_checkout_lock = None
@@ -782,6 +802,11 @@ def review_main(
                 # fidelity with context is strictly cheaper than letting the
                 # model guess.
                 ranked_paths = _io.rank_changed_paths_by_hunks(reviewable_diff)
+                # Rechecks need current source even outside the repair's files.
+                for prior_finding in repair_plan.prior:
+                    prior_path = str(prior_finding.get("file") or "")
+                    if prior_path and prior_path not in ranked_paths:
+                        ranked_paths.append(prior_path)
                 contents, fully_preloaded, preload_coverage = cast(
                     "tuple[dict[str, str], set[str], dict[str, int]]",
                     _io.preload_files(args, pr, ranked_paths),
@@ -1319,6 +1344,28 @@ def review_main(
             f"routed {len(test_round_capped)} test-file finding(s) to advisory "
             f"({_io.TEST_FINDING_ROUND_CAP_REASON}, ErikBjare/bob#1625)"
         )
+    # Model omission and narrower input cannot erase established blockers.
+    # Apply carry AFTER the ordinary verifier and soundness filters. Explicit
+    # human dismissals retain their existing policy authority.
+    if repair_plan.mode == "repair_delta":
+        from dataclasses import replace
+
+        active_prior, _ = _io.guarded_filter_suppressed(
+            list(repair_plan.prior),
+            [] if args.no_suppression else suppressed,
+            repo=args.repo,
+            head_sha=head_sha,
+        )
+        repair_plan = replace(repair_plan, prior=tuple(active_prior))
+    raw_rechecks = usage.get("change_summary") or {}
+    findings, repair_advisories, repair_receipt = reconcile(
+        repair_plan,
+        findings,
+        raw_rechecks.get("repair_rechecks") if isinstance(raw_rechecks, dict) else None,
+        contents,
+    )
+    summary_only_findings.extend(repair_advisories)
+
     # Deterministic shape scan (tasks/prune-what-you-write.md): unscored
     # summary advisories for oversized-file growth and untyped new public defs.
     shape_findings = _io.collect_shape_findings(
@@ -1400,7 +1447,7 @@ def review_main(
     # Use reviewable_diff — the set of anchorable lines must match what the
     # model was actually shown, so hallucinated findings on generated files
     # cannot be posted even if the full diff contains those lines.
-    hunks = _io.commentable_lines(reviewable_diff)
+    hunks = _io.commentable_lines(full_reviewable_diff)
     inline: list[dict] = []
     anchored: set[int] = set()
     # Index -> the fingerprint the diff already carries for that finding. Empty
@@ -1606,6 +1653,20 @@ def review_main(
         advisories=[*summary_only_findings, *overlap_findings],
         submodule_only=_io.is_submodule_only_diff(diff),
         preload_coverage=preload_coverage,
+    )
+    marker_state_out["review_scope"] = repair_receipt
+    baseline = {
+        "head": str(pr.get("headRefOid") or ""),
+        "pr_base": str(pr.get("baseRefOid") or ""),
+        "paths": sorted(touched_files),
+        "findings": findings,
+    }
+    if shard_plan is None and len(json.dumps(baseline)) <= 40_000:
+        marker_state_out["repair_baseline"] = baseline
+    body += (
+        f"\n\nReview scope: **{repair_plan.mode}** ({repair_plan.reason}). "
+        f"Rechecked fixes: {len(repair_receipt['fixed'])}; "
+        f"carried findings: {len(repair_receipt['carried'])}."
     )
     # The explicit-review served watermark is the instant this review started,
     # not the summary comment's mutable ``updated_at`` and not completion time.

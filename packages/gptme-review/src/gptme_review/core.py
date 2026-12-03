@@ -209,7 +209,8 @@ FINDINGS_JSON_SCHEMA = """\
       "severity": "<P0|P1|P2>",
       "suggestion": "<replacement code for that line, or empty string>"
     }
-  ]
+  ],
+  "repair_rechecks": []
 }"""
 
 #: Severity taxonomy mirrors Greptile's — {P0,P1,P2} with a separate ``security``
@@ -1096,6 +1097,9 @@ def build_review_prompt(
         "paragraphs (~400-700",
         "chars) covering what is wrong, why, and what breaks.  Anchor findings to",
         "`file` and `line` wherever possible.  No prose outside the block.",
+        "`repair_rechecks` is empty for full reviews. For a repair review, emit",
+        "one entry per prior finding: fp, head, status (fixed/still_present/unknown),",
+        "file, quote, evidence (all strings). Silence never establishes a fix.",
         "`summary` and `files` describe the change factually and contain no",
         "verdict words ('correctly', 'safely', 'properly', 'ensures').",
     ]
@@ -1136,7 +1140,10 @@ def parse_change_summary(data: object) -> dict:
             continue
         seen.add(path)
         files.append({"path": path, "description": desc[:MAX_FILE_DESCRIPTION_CHARS]})
-    return {"summary": summary, "files": files}
+    result: dict = {"summary": summary, "files": files}
+    if isinstance(data.get("repair_rechecks"), list):
+        result["repair_rechecks"] = data["repair_rechecks"]
+    return result
 
 
 #: The only characters JSON allows after a backslash inside a string.
@@ -2762,6 +2769,32 @@ RESPONSE_FORMAT_JSON_SCHEMA = {
                 # The change description. Required at the top level so a clean
                 # review still carries one — that is exactly when a reader most
                 # needs to see what the reviewer looked at.
+                "repair_rechecks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            key: {"type": "string"}
+                            for key in (
+                                "fp",
+                                "head",
+                                "status",
+                                "file",
+                                "quote",
+                                "evidence",
+                            )
+                        },
+                        "required": [
+                            "fp",
+                            "head",
+                            "status",
+                            "file",
+                            "quote",
+                            "evidence",
+                        ],
+                        "additionalProperties": False,
+                    },
+                },
                 "summary": {"type": "string"},
                 "files": {
                     "type": "array",
@@ -2825,7 +2858,7 @@ RESPONSE_FORMAT_JSON_SCHEMA = {
                     },
                 },
             },
-            "required": ["summary", "files", "findings"],
+            "required": ["summary", "files", "findings", "repair_rechecks"],
             "additionalProperties": False,
         },
     },

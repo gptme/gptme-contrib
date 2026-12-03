@@ -28,6 +28,31 @@ uv run python -c "import gptme_review"
 | `sweep_fallback` | Retries selected primary-engine failures on a fallback engine, skipping heads already reviewed and diffs too large to retry |
 | `shard` | Shard planning for diffs larger than one review prompt; see below |
 
+## Repair-delta re-review
+
+The existing writer uses a smaller ancestor-to-head diff for bounded single-pass
+repairs. The previous published marker must include a complete `repair_baseline`
+(full head, unchanged PR base, reviewed paths and finding payloads). Legacy or
+incomplete evidence, rewritten history, changed base, new paths, structural
+changes, and repairs no smaller than the full PR use a labelled full review.
+Agent-engine and multi-pass/sharded repair execution also retain full scope.
+
+Every prior finding is supplied for explicit `repair_rechecks`, and its current
+source file is preloaded even outside the repair. A fix response must name the
+current full head and fingerprint, explain the fix, and quote current source on
+an added line in that file's repair delta. Missing, duplicate or ungrounded
+responses carry the prior finding and severity forward after ordinary filters.
+Explicit dismissals use the existing guarded suppression policy. P0/security and
+new P1 findings are not demoted merely because their anchor is unchanged: a
+repair can break an unchanged caller. Unrelated P2 observations remain advisory.
+
+The marker's established `sha` still names the current reviewed head. Additive
+`review_scope` records the full head, ancestor, fallback reason and fixed/carried
+fingerprints. Normal thread reconciliation and the final pre-publication head
+check remain in force. Baseline payloads are bounded to 40KB; oversized or sharded
+reviews do not seed a delta baseline. This reduces repeated input, not review
+independence or the evidence required by merge admission.
+
 ## Finding identity across review passes
 
 Full findings use the content-word matcher for fan-out deduplication. Stored
