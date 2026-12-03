@@ -19,7 +19,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -40,7 +40,7 @@ DEFAULT_OUTPUT_TOKEN_SHARE = 0.05
 #  Claude subscriptions. Nothing changes for now."
 # CLAUDE_AGENT_SDK_CREDIT_CHANGE_PAUSED must be set to False and the date
 # updated once Anthropic announces a new effective date.
-CLAUDE_AGENT_SDK_CREDIT_CHANGE_DATE = datetime(2026, 6, 15, tzinfo=UTC)
+CLAUDE_AGENT_SDK_CREDIT_CHANGE_DATE = datetime(2026, 6, 15, tzinfo=timezone.utc)
 CLAUDE_AGENT_SDK_CREDIT_CHANGE_PAUSED = True
 
 # Monthly Agent SDK credit by subscription plan (USD).
@@ -72,7 +72,7 @@ def is_post_agent_sdk_credit_change(now: datetime | None = None) -> bool:
     if CLAUDE_AGENT_SDK_CREDIT_CHANGE_PAUSED:
         return False
     if now is None:
-        now = datetime.now(UTC)
+        now = datetime.now(timezone.utc)
     return now >= CLAUDE_AGENT_SDK_CREDIT_CHANGE_DATE
 
 
