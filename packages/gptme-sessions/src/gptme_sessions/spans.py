@@ -29,10 +29,13 @@ _EXIT_CODE_RE = re.compile(r"(?:Exit code|exit code):\s*(\d+)")
 # "Process exited with code N".
 _CODEX_EXIT_CODE_RE = re.compile(r"Process exited with code (\d+)")
 
-# gptme tool-use marker: legacy `call-UUID-N` or current `call_UUID` at the
-# start of a line. Args may be absent (e.g. `@todo(call-...-4): {}`).
+# gptme tool-use marker at the start of a line. The call id is whatever the
+# provider issued (`call_UUID`, `call-UUID-N`, `chatcmpl-tool-HEX`,
+# `toolu_...`, `functions.shell:0`), so accept the same id characters as gptme's
+# own `toolcall_re` and, like it, require the JSON args that tell a dispatch
+# apart from prose.
 _GPTME_TOOL_RE = re.compile(
-    r"^@(\w+)\(call[-_]([0-9a-f-]+)\):\s*(\{.*\})?\s*$",
+    r"^@(\w+)\(([\w\-:.]+)\):\s*(\{.*\})\s*$",
     re.MULTILINE,
 )
 
@@ -556,7 +559,7 @@ def extract_spans_from_gptme_jsonl(
     """Extract ToolSpan objects from a gptme conversation.jsonl trajectory.
 
     gptme tool invocations appear in assistant messages as
-    ``@tool_name(call-UUID-N): {json_args}`` or ``@tool_name(call_UUID): {json_args}``.
+    ``@tool_name(call_id): {json_args}``; the id format depends on the provider.
     Results arrive as the next
     non-pinned system message that isn't a lesson injection, system warning,
     or shellcheck note. Pairing is by sequential FIFO order (gptme doesn't
