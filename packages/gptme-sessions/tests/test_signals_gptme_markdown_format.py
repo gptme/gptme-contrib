@@ -1,0 +1,91 @@
+"""gptme conversations in the markdown tool format must count their tool calls.
+
+``extract_signals`` only recognised ``@tool(call_id): {...}`` calls, so a
+conversation whose assistant turns ran fenced ``shell`` / ``save`` blocks
+reported ``tool_calls: {}`` and its work was not credited (gptme/gptme-contrib#2766).
+"""
+
+import json
+
+from gptme_sessions.signals import extract_from_path, extract_signals
+
+FENCE = "```"
+
+
+def _markdown_convo() -> list[dict]:
+    assistant = (
+        "Let me check and write the file.\n"
+        f"{FENCE}shell\nls -la\n{FENCE}\n"
+        f"{FENCE}save /tmp/x.py\nprint('hi')\n{FENCE}\n"
+    )
+    return [
+        {"role": "user", "content": "write x.py", "timestamp": "2026-12-03T10:00:00"},
+        {"role": "assistant", "content": assistant, "timestamp": "2026-12-03T10:00:05"},
+        {"role": "system", "content": "Saved to /tmp/x.py", "timestamp": "2026-12-03T10:00:06"},
+    ]
+
+
+def test_markdown_tool_blocks_are_counted():
+    signals = extract_signals(_markdown_convo())
+    assert signals["tool_calls"] == {"shell": 1, "save": 1}
+    assert signals["file_writes"] == ["/tmp/x.py"]
+    assert signals["steps"] == 1
+
+
+def test_extract_from_path_detects_and_counts_markdown_calls(tmp_path):
+    log = tmp_path / "conversation.jsonl"
+    log.write_text("".join(json.dumps(m) + "\n" for m in _markdown_convo()))
+    assert extract_from_path(log)["tool_calls"] == {"shell": 1, "save": 1}
+
+
+def test_markdown_shell_commit_is_recorded():
+    msgs = [
+        {
+            "role": "assistant",
+            "content": f"{FENCE}shell\ngit commit -m 'fix: x'\n{FENCE}",
+            "timestamp": "2026-12-03T10:00:00",
+        },
+        {
+            "role": "system",
+            "content": "[master abc1234] fix: x\n 1 file changed, 1 insertion(+)",
+            "timestamp": "2026-12-03T10:00:01",
+        },
+    ]
+    signals = extract_signals(msgs)
+    assert signals["tool_calls"] == {"shell": 1}
+    assert signals["git_commits"] == ["fix: x (abc1234)"]
+
+
+def test_non_tool_and_nested_fences_are_not_calls():
+    readme = f"# Usage\n\n{FENCE}shell\nmake test\n{FENCE}\n"
+    msgs = [
+        {
+            "role": "assistant",
+            "content": (
+                f"{FENCE}python\nprint(1)\n{FENCE}\n"
+                f"{FENCE}save README.md\n{readme}{FENCE}\n"
+                f"{FENCE}shell\necho unclosed\n"
+            ),
+            "timestamp": "2026-12-03T10:00:00",
+        }
+    ]
+    # The python block is not a tool, the nested shell block is file content,
+    # and the unclosed block never ran.
+    assert extract_signals(msgs)["tool_calls"] == {"save": 1}
+
+
+def test_prose_fences_in_a_tool_format_conversation_are_not_calls():
+    msgs = [
+        {
+            "role": "assistant",
+            "content": "@shell(c1): " + json.dumps({"command": "ls"}),
+            "timestamp": "2026-12-03T10:00:00",
+        },
+        {"role": "system", "call_id": "c1", "content": "a.txt", "timestamp": "2026-12-03T10:00:01"},
+        {
+            "role": "assistant",
+            "content": f"Done. To rerun:\n{FENCE}shell\nls\n{FENCE}\n",
+            "timestamp": "2026-12-03T10:00:02",
+        },
+    ]
+    assert extract_signals(msgs)["tool_calls"] == {"shell": 1}

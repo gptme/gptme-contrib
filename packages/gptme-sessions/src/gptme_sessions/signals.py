@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .deliverables import build_deliverable_detail, project_deliverable_details
+from .gptme_tool_calls import TOOL_CALL_LINE_RE, markdown_format_calls, tool_format_calls
 from .pi import (
     PiSessionFormatError,
     active_pi_records,
@@ -1585,8 +1586,9 @@ def extract_signals(msgs: list[dict]) -> dict:
 
     Returns a dict with counts and extracted deliverables — no LLM needed.
 
-    Tool call format in gptme trajectories:
-      @tool_name(call_id): {"arg": "value", ...}
+    Tool call formats in gptme trajectories:
+      @tool_name(call_id): {"arg": "value", ...}   (tool format)
+      ```tool_name [arg] ... ```                   (markdown format)
     Tool results are system messages with timestamps.
     """
     tool_calls: dict[str, int] = {}
@@ -1612,8 +1614,17 @@ def extract_signals(msgs: list[dict]) -> dict:
     # Track recent (tool, path) pairs for retry detection
     recent_sigs: list[str] = []
     reasoning_efforts: list[str] = []
+    # A conversation with no @tool(...) call used the markdown tool format.
+    # Deciding per conversation keeps prose examples in tool-format sessions
+    # from counting as calls.
+    markdown_format = not any(
+        msg.get("role") == "assistant"
+        and isinstance(msg.get("content"), str)
+        and TOOL_CALL_LINE_RE.search(msg["content"])
+        for msg in msgs
+    )
 
-    for msg in msgs:
+    for msg_index, msg in enumerate(msgs):
         role = msg.get("role", "")
         content = msg.get("content", "") or ""
         ts_str = msg.get("timestamp", "")
@@ -1631,14 +1642,14 @@ def extract_signals(msgs: list[dict]) -> dict:
                 timestamps.append(ts)
 
         if role == "assistant":
-            # Find all @tool_name(call_id): JSON_ARGS blocks.
-            blocks = re.split(r"(?=\n@\w+\()", "\n" + content)
+            # gptme writes either @tool_name(call_id): JSON_ARGS calls (tool
+            # format) or fenced tool blocks (markdown format).
+            if markdown_format:
+                calls = markdown_format_calls(content, f"md{msg_index}")
+            else:
+                calls = tool_format_calls(content)
             step_has_tool = False
-            for block in blocks:
-                m = re.match(r"\n@(\w+)\(([^)]+)\):\s*(.*)", block, re.DOTALL)
-                if not m:
-                    continue
-                tool, _call_id, args_str = m.group(1), m.group(2), m.group(3)
+            for tool, _call_id, args_str in calls:
                 if tool in ("shell", "gh"):
                     try:
                         args = json.loads(args_str)
