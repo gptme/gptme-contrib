@@ -1,0 +1,220 @@
+"""Rejoining a gateway call after a short browser disconnect.
+
+A gateway call's provider session outlives its websocket for a grace period,
+so a browser that lost its connection can carry on the same call. The call runs
+against a :class:`ResumableSocket`, which looks like the websocket it wraps; a
+rejoining browser's websocket is swapped in underneath.
+
+Protocol: the browser opts in with ``?resumable=1`` next to its ticket and gets
+``resume_token`` and ``resume_grace_seconds`` in its ``ready`` message. After a
+drop it opens ``/voice?resume=<token>`` and gets a new ``ready`` with
+``"resumed": true`` and the next token. A refused token closes the websocket
+with 1008. Opting in is needed because a browser's ``close()`` without a code
+and a lost connection look the same here (uvicorn reports 1005 for both): a
+resumable browser ends its call by closing with 1000.
+
+The token is the rejoin's only credential. It names exactly one call, works
+once, and dies with the call. It lives in this process's memory only: a gateway
+restart drops the provider session too.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from typing import Any
+
+from starlette.websockets import WebSocketDisconnect
+
+logger = logging.getLogger(__name__)
+
+RESUME_GRACE_SECONDS = 30.0
+# The browser hung up (1000), navigated away (1001), or this server is shutting
+# down (1012). Anything else may be a lost connection.
+_FINAL_CLOSE_CODES = frozenset({1000, 1001, 1012})
+_DISCONNECT: dict[str, Any] = {"type": "websocket.disconnect", "code": 1000}
+
+
+class _Link:
+    """One browser websocket, until the call lets go of it."""
+
+    def __init__(self, websocket: Any) -> None:
+        self.websocket = websocket
+        self.released: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def release(self) -> None:
+        if not self.released.done():
+            self.released.set_result(None)
+
+
+class ResumableSocket:
+    """A call's websocket, replaceable while the call goes on.
+
+    Implements what a call uses (``send_text``, ``send_bytes``, ``receive``,
+    ``close``). Output sent while no browser is connected is dropped: it is
+    live audio and status, stale by the time anyone rejoins.
+    """
+
+    def __init__(
+        self,
+        websocket: Any,
+        registry: dict[str, ResumableSocket],
+        grace_seconds: float | None = None,
+    ) -> None:
+        self.grace_seconds = (
+            RESUME_GRACE_SECONDS if grace_seconds is None else grace_seconds
+        )
+        self._registry = registry
+        self._token: str | None = None
+        self._link: _Link | None = _Link(websocket)
+        loop = asyncio.get_running_loop()
+        self._ended: asyncio.Future[Any] = loop.create_future()
+        self._rejoined = asyncio.Event()
+        self._deadline = 0.0
+        self._closing: set[asyncio.Task[None]] = set()
+
+    @property
+    def ended(self) -> bool:
+        return self._ended.done()
+
+    def issue_token(self) -> str:
+        """A fresh single-use token; any earlier one stops working."""
+        self._drop_token()
+        if self.ended:  # would stay registered with nothing left to drop it
+            raise RuntimeError("the call has ended")
+        self._token = secrets.token_urlsafe(32)
+        self._registry[self._token] = self
+        return self._token
+
+    def _drop_token(self) -> None:
+        if self._token is not None:
+            self._registry.pop(self._token, None)
+            self._token = None
+
+    def end(self) -> None:
+        """The call is over: no rejoin from here on. Idempotent."""
+        self._drop_token()
+        if not self._ended.done():
+            self._ended.set_result(None)
+        link, self._link = self._link, None
+        if link is not None:
+            link.release()
+
+    def attach(self, websocket: Any) -> _Link | None:
+        """Carry on over *websocket*; None if the call has ended meanwhile.
+
+        Also takes over from a websocket that still looks connected: the
+        browser notices a dead connection long before the server does.
+        """
+        if self.ended:
+            return None
+        old, self._link = self._link, _Link(websocket)
+        self._rejoined.set()
+        if old is not None:
+            old.release()
+            task = asyncio.create_task(_close_quietly(old.websocket, 1000))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
+        return self._link
+
+    async def receive(self) -> dict[str, Any]:
+        while not self.ended:
+            link = self._link
+            if link is None:
+                if not await self._wait_for_rejoin():
+                    self.end()
+                continue
+            message = await self._receive_from(link)
+            if link is not self._link or message is None:
+                continue  # superseded or ended: nothing from it counts any more
+            if message.get("type") != "websocket.disconnect":
+                return message
+            if message.get("code") in _FINAL_CLOSE_CODES:
+                self.end()
+                return message
+            self._link = None
+            self._rejoined.clear()
+            self._deadline = asyncio.get_running_loop().time() + self.grace_seconds
+            link.release()
+            logger.info(
+                "Gateway call: browser lost (code %s), holding the call for %.0f s",
+                message.get("code"),
+                self.grace_seconds,
+            )
+        return dict(_DISCONNECT)
+
+    async def _receive_from(self, link: _Link) -> dict[str, Any] | None:
+        receiving: asyncio.Future[Any] = asyncio.ensure_future(link.websocket.receive())
+        try:
+            await asyncio.wait(
+                {receiving, link.released, self._ended},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not receiving.done():
+                return None
+            message: dict[str, Any] = receiving.result()
+            return message
+        except (RuntimeError, WebSocketDisconnect):
+            # Starlette: the websocket is already closed.
+            return {"type": "websocket.disconnect", "code": 1006}
+        finally:
+            if not receiving.done():
+                receiving.cancel()
+                await asyncio.gather(receiving, return_exceptions=True)
+
+    async def _wait_for_rejoin(self) -> bool:
+        remaining = self._deadline - asyncio.get_running_loop().time()
+        joining = asyncio.ensure_future(self._rejoined.wait())
+        try:
+            await asyncio.wait(
+                {joining, self._ended},
+                timeout=max(remaining, 0),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            joining.cancel()
+        return self._link is not None
+
+    async def send_text(self, message: str) -> None:
+        link = self._link
+        if link is not None:
+            await self._send(link, link.websocket.send_text(message))
+
+    async def send_bytes(self, data: bytes) -> None:
+        link = self._link
+        if link is not None:
+            await self._send(link, link.websocket.send_bytes(data))
+
+    @staticmethod
+    async def _send(link: _Link, sending: Any) -> None:
+        # A send into a dead connection can block on a full buffer until the
+        # keepalive gives up; a rejoin must not wait for that.
+        task: asyncio.Future[Any] = asyncio.ensure_future(sending)
+        try:
+            await asyncio.wait(
+                {task, link.released}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            if not task.done():
+                task.cancel()
+            results = await asyncio.gather(task, return_exceptions=True)
+        if isinstance(results[0], Exception):
+            # receive() reports the loss; output must not fail the call.
+            logger.debug("Gateway call: send to a lost browser: %r", results[0])
+
+    async def close(self, code: int = 1000) -> None:
+        """End the call, also when no browser is connected."""
+        link = self._link
+        self._drop_token()
+        if not self._ended.done():
+            self._ended.set_result(None)
+        if link is not None:
+            await link.websocket.close(code=code)
+
+
+async def _close_quietly(websocket: Any, code: int) -> None:
+    try:
+        await websocket.close(code=code)
+    except Exception as exc:
+        logger.debug("Closing a browser websocket failed: %r", exc)
