@@ -1816,7 +1816,7 @@ def test_publish_review_yields_to_a_marker_that_appeared_while_analysing(alice_i
 
 
 def test_unreadable_comment_list_raises_instead_of_reading_as_no_marker(alice_io):
-    # bobutils' gh_paginated_list reads a failed call as []; the marker read must not.
+    # gptme_agent_utils' gh_paginated_list reads a failed call as []; the marker read must not.
     alice_io.gh_paginated_list = lambda args: []
     alice_io.gh_json = lambda args: None  # breaker refusal / 403 / timeout
     w = writer.bind_io(alice_io)

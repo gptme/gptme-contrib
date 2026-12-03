@@ -18,7 +18,6 @@ resolution-markers = [
 [manifest]
 members = [
     "aw-watcher-agent",
-    "bobutils",
     "credential-slots",
     "gptmail",
     "gptme-ace",
@@ -618,26 +617,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/21/28/9b3f50ce0e0485151
 wheels = [
     { url = "https://files.pythonhosted.org/packages/10/cb/f2ad4230dc2eb1a74edf38f1a38b9b52277f75bef262d8908e60d957e13c/blinker-1.9.0-py3-none-any.whl", hash = "sha256:ba0efaa9080b619ff2f3459d1d500c57bddea4a6b424b60a91141db6fd2f08bc", size = 8458, upload-time = "2024-11-08T17:25:46.184Z" },
 ]
-
-[[package]]
-name = "bobutils"
-version = "0.2.0"
-source = { editable = "packages/bobutils" }
-dependencies = [
-    { name = "gptme-agent-utils" },
-]
-
-[package.optional-dependencies]
-test = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "gptme-agent-utils", editable = "packages/gptme-agent-utils" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
-]
-provides-extras = ["test"]
 
 [[package]]
 name = "boto3"
