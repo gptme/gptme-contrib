@@ -1,23 +1,20 @@
 #!/usr/bin/env bash
 # Helpers for check_master_ci: classify queued-and-superseded cancelled-only runs.
-# Sourced from activity-gate.sh. Uses gh_cache_get_or_fetch and GH_CACHE_TTL_RUN.
+# Sourced from activity-gate.sh and repo-status.sh. Only the latter part uses
+# gh_cache_get_or_fetch and GH_CACHE_TTL_RUN (activity-gate.sh provides them).
 #
-# GitHub concludes a superseded concurrency-group run as `failure` when
-# unstarted jobs cancel while started jobs finish. Those runs verified
+# GitHub concludes a run as `failure` when unstarted jobs cancel while started
+# jobs finish: a superseded concurrency group, or a hosted runner that was never
+# acquired (macOS capacity, gptme/gptme run 47170665857). Those runs verified
 # nothing but a queued runner; they are infra, not a master regression.
 
 # True when every non-success job is `cancelled`, at least one job succeeded,
 # and no cancelled job ran a step. Skipped/neutral jobs do not count as red.
 # Fail closed (return 1) on empty/malformed jobs payloads so a jobs-API miss
-# cannot hide a real regression.
-_master_ci_is_cancelled_only() {
-    local repo=$1 run_id=$2
-    local jobs verdict
-    jobs=$(gh_cache_get_or_fetch \
-        "run-jobs-${repo}-${run_id}" \
-        "$GH_CACHE_TTL_RUN" \
-        "gh api 'repos/${repo}/actions/runs/${run_id}/jobs'" \
-        "") || jobs=""
+# cannot hide a real regression, and on a truncated page, whose missing jobs
+# could be the red ones.
+_jobs_are_cancelled_only() {
+    local jobs=$1 verdict
     [ -n "$jobs" ] || return 1
     verdict=$(printf '%s' "$jobs" | jq -r '
         def jobs:
@@ -27,8 +24,9 @@ _master_ci_is_cancelled_only() {
         def benign:
           (.conclusion // "") as $c
           | ($c == "success" or $c == "skipped" or $c == "neutral" or $c == "cancelled");
-        jobs
-        | if length == 0 then "no"
+        (if type == "object" then (.total_count // 0) else 0 end) as $total
+        | jobs
+        | if length == 0 or length < $total then "no"
           elif any(.conclusion == "success")
                and any(.conclusion == "cancelled")
                and all(benign)
@@ -38,6 +36,17 @@ _master_ci_is_cancelled_only() {
           else "no" end
     ' 2>/dev/null) || return 1
     [ "$verdict" = "yes" ]
+}
+
+_master_ci_is_cancelled_only() {
+    local repo=$1 run_id=$2
+    local jobs
+    jobs=$(gh_cache_get_or_fetch \
+        "run-jobs-${repo}-${run_id}" \
+        "$GH_CACHE_TTL_RUN" \
+        "gh api 'repos/${repo}/actions/runs/${run_id}/jobs'" \
+        "") || jobs=""
+    _jobs_are_cancelled_only "$jobs"
 }
 
 # Drop cancelled-only runs from the unrecovered-failure set *before* state
