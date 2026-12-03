@@ -52,11 +52,15 @@ def normalize_ts(ts: Any) -> str:
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.astimezone()  # naive: local time
+        # A valid value whose UTC instant is outside years 1..9999 cannot be
+        # converted (OverflowError/ValueError; OSError from the platform's
+        # local-time lookup): treat it as unparseable, not a crash.
+        dt = dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
         return utc_now()
-    if dt.tzinfo is None:
-        dt = dt.astimezone()  # naive: local time
-    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+    return dt.isoformat(timespec="milliseconds")
 
 
 @dataclass
