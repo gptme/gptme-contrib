@@ -244,6 +244,48 @@ def test_generated_delta_is_elided_before_scope_and_size_checks():
     assert p.diff == DIFF
 
 
+def test_cross_file_repair_can_clear_prior_with_grounded_callee_evidence():
+    from dataclasses import replace
+
+    p = replace(plan(), diff=DIFF.replace("app.py", "callee.py"))
+    check = {
+        "fp": core.finding_fingerprint(FINDING),
+        "head": HEAD,
+        "status": "fixed",
+        "file": "callee.py",
+        "quote": "fixed()",
+        "evidence": "The callee now preserves the result consumed by app.py.",
+    }
+    findings, _, receipt = repair_delta.reconcile(
+        p, [], [check], {"callee.py": "fixed()"}
+    )
+    assert not findings and receipt["fixed"] == [check["fp"]]
+
+
+def test_deletion_only_repair_gets_full_review_instead_of_impossible_fix_claim():
+    delta = DIFF.replace("@@ -1 +1 @@", "@@ -1 +0,0 @@").replace("+fixed()\n", "")
+    assert plan(delta=delta).mode == "full"
+
+
+def test_carried_delta_blocker_forces_next_head_to_full_review():
+    state = baseline()
+    state["review_scope"] = {
+        "mode": "repair_delta",
+        "head": OLD,
+        "carried": [core.finding_fingerprint(FINDING)],
+    }
+    assert plan(state).mode == "full"
+
+
+def test_carried_prior_has_no_stale_line_anchor():
+    findings, _, receipt = repair_delta.reconcile(
+        plan(), [], [], {"app.py": "# new line\nfixed()\n"}
+    )
+    assert receipt["carried"]
+    assert findings[0]["line"] is None
+    assert core.finding_fingerprint(findings[0]) == core.finding_fingerprint(FINDING)
+
+
 def test_partial_line_quote_cannot_clear_a_prior_blocker():
     check = {
         "fp": core.finding_fingerprint(FINDING),

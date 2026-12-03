@@ -580,14 +580,20 @@ def render_review_event_body(publication_id: str) -> str:
     return f"<!-- automated-ai-review-publication:{publication_id} -->"
 
 
+def _marker_json(state: Mapping[str, object]) -> str:
+    # Finding payloads contain source/model text. JSON escapes prevent HTML
+    # comment delimiters without changing the evidence recovered by json.loads.
+    return json.dumps(dict(state)).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
 def marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach one compact machine-readable state marker to a summary body."""
-    return f"{body}\n\n{_io.MARKER_PREFIX} {json.dumps(dict(state))} -->"
+    return f"{body}\n\n{_io.MARKER_PREFIX} {_marker_json(state)} -->"
 
 
 def provisional_marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach recoverable state that completed-review consumers ignore."""
-    return f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} {json.dumps(dict(state))} -->"
+    return f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} {_marker_json(state)} -->"
 
 
 def _parse_timestamp(value: object) -> datetime | None:
@@ -705,9 +711,9 @@ def record_unreviewable(
         "reason": reason,
         "at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"),
     }
-    body = (
-        render_unreviewable_body((existing or {}).get("body", ""), reason, detail)
-        + f"\n\n{_io.MARKER_PREFIX} {json.dumps(state_out)} -->"
+    body = marker_body(
+        render_unreviewable_body((existing or {}).get("body", ""), reason, detail),
+        state_out,
     )
 
     if existing:

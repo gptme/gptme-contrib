@@ -38,6 +38,33 @@ def test_markers_use_the_bound_identity(alice_io):
     assert "alice-ai-review {" not in note  # the old marker JSON is stripped
 
 
+@pytest.mark.parametrize("provisional", [False, True])
+def test_baseline_marker_round_trips_html_comment_delimiters(alice_io, provisional):
+    from gptme_review.sweep import marker_state as sweep_marker_state
+
+    w = writer.bind_io(alice_io)
+    state = {
+        "sha": "abc",
+        "suppressed": [{"fp": "dismissed"}],
+        "repair_baseline": {
+            "findings": [{"body": "Quote <!-- x --> and } --> plus <!-- nested"}],
+        },
+    }
+    render = w.provisional_marker_body if provisional else w.marker_body
+    body = render("review", state)
+    # JSON escapes preserve the original evidence without ending the HTML comment.
+    assert body.count("-->") == 1
+    assert body.count("<!--") == 1
+    assert w.marker_state(body) == state
+    comments = [{"body": body, "user": {"login": "alice-agent"}}]
+    assert (
+        sweep_marker_state(comments, sweep_identity("alice-agent", "alice-ai-review"))[
+            0
+        ]
+        == "abc"
+    )
+
+
 def test_find_marker_comment_reads_through_the_bound_io(alice_io):
     me = {"login": "Alice-Agent"}  # GitHub logins compare case-insensitively
     comments = [

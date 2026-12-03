@@ -1011,5 +1011,7 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
     cleared = test_prior or (fixed and not rediscovered)
     assert marker["score"] == (5 if cleared else 3)
     assert len(marker["findings"]) == (0 if cleared else 1)
+    if not cleared and not rediscovered:
+        assert marker["repair_baseline"]["findings"][0]["line"] is None
     if test_prior and not (fixed and not rediscovered):
         assert len(marker["advisories"]) == 1
