@@ -345,9 +345,9 @@ check_repo() {
         _jobs_are_cancelled_only "$newest_jobs" || break
         run_json=$(echo "$run_json" | jq --arg url "$newest_failing_url" '
             (first(.[] | select(.url == $url)) | .name // "") as $name
-            | if any(.[]; .url != $url and (.name // "") == $name
-                     and .status == "completed"
-                     and ((.conclusion // "") | IN("success", "failure", "startup_failure", "timed_out")))
+            | ([.[] | select(.url != $url and (.name // "") == $name
+                             and .status == "completed")][0].conclusion // "") as $previous
+            | if ($previous | IN("success", "failure", "startup_failure", "timed_out"))
               then map(select(.url != $url))
               else map(if .url == $url then .conclusion = "cancelled" | .unverified = true else . end)
               end')

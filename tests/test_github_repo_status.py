@@ -1007,6 +1007,25 @@ def test_cancelled_only_failure_without_verdict_is_not_hidden_by_another_pass() 
 
 
 @pytest.mark.parametrize(
+    "older_verdict", ["success", "failure", "startup_failure", "timed_out"]
+)
+def test_cancelled_previous_run_blocks_fallback_to_older_verdict(
+    older_verdict: str,
+) -> None:
+    out = _status(
+        [
+            _build_run(4, "failure"),
+            _build_run(3, "success", name="Tests"),
+            _build_run(2, "cancelled"),
+            _build_run(1, older_verdict),
+        ],
+        {"4": _NEVER_STARTED, "1": _jobs(("failure", ["failure"]))},
+    )
+    assert "gptme-cloud: Cancelled" in out
+    assert "Passing" not in out
+
+
+@pytest.mark.parametrize(
     "jobs",
     [
         pytest.param({}, id="jobs-api-miss"),
