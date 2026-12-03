@@ -15,10 +15,11 @@ files so a resumed session is picked up, and recomputes which directories are
 warm. Only files active within ``active_window`` are kept open for polling;
 idle ones are kept as a compact (offset, inode) record.
 
-Files that appear after startup are read from the start, but events older than
-their discovery time (minus ``discovery_slack``) are dropped, so a conversation
-directory that is copied or moved into place does not replay its history as
-live activity.
+Files that appear after startup are read from the start. The follower drops
+events older than the discovery window to avoid replaying moved or copied
+history. That window is normally ``discovery_slack``, but a file first seen
+by a full sweep gets at least ``full_scan_interval`` so cold-directory
+pruning does not drop the start of a live session.
 
 The follower polls with ``stat`` only, so it needs no inotify and works the same
 on Linux and macOS. It copes with the ways harnesses write their logs:
@@ -255,6 +256,12 @@ class Follower:
             self._files[path] = _File(harness, path, offset, st.st_ino, st.st_mtime)
             return
         # Appeared after startup: a new session, or history moved into place.
+        # Quick scans prune cold dirs, so a first sighting on a full sweep
+        # may be a whole interval late. Keep the lookback bounded, even if a
+        # suspended or stalled follower missed multiple sweeps.
+        lookback = (
+            max(self.discovery_slack, self.full_scan_interval) if full else self.discovery_slack
+        )
         self._files[path] = _File(
             harness,
             path,
@@ -262,7 +269,7 @@ class Follower:
             inode=st.st_ino,
             mtime=st.st_mtime,
             announce="subagents" not in path.parts,  # subagents belong to their parent
-            not_before=_iso(now - self.discovery_slack),
+            not_before=_iso(now - lookback),
         )
 
     # -- reading -----------------------------------------------------------
