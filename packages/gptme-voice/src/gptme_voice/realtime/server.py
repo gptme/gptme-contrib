@@ -3337,9 +3337,16 @@ class VoiceServer:
             await asyncio.sleep(_OWED_QUESTION_GRACE_SECONDS)
             # No longer owed means the tool asked it; a new turn means the caller
             # is talking. Otherwise nobody acted, so end the call as announced.
-            if turns == sum(turn.role == "user" for turn in transcript):
-                if DeferOnce(pending_hangup_question)():
-                    _request_hangup("transcript-fallback", reason)
+            if turns != sum(turn.role == "user" for turn in transcript):
+                return
+            try:
+                asked = not (pending_hangup_question and pending_hangup_question())
+            except Exception:
+                # Unknown is not "asked": leaving the line open is the worse error.
+                logger.exception("Owed-question recheck failed; ending the call")
+                asked = False
+            if not asked:
+                _request_hangup("transcript-fallback", reason)
 
         def _request_hangup(trigger: str, reason: str | None) -> None:
             nonlocal hangup_task
