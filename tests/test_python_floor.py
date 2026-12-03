@@ -50,24 +50,46 @@ def _packages_with_310_floor() -> list[Path]:
     ]
 
 
+def _is_compat_if(node: ast.If) -> bool:
+    """``if`` on the Python version, or ``if TYPE_CHECKING``."""
+    names = {n.id for n in ast.walk(node.test) if isinstance(n, ast.Name)}
+    names |= {n.attr for n in ast.walk(node.test) if isinstance(n, ast.Attribute)}
+    return bool(names & {"version_info", "TYPE_CHECKING"})
+
+
+def _catches_import_error(node: ast.Try) -> bool:
+    for handler in node.handlers:
+        if handler.type is None:
+            return True
+        caught = {n.id for n in ast.walk(handler.type) if isinstance(n, ast.Name)}
+        if caught & {"ImportError", "Exception", "BaseException"}:
+            return True
+    return False
+
+
 def _unguarded_311_imports(source: str) -> list[str]:
-    """3.11-only ``from X import Y`` names outside a ``try`` or ``if`` guard."""
+    """3.11-only ``from X import Y`` names outside a compatibility guard."""
     found: list[str] = []
 
-    def walk(node: ast.AST) -> None:
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and _is_compat_if(node):
+            return
+        if isinstance(node, ast.Try) and _catches_import_error(node):
+            # Only the try body is protected; else and finally are not.
+            for child in [*node.handlers, *node.orelse, *node.finalbody]:
+                visit(child)
+            return
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            added = ADDED_IN_311.get(node.module or "", set())
+            found.extend(
+                f"{node.lineno}: {node.module}.{alias.name}"
+                for alias in node.names
+                if alias.name in added
+            )
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.Try | ast.If):
-                continue  # ImportError fallback, TYPE_CHECKING, version check
-            if isinstance(child, ast.ImportFrom) and child.level == 0:
-                added = ADDED_IN_311.get(child.module or "", set())
-                found.extend(
-                    f"{child.lineno}: {child.module}.{alias.name}"
-                    for alias in child.names
-                    if alias.name in added
-                )
-            walk(child)
+            visit(child)
 
-    walk(ast.parse(source))
+    visit(ast.parse(source))
     return found
 
 
@@ -81,14 +103,32 @@ def test_no_311_only_imports(package: Path) -> None:
     assert not offenders, "\n".join(offenders)
 
 
-def test_detects_unguarded_and_ignores_guarded() -> None:
-    assert _unguarded_311_imports("from datetime import UTC, datetime\n") == [
-        "1: datetime.UTC"
-    ]
-    assert _unguarded_311_imports("def f():\n    from enum import StrEnum\n") == [
-        "2: enum.StrEnum"
-    ]
-    guarded = (
-        "try:\n    from datetime import UTC\nexcept ImportError:\n    UTC = None\n"
-    )
-    assert _unguarded_311_imports(guarded) == []
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from datetime import UTC, datetime\n",
+        "def f():\n    from datetime import UTC\n",
+        "if __name__ == '__main__':\n    from datetime import UTC\n",
+        "if args.verbose:\n    from datetime import UTC\n",
+        "try:\n    from datetime import UTC\nfinally:\n    pass\n",
+        "try:\n    from datetime import UTC\nexcept ValueError:\n    pass\n",
+        "try:\n    pass\nexcept ImportError:\n    from datetime import UTC\n",
+    ],
+)
+def test_detects_unguarded(source: str) -> None:
+    hits = _unguarded_311_imports(source)
+    assert [hit.split(": ")[1] for hit in hits] == ["datetime.UTC"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "try:\n    from datetime import UTC\nexcept ImportError:\n    UTC = None\n",
+        "try:\n    from datetime import UTC\nexcept (ImportError, OSError):\n    UTC = None\n",
+        "if sys.version_info >= (3, 11):\n    from datetime import UTC\n",
+        "if TYPE_CHECKING:\n    from typing import Self\n",
+        "from datetime import datetime, timezone\n",
+    ],
+)
+def test_ignores_guarded(source: str) -> None:
+    assert _unguarded_311_imports(source) == []
