@@ -12,6 +12,7 @@ FAILURE_REASON_INVALID_REQUEST = "invalid_request"
 FAILURE_REASON_MODEL_STREAM_CRASH = "model_stream_crash"
 FAILURE_REASON_NONZERO = "nonzero_exit_unclassified"
 FAILURE_REASON_PRE_RESPONSE = "pre_response_api_failure"
+FAILURE_REASON_PROVIDER_REFUSAL = "provider_refusal"
 FAILURE_REASON_QUOTA = "quota"
 FAILURE_REASON_RATE_LIMIT = "rate_limit"
 FAILURE_REASON_TIMEOUT = "timeout"
@@ -27,6 +28,19 @@ _OVERLOAD_MARKERS = (
     "at capacity",
     "model is overloaded",
     FAILURE_REASON_UPSTREAM_OVERLOADED,
+)
+
+
+# The provider's safety policy stopped the session. Match harness error shapes,
+# not inline mentions. Trajectory extraction separately excludes assistant prose
+# so a standalone quoted refusal cannot become harness failure evidence.
+_PROVIDER_REFUSAL_RE = re.compile(
+    r"^\s*(?:error(?:\s*:\s*|\s+))?(?:"
+    r"responses stream error: cyber_policy\b"
+    r"|codex_error_info:cyber_policy\b"
+    r"|this content was flagged for possible cybersecurity risk\b"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -360,7 +374,7 @@ def _extract_trajectory_error_line(trajectory_path: Path | None) -> str | None:
                 structured = _structured_error_signals(rec)
                 if structured:
                     detail = "; ".join(structured)
-                    if _ERROR_LINE_RE.search(detail):
+                    if _ERROR_LINE_RE.search(detail) or _PROVIDER_REFUSAL_RE.search(detail):
                         last_structured_match = detail[:500]
 
                 # Prompt/attachment records contain the full injected session
@@ -382,7 +396,13 @@ def _extract_trajectory_error_line(trajectory_path: Path | None) -> str | None:
                 if _record_is_assistant(rec) or is_error_record:
                     content = _record_content_text(rec)
                     for part in (part.strip() for part in content.splitlines()):
-                        if part and _ERROR_LINE_RE.search(part):
+                        # A provider refusal is a harness signal, not something
+                        # inferred from assistant prose (including code examples).
+                        # Explicit error records still carry genuine failures.
+                        refusal_match = _PROVIDER_REFUSAL_RE.search(part)
+                        if refusal_match and not is_error_record:
+                            continue
+                        if part and (refusal_match or _ERROR_LINE_RE.search(part)):
                             last_content_match = part[:500]
                     budget_match = _OPENROUTER_WORKSPACE_BUDGET_RE.search(content)
                     if budget_match:
@@ -458,6 +478,11 @@ def classify_failure_reason(
         # a genuine 429; those are the same capacity/throttling family.
         if _mentions_http_429(error_text) or "weekly limit" in lower or "rate_limit_event" in lower:
             return FAILURE_REASON_RATE_LIMIT
+        # A policy refusal says nothing about the model's quality or the
+        # account's capacity, and sending the same work back to the same
+        # provider tends to end the same way.
+        if _PROVIDER_REFUSAL_RE.search(error_text):
+            return FAILURE_REASON_PROVIDER_REFUSAL
         # gptme OpenAI-stream IndexError is a harness/parser crash. Checked
         # after quota and after a precise HTTP 429 so billing and real 429s
         # still win, and after the old greedy ``"429" in error_text`` was
