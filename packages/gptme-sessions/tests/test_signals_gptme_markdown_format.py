@@ -108,3 +108,57 @@ def test_fenced_example_in_a_tool_format_turn_is_not_a_call():
     msgs = [{"role": "assistant", "content": content, "timestamp": "2026-12-03T10:00:00"}]
     signals = extract_signals(msgs)
     assert signals["tool_calls"] == {"shell": 1}
+
+
+PR_URL = "https://github.com/example/project/pull/42"
+PR_RESULT = f"Ran command: `gh pr create ...`\n\n{FENCE}stdout\n{PR_URL}\n{FENCE}\n"
+
+
+def _pr_turn(assistant: str, results: list[tuple[int | None, str]]) -> list[dict]:
+    msgs = [{"role": "assistant", "content": assistant, "timestamp": "2026-12-03T10:00:00"}]
+    for index, content in results:
+        msg: dict = {"role": "system", "content": content, "timestamp": "2026-12-03T10:00:01"}
+        if index is not None:
+            msg["metadata"] = {"tool_call": index}
+        msgs.append(msg)
+    return msgs
+
+
+def test_markdown_pr_create_result_is_paired_by_tool_call_stamp():
+    assistant = (
+        f"{FENCE}shell\ngit push\n{FENCE}\n"
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    )
+    # A hook message (unstamped) sits between the two results.
+    msgs = _pr_turn(assistant, [(0, "Ran command: `git push`"), (None, "hook"), (1, PR_RESULT)])
+    signals = extract_signals(msgs)
+    assert signals["prs_submitted"] == ["PR #42"]
+    assert PR_URL in signals["deliverables"]
+
+
+def test_markdown_pr_url_from_another_call_is_not_credited():
+    assistant = (
+        f"{FENCE}shell\ngh pr view 42\n{FENCE}\n"
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    )
+    # The URL comes from the `gh pr view` result; the create failed.
+    msgs = _pr_turn(assistant, [(0, PR_RESULT), (1, "Error: create failed")])
+    assert extract_signals(msgs)["prs_submitted"] == []
+
+
+def test_markdown_turn_with_unparsed_tool_block_is_not_paired():
+    # gptme runs the ```python block as ipython (tool_call 0), so its indices
+    # are shifted against the parsed calls; pairing would credit the wrong result.
+    assistant = (
+        f"{FENCE}python\nprint('{PR_URL}')\n{FENCE}\n"
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    )
+    msgs = _pr_turn(assistant, [(0, PR_RESULT), (1, "Error: create failed")])
+    assert extract_signals(msgs)["prs_submitted"] == []
+
+
+def test_unstamped_markdown_result_is_not_paired():
+    assistant = (
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    )
+    assert extract_signals(_pr_turn(assistant, [(None, PR_RESULT)]))["prs_submitted"] == []

@@ -112,3 +112,37 @@ def markdown_format_calls(content: str, id_prefix: str) -> list[tuple[str, str, 
                     args = {}
                 calls.append((tool, f"{id_prefix}-{len(calls)}", json.dumps(args)))
     return calls
+
+
+def result_call_index(msg: dict) -> int | None:
+    """Index of the call a gptme tool result belongs to.
+
+    gptme stamps a tool's own output with ``metadata["tool_call"]``, the call's
+    position among the tool calls of its assistant message. Hook messages are
+    not stamped.
+    """
+    meta = msg.get("metadata")
+    index = meta.get("tool_call") if isinstance(meta, dict) else None
+    if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+        return index
+    return None
+
+
+def max_result_stamp_per_turn(msgs: list[dict]) -> dict[int, int]:
+    """Highest result stamp after each assistant message, by message index.
+
+    gptme's index counts every block it runs, including ones
+    ``markdown_format_calls`` skips (a ```python block runs as ipython). A turn
+    whose highest stamp reaches past its parsed calls is shifted and must not
+    be paired.
+    """
+    out: dict[int, int] = {}
+    turn = -1
+    for i, msg in enumerate(msgs):
+        if msg.get("role") == "assistant":
+            turn = i
+        elif turn >= 0 and msg.get("role") == "system":
+            stamp = result_call_index(msg)
+            if stamp is not None:
+                out[turn] = max(out.get(turn, -1), stamp)
+    return out

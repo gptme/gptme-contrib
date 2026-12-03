@@ -30,7 +30,13 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .deliverables import build_deliverable_detail, project_deliverable_details
-from .gptme_tool_calls import has_tool_format_call, markdown_format_calls, tool_format_calls
+from .gptme_tool_calls import (
+    has_tool_format_call,
+    markdown_format_calls,
+    max_result_stamp_per_turn,
+    result_call_index,
+    tool_format_calls,
+)
 from .pi import (
     PiSessionFormatError,
     active_pi_records,
@@ -1623,6 +1629,9 @@ def extract_signals(msgs: list[dict]) -> dict:
         and has_tool_format_call(msg["content"])
         for msg in msgs
     )
+    # Markdown results have no call_id; pair them by gptme's tool_call stamp.
+    md_max_stamp = max_result_stamp_per_turn(msgs) if markdown_format else {}
+    md_turn_ids: list[str] = []
 
     for msg_index, msg in enumerate(msgs):
         role = msg.get("role", "")
@@ -1646,6 +1655,9 @@ def extract_signals(msgs: list[dict]) -> dict:
             # format) or fenced tool blocks (markdown format).
             if markdown_format:
                 calls = markdown_format_calls(content, f"md{msg_index}")
+                md_turn_ids = (
+                    [c[1] for c in calls] if md_max_stamp.get(msg_index, -1) < len(calls) else []
+                )
             else:
                 calls = tool_format_calls(content)
             step_has_tool = False
@@ -1698,7 +1710,12 @@ def extract_signals(msgs: list[dict]) -> dict:
 
         elif role == "system" and (ts_str or msg.get("call_id")):
             content_stripped = content.strip()
-            pr_tool = pr_create_calls.get(msg.get("call_id", ""))
+            _call_id = msg.get("call_id", "")
+            if not _call_id and markdown_format:
+                _stamp = result_call_index(msg)
+                if _stamp is not None and _stamp < len(md_turn_ids):
+                    _call_id = md_turn_ids[_stamp]
+            pr_tool = pr_create_calls.get(_call_id)
             if pr_tool and not re.search(r"(?:Return code:|exit code[: ]+)\s*-?[1-9]\d*", content):
                 # Ignore the echoed command (which may contain a URL in --body).
                 result_body = content.split("\n\n", 1)[-1]
@@ -1741,7 +1758,6 @@ def extract_signals(msgs: list[dict]) -> dict:
             # only accepted when its subject is one the command asked for.
             # Matches inside the 500-byte window keep the original behavior
             # (accepted as-is), so nothing detected before changes.
-            _call_id = msg.get("call_id", "")
             _stated: list[str] = []
             if _call_id in commit_cmd_calls:
                 _stated = _stated_commit_subjects(commit_cmd_calls[_call_id])
