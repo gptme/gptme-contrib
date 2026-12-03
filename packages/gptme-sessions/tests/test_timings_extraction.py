@@ -96,6 +96,26 @@ def test_extract_timings_ignores_non_assistant_roles():
     assert result["timed_turns"] == 1
 
 
+def test_extract_timings_tool_ms_on_system_results():
+    """gptme writes ``tool_ms`` on the system tool-result message, not the assistant.
+
+    Real 2026-12 trajectory shape: assistant ``{ttft_ms, gen_ms}``, then system
+    ``{tool_ms}``. Reading only assistant messages left ``tool_ms_total`` at zero
+    coverage across every gptme session record.
+    """
+    msgs = [
+        _make_msg("user"),
+        _make_msg("assistant", timings={"ttft_ms": 3352.6, "gen_ms": 8.1}),
+        _make_msg("system", timings={"tool_ms": 8634.3}),
+        _make_msg("assistant", timings={"ttft_ms": 3560.1, "gen_ms": 3.5}),
+        _make_msg("system", timings={"tool_ms": 1016.8}),
+        _make_msg("user", timings={"tool_ms": 999.0}),
+    ]
+    result = extract_timings_gptme(msgs)
+    assert result["tool_ms_total"] == 9651.1
+    assert result["timed_turns"] == 2
+
+
 def test_extract_timings_partial_fields():
     """Messages with only gen_ms (no TTFT) still contribute gen_ms_total."""
     msgs = [

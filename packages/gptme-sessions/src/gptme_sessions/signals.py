@@ -2968,8 +2968,10 @@ def extract_usage_gptme(msgs: list[dict]) -> dict:
 def extract_timings_gptme(msgs: list[dict]) -> dict:
     """Extract per-step phase timings from a gptme conversation.jsonl trajectory.
 
-    Reads ``metadata.timings`` attached by gptme core (gptme/gptme#3436) to each
-    assistant message.  Returns session-level aggregates:
+    Reads ``metadata.timings`` attached by gptme core (gptme/gptme#3436).
+    ``ttft_ms``/``gen_ms`` live on assistant messages; ``tool_ms`` lives on the
+    system tool-result message that follows them, so it is read from both
+    assistant and system messages. Returns session-level aggregates:
 
     - ``ttft_ms_avg``: mean time-to-first-token across all timed turns (ms)
     - ``ttft_ms_p50``: median TTFT (ms), more robust to outliers
@@ -2985,7 +2987,8 @@ def extract_timings_gptme(msgs: list[dict]) -> dict:
     tool_ms_total = 0.0
 
     for msg in msgs:
-        if msg.get("role") != "assistant":
+        role = msg.get("role")
+        if role not in ("assistant", "system"):
             continue
         metadata = msg.get("metadata") or {}
         if not isinstance(metadata, dict):
@@ -2993,15 +2996,17 @@ def extract_timings_gptme(msgs: list[dict]) -> dict:
         timings = metadata.get("timings")
         if not timings or not isinstance(timings, dict):
             continue
+        tool = timings.get("tool_ms")
+        if tool is not None:
+            tool_ms_total += float(tool)
+        if role != "assistant":
+            continue
         ttft = timings.get("ttft_ms")
         if ttft is not None:
             ttft_samples.append(float(ttft))
         gen = timings.get("gen_ms")
         if gen is not None:
             gen_ms_total += float(gen)
-        tool = timings.get("tool_ms")
-        if tool is not None:
-            tool_ms_total += float(tool)
 
     if not ttft_samples and gen_ms_total == 0.0 and tool_ms_total == 0.0:
         return {}
