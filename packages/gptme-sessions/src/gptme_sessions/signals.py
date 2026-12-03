@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .deliverables import build_deliverable_detail, project_deliverable_details
-from .gptme_tool_calls import TOOL_CALL_LINE_RE, markdown_format_calls, tool_format_calls
+from .gptme_tool_calls import has_tool_format_call, markdown_format_calls, tool_format_calls
 from .pi import (
     PiSessionFormatError,
     active_pi_records,
@@ -1620,7 +1620,7 @@ def extract_signals(msgs: list[dict]) -> dict:
     markdown_format = not any(
         msg.get("role") == "assistant"
         and isinstance(msg.get("content"), str)
-        and TOOL_CALL_LINE_RE.search(msg["content"])
+        and has_tool_format_call(msg["content"])
         for msg in msgs
     )
 
