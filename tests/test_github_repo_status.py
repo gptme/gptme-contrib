@@ -985,6 +985,27 @@ def test_lone_cancelled_only_failure_reports_cancelled() -> None:
     assert "Passing" not in out
 
 
+def test_cancelled_only_failure_without_verdict_is_not_hidden_by_another_pass() -> None:
+    newest = _build_run(3, "failure")
+    tests = _build_run(2, "success", name="Tests")
+    jobs: dict[str, object] = {"3": _NEVER_STARTED}
+    out = _status([newest, tests], jobs)
+    assert "gptme-cloud: Cancelled" in out
+    assert "Passing" not in out
+    # An earlier cancelled run is not a verdict either.
+    out = _status([newest, tests, _build_run(1, "cancelled")], jobs)
+    assert "gptme-cloud: Cancelled" in out
+    # A queued newer run keeps its suffix, and a real red still wins.
+    queued = {**_build_run(4, "", name="Tests"), "status": "queued"}
+    out = _status([queued, newest, tests], jobs)
+    assert "gptme-cloud: Cancelled (run in progress)" in out
+    out = _status(
+        [newest, _build_run(2, "failure", name="Tests")],
+        {**jobs, "2": _jobs(("failure", ["failure"]))},
+    )
+    assert "gptme-cloud: Failing" in out
+
+
 @pytest.mark.parametrize(
     "jobs",
     [
