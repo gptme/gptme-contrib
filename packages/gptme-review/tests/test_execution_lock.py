@@ -1,0 +1,143 @@
+"""Sweep and immediate calls share exclusion before reading a PR head."""
+
+from __future__ import annotations
+
+import multiprocessing
+
+import pytest
+from gptme_review import writer
+from gptme_review.sweep import sweep_identity
+
+
+def _review(repo, number, entered, release, result, force=False):
+    io = writer.default_io(sweep_identity("test-reviewer", "test-review"))
+
+    def read_head(*args, **kwargs):
+        entered.set()
+        assert release.wait(10), "parent did not release inert head reader"
+        return {"state": "CLOSED"}
+
+    io.gh_json = read_head
+    argv = [repo, str(number)] + (["--force"] if force else [])
+    result.put(writer.bind_io(io).review_main(argv))
+
+
+@pytest.mark.parametrize("first", ["sweep", "kick"])
+@pytest.mark.parametrize("force", [False, True])
+def test_concurrent_same_pr_defers_before_head_read(
+    tmp_path, monkeypatch, first, force
+):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    ctx = multiprocessing.get_context("fork")
+    release = ctx.Event()
+    entered = [ctx.Event(), ctx.Event()]
+    results = [ctx.Queue(), ctx.Queue()]
+    processes = [
+        ctx.Process(
+            target=_review, args=(repo, 7, entered[i], release, results[i], force)
+        )
+        for i, repo in enumerate(("Example/Repo", "example/repo"))
+    ]
+    try:
+        processes[0].start()
+        assert entered[0].wait(5), first
+        processes[1].start()
+        processes[1].join(2)
+        assert not entered[1].is_set(), "second caller read head while first held PR"
+        assert not processes[1].is_alive(), "contender queued instead of deferring"
+        assert results[1].get(timeout=1) == 75
+    finally:
+        release.set()
+        for process in processes:
+            if process.pid:
+                process.join(10)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+    assert results[0].get(timeout=1) == 0
+    # A later caller can read current state; the lock is not a permanent marker.
+    _review("EXAMPLE/REPO", 7, entered[1], release, results[1])
+    assert entered[1].is_set()
+    assert results[1].get(timeout=1) == 0
+
+
+def test_independent_prs_proceed(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    ctx = multiprocessing.get_context("fork")
+    release = ctx.Event()
+    entered = [ctx.Event(), ctx.Event()]
+    results = [ctx.Queue(), ctx.Queue()]
+    processes = [
+        ctx.Process(
+            target=_review,
+            args=("example/repo", i + 1, entered[i], release, results[i]),
+        )
+        for i in range(2)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        assert all(event.wait(5) for event in entered)
+    finally:
+        release.set()
+        for process in processes:
+            process.join(10)
+            if process.is_alive():
+                process.kill()
+                process.join()
+    assert [queue.get(timeout=1) for queue in results] == [0, 0]
+
+
+def test_process_death_releases_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    ctx = multiprocessing.get_context("fork")
+    entered, release, result = ctx.Event(), ctx.Event(), ctx.Queue()
+    process = ctx.Process(
+        target=_review, args=("example/repo", 7, entered, release, result)
+    )
+    process.start()
+    try:
+        assert entered.wait(5)
+    finally:
+        process.kill()
+        process.join(5)
+    # A SIGKILL can strand multiprocessing.Event's own condition lock. Use
+    # fresh IPC for the next process; only the file lock is under test.
+    next_release, next_result = ctx.Event(), ctx.Queue()
+    next_release.set()
+    _review("example/repo", 7, ctx.Event(), next_release, next_result)
+    assert next_result.get(timeout=1) == 0
+
+
+def test_later_call_rereads_marker_and_skips(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    io = writer.default_io(sweep_identity("test-reviewer", "test-review"))
+    calls = []
+    io.gh_json = lambda *a, **kw: {"state": "OPEN", "headRefOid": "a" * 40}
+
+    def marker(*a, **kw):
+        calls.append("marker")
+        return {"body": "already done"}
+
+    io.find_marker_comment = marker
+    io.marker_state = lambda body: {"sha": "a" * 12}
+    bound = writer.bind_io(io)
+    for _ in range(2):
+        assert bound.review_main(["example/repo", "7"]) == 0
+    assert calls == ["marker", "marker"]
+    assert capsys.readouterr().out.count("already reviewed") == 2
+
+
+def test_exception_releases_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    io = writer.default_io(sweep_identity("test-reviewer", "test-review"))
+
+    def fail(*a, **kw):
+        raise RuntimeError("inert head read failed")
+
+    io.gh_json = fail
+    bound = writer.bind_io(io)
+    with pytest.raises(RuntimeError, match="inert head read failed"):
+        bound.review_main(["example/repo", "7"])
+    io.gh_json = lambda *a, **kw: {"state": "CLOSED"}
+    assert bound.review_main(["example/repo", "7"]) == 0

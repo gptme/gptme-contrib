@@ -28,6 +28,24 @@ uv run python -c "import gptme_review"
 | `sweep_fallback` | Retries selected primary-engine failures on a fallback engine, skipping heads already reviewed and diffs too large to retry |
 | `shard` | Shard planning for diffs larger than one review prompt; see below |
 
+## Per-PR execution exclusion
+
+Every `writer.bind_io(...).review_main(...)` call takes the same host-local,
+nonblocking per-PR lock **before** reading the head or completed marker. Sweep,
+immediate and peer entry points therefore cannot spend concurrently on the same
+PR. Contention returns exit 75 with `ai-review-deferred:`; callers use their
+existing retry/backstop policy rather than waiting on a stale decision. A later
+call rereads the current marker normally. `--force` bypasses completed-head dedup,
+not execution exclusion. Different PRs remain independent.
+
+The key is the case-folded repository plus PR number, independent of engine,
+reviewer identity and head SHA. Locks live under
+`$XDG_RUNTIME_DIR/gptme-review-execution-<uid>/` (system temporary directory when
+unset); files stay in place to preserve inode identity. The kernel releases a
+lock on exit or crash. All callers for a user must share that runtime directory.
+This is host-local exclusion, not cross-host coordination or a new automatic
+review trigger. Existing publication locking remains separate.
+
 ## Finding identity across review passes
 
 Full findings use the content-word matcher for fan-out deduplication. Stored
