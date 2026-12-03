@@ -162,3 +162,53 @@ def test_unstamped_markdown_result_is_not_paired():
         f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
     )
     assert extract_signals(_pr_turn(assistant, [(None, PR_RESULT)]))["prs_submitted"] == []
+
+
+def test_incomplete_markdown_turn_with_unparsed_block_is_not_paired():
+    # Execution stops after python. The only observed stamp (0) fits the
+    # filtered call list, but belongs to python, not the unexecuted create.
+    assistant = (
+        f"{FENCE}python\nprint('{PR_URL}')\n{FENCE}\n"
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    )
+    signals = extract_signals(_pr_turn(assistant, [(0, PR_RESULT)]))
+    assert signals["prs_submitted"] == []
+    assert PR_URL not in signals["deliverables"]
+
+
+def test_partial_markdown_commit_output_from_unparsed_block_is_not_credited():
+    assistant = (
+        f"{FENCE}python\nprint('[master abc1234] fix: example')\n{FENCE}\n"
+        f"{FENCE}shell\ngit commit -m 'fix: actual'\n{FENCE}\n"
+    )
+    signals = extract_signals(
+        _pr_turn(assistant, [(0, "x" * 600 + "\n[master abc1234] fix: actual")])
+    )
+    assert signals["git_commits"] == []
+
+
+def test_unknown_block_after_create_also_prevents_assumed_alignment():
+    assistant = (
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+        f"{FENCE}custom_plugin\nexecute\n{FENCE}\n"
+    )
+    signals = extract_signals(_pr_turn(assistant, [(0, PR_RESULT)]))
+    assert signals["tool_calls"] == {"shell": 1}
+    assert signals["prs_submitted"] == []
+
+
+def test_known_partial_turn_still_pairs_create_result():
+    assistant = (
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+        f"{FENCE}shell\necho not run yet\n{FENCE}\n"
+    )
+    assert extract_signals(_pr_turn(assistant, [(0, PR_RESULT)]))["prs_submitted"] == ["PR #42"]
+
+
+def test_nested_example_does_not_prevent_alignment():
+    assistant = (
+        f"{FENCE}save README.md\n# Example\n{FENCE}python\nprint(1)\n{FENCE}\n{FENCE}\n"
+        f"{FENCE}shell\ngh pr create --repo example/project --title fix --body fix\n{FENCE}\n"
+    )
+    signals = extract_signals(_pr_turn(assistant, [(0, "Saved README.md"), (1, PR_RESULT)]))
+    assert signals["prs_submitted"] == ["PR #42"]

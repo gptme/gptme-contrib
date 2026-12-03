@@ -33,7 +33,6 @@ from .deliverables import build_deliverable_detail, project_deliverable_details
 from .gptme_tool_calls import (
     has_tool_format_call,
     markdown_format_calls,
-    max_result_stamp_per_turn,
     result_call_index,
     tool_format_calls,
 )
@@ -1629,8 +1628,8 @@ def extract_signals(msgs: list[dict]) -> dict:
         and has_tool_format_call(msg["content"])
         for msg in msgs
     )
-    # Markdown results have no call_id; pair them by gptme's tool_call stamp.
-    md_max_stamp = max_result_stamp_per_turn(msgs) if markdown_format else {}
+    # Markdown results have no call_id; pair stamps only when the whole turn's
+    # block sequence is understood, including calls with no observed result.
     md_turn_ids: list[str] = []
 
     for msg_index, msg in enumerate(msgs):
@@ -1655,9 +1654,12 @@ def extract_signals(msgs: list[dict]) -> dict:
             # format) or fenced tool blocks (markdown format).
             if markdown_format:
                 calls = markdown_format_calls(content, f"md{msg_index}")
-                md_turn_ids = (
-                    [c[1] for c in calls] if md_max_stamp.get(msg_index, -1) < len(calls) else []
-                )
+                md_turn_ids = [
+                    c[1]
+                    for c in markdown_format_calls(
+                        content, f"md{msg_index}", require_alignment=True
+                    )
+                ]
             else:
                 calls = tool_format_calls(content)
             step_has_tool = False
