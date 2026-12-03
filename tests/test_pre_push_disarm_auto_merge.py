@@ -1,5 +1,5 @@
 """A plain ``git push`` to a gptme/gptme PR branch is refused while the PR is
-queued, and otherwise disarms auto-merge first."""
+queued or armed by someone else, and otherwise disarms auto-merge first."""
 
 from __future__ import annotations
 
@@ -29,13 +29,14 @@ case "$1" in
     api)
         case "$2" in
             graphql) printf '%s' "$QUEUE_ENTRY"; exit "${QUEUE_RC:-0}" ;;
+            user) printf 'me\\n'; exit "${USER_RC:-0}" ;;
             *) printf '%s' "$PR_NUMBERS"; exit "${LOOKUP_RC:-0}" ;;
         esac
         ;;
     pr)
         case "$2" in
             view)
-                if [ -n "$AUTO_MERGE" ]; then printf '%s' "$AUTO_MERGE"; else printf '%s' '{"enabledBy":{"login":"someone"}}'; fi
+                printf '%s' "${ARMED_BY-me}"
                 exit "${VIEW_RC:-0}"
                 ;;
             merge) exit "${DISABLE_RC:-0}" ;;
@@ -81,19 +82,17 @@ def test_open_pr_is_disarmed(tmp_path: Path, url: str) -> None:
     result = _run(_fake_gh(tmp_path), url)
     assert result.returncode == 0, result.stderr
     # The GraphQL query argument is single-line, so each call is one log line.
-    lookup, queue, view, disable = _calls(tmp_path)
+    lookup, queue, view, whoami, disable = _calls(tmp_path)
     assert ":fix/x" in lookup
     assert "mergeQueueEntry" in queue and "number=42" in queue
-    assert (
-        view
-        == "pr view 42 --repo gptme/gptme --json autoMergeRequest --jq .autoMergeRequest"
-    )
+    assert view.startswith("pr view 42 --repo gptme/gptme --json autoMergeRequest")
+    assert whoami == "api user --jq .login"
     assert disable == "pr merge 42 --repo gptme/gptme --disable-auto"
 
 
 def test_unarmed_pr_passes_without_a_disable(tmp_path: Path) -> None:
     """An unarmed PR (e.g. a draft) must not fail `--disable-auto` and refuse the push."""
-    result = _run({**_fake_gh(tmp_path), "AUTO_MERGE": "null"})
+    result = _run({**_fake_gh(tmp_path), "ARMED_BY": ""})
     assert result.returncode == 0, result.stderr
     assert not any("--disable-auto" in c for c in _calls(tmp_path))
 
@@ -108,6 +107,16 @@ def test_queued_pr_refuses_the_push_untouched(tmp_path: Path) -> None:
     result = _run({**_fake_gh(tmp_path), "QUEUE_ENTRY": '{"id":"MQE_x"}'})
     assert result.returncode == 1
     assert "is in the merge queue" in result.stderr
+    assert not any("--disable-auto" in c for c in _calls(tmp_path))
+
+
+@pytest.mark.parametrize("armed_by", ["someone-else", "?"])
+def test_pr_armed_by_someone_else_refuses_the_push_untouched(
+    tmp_path: Path, armed_by: str
+) -> None:
+    result = _run({**_fake_gh(tmp_path), "ARMED_BY": armed_by})
+    assert result.returncode == 1
+    assert f"armed by {armed_by}" in result.stderr
     assert not any("--disable-auto" in c for c in _calls(tmp_path))
 
 
@@ -128,7 +137,8 @@ def test_other_pushes_pass_untouched(tmp_path: Path, url: str, stdin: str) -> No
 
 
 @pytest.mark.parametrize(
-    ("failure", "calls"), [("LOOKUP_RC", 1), ("QUEUE_RC", 2), ("DISABLE_RC", 5)]
+    ("failure", "calls"),
+    [("LOOKUP_RC", 1), ("QUEUE_RC", 2), ("USER_RC", 4), ("DISABLE_RC", 6)],
 )
 def test_failure_refuses_the_push(tmp_path: Path, failure: str, calls: int) -> None:
     result = _run({**_fake_gh(tmp_path), failure: "1"})
@@ -174,6 +184,13 @@ def test_global_hook_runs_the_disarm(
     result = _run_global_hook(tmp_path, DISABLE_RC=disable_rc)
     assert result.returncode == expected, result.stdout + result.stderr
     assert "pr merge 42 --repo gptme/gptme --disable-auto" in _calls(tmp_path)
+
+
+def test_global_hook_refuses_a_pr_armed_by_someone_else(tmp_path: Path) -> None:
+    result = _run_global_hook(tmp_path, ARMED_BY="someone-else")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "armed by someone-else" in result.stderr
+    assert not any("--disable-auto" in c for c in _calls(tmp_path))
 
 
 def test_global_hook_refuses_a_queued_pr(tmp_path: Path) -> None:

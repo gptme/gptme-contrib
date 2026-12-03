@@ -5,14 +5,19 @@ A PR in the merge queue takes no pushes: the queue entry stays on the head it
 was added at, so the push could land a stale or unreviewed head
 (gptme/gptme#5528). Disabling auto-merge does not dequeue.
 
-Otherwise auto-merge is disabled. GitHub keeps auto-merge armed across a push by someone with write access, so the
-new head could merge through the merge queue unreviewed. The global ``pre-push``
-hook passes its arguments and ref lines here, so a plain ``git push`` disarms
-too. GitHub accepts the disable on a PR that is not armed.
+A PR whose auto-merge another account armed takes no pushes either: they armed
+the commit they reviewed, and a push would drop or outrun that request
+(gptme/gptme#5533).
+
+The pusher's own request is disabled. GitHub keeps auto-merge armed across a
+push by someone with write access, so the new head could merge through the merge
+queue unreviewed. The global ``pre-push`` hook passes its arguments and ref
+lines here, so a plain ``git push`` is covered too.
 
 Exit codes:
-  0  not a repo that gets armed, no open PR for the branch, or disarmed
-  1  refuse the push: the PR is queued, or could not be looked up or disarmed
+  0  not a repo that gets armed, no open PR for the branch, unarmed, or disarmed
+  1  refuse the push: the PR is queued or armed by someone else, or could not be
+     looked up or disarmed
 """
 
 from __future__ import annotations
@@ -138,12 +143,26 @@ def main(remote_url: str, ref_lines: Iterable[str]) -> int:
                     "--json",
                     "autoMergeRequest",
                     "--jq",
-                    ".autoMergeRequest",
+                    # Empty when unarmed; "?" when armed with no readable actor.
+                    'if .autoMergeRequest == null then "" '
+                    'else .autoMergeRequest.enabledBy.login // "?" end',
                 )
                 if not ok:
                     return _refuse(f"read auto-merge state of {base}#{number}", armed)
-                if armed.strip() in ("", "null"):
+                armed_by = armed.strip()
+                if not armed_by:
                     continue
+                ok, me = _gh("api", "user", "--jq", ".login")
+                if not ok:
+                    return _refuse("read the pushing account's login", me)
+                if armed_by != me.strip():
+                    print(
+                        f"ERROR: push refused, {base}#{number} has auto-merge armed "
+                        f"by {armed_by}. Do not disable it yourself: put the fix in "
+                        "a follow-up PR, or ask them first.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 disable = ("pr", "merge", number, "--repo", base, "--disable-auto")
                 ok, detail = _gh(*disable)
                 if not ok:
