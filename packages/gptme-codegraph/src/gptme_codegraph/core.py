@@ -535,7 +535,7 @@ class SqliteIndexCache:
                 return False
 
         # Detect additions and removals, including files newly excluded by gitignore.
-        discovered = {str(fp.resolve()) for fp in _iter_source_files(dir_path)}
+        discovered = {str(fp) for fp in _iter_source_files(dir_path)}
         if discovered != set(tracked):
             return False
 
@@ -616,7 +616,7 @@ class SqliteIndexCache:
         # Also track all supported source files to detect new files on freshness check
         dir_path = Path(self._directory)
         for fp in _iter_source_files(dir_path):
-            fp_str = str(fp.resolve())
+            fp_str = str(fp)
             if fp_str not in seen_files:
                 conn.execute(
                     "INSERT OR IGNORE INTO file_mtimes (filepath, mtime, directory) VALUES (?, ?, ?)",

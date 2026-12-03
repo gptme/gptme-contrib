@@ -127,3 +127,16 @@ def test_sqlite_cache_goes_stale_when_untracked_file_becomes_ignored(tmp_path):
         assert not loaded.has("draft")
     finally:
         cache.close()
+
+
+def test_sqlite_cache_stays_fresh_with_source_symlink(tmp_path):
+    d = _repo(tmp_path / "repo")
+    (d / "a.py").write_text("def a():\n    pass\n")
+    (d / "b.py").symlink_to("a.py")
+    cache = SqliteIndexCache(str(d))
+    try:
+        cache.save(build_index(d))
+        assert cache.is_fresh()
+        assert cache.load() is not None
+    finally:
+        cache.close()
