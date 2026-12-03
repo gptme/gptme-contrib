@@ -333,7 +333,7 @@ class GptmeToolBridge:
         self.on_handoff = on_handoff
         self.on_fulfill_planned_call = on_fulfill_planned_call
         # Returns a question still owed to the caller before the call may end.
-        # Consulted for one hangup only, so it can never trap the caller.
+        # Defers one hangup at most, so it can never trap the caller.
         self.pending_hangup_question = pending_hangup_question
         self.transcript_provider = transcript_provider
         self.body_adapter = body_adapter
@@ -1372,13 +1372,15 @@ class GptmeToolBridge:
                     ),
                 }
             if self.pending_hangup_question is not None:
-                check, self.pending_hangup_question = self.pending_hangup_question, None
                 try:
-                    question = check()
+                    question = self.pending_hangup_question()
                 except Exception:
                     logger.exception("Pre-hangup question check failed")
                     question = None
                 if question:
+                    # Spent only by a real deferral: a goodbye before the brief
+                    # owes nothing, and the caller may then ask for the brief.
+                    self.pending_hangup_question = None
                     logger.info("Hangup deferred once for an unasked question")
                     return {
                         "status": "question_pending",

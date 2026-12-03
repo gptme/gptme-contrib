@@ -519,3 +519,60 @@ def test_deferred_hangup_makes_the_model_speak_the_question():
     respond = OpenAIRealtimeClient._should_auto_respond_after_function_output
     assert respond("hangup", {"status": "question_pending"}) is True
     assert respond("hangup", {"status": "hanging_up"}) is False
+
+
+@pytest.mark.asyncio
+async def test_a_goodbye_before_the_brief_does_not_spend_the_question():
+    owed = [None, QUESTION]
+    ended = []
+
+    async def on_hangup(reason):
+        ended.append(reason)
+
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup, pending_hangup_question=lambda: owed.pop(0)
+    )
+    # The caller speaks over this hangup, cancels it and asks for the standup.
+    first = await bridge.handle_function_call("hangup", {})
+    assert first["status"] == "hanging_up"
+    second = await bridge.handle_function_call("hangup", {})
+    assert second["status"] == "question_pending"
+    third = await bridge.handle_function_call("hangup", {})
+    assert third["status"] == "hanging_up" and len(ended) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [False, True])
+async def test_transcript_fallback_waits_once_for_an_owed_question(
+    monkeypatch, failing
+):
+    import asyncio
+
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    server = VoiceServer()
+    ended = []
+
+    async def schedule(*_args, **kwargs):
+        ended.append(kwargs["source"])
+
+    def owed():
+        if failing:
+            raise OSError("unreadable receipt")
+        return QUESTION
+
+    monkeypatch.setattr(server, "_schedule_hangup", schedule)
+    on_ai, _, _ = server._make_transcript_callbacks(
+        transcript=[TranscriptTurn(role="user", text="Goodbye.")],
+        websocket=object(),
+        source="twilio",
+        call_sid="CA1",
+        pending_hangup_question=owed,
+    )
+    await on_ai("I'll end the call now.")
+    await asyncio.sleep(0)
+    # A failing check must not keep the line open.
+    assert len(ended) == (1 if failing else 0)
+    await on_ai("Calling hangup tool now.")
+    await asyncio.sleep(0)
+    assert ended[-1] == "twilio:transcript-fallback"

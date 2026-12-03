@@ -2886,6 +2886,13 @@ class VoiceServer:
 
                         return _on_speech_started
 
+                    pending_plans: list[dict] = []
+
+                    def _owed_skip_question() -> str | None:
+                        return unasked_skip_question(
+                            self.workspace or "", pending_plans, transcript
+                        )
+
                     on_audio = _make_on_audio(stream_sid)
                     on_speech_started = _make_on_speech_started(stream_sid)
                     on_ai_transcript, on_user_transcript, _twilio_hangup = (
@@ -2895,6 +2902,7 @@ class VoiceServer:
                             source="twilio",
                             call_sid=call_sid,
                             playback=playback,
+                            pending_hangup_question=_owed_skip_question,
                         )
                     )
 
@@ -2949,7 +2957,6 @@ class VoiceServer:
                     # Only the signed, CallSid-bound grant may unlock the local
                     # standup plan. Number-only prewarms never contain this data.
                     callback_brief = None
-                    pending_plans: list[dict] = []
                     if granted_from and not handoff_id and not standup_brief:
                         identity = _lookup_caller_identity(granted_from, self.workspace)
                         if identity and identity.is_operator:
@@ -3120,12 +3127,8 @@ class VoiceServer:
                         if pending_plans
                         else None,
                         pending_hangup_question=(
-                            lambda: unasked_skip_question(
-                                self.workspace or "", pending_plans, transcript
-                            )
-                        )
-                        if pending_plans
-                        else None,
+                            _owed_skip_question if pending_plans else None
+                        ),
                         body_adapter=body_adapter,
                         rag=rag_for_ws,
                     )
@@ -3320,8 +3323,26 @@ class VoiceServer:
         source: str,
         call_sid: str | None,
         playback: TwilioPlayback | None = None,
+        pending_hangup_question: Callable[[], str | None] | None = None,
     ):
         hangup_task: asyncio.Task[None] | None = None
+        fallback_deferred = False
+
+        def _defer_fallback() -> bool:
+            """Hold the fallback once while a question is still owed.
+
+            The hangup tool asks it. Tearing down here would cut the caller off
+            mid-question. Once only, so a model that never calls the tool still
+            ends the call on its next announcement.
+            """
+            nonlocal fallback_deferred
+            if pending_hangup_question is None or fallback_deferred:
+                return False
+            try:
+                fallback_deferred = bool(pending_hangup_question())
+            except Exception:
+                logger.exception("Pre-hangup question check failed")
+            return fallback_deferred
 
         def _request_hangup(trigger: str, reason: str | None) -> None:
             nonlocal hangup_task
@@ -3358,7 +3379,10 @@ class VoiceServer:
             _append_transcript_turn(
                 transcript, "assistant", text, allow_continuation=False
             )
-            if _should_trigger_hangup_transcript_fallback(transcript, text):
+            if (
+                _should_trigger_hangup_transcript_fallback(transcript, text)
+                and not _defer_fallback()
+            ):
                 logger.warning(
                     "Assistant committed to hanging up without tool; scheduling transcript fallback: %s",
                     text,
