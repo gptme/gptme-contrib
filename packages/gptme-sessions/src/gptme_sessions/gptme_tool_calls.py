@@ -69,14 +69,22 @@ def tool_format_calls(content: str) -> list[tuple[str, str, str]]:
     return [(tool, call_id, "\n".join(args)) for tool, call_id, args in calls]
 
 
-def markdown_format_calls(content: str, id_prefix: str) -> list[tuple[str, str, str]]:
+def markdown_format_calls(
+    content: str, id_prefix: str, *, require_alignment: bool = False
+) -> list[tuple[str, str, str]]:
     """``(tool, call_id, args_str)`` for each closed top-level tool block.
 
     Markdown-format calls carry no call id, so a synthetic one is used. Nested
     fences (a ```shell block inside a saved markdown file) are not calls: a
     fence with an info string opens a level, a bare fence closes one.
+
+    ``require_alignment`` returns no calls if any closed top-level block has
+    an unrecognised tool name. Such blocks may execute through gptme aliases
+    (e.g. python -> ipython) or plugins, shifting result indices even if
+    execution stops before the last call. Do not infer alignment from results.
     """
     calls: list[tuple[str, str, str]] = []
+    aligned = True
     depth = 0
     tool = arg = ""
     body: list[str] = []
@@ -111,7 +119,9 @@ def markdown_format_calls(content: str, id_prefix: str) -> list[tuple[str, str, 
                 else:
                     args = {}
                 calls.append((tool, f"{id_prefix}-{len(calls)}", json.dumps(args)))
-    return calls
+            else:
+                aligned = False
+    return calls if aligned or not require_alignment else []
 
 
 def result_call_index(msg: dict) -> int | None:
@@ -126,23 +136,3 @@ def result_call_index(msg: dict) -> int | None:
     if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
         return index
     return None
-
-
-def max_result_stamp_per_turn(msgs: list[dict]) -> dict[int, int]:
-    """Highest result stamp after each assistant message, by message index.
-
-    gptme's index counts every block it runs, including ones
-    ``markdown_format_calls`` skips (a ```python block runs as ipython). A turn
-    whose highest stamp reaches past its parsed calls is shifted and must not
-    be paired.
-    """
-    out: dict[int, int] = {}
-    turn = -1
-    for i, msg in enumerate(msgs):
-        if msg.get("role") == "assistant":
-            turn = i
-        elif turn >= 0 and msg.get("role") == "system":
-            stamp = result_call_index(msg)
-            if stamp is not None:
-                out[turn] = max(out.get(turn, -1), stamp)
-    return out
