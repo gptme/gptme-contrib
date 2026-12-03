@@ -209,6 +209,41 @@ def test_quick_scan_skips_cold_dirs_but_finds_new_ones(tmp_path):
     assert [e.session for e in f.poll() if e.kind == "tool"] == ["sess-1"]
 
 
+def test_full_scan_keeps_first_events_in_a_cold_project(tmp_path):
+    clock = Clock()
+    clock.t = NOW
+    cold = tmp_path / "projects" / "cold"
+    cold.mkdir(parents=True)
+    os.utime(cold, (NOW - 3 * 86400, NOW - 3 * 86400))
+    follower = Follower([claude_code_source(cold.parent)], clock=clock)
+    assert follower.poll() == []
+
+    clock.t = NOW + 10
+    trajectory = cold / "new.jsonl"
+    trajectory.write_text(
+        cc_line("stale", ts="2026-11-12T11:59:59.000Z")
+        + cc_line("early", ts="2026-11-12T12:00:10.000Z")
+    )
+    touch(trajectory, clock)
+    assert follower.poll() == []  # cold directory is pruned
+
+    clock.t = NOW + 250
+    with trajectory.open("a") as stream:
+        stream.write(cc_line("late", ts="2026-11-12T12:04:10.000Z"))
+    touch(trajectory, clock)
+    assert follower.poll() == []
+
+    clock.t = NOW + 300
+    events = follower.poll()
+    assert [event.kind for event in events] == ["session_start", "tool", "tool"]
+    assert [event.ts for event in events] == [
+        normalize_ts("2026-11-12T12:00:10.000Z"),
+        normalize_ts("2026-11-12T12:00:10.000Z"),
+        normalize_ts("2026-11-12T12:04:10.000Z"),
+    ]
+    assert follower.poll() == []
+
+
 def test_idle_files_are_retired_and_vanished_ones_forgotten(tmp_path):
     clock = Clock()
     clock.t = NOW
