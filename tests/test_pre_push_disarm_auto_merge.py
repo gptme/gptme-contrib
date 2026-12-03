@@ -137,10 +137,8 @@ def test_failure_refuses_the_push(tmp_path: Path, failure: str, calls: int) -> N
     assert len(_calls(tmp_path)) == calls  # a failed disable is retried once
 
 
-@pytest.mark.parametrize(("disable_rc", "expected"), [("0", 0), ("1", 1)])
-def test_global_hook_runs_the_disarm(
-    tmp_path: Path, disable_rc: str, expected: int
-) -> None:
+def _run_global_hook(tmp_path: Path, **fake: str):
+    """Push one commit of a scratch repo through the real ``pre-push`` hook."""
     repo = tmp_path / "repo"
     repo.mkdir()
     git = ["git", "-C", str(repo)]
@@ -153,12 +151,12 @@ def test_global_hook_runs_the_disarm(
     sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     env = {
         **_fake_gh(tmp_path),
-        "DISABLE_RC": disable_rc,
+        **fake,
         # Keep the real worktree guard's claims out of the live workspace.
         "COORDINATION_DB": str(tmp_path / "coord.db"),
         "AGENT_WORKSPACE": str(tmp_path),
     }
-    result = subprocess.run(
+    return subprocess.run(
         [str(HOOK), "origin", FORK],
         cwd=repo,
         input=f"refs/heads/fix/x {sha} refs/heads/fix/x {ZERO}\n",
@@ -167,5 +165,19 @@ def test_global_hook_runs_the_disarm(
         text=True,
         timeout=60,
     )
+
+
+@pytest.mark.parametrize(("disable_rc", "expected"), [("0", 0), ("1", 1)])
+def test_global_hook_runs_the_disarm(
+    tmp_path: Path, disable_rc: str, expected: int
+) -> None:
+    result = _run_global_hook(tmp_path, DISABLE_RC=disable_rc)
     assert result.returncode == expected, result.stdout + result.stderr
     assert "pr merge 42 --repo gptme/gptme --disable-auto" in _calls(tmp_path)
+
+
+def test_global_hook_refuses_a_queued_pr(tmp_path: Path) -> None:
+    result = _run_global_hook(tmp_path, QUEUE_ENTRY='{"id":"MQE_x"}')
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is in the merge queue" in result.stderr
+    assert not any("--disable-auto" in c for c in _calls(tmp_path))
