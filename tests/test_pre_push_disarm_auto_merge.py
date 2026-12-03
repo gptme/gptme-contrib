@@ -1,4 +1,5 @@
-"""A plain ``git push`` to a gptme/gptme PR branch disarms auto-merge first."""
+"""A plain ``git push`` to a gptme/gptme PR branch is refused while the PR is
+queued, and otherwise disarms auto-merge first."""
 
 from __future__ import annotations
 
@@ -25,7 +26,12 @@ def _fake_gh(tmp_path: Path) -> dict[str, str]:
         """#!/bin/sh
 printf '%s\\n' "$*" >> "$GH_LOG"
 case "$1" in
-    api) printf '%s' "$PR_NUMBERS"; exit "${LOOKUP_RC:-0}" ;;
+    api)
+        case "$2" in
+            graphql) printf '%s' "$QUEUE_ENTRY"; exit "${QUEUE_RC:-0}" ;;
+            *) printf '%s' "$PR_NUMBERS"; exit "${LOOKUP_RC:-0}" ;;
+        esac
+        ;;
     pr)
         case "$2" in
             view)
@@ -74,8 +80,10 @@ def _run(env: dict[str, str], url: str = FORK, stdin: str = LINE):
 def test_open_pr_is_disarmed(tmp_path: Path, url: str) -> None:
     result = _run(_fake_gh(tmp_path), url)
     assert result.returncode == 0, result.stderr
-    lookup, view, disable = _calls(tmp_path)
+    # The GraphQL query argument is single-line, so each call is one log line.
+    lookup, queue, view, disable = _calls(tmp_path)
     assert ":fix/x" in lookup
+    assert "mergeQueueEntry" in queue and "number=42" in queue
     assert (
         view
         == "pr view 42 --repo gptme/gptme --json autoMergeRequest --jq .autoMergeRequest"
@@ -96,6 +104,13 @@ def test_branch_without_an_open_pr_passes(tmp_path: Path) -> None:
     assert len(_calls(tmp_path)) == 1
 
 
+def test_queued_pr_refuses_the_push_untouched(tmp_path: Path) -> None:
+    result = _run({**_fake_gh(tmp_path), "QUEUE_ENTRY": '{"id":"MQE_x"}'})
+    assert result.returncode == 1
+    assert "is in the merge queue" in result.stderr
+    assert not any("--disable-auto" in c for c in _calls(tmp_path))
+
+
 @pytest.mark.parametrize(
     ("url", "stdin"),
     [
@@ -112,7 +127,9 @@ def test_other_pushes_pass_untouched(tmp_path: Path, url: str, stdin: str) -> No
     assert _calls(tmp_path) == []
 
 
-@pytest.mark.parametrize(("failure", "calls"), [("LOOKUP_RC", 1), ("DISABLE_RC", 4)])
+@pytest.mark.parametrize(
+    ("failure", "calls"), [("LOOKUP_RC", 1), ("QUEUE_RC", 2), ("DISABLE_RC", 5)]
+)
 def test_failure_refuses_the_push(tmp_path: Path, failure: str, calls: int) -> None:
     result = _run({**_fake_gh(tmp_path), failure: "1"})
     assert result.returncode == 1

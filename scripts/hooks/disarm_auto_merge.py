@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Pre-push: disable auto-merge on the open PR of a pushed gptme/gptme branch.
+"""Pre-push: guard the open PR of a pushed gptme/gptme branch.
 
-GitHub keeps auto-merge armed across a push by someone with write access, so the
+A PR in the merge queue takes no pushes: the queue entry stays on the head it
+was added at, so the push could land a stale or unreviewed head
+(gptme/gptme#5528). Disabling auto-merge does not dequeue.
+
+Otherwise auto-merge is disabled. GitHub keeps auto-merge armed across a push by someone with write access, so the
 new head could merge through the merge queue unreviewed. The global ``pre-push``
 hook passes its arguments and ref lines here, so a plain ``git push`` disarms
 too. GitHub accepts the disable on a PR that is not armed.
 
 Exit codes:
   0  not a repo that gets armed, no open PR for the branch, or disarmed
-  1  refuse the push: the PR could not be looked up or disarmed
+  1  refuse the push: the PR is queued, or could not be looked up or disarmed
 """
 
 from __future__ import annotations
@@ -22,6 +26,12 @@ from collections.abc import Iterable, Iterator
 # Repos whose PRs get auto-merge armed. Pushes to their forks are checked too.
 _QUEUE_ARM_REPOS = ("gptme/gptme",)
 _PROTECTED = {"master", "main"}
+
+_QUEUE_ENTRY_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){"
+    "repository(owner:$owner,name:$name){pullRequest(number:$number){"
+    "mergeQueueEntry{id}}}}"
+)
 
 _GITHUB_REMOTE = re.compile(
     r"(?:https://(?:[^/@]+@)?github\.com/|(?:ssh://)?git@github\.com[:/])"
@@ -61,7 +71,7 @@ def _gh(*args: str) -> tuple[bool, str]:
 def _refuse(what: str, detail: str) -> int:
     print(f"ERROR: push refused, could not {what}: {detail}", file=sys.stderr)
     print(
-        "An armed auto-merge request would merge the new head unreviewed. "
+        "A queued or auto-merge-armed PR could merge an unreviewed head. "
         "Retry once gh works.",
         file=sys.stderr,
     )
@@ -93,6 +103,29 @@ def main(remote_url: str, ref_lines: Iterable[str]) -> int:
             if not ok:
                 return _refuse(f"look up the {base} PR for {branch}", out)
             for number in out.split():
+                ok, entry = _gh(
+                    "api",
+                    "graphql",
+                    "-f",
+                    f"query={_QUEUE_ENTRY_QUERY}",
+                    "-f",
+                    f"owner={base.split('/')[0]}",
+                    "-f",
+                    f"name={base.split('/')[1]}",
+                    "-F",
+                    f"number={number}",
+                    "--jq",
+                    ".data.repository.pullRequest.mergeQueueEntry",
+                )
+                if not ok:
+                    return _refuse(f"read merge-queue state of {base}#{number}", entry)
+                if entry.strip() not in ("", "null"):
+                    print(
+                        f"ERROR: push refused, {base}#{number} is in the merge queue. "
+                        "Put the fix in a follow-up PR, or have it dequeued first.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 # Read the armed state first: `gh pr merge --disable-auto` fails
                 # on a PR that is not armed (notably a draft), which must not
                 # refuse a legitimate push.
