@@ -337,7 +337,7 @@ check_repo() {
                  if .seen[$r.name // ""] then . else
                      .seen[$r.name // ""] = true | .out += [$r] end)
             | .out[]
-            | select(.conclusion == "failure" or .conclusion == "startup_failure")
+            | select(.conclusion == "failure" or .conclusion == "startup_failure" or .conclusion == "timed_out")
         ]')
         newest_failing_url=$(echo "$failing_json" | jq -r '.[0] | select(.conclusion == "failure") | .url // ""')
         [[ "$newest_failing_url" =~ /runs/[0-9]+$ ]] || break
