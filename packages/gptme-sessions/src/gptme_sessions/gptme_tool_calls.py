@@ -16,17 +16,57 @@ _GPTME_MARKDOWN_TOOLS = frozenset(
     {"shell", "ipython", "save", "append", "patch", "gh", "tmux", "read", "complete"}
 )
 _FENCE_RE = re.compile(r"^\s*`{3,}(.*)$")
-TOOL_CALL_LINE_RE = re.compile(r"(?m)^@\w+\([^)]+\):")
+_CALL_LINE_RE = re.compile(r"@(\w+)\(([^)]+)\):\s*(.*)")
+
+
+def _fenced(lines: list[str]) -> list[bool]:
+    """Whether each line is a fence or inside a fenced block.
+
+    A fence with an info string opens a level, a bare fence closes one, as in
+    ``markdown_format_calls``.
+    """
+    depth = 0
+    out = []
+    for line in lines:
+        m = _FENCE_RE.match(line)
+        if m is None:
+            out.append(depth > 0)
+        elif m.group(1).strip() or depth == 0:
+            depth += 1
+            out.append(True)
+        else:
+            depth -= 1
+            out.append(True)
+    return out
+
+
+def has_tool_format_call(content: str) -> bool:
+    """Whether ``content`` has an ``@tool(call_id):`` line outside fenced blocks.
+
+    The same text inside a block (a saved README, a quoted example) is file
+    content, not a call.
+    """
+    lines = content.split("\n")
+    return any(
+        not fenced and _CALL_LINE_RE.match(line) for line, fenced in zip(lines, _fenced(lines))
+    )
 
 
 def tool_format_calls(content: str) -> list[tuple[str, str, str]]:
-    """``(tool, call_id, args_str)`` for each ``@tool(call_id): {...}`` call."""
-    calls = []
-    for block in re.split(r"(?=\n@\w+\()", "\n" + content):
-        m = re.match(r"\n@(\w+)\(([^)]+)\):\s*(.*)", block, re.DOTALL)
+    """``(tool, call_id, args_str)`` for each ``@tool(call_id): {...}`` call.
+
+    A call starts at an ``@tool(call_id):`` line outside fenced blocks and its
+    args run to the next call.
+    """
+    calls: list[tuple[str, str, list[str]]] = []
+    lines = content.split("\n")
+    for line, fenced in zip(lines, _fenced(lines)):
+        m = None if fenced else _CALL_LINE_RE.match(line)
         if m:
-            calls.append((m.group(1), m.group(2), m.group(3)))
-    return calls
+            calls.append((m.group(1), m.group(2), [m.group(3)]))
+        elif calls:
+            calls[-1][2].append(line)
+    return [(tool, call_id, "\n".join(args)) for tool, call_id, args in calls]
 
 
 def markdown_format_calls(content: str, id_prefix: str) -> list[tuple[str, str, str]]:

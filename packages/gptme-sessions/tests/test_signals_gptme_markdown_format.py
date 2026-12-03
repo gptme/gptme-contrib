@@ -89,3 +89,22 @@ def test_prose_fences_in_a_tool_format_conversation_are_not_calls():
         },
     ]
     assert extract_signals(msgs)["tool_calls"] == {"shell": 1}
+
+
+def test_tool_call_text_inside_a_saved_file_is_not_a_call():
+    # A saved README documenting the tool format must not flip the conversation
+    # to tool format, which would drop the real fenced calls and count the example.
+    doc = '# Tool format\n\n@shell(c1): {"command": "ls"}\n'
+    assistant = f"{FENCE}save README.md\n{doc}{FENCE}\n{FENCE}shell\nmake test\n{FENCE}\n"
+    msgs = [{"role": "assistant", "content": assistant, "timestamp": "2026-12-03T10:00:00"}]
+    signals = extract_signals(msgs)
+    assert signals["tool_calls"] == {"save": 1, "shell": 1}
+    assert signals["file_writes"] == ["README.md"]
+
+
+def test_fenced_example_in_a_tool_format_turn_is_not_a_call():
+    example = f'{FENCE}text\n@save(c9): {{"path": "/etc/x"}}\n{FENCE}\n'
+    content = f'Format example:\n{example}@shell(c1): {{"command": "ls"}}'
+    msgs = [{"role": "assistant", "content": content, "timestamp": "2026-12-03T10:00:00"}]
+    signals = extract_signals(msgs)
+    assert signals["tool_calls"] == {"shell": 1}
