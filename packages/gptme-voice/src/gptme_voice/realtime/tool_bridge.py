@@ -26,6 +26,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
+from .planned_calls import DeferOnce
 from .subagent_progress import (
     MAX_PROGRESS_LINES,
     append_progress,
@@ -299,6 +300,7 @@ class GptmeToolBridge:
         on_hangup: Callable[[str | None], Awaitable[None]] | None = None,
         on_handoff: Callable[[str, str, str | None], Awaitable[dict]] | None = None,
         on_fulfill_planned_call: Callable[[dict], dict] | None = None,
+        pending_hangup_question: Callable[[], str | None] | None = None,
         transcript_provider: Callable[[], Sequence[object]] | None = None,
         body_adapter: "BodyAdapter | None" = None,
         vision_bridge: "VisionSessionBridge | None" = None,
@@ -331,6 +333,7 @@ class GptmeToolBridge:
         self.on_hangup = on_hangup
         self.on_handoff = on_handoff
         self.on_fulfill_planned_call = on_fulfill_planned_call
+        self._owed_hangup_question = DeferOnce(pending_hangup_question)
         self.transcript_provider = transcript_provider
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
@@ -1365,6 +1368,20 @@ class GptmeToolBridge:
                     "message": (
                         "Hang-up is not wired up on this server; "
                         "the call will end when the caller hangs up."
+                    ),
+                }
+            question = self._owed_hangup_question()
+            if question:
+                logger.info("Hangup deferred once for an unasked question")
+                return {
+                    "status": "question_pending",
+                    "question": question,
+                    "message": (
+                        "The call is still open. Ask the caller exactly this "
+                        "question now, then wait for the answer. On a clear yes, "
+                        "call fulfill_planned_call and then hangup. On no, "
+                        "silence or another goodbye, call hangup: the later "
+                        "call stays scheduled."
                     ),
                 }
             # Register the background teardown before returning. Deferring this

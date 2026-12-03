@@ -9,7 +9,10 @@ from gptme_voice.realtime.planned_calls import (
     fulfill_planned_call,
     is_planned_call_fulfilled,
     load_pending_planned_calls,
+    planned_call_guidance,
     register_planned_call,
+    skip_question,
+    unasked_skip_question,
 )
 from gptme_voice.realtime.tool_bridge import GptmeToolBridge
 
@@ -387,3 +390,197 @@ def test_yes_after_intervening_user_turn_does_not_answer_an_old_question(tmp_pat
     assert "error" in fulfill(
         tmp_path, plan, transcript=transcript, caller_confirmation="Yes."
     )
+
+
+QUESTION = "Does that cover the daily standup, so I can skip the later call?"
+BRIEF = "The release shipped. Decide the next customer experiment."
+
+
+def say(role, text):
+    return SimpleNamespace(role=role, text=text)
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Sure, skip it.",
+        "Yes, you can skip the later call.",
+        "Yeah, you can.",
+        "Go ahead and skip it, thanks. Bye.",
+        "Okay, please cancel the call.",
+        "Yes please.",
+        "Uh, yeah, sounds good. Thanks.",
+    ],
+)
+def test_direct_answers_to_the_skip_question_are_accepted(tmp_path, quote):
+    plan = register(tmp_path)
+    transcript = [say("assistant", QUESTION), say("user", quote)]
+    result = fulfill(tmp_path, plan, transcript=transcript, caller_confirmation=quote)
+    assert result.get("status") == "fulfilled", result
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "Thanks, bye.",
+        "Okay.",
+        "No, you can skip it tomorrow.",
+        "Don't skip it.",
+        "Sure, but call me anyway.",
+        "Yes, skip it. Actually wait.",
+        "Maybe skip it.",
+        "Cool. Thanks. I think that's it.",
+    ],
+)
+def test_padding_hedges_and_refusals_keep_the_later_call(tmp_path, quote):
+    plan = register(tmp_path)
+    transcript = [say("assistant", QUESTION), say("user", quote)]
+    result = fulfill(tmp_path, plan, transcript=transcript, caller_confirmation=quote)
+    assert "error" in result
+    assert not is_planned_call_fulfilled(str(tmp_path), plan["plan_id"])
+
+
+def test_skip_answers_need_the_combined_question(tmp_path):
+    plan = register(tmp_path)
+    quote = "Sure, skip it."
+    for text in ("Anything else?", "Should I cancel the later call?"):
+        transcript = [say("assistant", text), say("user", quote)]
+        assert "error" in fulfill(
+            tmp_path, plan, transcript=transcript, caller_confirmation=quote
+        )
+
+
+def test_guidance_quotes_a_question_that_fulfillment_accepts(tmp_path):
+    plan = register(tmp_path)
+    question = skip_question(plan)
+    assert question in planned_call_guidance([plan])
+    transcript = [say("assistant", question), say("user", "Yes.")]
+    assert (
+        fulfill(tmp_path, plan, transcript=transcript, caller_confirmation="Yes.")[
+            "status"
+        ]
+        == "fulfilled"
+    )
+
+
+def test_skip_question_is_owed_only_for_a_delivered_unasked_unfulfilled_plan(tmp_path):
+    plan = register(tmp_path)
+    owed = lambda turns: unasked_skip_question(str(tmp_path), [plan], turns)  # noqa: E731
+    delivered = [say("assistant", BRIEF), say("user", "Thanks, that's it.")]
+
+    assert owed(delivered) == skip_question(plan)
+    assert owed([*delivered, say("assistant", "Take care.")]) == skip_question(plan)
+    assert owed([]) is None
+    # An unrelated early call, even one where the caller names the topic.
+    assert owed([say("assistant", "Sure."), say("user", BRIEF)]) is None
+    assert owed([*delivered, say("assistant", QUESTION)]) is None
+    fulfill(tmp_path, plan)
+    assert owed(delivered) is None
+
+
+@pytest.mark.asyncio
+async def test_hangup_is_deferred_once_then_always_ends_the_call():
+    ended = []
+
+    async def on_hangup(reason):
+        ended.append(reason)
+
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup, pending_hangup_question=lambda: QUESTION
+    )
+    first = await bridge.handle_function_call("hangup", {"reason": "bye"})
+    assert first["status"] == "question_pending" and first["question"] == QUESTION
+    assert ended == []
+    second = await bridge.handle_function_call("hangup", {"reason": "bye"})
+    assert second["status"] == "hanging_up" and ended == ["bye"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [False, True])
+async def test_hangup_proceeds_when_no_question_is_owed_or_the_check_fails(failing):
+    ended = []
+
+    async def on_hangup(reason):
+        ended.append(reason)
+
+    def check():
+        if failing:
+            raise OSError("unreadable receipt")
+        return None
+
+    bridge = GptmeToolBridge(on_hangup=on_hangup, pending_hangup_question=check)
+    result = await bridge.handle_function_call("hangup", {"reason": "bye"})
+    assert result["status"] == "hanging_up" and ended == ["bye"]
+
+
+def test_deferred_hangup_makes_the_model_speak_the_question():
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    respond = OpenAIRealtimeClient._should_auto_respond_after_function_output
+    assert respond("hangup", {"status": "question_pending"}) is True
+    assert respond("hangup", {"status": "hanging_up"}) is False
+
+
+@pytest.mark.asyncio
+async def test_a_goodbye_before_the_brief_does_not_spend_the_question():
+    owed = [None, QUESTION]
+    ended = []
+
+    async def on_hangup(reason):
+        ended.append(reason)
+
+    bridge = GptmeToolBridge(
+        on_hangup=on_hangup, pending_hangup_question=lambda: owed.pop(0)
+    )
+    # The caller speaks over this hangup, cancels it and asks for the standup.
+    first = await bridge.handle_function_call("hangup", {})
+    assert first["status"] == "hanging_up"
+    second = await bridge.handle_function_call("hangup", {})
+    assert second["status"] == "question_pending"
+    third = await bridge.handle_function_call("hangup", {})
+    assert third["status"] == "hanging_up" and len(ended) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "during_grace,ends",
+    [("nothing", True), ("asked", False), ("caller speaks", False), ("fails", True)],
+)
+async def test_transcript_fallback_waits_for_an_owed_question_but_still_ends(
+    monkeypatch, during_grace, ends
+):
+    import asyncio
+
+    import gptme_voice.realtime.server as module
+
+    server = module.VoiceServer()
+    ended, questions = [], [QUESTION]
+
+    async def schedule(*_args, **kwargs):
+        ended.append(kwargs["source"])
+
+    def owed():
+        if during_grace == "fails":
+            raise OSError("unreadable receipt")
+        return questions[0] if questions else None
+
+    monkeypatch.setattr(server, "_schedule_hangup", schedule)
+    monkeypatch.setattr(module, "_OWED_QUESTION_GRACE_SECONDS", 0.05)
+    transcript = [module.TranscriptTurn(role="user", text="Goodbye.")]
+    on_ai, on_user, _ = server._make_transcript_callbacks(
+        transcript=transcript,
+        websocket=object(),
+        source="twilio",
+        call_sid="CA1",
+        pending_hangup_question=owed,
+    )
+    await on_ai("I'll end the call now.")
+    await asyncio.sleep(0)
+    # A failing check must not keep the line open, so it ends at once.
+    assert bool(ended) is (during_grace == "fails")
+    if during_grace == "asked":
+        questions.clear()
+    elif during_grace == "caller speaks":
+        on_user("Wait, one more thing.", "item-2")
+    await asyncio.sleep(0.15)
+    assert ended == (["twilio:transcript-fallback"] if ends else [])

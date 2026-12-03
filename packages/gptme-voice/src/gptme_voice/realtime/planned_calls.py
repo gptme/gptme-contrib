@@ -5,12 +5,15 @@ bound to a plan offered during an authenticated call can write the receipt.
 """
 
 import json
+import logging
 import os
 import re
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
+
+logger = logging.getLogger(__name__)
 
 MAX_PLAN_AGE = timedelta(hours=24)
 MAX_CONTEXT_BYTES = 16000
@@ -168,6 +171,91 @@ def load_pending_planned_calls(
     return sorted(plans, key=lambda plan: _timestamp(plan["scheduled_at"]))[:3]
 
 
+def skip_question(plan: dict) -> str:
+    """The combined coverage-and-skip question ``fulfill_planned_call`` accepts."""
+    return f"Does that cover the {plan['purpose']}, so I can skip the later call?"
+
+
+def _turns(transcript: Sequence[object], role: str) -> list[str]:
+    return [
+        getattr(turn, "text", "") or ""
+        for turn in transcript
+        if getattr(turn, "role", None) == role
+    ]
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _is_combined_question(text: str, purpose: str) -> bool:
+    """Whether ``text`` asks for both purpose coverage and skipping the call."""
+    text = text.lower()
+    words = set(_words(text))
+    return (
+        "?" in text
+        and bool(re.search(r"\b(?:cover|complete|fulfill)(?:s|d)?\b", text))
+        and not re.search(r"\b(?:not|never|keep)\b|don.t", text)
+        and words.issuperset(_words(purpose))
+        and bool(re.search(r"\b(?:later|scheduled|planned) call\b", text))
+        and bool(re.search(r"\b(?:skip|cancel|unnecessary|no longer needed)\b", text))
+    )
+
+
+def _brief_delivered(plan: dict, transcript: Sequence[object]) -> bool:
+    """Whether the assistant has spoken most of the plan's prepared text.
+
+    An unrelated early call must not end with a question about a brief the
+    caller never heard, so this compares what was said with what was prepared.
+    """
+    prepared = {word for word in _words(plan["context"]["text"]) if len(word) > 3}
+    spoken = set(_words(" ".join(_turns(transcript, "assistant"))))
+    return bool(prepared) and len(prepared & spoken) / len(prepared) >= 0.6
+
+
+def unasked_skip_question(
+    workspace: str, plans: list[dict], transcript: Sequence[object]
+) -> str | None:
+    """The skip question still owed before hanging up, or None.
+
+    The hangup rules tell the model to end the call on the caller's goodbye, so
+    prompt guidance alone lost the question (2026-12-03): the brief was
+    delivered, nobody asked, and the scheduled call rang anyway.
+    """
+    asked = _turns(transcript, "assistant")
+    for plan in plans:
+        if (
+            _brief_delivered(plan, transcript)
+            and not is_planned_call_fulfilled(workspace, plan["plan_id"])
+            and not any(_is_combined_question(t, plan["purpose"]) for t in asked)
+        ):
+            return skip_question(plan)
+    return None
+
+
+class DeferOnce:
+    """Yield an owed question once, so it can delay a hangup but never trap a caller.
+
+    Only a question actually returned spends it, so a goodbye before the brief
+    does not use it up. A failing check yields nothing and the hangup proceeds.
+    """
+
+    def __init__(self, check: Callable[[], str | None] | None):
+        self._check = check
+
+    def __call__(self) -> str | None:
+        if self._check is None:
+            return None
+        try:
+            question = self._check()
+        except Exception:
+            logger.exception("Pre-hangup question check failed")
+            return None
+        if question:
+            self._check = None
+        return question
+
+
 def planned_call_guidance(plans: list[dict]) -> str:
     return (
         "PREPARED UPCOMING CALLS:\n"
@@ -176,10 +264,15 @@ def planned_call_guidance(plans: list[dict]) -> str:
         "outcomes and decisions. Do not recite detailed in-progress PR status. "
         "Offer the relevant brief naturally and follow the caller's lead. "
         "These calls remain scheduled unless their purpose is actually completed. "
-        "Only after covering a plan's whole purpose, ask whether that covers the "
-        "planned purpose and whether the later call is unnecessary. Name that plan's "
-        "purpose explicitly in the question, so a natural yes is unambiguous. If the caller "
-        "explicitly confirms coverage (for example, 'that covers the daily standup'), "
+        "Once you have delivered a plan's brief and the caller is done with it, ask "
+        "exactly one combined question, naming the purpose, such as: "
+        + " / ".join(f"'{skip_question(plan)}'" for plan in plans)
+        + " Ask it when the caller starts wrapping up, BEFORE any farewell and before "
+        "calling hangup. This is the one exception to the rule against asking for "
+        "confirmation at goodbye. Ask at most once; if the caller ignores it, says "
+        "no, or repeats goodbye, hang up and leave the call scheduled. "
+        "Do not ask it if the brief was not delivered. If the caller "
+        "explicitly confirms (for example, 'yes, skip it'), "
         "call fulfill_planned_call with their exact words and the covered summary. "
         "An unrelated, partial, or interrupted discussion does not fulfill a plan. "
         "A yes qualifies only after an explicit question confirming both full purpose coverage and skipping the later call. Never report cancellation before the tool succeeds.\n\n"
@@ -277,25 +370,7 @@ def fulfill_planned_call(
             confirmation,
         )
     )
-    combined_question = (
-        "?" in preceding_assistant
-        and bool(
-            re.search(r"\b(?:cover|complete|fulfill)(?:s|d)?\b", preceding_assistant)
-        )
-        and not re.search(r"\b(?:not|never|keep)\b|don.t", preceding_assistant)
-        and all(
-            word in re.findall(r"[a-z0-9]+", preceding_assistant)
-            for word in purpose_words
-        )
-        and bool(
-            re.search(r"\b(?:later|scheduled|planned) call\b", preceding_assistant)
-        )
-        and bool(
-            re.search(
-                r"\b(?:skip|cancel|unnecessary|no longer needed)\b", preceding_assistant
-            )
-        )
-    )
+    combined_question = _is_combined_question(preceding_assistant, plan["purpose"])
     # Accept only complete affirmative clauses. Unknown trailing speech requires
     # reconfirmation rather than trusting an ever-growing retraction blacklist.
     assent_clause = r"(?:yes|yeah|yep|correct|exactly|that['’]s right)"
@@ -308,25 +383,30 @@ def fulfill_planned_call(
         r"(?:no need (?:for )?(?:the )?(?:later|scheduled|planned) call|"
         r"(?:the )?(?:later|scheduled|planned) call is unnecessary)"
     )
-    clause = rf"(?:{assent_clause}|{coverage_clause}|{cancellation_clause})"
-    if not re.fullmatch(rf"{clause}(?:[.!?, ]+{clause})*[.! ]*", confirmation):
+    # Direct answers to the skip question. They carry no coverage claim of their
+    # own, so they count only after the combined question (see ``affirmative``).
+    skip_clause = (
+        r"(?:(?:please |just |go ahead and |(?:and )?you can )*(?:skip|cancel) "
+        r"(?:it|that|(?:the |that )?(?:(?:later|scheduled|planned) )?call)"
+        r"(?: please)?|you can|please do|go ahead|sounds good|that['’]s fine)"
+    )
+    soft_assent = r"(?:sure|absolutely|definitely|of course)"
+    # Speech padding that neither confirms nor retracts. A bare "okay" is often
+    # just an acknowledgement, so it is not enough to drop a scheduled call.
+    courtesy = r"(?:ok|okay|please|thanks|thank you|bye|goodbye|uh|um)"
+    answer = rf"(?:{assent_clause}|{soft_assent}|{skip_clause})"
+    clause = rf"(?:{answer}|{coverage_clause}|{cancellation_clause}|{courtesy})"
+    if not re.fullmatch(rf"{clause}(?:[.!?, ]+{clause})*[.!, ]*", confirmation):
         return {"error": "Please reconfirm full coverage and skipping the later call."}
     # Confirmations arrive as ordinary speech, so evaluate sentence by sentence:
-    # a caller may answer "Yeah, that covers it." or split coverage from the
-    # skip decision into two sentences ("That covers the standup. No need for
-    # the later call."). Whole-string fullmatches rejected both.
+    # a caller may split coverage from the skip decision into two sentences
+    # ("That covers the standup. No need for the later call.").
     sentences = [
         part for part in re.split(r"(?<=[.!?])\s+", confirmation) if part.strip()
     ]
-    affirmative = bool(
-        sentences
-        and re.fullmatch(
-            r"(?:yes|yeah|yep|correct|exactly|that['’]s right)"
-            r"(?:[.!, ]+(?:that|this) (?:covers|completes|fulfills) [a-z0-9 ,.’'-]+)?"
-            r"[.!]?",
-            sentences[0],
-        )
-    )
+    # The fullmatch above admits only positive clauses and padding, so one real
+    # answer anywhere is a yes; padding alone ("Thanks, bye.") is not.
+    affirmative = bool(re.search(rf"\b{answer}(?![a-z])", confirmation))
     # A later clause can retract an initial yes. Apply this veto to every
     # acceptance path, not just explicit coverage.
     negative_or_partial = bool(

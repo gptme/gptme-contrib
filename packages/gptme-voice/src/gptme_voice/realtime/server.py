@@ -71,10 +71,12 @@ from .openai_client import (
     _load_project_instructions,
 )
 from .planned_calls import (
+    DeferOnce,
     fulfill_planned_call,
     fulfillment_tool_schema,
     load_pending_planned_calls,
     planned_call_guidance,
+    unasked_skip_question,
 )
 from .playback import TwilioPlayback
 from .sounds import (
@@ -218,6 +220,7 @@ def _http_post_sync(url: str, payload: bytes, api_key: str) -> None:
 
 # Legacy local/browser transports have no playback acknowledgement.
 _HANGUP_FAREWELL_DELAY_SECONDS = 0.5
+_OWED_QUESTION_GRACE_SECONDS = 8.0
 # Termination ignores cancellation, so the REST kill needs its own bound or a
 # stalled request would block call-end teardown.
 _TWILIO_REST_TIMEOUT_SECONDS = 10.0
@@ -2885,6 +2888,13 @@ class VoiceServer:
 
                         return _on_speech_started
 
+                    pending_plans: list[dict] = []
+
+                    def _owed_skip_question() -> str | None:
+                        return unasked_skip_question(
+                            self.workspace or "", pending_plans, transcript
+                        )
+
                     on_audio = _make_on_audio(stream_sid)
                     on_speech_started = _make_on_speech_started(stream_sid)
                     on_ai_transcript, on_user_transcript, _twilio_hangup = (
@@ -2894,6 +2904,7 @@ class VoiceServer:
                             source="twilio",
                             call_sid=call_sid,
                             playback=playback,
+                            pending_hangup_question=_owed_skip_question,
                         )
                     )
 
@@ -2948,7 +2959,6 @@ class VoiceServer:
                     # Only the signed, CallSid-bound grant may unlock the local
                     # standup plan. Number-only prewarms never contain this data.
                     callback_brief = None
-                    pending_plans: list[dict] = []
                     if granted_from and not handoff_id and not standup_brief:
                         identity = _lookup_caller_identity(granted_from, self.workspace)
                         if identity and identity.is_operator:
@@ -3118,6 +3128,9 @@ class VoiceServer:
                         )
                         if pending_plans
                         else None,
+                        pending_hangup_question=(
+                            _owed_skip_question if pending_plans else None
+                        ),
                         body_adapter=body_adapter,
                         rag=rag_for_ws,
                     )
@@ -3312,8 +3325,21 @@ class VoiceServer:
         source: str,
         call_sid: str | None,
         playback: TwilioPlayback | None = None,
+        pending_hangup_question: Callable[[], str | None] | None = None,
     ):
         hangup_task: asyncio.Task[None] | None = None
+        # The hangup tool asks an owed question; do not tear down under it.
+        defer_fallback = DeferOnce(pending_hangup_question)
+        deferred_fallback: asyncio.Task[None] | None = None
+
+        async def _hang_up_unless_asked(reason: str) -> None:
+            turns = sum(turn.role == "user" for turn in transcript)
+            await asyncio.sleep(_OWED_QUESTION_GRACE_SECONDS)
+            # No longer owed means the tool asked it; a new turn means the caller
+            # is talking. Otherwise nobody acted, so end the call as announced.
+            if turns == sum(turn.role == "user" for turn in transcript):
+                if DeferOnce(pending_hangup_question)():
+                    _request_hangup("transcript-fallback", reason)
 
         def _request_hangup(trigger: str, reason: str | None) -> None:
             nonlocal hangup_task
@@ -3355,10 +3381,14 @@ class VoiceServer:
                     "Assistant committed to hanging up without tool; scheduling transcript fallback: %s",
                     text,
                 )
-                _request_hangup(
-                    "transcript-fallback",
-                    f"assistant said: {text[:120]}",
-                )
+                nonlocal deferred_fallback
+                reason = f"assistant said: {text[:120]}"
+                if defer_fallback():
+                    deferred_fallback = asyncio.create_task(
+                        _hang_up_unless_asked(reason)
+                    )
+                else:
+                    _request_hangup("transcript-fallback", reason)
 
         def _on_user_transcript(text: str, item_id: str | None = None) -> None:
             _append_transcript_turn(transcript, "user", text, item_id=item_id)
