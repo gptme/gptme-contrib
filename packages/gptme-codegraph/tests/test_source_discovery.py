@@ -107,3 +107,23 @@ def test_sqlite_cache_goes_stale_when_untracked_file_added(tmp_path):
     (d / "new.py").write_text("def brand_new():\n    pass\n")
     assert not cache.is_fresh(), "new source file must invalidate the cache"
     cache.close()
+
+
+def test_sqlite_cache_goes_stale_when_untracked_file_becomes_ignored(tmp_path):
+    d = _repo(tmp_path / "repo")
+    (d / "a.py").write_text("def a():\n    pass\n")
+    _git(d, "add", ".")
+    (d / "draft.py").write_text("def draft():\n    pass\n")
+    cache = SqliteIndexCache(str(d))
+    try:
+        cache.save(build_index(d))
+        assert cache.is_fresh()
+        (d / ".gitignore").write_text("draft.py\n")
+        assert not build_index(d).has("draft")
+        assert not cache.is_fresh(), "newly ignored sources must invalidate the cache"
+        cache.save(build_index(d))
+        loaded = cache.load()
+        assert loaded is not None
+        assert not loaded.has("draft")
+    finally:
+        cache.close()

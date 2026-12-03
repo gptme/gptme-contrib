@@ -505,7 +505,7 @@ class SqliteIndexCache:
         Returns True if:
         - The database has entries for this directory
         - All indexed files still exist and have the same mtime
-        - No new supported source files exist in the directory
+        - The discovered source set still matches the cached file set
         """
         conn = self._connect()
         self._init_schema()
@@ -534,10 +534,10 @@ class SqliteIndexCache:
             if _file_mtime(fp) != cached_mtime:
                 return False
 
-        # Check that no new supported source files appeared
-        for fp in _iter_source_files(dir_path):
-            if str(fp.resolve()) not in tracked:
-                return False
+        # Detect additions and removals, including files newly excluded by gitignore.
+        discovered = {str(fp.resolve()) for fp in _iter_source_files(dir_path)}
+        if discovered != set(tracked):
+            return False
 
         return True
 
