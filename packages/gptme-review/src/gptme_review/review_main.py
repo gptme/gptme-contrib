@@ -1156,7 +1156,7 @@ def review_main(
     static_pre = _io.static_preflight_findings(
         pr_title=str(pr.get("title") or ""),
         pr_body=str(pr.get("body") or ""),
-        diff=reviewable_diff,
+        diff=full_reviewable_diff,
         touched_files=touched_files,
         repo=args.repo,
         number=args.number,

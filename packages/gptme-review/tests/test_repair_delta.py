@@ -152,6 +152,13 @@ def test_rediscovered_prior_p1_cannot_be_downgraded_by_repair_pass():
     assert not advisory
 
 
+def test_prior_severity_is_a_floor_not_a_ceiling():
+    findings, _, _ = repair_delta.reconcile(
+        plan(), [{**FINDING, "severity": "P0"}], [], {}
+    )
+    assert findings[0]["severity"] == "P0"
+
+
 def test_fixed_quote_in_another_delta_file_does_not_clear_prior():
     p = repair_delta.ReviewPlan(
         "repair_delta",

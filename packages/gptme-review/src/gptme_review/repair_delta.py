@@ -200,7 +200,9 @@ def reconcile(
         present = bool(matching)
         for finding in matching:
             if prior.get("severity") in ("P0", "P1"):
-                finding["severity"] = prior["severity"]
+                finding["severity"] = min(
+                    prior["severity"], finding.get("severity", "P2")
+                )
                 finding.pop("non_blocking", None)
         if fixed and not present:
             receipt["fixed"].append(fp)

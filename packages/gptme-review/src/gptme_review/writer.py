@@ -580,20 +580,29 @@ def render_review_event_body(publication_id: str) -> str:
     return f"<!-- automated-ai-review-publication:{publication_id} -->"
 
 
-def _marker_json(state: Mapping[str, object]) -> str:
+def _marker_json(state: Mapping[str, object], *, body_chars: int = 0) -> str:
     # Finding payloads contain source/model text. JSON escapes prevent HTML
     # comment delimiters without changing the evidence recovered by json.loads.
-    return json.dumps(dict(state)).replace("<", "\\u003c").replace(">", "\\u003e")
+    payload = dict(state)
+    encoded = json.dumps(payload).replace("<", "\\u003c").replace(">", "\\u003e")
+    if "repair_baseline" in payload and body_chars + len(encoded) > 60_000:
+        # Optional optimization, never authority: drop it rather than overflow
+        # GitHub's 65KB comment limit. Leave room for publication metadata.
+        del payload["repair_baseline"]
+        encoded = json.dumps(payload).replace("<", "\\u003c").replace(">", "\\u003e")
+    return encoded
 
 
 def marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach one compact machine-readable state marker to a summary body."""
-    return f"{body}\n\n{_io.MARKER_PREFIX} {_marker_json(state)} -->"
+    return (
+        f"{body}\n\n{_io.MARKER_PREFIX} {_marker_json(state, body_chars=len(body))} -->"
+    )
 
 
 def provisional_marker_body(body: str, state: Mapping[str, object]) -> str:
     """Attach recoverable state that completed-review consumers ignore."""
-    return f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} {_marker_json(state)} -->"
+    return f"{body}\n\n{_io.PROVISIONAL_MARKER_PREFIX} {_marker_json(state, body_chars=len(body))} -->"
 
 
 def _parse_timestamp(value: object) -> datetime | None:

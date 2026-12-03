@@ -988,6 +988,14 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
         return original_call(*args, **kwargs)
 
     io.llm_review_call = call
+    preflights: list[str] = []
+    original_preflight = writer.bind_io(io).static_preflight_findings
+
+    def preflight(*args, **kwargs):
+        preflights.append(kwargs["diff"])
+        return original_preflight(*args, **kwargs)
+
+    io.static_preflight_findings = preflight
     published: list[dict] = []
 
     def publish(**kw):
@@ -1001,6 +1009,7 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
         )
         == 0
     )
+    assert preflights == [DIFF.replace("app.py", str(prior["file"]))]
     assert prompts[0]["diff"] == delta
     assert finding_fingerprint(prior) in prompts[0]["note"]
     marker = published[0]["final_state"]
