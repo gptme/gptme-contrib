@@ -414,9 +414,14 @@ def create_response_prompt(
             "\nReply constraint (IMPORTANT):\n"
             "The account cannot reply to or quote this tweet — the API rejects both "
             'with 403. Set "type" to "tweet" (a standalone post), never "reply" '
-            'or "quote". Do not address or name the original author, and do not '
-            "reference the original post as something being answered. Write a "
-            "self-contained public post that adds value to the same discussion.\n"
+            'or "quote". Do not @-mention or address the original author, and do '
+            "not write it as an answer to a post the reader cannot see (no "
+            '"This is real", "Agreed", "Great point"). Readers of this account '
+            "never see the original, so name what you are discussing in your own "
+            "words: the specific project, product, paper, company or claim (for "
+            'example "Citi\'s $1.5B savings estimate for Devin", not "$1.5B in '
+            'savings from one AI coding agent"). Write a self-contained public '
+            "post that adds value to the same discussion.\n"
         )
 
     return f"""Draft a response tweet.
