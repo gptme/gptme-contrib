@@ -16,6 +16,7 @@ import os
 import re
 
 import pytest
+import redact as redact_module
 from redact import (
     Finding,
     Result,
@@ -478,6 +479,39 @@ def test_pypi_token_with_hyphens_still_blocked():
         assert token not in result.redacted
         assert result.blocked is True
         assert any(f.category == "pypi_token" for f in result.findings)
+
+
+def test_pypi_token_at_the_end_of_a_slug_still_blocked():
+    token = "pypi-" + "c" * 32
+    result = redact(f"see the-pypi-attack-{token} now")
+    assert token not in result.redacted
+    assert result.blocked is True
+
+
+def test_pypi_standalone_token_reports_its_category():
+    token = "pypi-" + "AgEIcHlwaS5vcmcC" + _B62[:24]
+    result = redact(f"observed {token} here")
+    assert result.redacted == "observed [REDACTED:pypi_token] here"
+    assert [f.category for f in result.findings] == ["pypi_token"]
+
+
+def test_pypi_slug_check_runs_once_per_candidate(monkeypatch):
+    # As a lookahead, every inner "pypi-" rescanned the rest of the run. Count
+    # candidates instead of timing them.
+    seen = []
+    pattern = next(p for p in redact_module._PATTERNS if p.category == "pypi_token")
+    accept = redact_module._is_pypi_token
+    assert pattern.accept is accept
+
+    def counting(m):
+        seen.append(m.span())
+        return accept(m)
+
+    monkeypatch.setattr(pattern, "accept", counting)
+    text = "pypi-" * 2000 + "end"
+    result = redact(text)
+    assert result.redacted == text
+    assert seen == [(0, len(text))]
 
 
 def test_github_app_token_found_but_not_blocked_by_default():

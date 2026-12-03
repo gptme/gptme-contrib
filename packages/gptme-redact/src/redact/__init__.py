@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -59,6 +60,25 @@ class Pattern:
     # match (e.g. the ``NAME=`` prefix) is preserved. Used by the secret-assignment
     # pattern so output keeps the key name for debuggability while masking the value.
     value_only: bool = False
+    # Rejects a match the regex cannot cheaply exclude. Anything that applies
+    # ``regex`` directly must call this too.
+    accept: Callable[[re.Match[str]], bool] | None = None
+
+
+_PYPI_SLUG = re.compile(r"pypi-[a-z0-9]+(?:-[a-z0-9]+)+")
+_PYPI_FLAT_TAIL = re.compile(r"pypi-[a-z0-9]{16,}\Z")
+
+
+def _is_pypi_token(m: re.Match[str]) -> bool:
+    """False for an all-lowercase hyphenated slug ("pypi-attack-that-missed-me").
+
+    A real payload is base64 starting "AgE", so it always has an uppercase
+    letter. Checked once per candidate: as a regex lookahead, a run of repeated
+    "pypi-" prefixes rescanned its whole suffix at each one. A slug ending in an
+    unbroken "pypi-" payload is still a token.
+    """
+    matched = m.group(0)
+    return not _PYPI_SLUG.fullmatch(matched) or bool(_PYPI_FLAT_TAIL.search(matched))
 
 
 # A secret-bearing assignment name: a secret keyword, optionally as the last
@@ -329,15 +349,12 @@ _PATTERNS: list[Pattern] = [
         "npm_token",
     ),
     # PyPI upload tokens (pypi- + base64url payload). Leak lets an attacker
-    # publish malicious package releases. The lookahead skips an all-lowercase
-    # hyphenated slug ("pypi-attack-that-missed-me"): a real payload is base64
-    # starting "AgE", so it always has an uppercase letter.
+    # publish malicious package releases.
     Pattern(
-        re.compile(
-            r"pypi-(?![a-z0-9]+(?:-[a-z0-9]+)+(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{16,}"
-        ),
+        re.compile(r"pypi-[A-Za-z0-9_-]{16,}"),
         Severity.CRITICAL,
         "pypi_token",
+        accept=_is_pypi_token,
     ),
     # SendGrid API keys are "SG." + a 22-char base64url id + "." + a 43-char
     # base64url secret. The leading "SG." plus two base64url segments is
@@ -1086,6 +1103,8 @@ def redact(
     for priority, pat in enumerate(patterns, start=1):
 
         def discover(m: re.Match[str], _p: Pattern = pat) -> bool:
+            if _p.accept is not None and not _p.accept(m):
+                return False
             if _p.value_only:
                 value = m.group("value")
                 # Exempt only a whole marker, never a marker-prefixed value.
