@@ -166,6 +166,40 @@ def test_gptme_resume_that_never_starts_falls_back_to_fresh(
     assert outcome.exit_code == 0
 
 
+@pytest.mark.parametrize("unreadable", [False, True])
+@pytest.mark.parametrize("status", ["success", "rate-limited", "infra-failure"])
+def test_unstarted_fork_is_not_accounted(tmp_path, monkeypatch, unreadable, status):
+    """An inherited-only or unreadable fork must never reach accounting."""
+    fake = FakeExecute(tmp_path, starts=True, exits=[0 if status == "success" else 1])
+
+    def execute_without_new_lines(*args, **kwargs):
+        outcome = fake(*args, **kwargs)
+        Path(outcome.trajectory_path).write_text(OWNER_LINES)
+        outcome.rate_limited = status == "rate-limited"
+        outcome.infra_failure = "unavailable" if status == "infra-failure" else None
+        return outcome
+
+    if unreadable:
+        count_lines = pr_resume.count_lines
+
+        def fail_fork_count(path):
+            if path.parent.name == "run-new":
+                raise OSError("fork unreadable")
+            return count_lines(path)
+
+        monkeypatch.setattr(pr_resume, "count_lines", fail_fork_count)
+
+    _, _, ran, outcome = execute(tmp_path, monkeypatch, execute_without_new_lines)
+    assert len(fake.argvs) == 1
+    assert "--gptme-fork-from" in ran.runner_argv
+    assert outcome.trajectory_path == ""
+    assert outcome.exit_code == (0 if status == "success" else 1)
+    assert outcome.rate_limited == (status == "rate-limited")
+    assert bool(outcome.infra_failure) == (status == "infra-failure")
+    fork = tmp_path / "gptme-logs-new" / "run-new" / "conversation.jsonl"
+    assert fork.read_text() == OWNER_LINES
+
+
 def test_unseparated_fork_is_not_accounted(tmp_path, monkeypatch) -> None:
     """A failed delta write must not leave the full fork (owner history) accounted."""
 
