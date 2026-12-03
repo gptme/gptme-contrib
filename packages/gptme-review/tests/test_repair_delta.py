@@ -219,3 +219,9 @@ def test_unchanged_caller_p1_and_static_p1_remain_blocking():
     }
     findings, advisory, _ = repair_delta.reconcile(p, [caller, static], [], {})
     assert caller in findings and static in findings and not advisory
+
+
+def test_static_prior_uses_full_review_to_recheck_non_code_requirements():
+    state = baseline()
+    state["repair_baseline"]["findings"][0] = {**FINDING, "static": True}
+    assert plan(state).mode == "full"

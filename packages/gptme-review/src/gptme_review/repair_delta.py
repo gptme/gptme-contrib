@@ -76,6 +76,10 @@ def plan_review(
         or not isinstance(paths, list)
     ):
         return full("invalid repair baseline")
+    if any(f.get("static") for f in prior):
+        # Screenshot/body/process requirements need their deterministic PR-wide
+        # preflight, not a quoted source-code repair. Do not perpetuate them.
+        return full("prior static findings require full preflight")
     # Compact marker identities must agree with the detailed baseline. Incomplete
     # evidence must not turn a forgotten blocker into a clean delta verdict.
     expected = state.get("findings")
