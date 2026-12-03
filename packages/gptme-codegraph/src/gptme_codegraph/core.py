@@ -536,7 +536,7 @@ class SqliteIndexCache:
 
         # Detect additions and removals, including files newly excluded by gitignore.
         discovered = {str(fp) for fp in _iter_source_files(dir_path)}
-        if discovered != set(tracked):
+        if discovered != {str(Path(fp).absolute()) for fp in tracked}:
             return False
 
         return True

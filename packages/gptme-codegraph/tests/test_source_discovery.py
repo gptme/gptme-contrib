@@ -140,3 +140,16 @@ def test_sqlite_cache_stays_fresh_with_source_symlink(tmp_path):
         assert cache.load() is not None
     finally:
         cache.close()
+
+
+def test_sqlite_cache_stays_fresh_with_relative_directory(tmp_path, monkeypatch):
+    d = _repo(tmp_path / "repo")
+    (d / "a.py").write_text("def a():\n    pass\n")
+    monkeypatch.chdir(d)
+    cache = SqliteIndexCache(".")
+    try:
+        cache.save(build_index(Path(".")))
+        assert cache.is_fresh()
+        assert cache.load() is not None
+    finally:
+        cache.close()
