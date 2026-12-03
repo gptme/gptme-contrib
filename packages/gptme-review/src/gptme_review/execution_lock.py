@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,6 +24,15 @@ def execution_lock(repo: str, number: int) -> Iterator[bool]:
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
     directory = runtime / f"gptme-review-execution-{os.getuid()}"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # mkdir(exist_ok=True) does not secure an existing path. In particular,
+    # another user can pre-create this predictable directory in shared /tmp.
+    info = directory.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise PermissionError(f"Unsafe review execution lock directory: {directory}")
     key = hashlib.sha256(f"{repo.casefold()}#{number}".encode()).hexdigest()
     with (directory / f"{key}.lock").open("a") as lock:
         try:

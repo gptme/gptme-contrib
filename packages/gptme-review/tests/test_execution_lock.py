@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
+from types import SimpleNamespace
 
 import pytest
 from gptme_review import writer
@@ -126,6 +128,61 @@ def test_later_call_rereads_marker_and_skips(monkeypatch, tmp_path, capsys):
         assert bound.review_main(["example/repo", "7"]) == 0
     assert calls == ["marker", "marker"]
     assert capsys.readouterr().out.count("already reviewed") == 2
+
+
+@pytest.mark.parametrize("unsafe", ["mode-755", "mode-777", "symlink", "foreign-owner"])
+def test_unsafe_fallback_directory_rejected_before_head_read(
+    tmp_path, monkeypatch, unsafe
+):
+    from gptme_review import execution_lock
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(execution_lock.tempfile, "gettempdir", lambda: str(tmp_path))
+    directory = tmp_path / f"gptme-review-execution-{os.getuid()}"
+    if unsafe == "symlink":
+        target = tmp_path / "target"
+        target.mkdir(mode=0o700)
+        directory.symlink_to(target, target_is_directory=True)
+    else:
+        directory.mkdir(mode=0o700)
+        if unsafe.startswith("mode-"):
+            directory.chmod(int(unsafe.removeprefix("mode-"), 8))
+        else:
+            real_lstat = type(directory).lstat
+
+            def foreign_lstat(path, *args, **kwargs):
+                result = real_lstat(path, *args, **kwargs)
+                if path == directory:
+                    return SimpleNamespace(
+                        st_uid=os.getuid() + 1, st_mode=result.st_mode
+                    )
+                return result
+
+            monkeypatch.setattr(type(directory), "lstat", foreign_lstat)
+
+    io = writer.default_io(sweep_identity("test-reviewer", "test-review"))
+
+    def no_head_read(*a, **kw):
+        pytest.fail("unsafe lock directory allowed a head read")
+
+    io.gh_json = no_head_read
+    with pytest.raises(PermissionError, match="Unsafe review execution lock directory"):
+        writer.bind_io(io).review_main(["example/repo", "7"])
+    assert not list(directory.glob("*.lock"))
+
+
+def test_private_fallback_directory_reused(tmp_path, monkeypatch):
+    from gptme_review import execution_lock
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(execution_lock.tempfile, "gettempdir", lambda: str(tmp_path))
+    directory = tmp_path / f"gptme-review-execution-{os.getuid()}"
+    directory.mkdir(mode=0o700)
+    with execution_lock.execution_lock("example/repo", 7) as acquired:
+        assert acquired
+    with execution_lock.execution_lock("EXAMPLE/REPO", 7) as acquired:
+        assert acquired
+    assert len(list(directory.glob("*.lock"))) == 1
 
 
 def test_exception_releases_lock(tmp_path, monkeypatch):
