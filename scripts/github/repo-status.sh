@@ -326,31 +326,40 @@ check_repo() {
     #
     # A "failure" whose only non-success jobs were cancelled before running a
     # step verified nothing (gptme/gptme 2026-12-03: no macOS runner acquired).
-    # Drop it and look again, so the workflow's previous run decides.
-    local failing_json newest_failing_url newest_jobs
+    # Drop it and look again, so the workflow's previous run decides. With no
+    # earlier verdict for that workflow, keep the run as cancelled: another
+    # workflow's success must not turn an unverified one into Passing.
+    local failing_json newest_failing_url newest_jobs unverified_json
     while :; do
+        # Keep failures first (newest-first within each group): a timeout must
+        # neither hide a real red nor prevent checking cancelled-only failures.
         failing_json=$(echo "$run_json" | jq '[
             reduce (.[] | select(.status == "completed")) as $r
                 ({seen: {}, out: []};
                  if .seen[$r.name // ""] then . else
                      .seen[$r.name // ""] = true | .out += [$r] end)
             | .out[]
-            | select(.conclusion == "failure" or .conclusion == "startup_failure")
-        ]')
+            | select(.conclusion == "failure" or .conclusion == "startup_failure" or .conclusion == "timed_out")
+        ] | sort_by(.conclusion != "failure", .conclusion == "timed_out")')
         newest_failing_url=$(echo "$failing_json" | jq -r '.[0] | select(.conclusion == "failure") | .url // ""')
         [[ "$newest_failing_url" =~ /runs/[0-9]+$ ]] || break
         newest_jobs=$(gh api "repos/$repo/actions/runs/${newest_failing_url##*/}/jobs?per_page=100" 2>/dev/null) || break
         _jobs_are_cancelled_only "$newest_jobs" || break
-        if [ "$(echo "$run_json" | jq 'length')" -le 1 ]; then
-            # Nothing else to report: say cancelled rather than passing or red.
-            run_json=$(echo "$run_json" | jq '[.[] | .conclusion = "cancelled"]')
-            failing_json='[]'
-            break
-        fi
-        run_json=$(echo "$run_json" | jq --arg url "$newest_failing_url" '[.[] | select(.url != $url)]')
+        run_json=$(echo "$run_json" | jq --arg url "$newest_failing_url" '
+            (first(.[] | select(.url == $url)) | .name // "") as $name
+            | ([.[] | select(.url != $url and (.name // "") == $name
+                             and .status == "completed")][0].conclusion // "") as $previous
+            | if ($previous | IN("success", "failure", "startup_failure", "timed_out"))
+              then map(select(.url != $url))
+              else map(if .url == $url then .conclusion = "cancelled" | .unverified = true else . end)
+              end')
     done
+    unverified_json=$(echo "$run_json" | jq '[.[] | select(.unverified)]')
     if [ "$(echo "$failing_json" | jq 'length')" -gt 0 ]; then
-        run_json="$failing_json"
+        run_json=$(echo "$run_json" | jq --argjson failing "$failing_json" '[.[0] | select(.status != "completed")] + $failing')
+    elif [ "$(echo "$unverified_json" | jq 'length')" -gt 0 ]; then
+        # Keep a newest in-progress run in front so its suffix still shows.
+        run_json=$(echo "$run_json" | jq '[.[0] | select(.status != "completed")] + map(select(.unverified))')
     fi
 
     local conclusion status in_progress="" idx=0

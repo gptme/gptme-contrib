@@ -985,6 +985,102 @@ def test_lone_cancelled_only_failure_reports_cancelled() -> None:
     assert "Passing" not in out
 
 
+def test_cancelled_only_failure_without_verdict_is_not_hidden_by_another_pass() -> None:
+    newest = _build_run(3, "failure")
+    tests = _build_run(2, "success", name="Tests")
+    jobs: dict[str, object] = {"3": _NEVER_STARTED}
+    out = _status([newest, tests], jobs)
+    assert "gptme-cloud: Cancelled" in out
+    assert "Passing" not in out
+    # An earlier cancelled run is not a verdict either.
+    out = _status([newest, tests, _build_run(1, "cancelled")], jobs)
+    assert "gptme-cloud: Cancelled" in out
+    # A queued newer run keeps its suffix, and a real red still wins.
+    queued = {**_build_run(4, "", name="Tests"), "status": "queued"}
+    out = _status([queued, newest, tests], jobs)
+    assert "gptme-cloud: Cancelled (run in progress)" in out
+    out = _status(
+        [newest, _build_run(2, "failure", name="Tests")],
+        {**jobs, "2": _jobs(("failure", ["failure"]))},
+    )
+    assert "gptme-cloud: Failing" in out
+
+
+@pytest.mark.parametrize("timeout_is_newer", [True, False])
+@pytest.mark.parametrize("pending_replacement", [True, False])
+def test_timeout_does_not_hide_another_workflows_real_failure(
+    timeout_is_newer: bool, pending_replacement: bool
+) -> None:
+    runs = [_build_run(3, "timed_out", name="Tests"), _build_run(2, "failure")]
+    if not timeout_is_newer:
+        runs.reverse()
+    if pending_replacement:
+        runs.insert(0, _pending("Tests", "abc1234"))
+    out = _status(runs, {"2": _jobs(("failure", ["failure"]))})
+    suffix = " (run in progress)" if pending_replacement else ""
+    assert f"gptme-cloud: Failing{suffix}\n" in out
+    assert "  https://github.com/gptme/gptme/actions/runs/2 (Build · push)" in out
+    assert "gptme-cloud: timed_out" not in out
+
+
+@pytest.mark.parametrize("timeout_is_newer", [True, False])
+@pytest.mark.parametrize("pending_replacement", [True, False])
+def test_timeout_does_not_hide_another_workflows_startup_failure(
+    timeout_is_newer: bool, pending_replacement: bool
+) -> None:
+    runs = [
+        _build_run(3, "timed_out", name="Tests"),
+        _build_run(2, "startup_failure"),
+    ]
+    if not timeout_is_newer:
+        runs.reverse()
+    if pending_replacement:
+        runs.insert(0, _pending("Tests", "abc1234"))
+    out = _status(runs, {})
+    suffix = " (run in progress)" if pending_replacement else ""
+    assert f"gptme-cloud: startup_failure{suffix}\n" in out
+    assert "gptme-cloud: timed_out" not in out
+
+
+def test_pending_replacement_keeps_timeout_progress_suffix() -> None:
+    out = _status(
+        [_pending("Tests", "abc1234"), _build_run(1, "timed_out", name="Tests")],
+        {},
+    )
+    assert "gptme-cloud: timed_out (run in progress)" in out
+
+
+@pytest.mark.parametrize("timeout_is_newer", [True, False])
+def test_unverified_workflow_does_not_hide_another_workflows_timeout(
+    timeout_is_newer: bool,
+) -> None:
+    runs = [_build_run(2, "timed_out", name="Tests"), _build_run(1, "failure")]
+    if not timeout_is_newer:
+        runs.reverse()
+    out = _status(runs, {"1": _NEVER_STARTED})
+    assert "gptme-cloud: timed_out" in out
+    assert "Cancelled" not in out
+
+
+@pytest.mark.parametrize(
+    "older_verdict", ["success", "failure", "startup_failure", "timed_out"]
+)
+def test_cancelled_previous_run_blocks_fallback_to_older_verdict(
+    older_verdict: str,
+) -> None:
+    out = _status(
+        [
+            _build_run(4, "failure"),
+            _build_run(3, "success", name="Tests"),
+            _build_run(2, "cancelled"),
+            _build_run(1, older_verdict),
+        ],
+        {"4": _NEVER_STARTED, "1": _jobs(("failure", ["failure"]))},
+    )
+    assert "gptme-cloud: Cancelled" in out
+    assert "Passing" not in out
+
+
 @pytest.mark.parametrize(
     "jobs",
     [
