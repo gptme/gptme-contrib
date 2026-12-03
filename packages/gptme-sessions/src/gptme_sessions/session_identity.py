@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _HEX8_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -59,7 +59,7 @@ def _parse_ts(value: object) -> datetime | None:
             return None
     else:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def record_time(row: dict) -> datetime | None:
@@ -78,7 +78,7 @@ def canonical_session_key(row: dict) -> str:
     if id_format(sid) == "label4":
         dt = record_time(row)
         if dt is not None:
-            return f"{sid}@{dt.astimezone(UTC).date().isoformat()}"
+            return f"{sid}@{dt.astimezone(timezone.utc).date().isoformat()}"
     return sid
 
 
