@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import posixpath
 import sqlite3
 import subprocess
@@ -86,7 +87,9 @@ _GRAMMAR_MODULES: dict[str, str] = {
 
 _SOURCE_EXTENSIONS: tuple[str, ...] = tuple(_LANG_MAP.keys())
 _NOISE_PATH_PARTS: frozenset[str] = frozenset(
-    {"__pycache__", "node_modules", ".git", "target", "vendor"}
+    # ``venv`` is not dot-prefixed, so it needs the explicit entry: a virtualenv
+    # in the repo would otherwise be indexed as project source.
+    {"__pycache__", "node_modules", ".git", "target", "vendor", "venv"}
 )
 
 
@@ -333,22 +336,36 @@ def _iter_source_files(directory: Path) -> list[Path]:
     git_dir = directory / ".git"
     if git_dir.exists() and git_dir.is_dir():
         try:
-            all_files: set[Path] = set()
-            for pattern in (f"*{ext}" for ext in _SOURCE_EXTENSIONS):
-                result = subprocess.run(
-                    ["git", "ls-files", pattern],
-                    cwd=directory,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    all_files.update(
-                        directory / p for p in result.stdout.strip().split("\n") if p
-                    )
-            if all_files:
+            # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
+            # --others --exclude-standard: include new files not yet added.
+            result = subprocess.run(
+                [
+                    "git",
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    *(f"*{ext}" for ext in _SOURCE_EXTENSIONS),
+                ],
+                cwd=directory,
+                capture_output=True,
+                timeout=15,
+            )
+            if result.returncode == 0:
+                # Raw bytes: os.fsdecode maps names that are not valid in the
+                # filesystem encoding to the same str Path/os.listdir would.
+                listed = {
+                    directory / os.fsdecode(p) for p in result.stdout.split(b"\0") if p
+                }
+                # The index can still list files deleted from the worktree.
+                # An empty result is authoritative: falling back to rglob
+                # would pick up files git ignores.
                 return sorted(
-                    fp for fp in all_files if not _is_noise_path(fp, directory)
+                    fp
+                    for fp in listed
+                    if fp.is_file() and not _is_noise_path(fp, directory)
                 )
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
@@ -356,6 +373,8 @@ def _iter_source_files(directory: Path) -> list[Path]:
     files: list[Path] = []
     for fp in sorted(directory.rglob("*")):
         if not fp.suffix:
+            continue
+        if not fp.is_file():  # dangling symlinks, dirs named like files
             continue
         if _detect_language(fp) is None:
             continue
@@ -486,7 +505,7 @@ class SqliteIndexCache:
         Returns True if:
         - The database has entries for this directory
         - All indexed files still exist and have the same mtime
-        - No new supported source files exist in the directory
+        - The discovered source set still matches the cached file set
         """
         conn = self._connect()
         self._init_schema()
@@ -515,10 +534,10 @@ class SqliteIndexCache:
             if _file_mtime(fp) != cached_mtime:
                 return False
 
-        # Check that no new supported source files appeared
-        for fp in _iter_source_files(dir_path):
-            if str(fp.resolve()) not in tracked:
-                return False
+        # Detect additions and removals, including files newly excluded by gitignore.
+        discovered = {str(fp) for fp in _iter_source_files(dir_path)}
+        if discovered != {str(Path(fp).absolute()) for fp in tracked}:
+            return False
 
         return True
 
@@ -597,7 +616,7 @@ class SqliteIndexCache:
         # Also track all supported source files to detect new files on freshness check
         dir_path = Path(self._directory)
         for fp in _iter_source_files(dir_path):
-            fp_str = str(fp.resolve())
+            fp_str = str(fp)
             if fp_str not in seen_files:
                 conn.execute(
                     "INSERT OR IGNORE INTO file_mtimes (filepath, mtime, directory) VALUES (?, ?, ?)",

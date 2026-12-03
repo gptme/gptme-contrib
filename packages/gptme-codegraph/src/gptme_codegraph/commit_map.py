@@ -31,12 +31,16 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .core import build_repo_map, format_repo_map
+from .core import _SOURCE_EXTENSIONS, build_repo_map, format_repo_map
 
 DEFAULT_OUTPUT_FILE = ".gptme-codegraph-map.json"
 DEFAULT_STALE_DAYS = 1
 ARTIFACT_VERSION = 2
-SOURCE_PATTERNS = ("*.py", "*.ts", "*.tsx", "*.js", "*.rs")
+# Derived from the builder's own extension list (``core._LANG_MAP``) so the
+# cache fingerprint can never cover a narrower set than ``build_repo_map``
+# consumes: a hand-maintained subset silently skipped .go/.java/.cs/.rb/.c/...
+# and left a stale outline cached for them.
+SOURCE_PATTERNS: tuple[str, ...] = tuple(f"*{ext}" for ext in _SOURCE_EXTENSIONS)
 
 # Stat-fingerprint cache: avoids re-running tree-sitter when source is unchanged.
 # Located outside the repo so it never shows up in git status / committed artifacts.
@@ -92,6 +96,14 @@ def _tracked_source_files(directory: Path) -> tuple[list[Path], Path] | None:
                 "ls-files",
                 "-z",
                 "--full-name",
+                # The builder (``core._iter_source_files``) consumes untracked
+                # files too, so the cache fingerprint must cover exactly the
+                # same set: otherwise adding an untracked source leaves the
+                # cached outline missing it, and editing one never invalidates
+                # the cache.
+                "--cached",
+                "--others",
+                "--exclude-standard",
                 "--",
                 *SOURCE_PATTERNS,
             ],
@@ -104,13 +116,19 @@ def _tracked_source_files(directory: Path) -> tuple[list[Path], Path] | None:
         return None
 
     files: list[Path] = []
-    for rel_path in result.stdout.decode("utf-8", errors="ignore").split("\0"):
-        if not rel_path:
+    seen: set[Path] = set()
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
             continue
-        path = repo_root / rel_path
-        if path.is_file():
-            files.append(path)
-    return files, repo_root
+        # Raw bytes: os.fsdecode maps a name that is not valid in the
+        # filesystem encoding the way ``core._iter_source_files`` does, so the
+        # cache and the builder resolve the same path.
+        path = repo_root / os.fsdecode(raw)
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        files.append(path)
+    return sorted(files), repo_root
 
 
 def _source_digest(directory: Path) -> tuple[str | None, int]:
@@ -125,7 +143,8 @@ def _source_digest(directory: Path) -> tuple[str | None, int]:
     for path in tracked:
         try:
             rel_path = path.relative_to(repo_root).as_posix()
-            digest.update(rel_path.encode("utf-8"))
+            # fsencode round-trips names that are not valid UTF-8.
+            digest.update(os.fsencode(rel_path))
             digest.update(b"\0")
             digest.update(path.read_bytes())
             digest.update(b"\0")
@@ -160,7 +179,7 @@ def _stat_fingerprint(directory: Path) -> tuple[str | None, int]:
             fingerprint_line = (
                 f"{rel_path}\0{stat_info.st_mtime_ns}\0{stat_info.st_size}"
             )
-            digest.update(fingerprint_line.encode("utf-8"))
+            digest.update(os.fsencode(fingerprint_line))
             digest.update(b"\0")
             count += 1
         except OSError:
@@ -258,6 +277,9 @@ def generate_map(
                 return {
                     **{k: v for k, v in cached.items() if not k.startswith("_")},
                     "generated": datetime.now(timezone.utc).isoformat(),
+                    # A commit leaves source mtimes alone, so the fingerprint can
+                    # match after HEAD moved; report the current commit.
+                    "git_sha": _git_sha(directory),
                 }
 
     # Slow path: full content digest + tree-sitter build.

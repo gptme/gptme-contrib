@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from gptme_codegraph import commit_map
 
 
@@ -493,3 +496,142 @@ def test_stat_fingerprint_changes_on_mtime(tmp_path):
 
     assert fp3 != fp1  # mtime_ns or size changed
     assert count3 == 2
+
+
+_GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+}
+
+
+def _git_run(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-C",
+            str(repo),
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_GIT_ENV,
+    ).stdout.strip()
+
+
+def test_cache_hit_reports_current_head_sha(tmp_path):
+    """git_sha in the artifact must be the HEAD at generation time, not a stale one."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_run(repo, "init", "-q")
+    (repo / "a.py").write_text("def alpha():\n    return 1\n")
+    _git_run(repo, "add", "a.py")
+    _git_run(repo, "commit", "-qm", "one")
+    first = commit_map.generate_map(repo)
+    assert first["git_sha"] == _git_run(repo, "rev-parse", "HEAD")
+
+    # Commit something that does not touch tracked source mtimes (README).
+    (repo / "README.md").write_text("hi\n")
+    _git_run(repo, "add", "README.md")
+    _git_run(repo, "commit", "-qm", "two")
+    head2 = _git_run(repo, "rev-parse", "HEAD")
+
+    second = commit_map.generate_map(repo)
+    assert second["git_sha"] == head2
+
+
+def test_stat_fingerprint_covers_the_builder_source_set(tmp_path):
+    """The cache fingerprint must cover what ``build_repo_map`` consumes.
+
+    ``core._iter_source_files`` includes untracked files (``--others``), so a
+    fingerprint built from tracked files alone stays identical when an
+    untracked source appears and the stale cached outline is served instead.
+    """
+    subprocess.run(
+        ["git", "init", "-q", str(tmp_path)], check=True, capture_output=True
+    )
+    (tmp_path / "a.py").write_text("def tracked():\n    return 1\n")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "a.py"], check=True, capture_output=True
+    )
+
+    before, count_before = commit_map._stat_fingerprint(tmp_path)
+    assert before is not None
+    assert count_before == 1
+
+    (tmp_path / "new.py").write_text("def brand_new():\n    return 2\n")
+
+    after, count_after = commit_map._stat_fingerprint(tmp_path)
+    assert after != before
+    assert count_after == 2
+
+
+def test_generate_map_survives_undecodable_name(tmp_path, monkeypatch):
+    """A non-UTF-8 file name must not crash fingerprinting or the cached map."""
+    monkeypatch.setattr(commit_map, "_CACHE_DIR", tmp_path / "cache")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_run(repo, "init", "-q")
+    bad = repo / os.fsdecode(b"bad\xff.py")
+    try:
+        bad.write_text("def bad():\n    return 1\n")
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("filesystem rejects non-UTF-8 names")
+
+    assert commit_map._source_digest(repo)[1] == 1
+    assert commit_map._stat_fingerprint(repo)[1] == 1
+    first = commit_map.generate_map(repo)
+    second = commit_map.generate_map(repo)
+    assert second["source_digest"] == first["source_digest"]
+    assert second["files"] == first["files"]
+
+
+def test_fingerprint_covers_every_builder_extension(tmp_path):
+    """The fingerprint must use the builder's extension list, not a subset.
+
+    ``core._iter_source_files`` indexes every extension in ``_LANG_MAP``, so a
+    hand-maintained 5-extension list here left a repo whose only sources were
+    .go/.java/.cs/... with an empty, unchanging fingerprint: the stale outline
+    was served until the cache TTL expired.
+    """
+    subprocess.run(
+        ["git", "init", "-q", str(tmp_path)], check=True, capture_output=True
+    )
+    (tmp_path / "main.go").write_text("package main\n")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "main.go"], check=True, capture_output=True
+    )
+
+    before, count_before = commit_map._stat_fingerprint(tmp_path)
+    assert (
+        count_before == 1
+    ), "a .go file is builder source; the fingerprint must see it"
+    assert commit_map._source_digest(tmp_path)[1] == 1
+
+    (tmp_path / "main.go").write_text("package main\n\nfunc main() {}\n")
+
+    after, count_after = commit_map._stat_fingerprint(tmp_path)
+    assert count_after == 1
+    assert after != before
+
+
+def test_source_hashes_do_not_change_when_untracked_file_is_staged(tmp_path):
+    _git_run(tmp_path, "init", "-q")
+    (tmp_path / "a.py").write_text("def a():\n    pass\n")
+    _git_run(tmp_path, "add", "a.py")
+    (tmp_path / "b.py").write_text("def b():\n    pass\n")
+    digest_before = commit_map._source_digest(tmp_path)
+    stat_before = commit_map._stat_fingerprint(tmp_path)
+    assert digest_before[1] == stat_before[1] == 2
+
+    _git_run(tmp_path, "add", "b.py")
+
+    assert commit_map._source_digest(tmp_path) == digest_before
+    assert commit_map._stat_fingerprint(tmp_path) == stat_before
