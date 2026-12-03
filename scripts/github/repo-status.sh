@@ -16,6 +16,10 @@ export NO_COLOR=1
 # Get GitHub user (from auth or env var)
 GH_USER="${GH_USER:-$(gh api user -q .login 2>/dev/null || echo "")}"
 
+# Resolve symlinks: agent workspaces link this script without its siblings.
+# shellcheck source=activity-gate-cancelled-only.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/activity-gate-cancelled-only.sh"
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -319,15 +323,32 @@ check_repo() {
     # workflow's newest completed run (input is newest-first); if any failed,
     # report the newest such run. A later green run of the same workflow still
     # clears it.
-    local failing_json
-    failing_json=$(echo "$run_json" | jq '[
-        reduce (.[] | select(.status == "completed")) as $r
-            ({seen: {}, out: []};
-             if .seen[$r.name // ""] then . else
-                 .seen[$r.name // ""] = true | .out += [$r] end)
-        | .out[]
-        | select(.conclusion == "failure" or .conclusion == "startup_failure")
-    ]')
+    #
+    # A "failure" whose only non-success jobs were cancelled before running a
+    # step verified nothing (gptme/gptme 2026-12-03: no macOS runner acquired).
+    # Drop it and look again, so the workflow's previous run decides.
+    local failing_json newest_failing_url newest_jobs
+    while :; do
+        failing_json=$(echo "$run_json" | jq '[
+            reduce (.[] | select(.status == "completed")) as $r
+                ({seen: {}, out: []};
+                 if .seen[$r.name // ""] then . else
+                     .seen[$r.name // ""] = true | .out += [$r] end)
+            | .out[]
+            | select(.conclusion == "failure" or .conclusion == "startup_failure")
+        ]')
+        newest_failing_url=$(echo "$failing_json" | jq -r '.[0] | select(.conclusion == "failure") | .url // ""')
+        [[ "$newest_failing_url" =~ /runs/[0-9]+$ ]] || break
+        newest_jobs=$(gh api "repos/$repo/actions/runs/${newest_failing_url##*/}/jobs?per_page=100" 2>/dev/null) || break
+        _jobs_are_cancelled_only "$newest_jobs" || break
+        if [ "$(echo "$run_json" | jq 'length')" -le 1 ]; then
+            # Nothing else to report: say cancelled rather than passing or red.
+            run_json=$(echo "$run_json" | jq '[.[] | .conclusion = "cancelled"]')
+            failing_json='[]'
+            break
+        fi
+        run_json=$(echo "$run_json" | jq --arg url "$newest_failing_url" '[.[] | select(.url != $url)]')
+    done
     if [ "$(echo "$failing_json" | jq 'length')" -gt 0 ]; then
         run_json="$failing_json"
     fi

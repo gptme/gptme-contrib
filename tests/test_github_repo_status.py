@@ -34,7 +34,13 @@ if argv[:2] == ["api", "user"]:
     raise SystemExit(0)
 
 if len(argv) >= 2 and argv[0] == "api" and argv[1].startswith("repos/"):
-    if argv[1].endswith("/commits"):
+    if "/actions/runs/" in argv[1] and "/jobs" in argv[1]:
+        run_id = argv[1].split("/actions/runs/")[1].split("/")[0]
+        run_jobs = json.loads(os.environ.get("FAKE_GH_RUN_JOBS", "{}"))
+        if run_id not in run_jobs:
+            raise SystemExit(1)
+        emit_json(run_jobs[run_id])
+    elif argv[1].endswith("/commits"):
         print("abc1234")
     else:
         print("master")
@@ -905,3 +911,97 @@ def test_failing_row_detail_without_job_names() -> None:
         "  https://example.test/run/nightly (Tests (Full — Nightly) · workflow_dispatch)"
         in result.stdout
     )
+
+
+def _build_run(run_id: int, conclusion: str, name: str = "Build") -> dict[str, str]:
+    return {
+        "conclusion": conclusion,
+        "status": "completed",
+        "url": f"https://github.com/gptme/gptme/actions/runs/{run_id}",
+        "name": name,
+        "headSha": "abc1234",
+        "event": "push",
+    }
+
+
+def _jobs(*jobs: tuple[str, list[str]], total: int | None = None) -> dict[str, object]:
+    return {
+        "total_count": len(jobs) if total is None else total,
+        "jobs": [
+            {
+                "name": f"job{i}",
+                "conclusion": conclusion,
+                "steps": [{"conclusion": step} for step in steps],
+            }
+            for i, (conclusion, steps) in enumerate(jobs)
+        ],
+    }
+
+
+# gptme/gptme run 47170665857: the macOS job never acquired a hosted runner.
+_NEVER_STARTED = _jobs(("success", ["success"]), ("cancelled", []), ("skipped", []))
+
+
+def _status(runs: list[dict[str, str]], jobs: dict[str, object]) -> str:
+    result = _run_script(
+        extra_env={
+            "FAKE_GH_RUNS": json.dumps(runs),
+            "FAKE_GH_RUN_JOBS": json.dumps(jobs),
+        }
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_cancelled_only_failure_defers_to_previous_run() -> None:
+    newest = _build_run(2, "failure")
+    out = _status([newest, _build_run(1, "success")], {"2": _NEVER_STARTED})
+    assert "gptme-cloud: Passing" in out
+    # A real failure behind it still reports, and is the linked run.
+    out = _status(
+        [newest, _build_run(1, "failure")],
+        {"2": _NEVER_STARTED, "1": _jobs(("failure", ["failure"]))},
+    )
+    assert "gptme-cloud: Failing" in out
+    assert "/actions/runs/1 " in out
+
+
+def test_cancelled_only_failure_does_not_mask_another_red_workflow() -> None:
+    out = _status(
+        [
+            _build_run(3, "failure"),
+            _build_run(2, "failure", name="Tests"),
+            _build_run(1, "success"),
+        ],
+        {"3": _NEVER_STARTED, "2": _jobs(("failure", ["failure"]))},
+    )
+    assert "gptme-cloud: Failing" in out
+    assert "/actions/runs/2 (Tests" in out
+
+
+def test_lone_cancelled_only_failure_reports_cancelled() -> None:
+    out = _status([_build_run(1, "failure")], {"1": _NEVER_STARTED})
+    assert "gptme-cloud: Cancelled" in out
+    assert "Passing" not in out
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        pytest.param({}, id="jobs-api-miss"),
+        pytest.param(
+            {"2": _jobs(("success", []), ("cancelled", ["success"]))}, id="ran-a-step"
+        ),
+        pytest.param(
+            {"2": _jobs(("success", []), ("cancelled", []), ("failure", []))},
+            id="real-failure",
+        ),
+        pytest.param(
+            {"2": _jobs(("success", []), ("cancelled", []), total=101)},
+            id="truncated-page",
+        ),
+    ],
+)
+def test_unproven_cancelled_only_failure_stays_failing(jobs: dict[str, object]) -> None:
+    out = _status([_build_run(2, "failure"), _build_run(1, "success")], jobs)
+    assert "gptme-cloud: Failing" in out
