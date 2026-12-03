@@ -164,3 +164,16 @@ def test_gptme_resume_that_never_starts_falls_back_to_fresh(
     assert ["--gptme-fork-from" in argv for argv in fake.argvs] == [True, False]
     assert "--gptme-fork-from" not in ran.runner_argv
     assert outcome.exit_code == 0
+
+
+def test_unseparated_fork_is_not_accounted(tmp_path, monkeypatch) -> None:
+    """A failed delta write must not leave the full fork (owner history) accounted."""
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pr_resume, "write_line_delta", fail)
+    fake = FakeExecute(tmp_path, starts=True)
+    _, _, ran, outcome = execute(tmp_path, monkeypatch, fake)
+    assert "--gptme-fork-from" in ran.runner_argv
+    assert outcome.trajectory_path == ""

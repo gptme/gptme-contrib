@@ -424,7 +424,12 @@ def resume_gptme(
             )
             outcome.trajectory_path = str(delta)
         except OSError as exc:
-            logger.warning(f"WARN: could not separate resumed conversation: {exc}")
+            # The fork still holds the owner's already-accounted history, so
+            # accounting it would count those records twice. Account nothing.
+            logger.warning(
+                f"WARN: could not separate resumed conversation, not accounting it: {exc}"
+            )
+            outcome.trajectory_path = ""
         return resumed, outcome
     if outcome.counted_failure and not (outcome.rate_limited or outcome.infra_failure):
         logger.warning(
