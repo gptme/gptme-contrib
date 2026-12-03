@@ -374,7 +374,7 @@ def _extract_trajectory_error_line(trajectory_path: Path | None) -> str | None:
                 structured = _structured_error_signals(rec)
                 if structured:
                     detail = "; ".join(structured)
-                    if _ERROR_LINE_RE.search(detail):
+                    if _ERROR_LINE_RE.search(detail) or _PROVIDER_REFUSAL_RE.search(detail):
                         last_structured_match = detail[:500]
 
                 # Prompt/attachment records contain the full injected session

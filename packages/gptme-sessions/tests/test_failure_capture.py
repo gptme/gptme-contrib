@@ -1455,11 +1455,15 @@ def test_assistant_refusal_example_is_not_failure_evidence(tmp_path, assistant, 
 
 
 @pytest.mark.parametrize("message", [_REFUSAL, f"error: {_REFUSAL}"])
-def test_capture_bare_refusal_from_explicit_error_record(tmp_path, message):
+@pytest.mark.parametrize("source", ["system", "result"])
+def test_capture_bare_refusal_from_explicit_error_record(tmp_path, message, source):
     trajectory = tmp_path / "conversation.jsonl"
-    trajectory.write_text(
-        json.dumps({"role": "system", "content": message, "metadata": {"error": True}}) + "\n"
+    record = (
+        {"role": "system", "content": message, "metadata": {"error": True}}
+        if source == "system"
+        else {"type": "result", "is_error": True, "result": message}
     )
+    trajectory.write_text(json.dumps(record) + "\n")
     reason, detail = capture_session_failure(
         exit_code=1,
         duration_seconds=400,
