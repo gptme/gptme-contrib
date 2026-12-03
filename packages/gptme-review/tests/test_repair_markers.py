@@ -50,3 +50,33 @@ def test_optional_baseline_cannot_overflow_escaped_publication(
     parsed = w.marker_state(body)
     assert parsed == {"sha": "abc", "suppressed": [{"fp": "dismissed"}]}
     assert "repair_baseline" in state  # rendering must not mutate caller state
+
+
+def test_critical_escalation_replaces_weaker_thread_instead_of_downgrading(alice_io):
+    import json
+
+    from gptme_review.core import confidence_score, suppression_entry
+
+    w = writer.bind_io(alice_io)
+    finding = {
+        "file": "app.py",
+        "line": 3,
+        "body": "The callee loses the result and corrupts the caller state.",
+        "severity": "P0",
+    }
+    entry = suppression_entry(finding)
+    thread = {
+        "id": "prior-p1",
+        "isResolved": False,
+        "body": (
+            f"{w.inline_finding_marker()}\n"
+            f"<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
+            f"❌ **P1** — {finding['body']}"
+        ),
+    }
+    kept, stale = w.reconcile_inline_threads([finding], [thread])
+    assert kept == {}  # publication must create a P0 thread, not reuse the P1
+    assert stale == ["prior-p1"]
+    w.apply_kept_identities([finding], kept)
+    assert finding["severity"] == "P0"
+    assert confidence_score([finding]) == 1

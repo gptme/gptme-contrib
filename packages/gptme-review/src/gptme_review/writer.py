@@ -2118,7 +2118,9 @@ def reconcile_inline_threads(
     thread as P1, publishing P1 in the marker names a blocking (fp, severity)
     pair that no thread carries and therefore cannot be disposed. The marker
     must retain the kept thread's rendered severity; the historical body stays
-    immutable and a genuinely new defect still gets a new thread.
+    immutable and a genuinely new defect still gets a new thread. A current P0
+    is the exception: replace a weaker machine thread so critical escalation
+    survives both publication identity and scoring.
 
     Threads carrying our marker but no readable entry land in the stale list:
     we cannot prove they still hold, and resolving preserves them verbatim
@@ -2132,6 +2134,11 @@ def reconcile_inline_threads(
         for t in live:
             if t["id"] in claimed or not t["entry"]:
                 continue
+            if (
+                normalize_severity(f.get("severity")) == "P0"
+                and t.get("severity") != "P0"
+            ):
+                continue  # replace the weaker thread; never publish P0 as P1/P2
             if matches_entry(f, t["entry"]):
                 claimed.add(t["id"])
                 kept[i] = {
