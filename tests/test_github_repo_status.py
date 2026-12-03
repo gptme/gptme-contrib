@@ -1006,6 +1006,14 @@ def test_cancelled_only_failure_without_verdict_is_not_hidden_by_another_pass() 
     assert "gptme-cloud: Failing" in out
 
 
+def test_pending_replacement_keeps_timeout_progress_suffix() -> None:
+    out = _status(
+        [_pending("Tests", "abc1234"), _build_run(1, "timed_out", name="Tests")],
+        {},
+    )
+    assert "gptme-cloud: timed_out (run in progress)" in out
+
+
 @pytest.mark.parametrize("timeout_is_newer", [True, False])
 def test_unverified_workflow_does_not_hide_another_workflows_timeout(
     timeout_is_newer: bool,

@@ -354,7 +354,7 @@ check_repo() {
     done
     unverified_json=$(echo "$run_json" | jq '[.[] | select(.unverified)]')
     if [ "$(echo "$failing_json" | jq 'length')" -gt 0 ]; then
-        run_json="$failing_json"
+        run_json=$(echo "$run_json" | jq --argjson failing "$failing_json" '[.[0] | select(.status != "completed")] + $failing')
     elif [ "$(echo "$unverified_json" | jq 'length')" -gt 0 ]; then
         # Keep a newest in-progress run in front so its suffix still shows.
         run_json=$(echo "$run_json" | jq '[.[0] | select(.status != "completed")] + map(select(.unverified))')
