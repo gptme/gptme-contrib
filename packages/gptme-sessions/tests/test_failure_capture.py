@@ -1312,3 +1312,90 @@ def test_real_401_and_403_texts_still_classify_as_auth(error_text: str):
         )
         == FAILURE_REASON_AUTH
     )
+
+
+_REFUSAL = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, "
+    "try rephrasing your request."
+)
+
+
+def _classify(error_text: str, exit_code: int = 1) -> str:
+    return classify_failure_reason(
+        exit_code=exit_code,
+        duration_seconds=400,
+        input_tokens=1000,
+        has_assistant_turn=True,
+        error_text=error_text,
+    )
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        f"Responses stream error: cyber_policy: {_REFUSAL}",
+        f"error: generic\nResponses stream error: cyber_policy: {_REFUSAL}",
+        f"error: codex_error_info:cyber_policy; {_REFUSAL}",
+        f"ERROR: {_REFUSAL}",
+        f"stderr tail\n---\nERROR: {_REFUSAL}",
+    ],
+)
+def test_classify_provider_refusal(error_text):
+    assert _classify(error_text) == "provider_refusal"
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        f'grep: state/x.md:12: "Responses stream error: cyber_policy: {_REFUSAL}"',
+        f"- the worker died on `ERROR: {_REFUSAL}`",
+        "Responses stream error: server_error: cyber_policy docs not found",
+        "error: no test named test_cyber_policy",
+    ],
+)
+def test_mentioning_a_refusal_is_not_one(error_text):
+    assert _classify(error_text) == "nonzero_exit_unclassified"
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "extra", "expected"),
+    [
+        (124, "", "timeout"),
+        (1, "error: insufficient_quota", "quota"),
+        (1, "HTTP/1.1 429 Too Many Requests", "rate_limit"),
+    ],
+)
+def test_capacity_causes_win_over_refusal(exit_code, extra, expected):
+    assert _classify(f"ERROR: {_REFUSAL}\n{extra}", exit_code) == expected
+
+
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        {
+            "role": "system",
+            "content": f"error: generic\nResponses stream error: cyber_policy: {_REFUSAL}",
+            "metadata": {"error": True, "error_class": "generic", "exit_code": 1},
+        },
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "error": {"message": _REFUSAL, "codex_error_info": "cyber_policy"},
+            },
+        },
+    ],
+)
+def test_capture_provider_refusal_from_trajectory(tmp_path, terminal):
+    path = tmp_path / "conversation.jsonl"
+    records = [{"role": "assistant", "content": "working"}, terminal]
+    path.write_text("\n".join(json.dumps(r) for r in records))
+    reason, detail = capture_session_failure(
+        exit_code=1,
+        duration_seconds=400,
+        input_tokens=1000,
+        trajectory_path=path,
+        harness_stderr_path=None,
+    )
+    assert reason == "provider_refusal"
+    assert detail and "cyber_policy" in detail
