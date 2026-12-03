@@ -128,7 +128,7 @@ def _tracked_source_files(directory: Path) -> tuple[list[Path], Path] | None:
             continue
         seen.add(path)
         files.append(path)
-    return files, repo_root
+    return sorted(files), repo_root
 
 
 def _source_digest(directory: Path) -> tuple[str | None, int]:

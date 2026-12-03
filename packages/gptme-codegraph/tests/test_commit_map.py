@@ -620,3 +620,18 @@ def test_fingerprint_covers_every_builder_extension(tmp_path):
     after, count_after = commit_map._stat_fingerprint(tmp_path)
     assert count_after == 1
     assert after != before
+
+
+def test_source_hashes_do_not_change_when_untracked_file_is_staged(tmp_path):
+    _git_run(tmp_path, "init", "-q")
+    (tmp_path / "a.py").write_text("def a():\n    pass\n")
+    _git_run(tmp_path, "add", "a.py")
+    (tmp_path / "b.py").write_text("def b():\n    pass\n")
+    digest_before = commit_map._source_digest(tmp_path)
+    stat_before = commit_map._stat_fingerprint(tmp_path)
+    assert digest_before[1] == stat_before[1] == 2
+
+    _git_run(tmp_path, "add", "b.py")
+
+    assert commit_map._source_digest(tmp_path) == digest_before
+    assert commit_map._stat_fingerprint(tmp_path) == stat_before
