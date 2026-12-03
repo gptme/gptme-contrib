@@ -402,6 +402,9 @@ def resume_gptme(
     )
     outcome = execute(resumed)
     fork = Path(outcome.trajectory_path) if outcome.trajectory_path else None
+    # Never account inherited history, even if the fork never grew or cannot
+    # be read. Only a successfully separated delta is safe to account.
+    outcome.trajectory_path = ""
     try:
         started = fork is not None and count_lines(fork) > inherited
     except OSError:
@@ -424,7 +427,11 @@ def resume_gptme(
             )
             outcome.trajectory_path = str(delta)
         except OSError as exc:
-            logger.warning(f"WARN: could not separate resumed conversation: {exc}")
+            # The fork still holds the owner's already-accounted history, so
+            # accounting it would count those records twice. Account nothing.
+            logger.warning(
+                f"WARN: could not separate resumed conversation, not accounting it: {exc}"
+            )
         return resumed, outcome
     if outcome.counted_failure and not (outcome.rate_limited or outcome.infra_failure):
         logger.warning(
