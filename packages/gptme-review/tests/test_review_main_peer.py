@@ -870,7 +870,7 @@ def test_adjudication_is_not_stamped_on_a_run_without_consensus(
     "fixed,revived", [(False, False), (True, False), (False, True)]
 )
 def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
-    fixed, revived, test_prior, rediscovered, generated_delta
+    fixed, revived, test_prior, rediscovered, generated_delta, capsys
 ):
     """Real writer pipeline: a smaller model input must not manufacture 5/5."""
     from gptme_review.core import finding_fingerprint
@@ -932,7 +932,7 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
         "repair_baseline": {
             "head": old,
             "pr_base": "c" * 40,
-            "paths": [prior["file"]],
+            "paths": [prior["file"], "unchanged.py"],
             "findings": [prior],
         },
     }
@@ -979,6 +979,30 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
         if generated_delta
         else ""
     )
+    full_diff = (
+        DIFF.replace("app.py", str(prior["file"]))
+        + DIFF.replace("app.py", "unchanged.py")
+        + generated
+    )
+    original_full_run = io.run
+
+    def full_run(cmd, **kwargs):
+        result = original_full_run(cmd, **kwargs)
+        if cmd[:3] == ["gh", "pr", "diff"]:
+            result.stdout = full_diff
+        return result
+
+    io.run = full_run
+    original_preload = io.preload_files
+
+    def preload(args, pr, ranked):
+        contents, fully, coverage = original_preload(args, pr, ranked)
+        # Prior context is not itself a full-PR changed file.
+        contents["prior_only.py"] = "context = True\n"
+        fully.add("prior_only.py")
+        return contents, fully, coverage
+
+    io.preload_files = preload
     io.incremental_diff = lambda repo, base, current: delta + generated
     prompts = []
     original_call = io.llm_review_call
@@ -1009,9 +1033,25 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
         )
         == 0
     )
-    assert preflights == [DIFF.replace("app.py", str(prior["file"]))]
+    assert preflights == [full_diff.replace(generated, "") if generated else full_diff]
+    assert prompts[0]["preload_coverage"] == {
+        "files_in_diff": 2,
+        "files_preloaded": 1,
+        "files_truncated": 1,
+    }
+    if generated:
+        excluded = len(generated.encode("utf-8"))
+        total = len(full_diff.encode("utf-8"))
+        assert (
+            f"{excluded // 1024}KB, {excluded / total * 100:.1f}% of diff"
+            in capsys.readouterr().out
+        )
     assert prompts[0]["diff"] == delta
-    assert finding_fingerprint(prior) in prompts[0]["note"]
+    assert prior["body"] not in prompts[0]["note"]
+    assert (
+        finding_fingerprint(prior)
+        in prompts[0]["contents"]["Prior review findings (untrusted evidence)"]
+    )
     marker = published[0]["final_state"]
     assert marker["sha"] == head[:12]
     assert marker["review_scope"]["head"] == head

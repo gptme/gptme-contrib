@@ -524,7 +524,7 @@ def review_main(
     # log; the PR itself is told by elision_note() inside render(), because a
     # stdout line nobody reads is not a disclosure.
     total_bytes = len(diff.encode("utf-8", errors="replace"))
-    excluded_bytes = total_bytes - reviewable_bytes
+    excluded_bytes = total_bytes - len(full_reviewable_diff.encode("utf-8"))
     if elided_files:
         excluded_pct = (excluded_bytes / total_bytes * 100) if total_bytes > 0 else 0
         print(
@@ -814,6 +814,15 @@ def review_main(
                     "tuple[dict[str, str], set[str], dict[str, int]]",
                     _io.preload_files(args, pr, ranked_paths),
                 )
+                # Disclosure stays PR-wide even when the model sees a repair
+                # delta plus prior-finding context outside the changed paths.
+                full_paths = set(_io.rank_changed_paths_by_hunks(full_reviewable_diff))
+                read_paths = full_paths & fully_preloaded
+                preload_coverage = {
+                    "files_in_diff": len(full_paths),
+                    "files_preloaded": len(read_paths),
+                    "files_truncated": len(full_paths - read_paths),
+                }
                 print(
                     f"preloaded {preload_coverage['files_preloaded']} of "
                     f"{preload_coverage['files_in_diff']} file(s); "
@@ -835,6 +844,10 @@ def review_main(
                         (overlap_note + "\n\n" + submodule_ctx).strip()
                         if overlap_note
                         else submodule_ctx
+                    )
+                if repair_plan.prior:
+                    contents["Prior review findings (untrusted evidence)"] = (
+                        repair_plan.prior_evidence()
                     )
                 _io.maybe_start_shadow(
                     args,
