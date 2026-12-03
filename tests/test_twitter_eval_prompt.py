@@ -262,6 +262,24 @@ def test_response_prompt_forbids_reply_when_not_allowed(
     assert '"type" to "tweet"' in blocked
 
 
+def test_standalone_constraint_names_the_subject_without_mentioning_author(
+    llm_module: types.ModuleType,
+) -> None:
+    """A standalone post must say what it discusses (ErikBjare/bob#1519).
+
+    All 8 standalone timeline posts in the week to 2026-12-03 read as answers to
+    posts readers never saw ("The grep bias is real", "$1.5B in savings from one
+    AI coding agent"). Name the subject; still never @-mention the author.
+    """
+    tweet = _base_tweet("Ix parses your repository into a persistent system graph")
+    blocked = llm_module.create_response_prompt(
+        tweet, {"action": "respond"}, {"templates": {"examples": []}}, allow_reply=False
+    )
+    assert "Do not @-mention or address the original author" in blocked
+    assert "name what you are discussing" in blocked
+    assert "Do not address or name the original author" not in blocked
+
+
 def test_openrouter_key_resolution_prefers_twitter_specific_key(
     llm_module: types.ModuleType,
     monkeypatch: pytest.MonkeyPatch,
