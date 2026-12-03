@@ -13,7 +13,9 @@ A quick scan re-lists a directory only if its
 mtime changed (new entries). A full sweep (every ``full_scan_interval``) walks everything, re-checks idle
 files so a resumed session is picked up, and recomputes which directories are
 warm. Only files active within ``active_window`` are kept open for polling;
-idle ones are kept as a compact (offset, inode) record.
+idle ones are kept as a compact (offset, inode) record. An idle file with a tool
+call still open also keeps its extractor, for up to ``warm_horizon``, so the
+result of a long silent call is still paired with it.
 
 Files that appear after startup are read from the start. The follower drops
 events older than the discovery window to avoid replaying moved or copied
@@ -152,6 +154,9 @@ class Follower:
         self.clock = clock
         self._files: dict[Path, _File] = {}  # followed (recently active)
         self._cold: dict[Path, tuple[int, int]] = {}  # idle: (offset, inode)
+        # (mtime, extractor) of idle files with open tool calls: the result of a
+        # long call can arrive after the file went idle.
+        self._cold_extractors: dict[Path, tuple[float, Extractor]] = {}
         self._children: dict[Path, set[str]] = {}  # directory listings
         self._warm: set[Path] = set()  # directories quick scans descend into
         self._listed_mtime: dict[Path, float] = {}  # directory mtime at last listing
@@ -225,6 +230,12 @@ class Follower:
         if full:
             for gone in [p for p in self._cold if p not in seen]:
                 del self._cold[gone]
+            # A session killed mid-call never gets its result; don't keep it forever.
+            self._cold_extractors = {
+                p: (mtime, ex)
+                for p, (mtime, ex) in self._cold_extractors.items()
+                if p in self._cold and now - mtime <= self.warm_horizon
+            }
 
     def _consider(self, harness: str, path: Path, full: bool, first: bool, now: float) -> None:
         if path in self._files or (path in self._cold and not full):
@@ -238,6 +249,7 @@ class Follower:
             if st.st_ino == inode and st.st_size == offset:
                 return
             del self._cold[path]
+            _, extractor = self._cold_extractors.pop(path, (0.0, None))
             appended = st.st_ino == inode and st.st_size > offset
             self._files[path] = _File(
                 harness,
@@ -246,6 +258,7 @@ class Follower:
                 inode=st.st_ino,
                 mtime=st.st_mtime,
                 not_before="" if appended else _iso(now - self.discovery_slack),
+                extractor=extractor if appended else None,  # a rewrite is re-read whole
             )
             return
         if first:
@@ -354,6 +367,8 @@ class Follower:
             if f.path in self._files and now - f.mtime > self.active_window:
                 del self._files[f.path]
                 self._cold[f.path] = (f.offset - len(f.buf), f.inode)
+                if f.extractor is not None and f.extractor.has_open_calls:
+                    self._cold_extractors[f.path] = (f.mtime, f.extractor)
         for e in events:
             self._session_harness[e.session] = e.harness
         if self.git is not None:

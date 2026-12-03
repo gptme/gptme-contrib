@@ -8,7 +8,7 @@ from pathlib import Path
 
 from gptme_agent_events import Follower
 from gptme_agent_events.event import normalize_ts
-from gptme_agent_events.follow import claude_code_source, gptme_source
+from gptme_agent_events.follow import _iso, claude_code_source, gptme_source
 
 
 class Clock:
@@ -262,3 +262,107 @@ def test_idle_files_are_retired_and_vanished_ones_forgotten(tmp_path):
     clock.t += 61
     f.poll()
     assert t not in f._cold
+
+
+PR_URL = "https://github.com/o/r/pull/7"
+
+
+def cc_call(call_id: str, command: str, ts: float) -> str:
+    rec = json.loads(cc_line(call_id, name="Bash", ts=_iso(ts)))
+    rec["message"]["content"][0]["input"] = {"command": command}
+    return json.dumps(rec) + "\n"
+
+
+def cc_result(call_id: str, text: str, ts: float) -> str:
+    block = {"type": "tool_result", "tool_use_id": call_id, "content": text}
+    rec = {
+        "type": "user",
+        "sessionId": "sess-1",
+        "timestamp": _iso(ts),
+        "message": {"content": [block]},
+    }
+    return json.dumps(rec) + "\n"
+
+
+def retired_with_open_call(tmp_path, clock):
+    """A followed session that goes idle while `gh pr create` is still running."""
+    t = tmp_path / "projects" / "p" / "sess-1.jsonl"
+    t.parent.mkdir(parents=True)
+    t.write_text("")
+    touch(t, clock)
+    f = make(tmp_path, clock)
+    f.poll()
+    with t.open("a") as fh:
+        fh.write(cc_call("c1", "make test && gh pr create --fill", clock.t))
+    touch(t, clock)
+    assert [e.kind for e in f.poll()] == ["tool"]
+    clock.t += f.active_window + 1
+    assert f.poll() == []
+    assert t not in f._files
+    return f, t
+
+
+def poll_after_result(f, t, clock, text=None):
+    with t.open("a") as fh:
+        fh.write(text or cc_result("c1", PR_URL, clock.t))
+    touch(t, clock)
+    events = []
+    for _ in range(3):
+        clock.t += 61
+        events += f.poll()
+    return [e.kind for e in events]
+
+
+def test_result_of_call_longer_than_active_window_is_paired(tmp_path):
+    clock = Clock()
+    f, t = retired_with_open_call(tmp_path, clock)
+    assert poll_after_result(f, t, clock) == ["pr_open"]
+    assert f._cold_extractors == {}
+
+
+def test_open_call_survives_a_second_retirement(tmp_path):
+    clock = Clock()
+    f, t = retired_with_open_call(tmp_path, clock)
+    other = cc_call("c2", "ls", clock.t) + cc_result("c2", "x", clock.t)
+    assert poll_after_result(f, t, clock, other) == ["tool"]
+    clock.t += f.active_window + 1
+    assert f.poll() == []
+    assert poll_after_result(f, t, clock) == ["pr_open"]
+
+
+def test_replaced_idle_file_does_not_reuse_the_old_extractor(tmp_path):
+    clock = Clock()
+    f, t = retired_with_open_call(tmp_path, clock)
+    tmp = t.with_suffix(".tmp")
+    tmp.write_text(cc_result("c1", PR_URL, clock.t))
+    tmp.replace(t)
+    touch(t, clock)
+    clock.t += 61
+    assert f.poll() == []  # the rewritten log no longer holds the call
+
+
+def test_open_call_is_forgotten_after_the_warm_horizon(tmp_path):
+    clock = Clock()
+    f, t = retired_with_open_call(tmp_path, clock)
+    assert t in f._cold_extractors
+    clock.t += f.warm_horizon
+    f.poll()
+    assert t not in f._cold_extractors
+
+
+def test_deleted_idle_file_drops_its_extractor(tmp_path):
+    clock = Clock()
+    f, t = retired_with_open_call(tmp_path, clock)
+    t.unlink()
+    clock.t += 61
+    f.poll()
+    assert f._cold_extractors == {}
+
+
+def test_idle_file_without_open_calls_keeps_no_extractor(tmp_path):
+    clock = Clock()
+    f, t = retired_with_open_call(tmp_path, clock)
+    assert poll_after_result(f, t, clock) == ["pr_open"]
+    clock.t += f.active_window + 1
+    f.poll()
+    assert t in f._cold and f._cold_extractors == {}
