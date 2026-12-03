@@ -88,6 +88,14 @@ if argv[:2] == ["run", "list"]:
         )
     raise SystemExit(0)
 
+if argv[:2] == ["run", "view"]:
+    # Emulates `--jq` joining the failed job names.
+    jobs = json.loads(os.environ.get("FAKE_GH_JOBS", "[]"))
+    print(", ".join(
+        j["name"] for j in jobs if j.get("conclusion") in ("failure", "timed_out")
+    ))
+    raise SystemExit(0)
+
 if argv[:2] == ["workflow", "list"]:
     emit_json(json.loads(os.environ.get("FAKE_GH_DISABLED_WORKFLOWS", "[]")))
     raise SystemExit(0)
@@ -839,3 +847,61 @@ def test_filtered_empty_window_still_queries_push_ci(window: str) -> None:
     assert "No runs" not in result.stdout
     assert "stale" not in result.stdout
     assert result.stderr == ""
+
+
+def test_failing_row_names_workflow_event_and_failed_jobs() -> None:
+    """A red cron-only probe must not read like red code CI: name what failed."""
+    runs = [
+        {
+            "conclusion": "failure",
+            "status": "completed",
+            "url": "https://github.com/gptme/gptme-cloud/actions/runs/47053523040",
+            "name": "Conformance Check",
+            "headSha": "oldsha00",
+            "event": "schedule",
+        },
+        {
+            "conclusion": "success",
+            "status": "completed",
+            "url": "https://github.com/gptme/gptme-cloud/actions/runs/1",
+            "name": "Test",
+            "headSha": "abc1234",
+            "event": "push",
+        },
+    ]
+    jobs = [
+        {"name": "conformance (staging)", "conclusion": "success"},
+        {"name": "conformance (production)", "conclusion": "failure"},
+    ]
+    result = _run_script(
+        extra_env={"FAKE_GH_RUNS": json.dumps(runs), "FAKE_GH_JOBS": json.dumps(jobs)}
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    i = next(n for n, line in enumerate(lines) if "gptme-cloud: Failing" in line)
+    # The status line format is unchanged; detail rides on the "  http" line.
+    assert lines[i].endswith("gptme-cloud: Failing")
+    assert lines[i + 1] == (
+        "  https://github.com/gptme/gptme-cloud/actions/runs/47053523040"
+        " (Conformance Check · schedule · failed: conformance (production))"
+    )
+
+
+def test_failing_row_detail_without_job_names() -> None:
+    """Without failed job names the workflow and event still show."""
+    runs = [
+        {
+            "conclusion": "failure",
+            "status": "completed",
+            "url": "https://example.test/run/nightly",
+            "name": "Tests (Full — Nightly)",
+            "headSha": "abc1234",
+            "event": "workflow_dispatch",
+        }
+    ]
+    result = _run_script(extra_env={"FAKE_GH_RUNS": json.dumps(runs)})
+    assert result.returncode == 0, result.stderr
+    assert (
+        "  https://example.test/run/nightly (Tests (Full — Nightly) · workflow_dispatch)"
+        in result.stdout
+    )

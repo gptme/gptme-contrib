@@ -379,11 +379,21 @@ check_repo() {
             ;;
         "failure")
             echo -e "${RED}✗${NC} $label: Failing${suffix}${stale_suffix}"
-            # Show URL for the failing run
-            local workflow_url
+            # Show URL for the failing run, then which workflow/trigger/jobs
+            # failed: a red cron-only monitor (e.g. a production conformance
+            # probe) otherwise reads like red code CI. Keep the line starting
+            # with "  http" — consumers key on that prefix.
+            local workflow_url run_name failed_jobs detail
             workflow_url=$(echo "$run_json" | jq -r ".[$idx].url // \"\"")
             if [ -n "$workflow_url" ]; then
-                echo "  $workflow_url"
+                run_name=$(echo "$run_json" | jq -r ".[$idx].name // \"\"")
+                detail="${run_name:-unnamed workflow}"
+                [ -n "$run_event" ] && detail="$detail · $run_event"
+                failed_jobs=$(gh run view "${workflow_url##*/}" --repo "$repo" --json jobs \
+                    --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")' \
+                    2>/dev/null | tr -d '\000-\037\177' | cut -c1-160) || failed_jobs=""
+                [ -n "$failed_jobs" ] && detail="$detail · failed: $failed_jobs"
+                printf '  %s (%s)\n' "$workflow_url" "$detail"
             fi
             ;;
         "cancelled")
