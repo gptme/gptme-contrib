@@ -114,10 +114,39 @@ def test_a_rejoin_takes_over_from_a_connection_that_still_looks_alive() -> None:
         second = _Socket()
         call.attach(second)
         await asyncio.wait_for(sending, 1)  # not held up by the old one
-        first.drop(1000)  # what the old connection says no longer counts
         second.incoming.put_nowait({"type": "websocket.receive", "text": "hi"})
         assert (await receiving)["text"] == "hi"
         assert first.close_codes == [1000] and not call.ended
+
+    _run(_case)
+
+
+@pytest.mark.parametrize("code", [1000, 1006])
+def test_a_disconnect_completed_during_takeover_cannot_end_or_detach_the_new_link(
+    code: int,
+) -> None:
+    async def _case(call, first, registry) -> None:
+        token = call.issue_token()
+        second = _Socket()
+        second.incoming.put_nowait({"type": "websocket.receive", "text": "hi"})
+        consumed = []
+
+        async def _disconnect_during_takeover() -> dict:
+            # Both receive completion and link release are ready before
+            # _receive_from wakes up: it must return the old disconnect.
+            message = await first.incoming.get()
+            assert call.attach(second) is not None
+            consumed.append(message)
+            return message
+
+        first.receive = _disconnect_during_takeover
+        first.drop(code)
+        assert (await asyncio.wait_for(call.receive(), 1))["text"] == "hi"
+        assert consumed == [{"type": "websocket.disconnect", "code": code}]
+        assert not call.ended and registry[token] is call
+        await call.send_text("still connected")
+        assert second.sent == ["still connected"]
+        call.end()
 
     _run(_case)
 
