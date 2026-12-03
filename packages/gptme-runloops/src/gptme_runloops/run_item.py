@@ -114,6 +114,7 @@ from gptme_runloops.pr_resume import (
     Routing,
     log_route,
     policy_from,
+    resume_gptme,
     route_item,
     transcript_uuids,
     with_prompt,
@@ -3746,6 +3747,13 @@ def _execute_routed(
     owner = routing.decision.owner if routing.decision else None
     if routing.action != ACTION_RESUME or owner is None or not owner.resume_id:
         return plan, execute_plan(plan, item, config, hooks, **kwargs)
+    if owner.harness == "gptme":
+        return resume_gptme(
+            owner,
+            plan,
+            config.resolved_pr_owner_state_dir,
+            lambda p: execute_plan(p, item, config, hooks, **kwargs),
+        )
     fork = Path(plan.trajectory_path)
     source = fork.parent / f"{owner.resume_id}.jsonl"
     runner_env = kwargs.get("runner_base_env")

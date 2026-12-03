@@ -11,7 +11,9 @@ acts, for items whose event types are all listed in ``pr_owner_event_types``:
 * **resume** - an idle owner is resumed as a fork
   (``claude --resume <owner> --fork-session``). The fork gets this run's session
   id, so the commits it pushes name it as the next owner and the original
-  transcript is never appended to.
+  transcript is never appended to. A ``gptme`` owner is forked the same way:
+  the runner copies its conversation into this run's logs home
+  (``--gptme-fork-from``) and continues the copy.
 * **queue** - while one resume of an owner is in flight, further events for
   that owner are deferred to the next dispatcher cycle instead of starting a
   second session.
@@ -36,6 +38,7 @@ from gptme_runloops.pr_owner import (
     ROUTE_FRESH,
     ROUTE_MESSAGE,
     ROUTE_RESUME,
+    Owner,
     ResumePolicy,
     RouteDecision,
 )
@@ -50,6 +53,8 @@ ACTION_DELIVERED = "delivered"
 ACTION_DEFER = "defer"
 # The only backend with both a verified headless resume and a delivery hook.
 BACKEND = "claude-code"
+# Backends whose owners the routed path can fork and resume.
+RESUMABLE_BACKENDS = frozenset({BACKEND, "gptme"})
 
 RESUME_PREAMBLE = """\
 You are resuming the session that last pushed to {ref}: a new event arrived on
@@ -253,9 +258,13 @@ def _act(
             return Routing(ACTION_DELIVERED, "owner-took-message", decision)
         return fresh("owner-did-not-take-message")
     assert decision.route == ROUTE_RESUME
-    if backend != BACKEND or owner.harness != BACKEND:
+    if backend != owner.harness or backend not in RESUMABLE_BACKENDS:
         return fresh("resume-unsupported-for-backend")
-    if (
+    if backend == "gptme":
+        source = gptme_conversation(owner)
+        if source is None or not source.is_file():
+            return fresh("owner-transcript-not-resumable-here")
+    elif (
         transcript_dir is None
         or not (transcript_dir / f"{owner.resume_id}.jsonl").is_file()
     ):
@@ -266,19 +275,56 @@ def _act(
     return Routing(ACTION_RESUME, decision.reason, decision, lock)
 
 
-def resume_argv(runner_argv: list[str], resume_id: str, ref: str) -> list[str]:
+def resume_argv(
+    runner_argv: list[str],
+    resume_id: str,
+    ref: str,
+    *,
+    gptme_source: Path | None = None,
+) -> list[str]:
     """Turn a fresh runner argv (prompt last) into a forked resume.
 
-    Needs a runner that forwards ``--claude-args`` to ``claude`` next to its
-    own ``--session-id`` (``run.sh`` does).
+    Claude Code needs a runner that forwards ``--claude-args`` to ``claude``
+    next to its own ``--session-id``; gptme (``gptme_source`` set, the owner's
+    conversation directory) needs one that copies that directory into its logs
+    home under the run's conversation name (``--gptme-fork-from``). ``run.sh``
+    does both.
     """
     *head, prompt = runner_argv
-    return [
-        *head,
-        "--claude-args",
-        f"--resume {resume_id} --fork-session",
-        RESUME_PREAMBLE.format(ref=ref) + prompt,
-    ]
+    if gptme_source is not None:
+        fork_args = ["--gptme-fork-from", str(gptme_source)]
+    else:
+        fork_args = ["--claude-args", f"--resume {resume_id} --fork-session"]
+    return [*head, *fork_args, RESUME_PREAMBLE.format(ref=ref) + prompt]
+
+
+def gptme_conversation(owner: Owner) -> Path | None:
+    """The owner's gptme ``conversation.jsonl``, or ``None`` without a handle."""
+    if not owner.logs_home or not owner.resume_id:
+        return None
+    return Path(owner.logs_home) / owner.resume_id / "conversation.jsonl"
+
+
+def count_lines(path: Path) -> int:
+    with path.open("rb") as fh:
+        return sum(1 for _ in fh)
+
+
+def write_line_delta(fork: Path, inherited: int, dest: Path) -> Path:
+    """Copy a forked gptme conversation without its first ``inherited`` lines.
+
+    gptme messages carry no id, but a fork only appends to the copied log, so
+    the owner's history is exactly the leading lines. Same reason as
+    :func:`write_delta`: accounting must not bill the owner's turns again.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+    with fork.open("rb") as src, tmp.open("wb") as out:
+        for index, line in enumerate(src):
+            if index >= inherited:
+                out.write(line)
+    tmp.replace(dest)
+    return dest
 
 
 def transcript_uuids(path: Path) -> frozenset[str]:
@@ -318,7 +364,71 @@ def write_delta(fork: Path, inherited: frozenset[str], dest: Path) -> Path:
     return dest
 
 
-def with_prompt(plan: Any, resume_id: str, ref: str) -> Any:
+def with_prompt(
+    plan: Any, resume_id: str, ref: str, *, gptme_source: Path | None = None
+) -> Any:
     """Copy of an ``ItemPlan`` whose runner resumes ``resume_id``."""
-    argv = resume_argv(plan.runner_argv, resume_id, ref)
+    argv = resume_argv(plan.runner_argv, resume_id, ref, gptme_source=gptme_source)
     return replace(plan, runner_argv=argv, prompt=argv[-1])
+
+
+def resume_gptme(
+    owner: Owner,
+    plan: Any,
+    state_dir: Path,
+    execute: Callable[[Any], Any],
+) -> tuple[Any, Any]:
+    """Resume a gptme owner by forking its conversation (``--gptme-fork-from``).
+
+    ``execute`` runs a plan and returns its outcome. The fork's path is only
+    known after the run (the runner names it), so "started" means the run
+    reported a conversation longer than the one it copied; the inherited lines
+    are dropped from the accounted trajectory. A resume that never started
+    falls back to the fresh plan in the same dispatch.
+    """
+    source = gptme_conversation(owner)
+    try:
+        if source is None:
+            raise OSError("owner has no gptme logs home")
+        inherited = count_lines(source)
+    except OSError as exc:
+        logger.warning(f"WARN: owner conversation unreadable ({exc}); starting fresh")
+        return plan, execute(plan)
+    resumed = with_prompt(
+        plan,
+        owner.resume_id or "",
+        f"{plan.repo}#{plan.number}",
+        gptme_source=source.parent,
+    )
+    outcome = execute(resumed)
+    fork = Path(outcome.trajectory_path) if outcome.trajectory_path else None
+    try:
+        started = fork is not None and count_lines(fork) > inherited
+    except OSError:
+        started = False
+    log_route(
+        state_dir,
+        {
+            "phase": "resume-result",
+            "session_id": plan.session_id,
+            "owner_session_id": owner.session_id,
+            "started": started,
+            "exit_code": outcome.exit_code,
+            "duration_seconds": outcome.duration_seconds,
+        },
+    )
+    if started and fork is not None:
+        try:
+            delta = write_line_delta(
+                fork, inherited, state_dir / "trajectories" / f"{plan.session_id}.jsonl"
+            )
+            outcome.trajectory_path = str(delta)
+        except OSError as exc:
+            logger.warning(f"WARN: could not separate resumed conversation: {exc}")
+        return resumed, outcome
+    if outcome.counted_failure and not (outcome.rate_limited or outcome.infra_failure):
+        logger.warning(
+            "WARN: resume did not start a session; falling back to a fresh one"
+        )
+        return plan, execute(plan)
+    return resumed, outcome
