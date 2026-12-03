@@ -265,8 +265,21 @@ class Follower:
             if now - st.st_mtime > self.active_window:
                 self._cold[path] = (st.st_size, st.st_ino)
                 return
-            offset = 0 if self.from_start else st.st_size
-            self._files[path] = _File(harness, path, offset, st.st_ino, st.st_mtime)
+            if self.from_start:
+                self._files[path] = _File(harness, path, 0, st.st_ino, st.st_mtime)
+                return
+            # Tailed from the end: nothing is reported yet, so a rewrite before
+            # the first new event would replay everything. The bytes skipped
+            # here existed by the file's mtime, so treat that as the last event
+            # already reported.
+            self._files[path] = _File(
+                harness,
+                path,
+                st.st_size,
+                st.st_ino,
+                st.st_mtime,
+                last_ts=_iso(st.st_mtime),
+            )
             return
         # Appeared after startup: a new session, or history moved into place.
         # Quick scans prune cold dirs, so a first sighting on a full sweep

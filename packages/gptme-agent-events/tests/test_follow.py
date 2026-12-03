@@ -140,6 +140,32 @@ def test_rewritten_file_reports_only_newer_events(tmp_path):
     assert [e.ts for e in f.poll()] == [normalize_ts("2026-11-12T11:00:02")]
 
 
+def test_rewrite_before_first_event_does_not_replay_tailed_history(tmp_path):
+    """#2742: a file tailed from its end has reported nothing, so a rewrite
+    before its first new event used to replay the whole history."""
+    clock = Clock()
+    root = tmp_path / "logs"
+    convo = root / "2026-11-12-convo"
+    convo.mkdir(parents=True)
+    log = convo / "conversation.jsonl"
+
+    def msg(text: str, ts: str) -> str:
+        return json.dumps({"role": "assistant", "content": text, "timestamp": ts}) + "\n"
+
+    history = msg("old one", _iso(clock.t - 600)) + msg("old two", _iso(clock.t - 300))
+    log.write_text(history)
+    touch(log, clock)
+    f = Follower([gptme_source(root)], rescan_interval=0, clock=clock)
+    assert f.poll() == []  # history is not replayed at startup
+    clock.t += 60
+    new_ts = _iso(clock.t - 30)  # written after the follower started
+    tmp = convo / "tmp"
+    tmp.write_text(history + msg("new", new_ts))
+    tmp.replace(log)
+    touch(log, clock)
+    assert [e.ts for e in f.poll()] == [normalize_ts(new_ts)]
+
+
 def test_idle_files_skipped_until_active_again(tmp_path):
     clock = Clock()
     proj = tmp_path / "projects" / "p"
