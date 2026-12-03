@@ -79,6 +79,7 @@ from .planned_calls import (
     unasked_skip_question,
 )
 from .playback import TwilioPlayback
+from .resumable import ResumableSocket
 from .sounds import (
     CANCEL_CUE_MULAW,
     DISPATCH_CUE_MULAW,
@@ -938,6 +939,8 @@ class VoiceServer:
         self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
         # Where each reply's provider usage is reported for billing.
         self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
+        # Resume token -> the gateway call it rejoins (see resumable.py).
+        self.gateway_resumes: dict[str, ResumableSocket] = {}
         self.state_dir = Path(
             _get_config_env("GPTME_VOICE_STATE_DIR") or _DEFAULT_STATE_DIR
         )

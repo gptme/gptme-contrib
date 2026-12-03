@@ -31,6 +31,7 @@ from starlette.websockets import WebSocketDisconnect
 from . import gateway as _gw
 from . import server as _srv
 from .conversation_link import ConversationLookup
+from .resumable import ResumableSocket, _close_quietly
 
 if TYPE_CHECKING:
     from .conversation_link import LiveTranscriptSink
@@ -135,11 +136,17 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
 
     In gateway mode (``GPTME_VOICE_GATEWAY_REDEEM_URL``) the call is bound by
     a single-use ``?ticket=`` instead, redeemed for the instance's URL, token
-    and conversation; see :mod:`gptme_voice.realtime.gateway`.
+    and conversation; see :mod:`gptme_voice.realtime.gateway`. A browser that
+    lost its connection rejoins with ``?resume=`` instead; see
+    :mod:`gptme_voice.realtime.resumable`.
     """
     headers = getattr(websocket, "headers", None) or {}
     gateway: _gw.GatewayCall | None = None
     if server.gateway_redeem_url:
+        query_params = getattr(websocket, "query_params", {}) or {}
+        if resume_token := str(query_params.get("resume") or ""):
+            await _rejoin(server, websocket, resume_token)
+            return
         gateway = await _redeem_or_close(server, websocket)
         if gateway is None:
             return
@@ -157,11 +164,16 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
 
     await websocket.accept()
     started_at = time.time()
+    resumable: ResumableSocket | None = None
+    if gateway is not None and query_params.get("resumable") == "1":
+        # Grants nothing: it only says the browser can rejoin, and that it
+        # hangs up with an explicit close code.
+        websocket = resumable = ResumableSocket(websocket, server.gateway_resumes)
 
     server_url, server_key = server.gptme_server_url, server.gptme_server_key
     if gateway is not None:
-        # Everything about a gateway call comes from the redeemed ticket; the
-        # query string is the browser's and is ignored. The caller id only
+        # Everything a gateway call is bound to comes from the redeemed ticket;
+        # nothing in the browser's query string can change that. The caller id only
         # labels logs: no local state is keyed by it (see below).
         server_url, server_key = gateway.server_url, gateway.token
         conversation_id: str | None = gateway.conversation_id
@@ -381,15 +393,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             heartbeat_task = asyncio.create_task(
                 _gw.heartbeat(gateway, lambda: _close_revoked(websocket))
             )
-        await websocket.send_text(
-            json.dumps(
-                {
-                    "type": "ready",
-                    "input_sample_rate": _srv.AudioConverter.BROWSER_RATE,
-                    "output_sample_rate": _srv.AudioConverter.OPENAI_RATE,
-                }
-            )
-        )
+        await websocket.send_text(json.dumps(_ready_message(resumable)))
 
         while True:
             message = await websocket.receive()
@@ -447,6 +451,8 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     except Exception as e:
         _srv.logger.exception("Error handling browser connection: %s", e)
     finally:
+        if resumable is not None:
+            resumable.end()  # before teardown: no rejoining a call being closed
         if heartbeat_task is not None:
             heartbeat_task.cancel()
             await asyncio.gather(heartbeat_task, return_exceptions=True)
@@ -504,6 +510,42 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             tool_bridge=tool_bridge,
             started_at=started_at,
         )
+
+
+def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        "type": "ready",
+        "input_sample_rate": _srv.AudioConverter.BROWSER_RATE,
+        "output_sample_rate": _srv.AudioConverter.OPENAI_RATE,
+    }
+    if resumable is not None:
+        message["resume_token"] = resumable.issue_token()
+        message["resume_grace_seconds"] = resumable.grace_seconds
+    return message
+
+
+async def _rejoin(server: VoiceServer, websocket, token: str) -> None:
+    """Put *websocket* under the call *token* was issued for, until it ends."""
+    # Taking the token out first is what makes it single-use.
+    call = server.gateway_resumes.pop(token, None)
+    # Accept even to refuse: a browser cannot tell a refused handshake from a
+    # network failure, and would keep retrying.
+    await websocket.accept()
+    if call is None or call.ended:
+        await _close_quietly(websocket, 1008)
+        return
+    # Before attaching, so the browser hears this ahead of any call audio.
+    try:
+        await websocket.send_text(json.dumps({**_ready_message(call), "resumed": True}))
+    except (RuntimeError, WebSocketDisconnect):
+        return  # lost again before it could take over
+    link = call.attach(websocket)
+    if link is None:  # the call ended while we were accepting
+        await _close_quietly(websocket, 1008)
+        return
+    _srv.logger.info("Gateway call: browser rejoined")
+    await link.released
+    await _close_quietly(websocket, 1000)
 
 
 async def _redeem_or_close(server: VoiceServer, websocket) -> _gw.GatewayCall | None:
