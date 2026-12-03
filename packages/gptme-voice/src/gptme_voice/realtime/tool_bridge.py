@@ -299,6 +299,7 @@ class GptmeToolBridge:
         on_hangup: Callable[[str | None], Awaitable[None]] | None = None,
         on_handoff: Callable[[str, str, str | None], Awaitable[dict]] | None = None,
         on_fulfill_planned_call: Callable[[dict], dict] | None = None,
+        pending_hangup_question: Callable[[], str | None] | None = None,
         transcript_provider: Callable[[], Sequence[object]] | None = None,
         body_adapter: "BodyAdapter | None" = None,
         vision_bridge: "VisionSessionBridge | None" = None,
@@ -331,6 +332,9 @@ class GptmeToolBridge:
         self.on_hangup = on_hangup
         self.on_handoff = on_handoff
         self.on_fulfill_planned_call = on_fulfill_planned_call
+        # Returns a question still owed to the caller before the call may end.
+        # Consulted for one hangup only, so it can never trap the caller.
+        self.pending_hangup_question = pending_hangup_question
         self.transcript_provider = transcript_provider
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
@@ -1367,6 +1371,26 @@ class GptmeToolBridge:
                         "the call will end when the caller hangs up."
                     ),
                 }
+            if self.pending_hangup_question is not None:
+                check, self.pending_hangup_question = self.pending_hangup_question, None
+                try:
+                    question = check()
+                except Exception:
+                    logger.exception("Pre-hangup question check failed")
+                    question = None
+                if question:
+                    logger.info("Hangup deferred once for an unasked question")
+                    return {
+                        "status": "question_pending",
+                        "question": question,
+                        "message": (
+                            "The call is still open. Ask the caller exactly this "
+                            "question now, then wait for the answer. On a clear yes, "
+                            "call fulfill_planned_call and then hangup. On no, "
+                            "silence or another goodbye, call hangup: the later "
+                            "call stays scheduled."
+                        ),
+                    }
             # Register the background teardown before returning. Deferring this
             # callback races with caller speech cancelling a pending hangup.
             await self.on_hangup(reason)

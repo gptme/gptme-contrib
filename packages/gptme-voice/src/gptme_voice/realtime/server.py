@@ -75,6 +75,7 @@ from .planned_calls import (
     fulfillment_tool_schema,
     load_pending_planned_calls,
     planned_call_guidance,
+    unasked_skip_question,
 )
 from .playback import TwilioPlayback
 from .sounds import (
@@ -3114,6 +3115,13 @@ class VoiceServer:
                                     "caller_confirmation", ""
                                 ),
                                 summary=arguments.get("summary", ""),
+                            )
+                        )
+                        if pending_plans
+                        else None,
+                        pending_hangup_question=(
+                            lambda: unasked_skip_question(
+                                self.workspace or "", pending_plans, transcript
                             )
                         )
                         if pending_plans
