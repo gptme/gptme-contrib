@@ -340,7 +340,7 @@ check_repo() {
                      .seen[$r.name // ""] = true | .out += [$r] end)
             | .out[]
             | select(.conclusion == "failure" or .conclusion == "startup_failure" or .conclusion == "timed_out")
-        ] | sort_by(.conclusion != "failure")')
+        ] | sort_by(.conclusion != "failure", .conclusion == "timed_out")')
         newest_failing_url=$(echo "$failing_json" | jq -r '.[0] | select(.conclusion == "failure") | .url // ""')
         [[ "$newest_failing_url" =~ /runs/[0-9]+$ ]] || break
         newest_jobs=$(gh api "repos/$repo/actions/runs/${newest_failing_url##*/}/jobs?per_page=100" 2>/dev/null) || break
