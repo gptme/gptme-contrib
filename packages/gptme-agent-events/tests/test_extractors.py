@@ -305,6 +305,25 @@ class TestTimestamps:
         assert normalize_ts(None).endswith("+00:00")
         assert normalize_ts("yesterday").endswith("+00:00")
 
+    @pytest.mark.parametrize("ts", ["9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+01:00"])
+    def test_out_of_range_utc_value_falls_back_to_now(self, ts):
+        # Valid ISO, but the UTC value is outside years 1..9999 (#2745).
+        assert normalize_ts(ts).endswith("+00:00")
+        ev = GptmeExtractor("c").feed({"role": "assistant", "content": "done", "timestamp": ts})
+        assert [e.kind for e in ev] == ["turn_end"]
+
+    def test_out_of_range_naive_value_falls_back_to_now(self, monkeypatch):
+        time = pytest.importorskip("time")
+        if not hasattr(time, "tzset"):
+            pytest.skip("needs time.tzset to pin a local zone east of UTC")
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        time.tzset()
+        try:
+            assert normalize_ts("0001-01-01T00:00:00").endswith("+00:00")
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
     def test_events_carry_normalized_ts(self):
         ev = GptmeExtractor("c").feed(gptme_msg("assistant", "done"))[0]
         assert ev.ts == normalize_ts("2026-11-12T11:00:00")
