@@ -39,9 +39,12 @@ Agent-engine and multi-pass/sharded repair execution also retain full scope.
 
 Every prior finding is supplied for explicit `repair_rechecks`, and its current
 source file is preloaded even outside the repair. A fix response must name the
-current full head and fingerprint, explain the fix, and quote current source on
-an added line in that file's repair delta. Missing, duplicate or ungrounded
+current full head and fingerprint, explain the fix, and quote a complete added
+line in that file's current-head repair delta. Missing, duplicate or ungrounded
 responses carry the prior finding and severity forward after ordinary filters.
+The host's test-finding round policy is applied after carry-forward, so carried
+test findings remain advisory when that policy requires it. Repair deltas use
+the same generated-file elision as full reviews before path and size checks.
 Explicit dismissals use the existing guarded suppression policy. P0/security and
 new P1 findings are not demoted merely because their anchor is unchanged: a
 repair can break an unchanged caller. Unrelated P2 observations remain advisory.

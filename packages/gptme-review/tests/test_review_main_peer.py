@@ -863,10 +863,15 @@ def test_adjudication_is_not_stamped_on_a_run_without_consensus(
     assert [c for c in calls if c[0] == "cap"] == [("cap", "a" * 12)]
 
 
+@pytest.mark.parametrize("generated_delta", [False, True])
+@pytest.mark.parametrize("test_prior", [False, True])
+@pytest.mark.parametrize("rediscovered", [False, True])
 @pytest.mark.parametrize(
     "fixed,revived", [(False, False), (True, False), (False, True)]
 )
-def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, revived):
+def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
+    fixed, revived, test_prior, rediscovered, generated_delta
+):
     """Real writer pipeline: a smaller model input must not manufacture 5/5."""
     from gptme_review.core import finding_fingerprint
 
@@ -880,6 +885,8 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, reviv
         "verification": "read caller",
         "security": False,
     }
+    if test_prior:
+        prior["file"] = "tests/test_app.py"
     old, head = "b" * 40, "a" * 40
     checks = (
         [
@@ -887,7 +894,7 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, reviv
                 "fp": finding_fingerprint(prior),
                 "head": head,
                 "status": "fixed",
-                "file": "app.py",
+                "file": prior["file"],
                 "quote": "return 2",
                 "evidence": "The return now preserves the expected result.",
             }
@@ -898,7 +905,7 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, reviv
     calls: list = []
     io = _e2e_io(
         calls,
-        findings=[],
+        findings=[{**prior, "quote": "return 2"}] if rediscovered else [],
         usage={
             "change_summary": {
                 "summary": "Repair return value.",
@@ -907,6 +914,17 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, reviv
             }
         },
     )
+
+    def demote(findings, history, head_sha):
+        kept, advisory = [], []
+        for finding in findings:
+            if finding["file"].startswith("tests/"):
+                advisory.append({**finding, "severity": "P2", "non_blocking": True})
+            else:
+                kept.append(finding)
+        return kept, advisory
+
+    io.demote_test_findings_after_round_one = demote
     state = {
         "sha": old[:12],
         "score": 3,
@@ -914,7 +932,7 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, reviv
         "repair_baseline": {
             "head": old,
             "pr_base": "c" * 40,
-            "paths": ["app.py"],
+            "paths": [prior["file"]],
             "findings": [prior],
         },
     }
@@ -940,7 +958,28 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, reviv
 
     io.gh_json = gh
     delta = DIFF.replace("+# done\n", "")
-    io.incremental_diff = lambda repo, base, current: delta
+    if test_prior:
+        delta = delta.replace("app.py", str(prior["file"]))
+        original_run = io.run
+
+        def run(cmd, **kwargs):
+            result = original_run(cmd, **kwargs)
+            if cmd[:3] == ["gh", "pr", "diff"]:
+                result.stdout = DIFF.replace("app.py", str(prior["file"]))
+            return result
+
+        io.run = run
+        io.preload_files = lambda *a, **kw: (
+            {prior["file"]: "def f():\n    return 2\n# done\n"},
+            {prior["file"]},
+            {"files_in_diff": 1, "files_preloaded": 1, "files_truncated": 0},
+        )
+    generated = (
+        DIFF.replace("app.py", "bundle.min.js").replace("return 2", "x" * 1000)
+        if generated_delta
+        else ""
+    )
+    io.incremental_diff = lambda repo, base, current: delta + generated
     prompts = []
     original_call = io.llm_review_call
 
@@ -969,5 +1008,8 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(fixed, reviv
     assert marker["review_scope"]["head"] == head
     assert marker["review_scope"]["base"] == old
     assert marker["review_scope"]["mode"] == "repair_delta"
-    assert marker["score"] == (5 if fixed else 3)
-    assert len(marker["findings"]) == (0 if fixed else 1)
+    cleared = test_prior or (fixed and not rediscovered)
+    assert marker["score"] == (5 if cleared else 3)
+    assert len(marker["findings"]) == (0 if cleared else 1)
+    if test_prior and not (fixed and not rediscovered):
+        assert len(marker["advisories"]) == 1

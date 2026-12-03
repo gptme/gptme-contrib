@@ -225,3 +225,35 @@ def test_static_prior_uses_full_review_to_recheck_non_code_requirements():
     state = baseline()
     state["repair_baseline"]["findings"][0] = {**FINDING, "static": True}
     assert plan(state).mode == "full"
+
+
+def test_generated_delta_is_elided_before_scope_and_size_checks():
+    from gptme_review.writer import extract_touched_files_and_reviewable_diff
+
+    generated = DIFF.replace("app.py", "bundle.min.js").replace("fixed()", "x" * 1000)
+    p = repair_delta.plan_review(
+        state=baseline(),
+        head=HEAD,
+        full_diff=DIFF + "\n# original PR context\n",
+        delta_for=lambda old, new: DIFF + generated,
+        reviewable_for=lambda diff: extract_touched_files_and_reviewable_diff(diff)[1],
+        supported=True,
+        pr_base="c" * 40,
+    )
+    assert p.mode == "repair_delta"
+    assert p.diff == DIFF
+
+
+def test_partial_line_quote_cannot_clear_a_prior_blocker():
+    check = {
+        "fp": core.finding_fingerprint(FINDING),
+        "head": HEAD,
+        "status": "fixed",
+        "file": "app.py",
+        "quote": ")",
+        "evidence": "Some code changed.",
+    }
+    findings, _, receipt = repair_delta.reconcile(
+        plan(), [], [check], {"app.py": "fixed()"}
+    )
+    assert findings and not receipt["fixed"]

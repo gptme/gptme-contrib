@@ -511,6 +511,9 @@ def review_main(
         full_diff=reviewable_diff,
         pr_base=str(pr.get("baseRefOid") or ""),
         delta_for=lambda base, head: _io.incremental_diff(args.repo, base, head),
+        reviewable_for=lambda delta: _io.extract_touched_files_and_reviewable_diff(
+            delta
+        )[1],
         supported=args.engine != "agent" and args.passes == 1,
     )
     reviewable_diff = repair_plan.diff
@@ -1335,15 +1338,6 @@ def review_main(
             f"routed {len(summary_only_findings)} P2 advisory finding(s) "
             "to summary-only evidence"
         )
-    findings, test_round_capped = _io.demote_test_findings_after_round_one(
-        findings, history, head_sha
-    )
-    if test_round_capped:
-        summary_only_findings = [*summary_only_findings, *test_round_capped]
-        print(
-            f"routed {len(test_round_capped)} test-file finding(s) to advisory "
-            f"({_io.TEST_FINDING_ROUND_CAP_REASON}, ErikBjare/bob#1625)"
-        )
     # Model omission and narrower input cannot erase established blockers.
     # Apply carry AFTER the ordinary verifier and soundness filters. Explicit
     # human dismissals retain their existing policy authority.
@@ -1365,6 +1359,17 @@ def review_main(
         contents,
     )
     summary_only_findings.extend(repair_advisories)
+    # Apply the host's round policy to rediscovered AND carried findings once.
+    # Carry-forward preserves evidence, not an exemption from posting policy.
+    findings, test_round_capped = _io.demote_test_findings_after_round_one(
+        findings, history, head_sha
+    )
+    if test_round_capped:
+        summary_only_findings = [*summary_only_findings, *test_round_capped]
+        print(
+            f"routed {len(test_round_capped)} test-file finding(s) to advisory "
+            f"({_io.TEST_FINDING_ROUND_CAP_REASON}, ErikBjare/bob#1625)"
+        )
 
     # Deterministic shape scan (tasks/prune-what-you-write.md): unscored
     # summary advisories for oversized-file growth and untyped new public defs.
