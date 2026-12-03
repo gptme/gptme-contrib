@@ -215,3 +215,26 @@ def test_sqlite_invalidates_on_schema_bump(sample_dir, monkeypatch):
         "add"
     ), "Expected cache to be invalidated after SCHEMA_VERSION bump"
     bumped.close()
+
+
+@pytest.mark.parametrize("via", ["symlink", "dotdot"])
+def test_sqlite_cache_stays_fresh_through_unresolved_directory(
+    tmp_path: Path, via: str
+) -> None:
+    """The index may be built through a path that resolves to another spelling."""
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    (repo / "a.py").write_text("def f():\n    return 1\n")
+    (repo / "sub" / "b.py").write_text("def g():\n    return f()\n")
+    if via == "symlink":
+        (tmp_path / "link").symlink_to(repo, target_is_directory=True)
+        directory = str(tmp_path / "link")
+    else:
+        directory = str(repo / "sub" / "..")
+    cache = SqliteIndexCache(directory)
+    cache.save(build_index(directory))
+    assert cache.is_fresh()
+
+    (repo / "sub" / "c.py").write_text("def h(): pass\n")
+    assert not cache.is_fresh()
+    cache.close()

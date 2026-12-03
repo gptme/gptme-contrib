@@ -417,6 +417,10 @@ def _file_mtime(path: Path) -> float:
         return 0.0
 
 
+def _parent_resolved(path: Path) -> str:
+    return str(path.parent.resolve() / path.name)
+
+
 class SqliteIndexCache:
     """Persistent SQLite-backed cache for SymbolIndex data.
 
@@ -535,8 +539,11 @@ class SqliteIndexCache:
                 return False
 
         # Detect additions and removals, including files newly excluded by gitignore.
-        discovered = {str(fp) for fp in _iter_source_files(dir_path)}
-        if discovered != {str(Path(fp).absolute()) for fp in tracked}:
+        # The index may have been built through a symlink or `..`, so compare with
+        # the parent resolved; the last component stays as is, so a symlinked
+        # source file is still its own entry.
+        discovered = {_parent_resolved(fp) for fp in _iter_source_files(dir_path)}
+        if discovered != {_parent_resolved(Path(fp)) for fp in tracked}:
             return False
 
         return True
