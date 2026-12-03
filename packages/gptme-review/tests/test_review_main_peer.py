@@ -1064,3 +1064,25 @@ def test_repair_delta_publishes_current_head_and_carries_omitted_p1(
         assert marker["repair_baseline"]["findings"][0]["line"] is None
     if test_prior and not (fixed and not rediscovered):
         assert len(marker["advisories"]) == 1
+
+
+@pytest.mark.parametrize("mode", ["--until-dry", "--fanout"])
+def test_multi_job_repair_requires_full_scope(mode, monkeypatch):
+    from gptme_review import repair_delta
+
+    io = _peer_io([])
+    observed = []
+    original = repair_delta.plan_review
+
+    def plan_review(**kwargs):
+        observed.append(kwargs["supported"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(repair_delta, "plan_review", plan_review)
+    assert (
+        writer.bind_io(io).review_main(
+            ["alice/repo", "7", "--engine", "llm", "--passes", "1", mode, "--plan-only"]
+        )
+        == 0
+    )
+    assert observed == [False]

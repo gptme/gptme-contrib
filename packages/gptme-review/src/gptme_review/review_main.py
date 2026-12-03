@@ -514,7 +514,12 @@ def review_main(
         reviewable_for=lambda delta: _io.extract_touched_files_and_reviewable_diff(
             delta
         )[1],
-        supported=args.engine != "agent" and args.passes == 1,
+        supported=(
+            args.engine != "agent"
+            and args.passes == 1
+            and not args.until_dry
+            and not args.fanout
+        ),
     )
     reviewable_diff = repair_plan.diff
     reviewable_bytes = len(reviewable_diff.encode("utf-8"))

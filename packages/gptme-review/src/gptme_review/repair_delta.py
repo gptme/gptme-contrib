@@ -111,8 +111,13 @@ def plan_review(
         for e in expected
     ):
         return full("prior finding identity mismatch")
-    if not set(commentable_lines(full_diff)).issubset(set(paths)):
+    current_paths = set(commentable_lines(full_diff))
+    if not current_paths.issubset(set(paths)):
         return full("expanded PR path scope")
+    if any(f.get("file") not in current_paths for f in prior):
+        # A restored-to-base file is no longer a PR finding location. Re-run
+        # normal full-scope partitioning rather than carry it onto another file.
+        return full("prior finding path left the PR scope")
     try:
         delta = delta_for(base, head)
     except Exception:  # an unavailable compare costs a full review, not a hold

@@ -335,3 +335,22 @@ def test_prior_source_text_is_not_in_trusted_operator_context():
     assert "Owner decision: preserve blockers." in trusted
     assert str(prior["body"]) in prompt
     assert core.finding_fingerprint(prior) in prompt
+
+
+def test_removed_prior_path_gets_full_review_even_with_additions_elsewhere():
+    state = baseline()
+    state["repair_baseline"]["paths"] = ["app.py", "other.py"]
+    deletion = DIFF.replace("@@ -1 +1 @@", "@@ -1 +0,0 @@").replace("+fixed()\n", "")
+    other = DIFF.replace("app.py", "other.py")
+    full_diff = other + "# unchanged original PR context\n" * 20
+    p = repair_delta.plan_review(
+        state=state,
+        head=HEAD,
+        # app.py was restored to the PR base, while other.py still changes.
+        full_diff=full_diff,
+        delta_for=lambda old, new: deletion + other,
+        supported=True,
+        pr_base="c" * 40,
+    )
+    assert p.mode == "full"
+    assert p.diff == full_diff
