@@ -289,6 +289,43 @@ def codesize(
 
 @main.command()
 @click.option(
+    "--repo",
+    "repo",
+    type=click.Path(exists=True, file_okay=False),
+    default=".",
+    show_default=True,
+    help="Git repository to scan.",
+)
+@click.option(
+    "--json",
+    "print_json",
+    is_flag=True,
+    default=False,
+    help="Print the report as JSON instead of text.",
+)
+@click.argument("pathspecs", nargs=-1)
+def deadcode(repo: str, print_json: bool, pathspecs: tuple[str, ...]) -> None:
+    """Report unused-function candidates (needs the ``deadcode`` extra).
+
+    PATHSPECS are git pathspecs selecting the tracked Python to scan together,
+    e.g. ``scripts packages tests ':(exclude)packages/archive'``. Default: the
+    whole repository. Candidates are not deletion proof.
+    """
+    try:
+        from gptme_dashboard.deadcode import render_text, scan
+
+        report = scan(Path(repo), pathspecs)
+    except ModuleNotFoundError as exc:
+        if exc.name != "vulture":
+            raise
+        raise click.ClickException(
+            "deadcode needs vulture: pip install 'gptme-dashboard[deadcode]'"
+        ) from exc
+    click.echo(json.dumps(report, indent=2) if print_json else render_text(report))
+
+
+@main.command()
+@click.option(
     "--workspace",
     type=click.Path(exists=True),
     default=".",

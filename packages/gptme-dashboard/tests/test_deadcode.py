@@ -1,0 +1,88 @@
+"""The unused-function report exposes candidates; it never authorizes deletion."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+pytest.importorskip("vulture")
+
+from gptme_dashboard.cli import main  # noqa: E402
+from gptme_dashboard.deadcode import scan  # noqa: E402
+
+
+def _repo(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    return root
+
+
+def test_test_references_suppress_and_tests_are_never_reported(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "src/app.py": "def unused():\n    return 1\ndef used():\n    return 2\n"
+            "def tested():\n    return 3\nused()\n",
+            "tests/test_app.py": "from app import tested\ndef test_x():\n    tested()\n",
+        },
+    )
+    report = scan(root)
+    assert [(c["path"], c["name"]) for c in report["candidates"]] == [("src/app.py", "unused")]
+    assert report["checked_files"] == 2
+    assert report["min_confidence"] == 60
+
+
+def test_pathspecs_scope_the_scan_and_broken_files_are_visible(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "src/app.py": "def live():\n    return 1\n",
+            "src/broken.py": "def broken(:\n",
+            "archive/old.py": "def old():\n    return 2\nlive()\n",
+        },
+    )
+    report = scan(root, ("src",))
+    assert [c["name"] for c in report["candidates"]] == ["live"]
+    assert report["unparsed"] == ["src/broken.py"]
+
+
+def test_framework_callbacks_are_counted_not_reported(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "src/hooks.py": (
+                "import ast\n"
+                "from http.server import BaseHTTPRequestHandler\n"
+                "def route(fn):\n    return fn\n"
+                "@route\ndef registered():\n    return 1\n"
+                "def __getattr__(name):\n    return name\n"
+                "class Handler(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n        return 2\n"
+                "class Visitor(ast.NodeVisitor):\n"
+                "    def visit_Name(self, node):\n        return 3\n"
+                "class Local:\n    pass\n"
+                "class Child(Local):\n"
+                "    def dead_local(self):\n        return 4\n"
+                "class Failure(ValueError):\n"
+                "    def dead_error(self):\n        return 5\n"
+                "Handler, Visitor, Child, Failure\n"
+            ),
+        },
+    )
+    report = scan(root)
+    # Subclasses of in-tree or exception bases are ordinary code: still reported.
+    assert {c["name"] for c in report["candidates"]} == {"dead_local", "dead_error"}
+    assert report["skipped"] == {"dunder": 1, "decorated": 1, "external_override": 2}
+
+
+def test_cli_json(tmp_path: Path) -> None:
+    root = _repo(tmp_path, {"src/app.py": "def orphan():\n    return 1\n"})
+    result = CliRunner().invoke(main, ["deadcode", "--repo", str(root), "--json", "src"])
+    assert result.exit_code == 0, result.output
+    assert [c["name"] for c in json.loads(result.output)["candidates"]] == ["orphan"]
