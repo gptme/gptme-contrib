@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -98,7 +98,10 @@ CREATE UNIQUE INDEX turn_rows_by_seq ON turn_rows(session_key, seq);
 CREATE VIEW turns AS
     SELECT t.id AS id, s.session_id AS session_id, t.seq AS seq, t.ts AS ts,
            t.role AS role, t.tool_name AS tool_name, t.is_error AS is_error,
-           t.text AS text, s.session_id || ':' || t.seq AS citation
+           t.text AS text,
+           (CASE WHEN (SELECT count(*) FROM sessions other
+                       WHERE other.session_id = s.session_id) = 1
+                 THEN s.session_id ELSE s.path END) || ':' || t.seq AS citation
     FROM turn_rows t JOIN sessions s ON s.key = t.session_key;
 CREATE VIRTUAL TABLE turns_fts USING fts5(
     text, content='turn_rows', content_rowid='id', tokenize='porter unicode61'
@@ -755,6 +758,11 @@ def read_turns(
             if not hit or not hit[0]:
                 raise SessionIndexError(f"{session_id}:{center} does not contain {find!r}")
             offset = max(0, hit[0] - 1 - max_chars // 4)
+        citation_ref = conn.execute(
+            "SELECT CASE WHEN (SELECT count(*) FROM sessions WHERE session_id = ?) = 1"
+            " THEN session_id ELSE path END FROM sessions WHERE key = ?",
+            (session_id, key),
+        ).fetchone()[0]
         rows = conn.execute(
             "SELECT seq, ts, role, tool_name, is_error,"
             " substr(text, CASE WHEN seq = ? THEN ? ELSE 1 END, ?), length(text)"
@@ -763,7 +771,7 @@ def read_turns(
         ).fetchall()
     turns = [
         Turn(
-            f"{session_id}:{seq}",
+            f"{citation_ref}:{seq}",
             seq,
             ts,
             role,

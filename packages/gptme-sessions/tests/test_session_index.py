@@ -342,7 +342,11 @@ def test_copies_with_one_id_are_cited_by_path_and_readable(tmp_path: Path) -> No
     for result in search_index("walrus").results:
         citation = result.snippets[0].citation
         assert citation == f"{result.path}:0"
-        assert read_turns(citation)[2][0].text == f"walrus {Path(result.path).parents[1].name}"
+        turn = read_turns(citation)[2][0]
+        assert turn.text == f"walrus {Path(result.path).parents[1].name}"
+        assert read_turns(turn.citation)[2][0].text == turn.text
+    for (citation,) in run_sql("SELECT citation FROM turns")[1]:
+        assert read_turns(citation)[2][0].citation == citation
 
 
 def test_scan_cites_copilot_sessions_by_directory(tmp_path: Path) -> None:
