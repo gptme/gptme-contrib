@@ -162,6 +162,34 @@ gptme-sessions search "rate limit" --days 30
 `--since` accepts sub-day windows and natural phrasing (`30m`, `2h`, `7d`, `2w`,
 `"2 hours ago"`, `all`).
 
+### Searching and citing transcripts
+
+```bash
+gptme-sessions index                              # build or update; re-reads only changed files
+gptme-sessions search 'why "merge queue" draft'   # ranked excerpts, each with a citation
+gptme-sessions read 2026-03-01-dancing-fish:42    # verbatim turns around that citation
+gptme-sessions read a1b2c3d4 --around 42 --window 5
+gptme-sessions schema                             # tables, columns, counts, sample rows
+gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
+```
+
+`index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi) into a SQLite
+FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
+Subagent transcripts that discovery does not list are not indexed.
+
+- **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
+  is 0600 and is refused inside a git work tree, because it holds full transcript text.
+- **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
+  transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
+  only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
+- **`search`**: with an index, every word must occur in the same turn, `"quoted phrases"` match in
+  order, and there is no default day window. If no turn has every word it shows partial matches and
+  says so. Without an index, or with `--scan`/`--case-sensitive`, it is the substring scan of the
+  last 30 days. The index only knows what the last `index` run saw; `search` prints when that was.
+- **`read`**: verbatim except that long base64 runs are replaced by their length.
+- **`sql`**: one statement on a read-only connection whose authorizer denies writes, `ATTACH` and
+  state-changing pragmas, with a time limit and row/value caps. `turns_fts.rowid = turns.id`.
+
 ### Threads
 
 ```bash
@@ -182,7 +210,8 @@ resolve against `--journal-root` (default: the record's project dir).
 | Group | Commands |
 |-------|----------|
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
-| Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution`, `search` |
+| Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution` |
+| Search | `index`, `search`, `read`, `sql`, `schema` |
 | Trajectories | `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |

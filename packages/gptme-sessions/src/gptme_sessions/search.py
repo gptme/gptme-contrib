@@ -3,7 +3,8 @@
 Provides case-insensitive substring search across gptme and Claude Code session
 transcripts, using ``read_transcript()`` for harness-agnostic normalization.
 
-Performance: linear scan over 500 sessions ≈ 80ms — no index required for v1.
+This is the fallback when no index has been built (see ``session_index``): a
+linear scan, so it defaults to a recent window.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ class Snippet:
 
     role: str
     text: str
+    citation: str | None = None  # "<session_id>:<seq>"
 
 
 @dataclass
@@ -138,7 +140,7 @@ def _search_path(
     total_hits = 0
     snippets: list[Snippet] = []
 
-    for msg in transcript.messages:
+    for seq, msg in enumerate(transcript.messages):
         if not msg.content:
             continue
         matches = list(pattern.finditer(msg.content))
@@ -148,7 +150,9 @@ def _search_path(
         if len(snippets) < MAX_SNIPPETS_PER_SESSION:
             text = _make_snippet(msg.content, pattern)
             if text:
-                snippets.append(Snippet(role=msg.role, text=text))
+                snippets.append(
+                    Snippet(role=msg.role, text=text, citation=f"{transcript.session_id}:{seq}")
+                )
 
     if total_hits == 0:
         return None

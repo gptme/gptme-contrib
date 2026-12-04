@@ -1,0 +1,464 @@
+"""Tests for the SQLite/FTS5 transcript index and its CLI."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions import session_index
+from gptme_sessions.cli import cli
+from gptme_sessions.record import SessionRecord
+from gptme_sessions.session_index import (
+    IndexMissing,
+    SessionIndexError,
+    build_index,
+    content_digest,
+    default_index_path,
+    open_reader,
+    parse_citation,
+    query_terms,
+    read_turns,
+    run_sql,
+    search_index,
+)
+
+
+def _write(path: Path, records: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    return path
+
+
+def _gptme(root: Path, name: str, messages: list[tuple[str, str]]) -> Path:
+    return _write(
+        root / name / "conversation.jsonl",
+        [
+            {"role": r, "content": c, "timestamp": f"2026-03-01T10:{i:02d}:00+00:00"}
+            for i, (r, c) in enumerate(messages)
+        ],
+    )
+
+
+def _cc(root: Path, name: str, prompt: str, command: str, output: str) -> Path:
+    ts = "2026-03-02T10:00:00.000Z"
+    return _write(
+        root / f"{name}.jsonl",
+        [
+            {"type": "user", "timestamp": ts, "message": {"role": "user", "content": prompt}},
+            {
+                "type": "assistant",
+                "timestamp": ts,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Running it."},
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "Bash",
+                            "input": {"command": command},
+                        },
+                    ],
+                },
+            },
+            {
+                "type": "user",
+                "timestamp": ts,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "t1", "content": output}],
+                },
+            },
+        ],
+    )
+
+
+@pytest.fixture
+def corpus(tmp_path: Path) -> list[Path]:
+    root = tmp_path / "logs"
+    return [
+        _gptme(
+            root,
+            "2026-03-01-alpha",
+            [
+                ("user", "Please rename the merge queue to landing strip"),
+                ("assistant", "Erik decided on copy-on-write snapshots, not full clones."),
+                ("user", "thanks"),
+            ],
+        ),
+        _gptme(root, "2026-03-01-beta", [("user", "Investigate the flaky websocket test")]),
+        _cc(
+            root,
+            "cc-0001",
+            "why is the typed prompt lost?",
+            "ls -la\necho second",
+            "permission denied",
+        ),
+    ]
+
+
+def _digest() -> str:
+    with closing(open_reader()) as conn:
+        return content_digest(conn)
+
+
+# -- building ----------------------------------------------------------------
+
+
+def test_second_run_only_reads_changed_files(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = build_index(paths=corpus)
+    assert (first.indexed, first.unchanged) == (3, 0)
+
+    read: list[Path] = []
+    real = session_index.read_transcript
+    monkeypatch.setattr(session_index, "read_transcript", lambda p: (read.append(p), real(p))[1])
+    second = build_index(paths=corpus)
+    assert (second.indexed, second.unchanged, read) == (0, 3, [])
+
+    with corpus[1].open("a") as f:
+        f.write(json.dumps({"role": "assistant", "content": "It was a zeppelin race."}) + "\n")
+    third = build_index(paths=corpus)
+    assert (third.indexed, third.unchanged) == (1, 2)
+    assert read == [corpus[1].resolve()]
+    assert search_index("zeppelin").results[0].snippets[0].citation == "2026-03-01-beta:1"
+
+
+def test_incremental_result_equals_rebuild(corpus: list[Path]) -> None:
+    build_index(paths=corpus[:2])
+    _gptme(corpus[0].parents[1], "2026-03-01-alpha", [("user", "entirely new content")])
+    corpus[1].unlink()
+    build_index(paths=[corpus[0], corpus[2]])
+    incremental = _digest()
+    ranked = [r.session_id for r in search_index("prompt content").results]
+
+    build_index(paths=[corpus[0], corpus[2]], rebuild=True)
+    assert _digest() == incremental
+    assert [r.session_id for r in search_index("prompt content").results] == ranked
+    # Nothing from the replaced or deleted sessions is still searchable.
+    assert search_index("websocket").results == []
+    assert search_index("landing").results == []
+
+
+def test_fts_matches_the_stored_turns_after_updates(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    _gptme(corpus[0].parents[1], "2026-03-01-alpha", [("user", "replacement")])
+    build_index(paths=corpus)
+    with closing(sqlite3.connect(default_index_path())) as conn:
+        # Raises "database disk image is malformed" when FTS and content disagree.
+        conn.execute("INSERT INTO turns_fts(turns_fts, rank) VALUES ('integrity-check', 1)")
+
+
+def test_unreadable_transcript_does_not_stop_the_build(corpus: list[Path], tmp_path: Path) -> None:
+    bad = tmp_path / "bad.jsonl"
+    bad.write_bytes(b'\xff\xfe{"role": "user"}\n')
+    stats = build_index(paths=[bad, *corpus])
+    assert stats.indexed == 3
+    assert build_index(paths=[bad, *corpus]).indexed == 0
+
+
+def test_undiscovered_but_existing_session_is_kept(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    assert build_index(paths=corpus[:1]).removed == 0
+    assert search_index("websocket").results
+
+
+def test_corrupt_and_outdated_indexes_are_rebuilt(
+    corpus: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_index(paths=corpus)
+    path = default_index_path()
+    path.write_bytes(b"not a database" * 500)
+    with pytest.raises(IndexMissing):
+        open_reader()
+    assert build_index(paths=corpus).indexed == 3
+
+    monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)
+    with pytest.raises(IndexMissing):
+        open_reader()
+    assert build_index(paths=corpus).indexed == 3
+
+
+def test_concurrent_build_is_refused(corpus: list[Path]) -> None:
+    path = default_index_path()
+    with session_index._writer_lock(path), pytest.raises(SessionIndexError, match="in progress"):
+        build_index(paths=corpus)
+
+
+def test_copilot_sessions_are_named_by_directory(tmp_path: Path) -> None:
+    for name in ("uuid-1", "uuid-2"):
+        _write(tmp_path / name / "events.jsonl", [{"role": "user", "content": f"hello {name}"}])
+    build_index(paths=sorted(tmp_path.glob("*/events.jsonl")))
+    _, rows, _ = run_sql("SELECT session_id FROM sessions ORDER BY 1")
+    assert rows == [("uuid-1",), ("uuid-2",)]
+
+
+def test_session_record_fields_are_joined_and_refreshed(corpus: list[Path]) -> None:
+    def record(outcome: str) -> SessionRecord:
+        return SessionRecord(
+            session_id="rec1",
+            outcome=outcome,
+            category="code",
+            deliverables=["abc123"],
+            trajectory_path=str(corpus[0]),
+        )
+
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[record("unknown")])
+    assert run_sql(query)[1] == [("rec1", "unknown", "code", '["abc123"]')]
+    build_index(paths=corpus, records=[record("productive")])
+    assert run_sql(query)[1] == [("rec1", "productive", "code", '["abc123"]')]
+    assert read_turns("rec1")[0] == "2026-03-01-alpha"
+
+
+# -- permissions -------------------------------------------------------------
+
+
+def test_index_files_are_private_even_with_a_loose_umask(corpus: list[Path]) -> None:
+    path = default_index_path().parent / "nested" / "index.db"
+    old = os.umask(0)
+    try:
+        build_index(path, paths=corpus)
+        conn = sqlite3.connect(path)
+        with closing(conn):
+            conn.execute("UPDATE meta SET value = 'x' WHERE key = 'updated_at'")
+            conn.commit()
+            for file in path.parent.iterdir():
+                assert stat.S_IMODE(file.stat().st_mode) == 0o600, file
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_index_is_refused_inside_a_git_work_tree(
+    corpus: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(repo)
+    monkeypatch.setenv("GPTME_SESSIONS_INDEX", str(link / "data" / "index.db"))
+    with pytest.raises(SessionIndexError, match="git work tree"):
+        build_index(paths=corpus)
+    assert list(repo.iterdir()) == [repo / ".git"]
+
+
+# -- search ------------------------------------------------------------------
+
+
+def test_query_terms_neutralize_fts_syntax() -> None:
+    assert query_terms('foo "merge queue" a-b OR NEAR( * ') == [
+        '"foo"',
+        '"merge queue"',
+        '"a-b"',
+        '"OR"',
+        '"NEAR("',
+    ]
+
+
+@pytest.mark.parametrize(
+    "query", ['"', "foo'", "a AND", "col:x", "(", "-", "^x*", "landing, strip?"]
+)
+def test_punctuation_never_raises(corpus: list[Path], query: str) -> None:
+    build_index(paths=corpus)
+    search_index(query)
+
+
+def test_search_matches_identifiers_tool_input_and_typed_prompts(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    assert search_index("copy-on-write").results[0].session_id == "2026-03-01-alpha"
+    # Tool arguments are stored verbatim, so a word after a newline still matches.
+    assert search_index("echo second").results[0].snippets[0].citation == "cc-0001:2"
+    typed = search_index("typed prompt lost", role="user").results
+    assert typed[0].snippets[0].citation == "cc-0001:0"
+
+
+def test_all_terms_first_then_partial(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    assert not search_index("merge landing").partial
+    found = search_index("websocket zebra")
+    assert found.partial and found.results[0].session_id == "2026-03-01-beta"
+
+
+def test_search_filters(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    assert search_index("permission", harness="claude-code").results
+    assert not search_index("permission", harness="gptme").results
+    assert not search_index("permission", days=1).results
+    assert search_index("permission", file_path="LS -LA").results
+    assert not search_index("permission", file_path="nowhere.py").results
+
+
+def test_base64_blobs_and_lone_surrogates_are_storable(tmp_path: Path) -> None:
+    log = _gptme(tmp_path, "2026-03-01-img", [("user", "see " + "A" * 5000 + " ok \ud83d end")])
+    build_index(paths=[log])
+    text = read_turns("2026-03-01-img")[2][0].text
+    assert text == "see [5000 base64 chars omitted] ok ? end"
+
+
+# -- read --------------------------------------------------------------------
+
+
+def test_parse_citation() -> None:
+    assert parse_citation("abc:12") == ("abc", 12)
+    assert parse_citation("abc") == ("abc", None)
+    assert parse_citation("a:b") == ("a:b", None)
+
+
+def test_read_window_is_verbatim_and_bounded(tmp_path: Path) -> None:
+    messages = [("user", f"line {i}\n\tindented  spaces") for i in range(20)]
+    build_index(paths=[_gptme(tmp_path, "2026-03-01-long", messages)])
+    _, total, turns = read_turns("2026-03-01-long:10", window=2)
+    assert total == 20
+    assert [t.seq for t in turns] == [8, 9, 10, 11, 12]
+    assert turns[2].text == messages[10][1]
+    assert [t.seq for t in read_turns("2026-03-01-long", around=0, window=1)[2]] == [0, 1]
+
+    centered = read_turns("2026-03-01-long:10", window=0, max_chars=4, offset=5)[2][0]
+    assert centered.text == messages[10][1][5:9]
+    assert centered.total_chars == len(messages[10][1])
+
+
+def test_read_rejects_unknown_ambiguous_and_out_of_range(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    with pytest.raises(SessionIndexError, match="no indexed session"):
+        read_turns("nope")
+    with pytest.raises(SessionIndexError, match="more than one"):
+        read_turns("2026-03-01")
+    with pytest.raises(SessionIndexError, match="turns 0..0"):
+        read_turns("2026-03-01-beta:7")
+    with pytest.raises(SessionIndexError, match="no indexed session"):
+        read_turns("%")
+
+
+# -- sql ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "INSERT INTO meta VALUES ('a', 'b')",
+        "UPDATE sessions SET model = 'x'",
+        "DELETE FROM turn_rows",
+        "DROP TABLE sessions",
+        "CREATE TABLE evil (x)",
+        "CREATE TEMP TABLE evil (x)",
+        "ATTACH DATABASE '/tmp/evil.db' AS evil",
+        "VACUUM INTO '/tmp/evil.db'",
+        "PRAGMA writable_schema = ON",
+        "PRAGMA query_only = OFF",
+        "PRAGMA journal_mode = DELETE",
+        "BEGIN",
+        "INSERT INTO turns_fts(turns_fts) VALUES ('rebuild')",
+        "WITH x AS (SELECT 1) DELETE FROM sessions",
+        "SELECT load_extension('/tmp/evil.so')",
+        "SELECT 1; DROP TABLE sessions",
+    ],
+)
+def test_sql_rejects_everything_but_reads(corpus: list[Path], query: str) -> None:
+    build_index(paths=corpus)
+    before = _digest()
+    with pytest.raises(SessionIndexError):
+        run_sql(query)
+    assert _digest() == before
+
+
+def test_sql_reads_views_fts_and_caps_rows(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    columns, rows, truncated = run_sql(
+        "SELECT t.citation FROM turns_fts f JOIN turns t ON t.id = f.rowid"
+        " WHERE turns_fts MATCH 'websocket' ORDER BY f.rank"
+    )
+    assert (columns, rows, truncated) == (["citation"], [("2026-03-01-beta:0",)], False)
+    _, rows, truncated = run_sql("SELECT * FROM turns", limit=2)
+    assert len(rows) == 2 and truncated
+    assert run_sql("PRAGMA table_info(sessions)")[1]
+
+
+def test_sql_stops_runaway_queries(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    with pytest.raises(SessionIndexError, match="stopped after"):
+        run_sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n",
+            timeout=0.2,
+        )
+
+
+# -- CLI ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def run(corpus: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(session_index, "discover_paths", lambda days=None: corpus)
+
+    def invoke(*args: str):
+        return CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path / "store"), *args])
+
+    return invoke
+
+
+def test_cli_end_to_end(run) -> None:
+    missing = run("read", "x:1")
+    assert missing.exit_code == 1 and "gptme-sessions index" in missing.output
+
+    built = json.loads(run("index", "--json").stdout)
+    assert (built["discovered"], built["indexed"]) == (3, 3)
+
+    found = json.loads(run("search", "landing strip", "--json").stdout)
+    citation = found[0]["snippets"][0]["citation"]
+    assert citation == "2026-03-01-alpha:0"
+
+    text = run("read", citation, "--window", "0").output
+    assert "Please rename the merge queue to landing strip" in text and citation in text
+
+    rows = json.loads(run("sql", "SELECT count(*) AS n FROM turns", "--json").stdout)
+    assert rows == {"columns": ["n"], "rows": [[8]], "truncated": False}
+    denied = run("sql", "DELETE FROM turn_rows")
+    assert denied.exit_code == 1 and "read-only" in denied.output
+
+    schema = run("schema").output
+    assert "sessions  (3 rows)" in schema and "turns  (8 rows)" in schema and "citation" in schema
+
+
+def test_cli_read_pages_through_a_long_turn(run, corpus: list[Path]) -> None:
+    _gptme(corpus[1].parents[1], "2026-03-01-beta", [("user", "0123456789" * 10)])
+    run("index")
+    first = run("read", "2026-03-01-beta:0", "--max-chars", "15").output
+    assert "012345678901234\n" in first and "--offset 15" in first
+    assert (
+        "\n567890123456789"
+        in run("read", "2026-03-01-beta:0", "--max-chars", "15", "--offset", "15").output
+    )
+
+
+def test_cli_output_is_bounded_and_free_of_control_characters(run, corpus: list[Path]) -> None:
+    _gptme(corpus[1].parents[1], "2026-03-01-beta", [("user", "\x1b[31mred " + "x " * 5000)] * 30)
+    run("index")
+    out = run("read", "2026-03-01-beta:15", "--window", "50", "--max-chars", "20000").output
+    assert "\x1b" not in out
+    assert len(out) < 110_000 and "dropped by the output cap" in out
+    assert "beta:15" in out
+    out = run("sql", "SELECT text FROM turns WHERE session_id LIKE '%beta'").output
+    assert "\x1b" not in out and len(out) < 30 * 400
+
+
+def test_cli_search_falls_back_to_the_scan(run, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        "gptme_sessions.search.search_sessions", lambda **kw: calls.append(kw) or []
+    )
+    assert run("search", "landing").exit_code == 0
+    run("index")
+    run("search", "landing", "--scan")
+    run("search", "landing", "--case-sensitive", "--days", "5")
+    assert [c["days"] for c in calls] == [30, 30, 5]
+    run("search", "landing")
+    assert len(calls) == 3

@@ -547,7 +547,7 @@ def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
 
     CC format: each record has ``type`` in (``"user"``, ``"assistant"``, ``"result"``).
     - assistant: message.content is a list of blocks (text or tool_use)
-    - user: message.content is a list containing tool_result blocks
+    - user: message.content is a prompt string, or a list of text/tool_result blocks
     """
     normalized: list[NormalizedMessage] = []
 
@@ -588,6 +588,19 @@ def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
 
         elif rec_type == "user":
             content_list = record.get("message", {}).get("content", [])
+            if isinstance(content_list, str):
+                # A typed prompt (and `claude -p` input) is a bare string.
+                # Caveats and compaction summaries share the shape; nobody typed those.
+                injected = record.get("isMeta") or record.get("isCompactSummary")
+                if content_list.strip():
+                    normalized.append(
+                        NormalizedMessage(
+                            role="system" if injected else "user",
+                            content=content_list,
+                            timestamp=ts,
+                        )
+                    )
+                continue
             if not isinstance(content_list, list):
                 continue
             for item in content_list:

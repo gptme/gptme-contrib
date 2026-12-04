@@ -117,3 +117,13 @@ def isolate_host_git_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_KEY_1", "commit.gpgsign")
     monkeypatch.setenv("GIT_CONFIG_VALUE_1", "false")
+
+
+@pytest.fixture(autouse=True)
+def isolate_session_index(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Never read or write the developer's real transcript index."""
+    monkeypatch.setenv(
+        "GPTME_SESSIONS_INDEX", str(tmp_path_factory.mktemp("session-index") / "index.db")
+    )
