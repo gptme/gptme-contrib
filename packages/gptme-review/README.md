@@ -40,13 +40,15 @@ not execution exclusion. Different PRs remain independent.
 
 The key is the case-folded repository plus PR number, independent of engine,
 reviewer identity and head SHA. Locks live under
-`$GPTME_REVIEW_LOCK_DIR`, else `$XDG_STATE_HOME/gptme-review/locks` (default
-`~/.local/state/gptme-review/locks`). The path never depends on
-`XDG_RUNTIME_DIR`, which a cron or ssh caller lacks while a systemd unit has it.
+`~/.local/state/gptme-review/locks`, or an explicit absolute
+`$GPTME_REVIEW_LOCK_DIR` (after `~` expansion) configured identically for all
+callers. Neither `XDG_STATE_HOME` nor `XDG_RUNTIME_DIR` changes the default:
+cron, ssh and systemd can have different XDG environments.
 Files stay in place to preserve inode identity. The kernel releases a
 lock on exit or crash. The lock directory must be a real directory owned by the
-current user with mode 0700; an unsafe pre-existing path (including a symlink)
-defers (exit 75, stderr names the path) before any head read or review. It is
+current user with mode 0700; an unsafe pre-existing path (including a file or
+symlink), a relative override, or an inaccessible directory defers (exit 75,
+stderr names the path) before any head read or review. It is
 never chmodded or removed automatically. All callers for a user share that
 directory.
 This is host-local exclusion, not cross-host coordination or a new automatic

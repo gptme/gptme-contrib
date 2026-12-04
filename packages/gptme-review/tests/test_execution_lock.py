@@ -130,13 +130,47 @@ def test_later_call_rereads_marker_and_skips(monkeypatch, tmp_path, capsys):
     assert capsys.readouterr().out.count("already reviewed") == 2
 
 
-@pytest.mark.parametrize("unsafe", ["mode-755", "mode-777", "symlink", "foreign-owner"])
+@pytest.mark.parametrize(
+    "unsafe",
+    [
+        "mode-755",
+        "mode-777",
+        "symlink",
+        "foreign-owner",
+        "file",
+        "dangling-symlink",
+        "file-parent",
+        "unwritable-parent",
+        "relative",
+    ],
+)
 def test_unsafe_lock_directory_defers_before_head_read(
     tmp_path, monkeypatch, capsys, unsafe
 ):
     directory = tmp_path / "locks"
     monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(directory))
-    if unsafe == "symlink":
+    if unsafe == "relative":
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", "locks")
+    elif unsafe == "file":
+        directory.write_text("do not replace")
+    elif unsafe == "dangling-symlink":
+        directory.symlink_to(tmp_path / "missing", target_is_directory=True)
+    elif unsafe == "file-parent":
+        parent = tmp_path / "parent"
+        parent.write_text("do not replace")
+        directory = parent / "locks"
+        monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(directory))
+    elif unsafe == "unwritable-parent":
+        real_mkdir = type(directory).mkdir
+
+        def denied_mkdir(path, *args, **kwargs):
+            if path == directory:
+                raise PermissionError("inert unwritable parent")
+            return real_mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(directory), "mkdir", denied_mkdir)
+    elif unsafe == "symlink":
         target = tmp_path / "target"
         target.mkdir(mode=0o700)
         directory.symlink_to(target, target_is_directory=True)
@@ -166,6 +200,13 @@ def test_unsafe_lock_directory_defers_before_head_read(
     assert writer.bind_io(io).review_main(["example/repo", "7"]) == 75
     assert "unsafe review execution lock directory" in capsys.readouterr().err
     assert not list(directory.glob("*.lock"))
+    if unsafe == "file":
+        assert directory.read_text() == "do not replace"
+    elif unsafe == "dangling-symlink":
+        assert directory.is_symlink()
+        assert not directory.exists()
+    elif unsafe == "relative":
+        assert not directory.exists()
 
 
 def test_private_lock_directory_reused(tmp_path, monkeypatch):
@@ -181,17 +222,22 @@ def test_private_lock_directory_reused(tmp_path, monkeypatch):
     assert len(list(directory.glob("*.lock"))) == 1
 
 
-def test_lock_directory_ignores_xdg_runtime_dir(tmp_path, monkeypatch):
-    """A cron/ssh caller (no XDG_RUNTIME_DIR) and a systemd unit must agree."""
+@pytest.mark.parametrize("state_home", ["custom-state", "relative-state", ""])
+def test_lock_directory_ignores_xdg_paths(tmp_path, monkeypatch, state_home):
+    """Cron/ssh and systemd callers agree despite differing XDG environments."""
     from gptme_review import execution_lock
 
     monkeypatch.delenv("GPTME_REVIEW_LOCK_DIR", raising=False)
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    state = str(tmp_path / state_home) if state_home == "custom-state" else state_home
+    monkeypatch.setenv("XDG_STATE_HOME", state)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    with_runtime = execution_lock.lock_directory()
+    with_xdg = execution_lock.lock_directory()
     monkeypatch.delenv("XDG_RUNTIME_DIR")
-    assert execution_lock.lock_directory() == with_runtime
-    assert with_runtime == tmp_path / "state" / "gptme-review" / "locks"
+    monkeypatch.delenv("XDG_STATE_HOME")
+    monkeypatch.chdir(tmp_path)
+    assert execution_lock.lock_directory() == with_xdg
+    assert with_xdg == tmp_path / ".local" / "state" / "gptme-review" / "locks"
 
 
 def test_exception_releases_lock(tmp_path, monkeypatch):
