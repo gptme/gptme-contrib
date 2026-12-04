@@ -52,12 +52,13 @@ _STRONG_RE = re.compile(
   | agent-msg\s+send | gptmail\s+\S*\s*send
 )"""
 )
-# A write needs a call. ``os.makedirs=lambda *a, **k: None`` is a probe
-# stubbing writes out, not a write (production false positive, 2026-12-03:
-# a read-only PM Explore child labelled acting).
+# Ignore assignment stubs such as ``os.makedirs=lambda *a, **k: None``
+# (production false positive, 2026-12-03). Keep references: map/partial can
+# invoke these functions without a call immediately after their names.
 _PY_WRITE_RE = re.compile(
     r"""(?x)open\(\s*[^)]*,\s*['"](?:w|a|wb|ab)['"] | \.write_text\( | \.write_bytes\(
-      | \bshutil\.(copy\w*|move|rmtree)\s*\( | \bos\.(remove|rename|unlink|makedirs)\s*\(
+      | \bshutil\.(copy\w*|move|rmtree)(?!\w|\s*=(?!=))
+      | \bos\.(remove|rename|unlink|makedirs)(?!\w|\s*=(?!=))
       | \.unlink\( | \.mkdir\("""
 )
 _FILEOPS_RE = re.compile(
