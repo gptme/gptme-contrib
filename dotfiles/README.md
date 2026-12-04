@@ -40,6 +40,30 @@ The dotfiles install global git hooks that apply to ALL repositories:
 - **Worktree tracking**: Validates upstream tracking before push
 - Prevents pushing to wrong branches
 
+#### Protecting Git history
+
+The pre-push hook can restrict where commits descended from a protected commit
+may be pushed. Configure one or more full commit IDs and the allowed push URLs
+for those commits.
+
+```bash
+git config --global --add push.protectedHistoryRoot "$protected_commit_id"
+git config --global --add push.protectedHistoryAllowedUrl git@code.example.org:team/private.git
+git config --global --add push.protectedHistoryAllowedUrl https://code.example.org/team/private.git
+```
+
+Use global configuration to apply the policy across clones, or local
+configuration for a repository and its linked worktrees. All configured roots
+share the URL allowlist. The hook matches the actual push URL exactly, including
+for explicit URLs and remotes with a separate push URL. List each accepted
+spelling, using URLs without embedded credentials and absolute paths for local
+destinations.
+
+The check is inactive until a root is configured. A complete repository without
+any of the configured commits can still push to other URLs. A shallow clone
+with a configured policy needs full history before it can push commits to other
+URLs. Ref deletions and tags pointing to trees or blobs pass the history check.
+
 #### post-checkout
 - **Branch base warning**: Shows warning when checking out branch not based on origin/master
 - Helps catch branching issues early
