@@ -1504,8 +1504,8 @@ check_greptile_scores() {
         local state_file="$STATE_DIR/${repo_safe}-pr-${pr_number}-greptile.state"
         local now
         now=$(date +%s)
-        local last_state last_score last_timestamp last_sha last_verdict
-        last_state="" last_score="" last_timestamp=0 last_sha="" last_verdict=""
+        local last_state last_score last_timestamp last_sha last_verdict last_reviewed_sha
+        last_state="" last_score="" last_timestamp=0 last_sha="" last_verdict="" last_reviewed_sha=""
         if [ -f "$state_file" ]; then
             last_state=$(cat "$state_file")
             last_score=$(echo "$last_state" | cut -d: -f1)
@@ -1514,6 +1514,8 @@ check_greptile_scores() {
             # 4th field added later; state files written before it yield "" here,
             # which reads as "no cached verdict" and simply costs one refetch.
             last_verdict=$(echo "$last_state" | cut -d: -f4)
+            # Field 6: the commit Greptile's score covers ("Last reviewed commit").
+            last_reviewed_sha=$(echo "$last_state" | cut -d: -f6)
         fi
 
         # The persisted timestamp means "when we last FETCHED", not "when we last
@@ -1533,10 +1535,11 @@ check_greptile_scores() {
         # Require a non-empty last_score: if the previous cycle wrote an empty first
         # field (Greptile dark), we must re-fetch so a real score posted by Greptile
         # during the TTL window is not silently ignored.
-        local greptile_score=""
+        local greptile_score="" greptile_reviewed_sha=""
         if [ -n "$last_state" ] && [ -n "$last_score" ] && [ "$last_sha" = "$head_sha" ] \
                 && [ $(( now - last_timestamp )) -lt "$fetch_cache_ttl" ]; then
             greptile_score="$last_score"
+            greptile_reviewed_sha="$last_reviewed_sha"
         else
             # Fetch issue comments and find Greptile review comment with a score.
             # Uses --paginate to handle PRs with >30 comments (default page size).
@@ -1546,11 +1549,21 @@ check_greptile_scores() {
             # The filter runs over the flattened all-pages list, so `last` is the
             # most recent Greptile comment overall.
             fetched_at="$now"
-            greptile_score=$(fetch_issue_comments_json "$repo" "$pr_number" \
+            # Also capture the commit the score covers: the score persists across
+            # pushes and rebases until Greptile re-reviews, so it is not evidence
+            # about $head_sha (aw-android#387 cited a pre-rebase 5/5 as current).
+            local greptile_line
+            greptile_line=$(fetch_issue_comments_json "$repo" "$pr_number" \
                 | jq -r '
                     [.[] | select(.user.login // "" | test("greptile"; "i"))] | last |
-                    .body // "" | capture("Score: (?<n>[0-9])/5") | .n // empty
+                    (.body // "") as $b |
+                    ($b | capture("Score: (?<n>[0-9])/5") | .n) as $n |
+                    (($b | capture("Last reviewed commit:[^\n]*/commit/(?<s>[0-9a-f]{7,40})") | .s) // "") as $s |
+                    "\($n) \($s)"
                 ' 2>/dev/null || true)
+            greptile_score="${greptile_line%% *}"
+            greptile_reviewed_sha=""
+            [ "$greptile_line" != "${greptile_line#* }" ] && greptile_reviewed_sha="${greptile_line#* }"
         fi
 
         # No Greptile review or no score found — Greptile may be dark on this
@@ -1661,7 +1674,7 @@ check_greptile_scores() {
                 # simply unreviewed yet, and the sweep re-reviews within minutes.
                 # Emitting a fix item off an unmeasured head would nag on PRs
                 # that may well be clean.
-                echo "${greptile_score}:${fetched_at}:${head_sha}:${ai_verdict}" > "$state_file"
+                echo "${greptile_score}:${fetched_at}:${head_sha}:${ai_verdict}::${greptile_reviewed_sha}" > "$state_file"
                 continue
             fi
         fi
@@ -1693,7 +1706,7 @@ check_greptile_scores() {
             # Otherwise: score changed or new commits pushed — always re-emit
         else
             # First time seeing this PR — seed state, don't report
-            echo "${greptile_score}:${fetched_at}:${head_sha}:${ai_verdict}" > "$state_file"
+            echo "${greptile_score}:${fetched_at}:${head_sha}:${ai_verdict}::${greptile_reviewed_sha}" > "$state_file"
             continue
         fi
 
@@ -1708,7 +1721,7 @@ check_greptile_scores() {
             # the dispatch source is our reviewer, not Greptile.
             [ "$greptile_score" -ge 5 ] 2>/dev/null && item_source="ai-review"
         fi
-        echo "${greptile_score}:${fetched_at}:${head_sha}:${ai_verdict}" > "$state_file"
+        echo "${greptile_score}:${fetched_at}:${head_sha}:${ai_verdict}::${greptile_reviewed_sha}" > "$state_file"
         emit_item "$item_type" "$repo" "$pr_number" "$pr_title" "$detail" "$item_source" "$item_severity"
     done
 }
@@ -2390,6 +2403,15 @@ check_merge_ready() {
             greptile_state_verdict=$(cut -d: -f4 < "$greptile_state_file")
             if [ "$greptile_state_verdict" = "dirty" ]; then
                 continue
+            fi
+            # The score survives pushes and rebases until Greptile re-reviews
+            # (field 6 is the commit it covers). It may still gate above, but the
+            # maintainer note must not present it as current-head approval:
+            # aw-android#387 was told "Greptile 5/5" for a pre-rebase head.
+            local greptile_reviewed_sha
+            greptile_reviewed_sha=$(cut -d: -f6 < "$greptile_state_file")
+            if [ -n "$greptile_reviewed_sha" ] && [[ "$head_sha" != "$greptile_reviewed_sha"* ]]; then
+                greptile_score=""
             fi
         fi
 
