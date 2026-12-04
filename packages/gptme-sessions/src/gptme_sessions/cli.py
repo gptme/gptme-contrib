@@ -31,6 +31,7 @@ from .discovery import (
     session_datetime_from_path,
 )
 from . import attribution
+from .index_cli import index_commands
 from .post_session import (
     VALID_AB_GROUPS,
     VALID_CONTEXT_TIERS,
@@ -4013,54 +4014,102 @@ def cost(
 
 @cli.command()
 @click.argument("query")
-@click.option("--days", default=30, show_default=True, help="Search sessions from last N days")
+@click.option(
+    "--days",
+    type=int,
+    default=None,
+    help="Only sessions from the last N days (default: all with an index, 30 without)",
+)
 @click.option(
     "--harness",
-    type=click.Choice(["gptme", "claude-code", "codex", "copilot"]),
+    type=click.Choice(["gptme", "claude-code", "codex", "copilot", "pi"]),
     default=None,
     help="Limit to a specific harness",
 )
 @click.option("--max-results", default=10, show_default=True, help="Max sessions to return")
-@click.option("--case-sensitive", is_flag=True, help="Case-sensitive search")
+@click.option("--case-sensitive", is_flag=True, help="Case-sensitive search (implies --scan)")
 @click.option("--no-snippets", is_flag=True, help="Show only session IDs, no text excerpts")
 @click.option("--json", "as_json", is_flag=True, help="Output JSON instead of formatted text")
 @click.option(
     "--file", "file_path", default=None, help="Only show sessions that touched this file path"
 )
+@click.option(
+    "--role",
+    type=click.Choice(["user", "assistant", "system", "tool_result"]),
+    default=None,
+    help="Only match turns with this role (needs the index)",
+)
+@click.option("--scan", is_flag=True, help="Ignore the index and scan transcripts for a substring")
 def search(
     query: str,
-    days: int,
+    days: int | None,
     harness: str | None,
     max_results: int,
     case_sensitive: bool,
     no_snippets: bool,
     as_json: bool,
     file_path: str | None,
+    role: str | None,
+    scan: bool,
 ) -> None:
     """Search session transcripts for a query string.
 
-    Performs case-insensitive substring search across session transcripts
-    and returns matching sessions ranked by recency then hit count.
+    With an index (see 'gptme-sessions index') this is ranked full-text search
+    over all indexed sessions: every word must occur in the same turn, and
+    "quoted phrases" match in order. Each excerpt carries a citation
+    (<session_id>:<seq>) that 'gptme-sessions read' accepts.
+
+    Without one, or with --scan or --case-sensitive, it is a substring scan of
+    the last 30 days, ranked by recency then hit count.
 
     Use --file to narrow results to sessions that touched a specific file:
 
-        gptme sessions search "module not found" --days 30
-        gptme sessions search "refactor" --file src/mymodule.py
+        gptme-sessions search "module not found" --days 30
+        gptme-sessions search "refactor" --file src/mymodule.py
     """
-    from .search import search_sessions
+    from .search import search_sessions, strip_controls
+    from .session_index import IndexMissing, search_index
 
-    msg = f"Searching {days}-day window for: {query!r}"
-    if file_path:
-        msg += f" (filtered to sessions touching {file_path!r})"
-    click.echo(msg, err=True)
-    results = search_sessions(
-        query=query,
-        harness=harness,
-        days=days,
-        max_results=max_results,
-        case_sensitive=case_sensitive,
-        file_path=file_path,
-    )
+    results = None
+    if not (scan or case_sensitive):
+        try:
+            found = search_index(
+                query,
+                harness=harness,
+                days=days,
+                max_results=max_results,
+                role=role,
+                file_path=file_path,
+            )
+        except IndexMissing as exc:
+            if role:
+                raise click.ClickException(str(exc))
+            click.echo(f"{exc} (scanning instead)", err=True)
+        else:
+            results = found.results
+            click.echo(
+                f"Searched the index for {query!r} (updated {found.updated_at or 'never'})",
+                err=True,
+            )
+            if found.partial:
+                click.echo("No turn has every term; showing partial matches.", err=True)
+    elif role:
+        raise click.UsageError("--role needs the index; drop --scan/--case-sensitive")
+
+    if results is None:
+        days = 30 if days is None else days
+        msg = f"Searching {days}-day window for: {query!r}"
+        if file_path:
+            msg += f" (filtered to sessions touching {file_path!r})"
+        click.echo(msg, err=True)
+        results = search_sessions(
+            query=query,
+            harness=harness,
+            days=days,
+            max_results=max_results,
+            case_sensitive=case_sensitive,
+            file_path=file_path,
+        )
 
     if as_json:
         import dataclasses
@@ -4091,18 +4140,19 @@ def search(
     click.echo(f"\nFound {len(results)} session(s):\n")
     for r in results:
         harness_label = f"[{r.harness}]"
-        click.echo(f"  {r.display_date}  {harness_label}  {r.session_id}  ({r.hit_count} hit(s))")
+        header = f"  {r.display_date}  {harness_label}  {r.session_id}  ({r.hit_count} hit(s))"
+        click.echo(strip_controls(header))
         if r.summary:
             # Strip terminal control characters to prevent ANSI injection from
             # untrusted session file content (e.g. crafted escape sequences).
             # Summary is shown regardless of --no-snippets; it is a concise
             # session description, not a text excerpt around the search match.
-            safe_summary = re.sub(r"[\x00-\x1f\x7f]", "", r.summary)
-            click.echo(f"    {safe_summary}")
+            click.echo(f"    {strip_controls(r.summary)}")
         if not no_snippets:
             for s in r.snippets:
                 role_label = s.role.upper()[:4]
-                click.echo(f"    [{role_label}] {s.text}")
+                cite = f"{s.citation}  " if s.citation else ""
+                click.echo(strip_controls(f"    {cite}[{role_label}] {s.text}"))
         click.echo()
 
 
@@ -4342,6 +4392,10 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
             click.echo(f"skipped {result['skipped_duplicate']} already-archived record(s)")
         for month, count in sorted(by_month.items()):
             click.echo(f"  {month}: {count}")
+
+
+for _command in index_commands:
+    cli.add_command(_command)
 
 
 def main() -> int:

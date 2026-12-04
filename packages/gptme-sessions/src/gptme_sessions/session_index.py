@@ -1,0 +1,894 @@
+"""SQLite/FTS5 index over normalized session transcripts.
+
+The index is a cache. The trajectories stay the source of truth, every row is
+derived from :func:`~gptme_sessions.transcript.read_transcript`, and deleting
+the file loses nothing that ``gptme-sessions index`` cannot rebuild.
+
+A turn is cited as ``<session_id>:<seq>``, where ``seq`` is the turn's position
+in the normalized transcript. Trajectories are append-only in normal use, so a
+citation keeps pointing at the same turn as the session grows.
+
+Session text can contain anything an agent saw, so the database is created
+0600 and is never placed inside a git work tree.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .discovery import (
+    discover_cc_sessions,
+    discover_codex_sessions,
+    discover_copilot_sessions,
+    discover_gptme_sessions,
+    discover_pi_sessions,
+)
+from .record import SessionRecord
+from .search import SearchResult, Snippet, _extract_summary, citable_session_id
+from .transcript import NormalizedMessage, read_transcript
+
+logger = logging.getLogger(__name__)
+
+# Bump whenever the schema, the text rendering or the transcript normalization
+# changes what a stored turn looks like: an index built by another version is
+# rebuilt instead of being mixed.
+INDEX_VERSION = 2
+
+INDEX_ENV = "GPTME_SESSIONS_INDEX"
+COMMIT_EVERY = 100  # files per transaction
+MAX_SNIPPETS = 3
+SNIPPET_CHARS = 400
+SQL_TIMEOUT_SECONDS = 20.0
+SQL_MAX_VALUE_BYTES = 16 * 1024 * 1024
+
+_SCHEMA = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE sessions (
+    key INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    session_name TEXT,
+    project TEXT,
+    model TEXT,
+    started_at TEXT,
+    last_activity TEXT,
+    path TEXT NOT NULL UNIQUE,
+    turn_count INTEGER NOT NULL,
+    record_id TEXT,
+    category TEXT,
+    outcome TEXT,
+    duration_seconds INTEGER,
+    token_count INTEGER,
+    cost_usd REAL,
+    deliverables TEXT
+);
+CREATE INDEX sessions_by_id ON sessions(session_id);
+CREATE INDEX sessions_by_record ON sessions(record_id);
+CREATE INDEX sessions_by_start ON sessions(started_at);
+CREATE TABLE files (
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    error TEXT
+);
+CREATE TABLE turn_rows (
+    id INTEGER PRIMARY KEY,
+    session_key INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    ts TEXT,
+    role TEXT NOT NULL,
+    tool_name TEXT,
+    is_error INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL
+);
+CREATE UNIQUE INDEX turn_rows_by_seq ON turn_rows(session_key, seq);
+CREATE VIEW turns AS
+    SELECT t.id AS id, s.session_id AS session_id, t.seq AS seq, t.ts AS ts,
+           t.role AS role, t.tool_name AS tool_name, t.is_error AS is_error,
+           t.text AS text,
+           (CASE WHEN (SELECT count(*) FROM sessions other
+                       WHERE other.session_id = s.session_id) = 1
+                 THEN s.session_id ELSE s.path END) || ':' || t.seq AS citation
+    FROM turn_rows t JOIN sessions s ON s.key = t.session_key;
+CREATE VIRTUAL TABLE turns_fts USING fts5(
+    text, content='turn_rows', content_rowid='id', tokenize='porter unicode61'
+);
+CREATE TRIGGER turn_rows_ai AFTER INSERT ON turn_rows BEGIN
+    INSERT INTO turns_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER turn_rows_ad AFTER DELETE ON turn_rows BEGIN
+    INSERT INTO turns_fts(turns_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+"""
+
+# What `schema` documents; the remaining objects are FTS and bookkeeping internals.
+PUBLIC_TABLES = ("sessions", "turns", "turns_fts")
+
+
+class SessionIndexError(Exception):
+    """The index cannot be used as asked; the message says what to do."""
+
+
+class IndexMissing(SessionIndexError):
+    """No usable index exists yet."""
+
+
+# ---------------------------------------------------------------------------
+# Location and permissions
+# ---------------------------------------------------------------------------
+
+
+def default_index_path() -> Path:
+    """Index location: ``$GPTME_SESSIONS_INDEX``, else the local data dir.
+
+    Deliberately not the session-records directory: that one is often pointed
+    (or symlinked) into an agent's git workspace, where transcripts must not go.
+    """
+    env = os.environ.get(INDEX_ENV)
+    if env:
+        return Path(env).expanduser()
+    data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(data_home) if data_home else Path.home() / ".local" / "share"
+    return base / "gptme-sessions-index" / "index.db"
+
+
+def _check_location(path: Path) -> None:
+    resolved = path.resolve()
+    for parent in resolved.parents:
+        if (parent / ".git").exists():
+            raise SessionIndexError(
+                f"refusing to put the session index inside a git work tree ({parent}); "
+                f"set {INDEX_ENV} to a local, unsynced path"
+            )
+
+
+def _create_private(path: Path) -> None:
+    """Create (or tighten) the database file so only the owner can read it."""
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, mode=0o700)
+    # SQLite gives the -wal and -shm files the mode of the main database.
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _writer_lock(path: Path) -> Iterator[None]:
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SessionIndexError("another index run is already in progress") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _remove_db(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Connections
+# ---------------------------------------------------------------------------
+
+
+def _stored_version(conn: sqlite3.Connection) -> int | None:
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    return int(row[0]) if row else None
+
+
+def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
+    """Open the index for writing; caller holds the writer lock.
+
+    Inspect existing files read-only before chmod, WAL setup or deletion. Even
+    --rebuild only discards a recognizable index, never an arbitrary file at a
+    misconfigured path. An unrecognizable corrupt index must be moved aside by
+    its owner, since we cannot distinguish it from unrelated data.
+    """
+    version = None
+    if path.exists():
+        try:
+            # immutable also prevents SQLite from touching unrelated sidecars.
+            with closing(
+                sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            ) as probe:
+                version = _stored_version(probe)
+                tables = {
+                    row[0]
+                    for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                }
+            recognized = (
+                version is not None
+                and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
+            )
+        except (sqlite3.DatabaseError, ValueError, TypeError):
+            recognized = False
+        if not recognized:
+            raise SessionIndexError(
+                f"refusing to overwrite a file that is not a recognizable session index: {path}; "
+                f"set {INDEX_ENV} to a new path or move this file aside yourself"
+            )
+        if rebuild or version != INDEX_VERSION:
+            _remove_db(path)
+            version = None
+    _create_private(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-65536")
+        if version is None:
+            conn.executescript(_SCHEMA)
+            conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
+            conn.commit()
+            # Keep the recognition schema in the main file, even if a later
+            # indexing batch crashes before SQLite checkpoints its WAL.
+            conn.execute("PRAGMA wal_checkpoint(FULL)")
+        return conn
+    except sqlite3.DatabaseError as exc:
+        conn.close()
+        raise SessionIndexError(f"could not initialize the session index at {path}: {exc}") from exc
+
+
+def open_reader(path: Path | None = None) -> sqlite3.Connection:
+    """Open the index read-only. Raises :class:`IndexMissing` if unusable."""
+    path = path or default_index_path()
+    if not path.is_file():
+        raise IndexMissing(f"no session index at {path}; run 'gptme-sessions index' first")
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    if _stored_version(conn) != INDEX_VERSION:
+        conn.close()
+        raise IndexMissing(
+            "the session index is unreadable or from another version; run 'gptme-sessions index'"
+        )
+    return conn
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")
+
+
+def _render_input(tool_input: dict[str, Any]) -> str:
+    """Tool arguments as text, with string values verbatim (not JSON-escaped)."""
+    lines = []
+    for name, value in tool_input.items():
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        lines.append(f"{name}: {text}")
+    return "\n".join(lines)
+
+
+def render_turn(msg: NormalizedMessage) -> str:
+    """The stored text of one turn: content, then tool arguments if any."""
+    parts = [msg.content] if msg.content else []
+    if msg.tool_input:
+        parts.append(_render_input(msg.tool_input))
+    text = "\n".join(parts)
+    # Embedded images are unsearchable and can dwarf the rest of the session.
+    text = _BASE64_RUN_RE.sub(lambda m: f"[{len(m.group())} base64 chars omitted]", text)
+    # Lone surrogates cannot be stored as UTF-8; NUL truncates text in SQL functions.
+    return text.encode("utf-8", "replace").decode("utf-8").replace("\x00", "�")
+
+
+# ---------------------------------------------------------------------------
+# Building
+# ---------------------------------------------------------------------------
+
+_DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
+    "gptme": lambda start, end: discover_gptme_sessions(start, end),
+    "claude-code": lambda start, end: discover_cc_sessions(start, end),
+    "codex": lambda start, end: discover_codex_sessions(start, end),
+    "copilot": lambda start, end: discover_copilot_sessions(start, end),
+    "pi": lambda start, end: discover_pi_sessions(start, end),
+}
+
+
+def discover_paths(days: int | None = None) -> list[Path]:
+    """Trajectory files of every discoverable session, sorted and deduplicated."""
+    end = date.max if days is None else date.today() + timedelta(days=1)
+    start = date.min if days is None else date.today() - timedelta(days=days)
+    found: set[Path] = set()
+    for discover in _DISCOVERERS.values():
+        for path in discover(start, end):
+            jsonl = path / "conversation.jsonl" if path.is_dir() else path
+            if jsonl.is_file():
+                found.add(jsonl.resolve())
+    return sorted(found)
+
+
+@dataclass
+class BuildStats:
+    discovered: int = 0
+    indexed: int = 0
+    unchanged: int = 0
+    failed: int = 0
+    removed: int = 0
+    seconds: float = 0.0
+
+
+def _delete_session(conn: sqlite3.Connection, path: str) -> None:
+    row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
+    if row:
+        conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
+        conn.execute("DELETE FROM sessions WHERE key = ?", row)
+
+
+def _index_file(conn: sqlite3.Connection, path: Path, size: int, mtime_ns: int) -> bool:
+    """(Re)index one trajectory. Returns False when it could not be parsed."""
+    error = None
+    transcript = None
+    try:
+        transcript = read_transcript(path)
+        rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
+    except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
+        error = f"{type(exc).__name__}: {exc}"[:200]
+        logger.debug("cannot index %s: %s", path, exc)
+
+    _delete_session(conn, str(path))
+    if transcript is not None and error is None:
+        cur = conn.execute(
+            "INSERT INTO sessions (session_id, harness, session_name, project, model,"
+            " started_at, last_activity, path, turn_count) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                citable_session_id(transcript, path),
+                transcript.harness,
+                transcript.session_name,
+                transcript.project,
+                transcript.model,
+                transcript.started_at,
+                transcript.last_activity,
+                str(path),
+                len(rendered),
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO turn_rows (session_key, seq, ts, role, tool_name, is_error, text)"
+            " VALUES (?,?,?,?,?,?,?)",
+            [
+                (cur.lastrowid, seq, m.timestamp, m.role, m.tool_name, int(m.is_error), text)
+                for seq, m, text in rendered
+            ],
+        )
+    # Failures are remembered too, so a broken file is retried only when it changes.
+    conn.execute(
+        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error) VALUES (?,?,?,?)",
+        (str(path), size, mtime_ns, error),
+    )
+    return error is None
+
+
+def _join_records(conn: sqlite3.Connection, records: list[SessionRecord]) -> None:
+    """Copy session-record fields onto indexed sessions, matched by trajectory."""
+    fields = (
+        "record_id",
+        "category",
+        "outcome",
+        "duration_seconds",
+        "token_count",
+        "cost_usd",
+        "deliverables",
+    )
+    key_by_path = {p: k for p, k in conn.execute("SELECT path, key FROM sessions")}
+    wanted: dict[int, tuple[Any, ...]] = {}
+    resolved: dict[str, str] = {}
+    for rec in records:
+        if not rec.trajectory_path:
+            continue
+        raw = rec.trajectory_path
+        if raw not in resolved:
+            resolved[raw] = raw if raw in key_by_path else os.path.realpath(raw)
+        key = key_by_path.get(resolved[raw])
+        if key is not None:
+            wanted[key] = (
+                rec.session_id,
+                rec.category,
+                rec.outcome,
+                rec.duration_seconds,
+                rec.token_count,
+                rec.cost_usd,
+                json.dumps(rec.deliverables) if rec.deliverables else None,
+            )
+    columns = ", ".join(fields)
+    current = {
+        row[0]: row[1:]
+        for row in conn.execute(f"SELECT key, {columns} FROM sessions")  # noqa: S608
+    }
+    empty = (None,) * len(fields)
+    updates = [
+        (*wanted.get(key, empty), key)
+        for key, values in current.items()
+        if values != wanted.get(key, empty)
+    ]
+    assignments = ", ".join(f"{name} = ?" for name in fields)
+    conn.executemany(f"UPDATE sessions SET {assignments} WHERE key = ?", updates)  # noqa: S608
+
+
+def build_index(
+    path: Path | None = None,
+    *,
+    rebuild: bool = False,
+    days: int | None = None,
+    paths: list[Path] | None = None,
+    records: list[SessionRecord] | None = None,
+    progress: Callable[[int, int], None] | None = None,
+) -> BuildStats:
+    """Bring the index up to date with the trajectories on disk.
+
+    Only files whose size or mtime changed are re-read. Sessions whose
+    trajectory no longer exists are dropped, so the result equals a rebuild.
+    """
+    began = time.monotonic()
+    # Use the same target for validation, locking, deletion and creation.
+    path = (path or default_index_path()).resolve()
+    _check_location(path)
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, mode=0o700)
+    stats = BuildStats()
+    with _writer_lock(path), closing(_open_writer(path, rebuild)) as conn:
+        found = discover_paths(days) if paths is None else sorted({p.resolve() for p in paths})
+        stats.discovered = len(found)
+        known = {
+            row[0]: (row[1], row[2])
+            for row in conn.execute("SELECT path, size, mtime_ns FROM files")
+        }
+        for known_path in known:
+            if not os.path.lexists(known_path):
+                _delete_session(conn, known_path)
+                conn.execute("DELETE FROM files WHERE path = ?", (known_path,))
+                stats.removed += 1
+        pending = 0
+        for i, source in enumerate(found):
+            try:
+                # Stat before reading: a write during the read looks like a
+                # change next time instead of being missed.
+                st = source.stat()
+            except OSError:
+                stats.failed += 1
+                continue
+            if known.get(str(source)) == (st.st_size, st.st_mtime_ns):
+                stats.unchanged += 1
+            else:
+                if _index_file(conn, source, st.st_size, st.st_mtime_ns):
+                    stats.indexed += 1
+                else:
+                    stats.failed += 1
+                pending += 1
+                if pending >= COMMIT_EVERY:
+                    conn.commit()
+                    pending = 0
+            if progress:
+                progress(i + 1, len(found))
+        _join_records(conn, records or [])
+        conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)",
+            (datetime.now(timezone.utc).isoformat(timespec="seconds"),),
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    stats.seconds = time.monotonic() - began
+    return stats
+
+
+def content_digest(conn: sqlite3.Connection) -> str:
+    """Hash of the logical contents, independent of surrogate keys."""
+    digest = hashlib.sha256()
+    for query in (
+        "SELECT session_id, harness, session_name, project, model, started_at, last_activity,"
+        " path, turn_count, record_id, category, outcome, duration_seconds, token_count,"
+        " cost_usd, deliverables FROM sessions ORDER BY path",
+        "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
+        " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
+    ):
+        for row in conn.execute(query):
+            digest.update(repr(row).encode())
+    return digest.hexdigest()
+
+
+def updated_at(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'updated_at'").fetchone()
+    return row[0] if row else None
+
+
+# ---------------------------------------------------------------------------
+# Search
+# ---------------------------------------------------------------------------
+
+_QUERY_PART_RE = re.compile(r'"([^"]+)"|(\S+)')
+
+
+def query_terms(query: str) -> list[str]:
+    """Split a query into words and "quoted phrases", as quoted FTS5 strings.
+
+    Quoting each part keeps punctuation, FTS operators and identifiers such as
+    ``copy-on-write`` or ``foo(bar)`` from being parsed as FTS5 syntax.
+    """
+    terms = []
+    for phrase, word in _QUERY_PART_RE.findall(query):
+        part = (phrase or word).replace('"', " ")
+        if any(ch.isalnum() for ch in part):
+            terms.append(f'"{part}"')
+    return terms
+
+
+@dataclass
+class IndexSearch:
+    results: list[SearchResult] = field(default_factory=list)
+    partial: bool = False  # no turn matched every term; ranked by any-term match
+    updated_at: str | None = None
+
+
+def _ranked_turns(
+    conn: sqlite3.Connection,
+    match: str,
+    harness: str | None,
+    days: int | None,
+    role: str | None,
+    file_path: str | None,
+    max_results: int,
+) -> list[tuple[Any, ...]]:
+    """The best turns of the best sessions, ranked by each session's best turn.
+
+    Sessions are picked over all matching turns, so one long session with many
+    hits cannot crowd the others out.
+    """
+    where = ["turns_fts MATCH ?"]
+    params: list[Any] = [match]
+    if harness:
+        where.append("s.harness = ?")
+        params.append(harness)
+    if role:
+        where.append("t.role = ?")
+        params.append(role)
+    if days is not None:
+        where.append("s.started_at >= ?")
+        params.append((date.today() - timedelta(days=days)).isoformat())
+    touched = ""
+    if file_path:
+        touched = (
+            " AND EXISTS (SELECT 1 FROM turn_rows f WHERE f.session_key = r.key"
+            " AND instr(lower(f.text), lower(?)))"
+        )
+        params.append(file_path)
+    sql = f"""
+        WITH m AS MATERIALIZED (
+            SELECT s.key AS key, s.path AS path, t.id AS id, t.seq AS seq, t.role AS role,
+                   bm25(turns_fts) AS rank
+            FROM turns_fts JOIN turn_rows t ON t.id = turns_fts.rowid
+            JOIN sessions s ON s.key = t.session_key
+            WHERE {" AND ".join(where)}
+        ), r AS (
+            SELECT *, row_number() OVER w AS n, count(*) OVER (PARTITION BY key) AS hits,
+                   min(rank) OVER (PARTITION BY key) AS best
+            FROM m WINDOW w AS (PARTITION BY key ORDER BY rank, seq)
+        ), top AS (
+            SELECT key FROM r WHERE n = 1{touched} ORDER BY best, path LIMIT ?
+        )
+        SELECT s.key, s.session_id, s.harness, s.path, s.started_at, r.seq, r.role, r.id, r.hits,
+               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id)
+        FROM top JOIN r ON r.key = top.key JOIN sessions s ON s.key = top.key
+        WHERE r.n <= ? ORDER BY r.best, r.path, r.n
+    """  # noqa: S608 — fixed fragments, bound values
+    return conn.execute(sql, (*params, max_results, MAX_SNIPPETS)).fetchall()
+
+
+def _snippet(conn: sqlite3.Connection, match: str, turn_id: int) -> str:
+    row = conn.execute(
+        "SELECT snippet(turns_fts, 0, '', '', '…', 48) FROM turns_fts"
+        " WHERE turns_fts MATCH ? AND rowid = ?",
+        (match, turn_id),
+    ).fetchone()
+    text = " ".join((row[0] if row else "").split())
+    return text if len(text) <= SNIPPET_CHARS else text[:SNIPPET_CHARS] + "…"
+
+
+def _summary(conn: sqlite3.Connection, session_key: int) -> str | None:
+    rows = conn.execute(
+        "SELECT role, substr(text, 1, 2000) FROM turn_rows WHERE session_key = ?"
+        " AND role IN ('user', 'assistant') AND tool_name IS NULL ORDER BY seq LIMIT 10",
+        (session_key,),
+    )
+    return _extract_summary([NormalizedMessage(role=r, content=t) for r, t in rows])
+
+
+def search_index(
+    query: str,
+    *,
+    path: Path | None = None,
+    harness: str | None = None,
+    days: int | None = None,
+    max_results: int = 10,
+    role: str | None = None,
+    file_path: str | None = None,
+) -> IndexSearch:
+    """Ranked full-text search, best sessions first.
+
+    Every term must occur in the same turn; when nothing does, falls back to
+    any-term matching and says so through ``partial``.
+    """
+    terms = query_terms(query)
+    with closing(open_reader(path)) as conn:
+        # Ranking and follow-up lookups must see the same rows while a writer
+        # replaces sessions (SQLite may reuse their integer keys).
+        conn.execute("BEGIN")
+        out = IndexSearch(updated_at=updated_at(conn))
+        if not terms:
+            return out
+        match = " ".join(terms)
+        rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
+        if not rows and len(terms) > 1:
+            match = " OR ".join(terms)
+            rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
+            out.partial = bool(rows)
+        grouped: dict[int, SearchResult] = {}
+        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id in rows:
+            result = grouped.get(key)
+            if result is None:
+                started = None
+                if started_at:
+                    try:
+                        started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+                    except ValueError:
+                        pass
+                result = grouped[key] = SearchResult(
+                    session_id=session_id,
+                    harness=h,
+                    path=p,
+                    hit_count=hits,
+                    started_at=started,
+                    summary=_summary(conn, key),
+                )
+            # Copies of a session share its id; only the path tells them apart.
+            cited = session_id if same_id == 1 else p
+            result.snippets.append(
+                Snippet(
+                    role=turn_role,
+                    text=_snippet(conn, match, turn_id),
+                    citation=f"{cited}:{seq}",
+                )
+            )
+        out.results = list(grouped.values())
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Reading turns
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Turn:
+    citation: str
+    seq: int
+    ts: str | None
+    role: str
+    tool_name: str | None
+    is_error: bool
+    text: str
+    total_chars: int
+    offset: int = 0  # characters of the turn skipped before ``text``
+
+
+def parse_citation(ref: str) -> tuple[str, int | None]:
+    """Split ``<session_id>:<seq>``; a bare session id has no ``seq``."""
+    head, sep, tail = ref.rpartition(":")
+    if sep and head and tail.isascii() and tail.isdigit():
+        return head, int(tail)
+    return ref, None
+
+
+def _resolve_session(conn: sqlite3.Connection, ref: str) -> tuple[int, str, int]:
+    columns = "SELECT key, session_id, turn_count, path FROM sessions WHERE "
+    escaped = ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    for where, value in (
+        ("session_id = ?", ref),
+        ("path = ?", ref),
+        ("record_id = ?", ref),
+        ("session_id LIKE ? ESCAPE '\\'", escaped + "%"),
+    ):
+        rows = conn.execute(f"{columns}{where} ORDER BY path LIMIT 6", (value,)).fetchall()  # noqa: S608
+        if len(rows) == 1:
+            return rows[0][0], rows[0][1], rows[0][2]
+        if rows:
+            options = "\n".join(f"  {r[1]}  {r[3]}" for r in rows[:5])
+            more = "\n  …" if len(rows) > 5 else ""
+            raise SessionIndexError(
+                f"{ref!r} matches more than one session; use the path:\n{options}{more}"
+            )
+    raise SessionIndexError(f"no indexed session matches {ref!r}")
+
+
+def read_turns(
+    ref: str,
+    *,
+    around: int | None = None,
+    window: int = 3,
+    max_chars: int = 2000,
+    offset: int = 0,
+    find: str | None = None,
+    path: Path | None = None,
+) -> tuple[str, int, list[Turn]]:
+    """Verbatim turns around ``seq``: (session_id, session turn count, turns).
+
+    ``offset`` skips characters in the turn at ``around``, to page through one
+    that is longer than ``max_chars``; ``find`` picks the offset so that the
+    first case-insensitive occurrence of a string is shown.
+    """
+    session_ref, cited = parse_citation(ref)
+    with closing(open_reader(path)) as conn:
+        conn.execute("BEGIN")
+        try:
+            key, session_id, total = _resolve_session(conn, session_ref)
+        except SessionIndexError:
+            # A session id may itself end in ":<digits>".
+            if cited is None:
+                raise
+            key, session_id, total = _resolve_session(conn, ref)
+            cited = None
+        center = around if around is not None else cited
+        if center is None:
+            center = 0
+        if not 0 <= center < total:
+            raise SessionIndexError(
+                f"{session_id} has turns 0..{total - 1}; there is no turn {center}"
+            )
+        if find:
+            # lower() maps only ASCII in SQLite, so positions match the stored text.
+            hit = conn.execute(
+                "SELECT instr(lower(text), lower(?)) FROM turn_rows"
+                " WHERE session_key = ? AND seq = ?",
+                (find, key, center),
+            ).fetchone()
+            if not hit or not hit[0]:
+                raise SessionIndexError(f"{session_id}:{center} does not contain {find!r}")
+            offset = max(0, hit[0] - 1 - max_chars // 4)
+        citation_ref = conn.execute(
+            "SELECT CASE WHEN (SELECT count(*) FROM sessions WHERE session_id = ?) = 1"
+            " THEN session_id ELSE path END FROM sessions WHERE key = ?",
+            (session_id, key),
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT seq, ts, role, tool_name, is_error,"
+            " substr(text, CASE WHEN seq = ? THEN ? ELSE 1 END, ?), length(text)"
+            " FROM turn_rows WHERE session_key = ? AND seq BETWEEN ? AND ? ORDER BY seq",
+            (center, offset + 1, max_chars, key, center - window, center + window),
+        ).fetchall()
+    turns = [
+        Turn(
+            f"{citation_ref}:{seq}",
+            seq,
+            ts,
+            role,
+            tool,
+            bool(err),
+            text,
+            chars,
+            offset if seq == center else 0,
+        )
+        for seq, ts, role, tool, err, text, chars in rows
+    ]
+    return session_id, total, turns
+
+
+# ---------------------------------------------------------------------------
+# Read-only SQL
+# ---------------------------------------------------------------------------
+
+_ALLOWED_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_RECURSIVE,
+}
+# fts5 reads PRAGMA data_version itself; the others only describe the schema.
+_ALLOWED_PRAGMAS = {"data_version", "table_info", "table_xinfo", "index_list", "index_info"}
+_DENIED_FUNCTIONS = {"load_extension", "fts3_tokenizer", "readfile", "writefile", "edit"}
+
+
+def _authorize(action: int, arg1: Any, arg2: Any, _db: Any, _source: Any) -> int:
+    if action in _ALLOWED_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION:
+        denied = (arg2 or "").lower() in _DENIED_FUNCTIONS
+        return sqlite3.SQLITE_DENY if denied else sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        # A value for table_info is the table name; data_version takes none.
+        name = (arg1 or "").lower()
+        if name in _ALLOWED_PRAGMAS and (name != "data_version" or arg2 is None):
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def clip(value: Any, limit: int) -> Any:
+    """Shorten a long value for display, saying how long it was."""
+    if isinstance(value, bytes):
+        value = value[:limit].hex() if len(value) > limit else value.hex()
+    if isinstance(value, str) and len(value) > limit:
+        return f"{value[:limit]}… [{len(value)} chars]"
+    return value
+
+
+def run_sql(
+    query: str,
+    *,
+    path: Path | None = None,
+    limit: int = 100,
+    max_chars: int | None = None,
+    timeout: float = SQL_TIMEOUT_SECONDS,
+) -> tuple[list[str], list[tuple[Any, ...]], bool]:
+    """Run one read-only statement: (columns, rows, truncated).
+
+    ``max_chars`` shortens long values as rows arrive, so a wide result is
+    never held in memory whole.
+    """
+    with closing(open_reader(path)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        if hasattr(conn, "setlimit"):  # Python 3.11+
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SQL_MAX_VALUE_BYTES)
+        deadline = time.monotonic() + timeout
+        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
+        conn.set_authorizer(_authorize)
+        try:
+            cur = conn.execute(query)
+            rows: list[tuple[Any, ...]] = []
+            truncated = False
+            for row in cur:
+                if len(rows) >= limit:
+                    truncated = True
+                    break
+                rows.append(tuple(clip(v, max_chars) for v in row) if max_chars else row)
+        except (sqlite3.Error, sqlite3.Warning) as exc:
+            if "interrupted" in str(exc):
+                raise SessionIndexError(f"query stopped after {timeout:g}s; narrow it") from exc
+            if "not authorized" in str(exc) or "prohibited" in str(exc):
+                raise SessionIndexError(f"only read-only queries are allowed ({exc})") from exc
+            hint = ""
+            if "fts5: syntax error" in str(exc) or "MATCH" in query.upper():
+                hint = ' (in MATCH, double-quote terms with punctuation: \'"gptme.ai" OR "a-b"\')'
+            raise SessionIndexError(f"SQL error: {exc}{hint}") from exc
+        columns = [c[0] for c in cur.description or []]
+        return columns, rows, truncated
+
+
+def describe(path: Path | None = None, samples: int = 2) -> list[dict[str, Any]]:
+    """Tables, columns, row counts and sample rows, for writing queries."""
+    out: list[dict[str, Any]] = []
+    with closing(open_reader(path)) as conn:
+        for name in PUBLIC_TABLES:
+            columns = [
+                {"name": row[1], "type": row[2] or ""}
+                for row in conn.execute(f"PRAGMA table_info({name})")
+            ]
+            entry: dict[str, Any] = {"table": name, "columns": columns}
+            # The FTS table mirrors turns; counting or sampling it says nothing new.
+            if name != "turns_fts":
+                source = "turn_rows" if name == "turns" else name
+                entry["rows"] = conn.execute(f"SELECT count(*) FROM {source}").fetchone()[0]  # noqa: S608
+                cur = conn.execute(f"SELECT * FROM {name} LIMIT ?", (samples,))  # noqa: S608
+                names = [c[0] for c in cur.description]
+                entry["samples"] = [dict(zip(names, row)) for row in cur]
+            out.append(entry)
+    return out

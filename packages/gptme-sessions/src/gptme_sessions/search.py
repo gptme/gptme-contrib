@@ -3,7 +3,8 @@
 Provides case-insensitive substring search across gptme and Claude Code session
 transcripts, using ``read_transcript()`` for harness-agnostic normalization.
 
-Performance: linear scan over 500 sessions ≈ 80ms — no index required for v1.
+This is the fallback when no index has been built (see ``session_index``): a
+linear scan, so it defaults to a recent window.
 """
 
 from __future__ import annotations
@@ -19,8 +20,9 @@ from .discovery import (
     discover_codex_sessions,
     discover_copilot_sessions,
     discover_gptme_sessions,
+    discover_pi_sessions,
 )
-from .transcript import read_transcript
+from .transcript import SessionTranscript, read_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +32,31 @@ SUMMARY_MAX_LEN = 120  # chars for the session summary line
 SUMMARY_MIN_LEN = 20  # min chars to treat a message as a useful summary
 
 
+# Keeps \t and \n. Transcripts are untrusted and may carry terminal escapes,
+# including the C1 range and session ids read from the file itself.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def strip_controls(text: str) -> str:
+    """Drop terminal control characters from text that came from a transcript."""
+    return _CONTROL_RE.sub("", text)
+
+
+def citable_session_id(transcript: SessionTranscript, path: Path) -> str:
+    """The session id used in citations."""
+    # Every Copilot trajectory is named events.jsonl; its directory is the id.
+    if path.name == "events.jsonl":
+        return path.parent.name
+    return transcript.session_id
+
+
 @dataclass
 class Snippet:
     """A text excerpt containing a search match."""
 
     role: str
     text: str
+    citation: str | None = None  # "<session_id>:<seq>"
 
 
 @dataclass
@@ -135,10 +156,11 @@ def _search_path(
         if not any(_message_mentions_file(msg, file_pattern) for msg in transcript.messages):
             return None
 
+    session_id = citable_session_id(transcript, path)
     total_hits = 0
     snippets: list[Snippet] = []
 
-    for msg in transcript.messages:
+    for seq, msg in enumerate(transcript.messages):
         if not msg.content:
             continue
         matches = list(pattern.finditer(msg.content))
@@ -148,7 +170,7 @@ def _search_path(
         if len(snippets) < MAX_SNIPPETS_PER_SESSION:
             text = _make_snippet(msg.content, pattern)
             if text:
-                snippets.append(Snippet(role=msg.role, text=text))
+                snippets.append(Snippet(role=msg.role, text=text, citation=f"{session_id}:{seq}"))
 
     if total_hits == 0:
         return None
@@ -163,7 +185,7 @@ def _search_path(
     summary = _extract_summary(transcript.messages)
 
     return SearchResult(
-        session_id=transcript.session_id,
+        session_id=session_id,
         harness=transcript.harness,
         path=str(path),
         hit_count=total_hits,
@@ -184,14 +206,15 @@ def search_sessions(
     """Search session transcripts and return results ranked by recency then hit count.
 
     Uses ``read_transcript()`` for harness-agnostic normalization across
-    gptme, claude-code, codex, and copilot sessions.
+    gptme, claude-code, codex, copilot and pi sessions.
 
     Parameters
     ----------
     query:
         Substring to search for (case-insensitive by default).
     harness:
-        Limit to a specific harness (``"gptme"``, ``"claude-code"``, ``"codex"``, or ``"copilot"``).
+        Limit to a specific harness (``"gptme"``, ``"claude-code"``, ``"codex"``, ``"copilot"``
+        or ``"pi"``).
         ``None`` searches all supported harnesses.
     days:
         Search sessions from the last N days.
@@ -219,6 +242,8 @@ def search_sessions(
         paths.extend(discover_codex_sessions(start, today))
     if harness in (None, "copilot"):
         paths.extend(discover_copilot_sessions(start, today))
+    if harness in (None, "pi"):
+        paths.extend(discover_pi_sessions(start, today))
 
     results: list[SearchResult] = []
     for path in paths:
