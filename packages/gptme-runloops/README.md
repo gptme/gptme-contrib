@@ -69,6 +69,20 @@ is only the final message, which a delegated run can reduce to a closing line ("
 Other options: `--prompt-file`, `--timeout` (default 1800 s); `--backend` defaults to
 `$AGENT_BACKEND`, else `gptme`. Exit code is 0 on success, 1 on an error result, 2 on usage errors.
 
+### Review-fix closeout evidence (`run-item`)
+
+Review-fix prompts require an explicit outcome for each prior finding, including
+summary-only findings: fixed, refuted/accepted, still present, or unknown. A fixed
+claim cites the fixing SHA or commit series and a regression test or code-path
+check against the pushed head. A later review omitting a finding, or an
+implicitly resolved thread, is not proof of repair. Verified reviewer-owned
+threads use the workspace's disposition tool; human threads are never resolved
+by the worker. Summary-only findings retain their evidence in the PR summary.
+
+This is the executor's closeout contract, not a new reviewer or merge gate. Full
+review for new defects and explicit maintainer requests still apply. Score-4
+instructions still forbid trivial pushes merely to chase a higher score.
+
 ### Which session owns a PR?
 
 ```bash
