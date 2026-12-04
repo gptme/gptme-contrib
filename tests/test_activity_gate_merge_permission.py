@@ -324,3 +324,36 @@ def test_quiet_head_without_ci_is_handed_over_without_claiming_green(
     text = marker.read_text()
     assert "CI-green" not in text
     assert "waiting only on a maintainer click" in text
+
+
+@pytest.mark.parametrize(
+    ("reviewed_sha", "expect_score"),
+    [("0ldhead00000", False), (TEST_HEAD_SHA, True), ("", True)],
+)
+def test_maintainer_note_cites_greptile_only_for_current_head(
+    tmp_path: Path, reviewed_sha: str, expect_score: bool
+) -> None:
+    """aw-android#387: a pre-rebase 5/5 was posted as if it covered the head.
+
+    The score is cached against the current head (field 3) with a fresh TTL,
+    exactly as production held it; field 6 is the commit Greptile reviewed.
+    An empty field 6 (state written before this field existed) keeps the old
+    behaviour.
+    """
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    repo_safe = TEST_REPO.replace("/", "-")
+    now = int(datetime.now(timezone.utc).timestamp())
+    (state_dir / f"{repo_safe}-pr-{TEST_PR}-greptile.state").write_text(
+        f"5:{now}:{TEST_HEAD_SHA}:clean::{reviewed_sha}\n"
+    )
+
+    result = _run_gate(tmp_path, state_dir, can_merge="false", marker=marker)
+    assert result.returncode in (0, 1), result.stderr
+    body = marker.read_text()
+    assert "waiting only on a maintainer click" in body, body
+    assert ("Greptile 5/5" in body) is expect_score, body
+    # The cache hit must carry field 6 forward, not drop it.
+    state = (state_dir / f"{repo_safe}-pr-{TEST_PR}-greptile.state").read_text()
+    assert state.strip().split(":")[5] == reviewed_sha, state

@@ -272,7 +272,7 @@ def test_dirty_ai_verdict_keeps_real_greptile_score_and_is_cached() -> None:
         assert "REVIEW FIX (ai-review) #42" in result.stdout
         assert "Greptile score: 5/5 · our AI review has open findings" in result.stdout
 
-        score, _, sha, verdict = _state_file(state_dir).read_text().split(":")
+        score, _, sha, verdict = _state_file(state_dir).read_text().split(":")[:4]
         assert (score, sha, verdict.strip()) == ("5", TEST_HEAD_SHA, "dirty")
 
         # The next sweep reuses both cached signals and respects the cooldown.
