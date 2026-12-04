@@ -18,6 +18,8 @@ plain background command that wakes the session when it exits. Lines are prefixe
   REVIEW / COMMENT / INLINE   new or edited review, PR comment, inline comment
   CI-FAIL                     a check finished not-ok (sent right away)
   CI-DONE                     every check on the head finished, same set on two polls
+  THREAD                      an unresolved review thread: every one at start,
+                              then any new one a slower sweep finds
   PUSH / STATE                head commit moved; PR merged or closed (stream ends)
   ERROR                       the watch itself failed and stopped (exit 1)
 Your own and codecov's comments are ignored, and so are pushes of commits you
@@ -26,9 +28,29 @@ and those only echo what it just did. The startup WATCH line goes to stderr
 when streaming, for the same reason (--status prints it to stdout).
 Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
 line (so the watcher wakes) and exits 1.
+
+Unresolved review threads. The REST polls only report what changes after the
+watch starts, so a reviewer's inline finding that predates the watch (or that
+REST already had in the starting baseline before GraphQL listed its thread)
+would never be reported. So at start every unresolved thread on each open PR is
+printed as a THREAD line, and a sweep re-checks every --threads-interval seconds
+(default 300; 0 turns both off), reporting each thread id once per run. GraphQL
+has no ETags: every sweep costs one GraphQL point per open PR (one query,
+reviewThreads(first:100); more pages only past 100 threads), from the separate
+5000-point/hour GraphQL budget, which is why the sweep is slow. Merged and closed
+PRs are not swept. A thread first reported live as an INLINE line is not
+reported again. The startup list includes threads you opened yourself, since an
+unresolved thread needs action whoever opened it (e.g. a human reviewing from
+the same account); later sweeps skip them like INLINE does, unless
+--include-self. --ignore applies to both. Resolutions are not reported. --status
+lists the unresolved threads too; --once exits after the startup list if there
+is one, as it does for a CI failure that predates the watch. A failed sweep is
+logged to stderr and retried (a failed startup list after a minute); it never
+stops the watch.
 """
 
 import argparse
+import html
 import json
 import re
 import subprocess
@@ -47,6 +69,31 @@ PER_PAGE = 100
 MAX_FAILURES = 5
 # Bots whose comments never need action (coverage reports are re-edited on every push).
 NOISE_BOTS = {"codecov[bot]"}
+# Characters of a thread's first comment shown on its THREAD line.
+THREAD_TEXT = 150
+
+THREADS_QUERY = """
+query($owner: String!, $name: String!, $num: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $num) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine
+          comments(first: 1) {
+            nodes { databaseId author { __typename login } body url }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class GraphQLError(Exception):
+    def __init__(self, errors: list[dict]) -> None:
+        super().__init__("; ".join(str(e.get("message", e)) for e in errors))
 
 
 class GitHub:
@@ -77,6 +124,20 @@ class GitHub:
             if e.code == 304:
                 return self._cache[url][1]
             raise
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> Any:
+        """POST a GraphQL query; no ETags here, so each call spends rate limit."""
+        req = urllib.request.Request(
+            f"{API}/graphql",
+            data=json.dumps({"query": query, "variables": variables}).encode(),
+            headers=self._headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = json.load(r)
+        if body.get("errors"):
+            raise GraphQLError(body["errors"])
+        return body["data"]
 
     def get_all(self, path: str, key: str | None = None) -> list[Any]:
         """Every page of a list endpoint, each page ETag-cached.
@@ -134,6 +195,91 @@ def with_backoff(fn: Callable[[], T], deadline: float) -> T:
 
 def first_line(s: str | None) -> str:
     return (s or "").strip().split("\n")[0][:160]
+
+
+def excerpt(s: str | None, limit: int = THREAD_TEXT) -> str:
+    """Comment body as one line: HTML comments and tags dropped, whitespace collapsed."""
+    s = re.sub(r"<!--.*?-->", " ", s or "", flags=re.DOTALL)
+    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
+
+
+def unresolved_threads(gh: GitHub, repo: str, num: int) -> list[dict]:
+    """The PR's unresolved review threads, one GraphQL query per 100 threads."""
+    owner, name = repo.split("/")
+    out: list[dict] = []
+    after: str | None = None
+    while True:
+        data = gh.graphql(
+            THREADS_QUERY, {"owner": owner, "name": name, "num": num, "after": after}
+        )
+        pr = (data.get("repository") or {}).get("pullRequest")
+        if pr is None:
+            raise RuntimeError(f"{repo}#{num} not found via GraphQL")
+        conn = pr["reviewThreads"]
+        for t in conn["nodes"]:
+            if t["isResolved"]:
+                continue
+            first = (t["comments"]["nodes"] or [{}])[0]
+            author = first.get("author") or {}
+            login = author.get("login") or "ghost"
+            # GraphQL drops the "[bot]" suffix REST logins (and --ignore) carry.
+            if author.get("__typename") == "Bot" and not login.endswith("[bot]"):
+                login += "[bot]"
+            out.append(
+                {
+                    "id": t["id"],
+                    "login": login,
+                    "path": t.get("path") or "",
+                    "line": t.get("line") or t.get("originalLine"),
+                    "outdated": bool(t.get("isOutdated")),
+                    "text": excerpt(first.get("body")),
+                    "url": first.get("url", ""),
+                    # Same key as the comment's INLINE item in snapshot().
+                    "key": f"i{first['databaseId']}" if first.get("databaseId") else "",
+                }
+            )
+        if not conn["pageInfo"]["hasNextPage"]:
+            return out
+        after = conn["pageInfo"]["endCursor"]
+
+
+def thread_line(t: dict) -> str:
+    where = t["path"] + (f":{t['line']}" if t["line"] else "")
+    if t["outdated"]:
+        where += ", outdated"
+    where = f" [{where}]" if where else ""
+    return f"THREAD by {t['login']}{where}: {t['text']}  {t['url']}"
+
+
+def report_threads(
+    threads: list[dict],
+    seen: set[str],
+    ignore: set[str],
+    skip_keys: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """THREAD lines for threads not in seen, adding every thread to seen.
+
+    Threads opened by an ignored login, or whose first comment is in skip_keys
+    (already reported live as INLINE), are marked seen without a line."""
+    out = []
+    for t in threads:
+        if t["id"] in seen:
+            continue
+        seen.add(t["id"])
+        if t["login"] in ignore or (t["key"] and t["key"] in skip_keys):
+            continue
+        out.append(thread_line(t))
+    return out
+
+
+def sweep_failed(repo: str, num: int, e: Exception, retry_in: float) -> None:
+    print(
+        f"thread sweep failed for {repo}#{num}, retrying in {retry_in:.0f}s: {e}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
@@ -322,6 +468,14 @@ def main() -> int:
         metavar="LOGIN",
         help="also ignore comments by LOGIN (repeatable; codecov[bot] is always ignored)",
     )
+    ap.add_argument(
+        "--threads-interval",
+        type=int,
+        default=300,
+        metavar="SECONDS",
+        help="list unresolved review threads at start, then sweep for new ones this "
+        "often (default 300; one GraphQL query per open PR per sweep; 0 = off)",
+    )
     a = ap.parse_args()
     deadline = time.time() + a.timeout
 
@@ -359,8 +513,23 @@ def main() -> int:
             print(f"ERROR can't read the authenticated user: {e}", flush=True)
             return 1
     ignore |= NOISE_BOTS | set(a.ignore)
+    # Startup threads skip only bots and --ignore: an unresolved thread you
+    # opened yourself still needs action (see the docstring).
+    start_ignore = ignore - {me} if me else ignore
+    sweeping = a.threads_interval > 0
+    tag = len(refs) > 1
 
     state = {}
+    # (repo, num) -> thread ids reported or deliberately skipped this run
+    seen: dict[tuple[str, int], set[str]] = {}
+    # (repo, num) -> INLINE keys reported live, whose threads need no THREAD line
+    live_inline: dict[tuple[str, int], set[str]] = {}
+    next_sweep: dict[tuple[str, int], float] = {}
+    # PRs whose startup list is done; until then a sweep is the startup list.
+    listed: set[tuple[str, int]] = set()
+    # A failed startup list is retried sooner than the regular sweep.
+    retry_in = min(a.threads_interval, 60)
+    startup_threads = False
     for repo, num in refs:
         try:
             cur = with_backoff(lambda: snapshot(gh, repo, num, ignore), deadline)
@@ -369,22 +538,46 @@ def main() -> int:
             return 1
         cur["ci_reported"] = all_done(cur)  # already finished: nothing to report
         state[(repo, num)] = cur
+        seen[(repo, num)] = set()
+        live_inline[(repo, num)] = set()
+        next_sweep[(repo, num)] = time.time() + a.threads_interval
+        lines: list[str] = []
+        if sweeping and cur["state"] == "open":
+            try:
+                threads = unresolved_threads(gh, repo, num)
+                lines = report_threads(threads, seen[(repo, num)], start_ignore)
+                listed.add((repo, num))
+            except Exception as e:
+                next_sweep[(repo, num)] = time.time() + retry_in
+                sweep_failed(repo, num, e, retry_in)
+        startup_threads = startup_threads or bool(lines)
+        threads_note = (
+            f"; {len(lines)} unresolved thread{'s' if len(lines) > 1 else ''}"
+            if lines
+            else ""
+        )
         print(
-            f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; {len(cur['items'])} comments/reviews so far",
-            # Quiet unless --status, or CI already failed: that must wake the watcher.
-            file=sys.stdout if a.status or has_failure(cur) else sys.stderr,
+            f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; "
+            f"{len(cur['items'])} comments/reviews so far{threads_note}",
+            # Quiet unless --status, or something already needs action: that must
+            # wake the watcher.
+            file=sys.stdout if a.status or has_failure(cur) or lines else sys.stderr,
             flush=True,
         )
         if a.status:
             for it in cur["items"].values():
                 print(f"  {it['kind']} by {it['login']}: {it['text']}")
+            for line in lines:
+                print(f"  {line}")
+        else:
+            for line in lines:
+                print(f"{repo}#{num} {line}" if tag else line, flush=True)
     if a.status:
         return 0
-    # --once wakes its caller by exiting; a failure already on stdout is that wake.
-    if a.once and any(has_failure(s) for s in state.values()):
+    # --once wakes its caller by exiting; a failure or thread already on stdout is that wake.
+    if a.once and (startup_threads or any(has_failure(s) for s in state.values())):
         return 0
 
-    tag = len(refs) > 1
     failures: dict[tuple[str, int], int] = {}
     while any(s["state"] == "open" for s in state.values()) and time.time() < deadline:
         time.sleep(a.interval)
@@ -424,7 +617,33 @@ def main() -> int:
                 continue
             failures[(repo, num)] = 0
             state[(repo, num)] = new
-            for ev in events(cur, new):
+            lines = events(cur, new)
+            live_inline[(repo, num)] |= {
+                k
+                for k, it in new["items"].items()
+                if it["kind"] == "INLINE" and k not in cur["items"]
+            }
+            if (
+                sweeping
+                and new["state"] == "open"
+                and time.time() >= next_sweep[(repo, num)]
+            ):
+                first = (repo, num) not in listed
+                next_sweep[(repo, num)] = time.time() + a.threads_interval
+                try:
+                    threads = unresolved_threads(gh, repo, num)
+                    lines += report_threads(
+                        threads,
+                        seen[(repo, num)],
+                        start_ignore if first else ignore,
+                        live_inline[(repo, num)],
+                    )
+                    listed.add((repo, num))
+                except Exception as e:
+                    wait = retry_in if first else a.threads_interval
+                    next_sweep[(repo, num)] = time.time() + wait
+                    sweep_failed(repo, num, e, wait)
+            for ev in lines:
                 if (
                     ev.startswith("PUSH ")
                     and me
