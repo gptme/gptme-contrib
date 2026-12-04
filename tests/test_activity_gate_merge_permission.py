@@ -15,7 +15,10 @@ import os
 import stat
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "github" / "activity-gate.sh"
@@ -46,16 +49,17 @@ if argv[0] == "pr" and len(argv) > 1 and argv[1] == "comment":
     if marker:
         with open(marker, "a") as fh:
             fh.write("comment:%s\n" % (argv[2] if len(argv) > 2 else "?"))
+            fh.write(argv[argv.index("--body") + 1] + "\n")
     sys.exit(0)
 
 if argv[0] == "pr" and len(argv) > 1 and argv[1] == "list":
     pr = [{
         "number": pr_number,
         "title": "Test PR #%d" % pr_number,
-        "updatedAt": "2026-06-12T00:00:00Z",
+        "updatedAt": os.environ.get("TEST_UPDATED_AT", "2026-06-12T00:00:00Z"),
         "comments": [],
         "latestReviews": [],
-        "statusCheckRollup": None,
+        "statusCheckRollup": json.loads(os.environ.get("TEST_ROLLUP_JSON", "null")),
         "mergeable": "MERGEABLE",
         "mergeStateStatus": "CLEAN",
         "headRefOid": head_sha,
@@ -109,6 +113,8 @@ def _run_gate(
     marker: Path,
     fmt: str = "jsonl",
     comments: list[dict] | None = None,
+    updated_at: str | None = None,
+    rollup: list[dict] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp / "gh"
     fake_gh.write_text(FAKE_GH)
@@ -122,6 +128,10 @@ def _run_gate(
     env["COMMENT_MARKER"] = str(marker)
     if comments is not None:
         env["TEST_COMMENTS_JSON"] = json.dumps(comments)
+    if updated_at is not None:
+        env["TEST_UPDATED_AT"] = updated_at
+    if rollup is not None:
+        env["TEST_ROLLUP_JSON"] = json.dumps(rollup)
     env["PATH"] = f"{tmp}:{env['PATH']}"
 
     return subprocess.run(
@@ -237,3 +247,80 @@ def test_deleted_account_comment_does_not_repost_waiting_handoff() -> None:
         assert result.returncode in (0, 1), result.stderr
         assert "merge_ready" not in result.stdout, result.stdout
         assert not marker.exists(), marker.read_text()
+
+
+# GitHub App check (e.g. Greptile): no Actions run behind it.
+APP_CHECK = {
+    "name": "Greptile Review",
+    "status": "COMPLETED",
+    "conclusion": "SUCCESS",
+    "checkSuite": {"workflowRun": None},
+}
+# The two shapes of an Actions check, and a commit status.
+ACTIONS_GRAPHQL = {
+    "name": "test",
+    "conclusion": "SUCCESS",
+    "checkSuite": {"workflowRun": {"workflow": {"id": "W", "name": "Test"}}},
+}
+ACTIONS_PR_LIST = {"name": "test", "conclusion": "SUCCESS", "workflowName": "Test"}
+COMMIT_STATUS = {"context": "ci/build", "state": "SUCCESS"}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize("can_merge", ["false", "true"])
+def test_fresh_head_with_only_an_app_check_is_deferred(
+    tmp_path: Path, can_merge: str
+) -> None:
+    """CLEAN before any CI registers is not "CI green".
+
+    ActivityWatch/aw-webui#1387: the handoff was posted while Greptile was the
+    only check on the head; the first Actions job started 23 seconds later.
+    """
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge=can_merge,
+        marker=marker,
+        updated_at=_now(),
+        rollup=[APP_CHECK],
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert "merge_ready" not in result.stdout, result.stdout
+    assert not marker.exists(), "no handoff before CI reports"
+    # No cooldown state: the next cycle must re-read the rollup.
+    assert not list(state_dir.glob("*-merge-ready.state"))
+
+
+@pytest.mark.parametrize("check", [ACTIONS_GRAPHQL, ACTIONS_PR_LIST, COMMIT_STATUS])
+def test_fresh_head_with_ci_is_handed_over(tmp_path: Path, check: dict) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        updated_at=_now(),
+        rollup=[APP_CHECK, check],
+    )
+    assert "CI-green and mergeable" in marker.read_text()
+
+
+def test_quiet_head_without_ci_is_handed_over_without_claiming_green(
+    tmp_path: Path,
+) -> None:
+    """A repo without CI must still reach its maintainer."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    _run_gate(tmp_path, state_dir, can_merge="false", marker=marker, rollup=[APP_CHECK])
+    text = marker.read_text()
+    assert "CI-green" not in text
+    assert "waiting only on a maintainer click" in text

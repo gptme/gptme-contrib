@@ -2284,13 +2284,13 @@ bot_can_merge() {
 #      anchor phrase), so subsequent cycles suppress the re-emit churn.
 # Best-effort: a failed comment post is non-fatal (the next cycle retries).
 post_maintainer_waiting_comment() {
-    local repo=$1 number=$2 score=$3
+    local repo=$1 number=$2 score=$3 ready=${4:-CI-green and mergeable}
     local mention=""
     [ -n "${MAINTAINER_HANDLE:-}" ] && mention="@${MAINTAINER_HANDLE} "
     local greptile_note=""
     [ -n "$score" ] && [ "$score" != "null" ] && greptile_note=" (Greptile ${score}/5)"
     local body
-    body="CI-green and mergeable${greptile_note} — **waiting only on a maintainer click**.
+    body="${ready}${greptile_note} — **waiting only on a maintainer click**.
 
 ${mention}This PR is ready to merge, but the bot has pull-only access to this repo and can't self-merge — surfacing it here so it isn't lost. The monitoring loop will stop re-flagging it now that this note is posted."
     gh pr comment "$number" --repo "$repo" --body "$body" >/dev/null 2>&1 || true
@@ -2318,6 +2318,12 @@ ${mention}This PR is ready to merge, but the bot has pull-only access to this re
 # to surface the ready PR to a human, then suppress — the comment arms
 # has_maintainer_waiting_comment so future cycles take the suppression path above.
 #
+# CI evidence: GitHub reports mergeStateStatus CLEAN when no CI has registered yet,
+# so on a repo without required checks a delayed Actions run looks green. A head
+# with no Actions run or commit status is deferred while the PR is recently
+# updated (MERGE_READY_NO_CI_GRACE, default 1800s), without writing state so the
+# next cycle re-reads it. After that it is handed over, but never as "CI green".
+#
 # API cost: +1 comments fetch per CLEAN/MERGEABLE candidate that passes the
 # Greptile and cooldown gates, plus +1 permissions fetch per repo (once per cycle,
 # only when the repo has such a candidate). Typical workload is a handful of PRs
@@ -2343,6 +2349,18 @@ check_merge_ready() {
         pr_title=$(echo "$pr_data" | jq -r '.title')
         head_sha=$(echo "$pr_data" | jq -r '.headRefOid // "unknown"')
         [ -z "$head_sha" ] && head_sha="unknown"
+
+        # App checks such as Greptile's have no workflow run and are not CI evidence.
+        # The raw search carries checkSuite.workflowRun, `gh pr list` workflowName.
+        local ci_reported updated_at
+        ci_reported=$(echo "$pr_data" | jq -r 'any(.statusCheckRollup[]?;
+            .context != null or .checkSuite.workflowRun != null or (.workflowName // "") != "")')
+        if [ "$ci_reported" != "true" ]; then
+            updated_at=$(echo "$pr_data" | jq -r '(.updatedAt | fromdateiso8601) // 0' 2>/dev/null) || updated_at=0
+            if [ $(( $(date +%s) - updated_at )) -lt "${MERGE_READY_NO_CI_GRACE:-1800}" ]; then
+                continue
+            fi
+        fi
 
         # Check Greptile score from state file (written by check_greptile_scores).
         # No API call needed — reuse the score already fetched.
@@ -2427,13 +2445,18 @@ check_merge_ready() {
         if [ -z "$bot_lacks_merge" ]; then
             if bot_can_merge "$repo"; then bot_lacks_merge="0"; else bot_lacks_merge="1"; fi
         fi
+        local ready="CI-green and mergeable" detail="CI green, mergeable"
+        if [ "$ci_reported" != "true" ]; then
+            ready="Mergeable, with no Actions run or commit status on this head"
+            detail="mergeable, no CI reported"
+        fi
         if [ "$bot_lacks_merge" = "1" ]; then
             # Only post from a real (jsonl) dispatch pass, not a markdown preview.
             # Only write the state file when the comment is actually posted: in
             # markdown mode we skip without writing, so the next jsonl run still
             # sees this PR as fresh and can post the maintainer-waiting comment.
             if [ "$FORMAT" = "jsonl" ]; then
-                post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score"
+                post_maintainer_waiting_comment "$repo" "$pr_number" "$greptile_score" "$ready"
                 echo "${head_sha}:${now}" > "$state_file"
             fi
             continue
@@ -2441,9 +2464,8 @@ check_merge_ready() {
 
         echo "${head_sha}:${now}" > "$state_file"
 
-        local detail="CI green, mergeable"
         if [ -n "$greptile_score" ] && [ "$greptile_score" != "null" ]; then
-            detail="CI green, mergeable, Greptile ${greptile_score}/5"
+            detail="${detail}, Greptile ${greptile_score}/5"
         fi
         emit_item "merge_ready" "$repo" "$pr_number" "$pr_title" "$detail"
     done
