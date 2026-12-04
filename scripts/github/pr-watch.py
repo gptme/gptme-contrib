@@ -64,6 +64,7 @@ T = TypeVar("T")
 
 API = "https://api.github.com"
 OK = {"success", "skipped", "neutral"}
+STATUS_FINAL = {"success", "failure", "error"}
 PER_PAGE = 100
 # Consecutive failed polls of one PR before the watch gives up (401/404 stop at once).
 MAX_FAILURES = 5
@@ -336,11 +337,15 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
             (c["conclusion"] or c["status"]) if done else c["status"],
             done,
         )
-    for s in gh.get(f"repos/{repo}/commits/{sha}/status")["statuses"]:
+    # The combined-status endpoint pages its `statuses` list (30 by default), so
+    # walk every page. Only a known final state counts as finished: an unknown
+    # or missing state is treated as still running, never as done.
+    for s in gh.get_all(f"repos/{repo}/commits/{sha}/status", key="statuses"):
+        state = s.get("state") or "unknown"
         checks[f"status/{s['context']}"] = (
             s["context"],
-            s["state"],
-            s["state"] != "pending",
+            state,
+            state in STATUS_FINAL,
         )
 
     state = "merged" if pr.get("merged") else pr["state"]

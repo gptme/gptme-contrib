@@ -95,8 +95,6 @@ class FakeGitHub:
             return {"login": self.login}
         if path.startswith("repos/o/r/pulls/"):
             return {"head": {"sha": "abcdef1234"}, "state": "open", "merged": False}
-        if path.endswith("/status"):
-            return {"statuses": []}
         raise AssertionError(f"unexpected GET {path}")
 
     def get_all(self, path: str, key: str | None = None) -> list[Any]:
@@ -104,6 +102,8 @@ class FakeGitHub:
             polls = self.inline_by_poll
             self.inline_polls += 1
             return polls[min(self.inline_polls, len(polls)) - 1]
+        if path.endswith("/status"):
+            return []
         if "check-runs" in path:
             return [
                 {
@@ -328,3 +328,33 @@ def test_sweep_reports_new_and_raced_threads_once(
     assert out[1].startswith("THREAD by reviewer")
     assert out[-1].startswith("TIMEOUT")
     assert len(gh.graphql_calls) == 3
+
+
+def test_statuses_are_paginated_and_unknown_state_is_not_finished() -> None:
+    per_page = pr_watch.PER_PAGE
+    statuses = [{"context": f"ci/{i}", "state": "success"} for i in range(per_page)] + [
+        {"context": "ci/late-fail", "state": "failure"},
+        {"context": "ci/weird", "state": "queued"},
+    ]
+
+    class PagedGitHub:
+        # Real page-walking get_all over a stubbed get: no token lookup.
+        get_all = pr_watch.GitHub.get_all
+
+        def get(self, path: str) -> Any:
+            if path == "repos/o/r/pulls/1":
+                return {"head": {"sha": "abcdef1234"}, "state": "open"}
+            if "/status?" in path:
+                n = int(path.rsplit("page=", 1)[1])
+                start = (n - 1) * per_page
+                return {"statuses": statuses[start : start + per_page]}
+            if "check-runs" in path:
+                return {"check_runs": []}
+            return []
+
+    snap = pr_watch.snapshot(PagedGitHub(), "o/r", 1, set())
+    assert len(snap["checks"]) == per_page + 2
+    assert snap["checks"]["status/ci/late-fail"][1:] == ("failure", True)
+    assert snap["checks"]["status/ci/weird"][1:] == ("queued", False)
+    assert pr_watch.has_failure(snap)
+    assert not pr_watch.all_done(snap)
