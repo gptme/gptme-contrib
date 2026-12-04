@@ -37,8 +37,8 @@ from .discovery import (
     discover_pi_sessions,
 )
 from .record import SessionRecord
-from .search import SearchResult, Snippet
-from .transcript import NormalizedMessage, SessionTranscript, read_transcript
+from .search import SearchResult, Snippet, _extract_summary, citable_session_id
+from .transcript import NormalizedMessage, read_transcript
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,6 @@ INDEX_VERSION = 1
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
 MAX_SNIPPETS = 3
-CANDIDATE_TURNS = 400  # best-ranked turns considered before grouping by session
 SNIPPET_CHARS = 400
 SQL_TIMEOUT_SECONDS = 20.0
 SQL_MAX_VALUE_BYTES = 16 * 1024 * 1024
@@ -305,13 +304,6 @@ class BuildStats:
     seconds: float = 0.0
 
 
-def _session_id(transcript: SessionTranscript, path: Path) -> str:
-    # Every Copilot trajectory is named events.jsonl; its directory is the id.
-    if path.name == "events.jsonl":
-        return path.parent.name
-    return transcript.session_id
-
-
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
@@ -336,7 +328,7 @@ def _index_file(conn: sqlite3.Connection, path: Path, size: int, mtime_ns: int) 
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"
             " started_at, last_activity, path, turn_count) VALUES (?,?,?,?,?,?,?,?,?)",
             (
-                _session_id(transcript, path),
+                citable_session_id(transcript, path),
                 transcript.harness,
                 transcript.session_name,
                 transcript.project,
@@ -529,7 +521,13 @@ def _ranked_turns(
     days: int | None,
     role: str | None,
     file_path: str | None,
+    max_results: int,
 ) -> list[tuple[Any, ...]]:
+    """The best turns of the best sessions, ranked by each session's best turn.
+
+    Sessions are picked over all matching turns, so one long session with many
+    hits cannot crowd the others out.
+    """
     where = ["turns_fts MATCH ?"]
     params: list[Any] = [match]
     if harness:
@@ -541,21 +539,33 @@ def _ranked_turns(
     if days is not None:
         where.append("s.started_at >= ?")
         params.append((date.today() - timedelta(days=days)).isoformat())
+    touched = ""
     if file_path:
-        where.append(
-            "EXISTS (SELECT 1 FROM turn_rows f WHERE f.session_key = s.key"
+        touched = (
+            " AND EXISTS (SELECT 1 FROM turn_rows f WHERE f.session_key = r.key"
             " AND instr(lower(f.text), lower(?)))"
         )
         params.append(file_path)
-    sql = (
-        "SELECT s.key, s.session_id, s.harness, s.path, s.started_at, t.seq, t.role,"
-        " t.id, bm25(turns_fts) AS rank"
-        " FROM turns_fts JOIN turn_rows t ON t.id = turns_fts.rowid"
-        " JOIN sessions s ON s.key = t.session_key"
-        f" WHERE {' AND '.join(where)}"  # noqa: S608 — fixed fragments, bound values
-        " ORDER BY rank, s.path, t.seq LIMIT ?"
-    )
-    return conn.execute(sql, (*params, CANDIDATE_TURNS)).fetchall()
+    sql = f"""
+        WITH m AS MATERIALIZED (
+            SELECT s.key AS key, s.path AS path, t.id AS id, t.seq AS seq, t.role AS role,
+                   bm25(turns_fts) AS rank
+            FROM turns_fts JOIN turn_rows t ON t.id = turns_fts.rowid
+            JOIN sessions s ON s.key = t.session_key
+            WHERE {" AND ".join(where)}
+        ), r AS (
+            SELECT *, row_number() OVER w AS n, count(*) OVER (PARTITION BY key) AS hits,
+                   min(rank) OVER (PARTITION BY key) AS best
+            FROM m WINDOW w AS (PARTITION BY key ORDER BY rank, seq)
+        ), top AS (
+            SELECT key FROM r WHERE n = 1{touched} ORDER BY best, path LIMIT ?
+        )
+        SELECT s.key, s.session_id, s.harness, s.path, s.started_at, r.seq, r.role, r.id, r.hits,
+               (SELECT count(*) FROM sessions o WHERE o.session_id = s.session_id)
+        FROM top JOIN r ON r.key = top.key JOIN sessions s ON s.key = top.key
+        WHERE r.n <= ? ORDER BY r.best, r.path, r.n
+    """  # noqa: S608 — fixed fragments, bound values
+    return conn.execute(sql, (*params, max_results, MAX_SNIPPETS)).fetchall()
 
 
 def _snippet(conn: sqlite3.Connection, match: str, turn_id: int) -> str:
@@ -569,8 +579,6 @@ def _snippet(conn: sqlite3.Connection, match: str, turn_id: int) -> str:
 
 
 def _summary(conn: sqlite3.Connection, session_key: int) -> str | None:
-    from .search import _extract_summary
-
     rows = conn.execute(
         "SELECT role, substr(text, 1, 2000) FROM turn_rows WHERE session_key = ?"
         " AND role IN ('user', 'assistant') AND tool_name IS NULL ORDER BY seq LIMIT 10",
@@ -600,17 +608,15 @@ def search_index(
         if not terms:
             return out
         match = " ".join(terms)
-        rows = _ranked_turns(conn, match, harness, days, role, file_path)
+        rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
         if not rows and len(terms) > 1:
             match = " OR ".join(terms)
-            rows = _ranked_turns(conn, match, harness, days, role, file_path)
+            rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
             out.partial = bool(rows)
         grouped: dict[int, SearchResult] = {}
-        for key, session_id, h, p, started_at, seq, turn_role, turn_id, _rank in rows:
+        for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id in rows:
             result = grouped.get(key)
             if result is None:
-                if len(grouped) >= max_results:
-                    continue
                 started = None
                 if started_at:
                     try:
@@ -621,19 +627,19 @@ def search_index(
                     session_id=session_id,
                     harness=h,
                     path=p,
-                    hit_count=0,
+                    hit_count=hits,
                     started_at=started,
                     summary=_summary(conn, key),
                 )
-            result.hit_count += 1
-            if len(result.snippets) < MAX_SNIPPETS:
-                result.snippets.append(
-                    Snippet(
-                        role=turn_role,
-                        text=_snippet(conn, match, turn_id),
-                        citation=f"{session_id}:{seq}",
-                    )
+            # Copies of a session share its id; only the path tells them apart.
+            cited = session_id if same_id == 1 else p
+            result.snippets.append(
+                Snippet(
+                    role=turn_role,
+                    text=_snippet(conn, match, turn_id),
+                    citation=f"{cited}:{seq}",
                 )
+            )
         out.results = list(grouped.values())
         return out
 
@@ -653,6 +659,7 @@ class Turn:
     is_error: bool
     text: str
     total_chars: int
+    offset: int = 0  # characters of the turn skipped before ``text``
 
 
 def parse_citation(ref: str) -> tuple[str, int | None]:
@@ -668,6 +675,7 @@ def _resolve_session(conn: sqlite3.Connection, ref: str) -> tuple[int, str, int]
     escaped = ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     for where, value in (
         ("session_id = ?", ref),
+        ("path = ?", ref),
         ("record_id = ?", ref),
         ("session_id LIKE ? ESCAPE '\\'", escaped + "%"),
     ):
@@ -677,7 +685,9 @@ def _resolve_session(conn: sqlite3.Connection, ref: str) -> tuple[int, str, int]
         if rows:
             options = "\n".join(f"  {r[1]}  {r[3]}" for r in rows[:5])
             more = "\n  …" if len(rows) > 5 else ""
-            raise SessionIndexError(f"{ref!r} matches more than one session:\n{options}{more}")
+            raise SessionIndexError(
+                f"{ref!r} matches more than one session; use the path:\n{options}{more}"
+            )
     raise SessionIndexError(f"no indexed session matches {ref!r}")
 
 
@@ -688,12 +698,14 @@ def read_turns(
     window: int = 3,
     max_chars: int = 2000,
     offset: int = 0,
+    find: str | None = None,
     path: Path | None = None,
 ) -> tuple[str, int, list[Turn]]:
     """Verbatim turns around ``seq``: (session_id, session turn count, turns).
 
     ``offset`` skips characters in the turn at ``around``, to page through one
-    that is longer than ``max_chars``.
+    that is longer than ``max_chars``; ``find`` picks the offset so that the
+    first case-insensitive occurrence of a string is shown.
     """
     session_ref, cited = parse_citation(ref)
     with closing(open_reader(path)) as conn:
@@ -712,6 +724,16 @@ def read_turns(
             raise SessionIndexError(
                 f"{session_id} has turns 0..{total - 1}; there is no turn {center}"
             )
+        if find:
+            # lower() maps only ASCII in SQLite, so positions match the stored text.
+            hit = conn.execute(
+                "SELECT instr(lower(text), lower(?)) FROM turn_rows"
+                " WHERE session_key = ? AND seq = ?",
+                (find, key, center),
+            ).fetchone()
+            if not hit or not hit[0]:
+                raise SessionIndexError(f"{session_id}:{center} does not contain {find!r}")
+            offset = max(0, hit[0] - 1 - max_chars // 4)
         rows = conn.execute(
             "SELECT seq, ts, role, tool_name, is_error,"
             " substr(text, CASE WHEN seq = ? THEN ? ELSE 1 END, ?), length(text)"
@@ -719,7 +741,17 @@ def read_turns(
             (center, offset + 1, max_chars, key, center - window, center + window),
         ).fetchall()
     turns = [
-        Turn(f"{session_id}:{seq}", seq, ts, role, tool, bool(err), text, chars)
+        Turn(
+            f"{session_id}:{seq}",
+            seq,
+            ts,
+            role,
+            tool,
+            bool(err),
+            text,
+            chars,
+            offset if seq == center else 0,
+        )
         for seq, ts, role, tool, err, text, chars in rows
     ]
     return session_id, total, turns
@@ -796,7 +828,10 @@ def run_sql(
                 raise SessionIndexError(f"query stopped after {timeout:g}s; narrow it") from exc
             if "not authorized" in str(exc) or "prohibited" in str(exc):
                 raise SessionIndexError(f"only read-only queries are allowed ({exc})") from exc
-            raise SessionIndexError(f"SQL error: {exc}") from exc
+            hint = ""
+            if "fts5: syntax error" in str(exc) or "MATCH" in query.upper():
+                hint = ' (in MATCH, double-quote terms with punctuation: \'"gptme.ai" OR "a-b"\')'
+            raise SessionIndexError(f"SQL error: {exc}{hint}") from exc
         columns = [c[0] for c in cur.description or []]
         return columns, rows, truncated
 

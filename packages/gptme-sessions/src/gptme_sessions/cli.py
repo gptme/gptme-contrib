@@ -4067,7 +4067,7 @@ def search(
         gptme-sessions search "module not found" --days 30
         gptme-sessions search "refactor" --file src/mymodule.py
     """
-    from .search import search_sessions
+    from .search import search_sessions, strip_controls
     from .session_index import IndexMissing, search_index
 
     results = None
@@ -4140,20 +4140,19 @@ def search(
     click.echo(f"\nFound {len(results)} session(s):\n")
     for r in results:
         harness_label = f"[{r.harness}]"
-        click.echo(f"  {r.display_date}  {harness_label}  {r.session_id}  ({r.hit_count} hit(s))")
+        header = f"  {r.display_date}  {harness_label}  {r.session_id}  ({r.hit_count} hit(s))"
+        click.echo(strip_controls(header))
         if r.summary:
             # Strip terminal control characters to prevent ANSI injection from
             # untrusted session file content (e.g. crafted escape sequences).
             # Summary is shown regardless of --no-snippets; it is a concise
             # session description, not a text excerpt around the search match.
-            safe_summary = re.sub(r"[\x00-\x1f\x7f]", "", r.summary)
-            click.echo(f"    {safe_summary}")
+            click.echo(f"    {strip_controls(r.summary)}")
         if not no_snippets:
             for s in r.snippets:
                 role_label = s.role.upper()[:4]
                 cite = f"{s.citation}  " if s.citation else ""
-                safe_text = re.sub(r"[\x00-\x1f\x7f]", "", s.text)
-                click.echo(f"    {cite}[{role_label}] {safe_text}")
+                click.echo(strip_controls(f"    {cite}[{role_label}] {s.text}"))
         click.echo()
 
 

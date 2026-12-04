@@ -169,6 +169,7 @@ gptme-sessions index                              # build or update; re-reads on
 gptme-sessions search 'why "merge queue" draft'   # ranked excerpts, each with a citation
 gptme-sessions read 2026-03-01-dancing-fish:42    # verbatim turns around that citation
 gptme-sessions read a1b2c3d4 --around 42 --window 5
+gptme-sessions read a1b2c3d4:0 --find "merge queue"  # jump inside a long turn
 gptme-sessions schema                             # tables, columns, counts, sample rows
 gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 ```

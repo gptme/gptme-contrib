@@ -297,6 +297,42 @@ def test_search_filters(corpus: list[Path]) -> None:
     assert not search_index("permission", file_path="nowhere.py").results
 
 
+def test_a_long_session_does_not_crowd_out_others(tmp_path: Path) -> None:
+    logs = [_gptme(tmp_path, "2026-03-01-huge", [("user", "zebra")] * 900)]
+    for i in range(5):
+        logs.append(
+            _gptme(tmp_path, f"2026-03-02-s{i}", [("user", f"a zebra with more words {i}")])
+        )
+    build_index(paths=logs)
+    results = search_index("zebra", max_results=6).results
+    assert len(results) == 6
+    assert results[0].hit_count == 900 and len(results[0].snippets) == 3
+
+
+def test_copies_with_one_id_are_cited_by_path_and_readable(tmp_path: Path) -> None:
+    logs = [_gptme(tmp_path / d, "2026-03-01-twin", [("user", f"walrus {d}")]) for d in "ab"]
+    build_index(paths=logs)
+    for result in search_index("walrus").results:
+        citation = result.snippets[0].citation
+        assert citation == f"{result.path}:0"
+        assert read_turns(citation)[2][0].text == f"walrus {Path(result.path).parents[1].name}"
+
+
+def test_scan_cites_copilot_sessions_by_directory(tmp_path: Path) -> None:
+    from gptme_sessions.search import search_sessions
+
+    log = _write(
+        tmp_path / "uuid-9" / "events.jsonl", [{"role": "user", "content": "hello walrus"}]
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        for name in ("gptme", "cc", "codex", "copilot"):
+            mp.setattr(f"gptme_sessions.search.discover_{name}_sessions", lambda *_a: [])
+        # Also covers the Pi branch of the scan.
+        mp.setattr("gptme_sessions.search.discover_pi_sessions", lambda *_a: [log])
+        (result,) = search_sessions("walrus", harness="pi")
+    assert result.session_id == "uuid-9" and result.snippets[0].citation == "uuid-9:0"
+
+
 def test_base64_blobs_and_lone_surrogates_are_storable(tmp_path: Path) -> None:
     log = _gptme(tmp_path, "2026-03-01-img", [("user", "see " + "A" * 5000 + " ok \ud83d end")])
     build_index(paths=[log])
@@ -325,6 +361,22 @@ def test_read_window_is_verbatim_and_bounded(tmp_path: Path) -> None:
     centered = read_turns("2026-03-01-long:10", window=0, max_chars=4, offset=5)[2][0]
     assert centered.text == messages[10][1][5:9]
     assert centered.total_chars == len(messages[10][1])
+
+
+def test_read_find_jumps_to_the_text(tmp_path: Path) -> None:
+    text = "é" * 3000 + " The Needle is here " + "y " * 1500
+    build_index(paths=[_gptme(tmp_path, "2026-03-01-hay", [("user", text)])])
+    turn = read_turns("2026-03-01-hay:0", find="the needle", max_chars=100)[2][0]
+    assert "The Needle" in turn.text
+    assert text[turn.offset : turn.offset + 100] == turn.text
+    with pytest.raises(SessionIndexError, match="does not contain"):
+        read_turns("2026-03-01-hay:0", find="absent")
+
+
+def test_sql_fts_error_suggests_quoting(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    with pytest.raises(SessionIndexError, match="double-quote"):
+        run_sql("SELECT rowid FROM turns_fts WHERE turns_fts MATCH 'gptme.ai'")
 
 
 def test_read_rejects_unknown_ambiguous_and_out_of_range(corpus: list[Path]) -> None:
@@ -440,8 +492,14 @@ def test_cli_read_pages_through_a_long_turn(run, corpus: list[Path]) -> None:
 
 
 def test_cli_output_is_bounded_and_free_of_control_characters(run, corpus: list[Path]) -> None:
-    _gptme(corpus[1].parents[1], "2026-03-01-beta", [("user", "\x1b[31mred " + "x " * 5000)] * 30)
+    _gptme(
+        corpus[1].parents[1],
+        "2026-03-01-beta",
+        [("user", "\x1b[31m red \x9b1m " + "x " * 5000)] * 30,
+    )
     run("index")
+    out = run("search", "red").output
+    assert "beta:0" in out and "\x1b" not in out and "\x9b" not in out
     out = run("read", "2026-03-01-beta:15", "--window", "50", "--max-chars", "20000").output
     assert "\x1b" not in out
     assert len(out) < 110_000 and "dropped by the output cap" in out

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import re
 import sys
 from typing import Any
 
 import click
 
 from . import session_index
+from .search import strip_controls as _safe
 from .session_index import SessionIndexError
 from .store import SessionStore
 
@@ -20,13 +20,6 @@ MAX_ROWS = 1000
 MAX_CELL_CHARS = 4000
 # Total text one command prints, whatever the per-row limits add up to.
 MAX_OUTPUT_CHARS = 100_000
-
-# Keeps \t and \n: transcripts are untrusted and may carry terminal escapes.
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-
-
-def _safe(text: str) -> str:
-    return _CONTROL_RE.sub("", text)
 
 
 @click.command("index")
@@ -89,18 +82,25 @@ def index_command(ctx: click.Context, rebuild: bool, days: int | None, as_json: 
     default=0,
     help="Skip this many characters of the centered turn (to page through a long one)",
 )
+@click.option("--find", default=None, help="Start near this text in the centered turn")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def read_command(
-    ref: str, around: int | None, window: int, max_chars: int, offset: int, as_json: bool
+    ref: str,
+    around: int | None,
+    window: int,
+    max_chars: int,
+    offset: int,
+    find: str | None,
+    as_json: bool,
 ) -> None:
     """Show the verbatim turns around one point in a session.
 
     REF is a citation (<session_id>:<seq>) as printed by 'search', or a session
-    id, id prefix or session-record id.
+    id, id prefix, session-record id or transcript path.
     """
     try:
         session_id, total, turns = session_index.read_turns(
-            ref, around=around, window=window, max_chars=max_chars, offset=offset
+            ref, around=around, window=window, max_chars=max_chars, offset=offset, find=find
         )
     except SessionIndexError as exc:
         raise click.ClickException(str(exc))
@@ -130,20 +130,19 @@ def read_command(
             )
         )
         return
-    click.echo(f"{session_id}  ({total} turns)")
+    click.echo(_safe(f"{session_id}  ({total} turns)"))
     for turn in kept:
         tool = f" {turn.tool_name}" if turn.tool_name else ""
         error = " [ERROR]" if turn.is_error else ""
         when = f"  {turn.ts[:19]}" if turn.ts else ""
         click.echo(_safe(f"\n--- {turn.citation}  {turn.role}{tool}{error}{when}"))
         click.echo(_safe(turn.text))
-        start = offset if turn.seq == center else 0
-        end = start + len(turn.text)
-        if end < turn.total_chars:
-            click.echo(
-                f"[chars {start}-{end} of {turn.total_chars}; "
-                f"continue: read {turn.citation} --window 0 --offset {end}]"
-            )
+        start, end = turn.offset, turn.offset + len(turn.text)
+        if start or end < turn.total_chars:
+            more = ""
+            if end < turn.total_chars:
+                more = f"; continue: read {_safe(turn.citation)} --window 0 --offset {end}"
+            click.echo(f"[chars {start}-{end} of {turn.total_chars}{more}]")
     if dropped:
         click.echo(f"\n[{dropped} outer turn(s) dropped by the output cap]")
 
@@ -195,7 +194,7 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
             )
         )
         return
-    click.echo("\t".join(columns))
+    click.echo(_safe("\t".join(columns)))
     for cells in printed:
         line = "\t".join("" if c is None else " ".join(str(c).split()) for c in cells)
         click.echo(_safe(line))
@@ -230,6 +229,7 @@ def schema_command(as_json: bool) -> None:
             click.echo("  e.g. " + _safe(json.dumps(shown, ensure_ascii=False)))
         click.echo()
     click.echo("turns_fts.rowid = turns.id; a citation is <session_id>:<seq>.")
+    click.echo("For an id prefix use GLOB 'abc*' (indexed), not LIKE 'abc%'.")
 
 
 index_commands = (index_command, read_command, sql_command, schema_command)
