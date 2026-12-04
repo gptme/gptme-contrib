@@ -199,9 +199,8 @@ def with_backoff(fn: Callable[[], T], deadline: float) -> T:
             time.sleep(pause)
 
 
-HTML_TAG = re.compile(
-    r"</?(?:" + "|".join(HTML_TAG_NAMES) + r")(?:\s[^<>\n]*)?/?>", re.IGNORECASE
-)
+# Review-bot markup is lowercase; uppercase names can be generic type parameters.
+HTML_TAG = re.compile(r"</?(?:" + "|".join(HTML_TAG_NAMES) + r")(?:\s[^<>\n]*)?/?>")
 
 
 def excerpt(s: str | None, limit: int = THREAD_TEXT) -> str:

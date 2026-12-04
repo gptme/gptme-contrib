@@ -142,6 +142,15 @@ def test_excerpt_keeps_generic_and_unknown_tag_lookalikes() -> None:
     assert pr_watch.excerpt(body) == "`Vec<String>` and <think>note</think> but kept"
 
 
+@pytest.mark.parametrize(
+    "type_name", ["Vec<I>", "Box<P>", "PhantomData<A>", "List<B>", "Foo<H1>"]
+)
+def test_excerpt_keeps_uppercase_generic_parameters(type_name: str) -> None:
+    assert pr_watch.excerpt(f"`{type_name}` but <i>real markup</i>") == (
+        f"`{type_name}` but real markup"
+    )
+
+
 def test_snapshot_live_lines_show_the_finding_not_the_html_marker() -> None:
     marker = "<!-- bob-ai-review sha=abc -->\n<details><summary>**P2** real finding</summary>"
 
