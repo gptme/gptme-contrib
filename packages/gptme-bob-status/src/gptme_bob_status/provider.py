@@ -169,53 +169,85 @@ def _pr_queue_local() -> list[dict]:
     return rows
 
 
+def _show_units(pattern: str, *properties: str) -> list[dict[str, str]]:
+    """Return ``systemctl --user show`` properties, one dict per matched unit."""
+    out = _run(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "--all",
+            "--no-pager",
+            f"--property={','.join(properties)}",
+            pattern,
+        ]
+    )
+    return [
+        dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        for block in out.split("\n\n")
+        if block.strip()
+    ]
+
+
+def _unit_prefix() -> str:
+    """Prefix of the agent's systemd units: ``[agent] name`` in ``gptme.toml``.
+
+    Empty when unset, so that no unit name is assumed.
+    """
+    root = _git_root() or Path.cwd()
+    try:
+        import tomlkit  # a gptme dependency
+
+        config = tomlkit.parse((root / "gptme.toml").read_text(encoding="utf-8"))
+        return str(config["agent"]["name"]).strip().lower()  # type: ignore[index]
+    except Exception:
+        return ""
+
+
 def _service_status() -> list[dict]:
+    prefix = _unit_prefix()
+    if not prefix:
+        return []
     services = [
-        ("Operator loop", "bob-operator-loop.service"),
-        ("Autonomous", "bob-autonomous.service"),
+        ("Operator loop", f"{prefix}-operator-loop.service"),
+        ("Autonomous", f"{prefix}-autonomous.service"),
     ]
     results: list[dict] = []
     for label, unit in services:
-        try:
-            status = subprocess.run(
-                ["systemctl", "--user", "is-active", unit],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            ).stdout.strip()
-        except Exception:
-            status = "unknown"
-        icon = "✓" if status == "active" else ("⚠" if status == "activating" else "✗")
+        rows = _show_units(unit, "ActiveState", "Type", "LoadState")
+        props = rows[0] if rows else {}
+        status = props.get("ActiveState") or "unknown"
+        if status == "active":
+            icon = "✓"
+        elif status == "activating":
+            icon = "⚠"
+        elif (
+            status == "inactive"
+            and props.get("Type") == "oneshot"
+            and props.get("LoadState") == "loaded"
+        ):
+            # A oneshot unit is inactive between runs; that is not an outage.
+            icon = "·"
+            status = "idle"
+        else:
+            icon = "✗"
         results.append({"label": label, "icon": icon, "status": status})
     return results
 
 
 def _dead_timers() -> int:
-    # list-timers shows schedule columns only (NEXT/LEFT/LAST/PASSED/UNIT/ACTIVATES);
-    # "dead" never appears there. list-units shows LOAD/ACTIVE state.
-    out = _run(
-        [
-            "systemctl",
-            "--user",
-            "list-units",
-            "--type=timer",
-            "--all",
-            "--no-pager",
-            "--no-legend",
-        ]
+    """Count the agent's enabled timers that are stopped or failed.
+
+    A deliberately disabled timer is not dead, and a failed one is.
+    """
+    prefix = _unit_prefix()
+    if not prefix:
+        return 0
+    return sum(
+        props.get("ActiveState") in {"inactive", "failed"}
+        and props.get("UnitFileState") == "enabled"
+        for props in _show_units(f"{prefix}-*.timer", "ActiveState", "UnitFileState")
     )
-    count = 0
-    for line in out.splitlines():
-        # Columns: UNIT  LOAD  ACTIVE  SUB  DESCRIPTION
-        parts = line.split()
-        if (
-            len(parts) >= 3
-            and parts[0].startswith("bob-")
-            and parts[1] == "loaded"
-            and parts[2] == "inactive"
-        ):
-            count += 1
-    return count
 
 
 def _task_summary(t: dict) -> dict:
@@ -372,12 +404,12 @@ class BobStatusProvider:
             )
             dead = _dead_timers()
             if dead:
-                lines.append(f"- ⚠ {dead} dead bob-* timer(s)")
+                lines.append(f"- ⚠ {dead} dead {_unit_prefix()}-* timer(s)")
             sections.append("\n".join(lines))
 
-        # Blockers
+        # Waiting tasks, in gptodo's order (not ranked by severity)
         blockers = _blockers(3)
-        lines = ["## Top Blockers"]
+        lines = ["## Waiting Tasks (first 3)"]
         if blockers:
             for t in blockers:
                 wf = _first_nonempty_line(t.get("waiting_for"), 70)
@@ -385,7 +417,7 @@ class BobStatusProvider:
                 since_str = f" (since {since})" if since else ""
                 lines.append(f"- `{t.get('id', '?')}`: {wf}{since_str}")
         else:
-            lines.append("- No active blockers with waiting_for set")
+            lines.append("- No waiting tasks with waiting_for set")
         sections.append("\n".join(lines))
 
         # Ready next

@@ -385,3 +385,83 @@ def test_blockers_skip_missing_waiting_for(monkeypatch):
 
     assert "waiting_for" not in task
     assert mod._blockers() == []
+
+
+_TIMERS = """\
+ActiveState=active
+UnitFileState=enabled
+
+ActiveState=failed
+UnitFileState=enabled
+
+ActiveState=inactive
+UnitFileState=enabled
+
+ActiveState=inactive
+UnitFileState=disabled"""
+
+
+def test_dead_timers_counts_enabled_stopped_or_failed_only(monkeypatch):
+    """A failed timer is dead; a deliberately disabled one is not."""
+    import gptme_bob_status.provider as mod
+
+    monkeypatch.setattr(mod, "_unit_prefix", lambda: "acme")
+    monkeypatch.setattr(mod, "_run", lambda cmd, **kwargs: _TIMERS)
+    assert mod._dead_timers() == 2
+
+
+def test_dead_timers_is_zero_when_systemctl_fails(monkeypatch):
+    import gptme_bob_status.provider as mod
+
+    monkeypatch.setattr(mod, "_unit_prefix", lambda: "acme")
+    monkeypatch.setattr(mod, "_run", lambda cmd, **kwargs: "")
+    assert mod._dead_timers() == 0
+
+
+@pytest.mark.parametrize(
+    ("output", "icon", "status"),
+    [
+        ("Type=oneshot\nLoadState=loaded\nActiveState=inactive", "·", "idle"),
+        ("Type=simple\nLoadState=loaded\nActiveState=inactive", "✗", "inactive"),
+        ("Type=oneshot\nLoadState=loaded\nActiveState=failed", "✗", "failed"),
+        ("LoadState=not-found\nActiveState=inactive", "✗", "inactive"),
+        ("Type=oneshot\nLoadState=loaded\nActiveState=activating", "⚠", "activating"),
+        ("Type=simple\nLoadState=loaded\nActiveState=active", "✓", "active"),
+        ("", "✗", "unknown"),
+    ],
+)
+def test_service_status_icons(monkeypatch, output, icon, status):
+    """An idle oneshot service between runs is not shown as broken."""
+    import gptme_bob_status.provider as mod
+
+    monkeypatch.setattr(mod, "_unit_prefix", lambda: "acme")
+    monkeypatch.setattr(mod, "_run", lambda cmd, **kwargs: output)
+    rows = mod._service_status()
+    assert {(row["icon"], row["status"]) for row in rows} == {(icon, status)}
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ('[agent]\nname = "Acme"\n', ["acme-operator-loop.service", "acme-*.timer"]),
+        ("[prompt]\nfiles = []\n", []),
+    ],
+    ids=["named-agent", "no-name"],
+)
+def test_unit_names_come_from_the_workspace_agent_name(
+    monkeypatch, tmp_path, config, expected
+):
+    """No configured name, no assumed unit."""
+    import gptme_bob_status.provider as mod
+
+    (tmp_path / "gptme.toml").write_text(config)
+    queried: list[str] = []
+    monkeypatch.setattr(mod, "_git_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        mod, "_run", lambda cmd, **kwargs: queried.append(cmd[-1]) or ""
+    )
+
+    mod._service_status()
+    mod._dead_timers()
+
+    assert [unit for unit in queried if unit != "acme-autonomous.service"] == expected

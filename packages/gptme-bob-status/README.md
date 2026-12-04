@@ -1,11 +1,11 @@
 # gptme-bob-status
 
 Bob-specific `StatusProvider` plugin for `gptme-util status` — adds an agent's
-active tasks, open-PR queue, service health, blockers and recent journal
+active tasks, open-PR queue, service health, waiting tasks and recent journal
 entries to the status report.
 
 **Status:** Bob-specific / internal (alpha, `0.1.0`). It hardcodes Bob's tracked
-repos and service names, so it is mainly useful to Bob and as a **reference
+repos, so it is mainly useful to Bob and as a **reference
 implementation** for writing a status provider for your own agent.
 
 ## How it works
@@ -27,10 +27,10 @@ Data sources (each is skipped quietly if the tool is missing or fails):
 | Section | JSON key | Source |
 |---------|----------|--------|
 | Active tasks | `bob_active_tasks` | `gptodo status --compact` ([gptodo](../gptodo/README.md)) |
-| Blockers | `bob_blockers` | `gptodo ready --state waiting --jsonl` (tasks with `waiting_for`) |
+| Waiting tasks | `bob_blockers` | `gptodo list --jsonl` (first waiting tasks with `waiting_for`, unranked) |
 | Ready next | `bob_ready_tasks` | `gptodo ready --state backlog --jsonl` |
 | PR queue | `bob_pr_queue` | `gh pr list` for your open PRs in a fixed set of repos, with an attention watermark per repo |
-| Services | `bob_services`, `bob_dead_timers` | `systemctl --user` (Bob's service and `bob-*` timer units) |
+| Services | `bob_services`, `bob_dead_timers` | `systemctl --user`: `<name>-operator-loop.service`, `<name>-autonomous.service` and `<name>-*.timer`, where `<name>` is `[agent] name` in `gptme.toml`, lowercased. Skipped when unset |
 | Journal (JSON only) | `bob_journal_entries` | Latest files under `journal/YYYY-MM-DD/` |
 
 The PR-queue watermark is a "triage this queue for stale or red PRs" signal,
