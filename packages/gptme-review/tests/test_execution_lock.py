@@ -29,7 +29,7 @@ def _review(repo, number, entered, release, result, force=False):
 def test_concurrent_same_pr_defers_before_head_read(
     tmp_path, monkeypatch, first, force
 ):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(tmp_path / "locks"))
     ctx = multiprocessing.get_context("fork")
     release = ctx.Event()
     entered = [ctx.Event(), ctx.Event()]
@@ -64,7 +64,7 @@ def test_concurrent_same_pr_defers_before_head_read(
 
 
 def test_independent_prs_proceed(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(tmp_path / "locks"))
     ctx = multiprocessing.get_context("fork")
     release = ctx.Event()
     entered = [ctx.Event(), ctx.Event()]
@@ -91,7 +91,7 @@ def test_independent_prs_proceed(tmp_path, monkeypatch):
 
 
 def test_process_death_releases_lock(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(tmp_path / "locks"))
     ctx = multiprocessing.get_context("fork")
     entered, release, result = ctx.Event(), ctx.Event(), ctx.Queue()
     process = ctx.Process(
@@ -112,7 +112,7 @@ def test_process_death_releases_lock(tmp_path, monkeypatch):
 
 
 def test_later_call_rereads_marker_and_skips(monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(tmp_path / "locks"))
     io = writer.default_io(sweep_identity("test-reviewer", "test-review"))
     calls = []
     io.gh_json = lambda *a, **kw: {"state": "OPEN", "headRefOid": "a" * 40}
@@ -131,14 +131,11 @@ def test_later_call_rereads_marker_and_skips(monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("unsafe", ["mode-755", "mode-777", "symlink", "foreign-owner"])
-def test_unsafe_fallback_directory_rejected_before_head_read(
-    tmp_path, monkeypatch, unsafe
+def test_unsafe_lock_directory_defers_before_head_read(
+    tmp_path, monkeypatch, capsys, unsafe
 ):
-    from gptme_review import execution_lock
-
-    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    monkeypatch.setattr(execution_lock.tempfile, "gettempdir", lambda: str(tmp_path))
-    directory = tmp_path / f"gptme-review-execution-{os.getuid()}"
+    directory = tmp_path / "locks"
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(directory))
     if unsafe == "symlink":
         target = tmp_path / "target"
         target.mkdir(mode=0o700)
@@ -166,17 +163,16 @@ def test_unsafe_fallback_directory_rejected_before_head_read(
         pytest.fail("unsafe lock directory allowed a head read")
 
     io.gh_json = no_head_read
-    with pytest.raises(PermissionError, match="Unsafe review execution lock directory"):
-        writer.bind_io(io).review_main(["example/repo", "7"])
+    assert writer.bind_io(io).review_main(["example/repo", "7"]) == 75
+    assert "unsafe review execution lock directory" in capsys.readouterr().err
     assert not list(directory.glob("*.lock"))
 
 
-def test_private_fallback_directory_reused(tmp_path, monkeypatch):
+def test_private_lock_directory_reused(tmp_path, monkeypatch):
     from gptme_review import execution_lock
 
-    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    monkeypatch.setattr(execution_lock.tempfile, "gettempdir", lambda: str(tmp_path))
-    directory = tmp_path / f"gptme-review-execution-{os.getuid()}"
+    directory = tmp_path / "locks"
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(directory))
     directory.mkdir(mode=0o700)
     with execution_lock.execution_lock("example/repo", 7) as acquired:
         assert acquired
@@ -185,8 +181,21 @@ def test_private_fallback_directory_reused(tmp_path, monkeypatch):
     assert len(list(directory.glob("*.lock"))) == 1
 
 
+def test_lock_directory_ignores_xdg_runtime_dir(tmp_path, monkeypatch):
+    """A cron/ssh caller (no XDG_RUNTIME_DIR) and a systemd unit must agree."""
+    from gptme_review import execution_lock
+
+    monkeypatch.delenv("GPTME_REVIEW_LOCK_DIR", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    with_runtime = execution_lock.lock_directory()
+    monkeypatch.delenv("XDG_RUNTIME_DIR")
+    assert execution_lock.lock_directory() == with_runtime
+    assert with_runtime == tmp_path / "state" / "gptme-review" / "locks"
+
+
 def test_exception_releases_lock(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_REVIEW_LOCK_DIR", str(tmp_path / "locks"))
     io = writer.default_io(sweep_identity("test-reviewer", "test-review"))
 
     def fail(*a, **kw):

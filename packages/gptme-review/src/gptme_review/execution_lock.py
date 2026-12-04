@@ -6,10 +6,24 @@ import fcntl
 import hashlib
 import os
 import stat
-import tempfile
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+
+
+def lock_directory() -> Path:
+    """One fixed per-user path, so cron, ssh and systemd callers all agree.
+
+    ``XDG_RUNTIME_DIR`` is deliberately not used: it exists for a systemd unit but
+    not for a cron or ssh caller, which would fall back to a different folder and
+    never exclude the unit.
+    """
+    override = os.environ.get("GPTME_REVIEW_LOCK_DIR")
+    if override:
+        return Path(override).expanduser()
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state) / "gptme-review" / "locks"
 
 
 @contextmanager
@@ -21,18 +35,23 @@ def execution_lock(repo: str, number: int) -> Iterator[bool]:
     lock on process exit, including crashes. Reviewer identity, engine and head
     are deliberately absent from the key so every caller on this host agrees.
     """
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-    directory = runtime / f"gptme-review-execution-{os.getuid()}"
+    directory = lock_directory()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # mkdir(exist_ok=True) does not secure an existing path. In particular,
-    # another user can pre-create this predictable directory in shared /tmp.
+    # mkdir(exist_ok=True) does not secure an existing path: another user can
+    # pre-create a predictable directory in a shared location. Defer rather than
+    # fail the review; the message names the path so the operator can fix it.
     info = directory.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid != os.getuid()
         or stat.S_IMODE(info.st_mode) != 0o700
     ):
-        raise PermissionError(f"Unsafe review execution lock directory: {directory}")
+        print(
+            f"unsafe review execution lock directory, deferring: {directory}",
+            file=sys.stderr,
+        )
+        yield False
+        return
     key = hashlib.sha256(f"{repo.casefold()}#{number}".encode()).hexdigest()
     with (directory / f"{key}.lock").open("a") as lock:
         try:
