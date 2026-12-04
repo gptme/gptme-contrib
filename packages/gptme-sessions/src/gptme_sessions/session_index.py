@@ -244,6 +244,9 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
             conn.executescript(_SCHEMA)
             conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
             conn.commit()
+            # Keep the recognition schema in the main file, even if a later
+            # indexing batch crashes before SQLite checkpoints its WAL.
+            conn.execute("PRAGMA wal_checkpoint(FULL)")
         return conn
     except sqlite3.DatabaseError as exc:
         conn.close()
@@ -440,7 +443,8 @@ def build_index(
     trajectory no longer exists are dropped, so the result equals a rebuild.
     """
     began = time.monotonic()
-    path = path or default_index_path()
+    # Use the same target for validation, locking, deletion and creation.
+    path = (path or default_index_path()).resolve()
     _check_location(path)
     if not path.parent.exists():
         path.parent.mkdir(parents=True, mode=0o700)

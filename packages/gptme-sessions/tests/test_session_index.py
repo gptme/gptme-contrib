@@ -214,6 +214,18 @@ def test_corrupt_and_outdated_indexes_are_rebuilt(
     assert build_index(paths=corpus).indexed == 3
 
 
+def test_new_index_schema_is_checkpointed_before_indexing(corpus: list[Path]) -> None:
+    path = default_index_path()
+    with closing(session_index._open_writer(path, False)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO meta VALUES ('pending', 'committed in WAL')")
+        writer.commit()
+        with closing(sqlite3.connect(f"{path.as_uri()}?immutable=1", uri=True)) as probe:
+            assert session_index._stored_version(probe) == session_index.INDEX_VERSION
+        # A writer with an uncheckpointed batch must still be recognizable.
+        assert build_index(paths=corpus).indexed == 3
+
+
 def test_concurrent_build_is_refused(corpus: list[Path]) -> None:
     path = default_index_path()
     with session_index._writer_lock(path), pytest.raises(SessionIndexError, match="in progress"):
@@ -263,6 +275,20 @@ def test_index_files_are_private_even_with_a_loose_umask(corpus: list[Path]) -> 
     finally:
         os.umask(old)
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+
+def test_rebuild_keeps_symlink_target_outside_git(corpus: list[Path], tmp_path: Path) -> None:
+    target = default_index_path()
+    build_index(paths=corpus)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    link = repo / "index.db"
+    link.symlink_to(target)
+    build_index(link, paths=corpus, rebuild=True)
+    assert link.is_symlink()
+    assert link.resolve() == target
+    assert {p.name for p in repo.iterdir()} == {".git", "index.db"}
+    assert search_index("websocket", path=target).results
 
 
 def test_index_is_refused_inside_a_git_work_tree(
