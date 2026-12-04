@@ -25,6 +25,11 @@ Regenerate the goldens from a checkout of the brain repo with::
     printf '%s' "$INVESTIGATE" > greptile_needs_improvement.bob.txt
     # ...and again with the second parameter set (see CONTEXTS below).
 
+The shared closeout block now requires explicit prior-finding outcomes and actual
+fix evidence, matching the shell helper's evidence contract rather than its old
+claim that reviewer omission verifies repair. Those sections are Python drift
+locks; preserve the surrounding captured bytes when refreshing them.
+
 Two kinds now have goldens **ahead of the bash builders**:
 
 - ``local_greptile_fix`` and ``cross_repo_greptile_refresh`` were hand-edited
@@ -266,3 +271,34 @@ def test_ai_review_arms_warn_that_pr_comments_do_not_close_threads(
     rendered = render_instruction(kind, CONTEXTS["bob"])
     assert "does not touch it" in rendered
     assert "Never resolve a human's review thread" in rendered
+
+
+@pytest.mark.parametrize("ctx_name", sorted(CONTEXTS))
+@pytest.mark.parametrize(
+    "kind",
+    [
+        InstructionKind.LOCAL_GREPTILE_FIX,
+        InstructionKind.CROSS_REPO_GREPTILE_REFRESH,
+        InstructionKind.AI_REVIEW_FIX,
+        InstructionKind.AI_REVIEW_NEEDS_FIX,
+        InstructionKind.AI_REVIEW_NEEDS_IMPROVEMENT,
+    ],
+    ids=lambda k: k.value,
+)
+def test_closeout_requires_actual_fix_evidence_not_review_omission(kind, ctx_name):
+    rendered = render_instruction(kind, CONTEXTS[ctx_name])
+    assert "**fixed**" in rendered
+    assert "**refuted/accepted**" in rendered
+    assert "**still present**" in rendered
+    assert "**unknown**" in rendered
+    assert "summary-only findings" in rendered
+    assert "regression test or code-path" in rendered
+    assert "Omission from a re-review or an auto-resolved thread does not" in rendered
+    assert "normal full review for new defects" in rendered
+    assert "explicit maintainer request" in rendered
+    assert "fix SHA or commit series" in rendered
+    assert "--reason fixed" in rendered
+    assert "--resolve-only" in rendered
+    assert "Never resolve a human's review thread" in rendered
+    assert "Re-running the review verifies" not in rendered
+    assert "{dispose_script}" not in rendered

@@ -213,14 +213,20 @@ An inline finding lives on a *review thread*. Posting to the PR conversation
 self-merge gate counts unresolved threads. Every finding you address needs a
 reply **on its own thread**, and then a resolution.
 
-- **Fixed in code** — reply on the thread with the fix SHA, then let the
-  reviewer resolve it. Re-running the review verifies the finding no longer
-  reproduces and resolves the thread itself; that is evidence-based and
-  stronger than resolving by hand.
-  ```bash
-  # root comment ids: gh api repos/{repo}/pulls/{number}/comments --jq '.[] | {id, path, line}'
-  gh api repos/{repo}/pulls/{number}/comments/COMMENT_ID/replies -f body="Fixed in SHA — ..."
-  ```
+For each prior finding, including summary-only findings, record **fixed**,
+**refuted/accepted**, **still present**, or **unknown** against the fix delta
+and pushed head. Omission from a re-review or an auto-resolved thread does not
+verify a fix. Leave still-present or unknown findings unclaimed as fixes.
+This closeout does not replace normal full review for new defects or override
+an explicit maintainer request.
+
+- **Fixed in code** — cite the fix SHA or commit series and a regression test or code-path
+  check. For an open thread from our own reviewer, use
+  `python3 {dispose_script} {repo} {number} --fingerprint FP --reason fixed --reply-file /tmp/fix-evidence.md`
+  to reply and resolve; if the evidence reply already exists, use
+  `--resolve-only` instead. Do not interleave disposition with review
+  publication. For other reviewers, reply on the thread with the same evidence.
+  For summary-only findings, cite the evidence in the PR summary instead.
 - **False positive, won't-fix, or an accepted trade-off** — no code change will
   ever settle it, so reply AND resolve in one step. A reasoned rejection with
   code citations IS a resolution; it is not a reason to leave the thread open.
