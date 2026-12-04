@@ -7,10 +7,10 @@ import pytest
 from gptme_review.sweep_fallback import (
     FallbackSkip,
     head_already_reviewed,
-    is_too_large,
     run_fallback,
     select_fallback_failures,
 )
+from gptme_review.sweep_outcome import QUOTA_MARKER, TOO_LARGE_MARKER
 
 PROVIDER = {
     "pr": "o/r#1",
@@ -149,11 +149,6 @@ def test_head_already_reviewed() -> None:
     )
 
 
-def test_is_too_large() -> None:
-    assert is_too_large("HTTP 406: diff exceeded TOO_LARGE")
-    assert not is_too_large("")
-
-
 def test_recovers_and_reports() -> None:
     host = FakeHost()
     out: list[str] = []
@@ -179,7 +174,8 @@ def test_recovers_and_reports() -> None:
 
 
 def test_failed_attempt_replaces_row_with_classified_failure() -> None:
-    host = FakeHost(procs={"o/r#1": _proc(1, stderr="OpenRouter HTTP 429 rate limit")})
+    stderr = f"{QUOTA_MARKER}\nOpenRouter HTTP 429 rate limit\n"
+    host = FakeHost(procs={"o/r#1": _proc(1, stderr=stderr)})
     result = run_fallback(_failures(1), _prs(1), host, engine="subscription")
     assert result.recovered == 0
     assert result.replaced == _failures(1)
@@ -193,14 +189,38 @@ def test_failed_attempt_replaces_row_with_classified_failure() -> None:
     assert host.failed == ["o/r#1"]
 
 
-def test_whitespace_stderr_still_classifies_stdout_cause() -> None:
-    # A bare newline on stderr is truthy; the cause on stdout must still count.
-    host = FakeHost(
-        procs={"o/r#1": _proc(1, stderr="\n", stdout="OpenRouter HTTP 429 rate limit")}
-    )
-    result = run_fallback(_failures(1), _prs(1), host, engine="subscription")
-    (row,) = result.added
-    assert row["rate_limited"] is True
+def test_too_large_marker_line_classifies_row() -> None:
+    stderr = f"{TOO_LARGE_MARKER}\nHTTP 406: diff exceeded the limit\n"
+    host = FakeHost(procs={"o/r#1": _proc(1, stderr=stderr)})
+    (row,) = run_fallback(_failures(1), _prs(1), host, engine="subscription").added
+    assert row["too_large"] is True
+    assert row["rate_limited"] is False
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        # Model text the reviewer echoes: prose, and quoted marker lines.
+        "dropped finding: 'returns HTTP 429 rate limit, then too_large'\nfailed",
+        f"dropped finding: {QUOTA_MARKER!r} {TOO_LARGE_MARKER!r}\nfailed",
+        f"dropped finding: {QUOTA_MARKER} / {TOO_LARGE_MARKER}\nfailed",
+    ],
+)
+def test_echoed_model_text_does_not_classify_row(stderr: str) -> None:
+    host = FakeHost(procs={"o/r#1": _proc(2, stderr=stderr)})
+    (row,) = run_fallback(_failures(1), _prs(1), host, engine="subscription").added
+    assert row["rate_limited"] is False
+    assert row["too_large"] is False
+
+
+def test_whitespace_stderr_reports_stdout_cause_without_classifying_it() -> None:
+    # A bare newline on stderr is truthy; the cause on stdout is still the
+    # reason. Stdout is review text, so even a marker line there is ignored.
+    stdout = f"{QUOTA_MARKER}\nOpenRouter HTTP 429 rate limit"
+    host = FakeHost(procs={"o/r#1": _proc(1, stderr="\n", stdout=stdout)})
+    (row,) = run_fallback(_failures(1), _prs(1), host, engine="subscription").added
+    assert row["reason"] == "OpenRouter HTTP 429 rate limit"
+    assert row["rate_limited"] is False
 
 
 def test_failed_attempt_without_output_keeps_exit_status() -> None:

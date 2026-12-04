@@ -28,16 +28,9 @@ from gptme_review.sweep_outcome import (
     failed_provider,
     failure_reason,
     is_primary_provider_failure,
-    is_quota_limited,
+    is_quota_limited_review,
+    is_too_large_review,
 )
-
-#: Reviewer stderr marker for a PR whose diff GitHub refuses to serve. A
-#: property of the PR, not of the review infrastructure.
-TOO_LARGE_MARKER = "too_large"
-
-
-def is_too_large(text: str) -> bool:
-    return TOO_LARGE_MARKER in (text or "").lower()
 
 
 class FallbackSkip(Exception):
@@ -219,14 +212,17 @@ def run_fallback(
             result.recovered += 1
             host.on_recovered(pr, proc)
             continue
-        stderr_text = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+        output = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+        # Classify only from the reviewer's marker lines on stderr: model text
+        # echoed there, or on stdout, may mention quota or too_large.
+        marker_text = proc.stderr or ""
         row: dict[str, object] = {
             "pr": label,
             "engine": engine,
             "reason": failure_reason(proc.returncode, proc.stdout, proc.stderr)[:300],
-            "provider": failed_provider(stderr_text),
-            "rate_limited": is_quota_limited(stderr_text),
-            "too_large": is_too_large(stderr_text),
+            "provider": failed_provider(output),
+            "rate_limited": is_quota_limited_review(marker_text),
+            "too_large": is_too_large_review(marker_text),
         }
         row.update(host.on_failed(pr, proc))
         result.added.append(row)
