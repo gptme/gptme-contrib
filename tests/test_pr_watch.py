@@ -1,0 +1,388 @@
+"""Tests for scripts/github/pr-watch.py's unresolved-review-thread reporting.
+
+GitHub is stubbed: no network.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+MODULE_PATH = (
+    Path(__file__).resolve().parent.parent / "scripts" / "github" / "pr-watch.py"
+)
+spec = importlib.util.spec_from_file_location("pr_watch", MODULE_PATH)
+if spec is None or spec.loader is None:
+    pytest.skip(f"Could not load module from {MODULE_PATH}", allow_module_level=True)
+pr_watch = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = pr_watch
+spec.loader.exec_module(pr_watch)
+
+
+def thread_node(
+    tid: str,
+    login: str = "reviewer",
+    typename: str = "User",
+    resolved: bool = False,
+    body: str = "a finding",
+    db_id: int = 1,
+    path: str = "src/x.py",
+    line: int | None = 10,
+    original_line: int | None = 10,
+    outdated: bool = False,
+) -> dict:
+    return {
+        "id": tid,
+        "isResolved": resolved,
+        "isOutdated": outdated,
+        "path": path,
+        "line": line,
+        "originalLine": original_line,
+        "comments": {
+            "nodes": [
+                {
+                    "databaseId": db_id,
+                    "author": {"__typename": typename, "login": login},
+                    "body": body,
+                    "url": f"https://github.com/o/r/pull/1#discussion_r{db_id}",
+                }
+            ]
+        },
+    }
+
+
+def page(nodes: list[dict], cursor: str | None = None) -> dict:
+    return {
+        "repository": {
+            "pullRequest": {
+                "reviewThreads": {
+                    "pageInfo": {
+                        "hasNextPage": cursor is not None,
+                        "endCursor": cursor,
+                    },
+                    "nodes": nodes,
+                }
+            }
+        }
+    }
+
+
+class FakeGitHub:
+    """Answers the REST paths snapshot() reads and the threads GraphQL query."""
+
+    def __init__(
+        self,
+        pages: list[dict],
+        login: str = "me",
+        inline_by_poll: list[list[dict]] | None = None,
+        pr_state: str = "open",
+    ) -> None:
+        self.pr_state = pr_state
+        self.pages = pages
+        self.login = login
+        self.graphql_calls: list[dict[str, Any]] = []
+        self.inline_by_poll = inline_by_poll or [[]]
+        self.inline_polls = 0
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> Any:
+        self.graphql_calls.append(variables)
+        return self.pages[min(len(self.graphql_calls), len(self.pages)) - 1]
+
+    def get(self, path: str) -> Any:
+        if path == "user":
+            return {"login": self.login}
+        if path.startswith("repos/o/r/pulls/"):
+            return {
+                "head": {"sha": "abcdef1234"},
+                "state": self.pr_state,
+                "merged": False,
+            }
+        raise AssertionError(f"unexpected GET {path}")
+
+    def get_all(self, path: str, key: str | None = None) -> list[Any]:
+        if path.startswith("repos/o/r/pulls/1/comments"):
+            polls = self.inline_by_poll
+            self.inline_polls += 1
+            return polls[min(self.inline_polls, len(polls)) - 1]
+        if path.endswith("/status"):
+            return []
+        if "check-runs" in path:
+            return [
+                {
+                    "id": 1,
+                    "name": "test",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "check_suite": {"id": 1},
+                }
+            ]
+        return []
+
+
+def test_excerpt_strips_html_and_collapses_whitespace() -> None:
+    body = (
+        '<!-- marker {"fp": "x", "line": 3} -->\n'
+        "<details><summary>**P1**</summary>\n\n  Fix   this &amp; that\n</details>"
+    )
+    assert pr_watch.excerpt(body) == "**P1** Fix this & that"
+
+
+def test_excerpt_keeps_bare_angle_brackets() -> None:
+    body = "if count < limit then the -> arrow\n\nthen a <b>bold</b> end"
+    out = pr_watch.excerpt(body)
+    assert out == "if count < limit then the -> arrow then a bold end"
+
+
+def test_excerpt_truncates() -> None:
+    out = pr_watch.excerpt("word " * 100)
+    assert len(out) <= pr_watch.THREAD_TEXT
+    assert out.endswith("...")
+    assert pr_watch.excerpt(None) == ""
+
+
+def test_unresolved_threads_pages_and_normalizes() -> None:
+    gh = FakeGitHub(
+        [
+            page(
+                [
+                    thread_node("T1", login="greptile-apps", typename="Bot", db_id=11),
+                    thread_node("T2", resolved=True, db_id=12),
+                ],
+                cursor="c1",
+            ),
+            page(
+                [thread_node("T3", db_id=13, line=None, original_line=7, outdated=True)]
+            ),
+        ]
+    )
+    threads = pr_watch.unresolved_threads(gh, "o/r", 1)
+    assert [t["id"] for t in threads] == ["T1", "T3"]
+    # GraphQL bot logins lack the REST "[bot]" suffix that --ignore uses.
+    assert threads[0]["login"] == "greptile-apps[bot]"
+    assert threads[0]["key"] == "i11"
+    assert threads[1]["line"] == 7 and threads[1]["outdated"]
+    assert gh.graphql_calls[0]["after"] is None
+    assert gh.graphql_calls[1]["after"] == "c1"
+
+
+def test_thread_line_format() -> None:
+    gh = FakeGitHub(
+        [
+            page(
+                [
+                    thread_node("T1", body="<b>Bug</b>  here", db_id=5),
+                    thread_node(
+                        "T2", db_id=6, line=None, original_line=3, outdated=True
+                    ),
+                ]
+            )
+        ]
+    )
+    t1, t2 = pr_watch.unresolved_threads(gh, "o/r", 1)
+    assert (
+        pr_watch.thread_line(t1)
+        == "THREAD by reviewer [src/x.py:10]: Bug here  https://github.com/o/r/pull/1#discussion_r5"
+    )
+    assert "[src/x.py:3, outdated]" in pr_watch.thread_line(t2)
+
+
+def test_report_threads_once_per_run() -> None:
+    gh = FakeGitHub(
+        [
+            page([thread_node("T1")]),
+            page([thread_node("T1"), thread_node("T2", db_id=2)]),
+        ]
+    )
+    seen: set[str] = set()
+    first = pr_watch.report_threads(
+        pr_watch.unresolved_threads(gh, "o/r", 1), seen, set()
+    )
+    second = pr_watch.report_threads(
+        pr_watch.unresolved_threads(gh, "o/r", 1), seen, set()
+    )
+    assert len(first) == 1 and "discussion_r1" in first[0]
+    assert len(second) == 1 and "discussion_r2" in second[0]
+
+
+def test_report_threads_ignore_and_live_inline() -> None:
+    gh = FakeGitHub(
+        [
+            page(
+                [
+                    thread_node("T1", login="me", db_id=1),
+                    thread_node("T2", db_id=2),
+                    thread_node("T3", db_id=3),
+                ]
+            )
+        ]
+    )
+    threads = pr_watch.unresolved_threads(gh, "o/r", 1)
+    seen: set[str] = set()
+    # T1 opened by an ignored login, T2 already reported live as INLINE.
+    out = pr_watch.report_threads(threads, seen, {"me"}, {"i2"})
+    assert len(out) == 1 and "discussion_r3" in out[0]
+    # Skipped threads are marked seen, so a later sweep stays quiet about them.
+    assert seen == {"T1", "T2", "T3"}
+
+
+def run_main(monkeypatch: pytest.MonkeyPatch, gh: FakeGitHub, *args: str) -> int:
+    monkeypatch.setattr(pr_watch, "GitHub", lambda: gh)
+    monkeypatch.setattr(sys, "argv", ["pr-watch.py", "o/r#1", *args])
+    return int(pr_watch.main())
+
+
+def test_startup_lists_own_threads_and_once_exits(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub(
+        [
+            page(
+                [
+                    thread_node("T1", login="me", db_id=1),
+                    thread_node("T2", login="codecov", typename="Bot", db_id=2),
+                ]
+            )
+        ]
+    )
+    assert run_main(monkeypatch, gh, "--once") == 0
+    out = capsys.readouterr().out.splitlines()
+    # Own unresolved thread is listed at start; codecov[bot] stays ignored.
+    assert out[0].startswith("WATCH o/r#1 open;") and out[0].endswith(
+        "1 unresolved thread"
+    )
+    assert out[1].startswith("THREAD by me [src/x.py:10]")
+    assert len(out) == 2
+
+
+def test_explicit_ignore_of_own_login_hides_startup_threads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([page([thread_node("T1", login="me", db_id=1)])])
+    assert run_main(monkeypatch, gh, "--status", "--ignore", "me") == 0
+    assert "THREAD" not in capsys.readouterr().out
+
+
+def test_already_closed_pr_prints_state_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([page([])], pr_state="closed")
+    assert run_main(monkeypatch, gh) == 0
+    assert "STATE o/r#1 is already closed" in capsys.readouterr().out.splitlines()
+
+
+def test_status_lists_threads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([page([thread_node("T1")])])
+    assert run_main(monkeypatch, gh, "--status") == 0
+    assert "  THREAD by reviewer [src/x.py:10]" in capsys.readouterr().out
+
+
+def test_threads_off_makes_no_graphql_call(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([])
+    assert run_main(monkeypatch, gh, "--status", "--threads-interval", "0") == 0
+    assert gh.graphql_calls == []
+    assert "THREAD" not in capsys.readouterr().out
+
+
+def inline_comment(cid: int, login: str = "reviewer") -> dict:
+    return {
+        "id": cid,
+        "user": {"login": login},
+        "updated_at": "2026-01-01T00:00:00Z",
+        "path": "src/x.py",
+        "line": 10,
+        "body": "a finding",
+        "html_url": f"https://github.com/o/r/pull/1#discussion_r{cid}",
+    }
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        self.now += s
+
+
+def test_sweep_reports_new_and_raced_threads_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Start: comment 4 is already in the REST baseline but GraphQL does not list
+    # its thread yet (the race). Poll 1: comment 5 arrives live as INLINE.
+    gh = FakeGitHub(
+        [
+            page([]),
+            page(
+                [
+                    thread_node("T4", db_id=4),
+                    thread_node("T5", db_id=5),
+                    thread_node("T6", login="me", db_id=6),
+                ]
+            ),
+            page([thread_node("T4", db_id=4), thread_node("T5", db_id=5)]),
+        ],
+        inline_by_poll=[
+            [inline_comment(4)],
+            [inline_comment(4), inline_comment(5)],
+        ],
+    )
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    rc = run_main(
+        monkeypatch,
+        gh,
+        "--interval",
+        "20",
+        "--threads-interval",
+        "20",
+        "--timeout",
+        "40",
+    )
+    assert rc == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("INLINE new by reviewer") and "discussion_r5" in out[0]
+    # T4 raced the baseline: reported. T5 was just reported as INLINE and T6 is
+    # our own thread opened mid-watch: both quiet. The second sweep adds nothing.
+    assert [line.rsplit("#", 1)[-1] for line in out[1:-1]] == ["discussion_r4"]
+    assert out[1].startswith("THREAD by reviewer")
+    assert out[-1].startswith("TIMEOUT")
+    assert len(gh.graphql_calls) == 3
+
+
+def test_statuses_are_paginated_and_unknown_state_is_not_finished() -> None:
+    per_page = pr_watch.PER_PAGE
+    statuses = [{"context": f"ci/{i}", "state": "success"} for i in range(per_page)] + [
+        {"context": "ci/late-fail", "state": "failure"},
+        {"context": "ci/weird", "state": "queued"},
+    ]
+
+    class PagedGitHub:
+        # Real page-walking get_all over a stubbed get: no token lookup.
+        get_all = pr_watch.GitHub.get_all
+
+        def get(self, path: str) -> Any:
+            if path == "repos/o/r/pulls/1":
+                return {"head": {"sha": "abcdef1234"}, "state": "open"}
+            if "/status?" in path:
+                n = int(path.rsplit("page=", 1)[1])
+                start = (n - 1) * per_page
+                return {"statuses": statuses[start : start + per_page]}
+            if "check-runs" in path:
+                return {"check_runs": []}
+            return []
+
+    snap = pr_watch.snapshot(PagedGitHub(), "o/r", 1, set())
+    assert len(snap["checks"]) == per_page + 2
+    assert snap["checks"]["status/ci/late-fail"][1:] == ("failure", True)
+    assert snap["checks"]["status/ci/weird"][1:] == ("queued", False)
+    assert pr_watch.has_failure(snap)
+    assert not pr_watch.all_done(snap)

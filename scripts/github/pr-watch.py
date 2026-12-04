@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""Stream the events on a GitHub PR that should wake an agent: reviews, comments, CI results, pushes, merge/close.
+
+Watching CI alone hides review comments that land while CI runs: the session
+waits on a CI-only loop while a Greptile or human finding sits unread. This polls
+the PR's REST endpoints with ETags: an unchanged resource answers 304, which
+GitHub does not count against the rate limit (verified 2026-12-01), so a ~20 s
+interval costs nothing while idle.
+
+    scripts/pr-watch.py ActivityWatch/aw-webui#1376            # stream events, one line each
+    scripts/pr-watch.py gptme/gptme#1 gptme/gptme#2            # several PRs, lines prefixed with the ref
+    scripts/pr-watch.py OWNER/REPO#N --once                    # exit after the first event
+    scripts/pr-watch.py OWNER/REPO#N --status                  # print current state, exit
+
+Streaming mode is meant for an event-source tool that wakes the session per line:
+gptme's `watch` tool (stream kind) or Claude Code's Monitor tool. --once suits a
+plain background command that wakes the session when it exits. Lines are prefixed:
+  REVIEW / COMMENT / INLINE   new or edited review, PR comment, inline comment
+  CI-FAIL                     a check finished not-ok (sent right away)
+  CI-DONE                     every check on the head finished, same set on two polls
+  THREAD                      an unresolved review thread: every one at start,
+                              then any new one a slower sweep finds
+  PUSH / STATE                head commit moved; PR merged or closed (stream ends)
+  ERROR                       the watch itself failed and stopped (exit 1)
+Your own and codecov's comments are ignored, and so are pushes of commits you
+committed (see --include-self, --ignore): each line wakes the watching session,
+and those only echo what it just did. The startup WATCH line goes to stderr
+when streaming, for the same reason (--status prints it to stdout).
+Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
+line (so the watcher wakes) and exits 1.
+
+Unresolved review threads. The REST polls only report what changes after the
+watch starts, so a reviewer's inline finding that predates the watch (or that
+REST already had in the starting baseline before GraphQL listed its thread)
+would never be reported. So at start every unresolved thread on each open PR is
+printed as a THREAD line, and a sweep re-checks every --threads-interval seconds
+(default 300; 0 turns both off), reporting each thread id once per run. GraphQL
+has no ETags: every sweep costs one GraphQL point per open PR (one query,
+reviewThreads(first:100); more pages only past 100 threads), from the separate
+5000-point/hour GraphQL budget, which is why the sweep is slow. Merged and closed
+PRs are not swept. A thread first reported live as an INLINE line is not
+reported again. The startup list includes threads you opened yourself, since an
+unresolved thread needs action whoever opened it (e.g. a human reviewing from
+the same account); later sweeps skip them like INLINE does, unless
+--include-self. --ignore applies to both. Resolutions are not reported. --status
+lists the unresolved threads too; --once exits after the startup list if there
+is one, as it does for a CI failure that predates the watch. A failed sweep is
+logged to stderr and retried (a failed startup list after a minute); it never
+stops the watch.
+"""
+
+import argparse
+import html
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, TypeVar
+
+T = TypeVar("T")
+
+API = "https://api.github.com"
+OK = {"success", "skipped", "neutral"}
+STATUS_FINAL = {"success", "failure", "error"}
+PER_PAGE = 100
+# Consecutive failed polls of one PR before the watch gives up (401/404 stop at once).
+MAX_FAILURES = 5
+# Bots whose comments never need action (coverage reports are re-edited on every push).
+NOISE_BOTS = {"codecov[bot]"}
+# Characters of a thread's first comment shown on its THREAD line.
+THREAD_TEXT = 150
+
+THREADS_QUERY = """
+query($owner: String!, $name: String!, $num: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $num) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine
+          comments(first: 1) {
+            nodes { databaseId author { __typename login } body url }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class GraphQLError(Exception):
+    def __init__(self, errors: list[dict]) -> None:
+        super().__init__("; ".join(str(e.get("message", e)) for e in errors))
+
+
+class GitHub:
+    def __init__(self) -> None:
+        tok = subprocess.run(
+            ["gh", "auth", "token"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self._headers = {
+            "Authorization": f"Bearer {tok}",
+            "Accept": "application/vnd.github+json",
+        }
+        # url -> (etag, body)
+        self._cache: dict[str, tuple[str, Any]] = {}
+
+    def get(self, path: str) -> Any:
+        """GET with ETag revalidation; unchanged resources come from the cache for free."""
+        url = f"{API}/{path}"
+        headers = dict(self._headers)
+        if url in self._cache:
+            headers["If-None-Match"] = self._cache[url][0]
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body = json.load(r)
+                self._cache[url] = (r.headers.get("ETag", ""), body)
+                return body
+        except urllib.error.HTTPError as e:
+            if e.code == 304:
+                return self._cache[url][1]
+            raise
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> Any:
+        """POST a GraphQL query; no ETags here, so each call spends rate limit."""
+        req = urllib.request.Request(
+            f"{API}/graphql",
+            data=json.dumps({"query": query, "variables": variables}).encode(),
+            headers=self._headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = json.load(r)
+        if body.get("errors"):
+            raise GraphQLError(body["errors"])
+        return body["data"]
+
+    def get_all(self, path: str, key: str | None = None) -> list[Any]:
+        """Every page of a list endpoint, each page ETag-cached.
+
+        Pages are walked by number until a short page, not via Link headers: an
+        unchanged full page answers 304, and a cached "no next page" would hide a
+        new item that started the next page. New comments land on the last page.
+        """
+        out: list[Any] = []
+        sep = "&" if "?" in path else "?"
+        page = 1
+        while True:
+            body = self.get(f"{path}{sep}per_page={PER_PAGE}&page={page}")
+            items = body[key] if key else body
+            out.extend(items)
+            if len(items) < PER_PAGE:
+                return out
+            page += 1
+
+
+def rate_limit_wait(e: Exception) -> float | None:
+    """Seconds to wait if e is a primary/secondary rate-limit response, else None."""
+    if not isinstance(e, urllib.error.HTTPError) or e.code not in (403, 429):
+        return None
+    h = e.headers
+    if h.get("Retry-After"):
+        return float(h["Retry-After"])
+    if h.get("X-RateLimit-Remaining") == "0" and h.get("X-RateLimit-Reset"):
+        return max(0.0, float(h["X-RateLimit-Reset"]) - time.time()) + 1
+    if e.code == 429:
+        return 60.0
+    # Secondary (abuse) limits can be a bare 403 with quota left; GitHub says wait >= 60 s.
+    try:
+        msg = e.read().decode("utf-8", "replace").lower()
+    except Exception:
+        msg = ""
+    if "rate limit" in msg:
+        return 60.0
+    return None  # a plain 403 (no access) is a real failure
+
+
+def with_backoff(fn: Callable[[], T], deadline: float) -> T:
+    """Call fn, waiting out rate limits (startup calls share the poll loop's patience)."""
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            limited = rate_limit_wait(e)
+            if limited is None or time.time() >= deadline:
+                raise
+            pause = max(0.0, min(limited, deadline - time.time()))
+            print(f"rate limited; waiting {pause:.0f}s", file=sys.stderr, flush=True)
+            time.sleep(pause)
+
+
+def first_line(s: str | None) -> str:
+    return (s or "").strip().split("\n")[0][:160]
+
+
+def excerpt(s: str | None, limit: int = THREAD_TEXT) -> str:
+    """Comment body as one line: HTML comments and tags dropped, whitespace collapsed."""
+    s = re.sub(r"<!--.*?-->", " ", s or "", flags=re.DOTALL)
+    # Tag-shaped text only: a bare "<" ("a < b", "->") must not swallow prose.
+    s = html.unescape(re.sub(r"</?[A-Za-z][^<>\n]*>", " ", s))
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
+
+
+def unresolved_threads(gh: GitHub, repo: str, num: int) -> list[dict]:
+    """The PR's unresolved review threads, one GraphQL query per 100 threads."""
+    owner, name = repo.split("/")
+    out: list[dict] = []
+    after: str | None = None
+    while True:
+        data = gh.graphql(
+            THREADS_QUERY, {"owner": owner, "name": name, "num": num, "after": after}
+        )
+        pr = (data.get("repository") or {}).get("pullRequest")
+        if pr is None:
+            raise RuntimeError(f"{repo}#{num} not found via GraphQL")
+        conn = pr["reviewThreads"]
+        for t in conn["nodes"]:
+            if t["isResolved"]:
+                continue
+            first = (t["comments"]["nodes"] or [{}])[0]
+            author = first.get("author") or {}
+            login = author.get("login") or "ghost"
+            # GraphQL drops the "[bot]" suffix REST logins (and --ignore) carry.
+            if author.get("__typename") == "Bot" and not login.endswith("[bot]"):
+                login += "[bot]"
+            out.append(
+                {
+                    "id": t["id"],
+                    "login": login,
+                    "path": t.get("path") or "",
+                    "line": t.get("line") or t.get("originalLine"),
+                    "outdated": bool(t.get("isOutdated")),
+                    "text": excerpt(first.get("body")),
+                    "url": first.get("url", ""),
+                    # Same key as the comment's INLINE item in snapshot().
+                    "key": f"i{first['databaseId']}" if first.get("databaseId") else "",
+                }
+            )
+        if not conn["pageInfo"]["hasNextPage"]:
+            return out
+        after = conn["pageInfo"]["endCursor"]
+
+
+def thread_line(t: dict) -> str:
+    where = t["path"] + (f":{t['line']}" if t["line"] else "")
+    if t["outdated"]:
+        where += ", outdated"
+    where = f" [{where}]" if where else ""
+    return f"THREAD by {t['login']}{where}: {t['text']}  {t['url']}"
+
+
+def report_threads(
+    threads: list[dict],
+    seen: set[str],
+    ignore: set[str],
+    skip_keys: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """THREAD lines for threads not in seen, adding every thread to seen.
+
+    Threads opened by an ignored login, or whose first comment is in skip_keys
+    (already reported live as INLINE), are marked seen without a line."""
+    out = []
+    for t in threads:
+        if t["id"] in seen:
+            continue
+        seen.add(t["id"])
+        if t["login"] in ignore or (t["key"] and t["key"] in skip_keys):
+            continue
+        out.append(thread_line(t))
+    return out
+
+
+def sweep_failed(repo: str, num: int, e: Exception, retry_in: float) -> None:
+    print(
+        f"thread sweep failed for {repo}#{num}, retrying in {retry_in:.0f}s: {e}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
+    pr = gh.get(f"repos/{repo}/pulls/{num}")
+    sha = pr["head"]["sha"]
+    items: dict[str, dict] = {}
+
+    def add(kind: str, key: str, node: dict, updated: str, where: str = "") -> None:
+        login = (node.get("user") or {}).get("login", "?")
+        if login in ignore:
+            return
+        items[key] = {
+            "kind": kind,
+            "login": login,
+            "updated": updated,
+            "where": where,
+            "text": first_line(node.get("body")),
+            "url": node.get("html_url", ""),
+        }
+
+    for c in gh.get_all(f"repos/{repo}/issues/{num}/comments"):
+        add("COMMENT", f"c{c['id']}", c, c["updated_at"])
+    for r in gh.get_all(f"repos/{repo}/pulls/{num}/reviews"):
+        # An empty COMMENTED review is only the wrapper for inline comments.
+        if r["state"] == "COMMENTED" and not r.get("body"):
+            continue
+        # Reviews have no updated_at and submitted_at survives body edits, so the
+        # change key is the state and body themselves.
+        version = f"{r.get('submitted_at')}|{r['state']}|{r.get('body') or ''}"
+        add("REVIEW", f"r{r['id']}", r, version, r["state"].lower())
+    for c in gh.get_all(f"repos/{repo}/pulls/{num}/comments"):
+        add(
+            "INLINE",
+            f"i{c['id']}",
+            c,
+            c["updated_at"],
+            f"{c['path']}:{c.get('line') or c.get('original_line')}",
+        )
+
+    # key -> (display name, conclusion/state, done). Check-run names are bare job
+    # names, so two workflows with a `test` job would collide; key by check suite
+    # (one per workflow run) plus name. The endpoint returns the latest run per
+    # name, so a re-run replaces its earlier attempt under the same key.
+    # key -> check-run id, to spot re-runs. Not statuses: every re-post of a
+    # status (e.g. codecov on each upload) gets a new id without being a re-run.
+    ids: dict[str, object] = {}
+    checks: dict[str, tuple[str, str, bool]] = {}
+    for c in gh.get_all(f"repos/{repo}/commits/{sha}/check-runs", key="check_runs"):
+        done = c["status"] == "completed"
+        suite = (c.get("check_suite") or {}).get("id", "")
+        ids[f"run/{suite}/{c['name']}"] = c["id"]
+        checks[f"run/{suite}/{c['name']}"] = (
+            c["name"],
+            (c["conclusion"] or c["status"]) if done else c["status"],
+            done,
+        )
+    # The combined-status endpoint pages its `statuses` list (30 by default), so
+    # walk every page. Only a known final state counts as finished: an unknown
+    # or missing state is treated as still running, never as done.
+    for s in gh.get_all(f"repos/{repo}/commits/{sha}/status", key="statuses"):
+        state = s.get("state") or "unknown"
+        checks[f"status/{s['context']}"] = (
+            s["context"],
+            state,
+            state in STATUS_FINAL,
+        )
+
+    state = "merged" if pr.get("merged") else pr["state"]
+    return {
+        "state": state,
+        "sha": sha[:7],
+        "items": items,
+        "checks": checks,
+        "check_ids": ids,
+    }
+
+
+def ci_summary(s: dict) -> str:
+    bad = [f"{n}={c}" for n, c, d in s["checks"].values() if d and c not in OK]
+    pending = [n for n, _, d in s["checks"].values() if not d]
+    out = f"{len(s['checks'])} checks on {s['sha']}"
+    if pending:
+        out += f"; running: {', '.join(pending)}"
+    out += f"; not ok: {', '.join(bad)}" if bad else ("; all ok" if not pending else "")
+    return out
+
+
+def has_failure(s: dict) -> bool:
+    return any(d and c not in OK for _, c, d in s["checks"].values())
+
+
+def all_done(s: dict) -> bool:
+    return bool(s["checks"]) and all(d for _, _, d in s["checks"].values())
+
+
+def events(old: dict, new: dict) -> list[str]:
+    out = []
+    if new["sha"] != old["sha"]:
+        out.append(f"PUSH head {old['sha']} -> {new['sha']}")
+    for key, it in new["items"].items():
+        prev = old["items"].get(key)
+        if prev is None or prev["updated"] != it["updated"]:
+            verb = "new" if prev is None else "edited"
+            where = f" [{it['where']}]" if it["where"] else ""
+            out.append(
+                f"{it['kind']} {verb} by {it['login']}{where}: {it['text']}  {it['url']}"
+            )
+    same_head = new["sha"] == old["sha"]
+    old_ids, new_ids = old.get("check_ids", {}), new.get("check_ids", {})
+    # A re-run gets a new id even when it finished between two polls.
+    reran = same_head and any(
+        k in old_ids and old_ids[k] != v for k, v in new_ids.items()
+    )
+    for key, (name, concl, done) in new["checks"].items():
+        was = old["checks"].get(key) if same_head else None
+        fresh = (
+            was is None
+            or not was[2]
+            or was[1] != concl  # e.g. a status re-posted success -> failure
+            or old_ids.get(key) != new_ids.get(key)
+        )
+        if done and concl not in OK and fresh:
+            out.append(f"CI-FAIL {name}={concl} on {new['sha']}")
+    # CI-DONE only once the same set of checks is complete on two polls in a row:
+    # producers register late (a second workflow, a workflow_run follow-up, a
+    # coverage status), so one all-complete poll can be premature. A check that
+    # appears after a report re-arms it.
+    same_checks = same_head and set(new["checks"]) == set(old["checks"])
+    # Re-arm when the check set changes or any check is running again (a re-run of a
+    # failed job keeps its key, so the set alone would not notice).
+    flipped = same_head and any(
+        k in old["checks"] and old["checks"][k][1] != v[1]
+        for k, v in new["checks"].items()
+    )
+    rearm = not same_checks or not all_done(new) or reran or flipped
+    new["ci_reported"] = False if rearm else old.get("ci_reported", False)
+    if same_checks and all_done(new) and all_done(old) and not new["ci_reported"]:
+        out.append(f"CI-DONE {ci_summary(new)}")
+        new["ci_reported"] = True
+    if new["state"] != old["state"]:
+        out.append(f"STATE PR is now {new['state']}")
+    return out
+
+
+def pushed_by(gh: GitHub, repo: str, sha: str) -> str | None:
+    """Login of the head commit's committer (GitHub has no pusher on a PR).
+
+    Fails open: unknown means the PUSH is reported."""
+    try:
+        commit = gh.get(f"repos/{repo}/commits/{sha}")
+    except Exception:
+        return None
+    # Committer, not author: a rebase by someone else (GitHub's "Update branch",
+    # a maintainer's force-push) keeps the author but changes the committer.
+    return (commit.get("committer") or {}).get("login")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("prs", nargs="+", help="one or more OWNER/REPO#N or PR URLs")
+    ap.add_argument(
+        "--interval",
+        type=int,
+        default=20,
+        help="seconds between polls (default 20; 304s are free)",
+    )
+    ap.add_argument(
+        "--timeout",
+        type=int,
+        default=4 * 3600,
+        help="stop after this many seconds (default 4h)",
+    )
+    ap.add_argument(
+        "--once", action="store_true", help="exit after the first batch of events"
+    )
+    ap.add_argument(
+        "--status", action="store_true", help="print current state and exit"
+    )
+    ap.add_argument(
+        "--include-self",
+        action="store_true",
+        help="also report your own comments and pushes",
+    )
+    ap.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        metavar="LOGIN",
+        help="also ignore comments by LOGIN (repeatable; codecov[bot] is always ignored)",
+    )
+    ap.add_argument(
+        "--threads-interval",
+        type=int,
+        default=300,
+        metavar="SECONDS",
+        help="list unresolved review threads at start, then sweep for new ones this "
+        "often (default 300; one GraphQL query per open PR per sweep; 0 = off)",
+    )
+    a = ap.parse_args()
+    deadline = time.time() + a.timeout
+
+    refs = []
+    for ref in a.prs:
+        m = re.search(r"([\w.-]+/[\w.-]+)(?:#|/pull/)(\d+)", ref)
+        if not m:
+            print(f"can't parse PR ref: {ref}", file=sys.stderr)
+            return 1
+        refs.append((m.group(1), int(m.group(2))))
+    # Startup failures go to stdout too: a watcher only wakes on stdout lines.
+    try:
+        gh = GitHub()
+    except Exception as e:
+        print(f"ERROR can't get a GitHub token from `gh auth token`: {e}", flush=True)
+        return 1
+    ignore: set[str] = set()
+    me: str | None = None
+    if not a.include_self:
+        try:
+            login: str = with_backoff(lambda: gh.get("user")["login"], deadline)
+            me = login
+            ignore.add(login)
+        except urllib.error.HTTPError as e:
+            if (
+                e.code != 403
+            ):  # app/installation tokens can't read /user: just don't filter
+                print(f"ERROR can't read the authenticated user: {e}", flush=True)
+                return 1
+            print(
+                "can't resolve own login (403); own comments will be reported",
+                file=sys.stderr,
+            )
+        except Exception as e:
+            print(f"ERROR can't read the authenticated user: {e}", flush=True)
+            return 1
+    ignore |= NOISE_BOTS | set(a.ignore)
+    # Startup threads skip only bots and --ignore: an unresolved thread you
+    # opened yourself still needs action (see the docstring).
+    # An explicit --ignore of your own login stays ignored.
+    start_ignore = ignore - ({me} - set(a.ignore)) if me else ignore
+    sweeping = a.threads_interval > 0
+    tag = len(refs) > 1
+
+    state = {}
+    # (repo, num) -> thread ids reported or deliberately skipped this run
+    seen: dict[tuple[str, int], set[str]] = {}
+    # (repo, num) -> INLINE keys reported live, whose threads need no THREAD line
+    live_inline: dict[tuple[str, int], set[str]] = {}
+    next_sweep: dict[tuple[str, int], float] = {}
+    # PRs whose startup list is done; until then a sweep is the startup list.
+    listed: set[tuple[str, int]] = set()
+    # A failed startup list is retried sooner than the regular sweep.
+    retry_in = min(a.threads_interval, 60)
+    startup_threads = False
+    for repo, num in refs:
+        try:
+            cur = with_backoff(lambda: snapshot(gh, repo, num, ignore), deadline)
+        except Exception as e:
+            print(f"ERROR can't watch {repo}#{num}: {e}", flush=True)
+            return 1
+        cur["ci_reported"] = all_done(cur)  # already finished: nothing to report
+        state[(repo, num)] = cur
+        seen[(repo, num)] = set()
+        live_inline[(repo, num)] = set()
+        next_sweep[(repo, num)] = time.time() + a.threads_interval
+        lines: list[str] = []
+        if sweeping and cur["state"] == "open":
+            try:
+                threads = unresolved_threads(gh, repo, num)
+                lines = report_threads(threads, seen[(repo, num)], start_ignore)
+                listed.add((repo, num))
+            except Exception as e:
+                next_sweep[(repo, num)] = time.time() + retry_in
+                sweep_failed(repo, num, e, retry_in)
+        startup_threads = startup_threads or bool(lines)
+        threads_note = (
+            f"; {len(lines)} unresolved thread{'s' if len(lines) > 1 else ''}"
+            if lines
+            else ""
+        )
+        print(
+            f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; "
+            f"{len(cur['items'])} comments/reviews so far{threads_note}",
+            # Quiet unless --status, or something already needs action: that must
+            # wake the watcher.
+            file=sys.stdout if a.status or has_failure(cur) or lines else sys.stderr,
+            flush=True,
+        )
+        if cur["state"] != "open" and not a.status:
+            # Nothing to wait for: say so on stdout so a watch stream wakes.
+            print(f"STATE {repo}#{num} is already {cur['state']}", flush=True)
+        if a.status:
+            for it in cur["items"].values():
+                print(f"  {it['kind']} by {it['login']}: {it['text']}")
+            for line in lines:
+                print(f"  {line}")
+        else:
+            for line in lines:
+                print(f"{repo}#{num} {line}" if tag else line, flush=True)
+    if a.status:
+        return 0
+    # --once wakes its caller by exiting; a failure or thread already on stdout is that wake.
+    if a.once and (startup_threads or any(has_failure(s) for s in state.values())):
+        return 0
+
+    failures: dict[tuple[str, int], int] = {}
+    while any(s["state"] == "open" for s in state.values()) and time.time() < deadline:
+        time.sleep(a.interval)
+        fired = False
+        for (repo, num), cur in state.items():
+            if cur["state"] != "open":
+                continue
+            try:
+                new = snapshot(gh, repo, num, ignore)
+            except Exception as e:
+                limited = rate_limit_wait(e)
+                if limited is not None:
+                    # Shared token ran out of quota: back off until reset, not a failure.
+                    pause = max(0.0, min(limited, deadline - time.time()))
+                    print(
+                        f"rate limited; waiting {pause:.0f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(pause)
+                    continue
+                failures[(repo, num)] = failures.get((repo, num), 0) + 1
+                fatal = isinstance(e, urllib.error.HTTPError) and e.code in (401, 404)
+                if fatal or failures[(repo, num)] >= MAX_FAILURES:
+                    # On stdout, so a watching agent is woken instead of left waiting.
+                    print(
+                        f"ERROR watch on {repo}#{num} stopped after "
+                        f"{failures[(repo, num)]} failed poll(s): {e}",
+                        flush=True,
+                    )
+                    return 1
+                print(
+                    f"poll failed for {repo}#{num}, retrying: {e}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            failures[(repo, num)] = 0
+            state[(repo, num)] = new
+            lines = events(cur, new)
+            live_inline[(repo, num)] |= {
+                k
+                for k, it in new["items"].items()
+                if it["kind"] == "INLINE" and k not in cur["items"]
+            }
+            if (
+                sweeping
+                and new["state"] == "open"
+                and time.time() >= next_sweep[(repo, num)]
+            ):
+                first = (repo, num) not in listed
+                next_sweep[(repo, num)] = time.time() + a.threads_interval
+                try:
+                    threads = unresolved_threads(gh, repo, num)
+                    lines += report_threads(
+                        threads,
+                        seen[(repo, num)],
+                        start_ignore if first else ignore,
+                        live_inline[(repo, num)],
+                    )
+                    listed.add((repo, num))
+                except Exception as e:
+                    wait = retry_in if first else a.threads_interval
+                    next_sweep[(repo, num)] = time.time() + wait
+                    sweep_failed(repo, num, e, wait)
+            for ev in lines:
+                if (
+                    ev.startswith("PUSH ")
+                    and me
+                    and pushed_by(gh, repo, new["sha"]) == me
+                ):
+                    print(ev, file=sys.stderr, flush=True)  # our own push: no wake
+                    continue
+                print(f"{repo}#{num} {ev}" if tag else ev, flush=True)
+                fired = True
+        if fired and a.once:
+            return 0
+    if any(s["state"] == "open" for s in state.values()):
+        print(f"TIMEOUT after {a.timeout}s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

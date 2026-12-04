@@ -18,6 +18,7 @@ existed. See `scripts/workflow/read-the-task-before-reinvestigating` patterns.)
 | Trigger / re-trigger review | `greptile-helper.sh` (anti-spam: flock, ack-detect, max-retriggers) · `pr-greptile-trigger.py` (batch) | NEVER post raw `@greptileai review` |
 | Read the score signal | `greptile-merge-signal.py` (summary score ≥ threshold + "Safe to merge") | reusable; default 5/5 |
 | Address findings, push | (agent session) | fix the code |
+| **Wait for the next event** | `pr-watch.py` | reviews, comments, CI failures, pushes as one line each, plus every unresolved review thread at start; arm it as a `watch` stream (gptme) / Monitor (Claude Code) instead of a CI-only wait; ETag polling, free while idle |
 | **Resolve addressed threads** | `resolve-greptile-threads.py` | the `resolveReviewThread` mutation; fix-first; resolves Greptile-bot threads only |
 | Gate the merge | `self-merge-check.py` | CI green + a clean machine review + no unresolved threads + **score floor** (`SELF_MERGE_MIN_GREPTILE_SCORE`, default 5/5) + category/sensitive-path filter |
 | Merge | `self-merge-if-eligible.sh` / `pr-address-wait-and-merge.sh` *(Bob)* | bounded poll-budget wait → merge |
@@ -45,6 +46,33 @@ See also: `knowledge/research/2026-06-12-monitoring-robustness-alice-vs-bob.md` 
 greploop skill (greptileai/skills, MIT) for the upstream pattern this implements.
 
 ## Scripts
+
+### pr-watch.py
+
+Streams the events on one or more PRs that should wake an agent: new or edited reviews, PR comments and
+inline comments, a failed check (right away), all checks done, a new head commit, merge/close. Skips your
+own comments and codecov's.
+
+It also prints every unresolved review thread at start (`THREAD by <login> [path:line]: <excerpt>  <url>`),
+then re-checks every 5 minutes and reports any thread it hasn't reported yet. Without this, a reviewer
+bot's inline finding was missed when it predated the watch, or when REST already had the comment in the
+starting baseline before GraphQL listed its thread. Each thread is reported once per run; one already
+reported live as `INLINE` isn't repeated. The startup list includes threads you opened yourself (a human
+reviewing from the same account still needs to see them); later sweeps skip them unless `--include-self`.
+`--status` lists the threads too, and `--once` exits right after the startup list when there is one.
+
+```bash
+scripts/github/pr-watch.py gptme/gptme#123                 # stream, one line per event
+scripts/github/pr-watch.py gptme/gptme#123 gptme/gptme#124 # several PRs, lines prefixed with the ref
+scripts/github/pr-watch.py gptme/gptme#123 --once          # exit after the first event
+scripts/github/pr-watch.py gptme/gptme#123 --status        # print current state
+scripts/github/pr-watch.py gptme/gptme#123 --threads-interval 0  # no thread list or sweep
+```
+
+Polls REST with `If-None-Match`; 304 responses don't count against the rate limit, so the 20 s default
+costs nothing while a PR is quiet. GraphQL has no ETags, so the thread sweep is slow: one query (1 point
+of the 5000/hour GraphQL budget) per open PR every `--threads-interval` seconds (default 300). Merged and
+closed PRs are not swept.
 
 ### context-gh.sh
 
