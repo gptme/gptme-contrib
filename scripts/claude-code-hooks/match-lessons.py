@@ -2734,7 +2734,9 @@ def _run_with_budget(budget_seconds: float) -> None:
         try:
             cached = json.loads(_STDIN_CACHE or "")
             event = cached.get("hook_event_name") or event
-            session_id = cached.get("session_id") or None
+            session_id = cached.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                session_id = "unknown"
         except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
             pass
         # Discard metadata from the abandoned emission decision. In particular,
