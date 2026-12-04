@@ -231,6 +231,38 @@ def test_cmd_mutation_saved_python_is_data_but_stdin_python_executes(
     assert classify_agent({"shell": 1}, [command], [])[0] == expected
 
 
+def test_cmd_mutation_python_write_stub_is_not_a_write() -> None:
+    # Production false positive (2026-12-03, read-only PM Explore child): a
+    # probe disabled writes with ``os.makedirs=lambda ...`` and ran through the
+    # brain venv's interpreter, whose absolute path reads as a repo hit.
+    stub = (
+        "cd /tmp/review/5517; P='\nimport os\nos.makedirs=lambda *a,**k:None\n"
+        'shutil.rmtree = print\n\'; /home/bob/bob/.venv/bin/python -c "$P"'
+    )
+    assert cmd_mutation(stub) == (None, None)
+    assert classify_agent({"shell": 1}, [stub], [])[0] == "readonly"
+
+
+@pytest.mark.parametrize(
+    "command", ["cat > /dev/null <<< ''", "cat >/dev/null", "cat >> /dev/null"]
+)
+def test_cmd_mutation_cat_to_dev_null_is_not_a_write(command: str) -> None:
+    assert cmd_mutation(command) == (None, None)
+
+
+def test_cmd_mutation_cat_to_dev_null_lookalike_still_acting() -> None:
+    assert cmd_mutation("cat > /dev/nullx/../../home/bob/x")[0] == "acting"
+
+
+@pytest.mark.parametrize(
+    "call",
+    ["os.makedirs('out')", "os.remove ('x')", "shutil.copyfile(a, b)", "shutil.rmtree(d)"],
+)
+def test_cmd_mutation_python_write_calls_still_acting(call: str) -> None:
+    command = f'/home/bob/bob/.venv/bin/python -c "import os, shutil; {call}"'
+    assert cmd_mutation(command)[0] == "acting"
+
+
 def test_cmd_mutation_relative_fileop_still_acting() -> None:
     # A repo-root cwd is the common case, so relative operands keep the bias.
     assert cmd_mutation("mkdir -p state/x")[0] == "acting"

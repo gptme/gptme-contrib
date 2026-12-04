@@ -52,14 +52,19 @@ _STRONG_RE = re.compile(
   | agent-msg\s+send | gptmail\s+\S*\s*send
 )"""
 )
+# A write needs a call. ``os.makedirs=lambda *a, **k: None`` is a probe
+# stubbing writes out, not a write (production false positive, 2026-12-03:
+# a read-only PM Explore child labelled acting).
 _PY_WRITE_RE = re.compile(
     r"""(?x)open\(\s*[^)]*,\s*['"](?:w|a|wb|ab)['"] | \.write_text\( | \.write_bytes\(
-      | \bshutil\.(copy|move|rmtree) | \bos\.(remove|rename|unlink|makedirs) | \.unlink\( | \.mkdir\("""
+      | \bshutil\.(copy\w*|move|rmtree)\s*\( | \bos\.(remove|rename|unlink|makedirs)\s*\(
+      | \.unlink\( | \.mkdir\("""
 )
 _FILEOPS_RE = re.compile(
     _SEG
     + r"(?:rm|mv|cp|mkdir|touch|chmod|chown|ln|rmdir|truncate|tee|install)\s|\bsed\s+-i|\bcat\s*>"
 )
+_DEVNULL_CAT_RE = re.compile(r"\bcat\s*>>?\s*/dev/null(?![\w./-])")
 _DOWNLOAD_RE = re.compile(r"\bcurl\s[^|;]*\s(?:-o|--output)\s+(\S+)|\bwget\s[^|;]*\s-O\s+(\S+)")
 _QUOTED_RE = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"")
 # User-agnostic home dir — contrib must not hardcode an agent username.
@@ -381,7 +386,9 @@ def cmd_mutation(cmd: str, cwd_scratch: bool = False) -> tuple[str | None, str |
     Bash keeps its cwd between calls; Codex runs each exec in a fresh shell).
     """
     shell = _strip_heredoc_bodies(cmd)
-    unq = _QUOTED_RE.sub("''", shell)
+    # ``cat > /dev/null`` discards; the redirect path already skips /dev/
+    # targets, so keep the ``cat >`` fileop pattern from reading it as a write.
+    unq = _DEVNULL_CAT_RE.sub("cat", _QUOTED_RE.sub("''", shell))
     m = _STRONG_RE.search(unq)
     if m:
         return "acting", unq[max(0, m.start() - 20) : m.end() + 40]
