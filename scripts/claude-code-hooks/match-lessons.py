@@ -2372,11 +2372,18 @@ def main():
         hook_input = json.loads(raw_input)
     except (json.JSONDecodeError, Exception):
         sys.exit(0)
+    # Valid JSON of the wrong shape fails open like unparseable input.
+    if not isinstance(hook_input, dict):
+        sys.exit(0)
 
     # Detect event type from hook_event_name (available in all hook inputs)
     event_type = hook_input.get("hook_event_name", "UserPromptSubmit")
-    session_id = hook_input.get("session_id", "unknown")
+    session_id = hook_input.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        session_id = "unknown"
     transcript_path = hook_input.get("transcript_path")
+    if not isinstance(transcript_path, str):
+        transcript_path = None
     if not _GPTME_RAG_AVAILABLE:
         _warn_dependency_missing()
         # The lesson fallback is empty, but keyword memories use an independent
@@ -2394,6 +2401,8 @@ def main():
     # --- Build match text based on event type ---
     if event_type == "UserPromptSubmit":
         match_text = hook_input.get("prompt", "")
+        if not isinstance(match_text, str):
+            match_text = ""
         max_results = MAX_PROMPT_LESSONS
         # Prompt suppression must not suppress the intent used by tool-time
         # selection. Retain raw queries only for enrolled, authorized treatment.
@@ -2421,7 +2430,7 @@ def main():
 
         tool_name = hook_input.get("tool_name", "")
         tool_input = hook_input.get("tool_input", {})
-        if not isinstance(tool_input, dict):
+        if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
             emit_empty(event_type, session_id, "invalid_tool_input")
             sys.exit(0)
 
