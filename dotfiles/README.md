@@ -61,8 +61,8 @@ destinations.
 
 The check is inactive until a root is configured. A complete repository without
 any of the configured commits can still push to other URLs. A shallow clone
-with a configured policy needs full history before it can push refs to other
-URLs. Ref deletions still pass the history check.
+with a configured policy needs full history before it can push commits to other
+URLs. Ref deletions and tags pointing to trees or blobs pass the history check.
 
 #### post-checkout
 - **Branch base warning**: Shows warning when checking out branch not based on origin/master

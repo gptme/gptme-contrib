@@ -18,6 +18,8 @@ ZERO = "0" * 40
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for key in _git(tmp_path, "rev-parse", "--local-env-vars").splitlines():
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_DEFAULT_HASH", "sha1")
@@ -108,6 +110,18 @@ def test_unrelated_history_in_same_object_store_can_push(repo: Path) -> None:
 def test_missing_root_in_complete_repository_can_push(repo: Path) -> None:
     _git(repo, "config", "--global", "--replace-all", ROOT_KEY, "f" * 40)
     result = _run_hook(repo, _push_line(_git(repo, "rev-parse", "HEAD")))
+    assert result.returncode == 0, result.stderr
+
+
+def test_tags_without_commit_targets_can_push(repo: Path) -> None:
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    _git(repo, "tag", "lightweight-tree", tree)
+    _git(repo, "tag", "-am", "release tree", "annotated-tree", tree)
+    lines = "".join(
+        _push_line(_git(repo, "rev-parse", ref), ref)
+        for ref in ("refs/tags/lightweight-tree", "refs/tags/annotated-tree")
+    )
+    result = _run_hook(repo, lines)
     assert result.returncode == 0, result.stderr
 
 

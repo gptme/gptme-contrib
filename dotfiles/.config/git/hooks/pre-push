@@ -185,6 +185,13 @@ _guard_protected_history() (
     for line in "${STDIN_LINES[@]}"; do
         IFS=' ' read -r local_ref local_sha remote_ref remote_sha <<< "$line"
         [ "$local_ref" = "(delete)" ] && continue
+        if ! object_type=$(git cat-file -t "${local_sha}^{}" 2>/dev/null); then
+            printf 'Blocked: could not check protected history for %s when pushing to %s.\n' \
+                "$local_ref" "$destination_label" >&2
+            return 1
+        fi
+        # A tag that peels to a tree or blob has no commit ancestry.
+        [ "$object_type" = commit ] || continue
         if [ "$shallow" = true ]; then
             printf 'Blocked: cannot verify protected history for %s in a shallow clone when pushing to %s.\n' \
                 "$local_ref" "$destination_label" >&2
