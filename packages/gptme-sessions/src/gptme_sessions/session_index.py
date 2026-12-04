@@ -22,7 +22,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -382,8 +382,12 @@ def _index_file(conn: sqlite3.Connection, path: Path, size: int, mtime_ns: int) 
     return error is None
 
 
-def _join_records(conn: sqlite3.Connection, records: list[SessionRecord]) -> None:
-    """Copy session-record fields onto indexed sessions, matched by trajectory."""
+def _join_records(conn: sqlite3.Connection, records: Iterable[SessionRecord]) -> None:
+    """Copy session-record fields onto indexed sessions, matched by trajectory.
+
+    ``records`` is consumed once and may be a stream: only the joined fields of
+    indexed sessions are kept, never the records themselves.
+    """
     fields = (
         "record_id",
         "category",
@@ -434,7 +438,7 @@ def build_index(
     rebuild: bool = False,
     days: int | None = None,
     paths: list[Path] | None = None,
-    records: list[SessionRecord] | None = None,
+    records: Iterable[SessionRecord] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
@@ -483,7 +487,7 @@ def build_index(
                     pending = 0
             if progress:
                 progress(i + 1, len(found))
-        _join_records(conn, records or [])
+        _join_records(conn, () if records is None else records)
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES ('updated_at', ?)",
             (datetime.now(timezone.utc).isoformat(timespec="seconds"),),

@@ -379,11 +379,10 @@ class SessionStore:
         name = self.path.name
         return name[: -len(".jsonl")] if name.endswith(".jsonl") else self.path.stem
 
-    def _load_path(self, path: Path) -> list[SessionRecord]:
-        """Parse one JSONL file, skipping malformed lines."""
+    def _iter_path(self, path: Path) -> Iterator[SessionRecord]:
+        """Yield the records of one JSONL file, skipping malformed lines."""
         if not path.exists():
-            return []
-        records = []
+            return
         taken_ids: set[str] = set()
         with open(path, encoding="utf-8", errors="surrogateescape") as f:
             for line in f:
@@ -394,10 +393,10 @@ class SessionStore:
                         # lone surrogates; treat the row as malformed rather than
                         # let them crash a later print/encode.
                         line.encode("utf-8")
-                        records.append(_parse_row(line, taken_ids))
+                        record = _parse_row(line, taken_ids)
                     except (json.JSONDecodeError, UnicodeEncodeError, TypeError, AttributeError):
                         continue
-        return records
+                    yield record
 
     def load_all(self, include_archives: bool = False) -> list[SessionRecord]:
         """Load session records from the JSONL store.
@@ -413,13 +412,19 @@ class SessionStore:
         (analytics, blame, LOO). Archived records come first, so the result
         stays roughly chronological.
         """
-        if not include_archives:
-            return self._load_path(self.path)
-        records: list[SessionRecord] = []
-        for archive in self.archive_paths():
-            records.extend(self._load_path(archive))
-        records.extend(self._load_path(self.path))
-        return records
+        return list(self.iter_all(include_archives))
+
+    def iter_all(self, include_archives: bool = False) -> Iterator[SessionRecord]:
+        """Like :meth:`load_all`, but yield records one at a time.
+
+        For read-only consumers that only need a few fields of each record.
+        A loaded record keeps its stored row for ``rewrite()``, so the full
+        history held as a list costs well over a gigabyte on a host with
+        ~100k records; streaming keeps one record in memory at a time.
+        """
+        paths = [*self.archive_paths(), self.path] if include_archives else [self.path]
+        for path in paths:
+            yield from self._iter_path(path)
 
     def rewrite(self, records: list[SessionRecord]) -> Path:
         """Atomically rewrite the JSONL store with updated records.

@@ -44,7 +44,8 @@ def index_command(ctx: click.Context, rebuild: bool, days: int | None, as_json: 
         stats = session_index.build_index(
             rebuild=rebuild,
             days=days,
-            records=store.load_all(include_archives=True),
+            # Streamed: the full record history as a list is over a gigabyte.
+            records=store.iter_all(include_archives=True),
             progress=progress,
         )
     except SessionIndexError as exc:
