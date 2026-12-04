@@ -7,6 +7,7 @@ reported ``tool_calls: {}`` and its work was not credited (gptme/gptme-contrib#2
 
 import json
 
+from gptme_sessions.gptme_tool_calls import has_tool_format_call, markdown_format_calls
 from gptme_sessions.signals import extract_from_path, extract_signals
 
 FENCE = "```"
@@ -212,3 +213,67 @@ def test_nested_example_does_not_prevent_alignment():
     )
     signals = extract_signals(_pr_turn(assistant, [(0, "Saved README.md"), (1, PR_RESULT)]))
     assert signals["prs_submitted"] == ["PR #42"]
+
+
+def test_bare_nested_example_inside_a_saved_file_is_not_a_call():
+    # A bare-fenced example inside a save block opens a nested level rather
+    # than closing the save, so the example is file content (#2766).
+    doc = f'Example:\n{FENCE}\n@shell(c1): {{"command": "ls"}}\n{FENCE}\n'
+    assistant = f"{FENCE}save README.md\n{doc}{FENCE}\n{FENCE}shell\nmake test\n{FENCE}\n"
+    msgs = [{"role": "assistant", "content": assistant, "timestamp": "2026-12-03T10:00:00"}]
+    signals = extract_signals(msgs)
+    assert signals["tool_calls"] == {"save": 1, "shell": 1}
+    assert signals["file_writes"] == ["README.md"]
+
+
+def test_bare_nested_block_keeps_the_saved_body():
+    doc = f"Run:\n{FENCE}\nmake test\n{FENCE}\nDone.\n"
+    content = f"{FENCE}save README.md\n{doc}{FENCE}\n"
+    assert markdown_format_calls(content, "m") == [
+        ("save", "m-0", json.dumps({"path": "README.md"}))
+    ]
+    assert not has_tool_format_call(
+        f'{FENCE}text\n{doc.replace("make test", "@shell(c1): {}")}{FENCE}\n'
+    )
+
+
+def test_call_right_after_a_closed_save_block_is_a_call():
+    # A bare fence followed by content is still a closer when no nested
+    # closer follows it.
+    content = f'{FENCE}save notes.md\nhello\n{FENCE}\n@shell(c1): {{"command": "ls"}}'
+    assert has_tool_format_call(content)
+    msgs = [{"role": "assistant", "content": content, "timestamp": "2026-12-03T10:00:00"}]
+    assert extract_signals(msgs)["tool_calls"] == {"shell": 1}
+
+
+def test_call_after_a_save_block_then_a_tagged_block_is_a_call():
+    content = (
+        f"{FENCE}save notes.md\nhello\n{FENCE}\n"
+        f'@shell(c1): {{"command": "ls"}}\n{FENCE}text\nout\n{FENCE}\nmore\n'
+    )
+    assert has_tool_format_call(content)
+
+
+def test_bare_fence_always_closes_a_shell_block():
+    # Shell has no fence syntax: content after the closer is not nested.
+    content = f"{FENCE}shell\nls\n{FENCE}\nNow the output:\n{FENCE}\nfoo\n{FENCE}\nok\n"
+    assert markdown_format_calls(content, "m") == [("shell", "m-0", json.dumps({"command": "ls"}))]
+
+
+def test_shorter_bare_fence_does_not_close_the_block():
+    # No lookahead-confirmed nesting: only the length check keeps the short
+    # fence inside the save and the following tool-format call outside it.
+    content = f"````save README.md\n{FENCE}\n````\n@shell(c1): {{}}\n"
+    assert markdown_format_calls(content, "m") == [
+        ("save", "m-0", json.dumps({"path": "README.md"}))
+    ]
+    assert has_tool_format_call(content)
+
+
+def test_longer_bare_fence_closes_the_block():
+    content = f"{FENCE}save a.md\nx\n````\n{FENCE}shell\nls\n{FENCE}"
+    assert markdown_format_calls(content, "m") == [
+        ("save", "m-0", json.dumps({"path": "a.md"})),
+        ("shell", "m-1", json.dumps({"command": "ls"})),
+    ]
+    assert has_tool_format_call(f"{FENCE}save a.md\nx\n````\n@shell(c1): {{}}\n")
