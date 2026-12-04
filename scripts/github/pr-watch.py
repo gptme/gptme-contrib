@@ -72,6 +72,11 @@ MAX_FAILURES = 5
 NOISE_BOTS = {"codecov[bot]"}
 # Characters of a thread's first comment shown on its THREAD line.
 THREAD_TEXT = 150
+# Tags that review bots (Greptile, bob-ai-review, GitHub) put in comment bodies.
+HTML_TAG_NAMES = (
+    "details|summary|h[1-6]|p|br|hr|b|i|em|strong|a|code|pre|sub|sup|img|"
+    "ul|ol|li|blockquote|table|thead|tbody|tr|th|td|div|span|kbd|picture|source"
+).split("|")
 
 THREADS_QUERY = """
 query($owner: String!, $name: String!, $num: Int!, $after: String) {
@@ -194,15 +199,16 @@ def with_backoff(fn: Callable[[], T], deadline: float) -> T:
             time.sleep(pause)
 
 
-def first_line(s: str | None) -> str:
-    return (s or "").strip().split("\n")[0][:160]
+# Review-bot markup is lowercase; uppercase names can be generic type parameters.
+HTML_TAG = re.compile(r"</?(?:" + "|".join(HTML_TAG_NAMES) + r")(?:\s[^<>\n]*)?/?>")
 
 
 def excerpt(s: str | None, limit: int = THREAD_TEXT) -> str:
     """Comment body as one line: HTML comments and tags dropped, whitespace collapsed."""
     s = re.sub(r"<!--.*?-->", " ", s or "", flags=re.DOTALL)
-    # Tag-shaped text only: a bare "<" ("a < b", "->") must not swallow prose.
-    s = html.unescape(re.sub(r"</?[A-Za-z][^<>\n]*>", " ", s))
+    # Known HTML tags only: a bare "<" ("a < b", "->") or generic-looking text
+    # (Vec<String>, <think>) must not be swallowed as markup.
+    s = html.unescape(HTML_TAG.sub(" ", s))
     s = " ".join(s.split())
     return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
 
@@ -298,7 +304,7 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
             "login": login,
             "updated": updated,
             "where": where,
-            "text": first_line(node.get("body")),
+            "text": excerpt(node.get("body")),
             "url": node.get("html_url", ""),
         }
 
