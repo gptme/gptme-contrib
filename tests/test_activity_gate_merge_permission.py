@@ -357,3 +357,51 @@ def test_maintainer_note_cites_greptile_only_for_current_head(
     # The cache hit must carry field 6 forward, not drop it.
     state = (state_dir / f"{repo_safe}-pr-{TEST_PR}-greptile.state").read_text()
     assert state.strip().split(":")[5] == reviewed_sha, state
+
+
+@pytest.mark.parametrize("can_merge", ["false", "true"])
+@pytest.mark.parametrize("already_dark", [False, True])
+@pytest.mark.parametrize(
+    ("reviewed_sha", "expect_score"),
+    [("abcdef01234", False), (TEST_HEAD_SHA, True), ("", True)],
+)
+def test_dark_cache_preserves_reviewed_commit_for_handoff(
+    tmp_path: Path,
+    can_merge: str,
+    already_dark: bool,
+    reviewed_sha: str,
+    expect_score: bool,
+) -> None:
+    """Losing the review SHA must not turn a known stale score into legacy data."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    repo_safe = TEST_REPO.replace("/", "-")
+    state_file = state_dir / f"{repo_safe}-pr-{TEST_PR}-greptile.state"
+    now = int(datetime.now(timezone.utc).timestamp())
+    score, preserved = ("", "5") if already_dark else ("5", "")
+    state_file.write_text(
+        f"{score}:{now - 7200}:{TEST_HEAD_SHA}:clean:{preserved}:{reviewed_sha}\n"
+    )
+
+    # No Greptile score in the response: transition to dark, then stay dark.
+    for _ in range(2):
+        result = _run_gate(
+            tmp_path, state_dir, can_merge=can_merge, marker=marker, comments=[]
+        )
+        assert result.returncode in (0, 1), result.stderr
+        fields = state_file.read_text().strip().split(":")
+        assert fields[0] == "", fields  # force a fresh AI verdict next cycle
+        assert fields[4:] == ["5", reviewed_sha], fields
+        if can_merge == "false":
+            body = marker.read_text()
+            assert "waiting only on a maintainer click" in body
+            assert ("Greptile 5/5" in body) is expect_score, body
+            marker.unlink()
+        else:
+            items = [json.loads(line) for line in result.stdout.splitlines()]
+            ready = next(item for item in items if item["type"] == "merge_ready")
+            assert ("Greptile 5/5" in ready["detail"]) is expect_score, ready
+        # Allow another handoff so the second dark write is exercised too.
+        for cooldown in state_dir.glob("*-merge-ready.state"):
+            cooldown.unlink()

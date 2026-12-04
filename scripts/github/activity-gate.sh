@@ -1593,10 +1593,12 @@ check_greptile_scores() {
             #
             # A previously-cached real Greptile score (before Greptile went dark) is
             # preserved in field 5 so check_merge_ready can still block sub-5 merges.
-            # State format for dark cycles: ":fetched_at:sha:verdict:preserved_score"
-            # check_merge_ready reads field 5 when field 1 is empty.
-            local dark_score=""
+            # State format: ":fetched_at:sha:verdict:preserved_score:reviewed_sha"
+            # check_merge_ready reads field 5 when field 1 is empty, and needs
+            # field 6 to avoid presenting a known stale score as legacy approval.
+            local dark_score="" dark_reviewed_sha=""
             if [ "$last_sha" = "$head_sha" ]; then
+                dark_reviewed_sha="$last_reviewed_sha"
                 if [ -n "$last_score" ]; then
                     # Transitioning from a real Greptile state (non-empty field 1).
                     dark_score="$last_score"
@@ -1609,7 +1611,7 @@ check_greptile_scores() {
                 local detail="our AI review has open findings (Greptile dark on this repo)"
                 # First time seeing this PR with no Greptile score — seed state, don't emit.
                 if [ -z "$last_state" ]; then
-                    echo ":${fetched_at}:${head_sha}:${ai_verdict}:${dark_score}" > "$state_file"
+                    echo ":${fetched_at}:${head_sha}:${ai_verdict}:${dark_score}:${dark_reviewed_sha}" > "$state_file"
                     continue
                 fi
                 # Same head and same verdict — respect the cooldown before nagging.
@@ -1619,14 +1621,14 @@ check_greptile_scores() {
                         continue
                     fi
                 fi
-                echo ":${fetched_at}:${head_sha}:${ai_verdict}:${dark_score}" > "$state_file"
+                echo ":${fetched_at}:${head_sha}:${ai_verdict}:${dark_score}:${dark_reviewed_sha}" > "$state_file"
                 # Always route dirty AI verdict to reviewer_needs_fix, matching the
                 # non-dark path (which sets route_score=3 on dirty → always fix).
                 # dark_score does not change the severity when our AI says fix it.
                 emit_item "reviewer_needs_fix" "$repo" "$pr_number" "$pr_title" "$detail" "ai-review" "major"
             else
                 # clean / pending / none — seed/update state, don't emit.
-                echo ":${fetched_at}:${head_sha}:${ai_verdict}:${dark_score}" > "$state_file"
+                echo ":${fetched_at}:${head_sha}:${ai_verdict}:${dark_score}:${dark_reviewed_sha}" > "$state_file"
             fi
             continue
         fi
