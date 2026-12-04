@@ -79,7 +79,9 @@ class FakeGitHub:
         pages: list[dict],
         login: str = "me",
         inline_by_poll: list[list[dict]] | None = None,
+        pr_state: str = "open",
     ) -> None:
+        self.pr_state = pr_state
         self.pages = pages
         self.login = login
         self.graphql_calls: list[dict[str, Any]] = []
@@ -94,7 +96,11 @@ class FakeGitHub:
         if path == "user":
             return {"login": self.login}
         if path.startswith("repos/o/r/pulls/"):
-            return {"head": {"sha": "abcdef1234"}, "state": "open", "merged": False}
+            return {
+                "head": {"sha": "abcdef1234"},
+                "state": self.pr_state,
+                "merged": False,
+            }
         raise AssertionError(f"unexpected GET {path}")
 
     def get_all(self, path: str, key: str | None = None) -> list[Any]:
@@ -123,6 +129,12 @@ def test_excerpt_strips_html_and_collapses_whitespace() -> None:
         "<details><summary>**P1**</summary>\n\n  Fix   this &amp; that\n</details>"
     )
     assert pr_watch.excerpt(body) == "**P1** Fix this & that"
+
+
+def test_excerpt_keeps_bare_angle_brackets() -> None:
+    body = "if count < limit then the -> arrow\n\nthen a <b>bold</b> end"
+    out = pr_watch.excerpt(body)
+    assert out == "if count < limit then the -> arrow then a bold end"
 
 
 def test_excerpt_truncates() -> None:
@@ -244,6 +256,22 @@ def test_startup_lists_own_threads_and_once_exits(
     )
     assert out[1].startswith("THREAD by me [src/x.py:10]")
     assert len(out) == 2
+
+
+def test_explicit_ignore_of_own_login_hides_startup_threads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([page([thread_node("T1", login="me", db_id=1)])])
+    assert run_main(monkeypatch, gh, "--status", "--ignore", "me") == 0
+    assert "THREAD" not in capsys.readouterr().out
+
+
+def test_already_closed_pr_prints_state_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([page([])], pr_state="closed")
+    assert run_main(monkeypatch, gh) == 0
+    assert "STATE o/r#1 is already closed" in capsys.readouterr().out.splitlines()
 
 
 def test_status_lists_threads(

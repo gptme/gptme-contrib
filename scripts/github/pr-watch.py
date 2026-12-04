@@ -201,7 +201,8 @@ def first_line(s: str | None) -> str:
 def excerpt(s: str | None, limit: int = THREAD_TEXT) -> str:
     """Comment body as one line: HTML comments and tags dropped, whitespace collapsed."""
     s = re.sub(r"<!--.*?-->", " ", s or "", flags=re.DOTALL)
-    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
+    # Tag-shaped text only: a bare "<" ("a < b", "->") must not swallow prose.
+    s = html.unescape(re.sub(r"</?[A-Za-z][^<>\n]*>", " ", s))
     s = " ".join(s.split())
     return s if len(s) <= limit else s[: limit - 3].rstrip() + "..."
 
@@ -520,7 +521,8 @@ def main() -> int:
     ignore |= NOISE_BOTS | set(a.ignore)
     # Startup threads skip only bots and --ignore: an unresolved thread you
     # opened yourself still needs action (see the docstring).
-    start_ignore = ignore - {me} if me else ignore
+    # An explicit --ignore of your own login stays ignored.
+    start_ignore = ignore - ({me} - set(a.ignore)) if me else ignore
     sweeping = a.threads_interval > 0
     tag = len(refs) > 1
 
@@ -569,6 +571,9 @@ def main() -> int:
             file=sys.stdout if a.status or has_failure(cur) or lines else sys.stderr,
             flush=True,
         )
+        if cur["state"] != "open" and not a.status:
+            # Nothing to wait for: say so on stdout so a watch stream wakes.
+            print(f"STATE {repo}#{num} is already {cur['state']}", flush=True)
         if a.status:
             for it in cur["items"].values():
                 print(f"  {it['kind']} by {it['login']}: {it['text']}")
