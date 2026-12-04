@@ -4151,9 +4151,9 @@ def search(
         if not no_snippets:
             for s in r.snippets:
                 role_label = s.role.upper()[:4]
-                cite = f" ({s.citation})" if s.citation else ""
+                cite = f"{s.citation}  " if s.citation else ""
                 safe_text = re.sub(r"[\x00-\x1f\x7f]", "", s.text)
-                click.echo(f"    [{role_label}] {safe_text}{cite}")
+                click.echo(f"    {cite}[{role_label}] {safe_text}")
         click.echo()
 
 
