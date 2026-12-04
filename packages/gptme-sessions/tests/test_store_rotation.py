@@ -53,6 +53,26 @@ def test_rotate_preserves_every_record_via_include_archives(store):
     assert {r.session_id for r in store.load_all()} == {"s3", "s4"}
 
 
+def test_iter_all_streams_the_same_records_as_load_all(store):
+    for i, days in enumerate([90, 60, 40, 10, 1]):
+        store.append(_rec(f"s{i}", days))
+    store.rotate(keep_days=30, now=NOW)
+
+    for include_archives in (False, True):
+        streamed = store.iter_all(include_archives=include_archives)
+        assert not isinstance(streamed, list)
+        assert [r.to_dict() for r in streamed] == [
+            r.to_dict() for r in store.load_all(include_archives=include_archives)
+        ]
+    assert [r.session_id for r in store.iter_all(include_archives=True)] == [
+        "s0",
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+    ]
+
+
 def test_rotate_is_idempotent(store):
     store.append(_rec("old", 60))
     store.append(_rec("new", 1))

@@ -15,6 +15,7 @@ from click.testing import CliRunner
 from gptme_sessions import session_index
 from gptme_sessions.cli import cli
 from gptme_sessions.record import SessionRecord
+from gptme_sessions.store import SessionStore
 from gptme_sessions.session_index import (
     IndexMissing,
     SessionIndexError,
@@ -557,6 +558,31 @@ def test_cli_end_to_end(run) -> None:
 
     schema = run("schema").output
     assert "sessions  (3 rows)" in schema and "turns  (8 rows)" in schema and "citation" in schema
+
+
+def test_cli_index_streams_session_records(
+    run, corpus: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Holding every record at once cost ~1.6 GB on a host with ~93k records.
+    store = SessionStore(sessions_dir=tmp_path / "store")
+    store.append(
+        SessionRecord(
+            session_id="rec1",
+            timestamp="2026-03-01T00:00:00+00:00",
+            outcome="productive",
+            trajectory_path=str(corpus[0]),
+        )
+    )
+    store.rotate(keep_days=1)
+    assert store.archive_paths() and not store.load_all()
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("index must not load every record into memory")
+
+    monkeypatch.setattr(SessionStore, "load_all", refuse)
+    assert run("index").exit_code == 0
+    query = "SELECT record_id, outcome FROM sessions WHERE session_id LIKE '%alpha'"
+    assert run_sql(query)[1] == [("rec1", "productive")]
 
 
 def test_cli_read_pages_through_a_long_turn(run, corpus: list[Path]) -> None:
