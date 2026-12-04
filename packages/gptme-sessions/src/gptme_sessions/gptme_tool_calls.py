@@ -60,8 +60,8 @@ def _fence_roles(lines: list[str]) -> list[tuple[str, str]]:
     ``info`` is the open block's info string. Nested blocks follow gptme:
     a tagged fence opens one; a bare fence closes the innermost one, except
     that at the top level it opens one when ``_opens_nested_bare_block``
-    says so (never in shell/ipython blocks), and only a bare fence as long
-    as the opener closes the block. Shared by the tool-format and
+    says so (never in shell/ipython blocks), and only a bare fence at least
+    as long as the opener closes the block. Shared by the tool-format and
     markdown-format parsers so both agree on block boundaries.
     """
     roles: list[tuple[str, str]] = []
@@ -84,7 +84,7 @@ def _fence_roles(lines: list[str]) -> list[tuple[str, str]]:
         elif depth > 1:
             depth -= 1
             roles.append((_BODY, info))
-        elif len(m.group(1)) != fence_len:
+        elif len(m.group(1)) < fence_len:
             roles.append((_BODY, info))
         elif info.split(" ")[0] not in _EXEC_LANGS and _opens_nested_bare_block(lines, i):
             depth += 1

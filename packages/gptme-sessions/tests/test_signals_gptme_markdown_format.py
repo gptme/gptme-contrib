@@ -260,6 +260,20 @@ def test_bare_fence_always_closes_a_shell_block():
     assert markdown_format_calls(content, "m") == [("shell", "m-0", json.dumps({"command": "ls"}))]
 
 
-def test_only_a_fence_as_long_as_the_opener_closes_the_block():
-    content = f"````save README.md\n{FENCE}\nx\n{FENCE}\n````\n{FENCE}shell\nls\n{FENCE}\n"
-    assert [c[0] for c in markdown_format_calls(content, "m")] == ["save", "shell"]
+def test_shorter_bare_fence_does_not_close_the_block():
+    # No lookahead-confirmed nesting: only the length check keeps the short
+    # fence inside the save and the following tool-format call outside it.
+    content = f"````save README.md\n{FENCE}\n````\n@shell(c1): {{}}\n"
+    assert markdown_format_calls(content, "m") == [
+        ("save", "m-0", json.dumps({"path": "README.md"}))
+    ]
+    assert has_tool_format_call(content)
+
+
+def test_longer_bare_fence_closes_the_block():
+    content = f"{FENCE}save a.md\nx\n````\n{FENCE}shell\nls\n{FENCE}"
+    assert markdown_format_calls(content, "m") == [
+        ("save", "m-0", json.dumps({"path": "a.md"})),
+        ("shell", "m-1", json.dumps({"command": "ls"})),
+    ]
+    assert has_tool_format_call(f"{FENCE}save a.md\nx\n````\n@shell(c1): {{}}\n")
