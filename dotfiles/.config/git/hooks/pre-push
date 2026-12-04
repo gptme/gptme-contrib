@@ -1,5 +1,5 @@
 #!/bin/bash
-# Pre-push hook: mass-deletion guard, force-reset guard, branch protection, worktree validation
+# Pre-push hook: history and mass-deletion guards, force-reset guard, branch protection, worktree validation
 #
 # Install globally:
 #   git config --global core.hooksPath ~/.config/git/hooks
@@ -131,6 +131,84 @@ STDIN_LINES=()
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
     STDIN_LINES+=("$local_ref $local_sha $remote_ref $remote_sha")
 done
+
+# Check the actual push URL, including for an explicit URL or a remote with a
+# separate pushurl. Require an exact allowlist match across transports.
+_guard_protected_history() (
+    local destination="$1" destination_label="$1" roots root object_type shallow
+    local line local_ref local_sha remote_ref remote_sha rc
+    local present_roots=()
+
+    [ -n "${STDIN_LINES[0]:-}" ] || return 0
+    if roots=$(git config --get-all push.protectedHistoryRoot); then
+        :
+    elif [ "$?" -eq 1 ]; then
+        return 0
+    else
+        echo "Blocked: could not read push.protectedHistoryRoot." >&2
+        return 1
+    fi
+
+    if [ -n "$destination" ] &&
+        git config --fixed-value --get-all push.protectedHistoryAllowedUrl "$destination" >/dev/null; then
+        return 0
+    fi
+    if [[ "$destination" =~ ^([^:/]+://)[^/@]+@(.*)$ ]]; then
+        destination_label="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
+
+    # Inspect the stored history and avoid requesting configured object IDs from
+    # a promisor remote when the hook is used from a partial clone.
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+    shallow=$(git rev-parse --is-shallow-repository) || return 1
+    while IFS= read -r root; do
+        if [[ ! "$root" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "Blocked: push.protectedHistoryRoot requires a full lowercase commit ID." >&2
+            return 1
+        fi
+
+        object_type=$(git cat-file --batch-check='%(objecttype)' <<< "$root") || return 1
+        case "$object_type" in
+            commit) present_roots+=("$root") ;;
+            "$root missing") ;;
+            *)
+                echo "Blocked: push.protectedHistoryRoot did not resolve to a commit." >&2
+                return 1
+                ;;
+        esac
+    done <<< "$roots"
+
+    if [ "$shallow" = false ] && [ -z "${present_roots[0]:-}" ]; then
+        return 0
+    fi
+
+    for line in "${STDIN_LINES[@]}"; do
+        IFS=' ' read -r local_ref local_sha remote_ref remote_sha <<< "$line"
+        [ "$local_ref" = "(delete)" ] && continue
+        if [ "$shallow" = true ]; then
+            printf 'Blocked: cannot verify protected history for %s in a shallow clone when pushing to %s.\n' \
+                "$local_ref" "$destination_label" >&2
+            return 1
+        fi
+        for root in "${present_roots[@]}"; do
+            if git merge-base --is-ancestor "$root" "$local_sha"; then
+                printf 'Blocked: %s carries protected history. Destination %s is outside push.protectedHistoryAllowedUrl.\n' \
+                    "$local_ref" "$destination_label" >&2
+                return 1
+            else
+                rc=$?
+                if [ "$rc" -ne 1 ]; then
+                    printf 'Blocked: could not check protected history for %s when pushing to %s.\n' \
+                        "$local_ref" "$destination_label" >&2
+                    return 1
+                fi
+            fi
+        done
+    done
+    return 0
+)
+
+_guard_protected_history "${2:-}" || exit 1
 
 # --- Mass-deletion guard (per-commit scan) ---
 # Scans every commit in the push range for catastrophic deletions.
