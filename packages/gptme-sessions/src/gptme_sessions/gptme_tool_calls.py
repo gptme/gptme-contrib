@@ -15,29 +15,89 @@ import re
 _GPTME_MARKDOWN_TOOLS = frozenset(
     {"shell", "ipython", "save", "append", "patch", "gh", "tmux", "read", "complete"}
 )
-_FENCE_RE = re.compile(r"^\s*`{3,}(.*)$")
+_FENCE_RE = re.compile(r"^\s*(`{3,})(.*)$")
 _CALL_LINE_RE = re.compile(r"@(\w+)\(([^)]+)\):\s*(.*)")
+# Block languages with no fence syntax of their own: a bare fence always closes
+# them. Mirrors gptme.codeblock._EXEC_LANGS.
+_EXEC_LANGS = frozenset(
+    {"shell", "sh", "bash", "zsh", "fish", "ksh", "nu", "ps1", "powershell", "ipython"}
+)
+# How far gptme looks for the closer of a nested bare-fenced block, and for
+# content after that closer (gptme.codeblock._extract_codeblocks).
+_NESTED_CLOSER_LOOKAHEAD = 20
+_AFTER_CLOSER_LOOKAHEAD = 4
+
+# Per-line roles from ``_fence_roles``.
+_OUT, _OPEN, _BODY, _CLOSE = "out", "open", "body", "close"
+
+
+def _opens_nested_bare_block(lines: list[str], i: int) -> bool:
+    """Whether the bare fence at ``lines[i]`` (depth 1) opens a nested block.
+
+    gptme's rule: it does when the next line has content and the following
+    lines hold another bare fence (before any tagged fence) that content
+    follows, i.e. the shape opener / body / closer / more of the outer block.
+    """
+    nxt = lines[i + 1] if i + 1 < len(lines) else ""
+    if not nxt.strip() or _FENCE_RE.match(nxt):
+        return False
+    for j in range(i + 1, min(i + _NESTED_CLOSER_LOOKAHEAD, len(lines))):
+        m = _FENCE_RE.match(lines[j])
+        if m is None:
+            continue
+        if m.group(2).strip():
+            return False
+        after = lines[j + 1 : j + 1 + _AFTER_CLOSER_LOOKAHEAD]
+        return any(line.strip() for line in after)
+    return False
+
+
+def _fence_roles(lines: list[str]) -> list[tuple[str, str]]:
+    """``(role, info)`` per line for gptme's top-level fenced blocks.
+
+    ``role`` is ``open``/``close`` for a top-level block's fences, ``body``
+    for lines inside it (nested fences included) and ``out`` otherwise;
+    ``info`` is the open block's info string. Nested blocks follow gptme:
+    a tagged fence opens one; a bare fence closes the innermost one, except
+    that at the top level it opens one when ``_opens_nested_bare_block``
+    says so (never in shell/ipython blocks), and only a bare fence as long
+    as the opener closes the block. Shared by the tool-format and
+    markdown-format parsers so both agree on block boundaries.
+    """
+    roles: list[tuple[str, str]] = []
+    depth = fence_len = 0
+    info = ""
+    for i, line in enumerate(lines):
+        m = _FENCE_RE.match(line)
+        if depth == 0:
+            if m is None:
+                roles.append((_OUT, ""))
+            else:
+                depth, fence_len, info = 1, len(m.group(1)), m.group(2).strip()
+                roles.append((_OPEN, info))
+            continue
+        if m is None:
+            roles.append((_BODY, info))
+        elif m.group(2).strip():
+            depth += 1
+            roles.append((_BODY, info))
+        elif depth > 1:
+            depth -= 1
+            roles.append((_BODY, info))
+        elif len(m.group(1)) != fence_len:
+            roles.append((_BODY, info))
+        elif info.split(" ")[0] not in _EXEC_LANGS and _opens_nested_bare_block(lines, i):
+            depth += 1
+            roles.append((_BODY, info))
+        else:
+            depth = 0
+            roles.append((_CLOSE, info))
+    return roles
 
 
 def _fenced(lines: list[str]) -> list[bool]:
-    """Whether each line is a fence or inside a fenced block.
-
-    A fence with an info string opens a level, a bare fence closes one, as in
-    ``markdown_format_calls``.
-    """
-    depth = 0
-    out = []
-    for line in lines:
-        m = _FENCE_RE.match(line)
-        if m is None:
-            out.append(depth > 0)
-        elif m.group(1).strip() or depth == 0:
-            depth += 1
-            out.append(True)
-        else:
-            depth -= 1
-            out.append(True)
-    return out
+    """Whether each line is a fence or inside a fenced block (``_fence_roles``)."""
+    return [role != _OUT for role, _ in _fence_roles(lines)]
 
 
 def has_tool_format_call(content: str) -> bool:
@@ -75,8 +135,8 @@ def markdown_format_calls(
     """``(tool, call_id, args_str)`` for each closed top-level tool block.
 
     Markdown-format calls carry no call id, so a synthetic one is used. Nested
-    fences (a ```shell block inside a saved markdown file) are not calls: a
-    fence with an info string opens a level, a bare fence closes one.
+    fences (a ```shell block inside a saved markdown file) are not calls; see
+    ``_fence_roles`` for how block boundaries are found.
 
     ``require_alignment`` returns no calls if any closed top-level block has
     an unrecognised tool name. Such blocks may execute through gptme aliases
@@ -85,30 +145,19 @@ def markdown_format_calls(
     """
     calls: list[tuple[str, str, str]] = []
     aligned = True
-    depth = 0
     tool = arg = ""
     body: list[str] = []
-    for line in content.split("\n"):
-        m = _FENCE_RE.match(line)
-        if m is None:
-            if depth:
-                body.append(line)
-            continue
-        info = m.group(1).strip()
-        if depth == 0:
+    lines = content.split("\n")
+    for line, (role, info) in zip(lines, _fence_roles(lines)):
+        if role == _OPEN:
             name, _, arg = info.partition(" ")
             tool = name if name in _GPTME_MARKDOWN_TOOLS else ""
             arg = arg.strip()
             body = []
-            depth = 1
-        elif info:
-            depth += 1
+        elif role == _BODY:
             body.append(line)
-        else:
-            depth -= 1
-            if depth:
-                body.append(line)
-            elif tool:
+        elif role == _CLOSE:
+            if tool:
                 text = "\n".join(body)
                 if tool in ("shell", "gh", "tmux"):
                     args: dict[str, str] = {"command": text}
