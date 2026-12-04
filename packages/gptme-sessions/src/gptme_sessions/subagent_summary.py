@@ -58,7 +58,7 @@ _STRONG_RE = re.compile(
 _PY_WRITE_RE = re.compile(
     r"""(?x)open\(\s*[^)]*,\s*['"](?:w|a|wb|ab)['"] | \.write_text\( | \.write_bytes\(
       | \bshutil\.(copy\w*|move|rmtree)(?!\w|\s*=(?!=))
-      | \bos\.(remove|rename|unlink|makedirs)(?!\w|\s*=(?!=))
+      | \bos\.(remove\w*|rename\w*|unlink|makedirs)(?!\w|\s*=(?!=))
       | \.unlink\( | \.mkdir\("""
 )
 _FILEOPS_RE = re.compile(

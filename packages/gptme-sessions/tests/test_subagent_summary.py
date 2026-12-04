@@ -233,7 +233,15 @@ def test_cmd_mutation_saved_python_is_data_but_stdin_python_executes(
 
 @pytest.mark.parametrize(
     "stubbed_function",
-    ["os.makedirs", "os.remove", "shutil.rmtree", "shutil.copyfile", "shutil.copytree"],
+    [
+        "os.makedirs",
+        "os.remove",
+        "os.removedirs",
+        "os.renames",
+        "shutil.rmtree",
+        "shutil.copyfile",
+        "shutil.copytree",
+    ],
 )
 def test_cmd_mutation_python_write_stub_is_not_a_write(stubbed_function: str) -> None:
     # Production false positive (2026-12-03, read-only PM Explore child): a
@@ -258,6 +266,9 @@ def test_cmd_mutation_python_write_stub_is_not_a_write(stubbed_function: str) ->
         "list(map(shutil.copytree, sources, destinations))",
         "list(map(shutil.copy2, sources, destinations))",
         "list(map(shutil.move, sources, destinations))",
+        "os.removedirs('build/out')",
+        "os.renames('old/a.txt', 'new/a.txt')",
+        "list(map(os.removedirs, dirs))",
     ],
 )
 def test_cmd_mutation_python_write_reference_is_acting(expression: str) -> None:
