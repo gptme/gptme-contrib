@@ -628,6 +628,9 @@ def search_index(
     """
     terms = query_terms(query)
     with closing(open_reader(path)) as conn:
+        # Ranking and follow-up lookups must see the same rows while a writer
+        # replaces sessions (SQLite may reuse their integer keys).
+        conn.execute("BEGIN")
         out = IndexSearch(updated_at=updated_at(conn))
         if not terms:
             return out
@@ -733,6 +736,7 @@ def read_turns(
     """
     session_ref, cited = parse_citation(ref)
     with closing(open_reader(path)) as conn:
+        conn.execute("BEGIN")
         try:
             key, session_id, total = _resolve_session(conn, session_ref)
         except SessionIndexError:

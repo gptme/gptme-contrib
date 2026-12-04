@@ -103,7 +103,7 @@ def read_command(
             ref, around=around, window=window, max_chars=max_chars, offset=offset, find=find
         )
     except SessionIndexError as exc:
-        raise click.ClickException(str(exc))
+        raise click.ClickException(_safe(str(exc)))
     # Trim from the edges inwards so the centered turn survives the output cap.
     _, cited = session_index.parse_citation(ref)
     center = around if around is not None else (cited or 0)

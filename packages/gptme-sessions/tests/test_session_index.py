@@ -336,6 +336,28 @@ def test_a_long_session_does_not_crowd_out_others(tmp_path: Path) -> None:
     assert results[0].hit_count == 900 and len(results[0].snippets) == 3
 
 
+def test_search_keeps_one_snapshot_during_concurrent_indexing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "Please investigate the walrus original session"
+    original = _gptme(tmp_path, "2026-03-01-original", [("user", text)])
+    replacement = _gptme(tmp_path, "2026-03-02-replacement", [("user", "walrus replacement")])
+    build_index(paths=[original])
+    rank = session_index._ranked_turns
+
+    def rank_then_update(*args, **kwargs):
+        rows = rank(*args, **kwargs)
+        original.unlink()
+        build_index(paths=[replacement])
+        return rows
+
+    monkeypatch.setattr(session_index, "_ranked_turns", rank_then_update)
+    (result,) = search_index("walrus").results
+    assert result.session_id == "2026-03-01-original"
+    assert result.snippets[0].text == text
+    assert result.summary == text
+
+
 def test_copies_with_one_id_are_cited_by_path_and_readable(tmp_path: Path) -> None:
     logs = [_gptme(tmp_path / d, "2026-03-01-twin", [("user", f"walrus {d}")]) for d in "ab"]
     build_index(paths=logs)
@@ -537,6 +559,14 @@ def test_cli_output_is_bounded_and_free_of_control_characters(run, corpus: list[
     assert "beta:15" in out
     out = run("sql", "SELECT text FROM turns WHERE session_id LIKE '%beta'").output
     assert "\x1b" not in out and len(out) < 30 * 400
+
+
+def test_cli_read_error_strips_untrusted_controls(run, tmp_path: Path) -> None:
+    log = _gptme(tmp_path, "2026-03-01-\x1b]0;title\x07", [("user", "hello")])
+    build_index(paths=[log])
+    result = run("read", f"{log}:999")
+    assert result.exit_code == 1 and "there is no turn 999" in result.output
+    assert "\x1b" not in result.output and "\x07" not in result.output
 
 
 @pytest.mark.parametrize(
