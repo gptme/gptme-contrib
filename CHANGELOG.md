@@ -43,6 +43,11 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-03 - bobutils import alias removed
+
+- **Action:** required
+- **Do:** Replace `bobutils` imports with `gptme_agent_utils` (same module names), and replace any `packages/bobutils` symlink, uv workspace source, `sys.path` or `pythonpath` entry with `packages/gptme-agent-utils`. Find them with `git grep -n bobutils`.
+
 ## 2026-12-02 - git-safe-commit --scope-only
 
 - **Action:** optional

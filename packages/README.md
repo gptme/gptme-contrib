@@ -8,7 +8,6 @@ Python packages for gptme agents.
 |---------|---------|---------|
 | **aw-watcher-agent** | ActivityWatch watcher for AI coding assistants (gptme, Claude Code, Codex) | `uv pip install -e packages/aw-watcher-agent` |
 | **gptme-agent-utils** | Shared workspace utilities for gptme agents (stdlib-only) | `uv pip install -e packages/gptme-agent-utils` |
-| **bobutils** | Temporary import alias for gptme-agent-utils | `uv pip install -e packages/bobutils` |
 | **credential-slots** | Safe credential-slot rotation for agents running Claude Max / OAuth-backed subscriptions | `uv pip install -e packages/credential-slots` |
 | **gptmail** | Email automation for gptme agents with shared communication utilities | `uv pip install -e packages/gptmail` |
 | **gptme-activity-summary** | Activity summarization for gptme agents — journals, GitHub, sessions, tweets, email | `uv pip install -e packages/gptme-activity-summary` |

@@ -51,7 +51,7 @@ def test_parse_datetime_invalid_returns_none() -> None:
     assert pr_queue_health.parse_datetime("not-a-timestamp") is None
 
 
-def test_direct_python_invocation_loads_bobutils_from_source_checkout(
+def test_direct_python_invocation_loads_agent_utils_from_source_checkout(
     tmp_path: Path,
 ) -> None:
     fake_gh = tmp_path / "gh"

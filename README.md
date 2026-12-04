@@ -79,7 +79,6 @@ Reusable Python packages, installable individually. See [packages/README.md](./p
 |---------|-------------|
 | [aw-watcher-agent](./packages/aw-watcher-agent/) | ActivityWatch watcher for AI coding assistants (gptme, Claude Code, Codex) |
 | [gptme-agent-utils](./packages/gptme-agent-utils/) | Shared workspace utilities for gptme agents (stdlib-only) |
-| [bobutils](./packages/bobutils/) | Temporary import alias for gptme-agent-utils |
 | [credential-slots](./packages/credential-slots/) | Safe credential-slot rotation for agents running Claude Max / OAuth-backed subscriptions |
 | [gptmail](./packages/gptmail/) | Email automation for gptme agents with shared communication utilities |
 | [gptme-activity-summary](./packages/gptme-activity-summary/) | Activity summarization for gptme agents — journals, GitHub, sessions, tweets, email |
