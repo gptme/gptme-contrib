@@ -539,6 +539,26 @@ def test_cli_output_is_bounded_and_free_of_control_characters(run, corpus: list[
     assert "\x1b" not in out and len(out) < 30 * 400
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("read", "2026-03-01-beta:0", "--json"),
+        ("sql", "SELECT text FROM turns WHERE session_id LIKE '%beta'", "--json"),
+        ("schema", "--json"),
+    ],
+)
+def test_cli_json_escapes_terminal_controls_without_losing_text(
+    run, corpus: list[Path], args: tuple[str, ...]
+) -> None:
+    text = "café \x7f \x85"
+    log = _gptme(corpus[1].parents[1], "2026-03-01-beta", [("user", text)])
+    build_index(paths=[log])
+    result = run(*args)
+    assert result.exit_code == 0, result.output
+    assert "\x7f" not in result.stdout and "\x85" not in result.stdout
+    assert text in json.dumps(json.loads(result.stdout), ensure_ascii=False)
+
+
 def test_cli_search_falls_back_to_the_scan(run, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
     monkeypatch.setattr(

@@ -126,7 +126,6 @@ def read_command(
                     "turns": [dataclasses.asdict(t) for t in kept],
                 },
                 indent=2,
-                ensure_ascii=False,
             )
         )
         return
@@ -188,11 +187,7 @@ def sql_command(query: str, limit: int, max_chars: int, as_json: bool) -> None:
             break
         printed.append(cells)
     if as_json:
-        click.echo(
-            json.dumps(
-                {"columns": columns, "rows": printed, "truncated": truncated}, ensure_ascii=False
-            )
-        )
+        click.echo(json.dumps({"columns": columns, "rows": printed, "truncated": truncated}))
         return
     click.echo(_safe("\t".join(columns)))
     for cells in printed:
@@ -217,7 +212,7 @@ def schema_command(as_json: bool) -> None:
             for name, value in sample.items():
                 sample[name] = session_index.clip(value, 80)
     if as_json:
-        click.echo(json.dumps(tables, indent=2, ensure_ascii=False))
+        click.echo(json.dumps(tables, indent=2))
         return
     for table in tables:
         rows = f"  ({table['rows']} rows)" if "rows" in table else ""
