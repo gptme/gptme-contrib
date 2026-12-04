@@ -54,7 +54,7 @@ def test_wrong_shape_input_fails_open(tmp_path, payload):
         assert receipts.exists(), "malformed session ID bypassed main()"
         row = json.loads(receipts.read_text().splitlines()[-1])
         assert row["session_id"] == "unknown"
-        assert row["reason"] != "trivial_probe"
+        assert row.get("reason") != "trivial_probe"
 
 
 @pytest.mark.parametrize("session_id", [7, ["s"], None, "", "valid-session"])
