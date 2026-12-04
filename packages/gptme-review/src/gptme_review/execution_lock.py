@@ -49,6 +49,8 @@ def execution_lock(repo: str, number: int) -> Iterator[bool]:
             or stat.S_IMODE(info.st_mode) != 0o700
         ):
             raise PermissionError("lock directory must be private and user-owned")
+        key = hashlib.sha256(f"{repo.casefold()}#{number}".encode()).hexdigest()
+        lock = (directory / f"{key}.lock").open("a")
     except OSError:
         print(
             f"unsafe review execution lock directory, deferring: {directory}",
@@ -56,8 +58,7 @@ def execution_lock(repo: str, number: int) -> Iterator[bool]:
         )
         yield False
         return
-    key = hashlib.sha256(f"{repo.casefold()}#{number}".encode()).hexdigest()
-    with (directory / f"{key}.lock").open("a") as lock:
+    with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

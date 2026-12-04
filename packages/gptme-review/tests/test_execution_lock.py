@@ -141,6 +141,7 @@ def test_later_call_rereads_marker_and_skips(monkeypatch, tmp_path, capsys):
         "dangling-symlink",
         "file-parent",
         "unwritable-parent",
+        "read-only-filesystem",
         "relative",
     ],
 )
@@ -170,6 +171,18 @@ def test_unsafe_lock_directory_defers_before_head_read(
             return real_mkdir(path, *args, **kwargs)
 
         monkeypatch.setattr(type(directory), "mkdir", denied_mkdir)
+    elif unsafe == "read-only-filesystem":
+        import errno
+
+        directory.mkdir(mode=0o700)
+        real_open = type(directory).open
+
+        def read_only_open(path, *args, **kwargs):
+            if path.parent == directory:
+                raise OSError(errno.EROFS, "inert read-only filesystem", str(path))
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(directory), "open", read_only_open)
     elif unsafe == "symlink":
         target = tmp_path / "target"
         target.mkdir(mode=0o700)
