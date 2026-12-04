@@ -214,6 +214,24 @@ that is missing or off its pin is reported as a warning.
 It only reads: nothing is deleted or rewritten. Use it to decide what to split,
 upstream or drop.
 
+## `deadcode` — unused-function candidates
+
+```bash
+pip install 'gptme-dashboard[deadcode]'
+gptme-dashboard deadcode --repo .
+gptme-dashboard deadcode --repo . --json scripts packages tests ':(exclude)packages/archive'
+```
+
+Scans the tracked Python selected by the git pathspecs together with Vulture, so
+test and cross-module callers suppress candidates; test files are never reported.
+Vulture gives an unreferenced function 60% confidence: a candidate is a static
+non-reference, not proof of dead code. Framework callbacks are counted under
+`skipped` instead of listed: dunders, decorated functions (routes, MCP tools,
+registries) and methods of classes that inherit a base not defined in the scanned
+tree (`do_GET`, `visit_*`, plugin hooks). Submodules, symlinked packages,
+external/plugin callers and dynamically built names are outside coverage.
+Verify callers before deleting anything.
+
 ### Code size on the dashboard
 
 ```bash
