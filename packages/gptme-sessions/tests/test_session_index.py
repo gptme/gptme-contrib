@@ -171,6 +171,28 @@ def test_undiscovered_but_existing_session_is_kept(corpus: list[Path]) -> None:
     assert search_index("websocket").results
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("kind", ["text", "sqlite", "empty"])
+def test_non_index_files_are_preserved(corpus: list[Path], rebuild: bool, kind: str) -> None:
+    path = default_index_path()
+    if kind == "sqlite":
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("CREATE TABLE precious (value TEXT)")
+            conn.execute("INSERT INTO precious VALUES ('keep me')")
+            conn.commit()
+    else:
+        path.write_bytes(b'[{"session_id": "precious"}]\n' if kind == "text" else b"")
+    path.chmod(0o640)
+    before = path.read_bytes()
+    sidecar = path.with_name(path.name + "-wal")
+    sidecar.write_bytes(b"not ours either")
+    with pytest.raises(SessionIndexError, match="refusing to overwrite"):
+        build_index(paths=corpus, rebuild=rebuild)
+    assert path.read_bytes() == before
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert sidecar.read_bytes() == b"not ours either"
+
+
 def test_corrupt_and_outdated_indexes_are_rebuilt(
     corpus: list[Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -179,6 +201,11 @@ def test_corrupt_and_outdated_indexes_are_rebuilt(
     path.write_bytes(b"not a database" * 500)
     with pytest.raises(IndexMissing):
         open_reader()
+    with pytest.raises(SessionIndexError, match="refusing to overwrite"):
+        build_index(paths=corpus)
+    assert path.read_bytes() == b"not a database" * 500
+    # An unrecognizable file requires an explicit move by the owner.
+    path.rename(path.with_suffix(".corrupt"))
     assert build_index(paths=corpus).indexed == 3
 
     monkeypatch.setattr(session_index, "INDEX_VERSION", session_index.INDEX_VERSION + 1)

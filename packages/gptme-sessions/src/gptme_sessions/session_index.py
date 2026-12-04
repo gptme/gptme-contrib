@@ -197,33 +197,54 @@ def _stored_version(conn: sqlite3.Connection) -> int | None:
 
 
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
-    """Open the index for writing; caller holds the writer lock."""
-    for attempt in (0, 1):
-        if rebuild or attempt:
-            _remove_db(path)
-        _create_private(path)
-        conn = sqlite3.connect(path)
+    """Open the index for writing; caller holds the writer lock.
+
+    Inspect existing files read-only before chmod, WAL setup or deletion. Even
+    --rebuild only discards a recognizable index, never an arbitrary file at a
+    misconfigured path. An unrecognizable corrupt index must be moved aside by
+    its owner, since we cannot distinguish it from unrelated data.
+    """
+    version = None
+    if path.exists():
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA cache_size=-65536")
-            version = _stored_version(conn)
-            if version == INDEX_VERSION:
-                return conn
-            empty = conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
-            if empty:
-                conn.executescript(_SCHEMA)
-                conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
-                conn.commit()
-                return conn
-        except sqlite3.DatabaseError as exc:
-            if attempt:
-                conn.close()
-                raise
-            logger.warning("session index unreadable (%s); rebuilding it", exc)
+            # immutable also prevents SQLite from touching unrelated sidecars.
+            with closing(
+                sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+            ) as probe:
+                version = _stored_version(probe)
+                tables = {
+                    row[0]
+                    for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                }
+            recognized = (
+                version is not None
+                and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
+            )
+        except (sqlite3.DatabaseError, ValueError, TypeError):
+            recognized = False
+        if not recognized:
+            raise SessionIndexError(
+                f"refusing to overwrite a file that is not a recognizable session index: {path}; "
+                f"set {INDEX_ENV} to a new path or move this file aside yourself"
+            )
+        if rebuild or version != INDEX_VERSION:
+            _remove_db(path)
+            version = None
+    _create_private(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-65536")
+        if version is None:
+            conn.executescript(_SCHEMA)
+            conn.execute("INSERT INTO meta VALUES ('version', ?)", (str(INDEX_VERSION),))
+            conn.commit()
+        return conn
+    except sqlite3.DatabaseError as exc:
         conn.close()
-    raise SessionIndexError(f"could not initialize the session index at {path}")
+        raise SessionIndexError(f"could not initialize the session index at {path}: {exc}") from exc
 
 
 def open_reader(path: Path | None = None) -> sqlite3.Connection:
