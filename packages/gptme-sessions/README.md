@@ -180,9 +180,12 @@ Subagent transcripts that discovery does not list are not indexed.
 
 - **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
   is 0600 and is refused inside a git work tree, because it holds full transcript text.
+  Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable
+  corrupt index must be moved aside explicitly before rebuilding.
 - **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
   transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
   only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
+  When copies share a session id, indexed search, `read` and SQL use `<transcript_path>:<seq>`.
 - **`search`**: with an index, every word must occur in the same turn, `"quoted phrases"` match in
   order, and there is no default day window. If no turn has every word it shows partial matches and
   says so. Without an index, or with `--scan`/`--case-sensitive`, it is the substring scan of the
