@@ -282,6 +282,23 @@ def review_main(
     if args.run_timeout <= 0:
         ap.error("--run-timeout must be positive")
 
+    # Import locally: bind_io clones these functions into the host namespace.
+    from gptme_review.execution_lock import execution_lock
+
+    with execution_lock(args.repo, args.number) as acquired:
+        if not acquired:
+            print(
+                f"{_io.DEFERRED_SENTINEL} review already running for "
+                f"{args.repo}#{args.number}",
+                file=sys.stderr,
+            )
+            return int(_io.EXIT_DEFERRED)
+        return _review_locked(args, ap)
+
+
+def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
+    """Read current head/marker and execute while holding per-PR exclusion."""
+    request_run = lifecycle.current_run()
     pr = _io.gh_json(
         [
             "pr",
