@@ -231,16 +231,40 @@ def test_cmd_mutation_saved_python_is_data_but_stdin_python_executes(
     assert classify_agent({"shell": 1}, [command], [])[0] == expected
 
 
-def test_cmd_mutation_python_write_stub_is_not_a_write() -> None:
+@pytest.mark.parametrize(
+    "stubbed_function",
+    ["os.makedirs", "os.remove", "shutil.rmtree", "shutil.copyfile", "shutil.copytree"],
+)
+def test_cmd_mutation_python_write_stub_is_not_a_write(stubbed_function: str) -> None:
     # Production false positive (2026-12-03, read-only PM Explore child): a
     # probe disabled writes with ``os.makedirs=lambda ...`` and ran through the
     # brain venv's interpreter, whose absolute path reads as a repo hit.
     stub = (
-        "cd /tmp/review/5517; P='\nimport os\nos.makedirs=lambda *a,**k:None\n"
+        f"cd /tmp/review/5517; P='\nimport os\n{stubbed_function}=lambda *a,**k:None\n"
         'shutil.rmtree = print\n\'; /home/bob/bob/.venv/bin/python -c "$P"'
     )
     assert cmd_mutation(stub) == (None, None)
     assert classify_agent({"shell": 1}, [stub], [])[0] == "readonly"
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "list(map(os.remove, glob.glob('state/*.json')))",
+        "pool.map(os.unlink, paths)",
+        "functools.partial(shutil.rmtree, ignore_errors=True)(d)",
+        "for f in (os.remove,): f(p)",
+        "list(map(shutil.copyfile, sources, destinations))",
+        "list(map(shutil.copytree, sources, destinations))",
+        "list(map(shutil.copy2, sources, destinations))",
+        "list(map(shutil.move, sources, destinations))",
+    ],
+)
+def test_cmd_mutation_python_write_reference_is_acting(expression: str) -> None:
+    # These are command strings to classify, not Python code to execute.
+    command = f'python3 -c "{expression}"'
+    assert cmd_mutation(command)[0] == "acting"
+    assert classify_agent({"shell": 1}, [command], [])[0] == "acting"
 
 
 @pytest.mark.parametrize(
