@@ -1342,6 +1342,27 @@ def test_retired_p1_with_unknown_outdated_flag_blocks(gh_comments: Any) -> None:
         assert status["accepted"] is False, extra
 
 
+def test_retired_outdated_p1_reopened_by_a_human_blocks(gh_comments: Any) -> None:
+    """An outdated thread the reviewer retired counts as superseded only while
+    it stays resolved. A human reopening it before the next review pass makes
+    the P1 live again, so the gate must refuse until it is resolved."""
+    fp = "cf0fa961d63c"
+    marker = _marker(score=5, findings=[], auto_resolved=[fp])
+    thread = _retired_p1_thread(fp, isOutdated=True, isResolved=False)
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is False
+    assert "not resolved" in (status["detail"] or "")
+
+
+def test_retired_outdated_p1_still_resolved_is_superseded(gh_comments: Any) -> None:
+    """Counterpart: the resolved, outdated, omitted P1 keeps clearing."""
+    fp = "cf0fa961d63c"
+    marker = _marker(score=5, findings=[], auto_resolved=[fp])
+    thread = _retired_p1_thread(fp, isOutdated=True)
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True
+
+
 def test_retired_p1_on_unchanged_lines_clears_on_a_disposing_reply(
     gh_comments: Any,
 ) -> None:
