@@ -653,8 +653,8 @@ Git-Session-Ids: $session_ids"
 # Like `git rebase`, a local commit already upstream as a patch-equivalent copy is
 # skipped, and a pick that *becomes* empty (its change is already upstream) is
 # dropped, while a commit that was empty to begin with is kept. Returns 1 (use the
-# squash) on a conflict, an unusable identity, when nothing is left, or when the
-# result's tree differs from the merged tree: auto-sync merge commits can carry
+# squash) on a conflict, an unusable identity, or when the result's tree differs
+# from the merged tree: auto-sync merge commits can carry
 # content no single commit has, and that must not be attributed to one of them.
 replay_local_commits() {
     local head="$REMOTE_SHA" commit tree meta name email date msg
@@ -681,7 +681,8 @@ replay_local_commits() {
                 git commit-tree -p "$head" -m "$msg" "$tree" 2>/dev/null </dev/null
         ) || return 1
     done
-    [ "$head" != "$REMOTE_SHA" ] || return 1
+    # An empty replay is success when upstream already has the merged tree.
+    # Keep REMOTE_SHA rather than manufacturing an empty squash publication.
     [ "$(git rev-parse "$head^{tree}")" = "$MERGE_TREE" ] || return 1
     SQUASH_COMMIT="$head"
 }

@@ -272,6 +272,29 @@ def test_sqlite_roundtrips_non_utf8_filename(sample_dir):
     cache.close()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths cannot contain raw bytes")
+def test_sqlite_cache_roundtrips_non_utf8_directory(tmp_path, monkeypatch):
+    import gptme_codegraph.core as core
+
+    monkeypatch.setattr(core, "_CODEGRAPH_STATE_DIR", tmp_path / "cache")
+    directory = tmp_path / os.fsdecode(b"repo\xff")
+    directory.mkdir()
+    source = directory / "source.py"
+    source.write_text("def example(): pass\n")
+    cache = SqliteIndexCache(str(directory))
+    cache.save(build_index(directory))
+    cache.close()
+
+    reopened = SqliteIndexCache(str(directory))
+    assert reopened.is_fresh()
+    loaded = reopened.load()
+    assert loaded is not None
+    assert loaded.lookup("example")[0].file == str(source)
+    source.write_text("def changed(): pass\n")
+    assert not reopened.is_fresh()
+    reopened.close()
+
+
 def test_sqlite_db_text_escape_is_reversible():
     from gptme_codegraph.core import _db_text, _from_db_text
 

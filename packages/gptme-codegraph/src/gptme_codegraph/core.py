@@ -404,8 +404,12 @@ def _db_path(directory: str) -> str:
     in the filename, and appends the directory basename for readability.
     """
     raw = str(Path(directory).resolve())
-    h = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    h = hashlib.sha256(os.fsencode(raw)).hexdigest()[:16]
     name = Path(raw).name or "root"
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        name = "fsbytes"
     return str(_ensure_state_dir() / f"index_{name}_{h}.db")
 
 
@@ -462,7 +466,7 @@ class SqliteIndexCache:
 
     def __init__(self, directory: str):
         self.db_path = _db_path(directory)
-        self._directory = str(Path(directory).resolve())
+        self._directory = _db_text(str(Path(directory).resolve()))
         self._conn: sqlite3.Connection | None = None
 
     def _connect(self) -> sqlite3.Connection:
@@ -546,7 +550,7 @@ class SqliteIndexCache:
         if count == 0:
             return False
 
-        dir_path = Path(self._directory)
+        dir_path = Path(_from_db_text(self._directory))
         if not dir_path.is_dir():
             return False
 
@@ -646,7 +650,7 @@ class SqliteIndexCache:
             )
 
         # Also track all supported source files to detect new files on freshness check
-        dir_path = Path(self._directory)
+        dir_path = Path(_from_db_text(self._directory))
         for fp in _iter_source_files(dir_path):
             fp_str = str(fp)
             if fp_str not in seen_files:
