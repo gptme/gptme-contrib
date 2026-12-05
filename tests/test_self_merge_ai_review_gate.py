@@ -1355,9 +1355,10 @@ def test_retired_p1_on_unchanged_lines_clears_on_a_disposing_reply(
     thread["comments"]["totalCount"] = 2
     thread["comments"]["nodes"].append(
         {
+            "author": {"login": AUTHOR},
             "body": "Fixed in abc1234.\n"
             f'<!-- bob-ai-review-disposition {{"fp": "{fp}", '
-            '"reason": "fixed"} -->'
+            '"reason": "fixed"} -->',
         }
     )
     marker = _marker(score=5, findings=[], auto_resolved=[fp])

@@ -1231,7 +1231,14 @@ def _ai_review_thread_disposed_fp(thread: dict[str, Any], fp: str) -> bool:
     P1 the reviewer retired by omission (ErikBjare/bob#1810).
     """
     nodes = (thread.get("comments") or {}).get("nodes") or []
+    # The caller authenticates the root as our reviewer; only that identity
+    # may dispose it. An unrelated account can paste the same hidden marker.
+    reviewer = (nodes[0].get("author") or {}).get("login") if nodes else None
+    if not reviewer:
+        return False
     for node in nodes[1:]:
+        if (node.get("author") or {}).get("login") != reviewer:
+            continue
         for raw in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or "")):
             try:
                 stamp = json.loads(raw)

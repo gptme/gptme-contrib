@@ -32,7 +32,8 @@ def test_disposition_stamp_survives_paginated_thread_comments() -> None:
         "id": "PRRT_test",
         "comments": {
             "totalCount": 102,
-            "nodes": [{"body": "root"}] + [{"body": "ack"}] * 99,
+            "nodes": [{"author": {"login": "TimeToBuildBob"}, "body": "root"}]
+            + [{"body": "ack"}] * 99,
             "pageInfo": {"hasNextPage": True, "endCursor": "comment-100"},
         },
     }
@@ -40,7 +41,10 @@ def test_disposition_stamp_survives_paginated_thread_comments() -> None:
         "data": {
             "node": {
                 "comments": {
-                    "nodes": [{"body": stamp}, {"body": "thanks, agreed"}],
+                    "nodes": [
+                        {"author": {"login": "TimeToBuildBob"}, "body": stamp},
+                        {"body": "thanks, agreed"},
+                    ],
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 }
             }
@@ -77,5 +81,27 @@ def test_disposition_fingerprint_must_be_in_marker_top_level_json() -> None:
         f'<!-- bob-ai-review-disposition {{bad, "fp": "{fp}"}} -->',
         f'<!-- bob-ai-review-disposition {{"fp": "{fp}"}}',
     ):
-        thread = {"comments": {"nodes": [{"body": "root"}, {"body": body}]}}
+        thread = {
+            "comments": {
+                "nodes": [
+                    {"author": {"login": "TimeToBuildBob"}, "body": "root"},
+                    {"author": {"login": "TimeToBuildBob"}, "body": body},
+                ]
+            }
+        }
         assert not self_merge_check._ai_review_thread_disposed_fp(thread, fp), body
+
+
+def test_disposition_stamp_requires_the_reviewers_reply_identity() -> None:
+    fp = "cf0fa961d63c"
+    stamp = f'<!-- bob-ai-review-disposition {{"fp": "{fp}"}} -->'
+    for author in ({"login": "unrelated-user"}, None):
+        thread = {
+            "comments": {
+                "nodes": [
+                    {"author": {"login": "TimeToBuildBob"}, "body": "root"},
+                    {"author": author, "body": stamp},
+                ]
+            }
+        }
+        assert not self_merge_check._ai_review_thread_disposed_fp(thread, fp)
