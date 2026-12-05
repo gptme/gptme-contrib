@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
+from .generator import _get_default_anthropic_model
 from .storage import InsightStorage, StoredInsight
 
 try:
@@ -88,6 +89,7 @@ class CuratorAgent:
                 "Install: pip install anthropic"
             )
         self.client = None if dry_run else Anthropic(api_key=self.api_key)
+        self.model = _get_default_anthropic_model()
         self.storage = InsightStorage()
         self.delta_dir = Path("deltas")
         self.delta_dir.mkdir(exist_ok=True)
@@ -248,13 +250,14 @@ Respond now:"""
 
         try:
             response = self.client.messages.create(
-                model="claude-sonnet-4-5",
-                max_tokens=200,
-                temperature=0.0,  # Deterministic
+                model=self.model,
+                max_tokens=2000,
                 messages=[{"role": "user", "content": prompt}],
             )
 
-            response_text = response.content[0].text.strip()
+            response_text = "".join(
+                b.text for b in response.content if b.type == "text"
+            ).strip()
             is_match = response_text.startswith(
                 "MATCH"
             ) and not response_text.startswith("NO_MATCH")
@@ -292,14 +295,15 @@ Respond now:"""
         for attempt in range(max_retries):
             try:
                 response = self.client.messages.create(
-                    model="claude-sonnet-4-5",
+                    model=self.model,
                     max_tokens=4000,
-                    temperature=0.2,
                     messages=[{"role": "user", "content": prompt}],
                 )
 
                 # Parse Claude's JSON response using helper
-                response_text = response.content[0].text
+                response_text = "".join(
+                    b.text for b in response.content if b.type == "text"
+                )
                 operations_json = self._extract_json_from_response(response_text)
                 return [DeltaOperation(**op) for op in operations_json]
 

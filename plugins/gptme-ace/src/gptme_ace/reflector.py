@@ -50,7 +50,7 @@ def _get_default_anthropic_model() -> str:
     Checks in order:
     1. GPTME_ACE_MODEL environment variable
     2. gptme's configured default model (if Anthropic)
-    3. Falls back to claude-sonnet-4-5
+    3. Falls back to claude-sonnet-5-5
     """
     import os
 
@@ -72,7 +72,7 @@ def _get_default_anthropic_model() -> str:
     except ImportError:
         pass
 
-    return "claude-sonnet-4-5"
+    return "claude-sonnet-5-5"
 
 
 @dataclass
@@ -205,11 +205,10 @@ Return JSON array:
             response = self.client.messages.create(
                 model=self.model,
                 max_tokens=4000,
-                temperature=0.3,  # Lower for more consistent analysis
                 messages=[{"role": "user", "content": prompt}],
             )
 
-            content = response.content[0].text
+            content = "".join(b.text for b in response.content if b.type == "text")
 
             # Try to extract JSON from markdown code fence first
             json_fence_match = re.search(
@@ -300,11 +299,10 @@ Return refined insights as JSON array:
             response = self.client.messages.create(
                 model=self.model,
                 max_tokens=6000,
-                temperature=0.2,  # Very low for consistent refinement
                 messages=[{"role": "user", "content": prompt}],
             )
 
-            content = response.content[0].text
+            content = "".join(b.text for b in response.content if b.type == "text")
 
             # Try to extract JSON from markdown code fence first
             json_fence_match = re.search(
