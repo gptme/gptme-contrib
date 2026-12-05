@@ -1218,7 +1218,7 @@ _AI_REVIEW_FP_RE = re.compile(
 
 
 _AI_REVIEW_DISPOSITION_FP_RE = re.compile(
-    r"<!-- bob-ai-review-disposition \{.*?\"fp\":\s*\"([0-9a-f]+)\"", re.DOTALL
+    r"<!-- bob-ai-review-disposition (.*?) -->", re.DOTALL
 )
 
 
@@ -1231,10 +1231,15 @@ def _ai_review_thread_disposed_fp(thread: dict[str, Any], fp: str) -> bool:
     P1 the reviewer retired by omission (ErikBjare/bob#1810).
     """
     nodes = (thread.get("comments") or {}).get("nodes") or []
-    return any(
-        fp in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or ""))
-        for node in nodes[1:]
-    )
+    for node in nodes[1:]:
+        for raw in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or "")):
+            try:
+                stamp = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(stamp, dict) and stamp.get("fp") == fp:
+                return True
+    return False
 
 
 def _ai_review_fp_from_body(body: str) -> str | None:

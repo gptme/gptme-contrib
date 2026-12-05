@@ -67,3 +67,15 @@ def test_thread_comment_pagination_failure_is_not_partial_evidence() -> None:
         }
         with patch.object(self_merge_check, "run_gh", return_value=raw):
             assert not complete(thread)
+
+
+def test_disposition_fingerprint_must_be_in_marker_top_level_json() -> None:
+    fp = "cf0fa961d63c"
+    for body in (
+        "<!-- bob-ai-review-disposition {} -->\n" + f'Example: {{"fp": "{fp}"}}',
+        f'<!-- bob-ai-review-disposition {{"nested": {{"fp": "{fp}"}}}} -->',
+        f'<!-- bob-ai-review-disposition {{bad, "fp": "{fp}"}} -->',
+        f'<!-- bob-ai-review-disposition {{"fp": "{fp}"}}',
+    ):
+        thread = {"comments": {"nodes": [{"body": "root"}, {"body": body}]}}
+        assert not self_merge_check._ai_review_thread_disposed_fp(thread, fp), body
