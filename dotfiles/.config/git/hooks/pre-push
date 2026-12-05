@@ -725,9 +725,14 @@ if [ -z "${BOB_SKIP_REPO_PREPUSH:-}" ]; then
     if [ -n "$_REPO_COMMON_DIR" ] && [ -x "$_REPO_LOCAL_HOOK" ] && [ -f "$_REPO_LOCAL_HOOK" ] \
        && ! [ "$_REPO_LOCAL_HOOK" -ef "${BASH_SOURCE[0]}" ]; then
         _REPO_HOOK_RC=0
-        printf '%s\n' "${STDIN_LINES[@]}" |
-            BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \
-                "$_REPO_LOCAL_HOOK" "$@" || _REPO_HOOK_RC=$?
+        # Process substitution preserves the hook's own exit status even if
+        # it accepts without consuming stdin (the writer may get SIGPIPE).
+        BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \
+            "$_REPO_LOCAL_HOOK" "$@" < <(
+                if [ "${#STDIN_LINES[@]}" -gt 0 ]; then
+                    printf '%s\n' "${STDIN_LINES[@]}"
+                fi
+            ) || _REPO_HOOK_RC=$?
         if [ "$_REPO_HOOK_RC" -ne 0 ]; then
             exit "$_REPO_HOOK_RC"
         fi

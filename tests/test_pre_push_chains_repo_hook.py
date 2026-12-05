@@ -50,6 +50,7 @@ def _run(
     *,
     hook: Path = HOOK,
     url: str = "git@example.com:o/r.git",
+    stdin: str | None = None,
 ):
     # A feature-branch push to a non-origin remote name keeps the unrelated
     # master/force-reset guards out of the way.
@@ -70,7 +71,7 @@ def _run(
     return subprocess.run(
         [str(hook), "mirror", url],
         cwd=repo,
-        input=line,
+        input=line if stdin is None else stdin,
         capture_output=True,
         text=True,
         timeout=60,
@@ -192,9 +193,26 @@ def test_local_hook_alias_of_global_hook_does_not_recurse(
 ) -> None:
     repo, head = _repo(tmp_path, None)
     local = repo / ".git" / "hooks" / "pre-push"
+    hooks = tmp_path / "install" / "dotfiles" / ".config" / "git" / "hooks"
+    shutil.copytree(HOOK.parent, hooks)
+    hook = hooks / "pre-push"
     if link == "symlink":
-        local.symlink_to(HOOK)
+        local.symlink_to(hook)
     else:
-        local.hardlink_to(HOOK)
-    proc = _run(repo, head)
+        local.hardlink_to(hook)
+    proc = _run(repo, head, hook=hook)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_local_hook_receives_eof_for_empty_updates(tmp_path: Path) -> None:
+    repo, head = _repo(tmp_path, RECORDER)
+    proc = _run(repo, head, stdin="")
+    assert proc.returncode == 0, proc.stderr
+    assert (repo / ".git" / "recorded-stdin").read_bytes() == b""
+
+
+def test_local_hook_can_accept_without_reading_large_input(tmp_path: Path) -> None:
+    repo, head = _repo(tmp_path, "#!/bin/sh\nexit 0\n")
+    line = f"refs/heads/feat {head} refs/heads/feat {'0' * 40}\n"
+    proc = _run(repo, head, stdin=line * 1000)
     assert proc.returncode == 0, proc.stderr
