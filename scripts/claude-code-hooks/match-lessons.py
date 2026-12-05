@@ -1931,22 +1931,24 @@ def reserve_lesson_budget(
     return kept, {"budget_dropped": len(dropped), "session_bytes": used}
 
 
-def claim_inflight_lessons(session_id, matches, event_type="", *, release=False):
-    """Claim lessons against parallel hooks (dedup commits after emission)."""
-    stamp, kept = time.time(), []
+def claim_inflight_lessons(
+    session_id, matches, event_type="", *, release=False, claimed=None
+):
+    """Claim lessons; ``claimed`` retains ownership if acquisition is interrupted."""
+    stamp, kept = time.time(), [] if claimed is None else claimed
 
     def _update(state: dict) -> None:
         live = {
             p: t
             for p, t in (state.get("inflight") or {}).items()
-            if isinstance(t, int | float) and stamp - t < 2 * HOOK_BUDGET_SECONDS
+            if isinstance(t, int | float)
+            and stamp - t < max(2 * HOOK_BUDGET_SECONDS, 16)
         }
         taken = set(state.get("injected", [])) | set(live)
         taken |= set(state.get("pointed", [])) if event_type == "PreToolUse" else set()
-        for m in matches:
-            if release or m["path"] not in taken:
-                kept.append(m)
-                live[m["path"]] = 0.0 if release else stamp  # 0.0 = expired
+        kept.extend(m for m in matches if release or m["path"] not in taken)
+        # 0.0 = expired
+        live.update({m["path"]: 0.0 if release else stamp for m in kept})
         state["inflight"] = live
 
     update_session_state(session_id, _update)
@@ -2642,10 +2644,10 @@ def _match_and_emit(
         if not matches:
             emit_empty(event_type, session_id, "byte_budget")
             return
-        matches = claim_inflight_lessons(session_id, matches, event_type)
-
+    candidates, matches = matches, []
     try:
-        # --- Log structured lesson events for efficacy measurement (Phase 1a) ---
+        claim_inflight_lessons(session_id, candidates, event_type, claimed=matches)
+        # Phase 1a efficacy events.
         _log_lesson_events(session_id, event_type, matches, already_injected)
 
         context = format_lessons(matches, already_injected, event_type=event_type)
@@ -2668,9 +2670,8 @@ def _match_and_emit(
             already_injected,
         )
 
-        # --- Emit result ---
-        # Both control and treatment capture only post-dedup/dropout/cap items.
-        # Latest user intent is retained before output; tool literals are not intent.
+        # Emit result: both arms capture only post-dedup/dropout/cap items.
+        # Retain latest user intent before output; tool literals are not intent.
         precision_items = None
         intent = ""
         if os.environ.get("BOB_LESSON_PRECISION_DIR"):
@@ -2707,10 +2708,8 @@ def _match_and_emit(
             intent=intent,
         )
 
-        # Commit dedup only after output succeeds. A pre-emission timeout must leave
-        # the real session state retryable, not merely the workspace prompt window.
-        # Only lessons that were actually emitted are marked injected. A skill
-        # pointer is tracked separately so a later prompt can still inject the body.
+        # Commit only emitted lessons after output succeeds; pre-emission timeouts stay retryable.
+        # Track skill pointers separately so a later prompt can still inject the body.
         def _commit(state: dict) -> None:
             pointed = {m["path"] for m in matches if _renders_as_pointer(m, event_type)}
             existing = set(state.get("injected", []))
@@ -2723,6 +2722,7 @@ def _match_and_emit(
 
         update_session_state(session_id, _commit)
     finally:  # an unemitted claim must not block a retry
+        _disarm_hook_budget()  # SIGALRM refires during timeout unwinding.
         claim_inflight_lessons(session_id, matches, release=True)
 
 
