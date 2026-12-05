@@ -86,3 +86,11 @@ def test_cli_json(tmp_path: Path) -> None:
     result = CliRunner().invoke(main, ["deadcode", "--repo", str(root), "--json", "src"])
     assert result.exit_code == 0, result.output
     assert [c["name"] for c in json.loads(result.output)["candidates"]] == ["orphan"]
+
+
+def test_cli_non_git_directory_is_a_clean_error(tmp_path: Path) -> None:
+    result = CliRunner().invoke(main, ["deadcode", "--repo", str(tmp_path)])
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "git ls-files failed" in result.output
+    assert "not a git repository" in result.output

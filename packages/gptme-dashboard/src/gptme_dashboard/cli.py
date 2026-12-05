@@ -1,6 +1,7 @@
 """CLI for gptme-dashboard."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -321,6 +322,9 @@ def deadcode(repo: str, print_json: bool, pathspecs: tuple[str, ...]) -> None:
         raise click.ClickException(
             "deadcode needs vulture: pip install 'gptme-dashboard[deadcode]'"
         ) from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip() or f"exit status {exc.returncode}"
+        raise click.ClickException(f"git ls-files failed in {repo}: {detail}") from exc
     click.echo(json.dumps(report, indent=2) if print_json else render_text(report))
 
 
