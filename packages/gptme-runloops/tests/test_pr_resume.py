@@ -32,6 +32,10 @@ HOOK = Path(__file__).parents[3] / "scripts/claude-code-hooks/pr-event-inbox.py"
 def isolated_cc_failure_logs(tmp_path, monkeypatch):
     # Exercise the real failure classifier without reading or unlinking a live
     # runner's /tmp/cc-last-session-log.txt or its referenced stream.
+    # A CLAUDE_CONFIG_DIR inherited from the caller (e.g. a Claude Code session)
+    # redirects run_item's transcript lookup and claude args, which these tests
+    # script themselves.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(
         run_item,
         "_inspect_cc_failure",

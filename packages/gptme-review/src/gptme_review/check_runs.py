@@ -69,6 +69,20 @@ def _is_superseded_cancel(check: dict[str, Any]) -> bool:
     return not _field_time(check, "startedAt", "started_at")
 
 
+def _comparable_ids(entries: list[dict[str, Any]]) -> list[int] | None:
+    """Creation-ordered ids of ``entries``, when every one has an id of one kind.
+
+    Ids of different kinds (job / workflow run / ``databaseId``) come from
+    different sequences, so they are only comparable when all share a kind.
+    """
+    ids = [_run_id(entry) for entry in entries]
+    if any(rid is None for rid in ids):
+        return None
+    if len({rid[0] for rid in ids if rid}) != 1:
+        return None
+    return [rid[1] for rid in ids if rid]
+
+
 def _drop_superseded_cancels(
     entries: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -77,32 +91,40 @@ def _drop_superseded_cancels(
     A re-triggered workflow cancels the superseded run's queued jobs, so a run
     with ``CANCELLED``, ``COMPLETED`` and no ``startedAt`` is the usual shape of
     the *older* run in a context. It is not sufficient on its own — a queued
-    rerun can also be cancelled by hand — so it only loses when its cancellation
-    instant precedes another run's completion: GitHub cancels a superseded
-    queued job before the newer run finishes, so a cancellation that lands after
-    every sibling has completed means nothing superseded it (a manual cancel of
-    a queued rerun) and it stays, making the caller fail closed.
+    rerun can also be cancelled by hand, and branch protection then evaluates
+    that cancelled rerun — so the caller must prove a sibling is newer, and
+    otherwise keeps it and fails closed:
+
+    - When every run exposes a comparable creation-ordered id, it is superseded
+      exactly when a sibling has a higher id. A hand-cancelled rerun is the
+      newest id, so it stays however its cancellation instant compares with the
+      sibling's completion.
+    - Otherwise it is superseded only when a sibling *started after* it was
+      cancelled. A sibling that was already running when the cancellation
+      landed cannot be told apart from the run a hand cancel left behind, so
+      that shape is kept.
 
     Deciding this per context instead of pairwise keeps the outcome independent
     of ``statusCheckRollup`` order, which a pairwise comparator cannot do (a
     cancellation instant and a start instant are different keys, so the
     relation can cycle).
     """
-    completions = {
-        id(entry): _field_time(entry, "completedAt", "completed_at")
-        for entry in entries
-    }
+    ids = _comparable_ids(entries)
     kept: list[dict[str, Any]] = []
-    for entry in entries:
+    for index, entry in enumerate(entries):
         if _is_superseded_cancel(entry):
-            cancel_at = completions[id(entry)]
-            others = [
-                stamp
-                for other_id, stamp in completions.items()
-                if other_id != id(entry) and stamp
-            ]
-            if cancel_at and others and max(others) > cancel_at:
-                continue
+            if ids is not None:
+                if any(other > ids[index] for other in ids):
+                    continue
+            else:
+                cancel_at = _field_time(entry, "completedAt", "completed_at")
+                starts = [
+                    _field_time(other, "startedAt", "started_at")
+                    for other in entries
+                    if other is not entry
+                ]
+                if cancel_at and any(start and start > cancel_at for start in starts):
+                    continue
         kept.append(entry)
     return kept
 
@@ -142,11 +164,7 @@ def _selection_key(
     Otherwise timestamps decide, and every entry is compared on the same key, so
     the relation is transitive and the result cannot depend on rollup order.
     """
-    ids = [_run_id(entry) for entry in entries]
-    use_ids = (
-        all(rid is not None for rid in ids) and len({rid[0] for rid in ids if rid}) == 1
-    )
-    if use_ids:
+    if _comparable_ids(entries) is not None:
         return lambda entry: (
             (_run_id(entry) or ("", 0))[1],
             _tie_break(entry),
@@ -196,7 +214,8 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     except for a newest ``SKIPPED``/``NEUTRAL`` run: that carries no verdict of
     its own, so the newest verdict-bearing run is reported instead — a skip
     cannot launder an older failure, while an intervening ``SUCCESS`` still
-    counts. A newest ``CANCELLED`` run is kept and fails closed.
+    counts, but a ``CANCELLED`` run newer than that verdict is reported instead.
+    A newest ``CANCELLED`` run is kept and fails closed.
     """
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     passthrough: list[dict[str, Any]] = []
@@ -226,5 +245,16 @@ def latest_checks(status_checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ]
             if verdicts:
                 chosen = max(verdicts, key=selection)
+                # A cancellation newer than that verdict is not laundered by
+                # the skip either: it aborted a run the skip did not replace
+                # with a verdict, so report it and fail closed. (A cancel with
+                # no older verdict behind it still yields to the skip.)
+                newer_cancels = [
+                    entry
+                    for entry in entries
+                    if _is_cancelled(entry) and selection(entry) > selection(chosen)
+                ]
+                if newer_cancels:
+                    chosen = max(newer_cancels, key=selection)
         latest.append(chosen)
     return passthrough + latest

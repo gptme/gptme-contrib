@@ -421,6 +421,31 @@ def _parent_resolved(path: Path) -> str:
     return str(path.parent.resolve() / path.name)
 
 
+# SQLite TEXT must be valid UTF-8, but a path that is not valid in the
+# filesystem encoding is a ``str`` holding lone surrogates (os.fsdecode), which
+# sqlite3 refuses to encode. Such values are stored as ``_DB_ESCAPE`` + the hex
+# of their filesystem bytes, so every path round-trips exactly.
+_DB_ESCAPE = "\x00fsbytes:"
+
+
+def _db_text(value: str) -> str:
+    """Return ``value`` in a form SQLite TEXT can store and ``_from_db_text`` reverses."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return _DB_ESCAPE + os.fsencode(value).hex()
+    if value.startswith(_DB_ESCAPE):
+        # A real value that looks like an escape: escape it too, so decoding is unambiguous.
+        return _DB_ESCAPE + os.fsencode(value).hex()
+    return value
+
+
+def _from_db_text(value: str) -> str:
+    if value.startswith(_DB_ESCAPE):
+        return os.fsdecode(bytes.fromhex(value[len(_DB_ESCAPE) :]))
+    return value
+
+
 class SqliteIndexCache:
     """Persistent SQLite-backed cache for SymbolIndex data.
 
@@ -529,7 +554,7 @@ class SqliteIndexCache:
             "SELECT filepath, mtime FROM file_mtimes WHERE directory = ?",
             (self._directory,),
         ).fetchall()
-        tracked = {row[0]: row[1] for row in rows}
+        tracked = {_from_db_text(row[0]): row[1] for row in rows}
 
         for filepath, cached_mtime in tracked.items():
             fp = Path(filepath)
@@ -587,11 +612,11 @@ class SqliteIndexCache:
                     (
                         entry.name,
                         entry.kind,
-                        entry.file,
+                        _db_text(entry.file),
                         entry.start_line,
                         entry.end_line,
                         entry.parent_class,
-                        entry.module_path,
+                        _db_text(entry.module_path),
                         self._directory,
                     ),
                 )
@@ -603,7 +628,7 @@ class SqliteIndexCache:
                     """INSERT INTO imports (file, name, module, is_from, alias, directory)
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (
-                        imp.file,
+                        _db_text(imp.file),
                         imp.name,
                         imp.module,
                         1 if imp.is_from else 0,
@@ -617,7 +642,7 @@ class SqliteIndexCache:
             fp = Path(fp_str)
             conn.execute(
                 "INSERT OR REPLACE INTO file_mtimes (filepath, mtime, directory) VALUES (?, ?, ?)",
-                (fp_str, _file_mtime(fp), self._directory),
+                (_db_text(fp_str), _file_mtime(fp), self._directory),
             )
 
         # Also track all supported source files to detect new files on freshness check
@@ -627,7 +652,7 @@ class SqliteIndexCache:
             if fp_str not in seen_files:
                 conn.execute(
                     "INSERT OR IGNORE INTO file_mtimes (filepath, mtime, directory) VALUES (?, ?, ?)",
-                    (fp_str, _file_mtime(fp), self._directory),
+                    (_db_text(fp_str), _file_mtime(fp), self._directory),
                 )
 
         last_updated = datetime.now(timezone.utc).isoformat()
@@ -664,11 +689,11 @@ class SqliteIndexCache:
             entry = IndexEntry(
                 name=str(name),
                 kind=str(kind),
-                file=str(file),
+                file=_from_db_text(str(file)),
                 start_line=int(start_line),
                 end_line=int(end_line),
                 parent_class=str(parent_class) if parent_class else None,
-                module_path=str(module_path) if module_path else "",
+                module_path=_from_db_text(str(module_path)) if module_path else "",
             )
             entries.setdefault(str(name), []).append(entry)
 
@@ -679,8 +704,9 @@ class SqliteIndexCache:
             (self._directory,),
         ).fetchall()
         for file, name, module, is_from, alias in imp_rows:
+            file = _from_db_text(str(file))
             imp = ImportInfo(
-                file=str(file),
+                file=file,
                 name=str(name),
                 module=str(module) if module else None,
                 is_from=bool(is_from),
