@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1110,6 +1111,23 @@ def _assumed_claude_code_entries(reason: str) -> list[BackendQuota]:
     ]
 
 
+def _claude_rate_limit_block_files(quota_dir: Path) -> list[Path]:
+    """Block files that can stop Claude Code here, most specific first.
+
+    The runloops writer names the file after the container's account
+    (``claude-code-<slot>-rate-limited-until.txt``, slot from
+    ``BOB_SINGLE_SLOT_NAME``, default ``bob``) and never writes the unscoped
+    name any more, so reading only the unscoped file saw no block at all
+    (gptme/gptme-contrib#2669 review). The unscoped file stays a fallback for
+    markers written by older runners.
+    """
+    legacy = quota_dir / "claude-code-rate-limited-until.txt"
+    slot = (os.environ.get("BOB_SINGLE_SLOT_NAME") or "").strip() or "bob"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", slot):
+        return [legacy]
+    return [quota_dir / f"claude-code-{slot}-rate-limited-until.txt", legacy]
+
+
 def check_claude_code_quota(*, fast: bool = False) -> list[BackendQuota]:
     """Check Claude Code quota via check-claude-usage.sh.
 
@@ -1122,10 +1140,13 @@ def check_claude_code_quota(*, fast: bool = False) -> list[BackendQuota]:
     """
     # Check for subscription-level rate limit block file first.
     # When the seven_day limit is hit, ALL models are blocked.
-    rate_limit_block_file = (
-        REPO_ROOT / "state" / "backend-quota" / "claude-code-rate-limited-until.txt"
-    )
-    rate_limit_until = _load_active_block_until(rate_limit_block_file)
+    rate_limit_until = None
+    for rate_limit_block_file in _claude_rate_limit_block_files(
+        REPO_ROOT / "state" / "backend-quota"
+    ):
+        rate_limit_until = _load_active_block_until(rate_limit_block_file)
+        if rate_limit_until is not None:
+            break
     if rate_limit_until is not None:
         now = datetime.now(timezone.utc)
         resets_in = int((rate_limit_until - now).total_seconds())
