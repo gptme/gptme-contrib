@@ -781,4 +781,31 @@ case "${2:-}" in
         ;;
 esac
 
+# --- Chain the repository's own .git/hooks/pre-push ---
+# A global core.hooksPath replaces <git-dir>/hooks wholesale, so a repo-local
+# pre-push (e.g. the brain's scripts/git/pre-push-guard, which holds the
+# gate-authority push guard) never runs unless this hook calls it. Hooks inside
+# <git-common-dir>/hooks are never part of a clone, so running it carries the
+# same trust as any local hook.
+#
+# The local guard may itself chain the global hook; BOB_SKIP_GLOBAL_PREPUSH=1
+# stops that direction, and BOB_SKIP_REPO_PREPUSH=1 (set for the child) stops a
+# global hook it calls from chaining back. Its slow scoped-test phase stays off by default (this is
+# the status quo, since the chain never ran); set BOB_SKIP_PREPUSH_TESTS=0 to
+# opt in. Opt out of the whole chain with BOB_SKIP_REPO_PREPUSH=1.
+if [ -z "${BOB_SKIP_REPO_PREPUSH:-}" ]; then
+    _REPO_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    _REPO_LOCAL_HOOK="$_REPO_COMMON_DIR/hooks/pre-push"
+    if [ -n "$_REPO_COMMON_DIR" ] && [ -x "$_REPO_LOCAL_HOOK" ] && [ -f "$_REPO_LOCAL_HOOK" ] \
+       && [ "$(readlink -f "$_REPO_LOCAL_HOOK")" != "$(readlink -f "${BASH_SOURCE[0]}")" ]; then
+        _REPO_HOOK_RC=0
+        printf '%s\n' "${STDIN_LINES[@]}" |
+            BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \
+                "$_REPO_LOCAL_HOOK" "$@" || _REPO_HOOK_RC=$?
+        if [ "$_REPO_HOOK_RC" -ne 0 ]; then
+            exit "$_REPO_HOOK_RC"
+        fi
+    fi
+fi
+
 exit 0
