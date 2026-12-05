@@ -723,7 +723,7 @@ if [ -z "${BOB_SKIP_REPO_PREPUSH:-}" ]; then
     _REPO_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
     _REPO_LOCAL_HOOK="$_REPO_COMMON_DIR/hooks/pre-push"
     if [ -n "$_REPO_COMMON_DIR" ] && [ -x "$_REPO_LOCAL_HOOK" ] && [ -f "$_REPO_LOCAL_HOOK" ] \
-       && [ "$(readlink -f "$_REPO_LOCAL_HOOK")" != "$(readlink -f "${BASH_SOURCE[0]}")" ]; then
+       && ! [ "$_REPO_LOCAL_HOOK" -ef "${BASH_SOURCE[0]}" ]; then
         _REPO_HOOK_RC=0
         printf '%s\n' "${STDIN_LINES[@]}" |
             BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \

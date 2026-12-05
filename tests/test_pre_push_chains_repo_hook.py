@@ -34,7 +34,7 @@ def _repo(tmp_path: Path, local_hook: str | None) -> tuple[Path, str]:
     (repo / "f").write_text("x\n")
     _git(repo, "add", "f")
     # Global hooksPath of the real machine would reject the fixture commit.
-    _git(repo, "commit", "--no-verify", "-qm", "init")
+    _git(repo, "-c", "commit.gpgSign=false", "commit", "--no-verify", "-qm", "init")
     head = _git(repo, "rev-parse", "HEAD")
     if local_hook is not None:
         path = repo / ".git" / "hooks" / "pre-push"
@@ -168,3 +168,33 @@ def test_local_hook_runs_before_branch_claim_and_disarm(
     if local_rc == "0":
         expected += ["worktree-push-guard", "disarm_auto_merge.py"]
     assert log.read_text().splitlines() == expected
+
+
+def test_local_hook_runs_without_readlink_f(tmp_path: Path) -> None:
+    repo, head = _repo(tmp_path, RECORDER)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    readlink = bin_dir / "readlink"
+    readlink.write_text("#!/bin/sh\nexit 1\n")
+    readlink.chmod(0o755)
+    proc = _run(
+        repo,
+        head,
+        env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "LOCAL_HOOK_RC": "23"},
+    )
+    assert proc.returncode == 23, proc.stderr
+    assert head in (repo / ".git" / "recorded-stdin").read_text()
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_local_hook_alias_of_global_hook_does_not_recurse(
+    tmp_path: Path, link: str
+) -> None:
+    repo, head = _repo(tmp_path, None)
+    local = repo / ".git" / "hooks" / "pre-push"
+    if link == "symlink":
+        local.symlink_to(HOOK)
+    else:
+        local.hardlink_to(HOOK)
+    proc = _run(repo, head)
+    assert proc.returncode == 0, proc.stderr
