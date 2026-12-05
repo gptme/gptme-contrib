@@ -1932,9 +1932,9 @@ def reserve_lesson_budget(
 
 
 def claim_inflight_lessons(
-    session_id, matches, event_type="", *, release=False, claimed=None
+    session_id, matches, event_type="", *, release=False, claimed=None, owner=""
 ):
-    """Claim lessons; ``claimed`` retains ownership if acquisition is interrupted."""
+    """Claim lessons; cleanup may release only the same acquisition's ``owner``."""
     stamp, kept = time.time(), [] if claimed is None else claimed
 
     def _update(state: dict) -> None:
@@ -1946,10 +1946,14 @@ def claim_inflight_lessons(
         }
         taken = set(state.get("injected", [])) | set(live)
         taken |= set(state.get("pointed", [])) if event_type == "PreToolUse" else set()
+        owners = state.setdefault("inflight_owners", {})
         kept.extend(m for m in matches if release or m["path"] not in taken)
-        # 0.0 = expired
-        live.update({m["path"]: 0.0 if release else stamp for m in kept})
+        for m in kept:
+            if not release or (owner and owners.get(m["path"]) == owner):
+                live[m["path"]] = 0.0 if release else stamp
+                owners[m["path"]] = owner
         state["inflight"] = live
+        state["inflight_owners"] = {p: owners.get(p, "") for p in live}
 
     update_session_state(session_id, _update)
     return kept
@@ -2644,18 +2648,17 @@ def _match_and_emit(
         if not matches:
             emit_empty(event_type, session_id, "byte_budget")
             return
-    candidates, matches = matches, []
+    candidates, matches, owner = matches, [], uuid.uuid4().hex
     try:
-        claim_inflight_lessons(session_id, candidates, event_type, claimed=matches)
+        claim_inflight_lessons(
+            session_id, candidates, event_type, claimed=matches, owner=owner
+        )
         # Phase 1a efficacy events.
         _log_lesson_events(session_id, event_type, matches, already_injected)
-
         context = format_lessons(matches, already_injected, event_type=event_type)
-
         if not context:
             emit_empty(event_type, session_id, "all_suppressed")
             return
-
         # --- Log trajectory data ---
         tool_sequence = extract_tool_sequence(transcript_path)
         current_tool = ""
@@ -2669,9 +2672,7 @@ def _match_and_emit(
             matches,
             already_injected,
         )
-
-        # Emit result: both arms capture only post-dedup/dropout/cap items.
-        # Retain latest user intent before output; tool literals are not intent.
+        # Emit post-dedup/dropout/cap items; retain user intent, not tool literals.
         precision_items = None
         intent = ""
         if os.environ.get("BOB_LESSON_PRECISION_DIR"):
@@ -2708,8 +2709,7 @@ def _match_and_emit(
             intent=intent,
         )
 
-        # Commit only emitted lessons after output succeeds; pre-emission timeouts stay retryable.
-        # Track skill pointers separately so a later prompt can still inject the body.
+        # Commit after output; keep failures retryable and pointers separate for later body injection.
         def _commit(state: dict) -> None:
             pointed = {m["path"] for m in matches if _renders_as_pointer(m, event_type)}
             existing = set(state.get("injected", []))
@@ -2723,7 +2723,7 @@ def _match_and_emit(
         update_session_state(session_id, _commit)
     finally:  # an unemitted claim must not block a retry
         _disarm_hook_budget()  # SIGALRM refires during timeout unwinding.
-        claim_inflight_lessons(session_id, matches, release=True)
+        claim_inflight_lessons(session_id, matches, release=True, owner=owner)
 
 
 def self_check() -> int:

@@ -119,10 +119,31 @@ def test_alarm_timeout_releases_only_owned_claims(
     assert hook.claim_inflight_lessons("s", [LESSON, other]) == [LESSON]
 
 
-def test_release_makes_a_claimed_lesson_eligible_again(hook):
-    assert hook.claim_inflight_lessons("s", [LESSON]) == [LESSON]
+@pytest.mark.parametrize("budget", [0, 8])
+def test_expired_owner_cannot_release_a_successor_claim(hook, monkeypatch, budget):
+    monkeypatch.setattr(hook, "HOOK_BUDGET_SECONDS", budget)
+    now = [100.0]
+    monkeypatch.setattr(hook.time, "time", lambda: now[0])
+    first = hook.claim_inflight_lessons("s", [dict(LESSON)], owner="first")
+    now[0] = 117.0
+    successor = hook.claim_inflight_lessons("s", [dict(LESSON)], owner="successor")
+    assert first and successor
+    hook.claim_inflight_lessons("s", first, release=True, owner="first")
+    assert hook.claim_inflight_lessons("s", [dict(LESSON)], owner="third") == []
+    hook.claim_inflight_lessons("s", successor, release=True, owner="successor")
+    assert hook.claim_inflight_lessons("s", [dict(LESSON)], owner="third")
+
+
+def test_release_without_owner_cannot_clear_a_live_claim(hook):
+    hook.claim_inflight_lessons("s", [LESSON], owner="first")
     hook.claim_inflight_lessons("s", [LESSON], release=True)
-    assert hook.claim_inflight_lessons("s", [LESSON]) == [LESSON]
+    assert hook.claim_inflight_lessons("s", [LESSON], owner="second") == []
+
+
+def test_release_makes_a_claimed_lesson_eligible_again(hook):
+    assert hook.claim_inflight_lessons("s", [LESSON], owner="first") == [LESSON]
+    hook.claim_inflight_lessons("s", [LESSON], release=True, owner="first")
+    assert hook.claim_inflight_lessons("s", [LESSON], owner="second") == [LESSON]
 
 
 def test_pretool_claim_respects_skill_pointers(hook):
