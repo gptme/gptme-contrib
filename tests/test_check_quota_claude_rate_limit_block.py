@@ -63,3 +63,30 @@ def test_scoped_and_legacy_blocks_both_block_claude(quota_mod, tmp_path, name):
     rows = quota_mod.check_claude_code_quota(fast=True)
     assert rows and all(not row.available for row in rows)
     assert all(row.source == "block-file" for row in rows)
+
+
+@pytest.mark.parametrize("scoped_hours,legacy_hours", [(3, 120), (120, 3)])
+def test_overlapping_blocks_report_latest_expiry(
+    quota_mod, tmp_path, monkeypatch, scoped_hours, legacy_hours
+):
+    now = datetime(2026, 12, 5, 10, tzinfo=timezone.utc)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(quota_mod, "datetime", FrozenDatetime)
+    quota_dir = tmp_path / "state" / "backend-quota"
+    for name, hours in [
+        ("claude-code-bob-rate-limited-until.txt", scoped_hours),
+        ("claude-code-rate-limited-until.txt", legacy_hours),
+    ]:
+        (quota_dir / name).write_text((now + timedelta(hours=hours)).isoformat())
+
+    rows = quota_mod.check_claude_code_quota(fast=True)
+
+    assert {row.model for row in rows} == {"opus", "sonnet"}
+    assert all(not row.available and row.source == "block-file" for row in rows)
+    assert all(row.resets_in_seconds == 120 * 3600 for row in rows)
+    assert all("resets in 120h 0m" in row.reason for row in rows)

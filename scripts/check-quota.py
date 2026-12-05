@@ -1140,13 +1140,18 @@ def check_claude_code_quota(*, fast: bool = False) -> list[BackendQuota]:
     """
     # Check for subscription-level rate limit block file first.
     # When the seven_day limit is hit, ALL models are blocked.
-    rate_limit_until = None
-    for rate_limit_block_file in _claude_rate_limit_block_files(
-        REPO_ROOT / "state" / "backend-quota"
-    ):
-        rate_limit_until = _load_active_block_until(rate_limit_block_file)
-        if rate_limit_until is not None:
-            break
+    rate_limit_until = max(
+        filter(
+            None,
+            [
+                _load_active_block_until(path)
+                for path in _claude_rate_limit_block_files(
+                    REPO_ROOT / "state" / "backend-quota"
+                )
+            ],
+        ),
+        default=None,
+    )
     if rate_limit_until is not None:
         now = datetime.now(timezone.utc)
         resets_in = int((rate_limit_until - now).total_seconds())
