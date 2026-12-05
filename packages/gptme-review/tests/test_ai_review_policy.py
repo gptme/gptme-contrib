@@ -53,6 +53,27 @@ def test_resolution_requires_reply() -> None:
     assert blocking_shortfall([_row(isResolved=True, replied=True)]) == []
 
 
+def test_retired_on_unchanged_lines_names_the_missing_disposition() -> None:
+    """ErikBjare/bob#1810: omission by a later pass is not a disposition."""
+    assert blocking_shortfall([_row(isResolved=True, retired_unchanged=True)]) == [
+        {
+            "fp": "deadbeef1234",
+            "severity": "P1",
+            "reason": (
+                "P1 finding retired by the reviewer on unchanged lines (not "
+                "disposed: reply with the fix or the counter-evidence)"
+            ),
+        }
+    ]
+    assert (
+        blocking_shortfall(
+            [_row(isResolved=True, retired_unchanged=True, replied=True)]
+        )
+        == []
+    )
+    assert blocking_shortfall([_row(severity="P2", retired_unchanged=True)]) == []
+
+
 def test_explicit_disposition_or_supersession_clears() -> None:
     assert blocking_shortfall([_row(disposition={"reason": "rejected"})]) == []
     assert blocking_shortfall([_row(superseded=True)]) == []

@@ -861,6 +861,7 @@ def _fetch_greptile_review_data(
                 }}
                 nodes {{
                   isResolved
+                  isOutdated
                   comments(first:1) {{
                     totalCount
                     nodes {{
@@ -1201,9 +1202,9 @@ _AI_REVIEW_SEVERITY_RE = re.compile(r"\*\*(P[0-9])\*\*")
 
 #: Fingerprint embedded in an AI finding thread's root body by the reviewer as
 #: ``<!-- bob-ai-review-fp {...} -->``. The disposition gate uses it to tell
-#: the reviewer's own evidence-based auto-resolution (a finding that stopped
-#: reproducing after a fix, retired without a human reply) apart from a
-#: *casual* resolution with no reply at all — only the former is a disposition.
+#: the reviewer's own auto-resolution (a finding a later pass omitted, retired
+#: without a reply) apart from a *casual* resolution. Retirement counts as a
+#: disposition only when the thread is also outdated (ErikBjare/bob#1810).
 _AI_REVIEW_FP_RE = re.compile(
     r"<!-- bob-ai-review-fp \{.*?\"fp\":\s*\"([0-9a-f]+)\"", re.DOTALL
 )
@@ -1311,9 +1312,10 @@ def _ai_review_disposition_shortfall(
     - **every finding addressed and disposed** — a resolved P0/P1 thread with
       no reply is not a disposition (observed on gptme-contrib#1389: threads
       resolved with no reply at all), UNLESS the reviewer itself retired it
-      because a fix made it stop reproducing (fingerprint in the marker's
-      ``auto_resolved`` ledger — that is evidence-based, the code change is
-      the answer, no reply is owed);
+      (fingerprint in the marker's ``auto_resolved`` ledger) AND GitHub reports
+      the thread outdated, i.e. the flagged lines changed after it was posted.
+      Retirement alone only means a later pass omitted the finding, which is
+      not evidence of a fix (ErikBjare/bob#1810, gptme/gptme-cloud#1430);
     - **surviving P2s do not block** — they regenerate on unchanged code, so
       gating on them is the treadmill failure mode on file;
     - **an unreadable severity is not a P2** — a thread carrying our finding
@@ -1424,18 +1426,36 @@ def _ai_review_disposition_shortfall(
             continue
         total = comments.get("totalCount")
         replied = isinstance(total, int) and total >= 2
+        # A later pass omitting a finding is not evidence it was fixed: five
+        # passes on unchanged code scored 4,5,4,5,4. The reviewer's retirement
+        # (`auto_resolved`) only supersedes a P0/P1 when GitHub also reports the
+        # flagged lines changed after the finding was posted (`isOutdated`).
+        # gptme/gptme-cloud#1430 merged over a real P1 that one pass simply
+        # did not repeat, on a thread that was still not outdated
+        # (ErikBjare/bob#1810). Anything else needs a reply that disposes it.
+        # `is True`, not truthiness: an absent or malformed flag must not
+        # retire a blocking finding.
+        superseded = bool(
+            fp and fp in auto_resolved and thread.get("isOutdated") is True
+        )
         policy_rows.append(
             {
                 "fp": fp or "",
                 "severity": severity,
                 "isResolved": bool(thread.get("isResolved")),
                 "replied": replied,
-                "superseded": bool(fp and fp in auto_resolved),
+                "superseded": superseded,
+                "retired_unchanged": bool(
+                    fp and fp in auto_resolved and not superseded
+                ),
                 "disposition": None,
             }
         )
         if fp and fp in auto_resolved:
-            continue  # reviewer-retired because the fix stopped it reproducing
+            # Never counted as a disposition for the recall guard below: a
+            # retired thread is the reviewer's bookkeeping, not this head's
+            # P0/P1. Whether it still blocks was decided by `superseded` above.
+            continue
         # Counted only here — after the thread proved disposed — and only for a
         # severity we could actually read. Two exclusions, both fail-closed:
         #   * `auto_resolved` is the reviewer's own record that this finding
