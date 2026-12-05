@@ -4,6 +4,7 @@ Verifies that SqliteIndexCache saves, loads, detects staleness,
 and falls through to rebuild when files change.
 """
 
+import os
 from pathlib import Path
 
 import pytest
@@ -238,3 +239,66 @@ def test_sqlite_cache_stays_fresh_through_unresolved_directory(
     (repo / "sub" / "c.py").write_text("def h(): pass\n")
     assert not cache.is_fresh()
     cache.close()
+
+
+def _write_undecodable_name(directory: Path, body: str) -> Path:
+    """Create ``bad\\xff.py``, a name that is not valid UTF-8."""
+    raw = os.fsencode(directory) + b"/bad\xff.py"
+    try:
+        with open(raw, "w") as f:
+            f.write(body)
+    except OSError:
+        pytest.skip("filesystem rejects non-UTF-8 file names")
+    return Path(os.fsdecode(raw))
+
+
+def test_sqlite_roundtrips_non_utf8_filename(sample_dir):
+    """A file name that is not valid UTF-8 must not crash save() or lose symbols."""
+    bad = _write_undecodable_name(
+        Path(sample_dir), "from utils import add\n\ndef from_bad_name():\n    pass\n"
+    )
+    cache = SqliteIndexCache(sample_dir)
+    index = build_index(Path(sample_dir))
+    assert index.has("from_bad_name")
+
+    cache.save(index)  # used to raise UnicodeEncodeError on the surrogate
+
+    assert cache.is_fresh()
+    loaded = cache.load()
+    assert loaded is not None
+    entries = loaded.lookup("from_bad_name")
+    assert [e.file for e in entries] == [str(bad)]
+    assert any(imp.file == str(bad) for imp in loaded.imports[str(bad)])
+    cache.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths cannot contain raw bytes")
+def test_sqlite_cache_roundtrips_non_utf8_directory(tmp_path, monkeypatch):
+    import gptme_codegraph.core as core
+
+    monkeypatch.setattr(core, "_CODEGRAPH_STATE_DIR", tmp_path / "cache")
+    directory = tmp_path / os.fsdecode(b"repo\xff")
+    directory.mkdir()
+    source = directory / "source.py"
+    source.write_text("def example(): pass\n")
+    cache = SqliteIndexCache(str(directory))
+    cache.save(build_index(directory))
+    cache.close()
+
+    reopened = SqliteIndexCache(str(directory))
+    assert reopened.is_fresh()
+    loaded = reopened.load()
+    assert loaded is not None
+    assert loaded.lookup("example")[0].file == str(source)
+    source.write_text("def changed(): pass\n")
+    assert not reopened.is_fresh()
+    reopened.close()
+
+
+def test_sqlite_db_text_escape_is_reversible():
+    from gptme_codegraph.core import _db_text, _from_db_text
+
+    for value in ("plain.py", "bad\udcff.py", "\x00fsbytes:looks-escaped", ""):
+        stored = _db_text(value)
+        stored.encode("utf-8")  # always storable in SQLite TEXT
+        assert _from_db_text(stored) == value

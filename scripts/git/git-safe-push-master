@@ -650,14 +650,20 @@ Git-Session-Ids: $session_ids"
 
 # Off-tree rebase: cherry-pick each local non-merge commit (topological order) onto
 # the previous result with merge-tree, keeping its message, trailers and author.
-# Like `git rebase`, a pick that *becomes* empty (its change is already upstream) is
+# Like `git rebase`, a local commit already upstream as a patch-equivalent copy is
+# skipped, and a pick that *becomes* empty (its change is already upstream) is
 # dropped, while a commit that was empty to begin with is kept. Returns 1 (use the
-# squash) on a conflict, an unusable identity, when nothing is left, or when the
-# result's tree differs from the merged tree: auto-sync merge commits can carry
+# squash) on a conflict, an unusable identity, or when the result's tree differs
+# from the merged tree: auto-sync merge commits can carry
 # content no single commit has, and that must not be attributed to one of them.
 replay_local_commits() {
     local head="$REMOTE_SHA" commit tree meta name email date msg
-    for commit in $(git rev-list --topo-order --reverse --no-merges "$REMOTE_SHA".."$LOCAL_SHA"); do
+    # --cherry-pick --right-only omits a local commit whose patch-id matches a commit
+    # only the remote has (like `git rebase`): an earlier push that succeeded but did
+    # not update the local ref left replayed copies upstream, and the per-pick empty
+    # check below cannot see a change that was also reverted there. The final tree
+    # check still guards against dropping a commit whose effect is not upstream.
+    for commit in $(git rev-list --topo-order --reverse --no-merges --cherry-pick --right-only "$REMOTE_SHA"..."$LOCAL_SHA"); do
         tree=$(git merge-tree --write-tree --merge-base="$commit^" "$head" "$commit" 2>/dev/null) || return 1
         if [ "$tree" = "$(git rev-parse "$head^{tree}")" ] &&
             [ "$(git rev-parse "$commit^{tree}")" != "$(git rev-parse "$commit^^{tree}")" ]; then
@@ -675,7 +681,8 @@ replay_local_commits() {
                 git commit-tree -p "$head" -m "$msg" "$tree" 2>/dev/null </dev/null
         ) || return 1
     done
-    [ "$head" != "$REMOTE_SHA" ] || return 1
+    # An empty replay is success when upstream already has the merged tree.
+    # Keep REMOTE_SHA rather than manufacturing an empty squash publication.
     [ "$(git rev-parse "$head^{tree}")" = "$MERGE_TREE" ] || return 1
     SQUASH_COMMIT="$head"
 }

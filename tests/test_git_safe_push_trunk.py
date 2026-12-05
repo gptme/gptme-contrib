@@ -677,6 +677,54 @@ def test_pick_already_upstream_is_dropped(remote_and_clone):
     assert _published(clone, upstream) == ["feat: b"]
 
 
+@pytest.mark.parametrize("add_new_commit", [False, True])
+def test_replayed_copies_already_upstream_are_not_published_twice(
+    remote_and_clone, add_new_commit
+):
+    """An earlier push published replayed copies of a change and its revert but did
+    not update the local ref. The pick-becomes-empty check cannot see the change
+    (the revert undid it upstream), so only a patch-id match keeps the pair from
+    being published a second time."""
+    clone = remote_and_clone("main")
+    _commit(clone, "f.txt", "base\n", "chore: base")
+    _git("push", "-q", "origin", "main", cwd=clone, check=True)
+
+    for name, content, msg in (
+        ("f.txt", "changed\n", "feat: change"),
+        ("f.txt", "base\n", "revert: change"),
+    ):
+        _commit(clone, name, content, msg)
+    # The remote already holds copies of those two commits (new SHAs, same patches).
+    other = clone.parent / "other-replayed"
+    _git(
+        "clone",
+        str(clone.parent / "remote-main.git"),
+        str(other),
+        cwd=clone.parent,
+        check=True,
+    )
+    for cfg in (("user.email", "t@t.com"), ("user.name", "T")):
+        _git("config", *cfg, cwd=other, check=True)
+    _git("config", "core.hooksPath", "/dev/null", cwd=other, check=True)
+    _commit(other, "f.txt", "changed\n", "feat: change")
+    _commit(other, "f.txt", "base\n", "revert: change")
+    _git("push", "-q", "origin", "main", cwd=other, check=True)
+    if add_new_commit:
+        _commit(clone, "newc.txt", "new\n", "feat: newc")
+    upstream = _bare_head(clone, "main")
+
+    res = _run(SAFE_PUSH, clone)
+    assert res.returncode == 0, res.stderr
+    assert _published(clone, upstream) == (["feat: newc"] if add_new_commit else [])
+    bare = clone.parent / "remote-main.git"
+    assert _git("show", "main:f.txt", cwd=bare).stdout == "base\n"
+    if add_new_commit:
+        assert _git("show", "main:newc.txt", cwd=bare).stdout == "new\n"
+    else:
+        assert _git("rev-parse", "HEAD", cwd=clone).stdout.strip() == upstream
+    assert f"Rebased {int(add_new_commit)} commit(s)" in res.stdout
+
+
 def test_intentionally_empty_commit_is_kept(remote_and_clone):
     clone = remote_and_clone("main")
     _git(

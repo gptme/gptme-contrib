@@ -88,8 +88,7 @@ def test_latest_checks_keeps_a_queued_rerun_with_unset_start_time() -> None:
     kept = latest_checks(
         [_check("test-workspace", "SUCCESS", "2026-12-01T22:37:25Z"), queued]
     )
-    assert queued in kept
-    assert any(c.get("status") != "COMPLETED" for c in kept)
+    assert kept == [queued]
 
 
 def test_latest_checks_treats_unix_epoch_start_as_unset() -> None:
@@ -176,11 +175,12 @@ def test_latest_checks_orders_by_run_id_when_lifecycles_overlap() -> None:
         assert [c["conclusion"] for c in kept] == ["SUCCESS"]
 
 
-def test_latest_checks_orders_overlap_without_run_ids() -> None:
+def test_latest_checks_fails_closed_on_overlap_without_run_ids() -> None:
     # Same overlapping lifecycles as the run-id test, but the rollup exposes no
-    # databaseId/detailsUrl. The old run was cancelled while still queued, which
-    # GitHub only does when a newer run supersedes it; its completedAt must not
-    # be compared against the new run's startedAt and keep CI red.
+    # databaseId/detailsUrl. The cancellation landed after the sibling started,
+    # which a superseded queued job and a hand-cancelled queued rerun both
+    # produce. Nothing in the rollup tells them apart, so the cancel is kept and
+    # the gate fails closed (branch protection evaluates it either way).
     cancelled_before_start = {
         "__typename": "CheckRun",
         "name": "Detect changes",
@@ -201,7 +201,7 @@ def test_latest_checks_orders_overlap_without_run_ids() -> None:
     }
     for order in ([cancelled_before_start, rerun], [rerun, cancelled_before_start]):
         kept = latest_checks(order)
-        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+        assert [c["conclusion"] for c in kept] == ["CANCELLED"]
 
 
 def test_latest_checks_never_mixes_start_and_completion_instants() -> None:
@@ -401,10 +401,11 @@ def test_latest_checks_newer_skipped_keeps_an_intervening_success() -> None:
 
 def test_latest_checks_is_order_independent_with_a_superseded_cancel() -> None:
     # A cancellation instant and a start instant are different keys, so a
-    # pairwise comparator can cycle: superseded-cancel A (cancelled 12:00),
+    # pairwise comparator can cycle: superseded-cancel A (cancelled 05:00),
     # FAILURE B (started 12-01, completed 18:00) and SUCCESS C (started 06:00)
     # made every input order pick a different run. The context is decided per
-    # set: A was superseded (cancelled before B completed), and C started last.
+    # set: A was cancelled before C started, so C superseded it, and C started
+    # after B.
     from itertools import permutations
 
     cancelled = {
@@ -414,7 +415,7 @@ def test_latest_checks_is_order_independent_with_a_superseded_cancel() -> None:
         "status": "COMPLETED",
         "conclusion": "CANCELLED",
         "startedAt": "0001-01-01T00:00:00Z",
-        "completedAt": "2026-12-02T12:00:00Z",
+        "completedAt": "2026-12-02T05:00:00Z",
     }
     failure = _check("test", "FAILURE", "2026-12-01T00:00:00Z")
     failure["completedAt"] = "2026-12-02T18:00:00Z"
@@ -422,4 +423,97 @@ def test_latest_checks_is_order_independent_with_a_superseded_cancel() -> None:
     success["completedAt"] = "2026-12-02T06:30:00Z"
     for order in permutations([cancelled, failure, success]):
         kept = latest_checks(list(order))
+        assert [c["conclusion"] for c in kept] == ["SUCCESS"]
+
+
+def _cancelled_unstarted(completed_at: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "__typename": "CheckRun",
+        "name": "test-workspace",
+        "workflowName": "Tests",
+        "status": "COMPLETED",
+        "conclusion": "CANCELLED",
+        "startedAt": "0001-01-01T00:00:00Z",
+        "completedAt": completed_at,
+        **extra,
+    }
+
+
+def test_latest_checks_keeps_a_cancel_landing_while_the_success_ran() -> None:
+    # SUCCESS ran 10:00-10:10; a queued rerun was cancelled at 10:05, after the
+    # success had started. Without ids that cannot be told from a hand cancel,
+    # so it is kept (in either order) instead of being laundered by the SUCCESS.
+    success = {
+        **_check("test-workspace", "SUCCESS", "2026-12-02T10:00:00Z"),
+        "completedAt": "2026-12-02T10:10:00Z",
+    }
+    cancelled = _cancelled_unstarted("2026-12-02T10:05:00Z")
+    for order in ([success, cancelled], [cancelled, success]):
+        kept = latest_checks(order)
+        assert [c["conclusion"] for c in kept] == ["CANCELLED"]
+
+
+def test_latest_checks_run_ids_decide_a_cancel_landing_mid_run() -> None:
+    # Same timestamps as above, but with ids the creation order is known: a
+    # higher-id cancel is the newest run and is kept; a lower-id one was the
+    # superseded run and is dropped.
+    success = {
+        **_check("test-workspace", "SUCCESS", "2026-12-02T10:00:00Z"),
+        "completedAt": "2026-12-02T10:10:00Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/1/job/100",
+    }
+    newer_cancel = _cancelled_unstarted(
+        "2026-12-02T10:05:00Z",
+        detailsUrl="https://github.com/o/r/actions/runs/2/job/200",
+    )
+    older_cancel = _cancelled_unstarted(
+        "2026-12-02T10:05:00Z",
+        detailsUrl="https://github.com/o/r/actions/runs/0/job/50",
+    )
+    for order in ([success, newer_cancel], [newer_cancel, success]):
+        assert [c["conclusion"] for c in latest_checks(order)] == ["CANCELLED"]
+    for order in ([success, older_cancel], [older_cancel, success]):
+        assert [c["conclusion"] for c in latest_checks(order)] == ["SUCCESS"]
+
+
+def test_latest_checks_run_id_keeps_a_hand_cancel_that_finished_early() -> None:
+    # The cancel is the newest run but its instant precedes the older success's
+    # completion; the old completion comparison dropped it.
+    success = {
+        **_check("test-workspace", "SUCCESS", "2026-12-02T11:00:00Z"),
+        "completedAt": "2026-12-02T12:30:00Z",
+        "detailsUrl": "https://github.com/o/r/actions/runs/1/job/100",
+    }
+    cancelled = _cancelled_unstarted(
+        "2026-12-02T12:10:00Z",
+        detailsUrl="https://github.com/o/r/actions/runs/2/job/200",
+    )
+    for order in ([success, cancelled], [cancelled, success]):
+        assert [c["conclusion"] for c in latest_checks(order)] == ["CANCELLED"]
+
+
+def test_latest_checks_newer_skipped_does_not_launder_a_newer_cancel() -> None:
+    # SUCCESS (id1), then CANCELLED (id2), then SKIPPED (id3): the skip carries
+    # no verdict, and the cancel is newer than the only real verdict, so the
+    # context fails closed rather than reporting the older SUCCESS.
+    from itertools import permutations
+
+    runs = [
+        _ids("test", "SUCCESS", "2026-12-02T10:00:00Z", "https://x/runs/1/job/1"),
+        _ids("test", "CANCELLED", "2026-12-02T10:05:00Z", "https://x/runs/2/job/2"),
+        _ids("test", "SKIPPED", "2026-12-02T10:10:00Z", "https://x/runs/3/job/3"),
+    ]
+    for order in permutations(runs):
+        kept = latest_checks(list(order))
+        assert [c["conclusion"] for c in kept] == ["CANCELLED"]
+
+
+def test_latest_checks_skip_still_replaces_a_cancel_older_than_the_verdict() -> None:
+    runs = [
+        _ids("test", "CANCELLED", "2026-12-02T10:00:00Z", "https://x/runs/1/job/1"),
+        _ids("test", "SUCCESS", "2026-12-02T10:05:00Z", "https://x/runs/2/job/2"),
+        _ids("test", "SKIPPED", "2026-12-02T10:10:00Z", "https://x/runs/3/job/3"),
+    ]
+    for order in (runs, runs[::-1]):
+        kept = latest_checks(order)
         assert [c["conclusion"] for c in kept] == ["SUCCESS"]
