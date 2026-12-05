@@ -860,10 +860,12 @@ def _fetch_greptile_review_data(
                   endCursor
                 }}
                 nodes {{
+                  id
                   isResolved
                   isOutdated
-                  comments(first:1) {{
+                  comments(first:100) {{
                     totalCount
+                    pageInfo {{ hasNextPage endCursor }}
                     nodes {{
                       author {{ login }}
                       createdAt
@@ -920,6 +922,11 @@ def _fetch_greptile_review_data(
             or type(page_info.get("hasNextPage")) is not bool
         ):
             return None
+        for thread in nodes:
+            if not _load_review_module(
+                "thread_comments"
+            ).fetch_remaining_thread_comments(thread, run_gh):
+                return None
         all_threads.extend(nodes)
         if not page_info["hasNextPage"]:
             break
@@ -1210,6 +1217,38 @@ _AI_REVIEW_FP_RE = re.compile(
 )
 
 
+_AI_REVIEW_DISPOSITION_FP_RE = re.compile(
+    r"<!-- bob-ai-review-disposition (.*?) -->", re.DOTALL
+)
+
+
+def _ai_review_thread_disposed_fp(thread: dict[str, Any], fp: str) -> bool:
+    """Whether any reply on a thread carries a disposition stamp for ``fp``.
+
+    ``ai-review-dispose.py`` stamps ``<!-- bob-ai-review-disposition {...} -->``
+    into the reply that deliberately settles a finding. A bare second comment
+    ("ack, looking") carries none, so it cannot stand in for a disposition on a
+    P1 the reviewer retired by omission (ErikBjare/bob#1810).
+    """
+    nodes = (thread.get("comments") or {}).get("nodes") or []
+    # The caller authenticates the root as our reviewer; only that identity
+    # may dispose it. An unrelated account can paste the same hidden marker.
+    reviewer = (nodes[0].get("author") or {}).get("login") if nodes else None
+    if not reviewer:
+        return False
+    for node in nodes[1:]:
+        if (node.get("author") or {}).get("login") != reviewer:
+            continue
+        for raw in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or "")):
+            try:
+                stamp = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(stamp, dict) and stamp.get("fp") == fp:
+                return True
+    return False
+
+
 def _ai_review_fp_from_body(body: str) -> str | None:
     """The finding fingerprint named in a thread body, if readable.
 
@@ -1444,6 +1483,11 @@ def _ai_review_disposition_shortfall(
             and thread.get("isOutdated") is True
             and thread.get("isResolved")
         )
+        if replied and fp and fp in auto_resolved and not superseded:
+            # Retired on unchanged lines: any second comment used to count as
+            # the disposition, so a bare "ack" cleared a P1 nobody answered.
+            # Only the stamped reply from `ai-review-dispose.py` does.
+            replied = _ai_review_thread_disposed_fp(thread, fp)
         policy_rows.append(
             {
                 "fp": fp or "",
