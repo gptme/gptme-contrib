@@ -26,13 +26,20 @@ SHARED = Path("/repo/shared")
 OTHER = Path("/repo/other")
 
 
-def detect(command: str, cwd: Path = SHARED, *, worktrees: bool = False):
+def detect(
+    command: str,
+    cwd: Path = SHARED,
+    *,
+    worktrees: bool = False,
+    broad_staging: bool = False,
+):
     return guard.detect(
         command,
         cwd,
         shared_checkout=lambda p: SHARED in (p, *p.parents),
         stash_stack_shared=lambda p: worktrees,
         autostash=lambda p, sub: False,
+        broad_staging=lambda p: broad_staging,
     )
 
 
@@ -183,6 +190,196 @@ def test_shared_checkout_allows_scoped_operations(command):
 def test_unmarked_repo_is_not_guarded():
     assert detect("git reset --hard", cwd=OTHER) is None
     assert detect("git add -A", cwd=OTHER) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git add -A", "git add .", "git add --all", "git add -u", "git commit -am wip"],
+)
+def test_broad_staging_is_denied_in_any_repo(command):
+    reason = detect(command, cwd=OTHER, broad_staging=True)
+    assert reason is not None and "stages everything" in reason
+    # Whole-tree rules other than staging stay scoped to shared checkouts.
+    assert detect("git reset --hard", cwd=OTHER, broad_staging=True) is None
+    assert detect("git add src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert detect("git commit -m x -- src/a.py", cwd=OTHER, broad_staging=True) is None
+
+
+def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():
+    reason = detect('cd "$X" && git add -A', cwd=OTHER, broad_staging=True)
+    assert reason is not None and "cannot tell" in reason
+    assert detect('cd "$X" && git add -A', cwd=OTHER) is None
+
+
+def test_broad_staging_predicate(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    assert guard.broad_staging_guarded(tmp_path) is False  # not a repo
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    # No commits yet: `git init && git add .` is the initial import.
+    assert guard.broad_staging_guarded(repo) is False
+    assert guard.detect("git add .", repo) is None
+    _git(
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+        cwd=repo,
+    )
+    assert guard.broad_staging_guarded(repo) is True
+    assert guard.broad_staging_guarded(repo / "not-yet-created") is True
+    assert guard.detect("git add -A", repo) is not None
+    _git("config", "safety.allowBroadStaging", "true", cwd=repo)
+    assert guard.broad_staging_guarded(repo) is False
+    assert guard.detect("git add -A", repo) is None
+
+
+def _repo_with_history(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    _git(
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+        cwd=repo,
+    )
+    return repo
+
+
+def test_orphan_branch_in_a_repo_with_history_is_guarded(tmp_path, monkeypatch):
+    # HEAD is unborn, but the repo has history: not an initial import.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    _git("checkout", "-q", "--orphan", "x", cwd=repo)
+    assert guard.broad_staging_guarded(repo) is True
+
+
+def test_corrupt_ref_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / ".git" / "refs" / "heads" / "main").write_text("")
+    assert guard.broad_staging_guarded(repo) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git init && git add -A",
+        "git init; git add -u",
+        "git init && git commit -a -m x",
+        "git init --help && git add -A",
+    ],
+)
+@pytest.mark.parametrize("shared", [False, True])
+def test_git_init_in_an_existing_repo_is_not_fresh(
+    tmp_path, monkeypatch, command, shared
+):
+    # Re-initializing an existing repo must not switch the rule off.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    if shared:
+        _git("config", "safety.sharedCheckout", "true", cwd=repo)
+    assert guard.detect(command, repo) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git rev-parse --git-dir || git init; git add -A",
+        "git status || git init; git commit -am x",
+        "if ! git rev-parse; then git init; fi; git add -A",
+        "git init --separate-git-dir=../.git && git add -A",
+        "git init && git add -A",
+    ],
+)
+def test_init_in_an_existing_subdir_of_a_repo_is_not_fresh(
+    tmp_path, monkeypatch, command
+):
+    # The init may never run, and then the add stages the outer repo.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    sub = repo / "sub"
+    sub.mkdir()
+    assert guard.detect(command, sub) is not None
+
+
+def test_git_init_of_a_new_dir_from_a_real_repo_is_fresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    new = tmp_path / "new"
+    assert (
+        guard.detect(f"mkdir {new} && cd {new} && git init && git add .", repo) is None
+    )
+    assert guard.detect(f"git init {new} && git -C {new} add -A", repo) is None
+    # A nested repo created by this same command, inside the outer one.
+    nested = repo / "nested"
+    assert (
+        guard.detect(f"mkdir {nested} && cd {nested} && git init && git add -A", repo)
+        is None
+    )
+
+
+def test_commit_dash_n_is_no_verify_not_dry_run():
+    assert detect("git commit -n -a -m x", cwd=OTHER, broad_staging=True) is not None
+
+
+def test_deny_message_does_not_advertise_the_opt_out():
+    reason = detect("git add -A", cwd=OTHER, broad_staging=True)
+    assert reason is not None and "allowBroadStaging" not in reason
+
+
+@pytest.mark.parametrize(
+    "command", ["git add -n .", "git add --dry-run -A", "git commit --dry-run -a"]
+)
+def test_dry_run_add_is_allowed(command):
+    assert detect(command, cwd=OTHER, broad_staging=True) is None
+
+
+def test_git_init_in_the_same_command_allows_the_initial_import():
+    new = OTHER / "new"
+    assert (
+        detect(
+            f"mkdir {new} && cd {new} && git init && git add .",
+            cwd=OTHER,
+            broad_staging=True,
+        )
+        is None
+    )
+    assert (
+        detect(
+            f"git init {new} && cd {new} && git add -A", cwd=OTHER, broad_staging=True
+        )
+        is None
+    )
+    # With `;` the add may run in the starting repo too (if the cd failed).
+    assert (
+        detect(f"cd {new}; git init; git add .", cwd=OTHER, broad_staging=True)
+        is not None
+    )
+    # A fresh repo elsewhere doesn't exempt this one.
+    assert (
+        detect(f"git init {new} && git add -A", cwd=OTHER, broad_staging=True)
+        is not None
+    )
 
 
 def test_git_dash_c_targets_the_named_repo():
