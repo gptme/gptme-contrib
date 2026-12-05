@@ -356,7 +356,9 @@ if [ -n "$_GUARD_SCRIPT" ]; then
             fi
         done
         if [ "$_other" = true ]; then
-            _other_remotes="$_other_remotes $_oid"
+            # Append in place: `x="$x $oid"` copies the whole string per ref,
+            # which is quadratic and took ~28s on a 24k-ref checkout.
+            _other_remotes+=" $_oid"
         fi
     done < <(git for-each-ref --format='%(refname) %(objectname) %(symref)' refs/ 2>/dev/null)
 
