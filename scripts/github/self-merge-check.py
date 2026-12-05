@@ -860,18 +860,15 @@ def _fetch_greptile_review_data(
                   endCursor
                 }}
                 nodes {{
+                  id
                   isResolved
                   isOutdated
-                  comments(first:1) {{
+                  comments(first:100) {{
                     totalCount
+                    pageInfo {{ hasNextPage endCursor }}
                     nodes {{
                       author {{ login }}
                       createdAt
-                      body
-                    }}
-                  }}
-                  lastReply: comments(last:1) {{
-                    nodes {{
                       body
                     }}
                   }}
@@ -925,6 +922,11 @@ def _fetch_greptile_review_data(
             or type(page_info.get("hasNextPage")) is not bool
         ):
             return None
+        for thread in nodes:
+            if not _load_review_module(
+                "thread_comments"
+            ).fetch_remaining_thread_comments(thread, run_gh):
+                return None
         all_threads.extend(nodes)
         if not page_info["hasNextPage"]:
             break
@@ -1221,16 +1223,18 @@ _AI_REVIEW_DISPOSITION_FP_RE = re.compile(
 
 
 def _ai_review_thread_disposed_fp(thread: dict[str, Any], fp: str) -> bool:
-    """Whether the newest reply on a thread carries a disposition stamp for ``fp``.
+    """Whether any reply on a thread carries a disposition stamp for ``fp``.
 
     ``ai-review-dispose.py`` stamps ``<!-- bob-ai-review-disposition {...} -->``
     into the reply that deliberately settles a finding. A bare second comment
     ("ack, looking") carries none, so it cannot stand in for a disposition on a
     P1 the reviewer retired by omission (ErikBjare/bob#1810).
     """
-    nodes = (thread.get("lastReply") or {}).get("nodes") or []
-    body = str(nodes[-1].get("body") or "") if nodes else ""
-    return fp in _AI_REVIEW_DISPOSITION_FP_RE.findall(body)
+    nodes = (thread.get("comments") or {}).get("nodes") or []
+    return any(
+        fp in _AI_REVIEW_DISPOSITION_FP_RE.findall(str(node.get("body") or ""))
+        for node in nodes[1:]
+    )
 
 
 def _ai_review_fp_from_body(body: str) -> str | None:

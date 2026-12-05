@@ -1353,16 +1353,20 @@ def test_retired_p1_on_unchanged_lines_clears_on_a_disposing_reply(
     fp = "cf0fa961d63c"
     thread = _retired_p1_thread(fp, isOutdated=False)
     thread["comments"]["totalCount"] = 2
-    thread["lastReply"] = {
-        "nodes": [
-            {
-                "body": "Fixed in abc1234.\n"
-                f'<!-- bob-ai-review-disposition {{"fp": "{fp}", '
-                '"reason": "fixed"}} -->'
-            }
-        ]
-    }
+    thread["comments"]["nodes"].append(
+        {
+            "body": "Fixed in abc1234.\n"
+            f'<!-- bob-ai-review-disposition {{"fp": "{fp}", '
+            '"reason": "fixed"}} -->'
+        }
+    )
     marker = _marker(score=5, findings=[], auto_resolved=[fp])
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True
+    # A subsequent acknowledgment must not undo the idempotent disposition.
+    thread["comments"]["nodes"].append({"body": "thanks, agreed"})
+    thread["comments"]["totalCount"] = 3
+    thread["lastReply"] = {"nodes": [{"body": "thanks, agreed"}]}
     status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
     assert status["accepted"] is True
 
@@ -1383,7 +1387,7 @@ def test_retired_p1_with_a_bare_second_comment_still_blocks(
         thread = _retired_p1_thread(fp, isOutdated=False)
         thread["comments"]["totalCount"] = 2
         if last is not None:
-            thread["lastReply"] = last
+            thread["comments"]["nodes"].extend(last["nodes"])
         status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
         assert status["accepted"] is False, last
         assert "not disposed" in (status["detail"] or "")
