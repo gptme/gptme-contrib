@@ -1,6 +1,7 @@
 """The unused-function report exposes candidates; it never authorizes deletion."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -88,7 +89,16 @@ def test_cli_json(tmp_path: Path) -> None:
     assert [c["name"] for c in json.loads(result.output)["candidates"]] == ["orphan"]
 
 
-def test_cli_non_git_directory_is_a_clean_error(tmp_path: Path) -> None:
+def test_cli_non_git_directory_is_a_clean_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in os.environ:
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    # Stop discovery above the test directory even when TMPDIR is in a checkout.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("LANGUAGE", "C")
     result = CliRunner().invoke(main, ["deadcode", "--repo", str(tmp_path)])
     assert result.exit_code == 1
     assert isinstance(result.exception, SystemExit), result.exception
