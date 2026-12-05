@@ -703,6 +703,42 @@ printf '%s\n' "${STDIN_LINES[@]}" | "$SCRIPT_DIR/validate-worktree-tracking.sh" 
 # --- Git LFS support (don't fail hook if LFS has issues) ---
 command -v git-lfs >/dev/null 2>&1 && printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null || true
 
+# --- Chain the repository's own .git/hooks/pre-push ---
+# A global core.hooksPath replaces <git-dir>/hooks wholesale, so a repo-local
+# pre-push (e.g. the brain's scripts/git/pre-push-guard, which holds the
+# gate-authority push guard) never runs unless this hook calls it. Hooks inside
+# <git-common-dir>/hooks are never part of a clone, so running it carries the
+# same trust as any local hook. Run it before branch claims and auto-merge
+# changes: a local rejection must leave those untouched.
+#
+# The local guard may itself chain the global hook; BOB_SKIP_GLOBAL_PREPUSH=1
+# stops that direction, and BOB_SKIP_REPO_PREPUSH=1 (set for the child) stops a
+# global hook it calls from chaining back. Its slow scoped-test phase stays off
+# by default (the status quo, since the chain never ran); set
+# BOB_SKIP_PREPUSH_TESTS=0 to opt in.
+# Existing local hooks (including LFS/framework shims) are now authoritative:
+# failures block the push, even if a duplicate global check is fail-open.
+# Remove stale local hooks or opt out with BOB_SKIP_REPO_PREPUSH=1.
+if [ -z "${BOB_SKIP_REPO_PREPUSH:-}" ]; then
+    _REPO_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    _REPO_LOCAL_HOOK="$_REPO_COMMON_DIR/hooks/pre-push"
+    if [ -n "$_REPO_COMMON_DIR" ] && [ -x "$_REPO_LOCAL_HOOK" ] && [ -f "$_REPO_LOCAL_HOOK" ] \
+       && ! [ "$_REPO_LOCAL_HOOK" -ef "${BASH_SOURCE[0]}" ]; then
+        _REPO_HOOK_RC=0
+        # Process substitution preserves the hook's own exit status even if
+        # it accepts without consuming stdin (the writer may get SIGPIPE).
+        BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \
+            "$_REPO_LOCAL_HOOK" "$@" < <(
+                if [ "${#STDIN_LINES[@]}" -gt 0 ]; then
+                    printf '%s\n' "${STDIN_LINES[@]}"
+                fi
+            ) || _REPO_HOOK_RC=$?
+        if [ "$_REPO_HOOK_RC" -ne 0 ]; then
+            exit "$_REPO_HOOK_RC"
+        fi
+    fi
+fi
+
 # --- Worktree branch-binding guard (fail-open) ---
 # Auto-claims pushed branches as pr-branch:org/repo#branch coordination keys
 # and warns when a live sibling session holds the claim. No-op without a
