@@ -1435,8 +1435,14 @@ def _ai_review_disposition_shortfall(
         # (ErikBjare/bob#1810). Anything else needs a reply that disposes it.
         # `is True`, not truthiness: an absent or malformed flag must not
         # retire a blocking finding.
+        # The thread must also still be resolved: a human can reopen it after
+        # the retirement, and the writer's own rule requires it too
+        # (`writer.py`: `current_fps` omission AND `isResolved` AND outdated).
         superseded = bool(
-            fp and fp in auto_resolved and thread.get("isOutdated") is True
+            fp
+            and fp in auto_resolved
+            and thread.get("isOutdated") is True
+            and thread.get("isResolved")
         )
         policy_rows.append(
             {
