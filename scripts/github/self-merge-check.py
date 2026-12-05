@@ -870,6 +870,11 @@ def _fetch_greptile_review_data(
                       body
                     }}
                   }}
+                  lastReply: comments(last:1) {{
+                    nodes {{
+                      body
+                    }}
+                  }}
                 }}
               }}
             }}
@@ -1210,6 +1215,24 @@ _AI_REVIEW_FP_RE = re.compile(
 )
 
 
+_AI_REVIEW_DISPOSITION_FP_RE = re.compile(
+    r"<!-- bob-ai-review-disposition \{.*?\"fp\":\s*\"([0-9a-f]+)\"", re.DOTALL
+)
+
+
+def _ai_review_thread_disposed_fp(thread: dict[str, Any], fp: str) -> bool:
+    """Whether the newest reply on a thread carries a disposition stamp for ``fp``.
+
+    ``ai-review-dispose.py`` stamps ``<!-- bob-ai-review-disposition {...} -->``
+    into the reply that deliberately settles a finding. A bare second comment
+    ("ack, looking") carries none, so it cannot stand in for a disposition on a
+    P1 the reviewer retired by omission (ErikBjare/bob#1810).
+    """
+    nodes = (thread.get("lastReply") or {}).get("nodes") or []
+    body = str(nodes[-1].get("body") or "") if nodes else ""
+    return fp in _AI_REVIEW_DISPOSITION_FP_RE.findall(body)
+
+
 def _ai_review_fp_from_body(body: str) -> str | None:
     """The finding fingerprint named in a thread body, if readable.
 
@@ -1438,6 +1461,11 @@ def _ai_review_disposition_shortfall(
         superseded = bool(
             fp and fp in auto_resolved and thread.get("isOutdated") is True
         )
+        if replied and fp and fp in auto_resolved and not superseded:
+            # Retired on unchanged lines: any second comment used to count as
+            # the disposition, so a bare "ack" cleared a P1 nobody answered.
+            # Only the stamped reply from `ai-review-dispose.py` does.
+            replied = _ai_review_thread_disposed_fp(thread, fp)
         policy_rows.append(
             {
                 "fp": fp or "",

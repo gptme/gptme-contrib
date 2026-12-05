@@ -501,15 +501,17 @@ def evaluate(monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(
             smc,
             "_fetch_pr_file_shapes",
-            lambda repo, number: file_shapes
-            if file_shapes is not None
-            else [
-                {
-                    "path": "docs/review-tools.md",
-                    "status": "modified",
-                    "patch": "+Document the review tools.\n",
-                }
-            ],
+            lambda repo, number: (
+                file_shapes
+                if file_shapes is not None
+                else [
+                    {
+                        "path": "docs/review-tools.md",
+                        "status": "modified",
+                        "patch": "+Document the review tools.\n",
+                    }
+                ]
+            ),
         )
         monkeypatch.setattr(smc, "get_gh_user", lambda: AUTHOR)
         monkeypatch.setattr(smc, "merge_permission", lambda repo: True)
@@ -1351,9 +1353,40 @@ def test_retired_p1_on_unchanged_lines_clears_on_a_disposing_reply(
     fp = "cf0fa961d63c"
     thread = _retired_p1_thread(fp, isOutdated=False)
     thread["comments"]["totalCount"] = 2
+    thread["lastReply"] = {
+        "nodes": [
+            {
+                "body": "Fixed in abc1234.\n"
+                f'<!-- bob-ai-review-disposition {{"fp": "{fp}", '
+                '"reason": "fixed"}} -->'
+            }
+        ]
+    }
     marker = _marker(score=5, findings=[], auto_resolved=[fp])
     status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
     assert status["accepted"] is True
+
+
+def test_retired_p1_with_a_bare_second_comment_still_blocks(
+    gh_comments: Any,
+) -> None:
+    """A second comment is not a disposition (ErikBjare/bob#1810, item 2).
+    Replies with no stamp, or a stamp for another finding, leave the P1 open."""
+    fp = "cf0fa961d63c"
+    marker = _marker(score=5, findings=[], auto_resolved=[fp])
+    other = '<!-- bob-ai-review-disposition {"fp": "0123456789ab"} -->'
+    for last in (
+        {"nodes": [{"body": "ack, looking"}]},
+        {"nodes": [{"body": other}]},
+        None,
+    ):
+        thread = _retired_p1_thread(fp, isOutdated=False)
+        thread["comments"]["totalCount"] = 2
+        if last is not None:
+            thread["lastReply"] = last
+        status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+        assert status["accepted"] is False, last
+        assert "not disposed" in (status["detail"] or "")
 
 
 def test_retired_p2_on_unchanged_lines_still_does_not_block(
