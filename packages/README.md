@@ -14,7 +14,6 @@ Python packages for gptme agents.
 | **gptme-agent-events** | Live, harness-agnostic event stream of what an agent is doing (tool calls, commits, turn ends), with sinks such as sound effects | `uv pip install -e packages/gptme-agent-events` |
 | **gptme-backoff** | Thin retry utilities built on tenacity — exponential backoff, jitter, and convenient async/sync decorators for agent tool calls | `uv pip install -e packages/gptme-backoff` |
 | **gptme-block-registry** | Shared state-dir block-file contract and registry for gptme agent arm dispatch (credential-survival sublayer) | `uv pip install -e packages/gptme-block-registry` |
-| **gptme-bob-status** | Bob-specific StatusProvider for gptme-util status | `uv pip install -e packages/gptme-bob-status` |
 | **gptme-body-protocol** | Versioned, transport-neutral wire models for gptme body nodes | `uv pip install -e packages/gptme-body-protocol` |
 | **gptme-browser-semantic** | Semantic browser primitives (observe/act/extract) for gptme computer-use — Path A: ARIA-snapshot scoring over gptme | `uv pip install -e packages/gptme-browser-semantic` |
 | **gptme-cc-memory** | Typed, git-tracked, hook-injected session memory for Claude Code — memory types, retention scoring, behavioral correction semantics, and prompt injection | `uv pip install -e packages/gptme-cc-memory` |

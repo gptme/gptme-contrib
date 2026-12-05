@@ -85,7 +85,6 @@ Reusable Python packages, installable individually. See [packages/README.md](./p
 | [gptme-agent-events](./packages/gptme-agent-events/) | Live, harness-agnostic event stream of what an agent is doing (tool calls, commits, turn ends), with sinks such as sound effects |
 | [gptme-backoff](./packages/gptme-backoff/) | Thin retry utilities built on tenacity — exponential backoff, jitter, and convenient async/sync decorators for agent tool calls |
 | [gptme-block-registry](./packages/gptme-block-registry/) | Shared state-dir block-file contract and registry for gptme agent arm dispatch (credential-survival sublayer) |
-| [gptme-bob-status](./packages/gptme-bob-status/) | Bob-specific StatusProvider for gptme-util status |
 | [gptme-body-protocol](./packages/gptme-body-protocol/) | Versioned, transport-neutral wire models for gptme body nodes |
 | [gptme-browser-semantic](./packages/gptme-browser-semantic/) | Semantic browser primitives (observe/act/extract) for gptme computer-use — Path A: ARIA-snapshot scoring over gptme |
 | [gptme-cc-memory](./packages/gptme-cc-memory/) | Typed, git-tracked, hook-injected session memory for Claude Code — memory types, retention scoring, behavioral correction semantics, and prompt injection |
