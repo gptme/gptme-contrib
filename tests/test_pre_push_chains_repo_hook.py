@@ -8,8 +8,11 @@ once a global hooksPath was installed (ErikBjare/bob#1810, session 266d).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "dotfiles" / ".config" / "git" / "hooks" / "pre-push"
@@ -40,7 +43,14 @@ def _repo(tmp_path: Path, local_hook: str | None) -> tuple[Path, str]:
     return repo, head
 
 
-def _run(repo: Path, head: str, env: dict[str, str] | None = None):
+def _run(
+    repo: Path,
+    head: str,
+    env: dict[str, str] | None = None,
+    *,
+    hook: Path = HOOK,
+    url: str = "git@example.com:o/r.git",
+):
     # A feature-branch push to a non-origin remote name keeps the unrelated
     # master/force-reset guards out of the way.
     line = f"refs/heads/feat {head} refs/heads/feat {'0' * 40}\n"
@@ -58,7 +68,7 @@ def _run(repo: Path, head: str, env: dict[str, str] | None = None):
         if not env or var not in env:
             full_env.pop(var, None)
     return subprocess.run(
-        [str(HOOK), "mirror", "git@example.com:o/r.git"],
+        [str(hook), "mirror", url],
         cwd=repo,
         input=line,
         capture_output=True,
@@ -95,6 +105,12 @@ def test_repo_local_hook_denial_blocks_the_push(tmp_path: Path) -> None:
     repo, head = _repo(tmp_path, RECORDER)
     proc = _run(repo, head, env={"LOCAL_HOOK_RC": "1"})
     assert proc.returncode == 1
+    assert (repo / ".git" / "recorded-stdin").read_text().split() == [
+        "refs/heads/feat",
+        head,
+        "refs/heads/feat",
+        "0" * 40,
+    ]
 
 
 def test_opt_in_to_prepush_tests_is_honoured(tmp_path: Path) -> None:
@@ -114,3 +130,41 @@ def test_skip_env_disables_the_chain(tmp_path: Path) -> None:
 def test_no_repo_local_hook_is_fine(tmp_path: Path) -> None:
     repo, head = _repo(tmp_path, None)
     assert _run(repo, head).returncode == 0
+
+
+@pytest.mark.parametrize("local_rc", ["0", "23"])
+def test_local_hook_runs_before_branch_claim_and_disarm(
+    tmp_path: Path, local_rc: str
+) -> None:
+    """A rejected push must not claim its branch or disarm its PR."""
+    install = tmp_path / "install"
+    hooks = install / "dotfiles" / ".config" / "git" / "hooks"
+    shutil.copytree(HOOK.parent, hooks)
+    scripts = install / "scripts" / "hooks"
+    scripts.mkdir(parents=True)
+    for name in ("worktree-push-guard", "disarm_auto_merge.py"):
+        script = scripts / name
+        script.write_text(
+            "#!/bin/sh\ncat >/dev/null\n" 'printf "%s\\n" "${0##*/}" >> "$ORDER_LOG"\n'
+        )
+        script.chmod(0o755)
+    repo, head = _repo(
+        tmp_path, RECORDER.replace("cat >", 'echo local >> "$ORDER_LOG"\ncat >')
+    )
+    log = tmp_path / "order.log"
+    proc = _run(
+        repo,
+        head,
+        env={
+            "LOCAL_HOOK_RC": local_rc,
+            "ORDER_LOG": str(log),
+            "GIT_CEILING_DIRECTORIES": str(install),
+        },
+        hook=hooks / "pre-push",
+        url="git@github.com:gptme/gptme.git",
+    )
+    assert proc.returncode == int(local_rc), proc.stderr
+    expected = ["local"]
+    if local_rc == "0":
+        expected += ["worktree-push-guard", "disarm_auto_merge.py"]
+    assert log.read_text().splitlines() == expected
