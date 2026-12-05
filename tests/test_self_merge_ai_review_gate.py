@@ -1250,9 +1250,11 @@ def test_resolved_without_reply_blocks(gh_comments: Any) -> None:
 def test_resolved_without_reply_but_auto_resolved_is_accepted(
     gh_comments: Any,
 ) -> None:
-    """The reviewer itself retires a finding when a fix makes it stop
-    reproducing — the marker's `auto_resolved` ledger names those fingerprints.
-    That is evidence-based (the code change is the answer), so no reply is owed.
+    """The reviewer retires a finding a later pass no longer reports — the
+    marker's `auto_resolved` ledger names those fingerprints. Together with an
+    outdated thread (the flagged lines changed after it was posted) that is
+    evidence of a fix, so no reply is owed. Retirement on unchanged lines is
+    not: see `test_retired_p1_on_unchanged_lines_blocks_the_1430_replay`.
 
     Scored 4, not 3, because those are the states that can actually coexist: the
     retirement and the score are written by the same reviewer run, so a run that
@@ -1267,12 +1269,102 @@ def test_resolved_without_reply_but_auto_resolved_is_accepted(
     )
     thread = {
         "isResolved": True,
+        "isOutdated": True,
         "comments": {
             "totalCount": 1,
             "nodes": [{"author": {"login": AUTHOR}, "body": body}],
         },
     }
     marker = _marker(score=4, auto_resolved=[fp])
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True
+
+
+def _retired_p1_thread(fp: str, **extra: Any) -> dict[str, Any]:
+    """A P1 thread the reviewer resolved with no reply (totalCount 1)."""
+    body = (
+        f"{smc._AI_REVIEW_FINDING_MARKER}\n"
+        f'<!-- bob-ai-review-fp {{"fp": "{fp}"}} -->\n'
+        f"🛑 **P1** — a cancel before the final usage chunk bills only "
+        f"visible output"
+    )
+    thread: dict[str, Any] = {
+        "isResolved": True,
+        "comments": {
+            "totalCount": 1,
+            "nodes": [{"author": {"login": AUTHOR}, "body": body}],
+        },
+    }
+    thread.update(extra)
+    return thread
+
+
+def test_retired_p1_on_unchanged_lines_blocks_the_1430_replay(
+    gh_comments: Any,
+) -> None:
+    """Replay of gptme/gptme-cloud#1430 (ErikBjare/bob#1810).
+
+    1. The reviewer posts P1 `cf0fa961d63c` on the billing path.
+    2. The head moves (`025ea7c24`) without touching the flagged lines, so
+       GitHub keeps the thread `isOutdated: false`.
+    3. The next pass, at the new head, omits the finding: the marker scores 5,
+       publishes no findings, and records the fingerprint in `auto_resolved`
+       after resolving the thread with no reply.
+
+    The old gate read the ledger entry as "the fix stopped it reproducing" and
+    merged. The finding was real (gptme/gptme-cloud#1440 fixed it a day later),
+    so the gate must refuse and still count the P1 as open."""
+    fp = "cf0fa961d63c"
+    marker = _marker(score=5, findings=[], auto_resolved=[fp])
+    status = _status(
+        gh_comments,
+        [_comment(marker)],
+        review_data=([], [_retired_p1_thread(fp, isOutdated=False)]),
+    )
+    assert status["accepted"] is False
+    detail = status["detail"] or ""
+    assert "P1 finding retired by the reviewer on unchanged lines" in detail
+    assert "not disposed" in detail
+
+
+def test_retired_p1_with_unknown_outdated_flag_blocks(gh_comments: Any) -> None:
+    """A thread payload without `isOutdated` (an older query, a cached
+    snapshot) must not retire a P1: only an explicit `true` proves the flagged
+    lines changed."""
+    fp = "cf0fa961d63c"
+    marker = _marker(score=5, findings=[], auto_resolved=[fp])
+    for extra in ({}, {"isOutdated": None}, {"isOutdated": "true"}):
+        status = _status(
+            gh_comments,
+            [_comment(marker)],
+            review_data=([], [_retired_p1_thread(fp, **extra)]),
+        )
+        assert status["accepted"] is False, extra
+
+
+def test_retired_p1_on_unchanged_lines_clears_on_a_disposing_reply(
+    gh_comments: Any,
+) -> None:
+    """The way out is a disposition: a reply citing the fix or the
+    counter-evidence (`ai-review-dispose.py`) makes the thread resolved AND
+    replied, which the gate accepts as before."""
+    fp = "cf0fa961d63c"
+    thread = _retired_p1_thread(fp, isOutdated=False)
+    thread["comments"]["totalCount"] = 2
+    marker = _marker(score=5, findings=[], auto_resolved=[fp])
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True
+
+
+def test_retired_p2_on_unchanged_lines_still_does_not_block(
+    gh_comments: Any,
+) -> None:
+    """P2 behaviour is unchanged: a surviving or retired P2 never blocks."""
+    fp = "cf0fa961d63c"
+    thread = _retired_p1_thread(fp, isOutdated=False)
+    node = thread["comments"]["nodes"][0]
+    node["body"] = node["body"].replace("**P1**", "**P2**")
+    marker = _marker(score=5, findings=[], auto_resolved=[fp])
     status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
     assert status["accepted"] is True
 
@@ -1426,12 +1518,17 @@ def test_auto_resolved_thread_does_not_satisfy_the_recall_guard(
         review_data=(
             [],
             [
-                _finding_thread_body(
-                    "🛑 **P1** — the hash ignores .state",
-                    fp=fp,
-                    resolved=True,
-                    total=1,
-                )
+                # Outdated, so the retirement itself is a valid supersession
+                # and this test isolates the recall guard.
+                {
+                    **_finding_thread_body(
+                        "🛑 **P1** — the hash ignores .state",
+                        fp=fp,
+                        resolved=True,
+                        total=1,
+                    ),
+                    "isOutdated": True,
+                }
             ],
         ),
     )

@@ -2350,9 +2350,12 @@ def build_disposition_rows(
     marker comments that predate per-fingerprint findings. A present empty list
     is authoritative, just like the self-merge gate's marker contract.
     ``auto_resolved`` is the reviewer's durable record that it retired a thread
-    after a later pass stopped reproducing the finding; this is stronger than
-    GitHub's diff-position ``isOutdated`` flag, which can stay false across a
-    rebase when an old line still maps onto the new diff.
+    because a later pass omitted the finding. Omission alone does not verify a
+    fix (unchanged code has scored 4,5,4,5,4 across passes), so a retired
+    thread is superseded only when GitHub also reports it outdated: the
+    flagged lines changed after the finding was posted. A retired thread on
+    unchanged lines keeps blocking until a reply disposes it
+    (ErikBjare/bob#1810, gptme/gptme-cloud#1430).
     """
     current_fps = (
         {
@@ -2376,11 +2379,12 @@ def build_disposition_rows(
         fp = str(entry["fp"])
         severity = finding_severity_from_body(body)
         disp = dispositions.get(fp)
+        outdated = t.get("isOutdated") is True
         superseded = bool(
             current_fps is not None
             and fp not in current_fps
             and t.get("isResolved")
-            and (t.get("isOutdated") or fp in auto_resolved)
+            and outdated
         )
         row = {
             "fp": fp,
@@ -2391,6 +2395,7 @@ def build_disposition_rows(
             "isOutdated": bool(t.get("isOutdated")),
             "replied": bool(t.get("replyCount")),
             "superseded": superseded,
+            "retired_unchanged": bool(fp in auto_resolved and not outdated),
             "disposition": disp,
         }
         shortfalls = blocking_shortfall([row])
