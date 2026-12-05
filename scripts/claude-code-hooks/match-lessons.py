@@ -1931,6 +1931,28 @@ def reserve_lesson_budget(
     return kept, {"budget_dropped": len(dropped), "session_bytes": used}
 
 
+def claim_inflight_lessons(session_id, matches, event_type="", *, release=False):
+    """Claim lessons against parallel hooks (dedup commits after emission)."""
+    stamp, kept = time.time(), []
+
+    def _update(state: dict) -> None:
+        live = {
+            p: t
+            for p, t in (state.get("inflight") or {}).items()
+            if isinstance(t, int | float) and stamp - t < 2 * HOOK_BUDGET_SECONDS
+        }
+        taken = set(state.get("injected", [])) | set(live)
+        taken |= set(state.get("pointed", [])) if event_type == "PreToolUse" else set()
+        for m in matches:
+            if release or m["path"] not in taken:
+                kept.append(m)
+                live[m["path"]] = 0.0 if release else stamp  # 0.0 = expired
+        state["inflight"] = live
+
+    update_session_state(session_id, _update)
+    return kept
+
+
 def extract_tool_sequence(
     transcript_path: str | None, max_tools: int = 50
 ) -> list[str]:
@@ -2620,80 +2642,88 @@ def _match_and_emit(
         if not matches:
             emit_empty(event_type, session_id, "byte_budget")
             return
+        matches = claim_inflight_lessons(session_id, matches, event_type)
 
-    # --- Log structured lesson events for efficacy measurement (Phase 1a) ---
-    _log_lesson_events(session_id, event_type, matches, already_injected)
+    try:
+        # --- Log structured lesson events for efficacy measurement (Phase 1a) ---
+        _log_lesson_events(session_id, event_type, matches, already_injected)
 
-    context = format_lessons(matches, already_injected, event_type=event_type)
+        context = format_lessons(matches, already_injected, event_type=event_type)
 
-    if not context:
-        emit_empty(event_type, session_id, "all_suppressed")
-        return
+        if not context:
+            emit_empty(event_type, session_id, "all_suppressed")
+            return
 
-    # --- Log trajectory data ---
-    tool_sequence = extract_tool_sequence(transcript_path)
-    current_tool = ""
-    if event_type == "PreToolUse":
-        current_tool = hook_input.get("tool_name", "")
-    log_trajectory_match(
-        session_id,
-        event_type,
-        tool_sequence,
-        current_tool,
-        matches,
-        already_injected,
-    )
-
-    # --- Emit result ---
-    # Both control and treatment capture only post-dedup/dropout/cap items.
-    # Latest user intent is retained before output; tool literals are not intent.
-    precision_items = None
-    intent = ""
-    if os.environ.get("BOB_LESSON_PRECISION_DIR"):
-        try:
-            from context.lesson_precision import load_intent
-
-            intent = load_intent(
-                Path(os.environ["BOB_LESSON_PRECISION_DIR"]), session_id
-            )
-        except Exception:
-            intent = ""
-        guards = {
-            item.strip().lower().replace("\\", "/")
-            for item in _selector_settings()
-            .get("LESSONS_SELECTOR_GUARDS", "")
-            .split(",")
-            if item.strip()
-        }
-        # Missing protected-set configuration leaves precision unknown.
-        if guards:
-            precision_items = [
-                {
-                    "item_id": item["path"],
-                    "text": "\n".join(_render_lesson(item, event_type)),
-                }
-                for item in matches
-                if not _selector_exempt(item, guards)
-            ]
-    _emit_context(
-        event_type, session_id, context, precision_items=precision_items, intent=intent
-    )
-
-    # Commit dedup only after output succeeds. A pre-emission timeout must leave
-    # the real session state retryable, not merely the workspace prompt window.
-    # Only lessons that were actually emitted are marked injected. A skill
-    # pointer is tracked separately so a later prompt can still inject the body.
-    def _commit(state: dict) -> None:
-        pointed = {m["path"] for m in matches if _renders_as_pointer(m, event_type)}
-        existing = set(state.get("injected", []))
-        existing.update(m["path"] for m in matches if m["path"] not in pointed)
-        state["injected"] = list(existing)
-        if pointed:
-            state["pointed"] = sorted(pointed.union(state.get("pointed", [])))
+        # --- Log trajectory data ---
+        tool_sequence = extract_tool_sequence(transcript_path)
+        current_tool = ""
         if event_type == "PreToolUse":
-            state["last_pretool"] = time.time()
+            current_tool = hook_input.get("tool_name", "")
+        log_trajectory_match(
+            session_id,
+            event_type,
+            tool_sequence,
+            current_tool,
+            matches,
+            already_injected,
+        )
 
-    update_session_state(session_id, _commit)
+        # --- Emit result ---
+        # Both control and treatment capture only post-dedup/dropout/cap items.
+        # Latest user intent is retained before output; tool literals are not intent.
+        precision_items = None
+        intent = ""
+        if os.environ.get("BOB_LESSON_PRECISION_DIR"):
+            try:
+                from context.lesson_precision import load_intent
+
+                intent = load_intent(
+                    Path(os.environ["BOB_LESSON_PRECISION_DIR"]), session_id
+                )
+            except Exception:
+                intent = ""
+            guards = {
+                item.strip().lower().replace("\\", "/")
+                for item in _selector_settings()
+                .get("LESSONS_SELECTOR_GUARDS", "")
+                .split(",")
+                if item.strip()
+            }
+            # Missing protected-set configuration leaves precision unknown.
+            if guards:
+                precision_items = [
+                    {
+                        "item_id": item["path"],
+                        "text": "\n".join(_render_lesson(item, event_type)),
+                    }
+                    for item in matches
+                    if not _selector_exempt(item, guards)
+                ]
+        _emit_context(
+            event_type,
+            session_id,
+            context,
+            precision_items=precision_items,
+            intent=intent,
+        )
+
+        # Commit dedup only after output succeeds. A pre-emission timeout must leave
+        # the real session state retryable, not merely the workspace prompt window.
+        # Only lessons that were actually emitted are marked injected. A skill
+        # pointer is tracked separately so a later prompt can still inject the body.
+        def _commit(state: dict) -> None:
+            pointed = {m["path"] for m in matches if _renders_as_pointer(m, event_type)}
+            existing = set(state.get("injected", []))
+            existing.update(m["path"] for m in matches if m["path"] not in pointed)
+            state["injected"] = list(existing)
+            if pointed:
+                state["pointed"] = sorted(pointed.union(state.get("pointed", [])))
+            if event_type == "PreToolUse":
+                state["last_pretool"] = time.time()
+
+        update_session_state(session_id, _commit)
+    finally:  # an unemitted claim must not block a retry
+        claim_inflight_lessons(session_id, matches, release=True)
 
 
 def self_check() -> int:
