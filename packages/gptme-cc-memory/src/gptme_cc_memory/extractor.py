@@ -232,9 +232,7 @@ def extract_session_context(
     assistant_messages = [m for m in messages if m.get("role") == "assistant"]
 
     first_user_msg = _content_text(human_messages[0])[:200] if human_messages else None
-    last_assistant_msg = (
-        _content_text(assistant_messages[-1])[:300] if assistant_messages else None
-    )
+    last_assistant_msg = _content_text(assistant_messages[-1])[:300] if assistant_messages else None
 
     # Count tool calls across all messages
     tool_call_count = 0

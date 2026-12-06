@@ -99,9 +99,7 @@ class TestExtractSessionContext:
         assert result["tool_call_count"] == 2
 
     def test_message_without_content_key(self):
-        result = extract_session_context(
-            [{"role": "human"}, {"role": "assistant"}]
-        )
+        result = extract_session_context([{"role": "human"}, {"role": "assistant"}])
         assert result["goal"] == ""
         assert result["last_turn"] == ""
         assert result["message_count"] == 2
