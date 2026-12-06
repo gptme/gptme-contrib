@@ -1354,11 +1354,18 @@ def _codex_reasoning_effort(msgs: list[dict]) -> str | None:
 
 def parse_trajectory(jsonl_path: Path) -> list[dict]:
     """Parse a JSONL trajectory file into a list of records."""
-    msgs = []
+    msgs: list[dict] = []
     pi_session = False
-    with open(jsonl_path, encoding="utf-8") as f:
-        for line_number, line in enumerate(f, start=1):
-            line = line.strip()
+    with open(jsonl_path, "rb") as f:
+        for line_number, raw_line in enumerate(f, start=1):
+            try:
+                line = raw_line.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                # Native agy is a live append stream, including non-ASCII
+                # tool output. Keep complete events before a partial UTF-8 tail.
+                if is_agy_native(msgs):
+                    continue
+                raise
             if not line:
                 continue
             try:

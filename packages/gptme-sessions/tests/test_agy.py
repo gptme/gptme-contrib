@@ -190,6 +190,33 @@ def test_partial_utf8_tail_preserves_complete_companion_events(tmp_path: Path) -
     assert next(m for m in msgs if m["step_index"] == 2)["content"] == FULL
 
 
+def test_partial_utf8_tail_preserves_complete_compact_events(tmp_path: Path) -> None:
+    compact = _native_session(tmp_path)
+    with compact.open("ab") as fh:
+        fh.write(b'{"content":"unfinished \xe2\x82')
+    assert len(parse_trajectory(compact)) == 6
+    assert read_transcript(compact).messages[-1].content == "Done: parser fixed."
+    assert extract_from_path(compact)["usage"]["input_tokens"] == 1300
+
+
+def test_upgrade_reindexes_old_agy_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    import gptme_sessions.session_index as module
+
+    compact = _native_session(tmp_path, full=False)
+    index = tmp_path / "index.db"
+    build_index(path=index, paths=[compact])
+    with sqlite3.connect(index) as conn:
+        conn.execute("UPDATE meta SET value = '2' WHERE key = 'version'")
+        conn.execute("DELETE FROM turn_rows")
+    stats = build_index(path=index, paths=[compact])
+    assert module.INDEX_VERSION > 2
+    assert stats.indexed == 1
+    assert search_index("parser", path=index).results
+
+
 def test_full_event_is_matched_by_step_not_line_position(tmp_path: Path) -> None:
     compact = _native_session(tmp_path)
     full = compact.with_name("transcript_full.jsonl")
