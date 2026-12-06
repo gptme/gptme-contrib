@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GPTME_LOGS_DIR = Path.home() / ".local" / "share" / "gptme" / "logs"
 DEFAULT_CC_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+DEFAULT_CC_TEAMS_DIR = Path.home() / ".claude" / "teams"
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 DEFAULT_COPILOT_STATE_DIR = Path.home() / ".copilot" / "session-state"
 DEFAULT_PI_SESSIONS_DIR = Path.home() / ".pi" / "agent" / "sessions"
@@ -60,6 +61,14 @@ def _get_cc_projects_dir() -> Path:
     if env_dir:
         return Path(env_dir) / "projects"
     return DEFAULT_CC_PROJECTS_DIR
+
+
+def _get_cc_teams_dir() -> Path:
+    """Get Claude Code Agent Teams directory from env or default."""
+    env_dir = os.environ.get("CLAUDE_HOME")
+    if env_dir:
+        return Path(env_dir) / "teams"
+    return DEFAULT_CC_TEAMS_DIR
 
 
 def _get_cc_extra_projects_dirs() -> list[Path]:

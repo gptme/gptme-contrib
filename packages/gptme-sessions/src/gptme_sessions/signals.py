@@ -4812,7 +4812,13 @@ def extract_from_path(jsonl_path: Path) -> dict:
         from .transcript import subagent_record_metadata
 
         for sub_file, meta, depth in subagent_record_metadata(jsonl_path):
-            child_msgs = parse_trajectory(sub_file)
+            try:
+                child_msgs = parse_trajectory(sub_file)
+            except (OSError, UnicodeDecodeError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Skipping unreadable child %s: %s", sub_file, exc
+                )
+                continue
             subagent_msgs.append(child_msgs)
             msgs.extend(child_msgs)
             child_specs.append(
@@ -4822,6 +4828,10 @@ def extract_from_path(jsonl_path: Path) -> dict:
                     session_id=meta.get("session_id") or sub_file.stem,
                     tool_use_id=meta.get("toolUseId"),
                     agent_type=meta.get("agentType"),
+                    kind=meta.get("kind") or "subagent",
+                    team_name=meta.get("team_name"),
+                    member_name=meta.get("member_name"),
+                    tmux_pane_id=meta.get("tmux_pane_id"),
                 )
             )
     except Exception:
@@ -4833,9 +4843,11 @@ def extract_from_path(jsonl_path: Path) -> dict:
         # events replace the parent's usage.
         try:
             from .subagent_summary import ChildSpec
-            from .transcript import codex_subagent_rollouts
+            from .transcript import _codex_subagent_tree_entries
 
-            for sub_file, meta, depth in codex_subagent_rollouts(jsonl_path):
+            for sub_file, thread_id, _parent_id, meta, depth in _codex_subagent_tree_entries(
+                jsonl_path
+            ):
                 try:
                     child_records = parse_trajectory(sub_file)
                 except (OSError, UnicodeDecodeError) as exc:
@@ -4847,7 +4859,9 @@ def extract_from_path(jsonl_path: Path) -> dict:
                     ChildSpec(
                         records=child_records,
                         spawn_depth=depth,
-                        session_id=meta.get("session_id") or sub_file.stem,
+                        session_id=thread_id or sub_file.stem,
+                        agent_type=meta.get("agentType"),
+                        member_name=meta.get("member_name"),
                     )
                 )
         except Exception:
@@ -4876,9 +4890,12 @@ def extract_from_path(jsonl_path: Path) -> dict:
         signals = extract_signals_grok(msgs)
         usage = extract_usage_grok(msgs)
     elif fmt == "agy":
+        from .agy import combine_agy_usage
+
         signals = extract_signals_agy(msgs)
         signals["deliverable_details"] = _ordered_deliverable_details(signals["deliverables"], {})
-        usage = extract_usage_agy(msgs)
+        parent_usage = extract_usage_agy(parent_msgs)
+        usage = combine_agy_usage(parent_usage, [extract_usage_agy(part) for part in subagent_msgs])
     else:
         signals = extract_signals(msgs)
         usage = extract_usage_gptme(msgs)
@@ -4937,6 +4954,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
             "copilot": "copilot",
             "grok": "grok",
             "pi": "pi",
+            "agy": "agy",
         }
         result["subagent_summary"] = summarize_subagents(
             parent_msgs, child_specs, harness=harness_map.get(fmt, fmt)
