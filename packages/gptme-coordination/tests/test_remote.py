@@ -1,0 +1,320 @@
+"""Home-host claim verb (gptme/gptme-contrib#2797)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import threading
+from pathlib import Path
+
+import pytest
+from gptme_coordination import cli
+from gptme_coordination.remote import (
+    EXIT_DENIED,
+    EXIT_GRANTED,
+    EXIT_UNREACHABLE,
+    exit_code,
+    request,
+    serve_request,
+)
+
+KEY = "agent-msg:reply:20261206-erik-ask"
+
+
+def _serve(db: Path, **payload: object) -> dict:
+    return serve_request(json.dumps(payload), db, home="home")
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Path:
+    return tmp_path / "coord.db"
+
+
+def test_one_grant_then_denial_names_holder(db: Path) -> None:
+    first = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    second = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert first["ok"] and first["holder"] == "bob-laptop"
+    assert not second["ok"] and second["reason"] == "held"
+    assert second["holder"] == "bob-laptop"
+
+
+def test_same_agent_retry_renews_with_same_fence(db: Path) -> None:
+    first = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    retry = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    assert retry["ok"] and retry["fence"] == first["fence"]
+
+
+def test_completed_reply_key_is_never_granted_again(db: Path) -> None:
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    done = _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"])
+    again = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert done["ok"] and done["status"] == "completed"
+    assert not again["ok"] and again["reason"] == "completed"
+
+
+def test_stale_holder_cannot_complete_after_takeover(db: Path) -> None:
+    """The laptop sleeps through its TTL; the workstation takes over."""
+    old = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
+        (KEY,),
+    )
+    conn.commit()
+    conn.close()
+    expired = _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=old["fence"])
+    new = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    late = _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=old["fence"])
+    assert not expired["ok"] and expired["reason"] == "expired"
+    assert new["ok"] and new["fence"] == old["fence"] + 1
+    assert not late["ok"] and late["reason"] == "not-holder"
+
+
+def test_wrong_fence_is_refused(db: Path) -> None:
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    out = _serve(
+        db, op="abandon", key=KEY, agent="bob-laptop", fence=grant["fence"] + 7
+    )
+    assert not out["ok"] and out["reason"] == "stale-fence"
+
+
+@pytest.mark.parametrize(
+    "payload, error",
+    [
+        ({"op": "claim", "key": "pr-branch:o/r#b", "agent": "bob"}, "namespaces"),
+        ({"op": "claim", "key": KEY, "agent": "bob; rm -rf /"}, "plain token"),
+        ({"op": "drop", "key": KEY, "agent": "bob"}, "op must be"),
+        ({"op": "complete", "key": KEY, "agent": "bob"}, "fence"),
+        ({"op": "claim", "key": KEY, "agent": "alice"}, "not bound"),
+    ],
+)
+def test_requests_refused_before_db(db: Path, payload: dict, error: str) -> None:
+    out = serve_request(
+        json.dumps(payload), db, expected_agent_prefix="bob", home="home"
+    )
+    assert not out["ok"] and error in out["error"]
+    assert not db.exists()
+
+
+def test_oversized_and_non_json_requests_refused(db: Path) -> None:
+    assert "larger" in serve_request(b"x" * 5000, db)["error"]
+    assert "not JSON" in serve_request(b"{nope", db)["error"]
+
+
+def test_racing_contenders_get_exactly_one_grant(db: Path) -> None:
+    _serve(db, op="status", key=KEY, agent="bob")  # create schema up front
+    for trial in range(20):
+        key = f"{KEY}-{trial}"
+        results: list[dict] = []
+        barrier = threading.Barrier(4)
+
+        def contend(agent: str, key: str = key) -> None:
+            barrier.wait()
+            results.append(_serve(db, op="claim", key=key, agent=agent))
+
+        threads = [
+            threading.Thread(target=contend, args=(f"bob-host{i}",)) for i in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(results) == len(threads), "a contender crashed without a response"
+        winners = [r["agent"] for r in results if r["ok"]]
+        assert len(winners) == 1
+        assert {r["holder"] for r in results} == set(winners)
+
+
+def test_local_request_and_exit_codes(db: Path) -> None:
+    grant = request("local", {"op": "claim", "key": KEY, "agent": "bob-a"}, db_path=db)
+    denied = request("local", {"op": "claim", "key": KEY, "agent": "bob-b"}, db_path=db)
+    assert exit_code(grant) == EXIT_GRANTED
+    assert exit_code(denied) == EXIT_DENIED
+    assert "latency_ms" in grant
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs an ssh client")
+def test_unreachable_home_fails_closed(db: Path) -> None:
+    out = request(
+        "claim-home.invalid",
+        {"op": "claim", "key": KEY, "agent": "bob-laptop"},
+        connect_timeout=1,
+        timeout=10,
+    )
+    assert out["unreachable"] and not out["ok"]
+    assert exit_code(out) == EXIT_UNREACHABLE
+
+
+def test_cli_serve_round_trip(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    req = json.dumps({"op": "claim", "key": KEY, "agent": "bob-laptop"}).encode()
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(req)))
+    assert cli.main(["--db", str(db), "claim-serve"]) == 0
+    assert json.loads(capsys.readouterr().out)["holder"] == "bob-laptop"
+    assert (
+        cli.main(
+            ["--db", str(db), "remote-claim", "--home", "local", "claim", KEY, "x"]
+        )
+        == EXIT_DENIED
+    )
+
+
+def test_completion_between_snapshot_and_cas_is_not_reclaimed(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holder completes after B's snapshot but before B's CAS."""
+    from gptme_coordination import work as work_mod
+
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    real_claim = work_mod.WorkClaimManager.claim
+
+    def complete_before_claim(self, agent_id, task_id, **kwargs):  # type: ignore[no-untyped-def]
+        # A separate connection completes after serve_request's snapshot,
+        # immediately before the claimant starts its transaction.
+        done = _serve(
+            db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"]
+        )
+        assert done["ok"]
+        return real_claim(self, agent_id, task_id, **kwargs)
+
+    monkeypatch.setattr(work_mod.WorkClaimManager, "claim", complete_before_claim)
+    out = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert not out["ok"] and out["reason"] == "completed"
+    assert out["status"] == "completed" and out["fence"] == grant["fence"]
+
+
+def test_claim_serve_refuses_without_explicit_db(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("COORDINATION_DB", raising=False)
+    assert cli.main(["claim-serve"]) == 2
+    assert "--db" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("home", ["local", "claim-home"])
+def test_refusal_is_not_contention(
+    db: Path, home: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both transports preserve a pre-DB refusal as a client/config error."""
+    import subprocess
+
+    payload = {"op": "claim", "key": "outside:namespace", "agent": "bob"}
+    refusal = serve_request(json.dumps(payload), db)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 1, stdout=json.dumps(refusal), stderr=""
+        ),
+    )
+    out = request(home, payload, db_path=db)
+    assert not out["ok"] and "namespaces" in out["error"]
+    assert exit_code(out) == 2
+    assert not db.exists()
+
+
+def test_local_database_failure_is_unreachable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unusable SQLite path must not look like somebody holds the reply."""
+    rc = cli.main(
+        ["--db", str(tmp_path), "remote-claim", "--home", "local", "claim", KEY, "bob"]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == EXIT_UNREACHABLE
+    assert out["unreachable"] and not out["ok"] and out["error"]
+
+
+@pytest.mark.parametrize("op", ["complete", "abandon"])
+def test_fence_is_checked_atomically_after_same_agent_reacquires(
+    db: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    from gptme_coordination.work import WorkClaimManager
+
+    old = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    real_get = WorkClaimManager.get
+    fired = False
+    new = {}
+
+    def snapshot_then_reacquire(self, task_id):  # type: ignore[no-untyped-def]
+        nonlocal fired, new
+        snapshot = real_get(self, task_id)
+        if not fired:
+            fired = True
+            assert _serve(
+                db, op="abandon", key=KEY, agent="bob-laptop", fence=old["fence"]
+            )["ok"]
+            other = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+            assert _serve(
+                db, op="abandon", key=KEY, agent="bob-workstation", fence=other["fence"]
+            )["ok"]
+            new = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+            assert new["ok"] and new["fence"] > old["fence"]
+        return snapshot
+
+    monkeypatch.setattr(WorkClaimManager, "get", snapshot_then_reacquire)
+    stale = _serve(db, op=op, key=KEY, agent="bob-laptop", fence=old["fence"])
+    assert not stale["ok"]
+    assert stale["status"] == "claimed" and stale["fence"] == new["fence"]
+
+
+def test_oversized_numeric_ttl_is_refused_before_db(db: Path) -> None:
+    out = _serve(db, op="claim", key=KEY, agent="bob", ttl_minutes=10**400)
+    assert not out["ok"] and "ttl_minutes" in out["error"]
+    assert exit_code(out) == 2 and not db.exists()
+
+
+def test_trial_local_timeout_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import importlib.util
+    import subprocess
+
+    path = Path(__file__).parents[1] / "scripts" / "remote_claim_trial.py"
+    spec = importlib.util.spec_from_file_location("remote_trial", path)
+    assert spec and spec.loader
+    trial = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trial)
+
+    def timeout(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise subprocess.TimeoutExpired(args[0], 30)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    out = trial.race(
+        argparse.Namespace(
+            trials=1, local=1, remote=0, home="home", home_local_command="claim"
+        ),
+        "timeout",
+    )
+    assert out["unreachable_responses"] == 1 and out["no_winner"] == 1
+
+
+@pytest.mark.parametrize("ttl", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_ttl_is_refused_before_db(db: Path, ttl: float) -> None:
+    out = _serve(db, op="claim", key=KEY, agent="bob", ttl_minutes=ttl)
+    assert not out["ok"] and "ttl_minutes" in out["error"]
+    assert exit_code(out) == 2 and not db.exists()
+
+
+def test_completed_reply_survives_vacuum(db: Path) -> None:
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    assert _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"])[
+        "ok"
+    ]
+    with CoordinationDB(db) as home:
+        work = WorkClaimManager(home)
+        assert work.claim("bob", "task:ordinary")
+        assert work.complete("bob", "task:ordinary")
+        home.conn.execute("UPDATE work SET completed_at=datetime('now', '-2 hours')")
+        assert (
+            work.vacuum_expired(completed_age_hours=1)["completed_older_than_1h"] == 1
+        )
+        assert work.get("task:ordinary") is None
+    again = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert not again["ok"] and again["reason"] == "completed"
