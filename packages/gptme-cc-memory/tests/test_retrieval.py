@@ -11,6 +11,7 @@ import pytest
 
 from gptme_cc_memory.memory_retrieval import (
     INJECTION_COOLDOWN_MINUTES,
+    _quarantine_state_file,
     load_memory_state,
     record_memory_injections,
     render_relevant_memory_block,
@@ -200,6 +201,14 @@ class TestMemoryState:
             save_memory_state({"a": {"bad": object()}}, state_file)  # type: ignore[dict-item]
         assert load_memory_state(state_file)["a"]["references"] == 1
         assert [p.name for p in state_file.parent.iterdir()] == [state_file.name]
+
+    def test_quarantine_skips_file_replaced_after_read(self, state_file: Path):
+        state_file.write_text("not valid json")
+        seen = state_file.stat()
+        save_memory_state({"a": {"references": 1}}, state_file)
+        _quarantine_state_file(state_file, seen)
+        assert load_memory_state(state_file)["a"]["references"] == 1
+        assert list(state_file.parent.glob(f"{state_file.name}.corrupt-*")) == []
 
 
 class TestRenderRelevantMemoryBlock:

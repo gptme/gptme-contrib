@@ -187,8 +187,23 @@ def _lexical_score(
     return score, overlap[:5]
 
 
-def _quarantine_state_file(state_file: Path) -> None:
-    """Move an unreadable state file aside so the next save cannot overwrite it."""
+def _quarantine_state_file(state_file: Path, seen: os.stat_result) -> None:
+    """Move an unreadable state file aside so the next save cannot overwrite it.
+
+    ``seen`` is the stat of the bytes we failed to parse. If another hook has
+    already replaced the path with a different inode, mtime, or size, leave it.
+    """
+    try:
+        current = state_file.stat()
+    except OSError:
+        return
+    if (current.st_ino, current.st_dev, current.st_mtime_ns, current.st_size) != (
+        seen.st_ino,
+        seen.st_dev,
+        seen.st_mtime_ns,
+        seen.st_size,
+    ):
+        return
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup = state_file.with_name(f"{state_file.name}.corrupt-{stamp}")
     try:
@@ -207,16 +222,17 @@ def load_memory_state(state_file: Path) -> dict[str, dict[str, Any]]:
     save does not silently destroy the per-memory history it contained.
     """
     try:
+        seen = state_file.stat()
         data = json.loads(state_file.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except OSError:
         return {}
     except (json.JSONDecodeError, UnicodeDecodeError):
-        _quarantine_state_file(state_file)
+        _quarantine_state_file(state_file, seen)
         return {}
     if not isinstance(data, dict):
-        _quarantine_state_file(state_file)
+        _quarantine_state_file(state_file, seen)
         return {}
     return data
 
