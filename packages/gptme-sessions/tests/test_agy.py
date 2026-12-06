@@ -250,6 +250,35 @@ def test_wrapper_usage_is_terminal_totals_only(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize("mode", [[], ["--usage"]], ids=["summary", "usage"])
+@pytest.mark.parametrize("shape", ["native", "wrapper", "wrapper-total-only"])
+def test_cli_signals_displays_partial_agy_usage(
+    tmp_path: Path, mode: list[str], shape: str
+) -> None:
+    if shape == "native":
+        path = _native_session(tmp_path)
+        total = 3660
+    else:
+        path = _wrapper_session(tmp_path)
+        records = parse_trajectory(path)
+        total = 1240
+        records[-1]["usage"]["total_tokens"] = total
+        if shape == "wrapper-total-only":
+            records[-1]["usage"] = {"total_tokens": total}
+        _write_jsonl(path, records)
+
+    out = CliRunner().invoke(cli, ["signals", str(path), *mode])
+    assert out.exit_code == 0, (out.output, out.exception)
+    if mode:
+        assert f"total={total}" in out.output
+        assert "cache_create=0" in out.output
+    else:
+        assert f"Tokens: {total:,} total" in out.output
+        assert "cache_create=0" in out.output
+    # Display defaults must not fabricate measurements in extracted usage.
+    assert "cache_creation_tokens" not in extract_from_path(path)["usage"]
+
+
 def test_discovery_finds_native_compact_log_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2407,10 +2407,10 @@ def signals(
         if u:
             if u.get("total_tokens", 0) > 0:
                 click.echo(
-                    f"input={u['input_tokens']} "
-                    f"output={u['output_tokens']} "
-                    f"cache_read={u['cache_read_tokens']} "
-                    f"cache_create={u['cache_creation_tokens']} "
+                    f"input={u.get('input_tokens', 0)} "
+                    f"output={u.get('output_tokens', 0)} "
+                    f"cache_read={u.get('cache_read_tokens', 0)} "
+                    f"cache_create={u.get('cache_creation_tokens', 0)} "
                     f"total={u['total_tokens']}"
                 )
             elif u.get("rate_limit_primary_pct") is not None:
@@ -2451,9 +2451,9 @@ def signals(
         if "total_tokens" in u:
             click.echo(
                 f"Tokens: {u['total_tokens']:,} total "
-                f"(in={u['input_tokens']:,} out={u['output_tokens']:,} "
-                f"cache_create={u['cache_creation_tokens']:,} "
-                f"cache_read={u['cache_read_tokens']:,})"
+                f"(in={u.get('input_tokens', 0):,} out={u.get('output_tokens', 0):,} "
+                f"cache_create={u.get('cache_creation_tokens', 0):,} "
+                f"cache_read={u.get('cache_read_tokens', 0):,})"
             )
         elif u.get("rate_limit_primary_pct") is not None:
             primary = u["rate_limit_primary_pct"]
