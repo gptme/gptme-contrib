@@ -32,6 +32,8 @@ MAX_INJECT_CHARS = 4000
 PENDING_UPDATES_MAX_AGE_DAYS = 3
 
 _PENDING_BLOCK_HEADER_RE = re.compile(r"^## Pending — (\d{4}-\d{2}-\d{2})", re.MULTILINE)
+# Level-1/level-2 headers start a new section; ``###`` and deeper stay in the block.
+_BLOCK_BOUNDARY_RE = re.compile(r"^#{1,2}\s")
 
 
 def read_if_exists(path: Path) -> str:
@@ -57,8 +59,11 @@ def clear_file(path: Path) -> None:
 def prune_stale_pending_updates(content: str, today: date) -> str:
     """Drop dated ``## Pending — YYYY-MM-DD ...`` blocks older than the max age.
 
-    Free-form (undated) content and blocks with unparseable dates are always
-    kept (fail-open).
+    A block runs from its dated header up to the next level-1/level-2 header
+    (``# ...`` / ``## ...``), so ``###`` subsections (Confirmations, Guidance)
+    and the blank lines between them expire together with the block. Free-form
+    (undated) content and blocks with unparseable dates are always kept
+    (fail-open).
     """
     lines = content.splitlines(keepends=True)
     kept: list[str] = []
@@ -71,14 +76,10 @@ def prune_stale_pending_updates(content: str, today: date) -> str:
                 block_date = date.fromisoformat(match.group(1))
                 age = (today - block_date).days
                 skip_block = age > PENDING_UPDATES_MAX_AGE_DAYS
-                if skip_block:
-                    continue
             except (ValueError, TypeError):
                 skip_block = False
-        elif line.startswith("#"):
-            pass  # section headers don't toggle skip
-        elif skip_block and line.strip() == "":
-            skip_block = False
+        elif _BLOCK_BOUNDARY_RE.match(line):
+            skip_block = False  # a different top-level section ends the block
 
         if not skip_block:
             kept.append(line)

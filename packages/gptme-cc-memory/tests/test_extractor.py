@@ -164,6 +164,24 @@ class TestFormatOutput:
         assert "don't use" in output
         assert "Great, that works" in output
 
+    def test_format_pending_updates_correctionless_has_dated_header(self):
+        from gptme_cc_memory.extractor import ExtractionResult
+
+        r = ExtractionResult(guidance_blocks=["Use X"])
+        output = format_pending_updates(r)
+        assert output.startswith("## Pending — ")
+        assert "### Guidance" in output
+        assert format_pending_updates(ExtractionResult()) == ""
+
+    def test_format_pending_updates_collapses_newlines(self):
+        from gptme_cc_memory.extractor import ExtractionResult
+
+        r = ExtractionResult(
+            corrections=[{"type": "t", "matched": "m", "context": "line one\nline two"}]
+        )
+        output = format_pending_updates(r)
+        assert "> line one line two" in output
+
     def test_format_session_context(self):
         from gptme_cc_memory.extractor import ExtractionResult
 

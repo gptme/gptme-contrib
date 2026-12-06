@@ -88,6 +88,65 @@ Fresh update.
         today = date(2026, 6, 22)
         assert prune_stale_pending_updates("", today) == ""
 
+    def test_prunes_confirmations_and_guidance_with_expired_block(self):
+        today = date(2026, 12, 6)
+        content = """\
+## Pending — 2026-01-01 10:00 (corrections)
+- **negative_feedback**: "don't"
+  > because Y
+
+### Confirmations
+- **positive_confirmation**: "Great"
+
+### Guidance
+- Use X
+"""
+        assert prune_stale_pending_updates(content, today) == ""
+
+    def test_keeps_subsections_of_fresh_block_and_prunes_only_stale(self):
+        today = date(2026, 6, 22)
+        content = """\
+## Pending — 2026-06-10 10:00 (corrections)
+- stale
+
+### Confirmations
+- stale confirm
+
+## Pending — 2026-06-22 10:00
+### Confirmations
+- fresh confirm
+"""
+        result = prune_stale_pending_updates(content, today)
+        assert "stale" not in result
+        assert "fresh confirm" in result
+        assert "### Confirmations" in result
+
+    def test_undated_section_after_expired_block_is_kept(self):
+        today = date(2026, 6, 22)
+        content = """\
+## Pending — 2026-06-10 10:00
+- stale
+
+## Notes
+keep me
+"""
+        result = prune_stale_pending_updates(content, today)
+        assert "stale" not in result
+        assert "keep me" in result
+
+    def test_format_output_roundtrip_prunes_correctionless_block(self):
+        from datetime import timedelta
+
+        from gptme_cc_memory.extractor import ExtractionResult, format_pending_updates
+
+        r = ExtractionResult(
+            confirmations=[{"type": "positive_confirmation", "full_text": "Great"}],
+            guidance_blocks=["line one\n## Pending — 2026-01-01 injected"],
+        )
+        block = format_pending_updates(r)
+        assert prune_stale_pending_updates(block, date.today()) == block
+        assert prune_stale_pending_updates(block, date.today() + timedelta(days=30)) == ""
+
 
 class TestInjectMemories:
     def test_empty_memory_dir(self, tmp_path: Path):
