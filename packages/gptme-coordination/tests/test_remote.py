@@ -318,3 +318,57 @@ def test_completed_reply_survives_vacuum(db: Path) -> None:
         assert work.get("task:ordinary") is None
     again = _serve(db, op="claim", key=KEY, agent="bob-workstation")
     assert not again["ok"] and again["reason"] == "completed"
+
+
+def test_ssh_argv_ends_options_before_home(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        seen.append(argv)
+        payload = json.loads(str(kwargs["input"]))
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"ok": True, **payload}), stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    payload = {"op": "status", "key": KEY, "agent": "bob"}
+    assert request("home1", payload)["ok"]
+    assert seen[0][seen[0].index("home1") - 1] == "--"
+    out = request("-oProxyCommand=touch /tmp/x", payload)
+    assert out["unreachable"] and len(seen) == 1
+
+
+def test_mismatched_response_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    payload = {"op": "claim", "key": KEY, "agent": "bob"}
+    other = {"ok": True, "op": "claim", "key": KEY, "agent": "bob-other"}
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a[0], 0, stdout=json.dumps(other), stderr=""
+        ),
+    )
+    out = request("home1", payload)
+    assert out["unreachable"] and exit_code(out) == EXIT_UNREACHABLE
+
+
+def test_status_exits_nonzero_when_another_agent_holds(db: Path) -> None:
+    _serve(db, op="claim", key=KEY, agent="bob-a")
+    mine = request("local", {"op": "status", "key": KEY, "agent": "bob-a"}, db_path=db)
+    theirs = request(
+        "local", {"op": "status", "key": KEY, "agent": "bob-b"}, db_path=db
+    )
+    absent = request(
+        "local", {"op": "status", "key": KEY + "x", "agent": "bob-b"}, db_path=db
+    )
+    assert exit_code(mine) == EXIT_GRANTED
+    assert exit_code(theirs) == EXIT_DENIED
+    assert exit_code(absent) == EXIT_GRANTED

@@ -111,7 +111,8 @@ Global option: `--db PATH`.
 An agent on several machines has no mutual exclusion: each SQLite DB is local.
 For namespaces that must be exclusive across hosts (default: `agent-msg:reply:`),
 one machine is the **home** and the others claim through it over SSH. Pin the
-verb with a forced command on the home host:
+verb with a forced command on the home host. The `command=...,restrict` form is
+**required**, not optional: without it the key gets a full shell on the home.
 
 ```text
 command="gptme-coordination --db /home/bob/agent/state/coordination/coord.db claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
@@ -127,6 +128,8 @@ host's own `--home local` claims, or there are two authorities.
   fix the request/configuration or retry the unavailable home, never act without a grant.
 - A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current
   fence, so a holder that slept past its TTL cannot finish the new holder's claim.
+- `remote-claim status` exits 1 when another agent holds (or completed) the key,
+  0 when the caller holds it or the key is absent.
 - A completed reply key is never granted again.
 - Agent ids must differ per host or session; the same id on two hosts is one holder.
 - `--expect-agent-prefix bob` trusts all matching callers as one agent family,
