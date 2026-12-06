@@ -372,3 +372,65 @@ def test_status_exits_nonzero_when_another_agent_holds(db: Path) -> None:
     assert exit_code(mine) == EXIT_GRANTED
     assert exit_code(theirs) == EXIT_DENIED
     assert exit_code(absent) == EXIT_GRANTED
+
+
+@pytest.mark.parametrize("agent", ["bob-laptop", "bob-workstation"])
+def test_status_reports_expired_lease_as_claimable(db: Path, agent: str) -> None:
+    old = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
+            (KEY,),
+        )
+    status = request("local", {"op": "status", "key": KEY, "agent": agent}, db_path=db)
+    assert status["status"] == "expired"
+    assert status["holder"] == "bob-laptop"  # historical holder, not a grant
+    assert exit_code(status) == EXIT_GRANTED
+    grant = _serve(db, op="claim", key=KEY, agent=agent)
+    assert grant["ok"] and grant["fence"] == old["fence"] + 1
+
+
+@pytest.mark.parametrize(
+    "seconds, expected", [(-1, "expired"), (0, "claimed"), (1, "claimed")]
+)
+def test_status_expiry_matches_sqlite_second_precision(
+    db: Path, monkeypatch: pytest.MonkeyPatch, seconds: int, expected: str
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from gptme_coordination import remote
+
+    now = datetime(2026, 12, 6, 12, 0, 0, 500000, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def]
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(remote, "datetime", Clock)
+    _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE work SET expires_at = ? WHERE task_id = ?",
+            ((now + timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S"), KEY),
+        )
+    status = _serve(db, op="status", key=KEY, agent="bob-workstation")
+    assert status["status"] == expected
+    assert exit_code(status) == (EXIT_GRANTED if expected == "expired" else EXIT_DENIED)
+
+
+@pytest.mark.parametrize("agent", ["bob-laptop", "bob-workstation"])
+def test_status_completed_key_does_not_expire(db: Path, agent: str) -> None:
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    assert _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"])[
+        "ok"
+    ]
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
+            (KEY,),
+        )
+    status = _serve(db, op="status", key=KEY, agent=agent)
+    assert status["status"] == "completed"
+    assert exit_code(status) == (EXIT_GRANTED if agent == "bob-laptop" else EXIT_DENIED)
+    assert not _serve(db, op="claim", key=KEY, agent=agent)["ok"]

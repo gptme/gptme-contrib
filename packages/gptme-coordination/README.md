@@ -128,8 +128,12 @@ host's own `--home local` claims, or there are two authorities.
   fix the request/configuration or retry the unavailable home, never act without a grant.
 - A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current
   fence, so a holder that slept past its TTL cannot finish the new holder's claim.
-- `remote-claim status` exits 1 when another agent holds (or completed) the key,
-  0 when the caller holds it or the key is absent.
+- `remote-claim status` exits 1 when another agent holds an unexpired lease (or
+  completed the key), 0 otherwise. An expired lease is reported as `expired`,
+  retaining its historical holder/fence/expiry for diagnostics; either caller
+  can attempt a new claim. Expiry is evaluated on the home host's clock.
+  Status is only a snapshot, **not permission to act** (even absent/expired keys
+  exit 0): obtain a successful `claim` and its fence before acting.
 - A completed reply key is never granted again.
 - Agent ids must differ per host or session; the same id on two hosts is one holder.
 - `--expect-agent-prefix bob` trusts all matching callers as one agent family,

@@ -41,6 +41,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -173,7 +174,18 @@ def serve_request(
         current = work.get(key)
 
         if op == "status":
-            return {**base, "ok": True, **_view(current)}
+            view = _view(current)
+            # Decide expiry on the home clock, at the same second precision as
+            # the SQLite claim/complete CAS. Keep the old grant for diagnostics.
+            if (
+                current is not None
+                and current.status == "claimed"
+                and current.expires_at is not None
+                and current.expires_at
+                < datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+            ):
+                view["status"] = "expired"
+            return {**base, "ok": True, **view}
 
         if op == "claim":
             granted = work.claim(agent, key, ttl_minutes=req["ttl_minutes"])
