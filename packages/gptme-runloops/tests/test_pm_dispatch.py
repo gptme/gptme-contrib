@@ -3172,6 +3172,16 @@ class TestIsErikAgentMessage:
         assert is_erik_agent_message("subject=sender=erik") is False
         assert is_erik_agent_message("") is False
 
+    def test_subject_text_cannot_override_the_sender_field(self) -> None:
+        """gptme-contrib#2504: the first sender= field wins."""
+        from gptme_runloops.pm_dispatch import is_erik_agent_message
+
+        assert (
+            is_erik_agent_message("file=x.md sender=alice subject=fwd sender=erik")
+            is False
+        )
+        assert is_erik_agent_message("file=x.md sender=erik subject=sender=alice")
+
     def test_erbot_gets_the_same_priority(self) -> None:
         from gptme_runloops.pm_dispatch import (
             is_erik_agent_message,
