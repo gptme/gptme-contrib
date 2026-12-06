@@ -13,12 +13,15 @@ Every memory file must have YAML frontmatter with at minimum a ``name`` and
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 # Valid memory types and their display order / priority tier
 MEMORY_TYPES = frozenset({"user", "feedback", "project", "reference"})
@@ -144,7 +147,16 @@ def validate_memory_file(metadata: dict[str, Any], body: str) -> list[str]:
     if "description" not in metadata or not isinstance(metadata["description"], str):
         errors.append("Missing or non-string 'description' field in frontmatter")
 
-    mem_type = metadata.get("metadata", {}).get("type", "")
+    inner = metadata.get("metadata")
+    if not isinstance(inner, dict):
+        errors.append("'metadata' must be a mapping containing 'type'")
+        inner = {}
+
+    aliases = metadata.get("aliases", [])
+    if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+        errors.append("'aliases' must be a list of strings")
+
+    mem_type = inner.get("type", "")
     if not mem_type or mem_type not in MEMORY_TYPES:
         valid_types = ", ".join(sorted(MEMORY_TYPES))
         errors.append(
@@ -169,7 +181,19 @@ def parse_memory_file(path: Path) -> MemoryFile | None:
     if not metadata:
         return None
 
-    mem_type = str(metadata.get("metadata", {}).get("type", "memory")).strip().lower()
+    # Frontmatter can be valid YAML yet have the wrong shape (blank
+    # ``metadata:``, scalar ``aliases:``, ...). Skip such files rather than
+    # raising, so one bad file cannot disable injection for every memory.
+    inner = metadata.get("metadata", {})
+    raw_aliases = metadata.get("aliases", [])
+    if not isinstance(inner, dict):
+        logger.warning("Skipping memory file %s: 'metadata' is not a mapping", path)
+        return None
+    if not isinstance(raw_aliases, list) or not all(isinstance(a, str) for a in raw_aliases):
+        logger.warning("Skipping memory file %s: 'aliases' is not a list of strings", path)
+        return None
+
+    mem_type = str(inner.get("type", "memory")).strip().lower()
     if mem_type not in MEMORY_TYPES:
         mem_type = "memory"
 
@@ -183,7 +207,7 @@ def parse_memory_file(path: Path) -> MemoryFile | None:
     # Build aliases from name, filename, and explicit aliases field
     aliases: list[str] = []
     seen: set[str] = set()
-    for candidate in [name, path.stem] + metadata.get("aliases", []):
+    for candidate in [name, path.stem] + raw_aliases:
         normalized = candidate.strip().lower()
         if normalized and normalized not in seen:
             seen.add(normalized)
@@ -197,7 +221,7 @@ def parse_memory_file(path: Path) -> MemoryFile | None:
         body=body.strip(),
         excerpt=excerpt,
         aliases=aliases,
-        metadata=metadata.get("metadata", {}),
+        metadata=inner,
     )
 
 
@@ -214,7 +238,11 @@ def discover_memory_files(memory_dir: Path) -> list[MemoryFile]:
     for path in sorted(memory_dir.glob("*.md")):
         if path.name in SPECIAL_MEMORY_FILES:
             continue
-        entry = parse_memory_file(path)
+        try:
+            entry = parse_memory_file(path)
+        except Exception:  # noqa: BLE001 - isolate per-file failures
+            logger.warning("Skipping unparseable memory file %s", path, exc_info=True)
+            continue
         if entry is not None:
             entries.append(entry)
 
