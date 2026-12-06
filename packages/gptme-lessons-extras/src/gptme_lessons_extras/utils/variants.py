@@ -34,7 +34,7 @@ def generate_lesson_variants(
         List of lesson markdown strings
     """
     # Read template using helper from llm module
-    from gptme_lessons_extras.utils.llm import _find_lesson_template
+    from gptme_lessons_extras.utils.llm import _find_lesson_template, _model
 
     template_path = _find_lesson_template()
 
@@ -134,7 +134,7 @@ Be specific, concrete, and actionable."""
         # Variation comes from different prompt strategies instead
         response = reply(
             messages,
-            model="anthropic/claude-3-5-sonnet-20241022",
+            model=_model(),
             stream=True,
         )
 
