@@ -43,6 +43,11 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-06 - gptme-user-memories plugin retired
+
+- **Action:** required
+- **Do:** If you enable the `gptme_user_memories` plugin, remove it from `[plugins] enabled` and its directory from `[plugins] paths` in your `gptme.toml` or `~/.config/gptme/config.toml`, and drop any scheduled `gptme-user-memories` backfill job. Your existing `~/.config/gptme/user-memories/*.md` files are left alone and still load from `[prompt] files`. New user facts belong in gptme's built-in memory (`memory` tool or `gptme-util memory save`), which every harness reads.
+
 ## 2026-12-06 - gptme-cc-memory retired
 
 - **Action:** required

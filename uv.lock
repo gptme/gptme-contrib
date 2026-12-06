@@ -58,7 +58,6 @@ members = [
     "gptme-tooloutput-trimmer",
     "gptme-tts",
     "gptme-usage",
-    "gptme-user-memories",
     "gptme-vision-node",
     "gptme-vitals",
     "gptme-voice",
@@ -2672,29 +2671,6 @@ test = [
 requires-dist = [
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'test'", specifier = ">=4.0" },
-    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
-]
-provides-extras = ["test"]
-
-[[package]]
-name = "gptme-user-memories"
-version = "0.1.0"
-source = { editable = "plugins/gptme-user-memories" }
-dependencies = [
-    { name = "anthropic" },
-    { name = "gptme" },
-]
-
-[package.optional-dependencies]
-test = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "anthropic", specifier = ">=0.40" },
-    { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0.0" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
 ]
 provides-extras = ["test"]
