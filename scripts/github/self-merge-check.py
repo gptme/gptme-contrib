@@ -745,7 +745,7 @@ def _fetch_pr_files(repo: str, number: int) -> list[dict[str, Any]]:
                 f"repos/{repo}/pulls/{number}/files",
                 "--paginate",
                 "--jq",
-                ".[] | {path: .filename, previous_path: .previous_filename}",
+                ".[] | {path: .filename, previous_path: .previous_filename, status: .status}",
             ],
             capture_output=True,
             text=True,
@@ -3438,7 +3438,9 @@ def _contrib_state_writes(paths: list[str]) -> list[str]:
 
 
 def _contrib_basename_collisions(
-    paths: list[str], previous_paths: Sequence[str] = ()
+    paths: list[str],
+    previous_paths: Sequence[str] = (),
+    modified_paths: Collection[str] = (),
 ) -> dict[str, frozenset[str]]:
     """basename -> OTHER packages already using it, for new files this PR adds.
 
@@ -3460,8 +3462,15 @@ def _contrib_basename_collisions(
     renamed away by this PR (contrib#2655 moving merge_policy.py from
     gptme-contrib-lib to gptme-review). A remaining copy in any other package
     still collides.
+
+    ``modified_paths`` are files the PR lists with status modified/changed.
+    The PR's own file list is authoritative: the checker's checkout can lag
+    master, so a file added by an already-merged PR (contrib#2836's
+    remote.py, edited again by #2839) is absent from the checkout and would
+    read as new. A modified file is maintenance, never a new module.
     """
     existing = _contrib_existing_src_basenames()
+    modified = {_contrib_normalize(p) for p in modified_paths}
     root = _contrib_repo_root()
     removed_pkgs_by_basename: dict[str, set[str]] = {}
     for raw in previous_paths:
@@ -3488,7 +3497,7 @@ def _contrib_basename_collisions(
         if basename in _CONTRIB_COLLISION_BASENAME_DENYLIST:
             continue
         # Existing same-package file = modification, not a new module.
-        if (root / normalized).is_file():
+        if normalized in modified or (root / normalized).is_file():
             continue
         pkg_name = parts[1]
         other_pkgs = (
@@ -3521,7 +3530,9 @@ def _contrib_spec_doc_waived(doc_path: str, all_paths: list[str]) -> bool:
 
 
 def _contrib_placement_route_reasons(
-    paths: list[str], previous_paths: Sequence[str] = ()
+    paths: list[str],
+    previous_paths: Sequence[str] = (),
+    modified_paths: Collection[str] = (),
 ) -> list[str]:
     """Path-shape checks that route a gptme-contrib PR to Erik.
 
@@ -3561,7 +3572,7 @@ def _contrib_placement_route_reasons(
             "(auto-merge-analysis §3 cluster 2, contrib#1250)"
         )
 
-    collisions = _contrib_basename_collisions(paths, previous_paths)
+    collisions = _contrib_basename_collisions(paths, previous_paths, modified_paths)
     if collisions:
         detail = "; ".join(
             f"{basename} also in {', '.join(sorted(pkgs))}"
@@ -3680,7 +3691,10 @@ def contrib_agent_literal_reasons(file_shapes: list[dict[str, Any]]) -> list[str
 
 
 def contrib_classify_category(
-    paths: list[str], repo: str, previous_paths: Sequence[str] = ()
+    paths: list[str],
+    repo: str,
+    previous_paths: Sequence[str] = (),
+    modified_paths: Collection[str] = (),
 ) -> tuple[str | None, list[str]]:
     """gptme-contrib override: classify_category's hard stops plus placement.
 
@@ -3715,7 +3729,9 @@ def contrib_classify_category(
     if any(is_bot_config(p) for p in touched):
         return None, ["Bot/CI config changes require human review under current policy"]
 
-    placement_reasons = _contrib_placement_route_reasons(paths, previous_paths)
+    placement_reasons = _contrib_placement_route_reasons(
+        paths, previous_paths, modified_paths
+    )
     if placement_reasons:
         return None, placement_reasons
 
@@ -4665,6 +4681,13 @@ def evaluate_pr(
     ]
     # Every path the PR touches: a rename changes its source as well.
     touched = files + previous_files
+    # Paths GitHub lists as modified in place (not added/renamed): the
+    # authoritative "not a new module" signal for the placement rule.
+    modified_files = [
+        f["path"]
+        for f in pr.get("files", [])
+        if f.get("path") and f.get("status") in ("modified", "changed")
+    ]
 
     result = CheckResult(
         eligible=False,
@@ -5211,7 +5234,10 @@ def evaluate_pr(
         # fetched lazily and only once the cheaper path-only checks above
         # have already left the PR eligible.
         category, category_reasons = contrib_classify_category(
-            files, repo=repo, previous_paths=previous_files
+            files,
+            repo=repo,
+            previous_paths=previous_files,
+            modified_paths=modified_files,
         )
         result.category = category
         if category is not None:
