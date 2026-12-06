@@ -245,28 +245,48 @@ def extract_memories(
     )
 
 
+def _one_line(text: str, limit: int) -> str:
+    """Collapse whitespace/newlines and truncate, so an entry stays on one line.
+
+    Embedded newlines would otherwise start new lines inside the block, which
+    the injector's pruner could mistake for section headers (or leak past it).
+    """
+    return " ".join(text.split())[:limit]
+
+
 def format_pending_updates(result: ExtractionResult) -> str:
-    """Format extraction results as a pending-updates markdown block."""
+    """Format extraction results as a pending-updates markdown block.
+
+    Every non-empty block starts with a dated ``## Pending — <timestamp>``
+    header, so the injector can expire it (including its ``###`` subsections)
+    even when there are no corrections.
+    """
     lines: list[str] = []
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    if not (result.corrections or result.confirmations or result.guidance_blocks):
+        return ""
 
     if result.corrections:
         lines.append(f"## Pending — {now} (corrections)")
         for c in result.corrections:
-            lines.append(f"- **{c['type']}**: \"{c['matched']}\"")
-            lines.append(f"  > {c['context'][:200]}")
+            lines.append(f'- **{c["type"]}**: "{_one_line(c["matched"], 200)}"')
+            lines.append(f"  > {_one_line(c['context'], 200)}")
+        lines.append("")
+    else:
+        lines.append(f"## Pending — {now}")
         lines.append("")
 
     if result.confirmations:
         lines.append("### Confirmations")
         for c in result.confirmations:
-            lines.append(f"- **{c['type']}**: \"{c['full_text'][:120]}\"")
+            lines.append(f'- **{c["type"]}**: "{_one_line(c["full_text"], 120)}"')
         lines.append("")
 
     if result.guidance_blocks:
         lines.append("### Guidance")
         for g in result.guidance_blocks:
-            lines.append(f"- {g[:200]}")
+            lines.append(f"- {_one_line(g, 200)}")
         lines.append("")
 
     return "\n".join(lines).strip()
