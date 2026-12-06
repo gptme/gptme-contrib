@@ -181,6 +181,15 @@ def test_partial_trailing_line_in_full_companion_is_tolerated(tmp_path: Path) ->
     assert next(m for m in msgs if m["step_index"] == 2)["content"] == FULL
 
 
+def test_partial_utf8_tail_preserves_complete_companion_events(tmp_path: Path) -> None:
+    compact = _native_session(tmp_path)
+    full = compact.with_name("transcript_full.jsonl")
+    with full.open("ab") as fh:
+        fh.write(b'{"content":"unfinished \xe2\x82')
+    msgs = parse_trajectory(compact)
+    assert next(m for m in msgs if m["step_index"] == 2)["content"] == FULL
+
+
 def test_full_event_is_matched_by_step_not_line_position(tmp_path: Path) -> None:
     compact = _native_session(tmp_path)
     full = compact.with_name("transcript_full.jsonl")
@@ -363,9 +372,120 @@ def test_session_name_requires_native_layout(tmp_path: Path) -> None:
     assert extract_session_name("agy", Path("/x.jsonl")) is None
 
 
+@pytest.mark.parametrize("archived", [False, True])
+def test_index_tracks_independent_companion_mtime(tmp_path: Path, archived: bool) -> None:
+    compact = _native_session(tmp_path)
+    if archived:
+        archived_path = tmp_path / "archive" / "saved.jsonl"
+        _write_jsonl(archived_path, _native_events(truncated=True))
+        _write_jsonl(
+            archived_path.with_name("transcript_full.jsonl"), _native_events(truncated=False)
+        )
+        compact = archived_path
+    full = compact.with_name("transcript_full.jsonl")
+    os.utime(compact, ns=(200_000_000_000, 200_000_000_000))
+    os.utime(full, ns=(100_000_000_000, 100_000_000_000))
+    index = tmp_path / "index.db"
+    assert build_index(path=index, paths=[compact]).indexed == 1
+    assert search_index("remainder", path=index).results
+    events = _native_events(truncated=False)
+    events[2]["content"] = FULL.replace("remainder", "zeppelinX")
+    old_size = full.stat().st_size
+    _write_jsonl(full, events)
+    assert full.stat().st_size == old_size
+    os.utime(full, ns=(150_000_000_000, 150_000_000_000))
+    second = build_index(path=index, paths=[compact])
+    assert second.indexed == 1 and second.unchanged == 0
+    assert search_index("zeppelinX", path=index).results
+    assert not search_index("remainder", path=index).results
+
+
+def test_sync_refreshes_growing_agy_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compact = _native_session(tmp_path, full=False)
+    events = _native_events(truncated=False)[:2]
+    _write_jsonl(compact, events)
+    monkeypatch.setattr(
+        "gptme_sessions.cli._discover_all",
+        lambda **kw: [
+            {
+                "path": compact,
+                "harness": "agy",
+                "model": MODEL,
+                "session_date": date(2026, 12, 6),
+            }
+        ],
+    )
+    store_dir = tmp_path / "store"
+    args = ["--sessions-dir", str(store_dir), "sync", "--signals"]
+    runner = CliRunner()
+    first = runner.invoke(cli, args)
+    assert first.exit_code == 0, (first.output, first.exception)
+    store = SessionStore(sessions_dir=store_dir)
+    (before,) = store.load_all()
+    assert before.outcome == "noop"
+    assert before.input_tokens == 1000
+    more = _native_events(truncated=False)[3:]
+    more[0]["tool_calls"].append({"name": "write_file", "args": {"Path": "/w/src/other.py"}})
+    _write_jsonl(compact, events + more)
+    second = runner.invoke(cli, args)
+    assert second.exit_code == 0, (second.output, second.exception)
+    (after,) = store.load_all()
+    assert after.outcome == "productive"
+    assert after.input_tokens == 1300
+    assert after.duration_seconds == 7
+    assert set(after.deliverables) == {"/w/src/parser.py", "/w/src/other.py"}
+    assert after.trajectory_revision != before.trajectory_revision
+    monkeypatch.setattr(
+        "gptme_sessions.cli.extract_from_path", lambda p: pytest.fail("unchanged re-extracted")
+    )
+    third = runner.invoke(cli, args)
+    assert third.exit_code == 0, (third.output, third.exception)
+    assert "1 unchanged" in third.output
+
+
+def test_sync_refreshes_companion_and_preserves_annotations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compact = _native_session(tmp_path)
+    events = _native_events(truncated=True)
+    events[3]["truncated_fields"] = ["tool_calls"]
+    events[3]["tool_calls"] = []
+    _write_jsonl(compact, events)
+    monkeypatch.setattr(
+        "gptme_sessions.cli._discover_all",
+        lambda **kw: [
+            {"path": compact, "harness": "agy", "model": MODEL, "session_date": date(2026, 12, 6)}
+        ],
+    )
+    store_dir = tmp_path / "store"
+    args = ["--sessions-dir", str(store_dir), "sync", "--signals"]
+    runner = CliRunner()
+    assert runner.invoke(cli, args).exit_code == 0
+    store = SessionStore(sessions_dir=store_dir)
+    (before,) = store.load_all()
+    before.outcome = "failed"
+    before.token_count = 99
+    before.annotated_fields = ["outcome", "token_count"]
+    store.rewrite([before])
+    full = compact.with_name("transcript_full.jsonl")
+    events = _native_events(truncated=False)
+    events[3]["tool_calls"].append({"name": "write_file", "args": {"Path": "/w/new.py"}})
+    _write_jsonl(full, events)
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    (after,) = store.load_all()
+    assert "/w/new.py" in after.deliverables
+    assert after.outcome == "failed"
+    assert after.token_count == 99
+    assert after.trajectory_revision != before.trajectory_revision
+
+
 def test_agy_backfill_fields_are_ones_agy_emits(tmp_path: Path) -> None:
     # A listed field agy never emits would stay None and force re-extraction
     # on every ``sync --signals``.
     usage = extract_usage_agy(parse_trajectory(_native_session(tmp_path)))
     fields = _usage_backfill_fields("agy")
-    assert fields and set(fields) <= set(usage)
+    assert fields == ()  # Missing optional counters do not trigger endless backfill.
+    assert set(fields) <= set(usage)

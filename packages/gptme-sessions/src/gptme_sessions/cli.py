@@ -110,9 +110,7 @@ _COPILOT_BACKFILL_FIELDS: tuple[str, ...] = (
     "context_peak_bytes",
     "session_total_bytes",
 )
-# agy records only model and per-step input/output/cache-read counts; it has no
-# cache-write, context-window or byte metrics.
-_AGY_BACKFILL_FIELDS: tuple[str, ...] = ("model", "input_tokens", "output_tokens")
+
 _DEFAULT_BACKFILL_FIELDS: tuple[str, ...] = (
     "token_count",
     "input_tokens",
@@ -133,17 +131,15 @@ def _usage_backfill_fields(harness: str | None) -> tuple[str, ...]:
     """Record fields that ``sync --signals`` should backfill for ``harness``.
 
     Copilot trajectories never contain token-count fields — only byte metrics
-    and model name are extractable. Pi uses ``trajectory_revision`` as its
+    and model name are extractable. Pi and agy use ``trajectory_revision`` as their
     enrichment marker because several valid route/context fields can be absent;
     missing-field checks would reparse unchanged history forever. Grok Build
     end records carry a terminal ``stopReason`` that older records omitted.
     """
     if harness == "copilot-cli":
         return _COPILOT_BACKFILL_FIELDS
-    if harness == "pi":
+    if harness in {"pi", "agy"}:
         return ()
-    if harness == "agy":
-        return _AGY_BACKFILL_FIELDS
     if harness == "grok-build":
         return (*_DEFAULT_BACKFILL_FIELDS, "stop_reason")
     return _DEFAULT_BACKFILL_FIELDS
@@ -219,13 +215,12 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
     return changed
 
 
-def _refresh_pi_extract_result(record: SessionRecord, result: dict) -> bool:
-    """Monotonically refresh source-derived fields on a resumed Pi session.
+def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
+    """Monotonically refresh source-derived fields on a resumed Pi/agy session.
 
-    Pi v3 has no terminal session record: a file whose latest assistant turn
-    stopped normally can be resumed later. Preserve caller/manual annotations,
-    while promoting trajectory outcomes, counters, and discovered deliverables
-    as the append-only native tree grows.
+    A file whose latest assistant turn stopped normally can be resumed later.
+    Preserve caller/manual annotations, while promoting trajectory outcomes,
+    counters, and discovered deliverables as the append-only history grows.
     """
     changed = _apply_extract_result_to_record(record, result)
 
@@ -2840,44 +2835,55 @@ def sync(
                 for field in _usage_backfill_fields(existing.harness)
             )
             source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
-            # Cheap backfill for non-Pi harnesses: stamp revision once the
-            # source file is still readable. Does not re-extract. Pi keeps
+            # Cheap backfill for non-resumable harnesses: stamp revision once
+            # the source file is still readable. Pi and agy keep
             # revision as an extract-success marker so a failed extract can
             # retry instead of looking "up to date".
             if (
-                existing.harness != "pi"
+                existing.harness not in {"pi", "agy"}
                 and source_revision is not None
                 and existing.trajectory_revision is None
                 and "trajectory_revision" not in existing.annotated_fields
             ):
                 existing.trajectory_revision = source_revision
                 needs_update = True
-            pi_source_changed = (
-                existing.harness == "pi"
+            resumable_source_changed = (
+                existing.harness in {"pi", "agy"}
                 and source_revision is not None
                 and (
                     source_revision != existing.trajectory_revision
-                    or existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                    or (
+                        existing.harness == "pi"
+                        and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                    )
                 )
             )
 
             if (
                 with_signals
                 and traj_path.is_file()
-                and (existing.outcome == "unknown" or usage_backfill_needed or pi_source_changed)
+                and (
+                    existing.outcome == "unknown"
+                    or usage_backfill_needed
+                    or resumable_source_changed
+                )
             ):
                 if not dry_run:
                     try:
                         result = extract_from_path(traj_path)
-                        if existing.harness == "pi":
-                            needs_update |= _refresh_pi_extract_result(existing, result)
+                        if existing.harness in {"pi", "agy"}:
+                            needs_update |= _refresh_resumable_extract_result(existing, result)
                             # Persist the revision captured before extraction.
-                            # If Pi appends concurrently, the next sync sees a
+                            # If the source appends concurrently, the next sync sees a
                             # different revision and re-extracts the unseen tail.
                             if existing.trajectory_revision != source_revision:
                                 existing.trajectory_revision = source_revision
                                 needs_update = True
-                            if existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION:
+                            if (
+                                existing.harness == "pi"
+                                and existing.trajectory_extract_version
+                                != PI_EXTRACTION_SCHEMA_VERSION
+                            ):
                                 existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
                                 needs_update = True
                         else:

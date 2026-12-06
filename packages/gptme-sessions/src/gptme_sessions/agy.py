@@ -65,14 +65,16 @@ def _read_jsonl_tolerant(path: Path) -> list[dict]:
     """Read JSON objects from *path*, skipping blank/malformed (e.g. partial) lines."""
     records: list[dict] = []
     try:
-        with open(path, encoding="utf-8") as fh:
+        # Decode each line independently: a writer can leave a partial UTF-8
+        # code point at EOF without invalidating earlier complete records.
+        with open(path, "rb") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    record = json.loads(line)
-                except (json.JSONDecodeError, ValueError, RecursionError):
+                    record = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
                     continue
                 if isinstance(record, dict):
                     records.append(record)
@@ -94,12 +96,29 @@ def native_full_companion(path: Path) -> Path | None:
     Index freshness must include this file: agy can rewrite the full event
     without touching the compact line that points at it.
     """
+    companion = full_companion_path(path)
+    if companion is None:
+        return None
     if (
         path.name == "transcript.jsonl"
         and path.parent.name == "logs"
         and path.parent.parent.name == ".system_generated"
     ):
-        return path.with_name(AGY_FULL_COMPANION)
+        return companion
+    # Explicit archive paths can have any basename. Match the parser's first
+    # JSON object, not the original directory layout, when a companion exists.
+    if companion.is_file():
+        try:
+            with path.open(encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(record, dict):
+                        return companion if is_agy_native_record(record) else None
+        except (OSError, UnicodeDecodeError):
+            pass
     return None
 
 

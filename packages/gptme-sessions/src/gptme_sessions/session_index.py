@@ -326,7 +326,10 @@ def _source_fingerprint(source: Path) -> tuple[int, int]:
         except OSError:
             return size, mtime_ns
         size += cst.st_size
-        mtime_ns = max(mtime_ns, cst.st_mtime_ns)
+        # Preserve both timestamps independently in the existing INTEGER slot.
+        # max() hides same-size changes to an older companion.
+        stamp = f"{mtime_ns}:{cst.st_mtime_ns}".encode()
+        mtime_ns = int.from_bytes(hashlib.blake2b(stamp, digest_size=8).digest(), "big") >> 1
     return size, mtime_ns
 
 
