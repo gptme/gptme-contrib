@@ -111,7 +111,8 @@ Global option: `--db PATH`.
 An agent on several machines has no mutual exclusion: each SQLite DB is local.
 For namespaces that must be exclusive across hosts (default: `agent-msg:reply:`),
 one machine is the **home** and the others claim through it over SSH. Pin the
-verb with a forced command on the home host:
+verb with a forced command on the home host. The `command=...,restrict` form is
+**required**, not optional: without it the key gets a full shell on the home.
 
 ```text
 command="gptme-coordination --db /home/bob/agent/state/coordination/coord.db claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
@@ -127,6 +128,12 @@ host's own `--home local` claims, or there are two authorities.
   fix the request/configuration or retry the unavailable home, never act without a grant.
 - A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current
   fence, so a holder that slept past its TTL cannot finish the new holder's claim.
+- `remote-claim status` exits 1 when another agent holds an unexpired lease (or
+  completed the key), 0 otherwise. An expired lease is reported as `expired`,
+  retaining its historical holder/fence/expiry for diagnostics; either caller
+  can attempt a new claim. Expiry is evaluated on the home host's clock.
+  Status is only a snapshot, **not permission to act** (even absent/expired keys
+  exit 0): obtain a successful `claim` and its fence before acting.
 - A completed reply key is never granted again.
 - The fence also guards the reply itself: send it with
   `gptmail agent reply MSG --fence N`, and the receiver (`gptmail agent receive`)

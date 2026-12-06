@@ -41,6 +41,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -173,7 +174,18 @@ def serve_request(
         current = work.get(key)
 
         if op == "status":
-            return {**base, "ok": True, **_view(current)}
+            view = _view(current)
+            # Decide expiry on the home clock, at the same second precision as
+            # the SQLite claim/complete CAS. Keep the old grant for diagnostics.
+            if (
+                current is not None
+                and current.status == "claimed"
+                and current.expires_at is not None
+                and current.expires_at
+                < datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+            ):
+                view["status"] = "expired"
+            return {**base, "ok": True, **view}
 
         if op == "claim":
             granted = work.claim(agent, key, ttl_minutes=req["ttl_minutes"])
@@ -227,6 +239,9 @@ def request(
     """
     body = json.dumps(payload)
     started = time.monotonic()
+    if home.startswith("-"):
+        # ssh would parse it as an option (e.g. -oProxyCommand=...).
+        return _unreachable(payload, home, "home must not start with '-'", started)
     if home == "local":
         if db_path is None:
             raise ValueError("home='local' needs db_path")
@@ -244,6 +259,7 @@ def request(
         "-o",
         f"ConnectTimeout={max(1, int(connect_timeout))}",
         *ssh_options,
+        "--",
         home,
         serve_command,
     ]
@@ -263,6 +279,13 @@ def request(
         detail = (proc.stderr or proc.stdout).strip().splitlines()
         reason = detail[-1] if detail else f"ssh exit {proc.returncode}"
         return _unreachable(payload, home, reason, started)
+    if any(response.get(f) != payload.get(f) for f in ("op", "key", "agent")):
+        # A refusal before parsing carries no op/key/agent; either way the
+        # response does not answer this request, so the caller must not act.
+        if not response.get("error"):
+            return _unreachable(
+                payload, home, "response does not match request", started
+            )
     response["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
     return response
 
@@ -287,4 +310,12 @@ def exit_code(response: dict[str, Any]) -> int:
         return EXIT_UNREACHABLE
     if response.get("error"):
         return EXIT_ERROR
-    return EXIT_GRANTED if response.get("ok") else EXIT_DENIED
+    if not response.get("ok"):
+        return EXIT_DENIED
+    if (
+        response.get("op") == "status"
+        and response.get("status") in ("claimed", "completed")
+        and response.get("holder") != response.get("agent")
+    ):
+        return EXIT_DENIED
+    return EXIT_GRANTED

@@ -318,3 +318,119 @@ def test_completed_reply_survives_vacuum(db: Path) -> None:
         assert work.get("task:ordinary") is None
     again = _serve(db, op="claim", key=KEY, agent="bob-workstation")
     assert not again["ok"] and again["reason"] == "completed"
+
+
+def test_ssh_argv_ends_options_before_home(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        seen.append(argv)
+        payload = json.loads(str(kwargs["input"]))
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"ok": True, **payload}), stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    payload = {"op": "status", "key": KEY, "agent": "bob"}
+    assert request("home1", payload)["ok"]
+    assert seen[0][seen[0].index("home1") - 1] == "--"
+    out = request("-oProxyCommand=touch /tmp/x", payload)
+    assert out["unreachable"] and len(seen) == 1
+
+
+def test_mismatched_response_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    payload = {"op": "claim", "key": KEY, "agent": "bob"}
+    other = {"ok": True, "op": "claim", "key": KEY, "agent": "bob-other"}
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a[0], 0, stdout=json.dumps(other), stderr=""
+        ),
+    )
+    out = request("home1", payload)
+    assert out["unreachable"] and exit_code(out) == EXIT_UNREACHABLE
+
+
+def test_status_exits_nonzero_when_another_agent_holds(db: Path) -> None:
+    _serve(db, op="claim", key=KEY, agent="bob-a")
+    mine = request("local", {"op": "status", "key": KEY, "agent": "bob-a"}, db_path=db)
+    theirs = request(
+        "local", {"op": "status", "key": KEY, "agent": "bob-b"}, db_path=db
+    )
+    absent = request(
+        "local", {"op": "status", "key": KEY + "x", "agent": "bob-b"}, db_path=db
+    )
+    assert exit_code(mine) == EXIT_GRANTED
+    assert exit_code(theirs) == EXIT_DENIED
+    assert exit_code(absent) == EXIT_GRANTED
+
+
+@pytest.mark.parametrize("agent", ["bob-laptop", "bob-workstation"])
+def test_status_reports_expired_lease_as_claimable(db: Path, agent: str) -> None:
+    old = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
+            (KEY,),
+        )
+    status = request("local", {"op": "status", "key": KEY, "agent": agent}, db_path=db)
+    assert status["status"] == "expired"
+    assert status["holder"] == "bob-laptop"  # historical holder, not a grant
+    assert exit_code(status) == EXIT_GRANTED
+    grant = _serve(db, op="claim", key=KEY, agent=agent)
+    assert grant["ok"] and grant["fence"] == old["fence"] + 1
+
+
+@pytest.mark.parametrize(
+    "seconds, expected", [(-1, "expired"), (0, "claimed"), (1, "claimed")]
+)
+def test_status_expiry_matches_sqlite_second_precision(
+    db: Path, monkeypatch: pytest.MonkeyPatch, seconds: int, expected: str
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from gptme_coordination import remote
+
+    now = datetime(2026, 12, 6, 12, 0, 0, 500000, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def]
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(remote, "datetime", Clock)
+    _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE work SET expires_at = ? WHERE task_id = ?",
+            ((now + timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S"), KEY),
+        )
+    status = _serve(db, op="status", key=KEY, agent="bob-workstation")
+    assert status["status"] == expected
+    assert exit_code(status) == (EXIT_GRANTED if expected == "expired" else EXIT_DENIED)
+
+
+@pytest.mark.parametrize("agent", ["bob-laptop", "bob-workstation"])
+def test_status_completed_key_does_not_expire(db: Path, agent: str) -> None:
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    assert _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"])[
+        "ok"
+    ]
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
+            (KEY,),
+        )
+    status = _serve(db, op="status", key=KEY, agent=agent)
+    assert status["status"] == "completed"
+    assert exit_code(status) == (EXIT_GRANTED if agent == "bob-laptop" else EXIT_DENIED)
+    assert not _serve(db, op="claim", key=KEY, agent=agent)["ok"]

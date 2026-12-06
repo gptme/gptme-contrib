@@ -41,7 +41,7 @@ def _local_claim(home: str, cmd: str, key: str, agent: str) -> dict:
                 "-o",
                 "BatchMode=yes",
                 home,
-                f"{cmd} claim {shlex.quote(key)} {agent}",
+                f"{cmd} claim {shlex.quote(key)} {shlex.quote(agent)}",
             ],
             capture_output=True,
             text=True,
