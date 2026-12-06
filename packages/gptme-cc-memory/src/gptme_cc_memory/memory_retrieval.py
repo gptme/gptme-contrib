@@ -8,13 +8,18 @@ state (confidence, recency, injection count).
 from __future__ import annotations
 
 import json
+import logging
 import math
+import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from gptme_cc_memory.schema import MemoryFile, discover_memory_files
+
+logger = logging.getLogger(__name__)
 
 # Stopwords for lexical scoring
 STOPWORDS: frozenset[str] = frozenset(
@@ -182,21 +187,63 @@ def _lexical_score(
     return score, overlap[:5]
 
 
+def _quarantine_state_file(state_file: Path) -> None:
+    """Move an unreadable state file aside so the next save cannot overwrite it."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = state_file.with_name(f"{state_file.name}.corrupt-{stamp}")
+    try:
+        os.replace(state_file, backup)
+    except OSError:
+        return  # already moved by a concurrent hook, or not movable
+    logger.warning("Corrupt memory state %s moved to %s", state_file, backup)
+
+
 def load_memory_state(state_file: Path) -> dict[str, dict[str, Any]]:
-    """Load persistent memory retrieval state from JSON."""
+    """Load persistent memory retrieval state from JSON.
+
+    A missing or unreadable (I/O error) file yields an empty state. A file that
+    exists but is not a valid JSON object is moved aside to
+    ``<name>.corrupt-<timestamp>`` rather than left in place, so the following
+    save does not silently destroy the per-memory history it contained.
+    """
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, json.JSONDecodeError):
+    except OSError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        _quarantine_state_file(state_file)
+        return {}
+    if not isinstance(data, dict):
+        _quarantine_state_file(state_file)
+        return {}
+    return data
 
 
 def save_memory_state(state: dict[str, dict[str, Any]], state_file: Path) -> None:
-    """Save persistent memory retrieval state to JSON."""
+    """Save persistent memory retrieval state to JSON.
+
+    Written to a temp file and renamed into place, so concurrent readers never
+    observe a truncated file.
+    """
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    state_file.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=state_file.parent, prefix=f".{state_file.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, state_file)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def select_relevant_memories(

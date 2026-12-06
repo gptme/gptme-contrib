@@ -164,6 +164,43 @@ class TestMemoryState:
         state_file.write_text("not valid json")
         assert load_memory_state(state_file) == {}
 
+    def test_corrupted_state_is_quarantined_not_deleted(self, state_file: Path):
+        state_file.write_text("not valid json")
+        assert load_memory_state(state_file) == {}
+        assert not state_file.exists()
+        backups = list(state_file.parent.glob(f"{state_file.name}.corrupt-*"))
+        assert len(backups) == 1
+        assert backups[0].read_text() == "not valid json"
+
+    def test_non_object_state_is_quarantined(self, state_file: Path):
+        state_file.write_text("[1, 2]")
+        assert load_memory_state(state_file) == {}
+        assert len(list(state_file.parent.glob(f"{state_file.name}.corrupt-*"))) == 1
+
+    def test_torn_state_keeps_original_bytes_after_injection(self, state_file: Path):
+        save_memory_state(
+            {f"mem{i}": {"confidence": 0.95, "references": 9} for i in range(5)}, state_file
+        )
+        torn = state_file.read_text()[:40]
+        state_file.write_text(torn)
+        record_memory_injections(["mem0"], state_file=state_file)
+        backups = list(state_file.parent.glob(f"{state_file.name}.corrupt-*"))
+        assert [b.read_text() for b in backups] == [torn]
+        assert sorted(load_memory_state(state_file)) == ["mem0"]
+
+    def test_save_is_atomic_and_leaves_no_temp_files(self, state_file: Path):
+        save_memory_state({"a": {"references": 1}}, state_file)
+        save_memory_state({"a": {"references": 2}}, state_file)
+        assert load_memory_state(state_file)["a"]["references"] == 2
+        assert [p.name for p in state_file.parent.iterdir()] == [state_file.name]
+
+    def test_failed_save_preserves_existing_state(self, state_file: Path):
+        save_memory_state({"a": {"references": 1}}, state_file)
+        with pytest.raises(TypeError):
+            save_memory_state({"a": {"bad": object()}}, state_file)  # type: ignore[dict-item]
+        assert load_memory_state(state_file)["a"]["references"] == 1
+        assert [p.name for p in state_file.parent.iterdir()] == [state_file.name]
+
 
 class TestRenderRelevantMemoryBlock:
     def test_empty_entries(self):
