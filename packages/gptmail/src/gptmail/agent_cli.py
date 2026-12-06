@@ -65,6 +65,7 @@ from gptmail.transport.agent import (
 )
 from gptmail.transport.receive import (
     MAX_MESSAGE_BYTES,
+    MAX_REPLY_FENCE,
     ReceiveError,
     check_original_command,
     mailbox_inbox,
@@ -1531,7 +1532,17 @@ def ack(message_id: str, mailbox: str | None) -> None:
 @click.argument("message_id")
 @click.argument("content", required=False)
 @click.option("--mailbox", default=None, help="Restrict lookup to a specific mailbox.")
-def reply(message_id: str, content: str | None, mailbox: str | None) -> None:
+@click.option(
+    "--fence",
+    type=click.IntRange(min=1, max=MAX_REPLY_FENCE),
+    default=None,
+    help=(
+        "Cross-host reply-claim fence (the grant's epoch from "
+        "'gptme-coordination remote-claim'). The receiver refuses a reply to the "
+        "same message carrying a lower fence than one it already accepted."
+    ),
+)
+def reply(message_id: str, content: str | None, mailbox: str | None, fence: int | None) -> None:
     """Reply to an inbox message, threading via in_reply_to."""
     resolved = _resolve_message(message_id, folder="inbox", mailbox=mailbox)
     if resolved is None:
@@ -1571,7 +1582,7 @@ def reply(message_id: str, content: str | None, mailbox: str | None) -> None:
         # The inbox filename is local; receive-only peers retain the sender's
         # original ID in frontmatter for reply links across the wire.
         parent_id = str(original.get("message_id") or local_id)
-        reply_id = transport.send(recipient, subject, body, reply_to=parent_id)
+        reply_id = transport.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
         if _delivery_failed(reply_id, mailbox=mailbox_name):
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "

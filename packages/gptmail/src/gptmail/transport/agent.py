@@ -282,6 +282,7 @@ class AgentTransport:
         in_reply_to: str | None = None,
         reply_expected: bool = True,
         session_id: str | None = None,
+        reply_fence: int | None = None,
     ) -> str:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta: dict[str, object] = {
@@ -300,6 +301,10 @@ class AgentTransport:
             meta["session_id"] = session_id
         if not reply_expected:
             meta["reply_expected"] = False
+        if reply_fence is not None:
+            # The cross-host reply-claim epoch: the receiver refuses a reply to
+            # the same parent carrying a lower fence than one it already accepted.
+            meta["reply_fence"] = reply_fence
         frontmatter = yaml.dump(
             meta, default_flow_style=False, allow_unicode=True, sort_keys=False
         ).rstrip()
@@ -335,6 +340,7 @@ class AgentTransport:
         reply_to: str | None = None,
         references: list[str] | None = None,
         reply_expected: bool = True,
+        reply_fence: int | None = None,
     ) -> str:
         """Write a message to the outbox and (optionally) deliver it.
 
@@ -342,6 +348,7 @@ class AgentTransport:
         single ``in_reply_to`` link rather than a full ancestor chain, so only
         the immediate parent (``reply_to``) is recorded. ``reply_expected=False``
         marks an informational message that receivers omit from their reply queue.
+        ``reply_fence`` (replies only) carries the cross-host reply-claim epoch.
         Returns the message ID (outbox filename). Requires the workspace secret
         scanner even for local-only sends; raises a payload-free ``ValueError``
         before publication when scanning is unavailable, fails, or blocks.
@@ -355,6 +362,7 @@ class AgentTransport:
             in_reply_to=reply_to,
             reply_expected=reply_expected,
             session_id=current_session_id(),
+            reply_fence=reply_fence,
         )
         # Local outboxes can be synced independently of the delivery callback.
         # Check the exact rendered bytes before either publication boundary.
