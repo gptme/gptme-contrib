@@ -190,11 +190,13 @@ def is_erik_agent_message(detail: str) -> bool:
     direct mention, so it gets the same timeout floor: a 900 s fast-lane session
     was cut while its commit was still running (2026-11-12, mail
     20261112-112321).
+
+    Only the first ``sender=`` field counts: the detail is
+    ``file=... sender=<actual> subject=...``, so a later ``sender=erik`` in a
+    peer's subject must not take over the classification (gptme-contrib#2504).
     """
-    return any(
-        is_principal_sender(sender)
-        for sender in re.findall(r"(?:^|[\s;])sender=([^\s;]+)", detail, re.IGNORECASE)
-    )
+    match = re.search(r"(?:^|[\s;])sender=([^\s;]+)", detail, re.IGNORECASE)
+    return match is not None and is_principal_sender(match.group(1))
 
 
 # --- Data classes ---
