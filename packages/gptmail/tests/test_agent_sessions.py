@@ -905,3 +905,68 @@ def test_agent_sessions_imports_no_email_stack() -> None:
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     assert "CLEAN" in result.stdout
+
+
+def test_list_sessions_does_not_unlink_dead_pid_allowlist_policy(
+    workspace: Path,
+) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(
+        messages_dir,
+        "worker",
+        agent="erbot",
+        pid=99999999,
+        allowed_senders=["trusted"],
+    )
+    reg_path = agent_sessions.session_file_path(messages_dir, "worker")
+    assert reg_path.is_file()
+
+    # Listing live sessions hides the dead PID but keeps the allowlist policy file on disk.
+    assert agent_sessions.list_sessions(messages_dir, prune_stale=True) == []
+    assert reg_path.is_file()
+
+    # A restarted inbox-watch --session still inherits allowed_senders=["trusted"].
+    session_inbox = messages_dir / "mailboxes" / "session-worker" / "inbox"
+    _write_msg(
+        session_inbox,
+        "20261206-101000-000001-untrusted-ping.md",
+        sender="untrusted",
+        subject="Blocked",
+        mailbox="session-worker",
+    )
+    _write_msg(
+        session_inbox,
+        "20261206-101001-000002-trusted-ping.md",
+        sender="trusted",
+        subject="Allowed",
+        mailbox="session-worker",
+    )
+    r = CliRunner().invoke(agent, ["inbox-watch", "--session", "worker", "--once", "--json"])
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.output.strip())
+    assert data["from"] == "trusted"
+    assert data["subject"] == "Allowed"
+
+
+def test_inbox_watch_json_handles_non_string_yaml_frontmatter_values(
+    workspace: Path,
+) -> None:
+    inbox = workspace / "messages" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    # YAML parses unquoted ISO dates as datetime.date; --json must not crash on TypeError.
+    msg = inbox / "20261206-101100-000001-peer1-date-to.md"
+    msg.write_text(
+        "---\n"
+        "from: peer1\n"
+        "to: 2026-01-01\n"
+        "subject: Date recipient\n"
+        "timestamp: '2026-12-06T10:11:00Z'\n"
+        "read: false\n"
+        "---\n\nhello\n",
+        encoding="utf-8",
+    )
+    r = CliRunner().invoke(agent, ["inbox-watch", "--once", "--json"])
+    assert r.exit_code == 0, r.output
+    payload = json.loads(r.output.strip())
+    assert payload["from"] == "peer1"
+    assert payload["to"] == "2026-01-01"

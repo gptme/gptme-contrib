@@ -20,13 +20,15 @@ Email-stack-free by construction: imports only stdlib, ``click``,
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 import re
 import socket
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -198,6 +200,35 @@ def _extract_registration_allowed_senders(reg: dict[str, Any], path: Path) -> se
     return senders
 
 
+def _can_unlink_stale(data: dict[str, Any]) -> bool:
+    """Return True when a dead-PID registration can safely be unlinked.
+
+    Registrations carrying an explicit ``allowed_senders`` restriction stay on
+    disk after their tracked PID exits (still hidden from live listings and
+    replaceable by a new ``register_session``) so a routine ``sessions`` call
+    cannot silently drop the sender allowlist before ``inbox-watch --session``
+    reads it.
+    """
+    return data.get("allowed_senders") is None
+
+
+@contextmanager
+def _session_registry_lock(messages_dir: Path) -> Iterator[None]:
+    """Serialize read-check-write registration updates on this host."""
+    root = sessions_dir(messages_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".register.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def get_session(
     messages_dir: Path,
     name: str,
@@ -208,8 +239,9 @@ def get_session(
     """Return the session registration for ``name``.
 
     Registrations with ``pid is None`` are manual/long-lived and never pruned.
-    Registrations with a dead tracked PID are pruned when ``prune_stale=True``
-    (unless ``include_stale=True``) and omitted unless ``include_stale=True``.
+    Registrations with a dead tracked PID are omitted unless
+    ``include_stale=True`` and unlinked when ``prune_stale=True`` unless they
+    carry an ``allowed_senders`` policy that ``inbox-watch`` must inherit.
     """
     path = session_file_path(messages_dir, name)
     if not path.is_file():
@@ -218,7 +250,7 @@ def get_session(
     if data is None:
         return None
     if _registration_is_stale(data):
-        if prune_stale and not include_stale:
+        if prune_stale and not include_stale and _can_unlink_stale(data):
             path.unlink(missing_ok=True)
         if not include_stale:
             return None
@@ -233,7 +265,8 @@ def list_sessions(
     """List active registered sessions on this host, pruning dead tracked PIDs.
 
     Manual/long-lived registrations (``pid is None``) are always kept until
-    explicitly unregistered.
+    explicitly unregistered. Stale registrations with ``allowed_senders`` are
+    hidden from the live list without deleting their allowlist policy file.
     """
     root = sessions_dir(messages_dir)
     if not root.is_dir():
@@ -249,7 +282,7 @@ def list_sessions(
         if data is None:
             continue
         if _registration_is_stale(data):
-            if prune_stale:
+            if prune_stale and _can_unlink_stale(data):
                 path.unlink(missing_ok=True)
             continue
         live.append(data)
@@ -287,21 +320,6 @@ def register_session(
     ):
         raise ValueError(f"pid must be a positive integer (got {resolved_pid!r}).")
 
-    existing = get_session(messages_dir, normalized, prune_stale=True)
-    if existing is not None and not force:
-        existing_pid = existing.get("pid")
-        same_live_owner = existing_pid is not None and existing_pid == resolved_pid
-        if not same_live_owner:
-            owner_desc = (
-                f"live PID {existing_pid}"
-                if existing_pid is not None
-                else "an active manual registration (no PID)"
-            )
-            raise FileExistsError(
-                f"Session '{normalized}' is already registered by {owner_desc}. "
-                "Use --force to replace it."
-            )
-
     record: dict[str, Any] = {
         "session": normalized,
         "agent": agent.strip().lower(),
@@ -314,10 +332,24 @@ def register_session(
         "allowed_senders": allowed_senders,
     }
 
-    root = sessions_dir(messages_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    path = session_file_path(messages_dir, normalized)
-    write_private_text(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    with _session_registry_lock(messages_dir):
+        existing = get_session(messages_dir, normalized, prune_stale=True)
+        if existing is not None and not force:
+            existing_pid = existing.get("pid")
+            same_live_owner = existing_pid is not None and existing_pid == resolved_pid
+            if not same_live_owner:
+                owner_desc = (
+                    f"live PID {existing_pid}"
+                    if existing_pid is not None
+                    else "an active manual registration (no PID)"
+                )
+                raise FileExistsError(
+                    f"Session '{normalized}' is already registered by {owner_desc}. "
+                    "Use --force to replace it."
+                )
+
+        path = session_file_path(messages_dir, normalized)
+        write_private_text(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 
 
@@ -776,7 +808,7 @@ def attach_session_commands(
             for event in events:
                 emitted.add(str(event["id"]))
                 line = (
-                    json.dumps(event, sort_keys=True)
+                    json.dumps(event, sort_keys=True, default=str)
                     if json_output
                     else format_inbox_event_text(event)
                 )
