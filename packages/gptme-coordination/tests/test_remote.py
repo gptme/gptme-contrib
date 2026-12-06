@@ -120,6 +120,7 @@ def test_racing_contenders_get_exactly_one_grant(db: Path) -> None:
             t.start()
         for t in threads:
             t.join()
+        assert len(results) == len(threads), "a contender crashed without a response"
         winners = [r["agent"] for r in results if r["ok"]]
         assert len(winners) == 1
         assert {r["holder"] for r in results} == set(winners)
@@ -289,3 +290,31 @@ def test_trial_local_timeout_is_counted(monkeypatch: pytest.MonkeyPatch) -> None
         "timeout",
     )
     assert out["unreachable_responses"] == 1 and out["no_winner"] == 1
+
+
+@pytest.mark.parametrize("ttl", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_ttl_is_refused_before_db(db: Path, ttl: float) -> None:
+    out = _serve(db, op="claim", key=KEY, agent="bob", ttl_minutes=ttl)
+    assert not out["ok"] and "ttl_minutes" in out["error"]
+    assert exit_code(out) == 2 and not db.exists()
+
+
+def test_completed_reply_survives_vacuum(db: Path) -> None:
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    assert _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"])[
+        "ok"
+    ]
+    with CoordinationDB(db) as home:
+        work = WorkClaimManager(home)
+        assert work.claim("bob", "task:ordinary")
+        assert work.complete("bob", "task:ordinary")
+        home.conn.execute("UPDATE work SET completed_at=datetime('now', '-2 hours')")
+        assert (
+            work.vacuum_expired(completed_age_hours=1)["completed_older_than_1h"] == 1
+        )
+        assert work.get("task:ordinary") is None
+    again = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert not again["ok"] and again["reason"] == "completed"

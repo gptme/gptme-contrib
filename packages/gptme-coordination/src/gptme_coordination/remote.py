@@ -34,6 +34,7 @@ granted again, unlike task keys, which this package lets an agent reclaim.
 from __future__ import annotations
 
 import json
+import math
 import re
 import socket
 import sqlite3
@@ -127,9 +128,12 @@ def parse_request(
     if isinstance(ttl, bool) or not isinstance(ttl, int | float):
         raise RequestError("ttl_minutes must be a number")
     try:
-        req["ttl_minutes"] = min(max(float(ttl), MIN_TTL_MINUTES), MAX_TTL_MINUTES)
+        ttl = float(ttl)
     except OverflowError as exc:
         raise RequestError("ttl_minutes is too large") from exc
+    if not math.isfinite(ttl):
+        raise RequestError("ttl_minutes must be finite")
+    req["ttl_minutes"] = min(max(ttl, MIN_TTL_MINUTES), MAX_TTL_MINUTES)
 
     if op in ("complete", "abandon"):
         fence = req.get("fence")

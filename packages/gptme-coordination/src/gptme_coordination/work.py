@@ -507,6 +507,7 @@ class WorkClaimManager:
     ) -> dict[str, int]:
         """Delete old completed and abandoned work claims.
 
+        Completed reply keys are permanent deduplication records, not leases.
         Returns counts of deleted rows per status.
         """
         counts: dict[str, int] = {}
@@ -517,7 +518,8 @@ class WorkClaimManager:
                 """DELETE FROM work
                 WHERE status = 'completed'
                   AND completed_at IS NOT NULL
-                  AND completed_at < datetime('now', ? || ' hours')""",
+                  AND completed_at < datetime('now', ? || ' hours')
+                  AND task_id NOT GLOB 'agent-msg:reply:*'""",
                 (str(-completed_age_hours),),
             )
             counts[f"completed_older_than_{completed_age_hours}h"] = result.rowcount
