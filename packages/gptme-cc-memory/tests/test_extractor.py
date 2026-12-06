@@ -98,6 +98,40 @@ class TestExtractSessionContext:
         result = extract_session_context(messages)
         assert result["tool_call_count"] == 2
 
+    def test_message_without_content_key(self):
+        result = extract_session_context(
+            [{"role": "human"}, {"role": "assistant"}]
+        )
+        assert result["goal"] == ""
+        assert result["last_turn"] == ""
+        assert result["message_count"] == 2
+
+    def test_null_content(self):
+        result = extract_session_context(
+            [{"role": "human", "content": None}, {"role": "assistant", "content": None}]
+        )
+        assert result["goal"] == ""
+        assert result["last_turn"] == ""
+
+    def test_block_list_content_is_rendered_as_text(self):
+        messages = [
+            {
+                "role": "human",
+                "content": [
+                    {"type": "text", "text": "fix the bug"},
+                    {"type": "image", "source": {}},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+            },
+        ]
+        result = extract_session_context(messages)
+        assert result["goal"] == "fix the bug"
+        assert result["last_turn"] == "done"
+        assert "{" not in result["goal"]
+
     def test_empty_trajectory(self):
         result = extract_session_context(EMPTY_TRAJECTORY)
         assert result["goal"] is None

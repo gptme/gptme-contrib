@@ -198,6 +198,28 @@ def detect_guidance_blocks(
     return blocks
 
 
+def _content_text(msg: dict[str, Any]) -> str:
+    """Return a message's content as plain text.
+
+    Tolerates a missing key, ``null``, and API-style block lists (the text
+    blocks are joined; other block types are skipped).
+    """
+    content = msg.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "\n".join(parts)
+    return str(content)
+
+
 def extract_session_context(
     messages: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -209,8 +231,10 @@ def extract_session_context(
     human_messages = [m for m in messages if m.get("role") == "human"]
     assistant_messages = [m for m in messages if m.get("role") == "assistant"]
 
-    first_user_msg = human_messages[0]["content"][:200] if human_messages else None
-    last_assistant_msg = assistant_messages[-1]["content"][:300] if assistant_messages else None
+    first_user_msg = _content_text(human_messages[0])[:200] if human_messages else None
+    last_assistant_msg = (
+        _content_text(assistant_messages[-1])[:300] if assistant_messages else None
+    )
 
     # Count tool calls across all messages
     tool_call_count = 0
