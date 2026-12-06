@@ -304,3 +304,27 @@ def test_emit_end_keeps_final_event_merged_into_placeholder(tmp_path, monkeypatc
     assert cli.main(["emit-start", "--hostname", "h1", "--session-id", "s1"]) == 0
     assert cli.main(["emit-end", "--hostname", "h1", "--session-id", "s1"]) == 0
     assert deleted == []
+
+
+def test_emit_end_fallback_duration_ends_now_not_in_the_future(tmp_path, monkeypatch):
+    """With no saved start, `--duration D` is the session length: the block ends now."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(core, "state_dir", lambda: tmp_path / "state")
+    sent: list = []
+
+    class _Stub(AWClient):
+        def ensure_bucket(self, *a, **k):
+            return False
+
+        def heartbeat(self, bucket_id, event, pulsetime):
+            sent.append(event)
+            return 1
+
+    monkeypatch.setattr(cli, "AWClient", _Stub)
+    assert cli.main(["emit-end", "--hostname", "h", "--duration", "600"]) == 0
+    event = sent[0]
+    start = datetime.fromisoformat(str(event.timestamp).replace("Z", "+00:00"))
+    end_offset = start.timestamp() + event.duration - datetime.now(timezone.utc).timestamp()
+    assert event.duration == 600
+    assert abs(end_offset) < 5, f"event ends {end_offset:.0f}s from now"

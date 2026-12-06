@@ -98,8 +98,9 @@ def cmd_emit_end(args: argparse.Namespace) -> int:
         duration = (_parse_iso(end) - _parse_iso(start)).total_seconds()
     else:
         # No recorded start (crash / hook gap): fall back to provided duration.
-        start = end
+        # The block ends now, so it starts `duration` seconds earlier.
         duration = float(args.duration or 0.0)
+        start = (_parse_iso(end) - timedelta(seconds=max(duration, 0.0))).isoformat()
 
     # Merge saved start metadata with any fields supplied at emit-end time.
     # CLI args at emit-end take precedence (allows corrections), outcome appended.
