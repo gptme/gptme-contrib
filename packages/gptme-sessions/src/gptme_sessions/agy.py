@@ -206,6 +206,14 @@ def extract_usage_agy(msgs: list[dict]) -> dict[str, Any]:
                 total = _as_count(usage.get("total_tokens"))
                 if total is not None:
                     result["total_tokens"] = total
+                elif all(
+                    field in result
+                    for field in ("input_tokens", "output_tokens", "cache_read_tokens")
+                ):
+                    result["total_tokens"] = sum(
+                        result[field]
+                        for field in ("input_tokens", "output_tokens", "cache_read_tokens")
+                    )
             break
         return result
 
@@ -239,6 +247,18 @@ def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
     from ``GENERIC`` results with ``status == "ERROR"``. Git commits are not
     inferred: results are not linked to the command that produced them.
     """
+    from .signals import _parse_timestamp
+
+    timestamp_key = "recorded_at" if msgs and is_agy_wrapper_meta(msgs[0]) else "created_at"
+    timestamps = [
+        ts
+        for record in msgs
+        if isinstance(value := record.get(timestamp_key), str)
+        and (ts := _parse_timestamp(value)) is not None
+    ]
+    duration_s = (
+        int((max(timestamps) - min(timestamps)).total_seconds()) if len(timestamps) >= 2 else None
+    )
     tool_calls: dict[str, int] = {}
     file_writes: list[str] = []
     journal_paths: list[str] = []
@@ -275,7 +295,7 @@ def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
         "git_commits": [],
         "file_writes": file_writes,
         "journal_paths": list(dict.fromkeys(journal_paths)),
-        "session_duration_s": None,
+        "session_duration_s": duration_s,
         "retry_count": 0,
         "deliverables": list(file_writes),
         "summarizer_fired": False,

@@ -247,11 +247,18 @@ def test_wrapper_usage_is_terminal_totals_only(tmp_path: Path) -> None:
         "input_tokens": 900,
         "output_tokens": 40,
         "cache_read_tokens": 300,
+        "total_tokens": 1240,
     }
 
 
+@pytest.mark.parametrize("shape,expected", [("native", 7), ("wrapper", 5)])
+def test_agy_duration_from_recorded_timestamps(tmp_path: Path, shape: str, expected: int) -> None:
+    path = _native_session(tmp_path) if shape == "native" else _wrapper_session(tmp_path)
+    assert extract_from_path(path)["session_duration_s"] == expected
+
+
 @pytest.mark.parametrize("mode", [[], ["--usage"]], ids=["summary", "usage"])
-@pytest.mark.parametrize("shape", ["native", "wrapper", "wrapper-total-only"])
+@pytest.mark.parametrize("shape", ["native", "wrapper", "wrapper-total-only", "wrapper-components"])
 def test_cli_signals_displays_partial_agy_usage(
     tmp_path: Path, mode: list[str], shape: str
 ) -> None:
@@ -262,7 +269,8 @@ def test_cli_signals_displays_partial_agy_usage(
         path = _wrapper_session(tmp_path)
         records = parse_trajectory(path)
         total = 1240
-        records[-1]["usage"]["total_tokens"] = total
+        if shape != "wrapper-components":
+            records[-1]["usage"]["total_tokens"] = total
         if shape == "wrapper-total-only":
             records[-1]["usage"] = {"total_tokens": total}
         _write_jsonl(path, records)
