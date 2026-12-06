@@ -113,8 +113,9 @@ def inject_memories(
         # Whole-section budget admission: sections are admitted in priority
         # order while they fit in ``max_chars``.  One-shot files are only
         # cleared for what was actually delivered; an oversized one-shot file
-        # is delivered line-by-line up to the budget and the undelivered tail
-        # is written back for the next prompt.
+        # is delivered line-by-line up to the budget (a single oversized line
+        # by character prefix) and the undelivered tail is written back for
+        # the next prompt.
         admitted: list[str] = []
         # (file, undelivered remainder) — remainder "" means fully delivered
         one_shot_outcomes: list[tuple[Path, str]] = []
@@ -140,6 +141,22 @@ def inject_memories(
                     admitted.append(candidate)
                     one_shot_outcomes.append((path, "".join(lines[n:]).strip()))
                     return
+            # A normal line waits for the next prompt's full budget rather
+            # than being fragmented to fill space left by earlier sections.
+            if fits([f"{header}{lines[0].rstrip()}\n\n"]):
+                return
+            # The first line exceeds even the full budget: deliver the longest
+            # prefix that fits so it drains instead of blocking the file forever.
+            lo, hi = 0, len(content) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fits([*admitted, f"{header}{content[:mid].rstrip()}\n\n"]):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo and content[:lo].strip():
+                admitted.append(f"{header}{content[:lo].rstrip()}\n\n")
+                one_shot_outcomes.append((path, content[lo:].strip()))
 
         # 1. Guidance (one-shot, cleared after delivery)
         if guidance_file:

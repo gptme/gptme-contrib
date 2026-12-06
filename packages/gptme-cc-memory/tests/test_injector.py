@@ -304,6 +304,49 @@ class TestBudgetAdmission:
         assert seen == lines
         assert guidance.read_text() == ""
 
+    def test_oversized_single_line_drains_across_prompts(self, tmp_path: Path):
+        mem_dir, meta, guidance, _ = self._setup(tmp_path)
+        long_line = "".join(f"W{i:05d}" for i in range(1500))  # 9000 chars, no newline
+        guidance.write_text(f"{long_line}\nSHORT-TAIL-RULE")
+
+        delivered = ""
+        for _ in range(10):
+            out = inject_memories("hello", mem_dir, meta, guidance_file=guidance)
+            if out is None:
+                break
+            assert len(out) <= 4000
+            delivered += out.removeprefix("## Guidance").strip() + "\n"
+        assert guidance.read_text() == ""
+        assert "".join(delivered.split()) == long_line + "SHORT-TAIL-RULE"
+
+    def test_short_session_context_waits_for_full_budget(self, tmp_path: Path):
+        mem_dir, meta, guidance, ctx = self._setup(tmp_path)
+        guidance.write_text("G" * 3937)
+        instruction = "Continue the pre-commit hook review."
+        ctx.write_text(instruction)
+
+        out = inject_memories(
+            "hello",
+            mem_dir,
+            meta,
+            guidance_file=guidance,
+            pending_session_context_file=ctx,
+        )
+        assert out is not None and len(out) <= 4000
+        assert "## Previous Session Context" not in out
+        assert ctx.read_text() == instruction
+        assert guidance.read_text() == ""
+
+        next_out = inject_memories(
+            "hello",
+            mem_dir,
+            meta,
+            guidance_file=guidance,
+            pending_session_context_file=ctx,
+        )
+        assert next_out == f"## Previous Session Context\n\n{instruction}"
+        assert ctx.read_text() == ""
+
     def test_session_context_delivered_when_it_fits(self, tmp_path: Path):
         mem_dir, meta, guidance, ctx = self._setup(tmp_path)
         guidance.write_text("short rule")
