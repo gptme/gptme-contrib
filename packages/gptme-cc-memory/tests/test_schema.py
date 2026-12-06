@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 
 from gptme_cc_memory.schema import (
     discover_memory_files,
@@ -219,3 +220,35 @@ Archived: git workflow. Archived: pytest. Archived: code review. Archived: CI/CD
             "archived-memories" not in names
         ), "MEMORY-archive.md was discovered as a recall candidate but must be excluded"
         assert len(entries) == 1  # only the real feedback entry
+
+
+class TestMalformedFrontmatterShapes:
+    """Valid YAML with the wrong shape must skip that file, not raise."""
+
+    GOOD = "---\nname: good\ndescription: d\nmetadata:\n  type: feedback\n---\nBody\n"
+
+    @pytest.mark.parametrize(
+        "frontmatter",
+        [
+            "name: bad\ndescription: d\nmetadata:\n",
+            "name: bad\ndescription: d\nmetadata: foo\n",
+            "name: bad\ndescription: d\nmetadata:\n  type: user\naliases: foo\n",
+            "name: bad\ndescription: d\nmetadata:\n  type: user\naliases: [1, 2]\n",
+            "name: bad\ndescription: d\nmetadata:\n  type: user\naliases:\n",
+        ],
+    )
+    def test_bad_shape_is_skipped(self, tmp_path: Path, frontmatter: str, caplog):
+        (tmp_path / "good.md").write_text(self.GOOD)
+        (tmp_path / "bad.md").write_text(f"---\n{frontmatter}---\nBody\n")
+        with caplog.at_level("WARNING"):
+            entries = discover_memory_files(tmp_path)
+        assert [e.name for e in entries] == ["good"]
+        assert "bad.md" in caplog.text
+
+    def test_validate_does_not_raise_on_bad_shape(self):
+        errors = validate_memory_file(
+            {"name": "x", "description": "d", "metadata": None, "aliases": "foo"},
+            "body",
+        )
+        assert any("metadata" in e for e in errors)
+        assert any("aliases" in e for e in errors)

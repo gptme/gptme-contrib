@@ -160,6 +160,23 @@ class TestInjectMemories:
         )
         assert result is None  # Nothing to inject
 
+    def test_malformed_memory_file_does_not_disable_injection(self, tmp_path: Path):
+        """One wrong-shaped memory file must not suppress every other memory."""
+        mem_dir = tmp_path / "memory"
+        mem_dir.mkdir()
+        (mem_dir / "good.md").write_text(
+            "---\nname: good\ndescription: pytest fixtures\nmetadata:\n"
+            "  type: feedback\n---\nAlways use pytest fixtures.\n"
+        )
+        (mem_dir / "bad.md").write_text("---\nname: bad\ndescription: d\nmetadata:\n---\nBody\n")
+        result = inject_memories(
+            "pytest fixtures",
+            memory_dir=mem_dir,
+            metadata_file=tmp_path / "metadata.json",
+        )
+        assert result is not None
+        assert "Always use pytest fixtures" in result
+
     def test_with_guidance(self, tmp_path: Path):
         mem_dir = tmp_path / "memory"
         mem_dir.mkdir()
