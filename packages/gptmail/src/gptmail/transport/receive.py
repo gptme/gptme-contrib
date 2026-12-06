@@ -47,12 +47,14 @@ Email-stack-free, like the rest of ``gptmail.transport.agent``: no
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
 import re
 import tempfile
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -274,8 +276,17 @@ def publish_message(
                 return existing
     inbox.mkdir(parents=True, exist_ok=True)
     fence = meta.get("reply_fence")
-    if fence is not None:
+    if fence is None:
+        return _stage_and_link(raw, inbox, meta)
+    # Hold the fence lock through publication: admitting fence 2 and linking it
+    # must be one step, or a concurrent fence 1 could be admitted after the
+    # ledger moved on yet link into the inbox before fence 2 does.
+    with _reply_fence_lock(inbox):
         _admit_reply_fence(inbox, meta["from"].lower(), meta["in_reply_to"], fence)
+        return _stage_and_link(raw, inbox, meta)
+
+
+def _stage_and_link(raw: str, inbox: Path, meta: dict) -> Path:
     filename = message_filename(meta)
     fd, staged_name = tempfile.mkstemp(prefix=".receive-", dir=inbox)
     staged = Path(staged_name)
@@ -289,44 +300,50 @@ def publish_message(
         staged.unlink(missing_ok=True)
 
 
+@contextlib.contextmanager
+def _reply_fence_lock(inbox: Path) -> Iterator[None]:
+    """Serialize fence admission and inbox publication for one inbox."""
+    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _admit_reply_fence(inbox: Path, sender: str, parent: str, fence: int) -> None:
     """Refuse ``fence`` if a higher one was accepted for this reply, else record it.
 
     The sender is bound by ``--expect-sender``, so one peer cannot raise the
     fence on another peer's replies. Equal fences pass: the same holder may
-    retry or send a follow-up.
+    retry or send a follow-up. The caller holds :func:`_reply_fence_lock`.
     """
     ledger = inbox / REPLY_FENCES_FILE
     key = f"{sender}\n{parent}"
-    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        fences = json.loads(ledger.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        fences = {}
+    except (OSError, ValueError) as exc:
+        # Fail closed: a lost ledger would re-admit every stale reply.
+        raise ReceiveError(f"refused: reply-fence ledger unreadable: {exc}") from exc
+    if not isinstance(fences, dict):
+        raise ReceiveError("refused: reply-fence ledger is not a mapping")
+    accepted = fences.get(key)
+    if accepted is not None and (isinstance(accepted, bool) or not isinstance(accepted, int)):
+        raise ReceiveError(f"refused: reply-fence ledger entry for {parent!r} is corrupt")
+    if accepted is not None and fence < accepted:
+        raise ReceiveError(
+            f"refused: stale reply fence {fence} for {parent!r}; "
+            f"fence {accepted} was already accepted"
+        )
+    if accepted != fence:
+        fences[key] = fence
+        fd, staged = tempfile.mkstemp(prefix=".reply-fences-", dir=inbox)
         try:
-            fences = json.loads(ledger.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            fences = {}
-        except (OSError, ValueError) as exc:
-            # Fail closed: a lost ledger would re-admit every stale reply.
-            raise ReceiveError(f"refused: reply-fence ledger unreadable: {exc}") from exc
-        if not isinstance(fences, dict):
-            raise ReceiveError("refused: reply-fence ledger is not a mapping")
-        accepted = fences.get(key)
-        if accepted is not None and (isinstance(accepted, bool) or not isinstance(accepted, int)):
-            raise ReceiveError(f"refused: reply-fence ledger entry for {parent!r} is corrupt")
-        if accepted is not None and fence < accepted:
-            raise ReceiveError(
-                f"refused: stale reply fence {fence} for {parent!r}; "
-                f"fence {accepted} was already accepted"
-            )
-        if accepted != fence:
-            fences[key] = fence
-            fd, staged = tempfile.mkstemp(prefix=".reply-fences-", dir=inbox)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as output:
-                    json.dump(fences, output, sort_keys=True)
-                os.replace(staged, ledger)
-            except BaseException:
-                Path(staged).unlink(missing_ok=True)
-                raise
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(fences, output, sort_keys=True)
+            os.replace(staged, ledger)
+        except BaseException:
+            Path(staged).unlink(missing_ok=True)
+            raise
 
 
 def mailbox_inbox(messages_dir: Path, mailbox: str) -> Path:
