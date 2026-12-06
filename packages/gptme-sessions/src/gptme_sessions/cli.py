@@ -110,6 +110,9 @@ _COPILOT_BACKFILL_FIELDS: tuple[str, ...] = (
     "context_peak_bytes",
     "session_total_bytes",
 )
+# agy records only model and per-step input/output/cache-read counts; it has no
+# cache-write, context-window or byte metrics.
+_AGY_BACKFILL_FIELDS: tuple[str, ...] = ("model", "input_tokens", "output_tokens")
 _DEFAULT_BACKFILL_FIELDS: tuple[str, ...] = (
     "token_count",
     "input_tokens",
@@ -139,6 +142,8 @@ def _usage_backfill_fields(harness: str | None) -> tuple[str, ...]:
         return _COPILOT_BACKFILL_FIELDS
     if harness == "pi":
         return ()
+    if harness == "agy":
+        return _AGY_BACKFILL_FIELDS
     if harness == "grok-build":
         return (*_DEFAULT_BACKFILL_FIELDS, "stop_reason")
     return _DEFAULT_BACKFILL_FIELDS

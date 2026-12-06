@@ -1003,8 +1003,11 @@ def extract_session_name(harness: str, path: Path) -> str | None:
         return path.parent.name[:8]
     elif harness == "agy":
         # brain/<uuid>/.system_generated/logs/transcript.jsonl; the short prefix
-        # is display only, identity stays the full UUID.
-        return path.parent.parent.parent.name[:8]
+        # is display only, identity stays the full UUID. Wrapper logs and copies
+        # outside that layout have no directory-derived name.
+        if path.parent.name == "logs" and path.parent.parent.name == ".system_generated":
+            return path.parent.parent.parent.name[:8] or None
+        return None
     elif harness == "pi":
         records = _load_pi_native_records(path)
         if records is None:

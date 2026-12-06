@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from gptme_sessions.cli import cli
+from gptme_sessions.agy import extract_usage_agy
+from gptme_sessions.cli import _usage_backfill_fields, cli
 from gptme_sessions.discovery import (
     discover_agy_sessions,
     extract_session_name,
@@ -317,3 +318,17 @@ def test_post_session_records_agy_and_round_trips(tmp_path: Path) -> None:
     assert record.input_tokens == 1300
     assert record.output_tokens == 160
     assert record.trajectory_path and record.trajectory_path.endswith("transcript.jsonl")
+
+
+def test_session_name_requires_native_layout(tmp_path: Path) -> None:
+    assert extract_session_name("agy", _wrapper_session(tmp_path)) is None
+    assert read_transcript(_wrapper_session(tmp_path)).session_name is None
+    assert extract_session_name("agy", Path("/x.jsonl")) is None
+
+
+def test_agy_backfill_fields_are_ones_agy_emits(tmp_path: Path) -> None:
+    # A listed field agy never emits would stay None and force re-extraction
+    # on every ``sync --signals``.
+    usage = extract_usage_agy(parse_trajectory(_native_session(tmp_path)))
+    fields = _usage_backfill_fields("agy")
+    assert fields and set(fields) <= set(usage)
