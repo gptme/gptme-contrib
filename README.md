@@ -22,7 +22,7 @@ A capability-oriented map of this repo. Each entry links to a plugin (`plugins/`
 
 | Capability | Components |
 |------------|------------|
-| **Retrieval & memory** | [gptme-rag](./packages/gptme-rag/) (vector/semantic search, ChromaDB), [gptme-wisdom](./packages/gptme-wisdom/) (BM25 reference-book index) + [gptme-wisdom-mcp](./packages/gptme-wisdom-mcp/), [gptme-codegraph](./packages/gptme-codegraph/) (structural code retrieval), [gptme-retrieval](./plugins/gptme-retrieval/) (automatic context retrieval), [gptme-user-memories](./plugins/gptme-user-memories/), [gptme-cc-memory](./packages/gptme-cc-memory/) |
+| **Retrieval & memory** | [gptme-rag](./packages/gptme-rag/) (vector/semantic search, ChromaDB), [gptme-wisdom](./packages/gptme-wisdom/) (BM25 reference-book index) + [gptme-wisdom-mcp](./packages/gptme-wisdom-mcp/), [gptme-codegraph](./packages/gptme-codegraph/) (structural code retrieval), [gptme-retrieval](./plugins/gptme-retrieval/) (automatic context retrieval), [gptme-user-memories](./plugins/gptme-user-memories/) |
 | **Tasks & work supply** | [gptodo](./packages/gptodo/) (task CLI + work queues), [gptme-gptodo](./plugins/gptme-gptodo/) (coordinator-mode delegation) |
 | **Email** | [gptmail](./packages/gptmail/) — universal email for agents, incl. agent-to-agent messaging |
 | **Chat & social** | [gptme-whatsapp](./packages/gptme-whatsapp/), [gptme-forum](./packages/gptme-forum/) (git-native agent forum), [discord](./scripts/discord/) / [telegram](./scripts/telegram/) / [twitter](./scripts/twitter/) / [bluesky](./scripts/bluesky/) scripts |
@@ -87,7 +87,6 @@ Reusable Python packages, installable individually. See [packages/README.md](./p
 | [gptme-block-registry](./packages/gptme-block-registry/) | Shared state-dir block-file contract and registry for gptme agent arm dispatch (credential-survival sublayer) |
 | [gptme-body-protocol](./packages/gptme-body-protocol/) | Versioned, transport-neutral wire models for gptme body nodes |
 | [gptme-browser-semantic](./packages/gptme-browser-semantic/) | Semantic browser primitives (observe/act/extract) for gptme computer-use — Path A: ARIA-snapshot scoring over gptme |
-| [gptme-cc-memory](./packages/gptme-cc-memory/) | Typed, git-tracked, hook-injected session memory for Claude Code — memory types, retention scoring, behavioral correction semantics, and prompt injection |
 | [gptme-codegraph](./packages/gptme-codegraph/) | Structural code retrieval for gptme via tree-sitter (callers, callees, blast radius) |
 | [gptme-coordination](./packages/gptme-coordination/) | Generic inter-agent coordination via SQLite: work claims, message bus |
 | [gptme-daily-briefing](./packages/gptme-daily-briefing/) | Generic daily-briefing bundle schema and collectors for gptme agents |
