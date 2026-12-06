@@ -759,3 +759,121 @@ def test_receive_allows_alias_syntax_in_body(tmp_path: Path) -> None:
 def test_absolute_receive_request_still_refuses_other_commands(original: str) -> None:
     with pytest.raises(ReceiveError, match="refused command"):
         check_original_command(original)
+
+
+# -- reply fencing (gptme-contrib#2797) --------------------------------------
+
+
+def _fenced_reply(fence: object, *, parent: str | None = "orig.md", body: str = "Answer") -> str:
+    lines = ["---", "from: alice", "to: bob", "subject: 'Re: Question'"]
+    if parent is not None:
+        lines.append(f"in_reply_to: {parent}")
+    lines.append(f"reply_fence: {fence}")
+    return "\n".join(lines) + f"\n---\n\n{body}\n"
+
+
+def test_stale_reply_fence_is_refused_after_newer_holder(tmp_path: Path) -> None:
+    """The laptop that slept past its lease (fence 1) cannot reply after the
+    workstation's takeover reply (fence 2) has landed."""
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(2, body="Workstation answer"), inbox)
+    with pytest.raises(ReceiveError, match="stale reply fence 1"):
+        publish_message(_fenced_reply(1, body="Late laptop answer"), inbox)
+    assert [p.read_text().count("Workstation") for p in inbox.glob("*.md")] == [1]
+
+
+def test_reply_fence_equal_or_higher_passes(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(1, body="First"), inbox)
+    publish_message(_fenced_reply(1, body="Follow-up from same holder"), inbox)
+    publish_message(_fenced_reply(3, body="Newer holder"), inbox)
+    assert len(list(inbox.glob("*.md"))) == 3
+
+
+def test_reply_fence_is_scoped_per_parent_and_sender(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(5, parent="a.md"), inbox)
+    publish_message(_fenced_reply(1, parent="b.md"), inbox)
+    carol = _fenced_reply(1, parent="a.md").replace("from: alice", "from: carol")
+    publish_message(carol, inbox)
+    assert len(list(inbox.glob("*.md"))) == 3
+
+
+def test_unfenced_reply_is_unaffected_by_the_ledger(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(4), inbox)
+    unfenced = _fenced_reply(4).replace("reply_fence: 4\n", "")
+    publish_message(unfenced, inbox)
+    assert len(list(inbox.glob("*.md"))) == 2
+
+
+@pytest.mark.parametrize(
+    ("fence", "parent", "match"),
+    [
+        ("true", "orig.md", "must be an integer"),
+        ("'2'", "orig.md", "must be an integer"),
+        ("1.5", "orig.md", "must be an integer"),
+        ("0", "orig.md", "out of range"),
+        (str(2**63), "orig.md", "out of range"),
+        ("1", None, "requires 'in_reply_to'"),
+    ],
+)
+def test_malformed_reply_fence_is_refused(
+    tmp_path: Path, fence: str, parent: str | None, match: str
+) -> None:
+    inbox = tmp_path / "inbox"
+    with pytest.raises(ReceiveError, match=match):
+        publish_message(_fenced_reply(fence, parent=parent), inbox)
+    assert not inbox.exists() or not list(inbox.glob("*.md"))
+
+
+def test_unreadable_reply_fence_ledger_fails_closed(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / ".reply-fences.json").write_text("{not json")
+    with pytest.raises(ReceiveError, match="ledger unreadable"):
+        publish_message(_fenced_reply(1), inbox)
+    assert not list(inbox.glob("*.md"))
+
+
+def test_reply_cli_carries_fence_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_agent_scanner: None
+) -> None:
+    """``agent reply --fence N`` renders a fence the real receiver enforces."""
+    from gptmail.transport.agent import AgentTransport, meta_of
+
+    alice_root = tmp_path / "alice"
+    bob_root = tmp_path / "bob"
+    alice = AgentTransport(alice_root / "messages", "alice")
+    original_id = alice.send("bob", "Question", "Original question")
+    original = publish_message(
+        (alice.outbox / original_id).read_text(), bob_root / "messages" / "inbox"
+    )
+    monkeypatch.setenv("AGENT_NAME", "bob")
+    monkeypatch.setattr(agent_cli, "_repo_root", lambda: bob_root)
+    monkeypatch.setattr(agent_cli, "_load_agents", lambda **kw: {})
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda *a, **kw: lambda *a: True)
+    result = CliRunner().invoke(agent, ["reply", original.name, "Answer", "--fence", "2"])
+    assert result.exit_code == 0, result.output
+    reply_path = next((bob_root / "messages" / "outbox").glob("*.md"))
+    assert meta_of(reply_path)["reply_fence"] == 2
+    publish_message(reply_path.read_text(), alice.inbox)
+    stale = reply_path.read_text().replace("reply_fence: 2", "reply_fence: 1")
+    stale = stale.replace(meta_of(reply_path)["message_id"], "stale-copy.md")
+    with pytest.raises(ReceiveError, match="stale reply fence 1"):
+        publish_message(stale, alice.inbox)
+
+
+def test_reply_cli_rejects_non_positive_fence(workspace: Path) -> None:
+    result = CliRunner().invoke(agent, ["reply", "whatever.md", "Answer", "--fence", "0"])
+    assert result.exit_code == 2
+    assert "--fence" in result.output
+
+
+def test_corrupt_reply_fence_entry_fails_closed(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / ".reply-fences.json").write_text('{"alice\\norig.md": "9"}')
+    with pytest.raises(ReceiveError, match="corrupt"):
+        publish_message(_fenced_reply(1), inbox)
+    assert not list(inbox.glob("*.md"))

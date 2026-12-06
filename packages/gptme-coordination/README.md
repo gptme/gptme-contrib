@@ -128,6 +128,11 @@ host's own `--home local` claims, or there are two authorities.
 - A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current
   fence, so a holder that slept past its TTL cannot finish the new holder's claim.
 - A completed reply key is never granted again.
+- The fence also guards the reply itself: send it with
+  `gptmail agent reply MSG --fence N`, and the receiver (`gptmail agent receive`)
+  refuses a reply carrying a lower fence than one it already accepted for that
+  message. A late holder that delivers *before* the new holder is still accepted;
+  only the lease covers that window.
 - Agent ids must differ per host or session; the same id on two hosts is one holder.
 - `--expect-agent-prefix bob` trusts all matching callers as one agent family,
   not as isolated hosts: any such key can name `bob-laptop` or `bob-workstation`.

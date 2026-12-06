@@ -33,6 +33,13 @@ Security properties enforced here (the receiver is the trust boundary):
   staging file in the inbox and hard-linked into place, so a reader never sees a
   partial file and a concurrent publication cannot overwrite an existing
   message. Arrival time is receiver-stamped (the sender's mtime is discarded).
+- **Reply fencing.** A reply may carry ``reply_fence``, the epoch of the
+  sender's cross-host ``agent-msg:reply:`` claim (gptme-contrib#2797). Per
+  (sender, ``in_reply_to``) the inbox records the highest fence it accepted and
+  refuses a lower one, so a holder that slept past its lease cannot deliver
+  after the new holder's reply has landed. It cannot stop a late holder that
+  delivers *first*; that window belongs to the claim lease. Replies without a
+  fence are accepted as before.
 
 Email-stack-free, like the rest of ``gptmail.transport.agent``: no
 ``imaplib``/``smtplib`` imports, so it runs in an isolated LXC.
@@ -40,6 +47,8 @@ Email-stack-free, like the rest of ``gptmail.transport.agent``: no
 
 from __future__ import annotations
 
+import fcntl
+import json
 import os
 import re
 import tempfile
@@ -53,6 +62,13 @@ from gptmail.transport.agent import _FM_DELIM, meta_of, split_frontmatter
 
 #: A single message, not a bulk import. Guards the receiver against a stream.
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+
+#: Claim epochs are SQLite integers; anything larger is not a real fence.
+MAX_REPLY_FENCE = 2**63 - 1
+
+#: Per-inbox ledger of the highest accepted reply fence. Dot-prefixed, so
+#: readers that glob ``*.md`` never see it.
+REPLY_FENCES_FILE = ".reply-fences.json"
 
 #: Client commands accepted when ``SSH_ORIGINAL_COMMAND`` is set. Under a forced
 #: command sshd runs the forced command anyway; this only decides whether the
@@ -182,6 +198,15 @@ def validate_message(
     parent = meta.get("in_reply_to")
     if parent is not None and not isinstance(parent, str):
         raise ReceiveError("refused: 'in_reply_to' must be a string")
+    fence = meta.get("reply_fence")
+    if fence is not None:
+        # bool is an int subclass; YAML ``true`` is not a fence.
+        if isinstance(fence, bool) or not isinstance(fence, int):
+            raise ReceiveError("refused: 'reply_fence' must be an integer")
+        if not 1 <= fence <= MAX_REPLY_FENCE:
+            raise ReceiveError("refused: 'reply_fence' is out of range")
+        if not parent:
+            raise ReceiveError("refused: 'reply_fence' requires 'in_reply_to'")
     sender = meta["from"].lower()
     recipient = meta["to"].lower()
     subject = meta["subject"].strip()
@@ -247,8 +272,11 @@ def publish_message(
                 and prior_sender.lower() == meta["from"].lower()
             ):
                 return existing
-    filename = message_filename(meta)
     inbox.mkdir(parents=True, exist_ok=True)
+    fence = meta.get("reply_fence")
+    if fence is not None:
+        _admit_reply_fence(inbox, meta["from"].lower(), meta["in_reply_to"], fence)
+    filename = message_filename(meta)
     fd, staged_name = tempfile.mkstemp(prefix=".receive-", dir=inbox)
     staged = Path(staged_name)
     try:
@@ -259,6 +287,46 @@ def publish_message(
         return _link_no_clobber(staged, inbox, filename)
     finally:
         staged.unlink(missing_ok=True)
+
+
+def _admit_reply_fence(inbox: Path, sender: str, parent: str, fence: int) -> None:
+    """Refuse ``fence`` if a higher one was accepted for this reply, else record it.
+
+    The sender is bound by ``--expect-sender``, so one peer cannot raise the
+    fence on another peer's replies. Equal fences pass: the same holder may
+    retry or send a follow-up.
+    """
+    ledger = inbox / REPLY_FENCES_FILE
+    key = f"{sender}\n{parent}"
+    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fences = json.loads(ledger.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            fences = {}
+        except (OSError, ValueError) as exc:
+            # Fail closed: a lost ledger would re-admit every stale reply.
+            raise ReceiveError(f"refused: reply-fence ledger unreadable: {exc}") from exc
+        if not isinstance(fences, dict):
+            raise ReceiveError("refused: reply-fence ledger is not a mapping")
+        accepted = fences.get(key)
+        if accepted is not None and (isinstance(accepted, bool) or not isinstance(accepted, int)):
+            raise ReceiveError(f"refused: reply-fence ledger entry for {parent!r} is corrupt")
+        if accepted is not None and fence < accepted:
+            raise ReceiveError(
+                f"refused: stale reply fence {fence} for {parent!r}; "
+                f"fence {accepted} was already accepted"
+            )
+        if accepted != fence:
+            fences[key] = fence
+            fd, staged = tempfile.mkstemp(prefix=".reply-fences-", dir=inbox)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    json.dump(fences, output, sort_keys=True)
+                os.replace(staged, ledger)
+            except BaseException:
+                Path(staged).unlink(missing_ok=True)
+                raise
 
 
 def mailbox_inbox(messages_dir: Path, mailbox: str) -> Path:
