@@ -319,6 +319,34 @@ class TestBudgetAdmission:
         assert guidance.read_text() == ""
         assert "".join(delivered.split()) == long_line + "SHORT-TAIL-RULE"
 
+    def test_short_session_context_waits_for_full_budget(self, tmp_path: Path):
+        mem_dir, meta, guidance, ctx = self._setup(tmp_path)
+        guidance.write_text("G" * 3937)
+        instruction = "Continue the pre-commit hook review."
+        ctx.write_text(instruction)
+
+        out = inject_memories(
+            "hello",
+            mem_dir,
+            meta,
+            guidance_file=guidance,
+            pending_session_context_file=ctx,
+        )
+        assert out is not None and len(out) <= 4000
+        assert "## Previous Session Context" not in out
+        assert ctx.read_text() == instruction
+        assert guidance.read_text() == ""
+
+        next_out = inject_memories(
+            "hello",
+            mem_dir,
+            meta,
+            guidance_file=guidance,
+            pending_session_context_file=ctx,
+        )
+        assert next_out == f"## Previous Session Context\n\n{instruction}"
+        assert ctx.read_text() == ""
+
     def test_session_context_delivered_when_it_fits(self, tmp_path: Path):
         mem_dir, meta, guidance, ctx = self._setup(tmp_path)
         guidance.write_text("short rule")

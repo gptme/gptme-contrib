@@ -141,9 +141,12 @@ def inject_memories(
                     admitted.append(candidate)
                     one_shot_outcomes.append((path, "".join(lines[n:]).strip()))
                     return
-            # Not even the first line fits: deliver the longest prefix that
-            # does, so an oversized line still drains across prompts instead
-            # of blocking the file forever.
+            # A normal line waits for the next prompt's full budget rather
+            # than being fragmented to fill space left by earlier sections.
+            if fits([f"{header}{lines[0].rstrip()}\n\n"]):
+                return
+            # The first line exceeds even the full budget: deliver the longest
+            # prefix that fits so it drains instead of blocking the file forever.
             lo, hi = 0, len(content) - 1
             while lo < hi:
                 mid = (lo + hi + 1) // 2
