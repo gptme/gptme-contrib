@@ -36,6 +36,13 @@ from .gptme_tool_calls import (
     result_call_index,
     tool_format_calls,
 )
+from .agy import (
+    extract_signals_agy,
+    extract_usage_agy,
+    is_agy_native,
+    is_agy_records,
+    restore_truncated_fields,
+)
 from .pi import (
     PiSessionFormatError,
     active_pi_records,
@@ -1347,11 +1354,18 @@ def _codex_reasoning_effort(msgs: list[dict]) -> str | None:
 
 def parse_trajectory(jsonl_path: Path) -> list[dict]:
     """Parse a JSONL trajectory file into a list of records."""
-    msgs = []
+    msgs: list[dict] = []
     pi_session = False
-    with open(jsonl_path, encoding="utf-8") as f:
-        for line_number, line in enumerate(f, start=1):
-            line = line.strip()
+    with open(jsonl_path, "rb") as f:
+        for line_number, raw_line in enumerate(f, start=1):
+            try:
+                line = raw_line.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                # Native agy is a live append stream, including non-ASCII
+                # tool output. Keep complete events before a partial UTF-8 tail.
+                if is_agy_native(msgs):
+                    continue
+                raise
             if not line:
                 continue
             try:
@@ -1383,13 +1397,16 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
             msgs.append(record)
             if len(msgs) == 1 and is_pi_session_header(record):
                 pi_session = True
+    if is_agy_native(msgs):
+        msgs = restore_truncated_fields(msgs, jsonl_path)
     return msgs
 
 
 def _detect_format(msgs: list[dict]) -> str:
     """Detect trajectory format from parsed JSONL records.
 
-    Returns one of: 'gptme', 'claude_code', 'codex', 'copilot', 'grok', 'pi'.
+    Returns one of: 'gptme', 'claude_code', 'codex', 'copilot', 'grok', 'pi',
+    'agy'.
 
     Detection heuristics (checked in order):
     - **Codex**: first record has type='session_meta' with originator='codex_exec'
@@ -1412,6 +1429,11 @@ def _detect_format(msgs: list[dict]) -> str:
         if is_pi_session_header(first):
             validate_pi_records(msgs)
             return "pi"
+        # agy: native step events, or a runner wrapper whose session_meta names
+        # the harness. Checked before the generic heuristics: the wrapper's
+        # user/result rows would otherwise read as Claude Code.
+        if is_agy_records(msgs):
+            return "agy"
         # Codex: first line is always session_meta
         if first.get("type") == "session_meta":
             payload = first.get("payload") or {}
@@ -4853,6 +4875,10 @@ def extract_from_path(jsonl_path: Path) -> dict:
     elif fmt == "grok":
         signals = extract_signals_grok(msgs)
         usage = extract_usage_grok(msgs)
+    elif fmt == "agy":
+        signals = extract_signals_agy(msgs)
+        signals["deliverable_details"] = _ordered_deliverable_details(signals["deliverables"], {})
+        usage = extract_usage_agy(msgs)
     else:
         signals = extract_signals(msgs)
         usage = extract_usage_gptme(msgs)

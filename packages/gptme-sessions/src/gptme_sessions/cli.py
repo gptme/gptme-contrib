@@ -21,6 +21,7 @@ from .discovery import (
     discover_codex_sessions,
     discover_copilot_sessions,
     discover_gptme_sessions,
+    discover_agy_sessions,
     discover_pi_sessions,
     extract_cc_cwd,
     extract_cc_model,
@@ -74,7 +75,7 @@ logger = logging.getLogger(__name__)
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
 # Pi can already be recorded from an explicitly supplied native trajectory.
 # Automatic Pi discovery remains a separate retention slice.
-POST_SESSION_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi"]
+POST_SESSION_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
 
 # Maps usage dict keys (from extract_from_path) to SessionRecord field names.
 _USAGE_FIELD_MAP: dict[str, str] = {
@@ -109,6 +110,7 @@ _COPILOT_BACKFILL_FIELDS: tuple[str, ...] = (
     "context_peak_bytes",
     "session_total_bytes",
 )
+
 _DEFAULT_BACKFILL_FIELDS: tuple[str, ...] = (
     "token_count",
     "input_tokens",
@@ -129,14 +131,14 @@ def _usage_backfill_fields(harness: str | None) -> tuple[str, ...]:
     """Record fields that ``sync --signals`` should backfill for ``harness``.
 
     Copilot trajectories never contain token-count fields — only byte metrics
-    and model name are extractable. Pi uses ``trajectory_revision`` as its
+    and model name are extractable. Pi and agy use ``trajectory_revision`` as their
     enrichment marker because several valid route/context fields can be absent;
     missing-field checks would reparse unchanged history forever. Grok Build
     end records carry a terminal ``stopReason`` that older records omitted.
     """
     if harness == "copilot-cli":
         return _COPILOT_BACKFILL_FIELDS
-    if harness == "pi":
+    if harness in {"pi", "agy"}:
         return ()
     if harness == "grok-build":
         return (*_DEFAULT_BACKFILL_FIELDS, "stop_reason")
@@ -213,13 +215,12 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
     return changed
 
 
-def _refresh_pi_extract_result(record: SessionRecord, result: dict) -> bool:
-    """Monotonically refresh source-derived fields on a resumed Pi session.
+def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
+    """Monotonically refresh source-derived fields on a resumed Pi/agy session.
 
-    Pi v3 has no terminal session record: a file whose latest assistant turn
-    stopped normally can be resumed later. Preserve caller/manual annotations,
-    while promoting trajectory outcomes, counters, and discovered deliverables
-    as the append-only native tree grows.
+    A file whose latest assistant turn stopped normally can be resumed later.
+    Preserve caller/manual annotations, while promoting trajectory outcomes,
+    counters, and discovered deliverables as the append-only history grows.
     """
     changed = _apply_extract_result_to_record(record, result)
 
@@ -371,7 +372,7 @@ def _judge_fields(
 # Keep discovery's wider harness set separate from the post-session choices.
 # This also lets the route-metadata slice add Pi post-session support without
 # making the otherwise independent follow-up branches conflict at this block.
-DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi"]
+DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
 
 
 def _discover_all(
@@ -467,6 +468,17 @@ def _discover_all(
                     "session_date": session_date_from_path("pi", p),
                     "session_name": session_name,
                     "project": project,
+                }
+            )
+    if harness_filter in (None, "agy"):
+        for p in discover_agy_sessions(start, today):
+            discovered.append(
+                {
+                    "harness": "agy",
+                    "path": p,
+                    "session_date": session_date_from_path("agy", p),
+                    "session_name": extract_session_name("agy", p),
+                    "project": None,
                 }
             )
 
@@ -2200,6 +2212,16 @@ def discover(
                 }
             )
 
+    if harness in (None, "agy"):
+        for p in discover_agy_sessions(start, today):
+            discovered.append(
+                {
+                    "harness": "agy",
+                    "path": str(p),
+                    "session_date": session_date_from_path("agy", p),
+                }
+            )
+
     # Sort chronologically across all harnesses; entries without a date sort last.
     discovered.sort(key=lambda e: e.get("session_date") or date.max)
 
@@ -2380,10 +2402,10 @@ def signals(
         if u:
             if u.get("total_tokens", 0) > 0:
                 click.echo(
-                    f"input={u['input_tokens']} "
-                    f"output={u['output_tokens']} "
-                    f"cache_read={u['cache_read_tokens']} "
-                    f"cache_create={u['cache_creation_tokens']} "
+                    f"input={u.get('input_tokens', 0)} "
+                    f"output={u.get('output_tokens', 0)} "
+                    f"cache_read={u.get('cache_read_tokens', 0)} "
+                    f"cache_create={u.get('cache_creation_tokens', 0)} "
                     f"total={u['total_tokens']}"
                 )
             elif u.get("rate_limit_primary_pct") is not None:
@@ -2424,9 +2446,9 @@ def signals(
         if "total_tokens" in u:
             click.echo(
                 f"Tokens: {u['total_tokens']:,} total "
-                f"(in={u['input_tokens']:,} out={u['output_tokens']:,} "
-                f"cache_create={u['cache_creation_tokens']:,} "
-                f"cache_read={u['cache_read_tokens']:,})"
+                f"(in={u.get('input_tokens', 0):,} out={u.get('output_tokens', 0):,} "
+                f"cache_create={u.get('cache_creation_tokens', 0):,} "
+                f"cache_read={u.get('cache_read_tokens', 0):,})"
             )
         elif u.get("rate_limit_primary_pct") is not None:
             primary = u["rate_limit_primary_pct"]
@@ -2813,44 +2835,55 @@ def sync(
                 for field in _usage_backfill_fields(existing.harness)
             )
             source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
-            # Cheap backfill for non-Pi harnesses: stamp revision once the
-            # source file is still readable. Does not re-extract. Pi keeps
+            # Cheap backfill for non-resumable harnesses: stamp revision once
+            # the source file is still readable. Pi and agy keep
             # revision as an extract-success marker so a failed extract can
             # retry instead of looking "up to date".
             if (
-                existing.harness != "pi"
+                existing.harness not in {"pi", "agy"}
                 and source_revision is not None
                 and existing.trajectory_revision is None
                 and "trajectory_revision" not in existing.annotated_fields
             ):
                 existing.trajectory_revision = source_revision
                 needs_update = True
-            pi_source_changed = (
-                existing.harness == "pi"
+            resumable_source_changed = (
+                existing.harness in {"pi", "agy"}
                 and source_revision is not None
                 and (
                     source_revision != existing.trajectory_revision
-                    or existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                    or (
+                        existing.harness == "pi"
+                        and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                    )
                 )
             )
 
             if (
                 with_signals
                 and traj_path.is_file()
-                and (existing.outcome == "unknown" or usage_backfill_needed or pi_source_changed)
+                and (
+                    existing.outcome == "unknown"
+                    or usage_backfill_needed
+                    or resumable_source_changed
+                )
             ):
                 if not dry_run:
                     try:
                         result = extract_from_path(traj_path)
-                        if existing.harness == "pi":
-                            needs_update |= _refresh_pi_extract_result(existing, result)
+                        if existing.harness in {"pi", "agy"}:
+                            needs_update |= _refresh_resumable_extract_result(existing, result)
                             # Persist the revision captured before extraction.
-                            # If Pi appends concurrently, the next sync sees a
+                            # If the source appends concurrently, the next sync sees a
                             # different revision and re-extracts the unseen tail.
                             if existing.trajectory_revision != source_revision:
                                 existing.trajectory_revision = source_revision
                                 needs_update = True
-                            if existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION:
+                            if (
+                                existing.harness == "pi"
+                                and existing.trajectory_extract_version
+                                != PI_EXTRACTION_SCHEMA_VERSION
+                            ):
                                 existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
                                 needs_update = True
                         else:
@@ -4022,7 +4055,7 @@ def cost(
 )
 @click.option(
     "--harness",
-    type=click.Choice(["gptme", "claude-code", "codex", "copilot", "pi"]),
+    type=click.Choice(["gptme", "claude-code", "codex", "copilot", "pi", "agy"]),
     default=None,
     help="Limit to a specific harness",
 )
