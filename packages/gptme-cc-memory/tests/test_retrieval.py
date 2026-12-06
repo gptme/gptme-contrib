@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -141,6 +146,24 @@ class TestMemoryState:
     def test_load_empty_state(self, state_file: Path):
         assert load_memory_state(state_file) == {}
 
+    def test_readable_state_survives_unavailable_lock(
+        self, state_file: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from gptme_cc_memory import memory_retrieval
+
+        state = {"memory1": {"injections": 3, "confidence": 0.9}}
+        state_file.write_text(json.dumps(state))
+
+        def unavailable_lock(_):
+            raise PermissionError("read-only sidecar")
+
+        monkeypatch.setattr(memory_retrieval, "_state_lock", unavailable_lock)
+        assert load_memory_state(state_file) == state
+        state_file.write_text("corrupt but readable")
+        assert load_memory_state(state_file) == {}
+        assert state_file.read_text() == "corrupt but readable"
+        assert list(state_file.parent.glob(f"{state_file.name}.corrupt-*")) == []
+
     def test_save_and_load(self, state_file: Path):
         state = {"memory1": {"confidence": 0.9, "references": 3}}
         save_memory_state(state, state_file)
@@ -193,14 +216,20 @@ class TestMemoryState:
         save_memory_state({"a": {"references": 1}}, state_file)
         save_memory_state({"a": {"references": 2}}, state_file)
         assert load_memory_state(state_file)["a"]["references"] == 2
-        assert [p.name for p in state_file.parent.iterdir()] == [state_file.name]
+        assert sorted(p.name for p in state_file.parent.iterdir()) == [
+            state_file.name,
+            state_file.name + ".lock",
+        ]
 
     def test_failed_save_preserves_existing_state(self, state_file: Path):
         save_memory_state({"a": {"references": 1}}, state_file)
         with pytest.raises(TypeError):
             save_memory_state({"a": {"bad": object()}}, state_file)  # type: ignore[dict-item]
         assert load_memory_state(state_file)["a"]["references"] == 1
-        assert [p.name for p in state_file.parent.iterdir()] == [state_file.name]
+        assert sorted(p.name for p in state_file.parent.iterdir()) == [
+            state_file.name,
+            state_file.name + ".lock",
+        ]
 
     def test_quarantine_skips_file_replaced_after_read(self, state_file: Path):
         state_file.write_text("not valid json")
@@ -208,6 +237,99 @@ class TestMemoryState:
         save_memory_state({"a": {"references": 1}}, state_file)
         _quarantine_state_file(state_file, seen)
         assert load_memory_state(state_file)["a"]["references"] == 1
+        assert list(state_file.parent.glob(f"{state_file.name}.corrupt-*")) == []
+
+
+class TestConcurrentState:
+    def test_save_cannot_replace_state_between_quarantine_check_and_move(
+        self, state_file: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Pause quarantine after stat has sampled the corrupt inode."""
+        state_file.write_text("not valid json")
+        checked = threading.Event()
+        saving = threading.Event()
+        saved = threading.Event()
+        original_stat = Path.stat
+        original_replace = os.replace
+        local = threading.local()
+        observations = []
+
+        def stat(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path == state_file and getattr(local, "reader", False):
+                local.calls += 1
+                if local.calls == 2:
+                    checked.set()
+                    assert saving.wait(5)
+                    # With synchronization the writer must wait for quarantine.
+                    observations.append(saved.wait(0.2))
+            return result
+
+        def replace(src, dst):
+            original_replace(src, dst)
+            if Path(dst) == state_file:
+                saved.set()
+
+        def read():
+            local.reader = True
+            local.calls = 0
+            return load_memory_state(state_file)
+
+        def write():
+            assert checked.wait(5)
+            saving.set()
+            save_memory_state({"history": {"references": 9}}, state_file)
+
+        monkeypatch.setattr(Path, "stat", stat)
+        monkeypatch.setattr("os.replace", replace)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reader = pool.submit(read)
+            writer = pool.submit(write)
+            assert reader.result(timeout=10) == {}
+            writer.result(timeout=10)
+
+        assert observations == [False], "save replaced the checked corrupt inode"
+        assert load_memory_state(state_file) == {"history": {"references": 9}}
+        backups = list(state_file.parent.glob(f"{state_file.name}.corrupt-*"))
+        assert [p.read_text() for p in backups] == ["not valid json"]
+
+    def test_concurrent_hook_processes_preserve_injections_and_references(
+        self, state_file: Path, memory_dir: Path
+    ):
+        """Both hook update paths must serialize the full read-modify-write."""
+        worker = """
+import sys
+from pathlib import Path
+from gptme_cc_memory.memory_retrieval import (
+    record_memory_injections, update_memory_state_from_text,
+)
+state_file, memory_dir = map(Path, sys.argv[1:])
+for _ in range(10):
+    record_memory_injections(["never-skip-precommit"], state_file=state_file)
+    update_memory_state_from_text(
+        "Remember never-skip-precommit", memory_dir=memory_dir, state_file=state_file,
+    )
+"""
+        # Include the source path explicitly so subprocesses test this checkout.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).parents[1] / "src")
+        processes = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker, str(state_file), str(memory_dir)], env=env
+            )
+            for _ in range(4)
+        ]
+        try:
+            for process in processes:
+                assert process.wait(timeout=20) == 0
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        entry = load_memory_state(state_file)["never-skip-precommit"]
+        assert entry["injections"] == 40
+        assert entry["references"] == 40
         assert list(state_file.parent.glob(f"{state_file.name}.corrupt-*")) == []
 
 

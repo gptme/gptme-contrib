@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+
 from gptme_cc_memory.schema import MemoryFile, discover_memory_files
 
 logger = logging.getLogger(__name__)
@@ -187,8 +189,18 @@ def _lexical_score(
     return score, overlap[:5]
 
 
+def _state_lock(state_file: Path) -> FileLock:
+    # Lock a stable sidecar, not metadata.json: saves replace that inode.
+    return FileLock(str(state_file) + ".lock")
+
+
 def _quarantine_state_file(state_file: Path, seen: os.stat_result) -> None:
-    """Move an unreadable state file aside so the next save cannot overwrite it.
+    with _state_lock(state_file):
+        _quarantine_state_file_unlocked(state_file, seen)
+
+
+def _quarantine_state_file_unlocked(state_file: Path, seen: os.stat_result) -> None:
+    """Move an unreadable state file aside while holding the state lock.
 
     ``seen`` is the stat of the bytes we failed to parse. If another hook has
     already replaced the path with a different inode, mtime, or size, leave it.
@@ -222,6 +234,18 @@ def load_memory_state(state_file: Path) -> dict[str, dict[str, Any]]:
     save does not silently destroy the per-memory history it contained.
     """
     try:
+        with _state_lock(state_file):
+            return _load_memory_state_unlocked(state_file)
+    except OSError:
+        # Atomic saves make a read-only snapshot safe when the sidecar cannot
+        # be opened (e.g. a read-only workspace). Never quarantine without it.
+        return _load_memory_state_unlocked(state_file, quarantine=False)
+
+
+def _load_memory_state_unlocked(
+    state_file: Path, *, quarantine: bool = True
+) -> dict[str, dict[str, Any]]:
+    try:
         seen = state_file.stat()
         data = json.loads(state_file.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -229,10 +253,12 @@ def load_memory_state(state_file: Path) -> dict[str, dict[str, Any]]:
     except OSError:
         return {}
     except (json.JSONDecodeError, UnicodeDecodeError):
-        _quarantine_state_file(state_file, seen)
+        if quarantine:
+            _quarantine_state_file_unlocked(state_file, seen)
         return {}
     if not isinstance(data, dict):
-        _quarantine_state_file(state_file, seen)
+        if quarantine:
+            _quarantine_state_file_unlocked(state_file, seen)
         return {}
     return data
 
@@ -244,6 +270,11 @@ def save_memory_state(state: dict[str, dict[str, Any]], state_file: Path) -> Non
     observe a truncated file.
     """
     state_file.parent.mkdir(parents=True, exist_ok=True)
+    with _state_lock(state_file):
+        _save_memory_state_unlocked(state, state_file)
+
+
+def _save_memory_state_unlocked(state: dict[str, dict[str, Any]], state_file: Path) -> None:
     payload = json.dumps(state, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         dir=state_file.parent, prefix=f".{state_file.name}.", suffix=".tmp"
@@ -354,14 +385,16 @@ def record_memory_injections(
     """Record that specific memory files were injected into a session."""
     if not keys:
         return
-    state = load_memory_state(state_file)
-    now = datetime.now(timezone.utc).isoformat()
-    for key in keys:
-        entry_state = state.get(key, {})
-        entry_state["last_injected"] = now
-        entry_state["injections"] = int(entry_state.get("injections", 0)) + 1
-        state[key] = entry_state
-    save_memory_state(state, state_file)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    with _state_lock(state_file):
+        state = _load_memory_state_unlocked(state_file)
+        now = datetime.now(timezone.utc).isoformat()
+        for key in keys:
+            entry_state = state.get(key, {})
+            entry_state["last_injected"] = now
+            entry_state["injections"] = int(entry_state.get("injections", 0)) + 1
+            state[key] = entry_state
+        _save_memory_state_unlocked(state, state_file)
 
 
 def _entry_referenced(
@@ -400,21 +433,30 @@ def update_memory_state_from_text(
     if len(text_tokens) < MIN_MATCH_OVERLAP:
         return []
 
-    state = load_memory_state(state_file)
-    now = datetime.now(timezone.utc).isoformat()
-    matched: list[str] = []
+    # Discovery/matching do not depend on state; keep this potentially long
+    # scan outside the transaction so prompt-submit readers need not wait.
+    entries = [
+        entry
+        for entry in discover_memory_files(memory_dir)
+        if _entry_referenced(normalized_text, text_tokens, entry)
+    ]
+    if not entries:
+        return []
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    with _state_lock(state_file):
+        state = _load_memory_state_unlocked(state_file)
+        now = datetime.now(timezone.utc).isoformat()
+        matched: list[str] = []
 
-    for entry in discover_memory_files(memory_dir):
-        if not _entry_referenced(normalized_text, text_tokens, entry):
-            continue
-        matched.append(entry.name)
-        entry_state = state.get(entry.name, {})
-        confidence = max(_confidence(entry, state), entry.default_confidence)
-        entry_state["confidence"] = round(min(1.0, confidence + 0.05), 2)
-        entry_state["last_verified"] = now
-        entry_state["references"] = int(entry_state.get("references", 0)) + 1
-        state[entry.name] = entry_state
+        for entry in entries:
+            matched.append(entry.name)
+            entry_state = state.get(entry.name, {})
+            confidence = max(_confidence(entry, state), entry.default_confidence)
+            entry_state["confidence"] = round(min(1.0, confidence + 0.05), 2)
+            entry_state["last_verified"] = now
+            entry_state["references"] = int(entry_state.get("references", 0)) + 1
+            state[entry.name] = entry_state
 
-    if matched:
-        save_memory_state(state, state_file)
-    return matched
+        if matched:
+            _save_memory_state_unlocked(state, state_file)
+        return matched

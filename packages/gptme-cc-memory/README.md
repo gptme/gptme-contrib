@@ -176,7 +176,11 @@ score = lexical_match × confidence × recency × type_boost × repeat_decay
 
 Entries scoring below 0.85 are dropped. Retrieval state (`last_injected`,
 `injections`, optional `confidence` / `last_verified`) lives in
-`<workspace>/state/cc-memory/metadata.json` — add `state/` to `.gitignore` if
+`<workspace>/state/cc-memory/metadata.json`. A persistent `metadata.json.lock`
+sidecar coordinates reads, corrupt-file quarantine and atomic saves across hook
+processes. Injection/reference updates hold that lock across the full
+read–modify–write operation so concurrent hooks retain each other's history.
+Do not delete the lock file while hooks are running. Add `state/` to `.gitignore` if
 you don't want it tracked.
 
 Files never treated as memory entries: `MEMORY.md`, `MEMORY-archive.md`,
