@@ -175,3 +175,85 @@ class TestInjectMemories:
         assert result is None
         assert guidance.read_text() == "Remember to check tests first."
         assert pending_context.read_text() == "Continue the pre-commit hook review."
+
+
+class TestBudgetAdmission:
+    """One-shot files must only be cleared for content actually delivered."""
+
+    def _setup(self, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+        mem_dir = tmp_path / "memory"
+        mem_dir.mkdir()
+        return (
+            mem_dir,
+            tmp_path / "metadata.json",
+            mem_dir / "guidance.md",
+            mem_dir / "pending-session-context.md",
+        )
+
+    def test_oversized_guidance_keeps_undelivered_tail_and_session_context(self, tmp_path: Path):
+        mem_dir, meta, guidance, ctx = self._setup(tmp_path)
+        lines = [f"RULE-{i:04d}" for i in range(600)]
+        guidance.write_text("\n".join(lines))
+        ctx.write_text("SESSION-CTX-MARKER previous goal")
+
+        out = inject_memories(
+            "hello world",
+            mem_dir,
+            meta,
+            guidance_file=guidance,
+            pending_session_context_file=ctx,
+        )
+        assert out is not None
+        assert len(out) <= 4000
+        delivered = [ln for ln in lines if ln in out]
+        remaining = guidance.read_text().split()
+        # Nothing lost, nothing duplicated: delivered + remaining == original
+        assert delivered + remaining == lines
+        assert delivered and remaining
+        # Session context did not fit, so it must not be cleared
+        assert "SESSION-CTX-MARKER" not in out
+        assert ctx.read_text() == "SESSION-CTX-MARKER previous goal"
+
+    def test_undelivered_remainder_is_delivered_on_next_prompt(self, tmp_path: Path):
+        mem_dir, meta, guidance, _ = self._setup(tmp_path)
+        lines = [f"RULE-{i:04d}" for i in range(600)]
+        guidance.write_text("\n".join(lines))
+
+        seen: list[str] = []
+        for _ in range(10):
+            out = inject_memories("hello", mem_dir, meta, guidance_file=guidance)
+            if out is None:
+                break
+            seen.extend(ln for ln in lines if ln in out)
+        assert seen == lines
+        assert guidance.read_text() == ""
+
+    def test_session_context_delivered_when_it_fits(self, tmp_path: Path):
+        mem_dir, meta, guidance, ctx = self._setup(tmp_path)
+        guidance.write_text("short rule")
+        ctx.write_text("SESSION-CTX-MARKER")
+        out = inject_memories(
+            "hello",
+            mem_dir,
+            meta,
+            guidance_file=guidance,
+            pending_session_context_file=ctx,
+        )
+        assert out is not None and "SESSION-CTX-MARKER" in out
+        assert guidance.read_text() == ""
+        assert ctx.read_text() == ""
+
+    def test_dropped_memory_block_is_not_recorded_as_injected(self, tmp_path: Path):
+        mem_dir, meta, guidance, _ = self._setup(tmp_path)
+        (mem_dir / "feedback-precommit.md").write_text(VALID_FEEDBACK_MD)
+        guidance.write_text("\n".join(f"RULE-{i:04d}" for i in range(600)))
+
+        out = inject_memories(
+            "Don't bypass pre-commit hooks with --no-verify",
+            mem_dir,
+            meta,
+            guidance_file=guidance,
+        )
+        assert out is not None
+        assert "memory_relevant_entries" not in out
+        assert not meta.exists() or "never-skip-precommit" not in meta.read_text()
