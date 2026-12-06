@@ -29,11 +29,13 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .agy import native_full_companion
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
     discover_copilot_sessions,
     discover_gptme_sessions,
+    discover_agy_sessions,
     discover_pi_sessions,
 )
 from .record import SessionRecord
@@ -305,7 +307,27 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "codex": lambda start, end: discover_codex_sessions(start, end),
     "copilot": lambda start, end: discover_copilot_sessions(start, end),
     "pi": lambda start, end: discover_pi_sessions(start, end),
+    "agy": lambda start, end: discover_agy_sessions(start, end),
 }
+
+
+def _source_fingerprint(source: Path) -> tuple[int, int]:
+    """Size and mtime that change whenever the indexed content can change.
+
+    A native agy log is read together with its full companion, so a rewrite of
+    the companion alone must invalidate the indexed transcript.
+    """
+    st = source.stat()
+    size, mtime_ns = st.st_size, st.st_mtime_ns
+    companion = native_full_companion(source)
+    if companion is not None:
+        try:
+            cst = companion.stat()
+        except OSError:
+            return size, mtime_ns
+        size += cst.st_size
+        mtime_ns = max(mtime_ns, cst.st_mtime_ns)
+    return size, mtime_ns
 
 
 def discover_paths(days: int | None = None) -> list[Path]:
@@ -470,14 +492,14 @@ def build_index(
             try:
                 # Stat before reading: a write during the read looks like a
                 # change next time instead of being missed.
-                st = source.stat()
+                size, mtime_ns = _source_fingerprint(source)
             except OSError:
                 stats.failed += 1
                 continue
-            if known.get(str(source)) == (st.st_size, st.st_mtime_ns):
+            if known.get(str(source)) == (size, mtime_ns):
                 stats.unchanged += 1
             else:
-                if _index_file(conn, source, st.st_size, st.st_mtime_ns):
+                if _index_file(conn, source, size, mtime_ns):
                     stats.indexed += 1
                 else:
                     stats.failed += 1

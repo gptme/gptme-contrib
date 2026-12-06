@@ -21,6 +21,7 @@ from .discovery import (
     discover_codex_sessions,
     discover_copilot_sessions,
     discover_gptme_sessions,
+    discover_agy_sessions,
     discover_pi_sessions,
     extract_cc_cwd,
     extract_cc_model,
@@ -74,7 +75,7 @@ logger = logging.getLogger(__name__)
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
 # Pi can already be recorded from an explicitly supplied native trajectory.
 # Automatic Pi discovery remains a separate retention slice.
-POST_SESSION_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi"]
+POST_SESSION_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
 
 # Maps usage dict keys (from extract_from_path) to SessionRecord field names.
 _USAGE_FIELD_MAP: dict[str, str] = {
@@ -371,7 +372,7 @@ def _judge_fields(
 # Keep discovery's wider harness set separate from the post-session choices.
 # This also lets the route-metadata slice add Pi post-session support without
 # making the otherwise independent follow-up branches conflict at this block.
-DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi"]
+DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
 
 
 def _discover_all(
@@ -467,6 +468,17 @@ def _discover_all(
                     "session_date": session_date_from_path("pi", p),
                     "session_name": session_name,
                     "project": project,
+                }
+            )
+    if harness_filter in (None, "agy"):
+        for p in discover_agy_sessions(start, today):
+            discovered.append(
+                {
+                    "harness": "agy",
+                    "path": p,
+                    "session_date": session_date_from_path("agy", p),
+                    "session_name": extract_session_name("agy", p),
+                    "project": None,
                 }
             )
 
@@ -2197,6 +2209,16 @@ def discover(
                     "harness": "pi",
                     "path": str(p),
                     "session_date": session_date_from_path("pi", p),
+                }
+            )
+
+    if harness in (None, "agy"):
+        for p in discover_agy_sessions(start, today):
+            discovered.append(
+                {
+                    "harness": "agy",
+                    "path": str(p),
+                    "session_date": session_date_from_path("agy", p),
                 }
             )
 
@@ -4022,7 +4044,7 @@ def cost(
 )
 @click.option(
     "--harness",
-    type=click.Choice(["gptme", "claude-code", "codex", "copilot", "pi"]),
+    type=click.Choice(["gptme", "claude-code", "codex", "copilot", "pi", "agy"]),
     default=None,
     help="Limit to a specific harness",
 )

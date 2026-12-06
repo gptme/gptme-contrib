@@ -22,6 +22,7 @@ from .discovery import (
     extract_project,
     extract_session_name,
 )
+from .agy import AGY_HARNESS, agy_model, agy_session_id
 from .pi import active_pi_records, pi_content_text
 from .signals import (
     _codex_output_text as _codex_raw_output_text,
@@ -137,7 +138,7 @@ class SessionTranscript:
         Opaque session identifier (harness-specific, e.g. UUID or path stem).
     harness : str
         One of ``"gptme"``, ``"claude-code"``, ``"codex"``, ``"copilot"``,
-        ``"grok"``, or ``"pi"``.
+        ``"grok"``, ``"pi"``, or ``"agy"``.
     session_name : str | None
         Human-readable session name (e.g. ``"dancing-blue-fish"``).
     project : str | None
@@ -1364,6 +1365,9 @@ def _extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
                 return str(model)
         return None
 
+    if fmt == "agy":
+        return agy_model(msgs)
+
     if fmt == "grok":
         for record in reversed(msgs):
             if record.get("type") != "end":
@@ -1416,6 +1420,7 @@ def read_transcript(path: Path) -> SessionTranscript:
         "copilot": "copilot",
         "grok": "grok",
         "pi": "pi",
+        "agy": AGY_HARNESS,
     }
     harness = harness_map.get(fmt, fmt)
 
@@ -1430,6 +1435,10 @@ def read_transcript(path: Path) -> SessionTranscript:
         norm_msgs = _normalize_copilot(msgs)
     elif fmt == "grok":
         norm_msgs = _normalize_grok(msgs)
+    elif fmt == "agy":
+        from .agy_transcript import normalize_agy
+
+        norm_msgs = normalize_agy(msgs)
     else:
         norm_msgs = _normalize_gptme(msgs)
 
@@ -1480,6 +1489,8 @@ def read_transcript(path: Path) -> SessionTranscript:
     if fmt == "pi":
         assert pi_active_records is not None
         session_id = str(pi_active_records[0]["id"])
+    elif fmt == "agy":
+        session_id = agy_session_id(msgs, path)
     elif path.suffix == ".jsonl" and fmt == "gptme":
         session_id = path.parent.name
     else:

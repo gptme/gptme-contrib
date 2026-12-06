@@ -1,0 +1,319 @@
+"""Antigravity CLI (agy) trajectories: detection, identity, normalization, usage.
+
+Fixtures are synthetic. They mirror the native step-event shape
+(``brain/<uuid>/.system_generated/logs/transcript.jsonl`` plus its
+``transcript_full.jsonl`` companion) and the headless runner-wrapper summary
+(``session_meta`` with ``harness: agy``, then ``user`` and ``result``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import date
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_sessions.cli import cli
+from gptme_sessions.discovery import (
+    discover_agy_sessions,
+    extract_session_name,
+    session_date_from_path,
+)
+from gptme_sessions.session_index import build_index, search_index
+from gptme_sessions.store import SessionStore
+from gptme_sessions.signals import detect_format, extract_from_path, parse_trajectory
+from gptme_sessions.transcript import read_transcript
+
+UUID = "0f1e2d3c-4b5a-6978-8a9b-acbdcedf0011"
+MODEL = "gemini-test-model"
+TRUNCATED = "first 20 chars only"
+FULL = "first 20 chars only, and the remainder the compact log cut off"
+
+
+def _native_events(*, truncated: bool) -> list[dict]:
+    result = {
+        "step_index": 2,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-06T10:00:03Z",
+        "content": TRUNCATED if truncated else FULL,
+    }
+    if truncated:
+        result["truncated_fields"] = ["content"]
+    return [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-06T10:00:00Z",
+            "content": "fix the parser",
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-06T10:00:01Z",
+            "model": MODEL,
+            "input_tokens": 1000,
+            "cache_read_tokens": 0,
+            "output_tokens": 50,
+            "thinking": "read the file first",
+            "tool_calls": [{"name": "read_file", "args": {"Path": "/w/src/parser.py"}}],
+        },
+        result,
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-06T10:00:04Z",
+            "model": MODEL,
+            "input_tokens": 200,
+            "cache_read_tokens": 1000,
+            "output_tokens": 80,
+            "tool_calls": [
+                {
+                    "name": "edit_file",
+                    "args": {"Path": "/w/src/parser.py", "Target": "a", "Replacement": "b"},
+                },
+                {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            ],
+        },
+        {
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "ERROR",
+            "created_at": "2026-12-06T10:00:06Z",
+            "content": "",
+            "error": "command exited 1",
+        },
+        {
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-06T10:00:07Z",
+            "model": MODEL,
+            "input_tokens": 100,
+            "cache_read_tokens": 1200,
+            "output_tokens": 30,
+            "content": "Done: parser fixed.",
+        },
+    ]
+
+
+def _write_jsonl(path: Path, records: list[dict], trailer: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in records) + trailer, encoding="utf-8")
+
+
+def _native_session(tmp_path: Path, *, full: bool = True) -> Path:
+    logs = tmp_path / "brain" / UUID / ".system_generated" / "logs"
+    compact = logs / "transcript.jsonl"
+    _write_jsonl(compact, _native_events(truncated=True))
+    if full:
+        _write_jsonl(logs / "transcript_full.jsonl", _native_events(truncated=False))
+    return compact
+
+
+def _wrapper_session(tmp_path: Path) -> Path:
+    path = tmp_path / "agy-wrapper.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "type": "session_meta",
+                "harness": "agy",
+                "session_id": "run-1234",
+                "conversation_id": UUID,
+                "model": MODEL,
+                "recorded_at": "2026-12-06T11:00:00+00:00",
+            },
+            {"type": "user", "content": "summarize", "recorded_at": "2026-12-06T11:00:00+00:00"},
+            {
+                "type": "result",
+                "status": "success",
+                "response": "summary text",
+                "usage": {"input_tokens": 900, "output_tokens": 40, "cache_read_tokens": 300},
+                "error_message": None,
+                "recorded_at": "2026-12-06T11:00:05+00:00",
+            },
+        ],
+    )
+    return path
+
+
+def test_native_detected_as_agy(tmp_path: Path) -> None:
+    assert detect_format(parse_trajectory(_native_session(tmp_path))) == "agy"
+
+
+def test_wrapper_detected_as_agy_not_claude_code(tmp_path: Path) -> None:
+    assert detect_format(parse_trajectory(_wrapper_session(tmp_path))) == "agy"
+
+
+def test_truncated_fields_restored_from_matching_full_event(tmp_path: Path) -> None:
+    msgs = parse_trajectory(_native_session(tmp_path))
+    step2 = next(m for m in msgs if m["step_index"] == 2)
+    assert step2["content"] == FULL
+    assert "truncated_fields" not in step2
+
+
+def test_missing_full_companion_keeps_compact_event(tmp_path: Path) -> None:
+    msgs = parse_trajectory(_native_session(tmp_path, full=False))
+    step2 = next(m for m in msgs if m["step_index"] == 2)
+    assert step2["content"] == TRUNCATED
+    assert step2["truncated_fields"] == ["content"]
+
+
+def test_partial_trailing_line_in_full_companion_is_tolerated(tmp_path: Path) -> None:
+    compact = _native_session(tmp_path)
+    full = compact.with_name("transcript_full.jsonl")
+    full.write_text(full.read_text(encoding="utf-8") + '{"step_index": 6, "sour', encoding="utf-8")
+    msgs = parse_trajectory(compact)
+    assert next(m for m in msgs if m["step_index"] == 2)["content"] == FULL
+
+
+def test_full_event_is_matched_by_step_not_line_position(tmp_path: Path) -> None:
+    compact = _native_session(tmp_path)
+    full = compact.with_name("transcript_full.jsonl")
+    # A companion still being written in a different order must not shift fields.
+    _write_jsonl(full, list(reversed(_native_events(truncated=False))))
+    msgs = parse_trajectory(compact)
+    assert next(m for m in msgs if m["step_index"] == 2)["content"] == FULL
+    assert next(m for m in msgs if m["step_index"] == 0)["content"] == "fix the parser"
+
+
+def test_native_transcript_identity_and_messages(tmp_path: Path) -> None:
+    t = read_transcript(_native_session(tmp_path))
+    assert t.harness == "agy"
+    assert t.session_id == UUID
+    assert t.model == MODEL
+    assert t.started_at is not None and t.last_activity is not None
+
+    roles = [(m.role, m.is_reasoning, m.tool_name) for m in t.messages]
+    assert roles[0] == ("user", False, None)
+    assert ("assistant", True, None) in roles  # thinking
+    assert ("assistant", False, "read_file") in roles
+    assert ("assistant", False, "edit_file") in roles
+    results = [m for m in t.messages if m.role == "tool_result"]
+    assert results[0].tool_result == FULL
+    assert results[0].tool_call_id is None  # no guessed call/result pairing
+    assert results[1].is_error and results[1].content == "command exited 1"
+    assert t.messages[-1].content == "Done: parser fixed."
+
+
+def test_wrapper_transcript_is_summary_only(tmp_path: Path) -> None:
+    t = read_transcript(_wrapper_session(tmp_path))
+    assert t.harness == "agy"
+    assert t.session_id == "run-1234"
+    assert t.model == MODEL
+    assert [(m.role, m.content) for m in t.messages] == [
+        ("user", "summarize"),
+        ("assistant", "summary text"),
+    ]
+
+
+def test_native_signals_and_usage(tmp_path: Path) -> None:
+    result = extract_from_path(_native_session(tmp_path))
+    assert result["format"] == "agy"
+    assert result["tool_calls"] == {"read_file": 1, "edit_file": 1, "run_command": 1}
+    assert result["file_writes"] == ["/w/src/parser.py"]
+    assert result["error_count"] == 1
+    assert result["git_commits"] == []
+    usage = result["usage"]
+    assert usage["model"] == MODEL
+    assert usage["input_tokens"] == 1300
+    assert usage["cache_read_tokens"] == 2200
+    assert usage["output_tokens"] == 160
+    assert usage["total_tokens"] == 3660
+    assert usage["context_peak_tokens"] == 1300
+    assert "cost" not in usage  # agy records no price; unknown, not zero
+
+
+def test_wrapper_usage_is_terminal_totals_only(tmp_path: Path) -> None:
+    result = extract_from_path(_wrapper_session(tmp_path))
+    assert result["format"] == "agy"
+    assert result["tool_calls"] == {}
+    assert result["usage"] == {
+        "model": MODEL,
+        "input_tokens": 900,
+        "output_tokens": 40,
+        "cache_read_tokens": 300,
+    }
+
+
+def test_discovery_finds_native_compact_log_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    compact = _native_session(tmp_path)
+    (tmp_path / "brain" / "no-logs-yet").mkdir()
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(tmp_path / "brain"))
+    assert discover_agy_sessions(date(2026, 12, 1), date(2026, 12, 31)) == [compact]
+    assert discover_agy_sessions(date(2026, 11, 1), date(2026, 11, 30)) == []
+    assert session_date_from_path("agy", compact) == date(2026, 12, 6)
+    assert extract_session_name("agy", compact) == UUID[:8]
+
+
+def test_cli_discover_lists_agy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compact = _native_session(tmp_path)
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(tmp_path / "brain"))
+    monkeypatch.setattr("gptme_sessions.cli.discover_agy_sessions", lambda start, end: [compact])
+    out = CliRunner().invoke(
+        cli,
+        ["--sessions-dir", str(tmp_path / "store"), "discover", "--harness", "agy", "--json"],
+    )
+    assert out.exit_code == 0, out.output
+    assert '"harness": "agy"' in out.output
+    assert str(compact) in out.output
+
+
+def test_index_reindexes_when_only_full_companion_changes(tmp_path: Path) -> None:
+    compact = _native_session(tmp_path)
+    index = tmp_path / "index" / "index.db"
+    first = build_index(path=index, paths=[compact])
+    assert first.indexed == 1
+    hits = search_index("remainder", path=index).results
+    assert [r.session_id for r in hits] == [UUID]
+
+    full = compact.with_name("transcript_full.jsonl")
+    events = _native_events(truncated=False)
+    events[2]["content"] = "first 20 chars only, now ending with zeppelin"
+    _write_jsonl(full, events)
+    stat = full.stat()
+    os.utime(full, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    second = build_index(path=index, paths=[compact])
+    assert second.indexed == 1 and second.unchanged == 0
+    assert [r.session_id for r in search_index("zeppelin", path=index).results] == [UUID]
+
+
+def test_post_session_records_agy_and_round_trips(tmp_path: Path) -> None:
+    compact = _native_session(tmp_path)
+    store_dir = tmp_path / "store"
+    out = CliRunner().invoke(
+        cli,
+        [
+            "--sessions-dir",
+            str(store_dir),
+            "post-session",
+            "--harness",
+            "agy",
+            "--trajectory",
+            str(compact),
+            "--json",
+        ],
+    )
+    assert out.exit_code == 0, out.output
+    (record,) = SessionStore(sessions_dir=store_dir).load_all()
+    assert record.harness == "agy"
+    assert record.model == MODEL
+    assert record.input_tokens == 1300
+    assert record.output_tokens == 160
+    assert record.trajectory_path and record.trajectory_path.endswith("transcript.jsonl")

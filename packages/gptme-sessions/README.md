@@ -1,7 +1,7 @@
 # gptme-sessions
 
 Session tracking and analytics for AI coding agents: discover trajectories from gptme, Claude
-Code, Codex, Copilot CLI and Pi, extract productivity signals (commits, file writes, errors,
+Code, Codex, Copilot CLI, Pi and Antigravity CLI (`agy`), extract productivity signals (commits, file writes, errors,
 token usage, cost), and keep an append-only JSONL ledger you can query, grade and audit.
 
 **Status:** beta, actively developed. The `SessionRecord`/`SessionStore` API and the core CLI
@@ -144,7 +144,7 @@ gptme-sessions annotate a1b2c3d4 --outcome productive --add-deliverable pr#42
 gptme-sessions annotate a1b2 --duration 3600 --token-count 50000
 ```
 
-`post-session --harness` accepts `gptme`, `claude-code`, `codex`, `copilot-cli` and `pi`.
+`post-session --harness` accepts `gptme`, `claude-code`, `codex`, `copilot-cli`, `pi` and `agy`.
 `append` still exists but is deprecated in favour of `post-session`/`sync`.
 
 ### Querying
@@ -174,7 +174,7 @@ gptme-sessions schema                             # tables, columns, counts, sam
 gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 ```
 
-`index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi) into a SQLite
+`index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
 FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
 Subagent transcripts that discovery does not list are not indexed.
 
@@ -371,6 +371,7 @@ gptme-sessions yield --since 14d --outcomes outcomes.jsonl [--outcomes more.json
 | Codex | `~/.codex/sessions` | `CODEX_SESSIONS_DIR` |
 | Copilot CLI | `~/.copilot/session-state` | `COPILOT_STATE_DIR` |
 | Pi (native v3) | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` in Pi's `settings.json`, else `$PI_CODING_AGENT_DIR/sessions` |
+| Antigravity CLI (`agy`, native) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `AGY_BRAIN_DIR` |
 
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
 
@@ -378,6 +379,13 @@ Discovery and sync never modify or delete trajectories: a record keeps the sourc
 `trajectory_path` but does not own the file, so keep (or back up) your trajectories. For Pi,
 print-mode streams and unsupported session versions are skipped with a warning rather than
 recorded as false no-ops, and a session Pi is still writing is read up to its last complete line.
+
+For agy, the session id is the brain directory's full UUID. Fields the compact log marks in
+`truncated_fields` are restored from the matching step in `transcript_full.jsonl`, and the index
+re-reads a session when only that companion changes. Native results carry no call IDs, so tool
+results are not paired with calls and git commits are not inferred. agy records no price, so
+cost stays unknown. A runner-wrapper log (`session_meta` with `harness: "agy"`) is read as a
+prompt/response summary when passed explicitly; it is not auto-discovered.
 
 ## Records and storage
 
