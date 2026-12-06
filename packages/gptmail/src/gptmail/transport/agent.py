@@ -282,6 +282,7 @@ class AgentTransport:
         in_reply_to: str | None = None,
         reply_expected: bool = True,
         session_id: str | None = None,
+        to_session: str | None = None,
     ) -> str:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta: dict[str, object] = {
@@ -300,6 +301,10 @@ class AgentTransport:
             meta["session_id"] = session_id
         if not reply_expected:
             meta["reply_expected"] = False
+        if to_session:
+            # Optional session address on the receiving host. Readers that do
+            # not know the field treat the message as agent-level mail.
+            meta["to_session"] = to_session
         frontmatter = yaml.dump(
             meta, default_flow_style=False, allow_unicode=True, sort_keys=False
         ).rstrip()
@@ -335,6 +340,7 @@ class AgentTransport:
         reply_to: str | None = None,
         references: list[str] | None = None,
         reply_expected: bool = True,
+        to_session: str | None = None,
     ) -> str:
         """Write a message to the outbox and (optionally) deliver it.
 
@@ -355,6 +361,7 @@ class AgentTransport:
             in_reply_to=reply_to,
             reply_expected=reply_expected,
             session_id=current_session_id(),
+            to_session=to_session,
         )
         # Local outboxes can be synced independently of the delivery callback.
         # Check the exact rendered bytes before either publication boundary.

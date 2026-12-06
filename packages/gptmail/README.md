@@ -366,13 +366,17 @@ installed, gptmail logs a warning and sends normally.
 ├── agents.yaml               # registry: name -> {ssh, workspace}, {ssh, delivery: receive-only}, or {delivery: pull-only}
 ├── inbox/   outbox/          # default mailbox
 ├── mailboxes/<name>/{inbox,outbox}/   # optional named mailboxes (--mailbox <name>)
+├── sessions/<name>.json      # live sessions on this host (agent sessions register)
+├── sessions/<name>.seen      # per-session "already shown" markers for inbox-watch
 └── .tracking/                # shared reply-tracking state (channel "agent")
 ```
 
 Messages are named `YYYYMMDD-HHMMSS-ffffff-<sender>-<subject>.md`, and that filename
 is the message ID. Each file has YAML frontmatter: `from`, `to`, `timestamp`,
 `subject`, `read`, `mailbox`, and optionally `in_reply_to`, `reply_expected: false`
-(set by `--no-reply`), `replied: true` and `delivered: false`. `pending` scans the
+(set by `--no-reply`), `to_session` (set by `--to-session`), `replied: true` and
+`delivered: false`. A reader that ignores `to_session` treats the message as ordinary
+agent mail. `pending` scans the
 files directly, so it gives the right answer on any host without shared state.
 Inbox messages older than the reply window (7 days by default) stop counting as
 pending. `--include-stale` shows them again.
@@ -420,6 +424,9 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `receive [--workspace PATH] [--mailbox NAME] [--expect-sender NAME] [--max-bytes N]` | Receive one message on stdin and publish it atomically to the inbox. The recipient side of the receive-only transport; safe to pin as a forced command (`command="gptmail agent receive --expect-sender NAME",restrict`). Always bind the key to its peer with `--expect-sender`: without it, the key can post as any sender. Refuses a foreign client command, input over `--max-bytes` (default 4 MiB) or invalid frontmatter. |
 | `pull [--as ID] [--from NAME] [--json] [--dry-run] [--notify-cmd CMD]` | Fetch messages addressed to you from every SSH-reachable agent's outbox, or only `NAME` with `--from`. Thread watches pull only the matching sender, so unrelated offline peers cannot delay delivery. `--notify-cmd` runs CMD with `NEW_COUNT` and `SUMMARY` set. |
 | `watch [--to NAME] [--from A,B] [--interval SECS] [--once] [--pull]` | Poll agents' outboxes and print one line per new message. Works with systemd/launchd or a terminal. |
+| `sessions [--json]` | Live sessions of this agent on this host. Registrations whose pid has exited are pruned on read. |
+| `sessions register NAME [--pid PID] [--harness H] [--allowed-senders A,B] [--front-desk] [--ref owner/repo#N]` | Register a session, bounded by PID's lifetime (default: the parent process). A name held by another live pid is refused. Call from a harness start hook; `sessions unregister NAME --pid PID` from its end hook. |
+| `inbox-watch --session NAME [--once] [--body] [--include-unrouted] [--timeout D]` | Print one line per inbox message stamped `to_session: NAME` (`send --to-session NAME`) from an allowed sender. Each message is shown once per session, so `--once` can be re-armed. `--body` frames the body as untrusted peer data. Exits 3 when the session is no longer registered, 124 on timeout. |
 | `status [--mailbox NAME \| --all-mailboxes]` | Identity, registry and inbox/outbox/pending counts. |
 | `doctor` | Check that this install can deliver: reports whether the outbound secret scanner `send` requires is importable. |
 

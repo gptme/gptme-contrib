@@ -1198,6 +1198,12 @@ def agent() -> None:
     type=int,
     help="With --watch: poll interval in seconds.",
 )
+@click.option(
+    "--to-session",
+    default=None,
+    metavar="NAME",
+    help="Address a registered session of the recipient (see 'agent inbox-watch').",
+)
 @click.pass_context
 def send(
     ctx: click.Context,
@@ -1210,6 +1216,7 @@ def send(
     watch_reply: bool,
     watch_timeout: str,
     watch_interval: int,
+    to_session: str | None,
 ) -> None:
     """Send a message to another agent.
 
@@ -1221,6 +1228,13 @@ def send(
         raise click.UsageError("--watch waits for a reply; it cannot be combined with --no-reply.")
     if watch_reply:
         _parse_duration(watch_timeout)  # validate before sending anything
+    if to_session is not None:
+        from gptmail.sessions import SessionError, normalize_session_name
+
+        try:
+            to_session = normalize_session_name(to_session)
+        except SessionError as e:
+            raise click.BadParameter(str(e), param_hint="--to-session")
     body = _read_body(content)
     agents = _load_agents()
     if to.lower() == _self_name():
@@ -1239,7 +1253,9 @@ def send(
     with _send_lock(transport, f"send:{recipient}|{subject}"):
         duplicate = None if force else _recent_outbox_duplicate(transport, recipient, subject)
         if not duplicate:
-            message_id = transport.send(to, subject, body, reply_expected=not no_reply)
+            message_id = transport.send(
+                to, subject, body, reply_expected=not no_reply, to_session=to_session
+            )
     if duplicate:
         click.echo(
             f"Skipping: '{subject}' was already sent to {recipient} within the last "
@@ -2450,6 +2466,11 @@ def watch(
                     return
     except KeyboardInterrupt:
         click.echo("\nWatch stopped.", err=True)
+
+
+from gptmail.agent_sessions_cli import register_commands as _register_session_commands  # noqa: E402
+
+_register_session_commands(agent)
 
 
 if __name__ == "__main__":
