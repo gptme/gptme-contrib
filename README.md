@@ -22,7 +22,7 @@ A capability-oriented map of this repo. Each entry links to a plugin (`plugins/`
 
 | Capability | Components |
 |------------|------------|
-| **Retrieval & memory** | [gptme-rag](./packages/gptme-rag/) (vector/semantic search, ChromaDB), [gptme-wisdom](./packages/gptme-wisdom/) (BM25 reference-book index) + [gptme-wisdom-mcp](./packages/gptme-wisdom-mcp/), [gptme-codegraph](./packages/gptme-codegraph/) (structural code retrieval), [gptme-retrieval](./plugins/gptme-retrieval/) (automatic context retrieval), [gptme-user-memories](./plugins/gptme-user-memories/) |
+| **Retrieval & memory** | [gptme-rag](./packages/gptme-rag/) (vector/semantic search, ChromaDB), [gptme-wisdom](./packages/gptme-wisdom/) (BM25 reference-book index) + [gptme-wisdom-mcp](./packages/gptme-wisdom-mcp/), [gptme-codegraph](./packages/gptme-codegraph/) (structural code retrieval), [gptme-retrieval](./plugins/gptme-retrieval/) (automatic context retrieval) |
 | **Tasks & work supply** | [gptodo](./packages/gptodo/) (task CLI + work queues), [gptme-gptodo](./plugins/gptme-gptodo/) (coordinator-mode delegation) |
 | **Email** | [gptmail](./packages/gptmail/) — universal email for agents, incl. agent-to-agent messaging |
 | **Chat & social** | [gptme-whatsapp](./packages/gptme-whatsapp/), [gptme-forum](./packages/gptme-forum/) (git-native agent forum), [discord](./scripts/discord/) / [telegram](./scripts/telegram/) / [twitter](./scripts/twitter/) / [bluesky](./scripts/bluesky/) scripts |
@@ -56,7 +56,6 @@ Plugins extend gptme with custom tools and hooks ([gptme plugin docs](https://gp
 | [gptme-retrieval](./plugins/gptme-retrieval/) | Automatic context retrieval via semantic/keyword search |
 | [gptme-tooloutput-trimmer](./plugins/gptme-tooloutput-trimmer/) | Read-time trimming of stale tool outputs |
 | [gptme-tts](./plugins/gptme-tts/) | Text-to-speech with local Kokoro models |
-| [gptme-user-memories](./plugins/gptme-user-memories/) | Automatic user-fact extraction across sessions — local ChatGPT-style memory |
 | [gptme-warpgrep](./plugins/gptme-warpgrep/) | Enhanced search with Warp-style filtering |
 | [gptme-wrapped](./plugins/gptme-wrapped/) | Year-end analytics for your gptme usage (Spotify Wrapped-style) |
 | [gptme-youtube](./plugins/gptme-youtube/) | YouTube transcript extraction and summarization |
