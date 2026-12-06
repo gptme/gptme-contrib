@@ -1,9 +1,6 @@
 """The lesson LLM helpers must not pin retired Anthropic model ids."""
 
 import pytest
-
-pytest.importorskip("gptme.llm.models")
-
 from gptme.llm.models import get_recommended_model, get_summary_model
 from gptme.message import Message
 from gptme_lessons_extras.utils import llm, variants
