@@ -5,7 +5,7 @@ Additive PR 1 layer for session-targeted routing (gptme/gptme-contrib#2796):
 - **Host-local session registry** under ``messages/sessions/<name>.json`` storing
   ``{session, agent, host, harness, session_id, cwd, pid, started, allowed_senders}``
   with safe filename validation, owner-only atomic writes, live-collision guards,
-  and automatic stale-PID pruning via ``os.kill(pid, 0)``.
+  and optional stale-PID pruning via ``os.kill(pid, 0)`` when a PID is tracked.
 - **Local ``inbox-watch``** watching ``messages/inbox`` (or a named mailbox /
   ``--session <name>`` -> ``session-<name>``) for newly arriving unread messages
   with zero SSH polling, startup-race-free ``--once`` semantics, deterministic
@@ -44,8 +44,11 @@ from gptmail.transport.agent import (
 # alphanumeric, '-' or '_', max 64 chars. Guarantees ``session-<name>`` is also
 # a valid AgentTransport mailbox name and prevents any path traversal.
 _SESSION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_WHITESPACE_CTRL_RE = re.compile(r"[\t\n\x0b\x0c\r\x85\u2028\u2029]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 SESSIONS_SUBDIR = "sessions"
+SESSION_PID_ENV_VAR = "GPTMAIL_SESSION_PID"
 PEER_DATA_SOURCE = "peer_message"
 PEER_DATA_TRUST = "untrusted_peer_data"
 PEER_DATA_WARNING = (
@@ -126,13 +129,37 @@ def sessions_dir(messages_dir: Path) -> Path:
     return messages_dir / SESSIONS_SUBDIR
 
 
-def _session_path(messages_dir: Path, name: str) -> Path:
+def session_file_path(messages_dir: Path, name: str) -> Path:
+    """Return the validated path to ``messages/sessions/<name>.json``."""
     normalized = validate_session_name(name)
     root = sessions_dir(messages_dir)
     path = _within(root, f"{normalized}.json")
     if path is None:
         raise ValueError(f"Invalid session name: {name!r}.")
     return path
+
+
+def _env_session_pid() -> int | None:
+    """Return a positive integer PID from ``GPTMAIL_SESSION_PID`` if set and valid."""
+    raw = os.environ.get(SESSION_PID_ENV_VAR, "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _registration_is_stale(data: dict[str, Any]) -> bool:
+    """Return True if a registration has a tracked PID that is no longer alive.
+
+    Registrations with ``pid is None`` are manual/long-lived and never auto-pruned.
+    """
+    pid = data.get("pid")
+    if pid is None:
+        return False
+    return not pid_is_alive(pid)
 
 
 def _read_session_file(path: Path) -> dict[str, Any] | None:
@@ -143,23 +170,58 @@ def _read_session_file(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _extract_registration_allowed_senders(reg: dict[str, Any], path: Path) -> set[str] | None:
+    """Extract and strictly validate ``allowed_senders`` from a registration record.
+
+    Returns ``None`` when ``allowed_senders`` is ``None`` (unrestricted), or a
+    non-empty set of normalized sender names. Raises ``ValueError`` when the
+    field is malformed so callers fail closed.
+    """
+    raw = reg.get("allowed_senders")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(
+            f"Malformed allowed_senders in session registration {path}: "
+            "expected null or a non-empty list of sender names."
+        )
+    senders: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or any(ch in item for ch in ("\n", "\r", "\x00")):
+            raise ValueError(
+                f"Malformed allowed_senders entry {item!r} in session registration {path}."
+            )
+        normalized = item.strip().lower()
+        if not normalized:
+            raise ValueError(f"Empty allowed_senders entry in session registration {path}.")
+        senders.add(normalized)
+    return senders
+
+
 def get_session(
     messages_dir: Path,
     name: str,
     *,
     prune_stale: bool = True,
+    include_stale: bool = False,
 ) -> dict[str, Any] | None:
-    """Return the live session registration for ``name``, pruning if its PID is dead."""
-    path = _session_path(messages_dir, name)
+    """Return the session registration for ``name``.
+
+    Registrations with ``pid is None`` are manual/long-lived and never pruned.
+    Registrations with a dead tracked PID are pruned when ``prune_stale=True``
+    (unless ``include_stale=True``) and omitted unless ``include_stale=True``.
+    """
+    path = session_file_path(messages_dir, name)
     if not path.is_file():
         return None
     data = _read_session_file(path)
     if data is None:
         return None
-    if not pid_is_alive(data.get("pid")):
-        if prune_stale:
+    if _registration_is_stale(data):
+        if prune_stale and not include_stale:
             path.unlink(missing_ok=True)
-        return None
+        if not include_stale:
+            return None
     return data
 
 
@@ -168,7 +230,11 @@ def list_sessions(
     *,
     prune_stale: bool = True,
 ) -> list[dict[str, Any]]:
-    """List live registered sessions on this host, pruning dead PIDs cleanly."""
+    """List active registered sessions on this host, pruning dead tracked PIDs.
+
+    Manual/long-lived registrations (``pid is None``) are always kept until
+    explicitly unregistered.
+    """
     root = sessions_dir(messages_dir)
     if not root.is_dir():
         return []
@@ -182,7 +248,7 @@ def list_sessions(
         data = _read_session_file(path)
         if data is None:
             continue
-        if not pid_is_alive(data.get("pid")):
+        if _registration_is_stale(data):
             if prune_stale:
                 path.unlink(missing_ok=True)
             continue
@@ -206,20 +272,35 @@ def register_session(
 ) -> dict[str, Any]:
     """Register a session in ``messages/sessions/<name>.json``.
 
-    Prunes any stale registration for ``name`` first. Refuses to overwrite a
-    live registration held by a different PID unless ``force=True``.
+    When ``pid`` is ``None``, consults ``GPTMAIL_SESSION_PID`` if set to a
+    positive integer; otherwise stores ``"pid": None`` (manual/long-lived
+    registration with no PID-based auto-pruning).
+
+    Prunes any stale PID-tracked registration for ``name`` first. Refuses to
+    overwrite an active registration unless ``force=True`` or both the existing
+    and incoming registrations carry the same live integer PID.
     """
     normalized = validate_session_name(name)
-    resolved_pid = os.getppid() if pid is None else pid
-    if not isinstance(resolved_pid, int) or isinstance(resolved_pid, bool) or resolved_pid <= 0:
+    resolved_pid = _env_session_pid() if pid is None else pid
+    if resolved_pid is not None and (
+        not isinstance(resolved_pid, int) or isinstance(resolved_pid, bool) or resolved_pid <= 0
+    ):
         raise ValueError(f"pid must be a positive integer (got {resolved_pid!r}).")
 
     existing = get_session(messages_dir, normalized, prune_stale=True)
-    if existing is not None and not force and existing.get("pid") != resolved_pid:
-        raise FileExistsError(
-            f"Session '{normalized}' is already registered by live PID {existing.get('pid')}. "
-            "Use --force to replace it."
-        )
+    if existing is not None and not force:
+        existing_pid = existing.get("pid")
+        same_live_owner = existing_pid is not None and existing_pid == resolved_pid
+        if not same_live_owner:
+            owner_desc = (
+                f"live PID {existing_pid}"
+                if existing_pid is not None
+                else "an active manual registration (no PID)"
+            )
+            raise FileExistsError(
+                f"Session '{normalized}' is already registered by {owner_desc}. "
+                "Use --force to replace it."
+            )
 
     record: dict[str, Any] = {
         "session": normalized,
@@ -235,14 +316,14 @@ def register_session(
 
     root = sessions_dir(messages_dir)
     root.mkdir(parents=True, exist_ok=True)
-    path = _session_path(messages_dir, normalized)
+    path = session_file_path(messages_dir, normalized)
     write_private_text(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 
 
 def unregister_session(messages_dir: Path, name: str) -> bool:
     """Remove ``messages/sessions/<name>.json``. Returns True if a file was removed."""
-    path = _session_path(messages_dir, name)
+    path = session_file_path(messages_dir, name)
     try:
         path.unlink()
     except FileNotFoundError:
@@ -279,18 +360,22 @@ def _message_epoch(meta: dict[str, Any], fallback_mtime: float) -> float:
 
 
 def _sanitize_single_line(value: str) -> str:
-    return " ".join(value.replace("\r", " ").replace("\n", " ").split())
+    """Collapse line breaks/whitespace and strip all ASCII/Unicode control chars."""
+    cleaned = _WHITESPACE_CTRL_RE.sub(" ", value)
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    return " ".join(cleaned.split())
 
 
 def format_inbox_event_text(event: dict[str, Any]) -> str:
     """Format a single inbox-watch event line with explicit untrusted peer-data framing."""
-    mailbox = _sanitize_single_line(str(event.get("mailbox") or "default"))
-    sender = _sanitize_single_line(str(event.get("from") or "unknown"))
-    subject = _sanitize_single_line(str(event.get("subject") or "(no subject)"))
-    age = _sanitize_single_line(str(event.get("age") or "0s"))
+    mailbox = _sanitize_single_line(str(event.get("mailbox") or "default")) or "default"
+    sender = _sanitize_single_line(str(event.get("from") or "unknown")) or "unknown"
+    subject = _sanitize_single_line(str(event.get("subject") or "(no subject)")) or "(no subject)"
+    age = _sanitize_single_line(str(event.get("age") or "0s")) or "0s"
     msg_id = _sanitize_single_line(str(event.get("id") or ""))
     return (
-        f"[UNTRUSTED PEER DATA] [{mailbox}] from={sender} age={age} subject={subject!r} id={msg_id}"
+        f"[UNTRUSTED PEER DATA] [{mailbox}] from={sender!r} age={age} "
+        f"subject={subject!r} id={msg_id}"
     )
 
 
@@ -435,7 +520,11 @@ def attach_session_commands(
         "--pid",
         default=None,
         type=int,
-        help="Process ID owning this session (default: parent PID).",
+        help=(
+            "Process ID owning this session for stale-PID pruning "
+            f"(default: ${SESSION_PID_ENV_VAR} if valid, otherwise manual/untracked "
+            "until unregistered)."
+        ),
     )
     @click.option(
         "--host",
@@ -493,10 +582,11 @@ def attach_session_commands(
         if json_output:
             click.echo(json.dumps(record, indent=2, sort_keys=True))
             return
+        pid_display = record["pid"] if record["pid"] is not None else "none"
         click.echo(
             f"Registered session '{record['session']}' "
             f"(agent={record['agent']}@{record['host']}, harness={record['harness']}, "
-            f"pid={record['pid']})."
+            f"pid={pid_display})."
         )
 
     @session_group.command(name="unregister")
@@ -516,7 +606,7 @@ def attach_session_commands(
     @agent_group.command(name="sessions")
     @click.option("--json", "json_output", is_flag=True, help="Emit machine-readable JSON.")
     def sessions_cmd(json_output: bool) -> None:
-        """List live registered sessions on this host (prunes dead PIDs)."""
+        """List active registered sessions on this host (prunes dead tracked PIDs)."""
         rows = list_sessions(get_messages_dir(), prune_stale=True)
         if json_output:
             click.echo(json.dumps(rows, indent=2, sort_keys=True))
@@ -530,12 +620,13 @@ def attach_session_commands(
             host = str(row.get("host") or "unknown")
             harness = str(row.get("harness") or "unknown")
             pid = row.get("pid")
+            pid_display = pid if pid is not None else "none"
             cwd = str(row.get("cwd") or "")
             allowed = row.get("allowed_senders")
             allowed_part = f" allowed={','.join(allowed)}" if allowed else ""
             click.echo(
                 f"  {session_name}  {agent_name}@{host}  "
-                f"harness={harness} pid={pid} cwd={cwd}{allowed_part}"
+                f"harness={harness} pid={pid_display} cwd={cwd}{allowed_part}"
             )
 
     @agent_group.command(name="inbox-watch")
@@ -641,11 +732,32 @@ def attach_session_commands(
         if cli_allowed is not None:
             allowed_set = set(cli_allowed)
         elif normalized_session is not None:
-            reg = get_session(messages_dir, normalized_session, prune_stale=True)
-            if reg is not None and isinstance(reg.get("allowed_senders"), list):
-                allowed_set = {
-                    str(s).strip().lower() for s in reg["allowed_senders"] if str(s).strip()
-                }
+            try:
+                reg_path = session_file_path(messages_dir, normalized_session)
+            except ValueError as exc:
+                raise click.ClickException(
+                    f"Invalid session registration path for '{normalized_session}': {exc}"
+                ) from None
+            if reg_path.exists() or reg_path.is_symlink():
+                reg = get_session(
+                    messages_dir,
+                    normalized_session,
+                    prune_stale=False,
+                    include_stale=True,
+                )
+                if reg is None:
+                    raise click.ClickException(
+                        f"Session registration {reg_path} is corrupt or unreadable; "
+                        "refusing to watch unrestricted. Fix or unregister the session, "
+                        "or pass --allowed-senders explicitly."
+                    )
+                try:
+                    allowed_set = _extract_registration_allowed_senders(reg, reg_path)
+                except ValueError as exc:
+                    raise click.ClickException(
+                        f"{exc} Refusing to watch unrestricted; fix or unregister the "
+                        "session, or pass --allowed-senders explicitly."
+                    ) from None
 
         inbox_dir = AgentTransport.mailbox_dir(messages_dir, target_mailbox) / "inbox"
         deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
