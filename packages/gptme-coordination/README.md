@@ -103,6 +103,27 @@ Global option: `--db PATH`.
 | `queue-retry EVENT_ID` | Re-queue a dead-lettered event |
 | `queue-discard EVENT_ID` | Discard any not-yet-completed event (marks it completed with result `discarded`) |
 | `status` | Active claims and recent announcements |
+| `claim-serve [--allow-prefix P] [--expect-agent-prefix A]` | Home host: serve one cross-host claim request (JSON on stdin) |
+| `remote-claim --home HOST OP KEY AGENT [--fence N]` | Claim/complete/abandon/status through the home host; exit 3 = unreachable |
+
+### Cross-host claims (prototype)
+
+An agent on several machines has no mutual exclusion: each SQLite DB is local.
+For namespaces that must be exclusive across hosts (default: `agent-msg:reply:`),
+one machine is the **home** and the others claim through it over SSH. Pin the
+verb with a forced command on the home host:
+
+```text
+command="gptme-coordination claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
+```
+
+- An unreachable home **fails closed** (`unreachable`, exit 3): no grant, so do not act.
+- A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current
+  fence, so a holder that slept past its TTL cannot finish the new holder's claim.
+- A completed reply key is never granted again.
+- Agent ids must differ per host or session; the same id on two hosts is one holder.
+
+Two-machine trial: `scripts/remote_claim_trial.py` (gptme/gptme-contrib#2797).
 
 ## Python API
 

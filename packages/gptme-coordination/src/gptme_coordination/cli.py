@@ -12,11 +12,14 @@ Usage:
     gptme-coordination send <agent_id> <body> [--to RECIPIENT] [--channel CHANNEL]
     gptme-coordination announce <agent_id>
     gptme-coordination status
+    gptme-coordination claim-serve [--allow-prefix P] [--expect-agent-prefix A]
+    gptme-coordination remote-claim --home HOST {claim,complete,abandon,status} KEY AGENT
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 from gptme_coordination.db import (
@@ -326,6 +329,51 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_claim_serve(args: argparse.Namespace) -> int:
+    """Home-host half: one JSON request on stdin, one JSON response on stdout."""
+    from gptme_coordination.remote import (
+        DEFAULT_ALLOWED_PREFIXES,
+        MAX_REQUEST_BYTES,
+        serve_request,
+    )
+
+    raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    response = serve_request(
+        raw,
+        args.db or get_db_path(),
+        allowed_prefixes=tuple(args.allow_prefix or DEFAULT_ALLOWED_PREFIXES),
+        expected_agent_prefix=args.expect_agent_prefix,
+    )
+    print(json.dumps(response))
+    return 0 if response.get("ok") else 1
+
+
+def cmd_remote_claim(args: argparse.Namespace) -> int:
+    """Any-host half: ask the home host, fail closed when it is unreachable."""
+    from gptme_coordination.remote import exit_code, request
+
+    payload: dict[str, object] = {
+        "op": args.op,
+        "key": args.key,
+        "agent": args.agent,
+        "ttl_minutes": args.ttl,
+    }
+    if args.fence is not None:
+        payload["fence"] = args.fence
+    if args.result is not None:
+        payload["result"] = args.result
+    response = request(
+        args.home,
+        payload,
+        db_path=args.db or get_db_path(),
+        serve_command=args.serve_command,
+        connect_timeout=args.connect_timeout,
+        timeout=args.timeout,
+    )
+    print(json.dumps(response))
+    return exit_code(response)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gptme-coordination",
@@ -399,6 +447,37 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("fact-list", help="List non-expired facts")
     p.add_argument("--prefix", help="Filter by key prefix")
 
+    # claim-serve (home host; meant to run behind a forced command)
+    p = sub.add_parser(
+        "claim-serve", help="Serve one cross-host claim request from stdin"
+    )
+    p.add_argument(
+        "--allow-prefix",
+        action="append",
+        help="Key prefix to serve (repeatable; default: agent-msg:reply:)",
+    )
+    p.add_argument(
+        "--expect-agent-prefix",
+        help="Bind the SSH key to agents named PREFIX or PREFIX-*",
+    )
+
+    # remote-claim (any host)
+    p = sub.add_parser("remote-claim", help="Claim through the namespace's home host")
+    p.add_argument("--home", required=True, help="SSH destination, or 'local'")
+    p.add_argument("op", choices=["claim", "complete", "abandon", "status"])
+    p.add_argument("key")
+    p.add_argument("agent")
+    p.add_argument("--ttl", type=float, default=30, help="TTL in minutes")
+    p.add_argument("--fence", type=int, help="Fence from the grant")
+    p.add_argument("--result", help="Completion result / abandon reason")
+    p.add_argument(
+        "--serve-command",
+        default="gptme-coordination claim-serve",
+        help="Remote command (ignored under a forced command)",
+    )
+    p.add_argument("--connect-timeout", type=float, default=5.0)
+    p.add_argument("--timeout", type=float, default=15.0)
+
     # status
     sub.add_parser("status", help="Show coordination DB status")
 
@@ -463,6 +542,8 @@ COMMANDS = {
     "fact-query": cmd_fact_query,
     "fact-list": cmd_fact_list,
     "status": cmd_status,
+    "claim-serve": cmd_claim_serve,
+    "remote-claim": cmd_remote_claim,
     "queue-list": cmd_queue_list,
     "queue-stats": cmd_queue_stats,
     "queue-ingest": cmd_queue_ingest,

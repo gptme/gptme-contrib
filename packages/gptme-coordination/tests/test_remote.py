@@ -1,0 +1,162 @@
+"""Home-host claim verb (gptme/gptme-contrib#2797)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import threading
+from pathlib import Path
+
+import pytest
+from gptme_coordination import cli
+from gptme_coordination.remote import (
+    EXIT_DENIED,
+    EXIT_GRANTED,
+    EXIT_UNREACHABLE,
+    exit_code,
+    request,
+    serve_request,
+)
+
+KEY = "agent-msg:reply:20261206-erik-ask"
+
+
+def _serve(db: Path, **payload: object) -> dict:
+    return serve_request(json.dumps(payload), db, home="home")
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Path:
+    return tmp_path / "coord.db"
+
+
+def test_one_grant_then_denial_names_holder(db: Path) -> None:
+    first = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    second = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert first["ok"] and first["holder"] == "bob-laptop"
+    assert not second["ok"] and second["reason"] == "held"
+    assert second["holder"] == "bob-laptop"
+
+
+def test_same_agent_retry_renews_with_same_fence(db: Path) -> None:
+    first = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    retry = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    assert retry["ok"] and retry["fence"] == first["fence"]
+
+
+def test_completed_reply_key_is_never_granted_again(db: Path) -> None:
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    done = _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"])
+    again = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert done["ok"] and done["status"] == "completed"
+    assert not again["ok"] and again["reason"] == "completed"
+
+
+def test_stale_holder_cannot_complete_after_takeover(db: Path) -> None:
+    """The laptop sleeps through its TTL; the workstation takes over."""
+    old = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
+        (KEY,),
+    )
+    conn.commit()
+    conn.close()
+    expired = _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=old["fence"])
+    new = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    late = _serve(db, op="complete", key=KEY, agent="bob-laptop", fence=old["fence"])
+    assert not expired["ok"] and expired["reason"] == "expired"
+    assert new["ok"] and new["fence"] == old["fence"] + 1
+    assert not late["ok"] and late["reason"] == "not-holder"
+
+
+def test_wrong_fence_is_refused(db: Path) -> None:
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    out = _serve(
+        db, op="abandon", key=KEY, agent="bob-laptop", fence=grant["fence"] + 7
+    )
+    assert not out["ok"] and out["reason"] == "stale-fence"
+
+
+@pytest.mark.parametrize(
+    "payload, error",
+    [
+        ({"op": "claim", "key": "pr-branch:o/r#b", "agent": "bob"}, "namespaces"),
+        ({"op": "claim", "key": KEY, "agent": "bob; rm -rf /"}, "plain token"),
+        ({"op": "drop", "key": KEY, "agent": "bob"}, "op must be"),
+        ({"op": "complete", "key": KEY, "agent": "bob"}, "fence"),
+        ({"op": "claim", "key": KEY, "agent": "alice"}, "not bound"),
+    ],
+)
+def test_requests_refused_before_db(db: Path, payload: dict, error: str) -> None:
+    out = serve_request(
+        json.dumps(payload), db, expected_agent_prefix="bob", home="home"
+    )
+    assert not out["ok"] and error in out["error"]
+    assert not db.exists()
+
+
+def test_oversized_and_non_json_requests_refused(db: Path) -> None:
+    assert "larger" in serve_request(b"x" * 5000, db)["error"]
+    assert "not JSON" in serve_request(b"{nope", db)["error"]
+
+
+def test_racing_contenders_get_exactly_one_grant(db: Path) -> None:
+    _serve(db, op="status", key=KEY, agent="bob")  # create schema up front
+    for trial in range(20):
+        key = f"{KEY}-{trial}"
+        results: list[dict] = []
+        barrier = threading.Barrier(4)
+
+        def contend(agent: str, key: str = key) -> None:
+            barrier.wait()
+            results.append(_serve(db, op="claim", key=key, agent=agent))
+
+        threads = [
+            threading.Thread(target=contend, args=(f"bob-host{i}",)) for i in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        winners = [r["agent"] for r in results if r["ok"]]
+        assert len(winners) == 1
+        assert {r["holder"] for r in results} == set(winners)
+
+
+def test_local_request_and_exit_codes(db: Path) -> None:
+    grant = request("local", {"op": "claim", "key": KEY, "agent": "bob-a"}, db_path=db)
+    denied = request("local", {"op": "claim", "key": KEY, "agent": "bob-b"}, db_path=db)
+    assert exit_code(grant) == EXIT_GRANTED
+    assert exit_code(denied) == EXIT_DENIED
+    assert "latency_ms" in grant
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs an ssh client")
+def test_unreachable_home_fails_closed(db: Path) -> None:
+    out = request(
+        "claim-home.invalid",
+        {"op": "claim", "key": KEY, "agent": "bob-laptop"},
+        connect_timeout=1,
+        timeout=10,
+    )
+    assert out["unreachable"] and not out["ok"]
+    assert exit_code(out) == EXIT_UNREACHABLE
+
+
+def test_cli_serve_round_trip(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    req = json.dumps({"op": "claim", "key": KEY, "agent": "bob-laptop"}).encode()
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(req)))
+    assert cli.main(["--db", str(db), "claim-serve"]) == 0
+    assert json.loads(capsys.readouterr().out)["holder"] == "bob-laptop"
+    assert (
+        cli.main(
+            ["--db", str(db), "remote-claim", "--home", "local", "claim", KEY, "x"]
+        )
+        == EXIT_DENIED
+    )
