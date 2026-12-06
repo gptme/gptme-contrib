@@ -157,9 +157,11 @@ class Follower:
         # (mtime, extractor) of idle files with open tool calls: the result of a
         # long call can arrive after the file went idle.
         self._cold_extractors: dict[Path, tuple[float, Extractor]] = {}
-        self._children: dict[Path, set[str]] = {}  # directory listings
+        # matching subdirectory names at the last listing, for non-leaf directories
+        self._children: dict[Path, set[str]] = {}
         self._warm: set[Path] = set()  # directories quick scans descend into
         self._listed_mtime: dict[Path, float] = {}  # directory mtime at last listing
+        self._full_listed: set[Path] | None = None  # directories listed by the running full scan
         self._last_scan: float | None = None
         self._last_full: float | None = None
 
@@ -187,17 +189,21 @@ class Follower:
             entries = list(os.scandir(directory))
         except OSError:
             return
-        known = self._children.get(directory)
-        self._children[directory] = {e.name for e in entries}
         self._listed_mtime[directory] = mtime
+        if self._full_listed is not None:
+            self._full_listed.add(directory)
         if len(parts) == 1:
             for e in entries:
                 if fnmatch(e.name, parts[0]) and e.is_file():
                     yield Path(e.path)
             return
-        for e in entries:
-            if not fnmatch(e.name, parts[0]) or not e.is_dir():
-                continue
+        # Keep only the names compared against below. Storing whole listings,
+        # leaf directories included, held every transcript filename for the
+        # life of the process (1.2M names, most of a ~450 MB tail on one host).
+        subdirs = [e for e in entries if fnmatch(e.name, parts[0]) and e.is_dir()]
+        known = self._children.get(directory)
+        self._children[directory] = {e.name for e in subdirs}
+        for e in subdirs:
             sub = Path(e.path)
             if full:
                 try:
@@ -220,14 +226,24 @@ class Follower:
         if full:
             self._last_full = now
         seen: set[Path] = set()
-        for src in self.sources:
-            if not src.root.is_dir():
-                continue
-            for pattern in src.patterns:
-                for path in self._walk(src.root, Path(pattern).parts, full, now):
-                    seen.add(path)
-                    self._consider(src.harness, path, full, first, now)
-        if full:
+        self._full_listed = set() if full else None
+        try:
+            for src in self.sources:
+                if not src.root.is_dir():
+                    continue
+                for pattern in src.patterns:
+                    for path in self._walk(src.root, Path(pattern).parts, full, now):
+                        seen.add(path)
+                        self._consider(src.harness, path, full, first, now)
+            listed = self._full_listed
+        finally:
+            self._full_listed = None
+        if listed is not None:
+            # A full scan lists every directory it can reach; forget the rest
+            # (deleted worktree and project dirs) instead of keeping them forever.
+            self._listed_mtime = {d: m for d, m in self._listed_mtime.items() if d in listed}
+            self._children = {d: c for d, c in self._children.items() if d in listed}
+            self._warm &= listed
             for gone in [p for p in self._cold if p not in seen]:
                 del self._cold[gone]
             # A session killed mid-call never gets its result; don't keep it forever.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 from gptme_agent_events import Follower
@@ -233,6 +234,32 @@ def test_quick_scan_skips_cold_dirs_but_finds_new_ones(tmp_path):
     assert [e.kind for e in f.poll()] == ["session_start", "tool"]
     clock.t += 61
     assert [e.session for e in f.poll() if e.kind == "tool"] == ["sess-1"]
+
+
+def test_directory_state_is_bounded(tmp_path):
+    """Only matching subdirectory names are kept, and deleted directories are forgotten."""
+    clock = Clock()
+    clock.t = NOW
+    root = tmp_path / "projects"
+    proj, gone = root / "proj", root / "gone"
+    (proj / "sess" / "subagents").mkdir(parents=True)
+    gone.mkdir()
+    for i in range(50):
+        (proj / f"s{i}.jsonl").write_text("")
+    (gone / "old.jsonl").write_text("")
+    f = make(tmp_path, clock)
+    f.poll()
+    # filenames in a leaf listing are never compared against, so aren't stored
+    assert f._children[root] == {"proj", "gone"}
+    assert f._children[proj] == {"sess"}
+    assert all(len(names) <= 2 for names in f._children.values())
+    assert gone in f._listed_mtime
+    shutil.rmtree(gone)
+    clock.t += 61  # next poll runs a full scan
+    f.poll()
+    assert f._children[root] == {"proj"}
+    assert gone not in f._listed_mtime and gone not in f._children and gone not in f._warm
+    assert proj in f._listed_mtime
 
 
 def test_full_scan_keeps_first_events_in_a_cold_project(tmp_path):
