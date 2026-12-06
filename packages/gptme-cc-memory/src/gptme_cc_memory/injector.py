@@ -56,6 +56,14 @@ def clear_file(path: Path) -> None:
         pass
 
 
+def _rewrite_file(path: Path, content: str) -> None:
+    """Replace a one-shot file's content with its undelivered remainder."""
+    try:
+        path.write_text(content + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def prune_stale_pending_updates(content: str, today: date) -> str:
     """Drop dated ``## Pending — YYYY-MM-DD ...`` blocks older than the max age.
 
@@ -102,32 +110,63 @@ def inject_memories(
     relevant / an error occurred).
     """
     try:
-        blocks: list[str] = []
-        one_shot_files_to_clear: list[Path] = []
+        # Whole-section budget admission: sections are admitted in priority
+        # order while they fit in ``max_chars``.  One-shot files are only
+        # cleared for what was actually delivered; an oversized one-shot file
+        # is delivered line-by-line up to the budget and the undelivered tail
+        # is written back for the next prompt.
+        admitted: list[str] = []
+        # (file, undelivered remainder) — remainder "" means fully delivered
+        one_shot_outcomes: list[tuple[Path, str]] = []
+
+        def fits(blocks: list[str]) -> bool:
+            return len("\n".join(blocks).strip()) <= max_chars
+
+        def admit_whole(block: str) -> bool:
+            if fits([*admitted, block]):
+                admitted.append(block)
+                return True
+            return False
+
+        def admit_one_shot(path: Path, header: str, content: str) -> None:
+            if admit_whole(f"{header}{content}\n\n"):
+                one_shot_outcomes.append((path, ""))
+                return
+            # Too big: deliver as many whole lines as fit, keep the rest.
+            lines = content.splitlines(keepends=True)
+            for n in range(len(lines) - 1, 0, -1):
+                candidate = f"{header}{''.join(lines[:n]).rstrip()}\n\n"
+                if fits([*admitted, candidate]):
+                    admitted.append(candidate)
+                    one_shot_outcomes.append((path, "".join(lines[n:]).strip()))
+                    return
 
         # 1. Guidance (one-shot, cleared after delivery)
         if guidance_file:
             guidance = read_if_exists(guidance_file)
             if guidance:
-                blocks.append(f"## Guidance\n\n{guidance}\n\n")
-                one_shot_files_to_clear.append(guidance_file)
+                admit_one_shot(guidance_file, "## Guidance\n\n", guidance)
 
-        # 2. Pending updates (content with stale-date pruning)
+        # 2. Pending updates (content with stale-date pruning; not cleared)
         if pending_updates_file:
             updates = read_if_exists(pending_updates_file)
             if updates:
                 pruned = prune_stale_pending_updates(updates, date.today())
                 if pruned:
-                    blocks.append(f"{pruned}\n\n")
+                    admit_whole(f"{pruned}\n\n")
 
         # 3. Pending session context (one-shot)
         if pending_session_context_file:
             ctx = read_if_exists(pending_session_context_file)
             if ctx:
-                blocks.append(f"## Previous Session Context\n\n{ctx}\n\n")
-                one_shot_files_to_clear.append(pending_session_context_file)
+                admit_one_shot(
+                    pending_session_context_file,
+                    "## Previous Session Context\n\n",
+                    ctx,
+                )
 
-        # 4. Relevant memory entries (scored against prompt)
+        # 4. Relevant memory entries (scored against prompt). Only recorded
+        # as injected if the rendered block was actually admitted.
         relevant = select_relevant_memories(
             prompt,
             memory_dir=memory_dir,
@@ -136,28 +175,22 @@ def inject_memories(
         )
         if relevant:
             rendered = render_relevant_memory_block(relevant)
-            blocks.append(rendered)
-            record_memory_injections(
-                [e["key"] for e in relevant],
-                state_file=metadata_file,
-            )
+            if admit_whole(rendered):
+                record_memory_injections(
+                    [e["key"] for e in relevant],
+                    state_file=metadata_file,
+                )
 
-        if not blocks:
+        if not admitted:
             return None
 
-        result = "\n".join(blocks).strip()
-        if len(result) > max_chars:
-            # Truncate at the last newline before the limit to avoid cutting
-            # mid-tag or mid-word
-            truncated = result[:max_chars]
-            last_newline = truncated.rfind("\n")
-            if last_newline > 0:
-                result = truncated[:last_newline]
-            else:
-                result = truncated
+        result = "\n".join(admitted).strip()
 
-        for one_shot_file in one_shot_files_to_clear:
-            clear_file(one_shot_file)
+        for one_shot_file, remainder in one_shot_outcomes:
+            if remainder:
+                _rewrite_file(one_shot_file, remainder)
+            else:
+                clear_file(one_shot_file)
 
         return result
 
