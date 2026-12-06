@@ -49,6 +49,7 @@ from pathlib import Path
 import click
 import yaml
 
+from gptmail.agent_sessions import attach_session_commands
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
     ConversationTracker,
@@ -2450,6 +2451,15 @@ def watch(
                     return
     except KeyboardInterrupt:
         click.echo("\nWatch stopped.", err=True)
+
+
+attach_session_commands(
+    agent,
+    get_messages_dir=lambda: _messages_dir(),
+    get_self_name=lambda: _self_name(),
+    parse_duration=_parse_duration,
+    timeout_exit=WATCH_TIMEOUT_EXIT,
+)
 
 
 if __name__ == "__main__":
