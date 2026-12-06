@@ -50,6 +50,10 @@ Follow this step-by-step workflow:
 - **For untracked files**: `git add path1 path2 && git commit path1 path2 -m "message"`
 - Avoid: `git add .` then `git commit` (can commit unintended staged changes)
 - Avoid: `git commit -a` (commits all tracked changes)
+- In Claude Code, `scripts/claude-code-hooks/shared-checkout-git-guard.py` denies
+  `git add -A`/`-u`/`.` and `git commit -a` in every repo that has a commit
+  (opt out per repo with `git config safety.allowBroadStaging true`). Other
+  runtimes rely on this lesson.
 
 Example correct workflows:
 ```bash

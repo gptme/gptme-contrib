@@ -5,14 +5,18 @@ When several agent sessions share one checkout, a few common git commands can
 silently stash, revert, unstage or sweep up *other* sessions' uncommitted
 changes. Lessons and docs say not to run them; this hook makes the rule hold.
 
-Two scopes:
+Three scopes:
 
 * **Shared checkouts** (opt-in per repo with ``git config safety.sharedCheckout
   true``; ``scripts/git/setup-shared-checkout.sh`` sets it): deny whole-tree
   operations (stash writes other than ``create``/``apply <sha>``, ``reset
   --hard``, a ``reset`` without paths, ``--autostash``, forced ``clean``,
-  ``checkout``/``restore`` of ``.``, forced ``checkout``/``switch``) and broad
-  staging (``add -A``/``-u``/``.``, ``commit -a``).
+  ``checkout``/``restore`` of ``.``, forced ``checkout``/``switch``).
+* **Any repo**: deny broad staging (``add -A``/``-u``/``.``, ``commit -a``).
+  It sweeps up whatever else is in the tree (another session's edits,
+  generated files, stray secrets), and naming the paths costs nothing. Two
+  exceptions: a repo with no commits yet (the initial import), and a repo that
+  opts out with ``git config safety.allowBroadStaging true``.
 * **Any repo with linked worktrees**: deny writes to the stash stack, because
   all worktrees of a repo share one ``refs/stash`` and "stash, check, pop" can
   pop a sibling's entry. ``stash list|show|create`` and ``stash apply <sha>``
@@ -120,6 +124,38 @@ def is_shared_checkout(cwd: Path) -> bool:
     if result.returncode == 1:  # the key is unset
         return False
     return result.returncode != 0 or result.stdout.strip() == "true"
+
+
+def broad_staging_guarded(cwd: Path) -> bool:
+    """True when broad staging at *cwd* should be denied.
+
+    That is any repo, except one with no commits yet (``git init && git add .``
+    is the initial import) or one that set ``safety.allowBroadStaging true``.
+    """
+    if _git_dir_marker(cwd) is None:
+        return False
+    where = str(_existing(cwd))
+    try:
+        opt_out = subprocess.run(
+            ["git", "-C", where, "config", "--bool", "safety.allowBroadStaging"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        # Any commit reachable from any ref (HEAD included)? A corrupt or
+        # dangling ref makes this fail, which must not read as "no commits".
+        commits = subprocess.run(
+            ["git", "-C", where, "rev-list", "-n", "1", "--all"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True  # inside a repo but can't ask git: fail closed
+    if opt_out.returncode == 0 and opt_out.stdout.strip() == "true":
+        return False
+    no_commits = commits.returncode == 0 and not commits.stdout.strip()
+    return not no_commits
 
 
 def autostash_enabled(cwd: Path, subcommand: str) -> bool:
@@ -584,6 +620,13 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
     return False
 
 
+# Rules that apply in every repo (see broad_staging_guarded), not only in
+# shared checkouts.
+_BROAD_STAGING_ADD = "git add -A / -u / . (broad staging)"
+_BROAD_STAGING_COMMIT = "git commit -a (broad staging)"
+_BROAD_STAGING = {_BROAD_STAGING_ADD, _BROAD_STAGING_COMMIT}
+
+
 _AUTOSTASH_CONFIG_RE = re.compile(
     r"^(?:rebase|merge)\.autostash(?:=(?:true|yes|on|1))?$", re.IGNORECASE
 )
@@ -657,12 +700,14 @@ def _classify(
         longs, paths, shorts = _split_args(
             args, "", ("--chmod", "--pathspec-from-file")
         )
+        if "--dry-run" in longs or "n" in shorts:
+            return None, False
         if (("--all" in longs or "A" in shorts) and not paths) or _whole_tree(
             paths, base
         ):
-            return "git add -A / -u / . (broad staging)", False
+            return _BROAD_STAGING_ADD, False
         if ("--update" in longs or "u" in shorts) and not paths:
-            return "git add -A / -u / . (broad staging)", False
+            return _BROAD_STAGING_ADD, False
         return None, False
     if sub == "commit":
         longs, _paths, shorts = _split_args(
@@ -684,8 +729,9 @@ def _classify(
             ),
             short_attached_value="Su",
         )
-        if "--all" in longs or "a" in shorts:
-            return "git commit -a (broad staging)", False
+        # `commit -n` is --no-verify, so only the long form is a dry run.
+        if ("--all" in longs or "a" in shorts) and "--dry-run" not in longs:
+            return _BROAD_STAGING_COMMIT, False
         return None, False
     if sub in ("pull", "rebase", "merge"):
         longs, _p, _s = _split_args(args)
@@ -710,6 +756,15 @@ def _shared_reason(rule: str, target: Path) -> str:
     )
 
 
+def _staging_reason(rule: str, target: Path) -> str:
+    return (
+        f"Blocked `{rule}` in {target}: it stages everything in the tree, "
+        "including other sessions' edits, generated files and anything "
+        "secret that isn't ignored. Stage the paths you changed "
+        "(`git add <paths>`, `git commit <paths>`)."
+    )
+
+
 def _stack_reason(target: Path) -> str:
     return (
         f"Blocked `git stash` in a repo with linked worktrees ({target}): all "
@@ -724,8 +779,8 @@ def _stack_reason(target: Path) -> str:
 def _unknown_reason(rule: str) -> str:
     return (
         f"Blocked `{rule}`: it runs in a directory given by a shell variable or "
-        "substitution, so the guard cannot tell whether that is a shared "
-        "checkout (fail closed). Use a literal path (`cd /path/to/repo && ...` "
+        "substitution, so the guard cannot tell which repository it targets "
+        "or whether the rule applies there (fail closed). Use a literal path (`cd /path/to/repo && ...` "
         "or `git -C /path/to/repo ...`)."
     )
 
@@ -743,6 +798,7 @@ def detect(
     shared_checkout: Callable[[Path], bool] = is_shared_checkout,
     stash_stack_shared: Callable[[Path], bool] = shares_stash_stack,
     autostash: Callable[[Path, str], bool] = autostash_enabled,
+    broad_staging: Callable[[Path], bool] = broad_staging_guarded,
 ) -> str | None:
     """Return why *command* (run in *cwd*) must be denied, or None.
 
@@ -768,6 +824,9 @@ def detect(
     # Every known directory the command passes through: an unresolvable
     # path reached from any of them may be inside it.
     seen: set[Path] = {cwd}
+    # Repos created by `git init` earlier in this command (only when the init
+    # ran in a single known directory): their initial import may stage broadly.
+    fresh: set[Path] = set()
     for kind, argv, separator in _split_commands(tokens):
         if kind == "(":  # a subshell: its cd's end with it
             scopes.append((list(dirs), list(fallback)))
@@ -804,7 +863,38 @@ def detect(
                     argv, dirs, {**exported, **env}, seen
                 )
                 base = next((t for t in targets if t != UNKNOWN_DIR), None)
+                if sub == "init" and len(targets) == 1 and base is not None:
+                    init_longs, init_dirs, init_shorts = _split_args(
+                        args,
+                        "b",
+                        (
+                            "--initial-branch",
+                            "--template",
+                            "--separate-git-dir",
+                            "--object-format",
+                            "--ref-format",
+                        ),
+                    )
+                    created = _resolve(init_dirs[0], base) if init_dirs else base
+                    # Re-running init in an existing repo is a harmless no-op,
+                    # so only a directory without a `.git` yet becomes fresh.
+                    # An existing directory inside a guarded repo doesn't
+                    # either: the init may never run (`git rev-parse ||
+                    # git init`), and then the add goes to the outer repo.
+                    if (
+                        created != UNKNOWN_DIR
+                        and "--help" not in init_longs
+                        and "h" not in init_shorts
+                        and not os.path.lexists(created / ".git")
+                        and not (
+                            created.is_dir()
+                            and (shared_checkout(created) or broad_staging(created))
+                        )
+                    ):
+                        fresh.add(created)
                 rule, stack_write = _classify(sub, args, configs, base)
+                if rule in _BROAD_STAGING and targets and set(targets) <= fresh:
+                    rule = None
                 if (
                     rule is None
                     and sub in ("pull", "rebase", "merge")
@@ -819,12 +909,15 @@ def detect(
                             )
                 if rule or stack_write:
                     name = rule or "git stash"
+                    staging = rule in _BROAD_STAGING
                     if UNKNOWN_DIR in targets:
                         # Fail closed where the guard applies (from any
                         # directory it was reached from); an unmarked repo
                         # keeps its contract (`cd "$X"` idioms work).
                         if any(
-                            shared_checkout(d) or stash_stack_shared(d)
+                            shared_checkout(d)
+                            or stash_stack_shared(d)
+                            or (staging and broad_staging(d))
                             for d in sorted(seen)
                         ):
                             return _unknown_reason(name)
@@ -833,6 +926,8 @@ def detect(
                         for target in targets:
                             if shared_checkout(target):
                                 return _shared_reason(rule, target)
+                            if staging and broad_staging(target):
+                                return _staging_reason(rule, target)
                     if stack_write:
                         for target in targets:
                             if stash_stack_shared(target):
