@@ -211,6 +211,9 @@ def test_upgrade_reindexes_old_agy_normalization(
     with sqlite3.connect(index) as conn:
         conn.execute("UPDATE meta SET value = '2' WHERE key = 'version'")
         conn.execute("DELETE FROM turn_rows")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
     stats = build_index(path=index, paths=[compact])
     assert module.INDEX_VERSION > 2
     assert stats.indexed == 1
