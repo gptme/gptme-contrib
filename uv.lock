@@ -1818,6 +1818,7 @@ name = "gptme-cc-memory"
 version = "0.1.0"
 source = { editable = "packages/gptme-cc-memory" }
 dependencies = [
+    { name = "filelock" },
     { name = "pyyaml" },
 ]
 
@@ -1832,6 +1833,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "filelock", specifier = ">=3.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
