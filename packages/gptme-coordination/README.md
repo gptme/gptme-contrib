@@ -121,11 +121,18 @@ command="gptme-coordination --db /home/bob/agent/state/coordination/coord.db cla
 login home without the workspace env, and it must use the same DB as the home
 host's own `--home local` claims, or there are two authorities.
 
-- An unreachable home **fails closed** (`unreachable`, exit 3): no grant, so do not act.
+- Client exit codes: 0 = success, 1 = claim-state denial (held/completed or
+  invalid holder/fence), 2 = request/configuration refusal (`error`), and
+  3 = transport or home-DB failure (`unreachable`). Errors are not contention:
+  fix the request/configuration or retry the unavailable home, never act without a grant.
 - A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current
   fence, so a holder that slept past its TTL cannot finish the new holder's claim.
 - A completed reply key is never granted again.
 - Agent ids must differ per host or session; the same id on two hosts is one holder.
+- `--expect-agent-prefix bob` trusts all matching callers as one agent family,
+  not as isolated hosts: any such key can name `bob-laptop` or `bob-workstation`.
+  The fence protects honest stale holders, not a compromised sibling host.
+  Use this prototype only between mutually trusted hosts.
 
 Two-machine trial: `scripts/remote_claim_trial.py` (gptme/gptme-contrib#2797).
 

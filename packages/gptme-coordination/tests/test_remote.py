@@ -169,29 +169,21 @@ def test_completion_between_snapshot_and_cas_is_not_reclaimed(
     from gptme_coordination import work as work_mod
 
     grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
-    real_get = work_mod.WorkClaimManager.get
-    fired = []
+    real_claim = work_mod.WorkClaimManager.claim
 
-    def get_then_complete(self, task_id):  # type: ignore[no-untyped-def]
-        snapshot = real_get(self, task_id)
-        if not fired:
-            fired.append(True)
-            self.db.conn.execute(
-                "UPDATE work SET status='completed' WHERE task_id=? AND epoch=?",
-                (task_id, grant["fence"]),
-            )
-        return snapshot
+    def complete_before_claim(self, agent_id, task_id, **kwargs):  # type: ignore[no-untyped-def]
+        # A separate connection completes after serve_request's snapshot,
+        # immediately before the claimant starts its transaction.
+        done = _serve(
+            db, op="complete", key=KEY, agent="bob-laptop", fence=grant["fence"]
+        )
+        assert done["ok"]
+        return real_claim(self, agent_id, task_id, **kwargs)
 
-    monkeypatch.setattr(work_mod.WorkClaimManager, "get", get_then_complete)
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
-        (KEY,),
-    )
-    conn.commit()
-    conn.close()
+    monkeypatch.setattr(work_mod.WorkClaimManager, "claim", complete_before_claim)
     out = _serve(db, op="claim", key=KEY, agent="bob-workstation")
-    assert fired and not out["ok"] and out["reason"] == "completed"
+    assert not out["ok"] and out["reason"] == "completed"
+    assert out["status"] == "completed" and out["fence"] == grant["fence"]
 
 
 def test_claim_serve_refuses_without_explicit_db(
@@ -200,3 +192,37 @@ def test_claim_serve_refuses_without_explicit_db(
     monkeypatch.delenv("COORDINATION_DB", raising=False)
     assert cli.main(["claim-serve"]) == 2
     assert "--db" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("home", ["local", "claim-home"])
+def test_refusal_is_not_contention(
+    db: Path, home: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both transports preserve a pre-DB refusal as a client/config error."""
+    import subprocess
+
+    payload = {"op": "claim", "key": "outside:namespace", "agent": "bob"}
+    refusal = serve_request(json.dumps(payload), db)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 1, stdout=json.dumps(refusal), stderr=""
+        ),
+    )
+    out = request(home, payload, db_path=db)
+    assert not out["ok"] and "namespaces" in out["error"]
+    assert exit_code(out) == 2
+    assert not db.exists()
+
+
+def test_local_database_failure_is_unreachable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unusable SQLite path must not look like somebody holds the reply."""
+    rc = cli.main(
+        ["--db", str(tmp_path), "remote-claim", "--home", "local", "claim", KEY, "bob"]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == EXIT_UNREACHABLE
+    assert out["unreachable"] and not out["ok"] and out["error"]

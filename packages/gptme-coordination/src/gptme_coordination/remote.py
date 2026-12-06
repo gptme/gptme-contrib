@@ -13,7 +13,7 @@ Two halves:
   the local DB through :class:`~gptme_coordination.work.WorkClaimManager`. It is
   meant to sit behind a forced command in ``authorized_keys``::
 
-      command="gptme-coordination claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
+      command="gptme-coordination --db /path/to/coord.db claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
 
 - :func:`request` runs on any host. ``home="local"`` serves in-process; any
   other value is an SSH destination. An unreachable home **fails closed**: the
@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import sqlite3
 import subprocess
 import time
 from collections.abc import Sequence
@@ -58,6 +59,7 @@ OPS = ("claim", "complete", "abandon", "status")
 #: callers can tell "someone else holds it" from "nobody could say".
 EXIT_GRANTED = 0
 EXIT_DENIED = 1
+EXIT_ERROR = 2
 EXIT_UNREACHABLE = 3
 
 _AGENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$")
@@ -217,7 +219,10 @@ def request(
     if home == "local":
         if db_path is None:
             raise ValueError("home='local' needs db_path")
-        response = serve_request(body, db_path)
+        try:
+            response = serve_request(body, db_path)
+        except (sqlite3.Error, OSError) as exc:
+            return _unreachable(payload, home, f"home DB failed: {exc}", started)
         response["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
         return response
 
@@ -269,4 +274,6 @@ def _unreachable(
 def exit_code(response: dict[str, Any]) -> int:
     if response.get("unreachable"):
         return EXIT_UNREACHABLE
+    if response.get("error"):
+        return EXIT_ERROR
     return EXIT_GRANTED if response.get("ok") else EXIT_DENIED
