@@ -114,8 +114,12 @@ one machine is the **home** and the others claim through it over SSH. Pin the
 verb with a forced command on the home host:
 
 ```text
-command="gptme-coordination claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
+command="gptme-coordination --db /home/bob/agent/state/coordination/coord.db claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
 ```
+
+`claim-serve` requires `--db` (or `$COORDINATION_DB`): a forced command runs in the
+login home without the workspace env, and it must use the same DB as the home
+host's own `--home local` claims, or there are two authorities.
 
 - An unreachable home **fails closed** (`unreachable`, exit 3): no grant, so do not act.
 - A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current

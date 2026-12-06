@@ -160,3 +160,43 @@ def test_cli_serve_round_trip(
         )
         == EXIT_DENIED
     )
+
+
+def test_completion_between_snapshot_and_cas_is_not_reclaimed(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holder completes after B's snapshot but before B's CAS."""
+    from gptme_coordination import work as work_mod
+
+    grant = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    real_get = work_mod.WorkClaimManager.get
+    fired = []
+
+    def get_then_complete(self, task_id):  # type: ignore[no-untyped-def]
+        snapshot = real_get(self, task_id)
+        if not fired:
+            fired.append(True)
+            self.db.conn.execute(
+                "UPDATE work SET status='completed' WHERE task_id=? AND epoch=?",
+                (task_id, grant["fence"]),
+            )
+        return snapshot
+
+    monkeypatch.setattr(work_mod.WorkClaimManager, "get", get_then_complete)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE work SET expires_at = datetime('now', '-1 minute') WHERE task_id = ?",
+        (KEY,),
+    )
+    conn.commit()
+    conn.close()
+    out = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+    assert fired and not out["ok"] and out["reason"] == "completed"
+
+
+def test_claim_serve_refuses_without_explicit_db(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("COORDINATION_DB", raising=False)
+    assert cli.main(["claim-serve"]) == 2
+    assert "--db" in json.loads(capsys.readouterr().out)["error"]

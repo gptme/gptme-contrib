@@ -49,6 +49,18 @@ def _local_claim(home: str, cmd: str, key: str, agent: str) -> dict:
     return out
 
 
+def _latency(samples: list[float]) -> dict | None:
+    if len(samples) < 2:
+        return {"n": len(samples), "max": max(samples)} if samples else None
+    q = statistics.quantiles(samples, n=20)
+    return {
+        "n": len(samples),
+        "p50": round(statistics.median(samples), 1),
+        "p95": round(q[18], 1),
+        "max": max(samples),
+    }
+
+
 def race(args: argparse.Namespace, run: str) -> dict:
     double, none, unreachable = 0, 0, 0
     remote_ms: list[float] = []
@@ -88,18 +100,13 @@ def race(args: argparse.Namespace, run: str) -> dict:
         double += len(grants) > 1
         none += len(grants) == 0
         remote_ms += [r["latency_ms"] for r in results if r["path"] == "remote"]
-    q = statistics.quantiles(remote_ms, n=20)
     return {
         "trials": args.trials,
         "contenders": {"home_local": args.local, "remote_ssh": args.remote},
         "double_claims": double,
         "no_winner": none,
         "unreachable_responses": unreachable,
-        "remote_latency_ms": {
-            "p50": round(statistics.median(remote_ms), 1),
-            "p95": round(q[18], 1),
-            "max": max(remote_ms),
-        },
+        "remote_latency_ms": _latency(remote_ms),
     }
 
 

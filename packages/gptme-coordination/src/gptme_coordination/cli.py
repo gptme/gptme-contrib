@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from gptme_coordination.db import (
@@ -337,10 +338,20 @@ def cmd_claim_serve(args: argparse.Namespace) -> int:
         serve_request,
     )
 
+    # A forced command runs in the login home without the workspace env, so
+    # the default DB resolution would pick a second, unrelated authority.
+    db_path = args.db or os.environ.get("COORDINATION_DB")
+    if not db_path:
+        print(
+            json.dumps(
+                {"ok": False, "error": "claim-serve needs --db or $COORDINATION_DB"}
+            )
+        )
+        return 2
     raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
     response = serve_request(
         raw,
-        args.db or get_db_path(),
+        db_path,
         allowed_prefixes=tuple(args.allow_prefix or DEFAULT_ALLOWED_PREFIXES),
         expected_agent_prefix=args.expect_agent_prefix,
     )

@@ -158,23 +158,20 @@ def serve_request(
     op, key, agent = req["op"], req["key"], req["agent"]
     base: dict[str, Any] = {"op": op, "key": key, "agent": agent, "home": home}
     with CoordinationDB(db_path) as db:
-        work = WorkClaimManager(db)
+        # Refuse to reclaim a completed key inside the claim transaction, so a
+        # completion that lands between a snapshot and the CAS cannot be undone.
+        work = WorkClaimManager(db, on_completed_check=lambda *_: False)
         current = work.get(key)
 
         if op == "status":
             return {**base, "ok": True, **_view(current)}
 
         if op == "claim":
-            if current is not None and current.status == "completed":
-                return {**base, "ok": False, "reason": "completed", **_view(current)}
             granted = work.claim(agent, key, ttl_minutes=req["ttl_minutes"])
             if granted is None:
-                return {
-                    **base,
-                    "ok": False,
-                    "reason": "held",
-                    **_view(work.get(key)),
-                }
+                after = work.get(key)
+                why = "completed" if after and after.status == "completed" else "held"
+                return {**base, "ok": False, "reason": why, **_view(after)}
             return {**base, "ok": True, **_view(granted)}
 
         # complete / abandon: the caller must hold the *current* grant.
