@@ -237,10 +237,14 @@ def load_memory_state(state_file: Path) -> dict[str, dict[str, Any]]:
         with _state_lock(state_file):
             return _load_memory_state_unlocked(state_file)
     except OSError:
-        return {}
+        # Atomic saves make a read-only snapshot safe when the sidecar cannot
+        # be opened (e.g. a read-only workspace). Never quarantine without it.
+        return _load_memory_state_unlocked(state_file, quarantine=False)
 
 
-def _load_memory_state_unlocked(state_file: Path) -> dict[str, dict[str, Any]]:
+def _load_memory_state_unlocked(
+    state_file: Path, *, quarantine: bool = True
+) -> dict[str, dict[str, Any]]:
     try:
         seen = state_file.stat()
         data = json.loads(state_file.read_text(encoding="utf-8"))
@@ -249,10 +253,12 @@ def _load_memory_state_unlocked(state_file: Path) -> dict[str, dict[str, Any]]:
     except OSError:
         return {}
     except (json.JSONDecodeError, UnicodeDecodeError):
-        _quarantine_state_file_unlocked(state_file, seen)
+        if quarantine:
+            _quarantine_state_file_unlocked(state_file, seen)
         return {}
     if not isinstance(data, dict):
-        _quarantine_state_file_unlocked(state_file, seen)
+        if quarantine:
+            _quarantine_state_file_unlocked(state_file, seen)
         return {}
     return data
 
@@ -427,15 +433,22 @@ def update_memory_state_from_text(
     if len(text_tokens) < MIN_MATCH_OVERLAP:
         return []
 
+    # Discovery/matching do not depend on state; keep this potentially long
+    # scan outside the transaction so prompt-submit readers need not wait.
+    entries = [
+        entry
+        for entry in discover_memory_files(memory_dir)
+        if _entry_referenced(normalized_text, text_tokens, entry)
+    ]
+    if not entries:
+        return []
     state_file.parent.mkdir(parents=True, exist_ok=True)
     with _state_lock(state_file):
         state = _load_memory_state_unlocked(state_file)
         now = datetime.now(timezone.utc).isoformat()
         matched: list[str] = []
 
-        for entry in discover_memory_files(memory_dir):
-            if not _entry_referenced(normalized_text, text_tokens, entry):
-                continue
+        for entry in entries:
             matched.append(entry.name)
             entry_state = state.get(entry.name, {})
             confidence = max(_confidence(entry, state), entry.default_confidence)

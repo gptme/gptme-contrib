@@ -146,6 +146,24 @@ class TestMemoryState:
     def test_load_empty_state(self, state_file: Path):
         assert load_memory_state(state_file) == {}
 
+    def test_readable_state_survives_unavailable_lock(
+        self, state_file: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from gptme_cc_memory import memory_retrieval
+
+        state = {"memory1": {"injections": 3, "confidence": 0.9}}
+        state_file.write_text(json.dumps(state))
+
+        def unavailable_lock(_):
+            raise PermissionError("read-only sidecar")
+
+        monkeypatch.setattr(memory_retrieval, "_state_lock", unavailable_lock)
+        assert load_memory_state(state_file) == state
+        state_file.write_text("corrupt but readable")
+        assert load_memory_state(state_file) == {}
+        assert state_file.read_text() == "corrupt but readable"
+        assert list(state_file.parent.glob(f"{state_file.name}.corrupt-*")) == []
+
     def test_save_and_load(self, state_file: Path):
         state = {"memory1": {"confidence": 0.9, "references": 3}}
         save_memory_state(state, state_file)
