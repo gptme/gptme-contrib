@@ -449,8 +449,12 @@ class WorkClaimManager:
         task_id: str,
         result: str | None = None,
         dry_run: bool = False,
+        *,
+        expected_epoch: int | None = None,
     ) -> bool:
         """Mark a claimed task as completed. Returns True if successful.
+
+        ``expected_epoch`` fences the mutation against a newer grant atomically.
 
         An expired claim (``expires_at < now``) cannot be completed — without
         this guard a session that outlives its TTL can ghost-complete a task in
@@ -466,8 +470,9 @@ class WorkClaimManager:
                 """UPDATE work SET status = 'completed', result = ?,
                     completed_at = datetime('now')
                 WHERE task_id = ? AND claimer = ? AND status = 'claimed'
-                  AND expires_at >= datetime('now')""",
-                (result, task_id, agent_id),
+                  AND expires_at >= datetime('now')
+                  AND (? IS NULL OR epoch = ?)""",
+                (result, task_id, agent_id, expected_epoch, expected_epoch),
             )
             ok = bool(rows.rowcount > 0)
             conn.execute("ROLLBACK" if dry_run else "COMMIT")
@@ -476,14 +481,22 @@ class WorkClaimManager:
             conn.execute("ROLLBACK")
             raise
 
-    def abandon(self, agent_id: str, task_id: str, reason: str | None = None) -> bool:
-        """Abandon a claimed task, making it available again. Returns True if successful."""
+    def abandon(
+        self,
+        agent_id: str,
+        task_id: str,
+        reason: str | None = None,
+        *,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Abandon a claimed task, optionally fencing against a newer epoch."""
         rows = self.db.conn.execute(
             """UPDATE work SET status = 'abandoned', claimer = NULL,
                 expires_at = NULL, completed_at = NULL, hmac = NULL, result = ?,
                 abandoned_at = datetime('now')
-            WHERE task_id = ? AND claimer = ? AND status = 'claimed'""",
-            (reason, task_id, agent_id),
+            WHERE task_id = ? AND claimer = ? AND status = 'claimed'
+              AND (? IS NULL OR epoch = ?)""",
+            (reason, task_id, agent_id, expected_epoch, expected_epoch),
         )
         return bool(rows.rowcount > 0)
 

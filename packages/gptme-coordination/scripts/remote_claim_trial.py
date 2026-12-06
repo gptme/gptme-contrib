@@ -34,16 +34,27 @@ from gptme_coordination.remote import request
 
 def _local_claim(home: str, cmd: str, key: str, agent: str) -> dict:
     started = time.monotonic()
-    proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", home, f"{cmd} claim {shlex.quote(key)} {agent}"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
     try:
-        out = json.loads(proc.stdout)
-    except ValueError:
-        out = {"ok": False, "unreachable": True, "error": proc.stderr.strip()}
+        proc = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                home,
+                f"{cmd} claim {shlex.quote(key)} {agent}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        try:
+            out = json.loads(proc.stdout)
+            if not isinstance(out, dict):
+                raise ValueError("response is not an object")
+        except ValueError:
+            out = {"ok": False, "unreachable": True, "error": proc.stderr.strip()}
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        out = {"ok": False, "unreachable": True, "error": str(exc)}
     out["wall_ms"] = round((time.monotonic() - started) * 1000, 1)
     out["path"] = "local"
     return out

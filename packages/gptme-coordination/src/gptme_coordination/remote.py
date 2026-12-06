@@ -126,7 +126,10 @@ def parse_request(
     ttl = req.get("ttl_minutes", 30)
     if isinstance(ttl, bool) or not isinstance(ttl, int | float):
         raise RequestError("ttl_minutes must be a number")
-    req["ttl_minutes"] = min(max(float(ttl), MIN_TTL_MINUTES), MAX_TTL_MINUTES)
+    try:
+        req["ttl_minutes"] = min(max(float(ttl), MIN_TTL_MINUTES), MAX_TTL_MINUTES)
+    except OverflowError as exc:
+        raise RequestError("ttl_minutes is too large") from exc
 
     if op in ("complete", "abandon"):
         fence = req.get("fence")
@@ -182,10 +185,14 @@ def serve_request(
         if current.epoch != req["fence"]:
             return {**base, "ok": False, "reason": "stale-fence", **_view(current)}
         if op == "complete":
-            ok = work.complete(agent, key, result=req.get("result"))
+            ok = work.complete(
+                agent, key, result=req.get("result"), expected_epoch=req["fence"]
+            )
             reason = None if ok else "expired"
         else:
-            ok = work.abandon(agent, key, reason=req.get("result"))
+            ok = work.abandon(
+                agent, key, reason=req.get("result"), expected_epoch=req["fence"]
+            )
             reason = None if ok else "not-holder"
         out = {**base, "ok": ok, **_view(work.get(key))}
         if reason:

@@ -226,3 +226,66 @@ def test_local_database_failure_is_unreachable(
     out = json.loads(capsys.readouterr().out)
     assert rc == EXIT_UNREACHABLE
     assert out["unreachable"] and not out["ok"] and out["error"]
+
+
+@pytest.mark.parametrize("op", ["complete", "abandon"])
+def test_fence_is_checked_atomically_after_same_agent_reacquires(
+    db: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    from gptme_coordination.work import WorkClaimManager
+
+    old = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+    real_get = WorkClaimManager.get
+    fired = False
+    new = {}
+
+    def snapshot_then_reacquire(self, task_id):  # type: ignore[no-untyped-def]
+        nonlocal fired, new
+        snapshot = real_get(self, task_id)
+        if not fired:
+            fired = True
+            assert _serve(
+                db, op="abandon", key=KEY, agent="bob-laptop", fence=old["fence"]
+            )["ok"]
+            other = _serve(db, op="claim", key=KEY, agent="bob-workstation")
+            assert _serve(
+                db, op="abandon", key=KEY, agent="bob-workstation", fence=other["fence"]
+            )["ok"]
+            new = _serve(db, op="claim", key=KEY, agent="bob-laptop")
+            assert new["ok"] and new["fence"] > old["fence"]
+        return snapshot
+
+    monkeypatch.setattr(WorkClaimManager, "get", snapshot_then_reacquire)
+    stale = _serve(db, op=op, key=KEY, agent="bob-laptop", fence=old["fence"])
+    assert not stale["ok"]
+    assert stale["status"] == "claimed" and stale["fence"] == new["fence"]
+
+
+def test_oversized_numeric_ttl_is_refused_before_db(db: Path) -> None:
+    out = _serve(db, op="claim", key=KEY, agent="bob", ttl_minutes=10**400)
+    assert not out["ok"] and "ttl_minutes" in out["error"]
+    assert exit_code(out) == 2 and not db.exists()
+
+
+def test_trial_local_timeout_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    import importlib.util
+    import subprocess
+
+    path = Path(__file__).parents[1] / "scripts" / "remote_claim_trial.py"
+    spec = importlib.util.spec_from_file_location("remote_trial", path)
+    assert spec and spec.loader
+    trial = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trial)
+
+    def timeout(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise subprocess.TimeoutExpired(args[0], 30)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    out = trial.race(
+        argparse.Namespace(
+            trials=1, local=1, remote=0, home="home", home_local_command="claim"
+        ),
+        "timeout",
+    )
+    assert out["unreachable_responses"] == 1 and out["no_winner"] == 1
