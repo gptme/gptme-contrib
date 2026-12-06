@@ -43,6 +43,11 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-06 - gptme-cc-memory retired
+
+- **Action:** required
+- **Do:** If you use `gptme-cc-memory`, remove calls to `gptme-cc-memory-prompt-submit`, `gptme-cc-memory-stop-hook` and `gptme-cc-memory-extract` from your Claude Code `UserPromptSubmit`/`Stop` hooks (including `.claude/settings.json` and `.claude/settings.local.json`) and any scheduled jobs. The package and its git-subdirectory install target have been removed; stop reinstalling/upgrading that target, or pin the install to a pre-removal commit if you still need it. Keep your existing memory files; this retirement does not require deleting them.
+
 ## 2026-12-03 - bobutils import alias removed
 
 - **Action:** required
