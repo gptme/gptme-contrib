@@ -839,10 +839,17 @@ if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
                 _t_range+=(--not "--remotes=${PUSH_REMOTE_NAME}")
             fi
         fi
+        # `git log -p` shows no diff for a merge, so text added while
+        # resolving a conflict would go unscanned. A remerge diff shows exactly
+        # what the resolution changed (git >= 2.36); older git falls back to
+        # the plain patch.
         _push_text="$(
             git log --max-count=500 --format=%B "${_t_range[@]}" 2>/dev/null || true
-            git log --max-count=500 --format= -p "${_t_range[@]}" 2>/dev/null |
-                grep '^+' || true
+            {
+                git log --max-count=500 --format= -p --diff-merges=remerge \
+                    "${_t_range[@]}" 2>/dev/null ||
+                    git log --max-count=500 --format= -p "${_t_range[@]}" 2>/dev/null
+            } | grep '^+' || true
         )"
         [ -n "$_push_text" ] || continue
         _TEXT_RC=0
