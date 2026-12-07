@@ -29,19 +29,30 @@ def _manifests(workspace: Path) -> list[Path]:
     return [path for path in paths if path.is_file() and path.resolve().is_relative_to(workspace)]
 
 
-def _read_project(path: Path) -> dict:
+def _read_manifest(path: Path) -> dict:
     with path.open("rb") as manifest:
-        project = tomllib.load(manifest).get("project", {})
-    if not isinstance(project, dict):
+        data = tomllib.load(manifest)
+    if not isinstance(data.get("project", {}), dict):
         raise ValueError(f"{path.name} has an invalid [project] table")
-    return project
+    return data
 
 
-def _dependencies(project: dict) -> set[str]:
+def _dependencies(manifest: dict) -> set[str]:
+    """Every package a manifest declares, including dev-only declarations.
+
+    PEP 735 ``[dependency-groups]`` and uv's legacy ``[tool.uv]
+    dev-dependencies`` count too: a package used only there is still in use,
+    and missing it earns a false ``Remove`` flag (gptme/gptme-contrib#2859).
+    ``{include-group = ...}`` entries name groups, not packages, so are skipped.
+    """
+    project = manifest.get("project", {})
     requirements = list(project.get("dependencies", []))
     for optional in project.get("optional-dependencies", {}).values():
         requirements.extend(optional)
-    return {_package_name(req) for req in requirements}
+    for group in manifest.get("dependency-groups", {}).values():
+        requirements.extend(group)
+    requirements.extend(manifest.get("tool", {}).get("uv", {}).get("dev-dependencies", []))
+    return {_package_name(req) for req in requirements if isinstance(req, str)}
 
 
 def _maturity(project: dict) -> str:
@@ -114,9 +125,10 @@ def collect_codesize_section(
     """Use declared Python dependencies as evidence for package review."""
     workspace = workspace.resolve()
     paths = _manifests(workspace)
-    projects = {
-        path.parent.relative_to(workspace).as_posix(): _read_project(path) for path in paths
+    manifests = {
+        path.parent.relative_to(workspace).as_posix(): _read_manifest(path) for path in paths
     }
+    projects = {key: manifest.get("project", {}) for key, manifest in manifests.items()}
     # Package evidence must stay per-package even when the detected profile is
     # brain/metarepo or a repo-level group map merges package directories.
     package_groups = {
@@ -129,9 +141,9 @@ def collect_codesize_section(
     del data["root"]
 
     internal: Counter[str] = Counter()
-    for project in projects.values():
-        dependencies = _dependencies(project)
-        dependencies.discard(_package_name(project.get("name", "")))
+    for manifest in manifests.values():
+        dependencies = _dependencies(manifest)
+        dependencies.discard(_package_name(manifest.get("project", {}).get("name", "")))
         internal.update(dependencies)
 
     external: Counter[str] = Counter()
@@ -139,10 +151,10 @@ def collect_codesize_section(
     if checked_repos and dependent_counts is not None:
         raise ValueError("pass either --dependent-repo or --dependent-counts, not both")
     for repo in sorted(checked_repos):
-        manifests = _manifests(repo)
-        if not manifests:
+        repo_manifests = _manifests(repo)
+        if not repo_manifests:
             raise ValueError("each --dependent-repo must contain a Python project manifest")
-        external.update(set().union(*(_dependencies(_read_project(p)) for p in manifests)))
+        external.update(set().union(*(_dependencies(_read_manifest(p)) for p in repo_manifests)))
     if dependent_counts is not None:
         external.update(dependent_counts["counts"])
         scanned_repos = dependent_counts["repos_scanned"]
