@@ -463,6 +463,33 @@ def test_guidance_quotes_a_question_that_fulfillment_accepts(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "purpose,spoken",
+    [
+        ("Morning check-in", "morning check-in"),
+        ("Morning check-in", "morning check in"),
+        ("Erik's weekly review", "erik's weekly review"),
+        ("Erik's weekly review", "erik’s weekly review"),
+    ],
+)
+def test_naming_a_punctuated_purpose_answers_the_skip_question(
+    tmp_path, purpose, spoken
+):
+    plan = register(tmp_path, purpose=purpose)
+    quote = f"Yes, that covers the {spoken}."
+    transcript = [say("assistant", skip_question(plan)), say("user", quote)]
+    result = fulfill(tmp_path, plan, transcript=transcript, caller_confirmation=quote)
+    assert result.get("status") == "fulfilled", result
+
+
+def test_explicit_coverage_and_cancellation_with_a_hyphenated_purpose(tmp_path):
+    plan = register(tmp_path, purpose="Morning check-in")
+    quote = "That covers the morning check-in. No need for the later call."
+    transcript = [say("assistant", "Here is the brief."), say("user", quote)]
+    result = fulfill(tmp_path, plan, transcript=transcript, caller_confirmation=quote)
+    assert result.get("status") == "fulfilled", result
+
+
 def test_skip_question_is_owed_only_for_a_delivered_unasked_unfulfilled_plan(tmp_path):
     plan = register(tmp_path)
     owed = lambda turns: unasked_skip_question(str(tmp_path), [plan], turns)  # noqa: E731

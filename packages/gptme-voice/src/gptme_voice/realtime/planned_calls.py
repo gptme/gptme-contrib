@@ -374,7 +374,9 @@ def fulfill_planned_call(
     # Accept only complete affirmative clauses. Unknown trailing speech requires
     # reconfirmation rather than trusting an ever-growing retraction blacklist.
     assent_clause = r"(?:yes|yeah|yep|correct|exactly|that['’]s right)"
-    purpose_clause = r"\s+".join(re.escape(word) for word in purpose_words)
+    # purpose_words drops punctuation, so rejoin the words with the separators
+    # a caller speaks: "check-in" and "Erik's" must match their purpose.
+    purpose_clause = r"[\s'’-]+".join(re.escape(word) for word in purpose_words)
     coverage_clause = (
         r"(?:that|this) (?:covers|completes|fulfills) "
         rf"(?:it|everything|(?:the )?{purpose_clause})"
