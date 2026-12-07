@@ -116,6 +116,29 @@ def test_allows_names_only_and_loading(command: str) -> None:
     assert _reason(command) is None
 
 
+@pytest.mark.parametrize(
+    "reader",
+    ["cat .env", "env", "systemctl cat demo.service", "ssh host 'cat .env'"],
+)
+def test_argument_capture_does_not_capture_pipeline_output(reader: str) -> None:
+    assert (
+        _reason(f"{reader} | awk -v prefix=$(date +%s) '{{print prefix, $0}}'")
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "script", ["s/=.*/&/", "s|=.*|&|", r"s/=.*/\0/", "s/=.*/=hidden/;p"]
+)
+def test_sed_replacement_must_remove_values(script: str) -> None:
+    assert _reason(f"cat .env | sed '{script}'") is not None
+
+
+@pytest.mark.parametrize("script", ["s/=.*/=hidden/", "s|=.*||", "s#=.*#=hidden#g"])
+def test_simple_sed_redaction_remains_allowed(script: str) -> None:
+    assert _reason(f"cat .env | sed '{script}'") is None
+
+
 def test_denies_strace_verbose_without_scrub() -> None:
     reason = _reason("strace -f -e trace=execve -v ./app")
     assert reason is not None and "strace" in reason

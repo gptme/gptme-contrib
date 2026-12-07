@@ -39,11 +39,35 @@ _REASON = (
 )
 
 
+def _unquoted_positions(command: str) -> set[int]:
+    """Positions outside shell quotes, for recognizing real flag starts."""
+    positions: set[int] = set()
+    quote: str | None = None
+    i = 0
+    while i < len(command):
+        char = command[i]
+        if char == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        else:
+            positions.add(i)
+        i += 1
+    return positions
+
+
 def find_unsafe_span(command: str) -> tuple[str, str] | None:
     """Return (kind, snippet) for the first unsafe double-quoted gh text arg."""
     if not _GH_RE.search(command):
         return None
+    unquoted = _unquoted_positions(command)
     for match in _FLAG_RE.finditer(command):
+        if match.start() not in unquoted:
+            continue
         start = match.end()
         if command.startswith("$(", start):
             continue  # intentional substitution, e.g. a quoted heredoc

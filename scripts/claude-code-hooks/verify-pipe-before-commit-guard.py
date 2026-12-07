@@ -13,7 +13,8 @@ describes the shape and did not prevent it: the lesson is keyword-matched, the
 slip is structural.
 
 The commit happens inside the same tool call, so a warning is too late: deny.
-Allowed: ``set -o pipefail`` earlier in the command, any ``PIPESTATUS`` check,
+Allowed: ``set -o pipefail`` earlier in the command, an immediate successful
+``PIPESTATUS[0]`` test gating the remaining ``&&`` chain for a two-stage pipeline,
 or no commit/push verb after the piped verification. A piped coordination claim
 followed by any later command is also denied: a masked DENIED must not authorize
 an edit. Standalone piped claims are allowed. Fails open.
@@ -157,7 +158,9 @@ def _skip_construct(command: str, i: int) -> int:
     return n
 
 
-def split_pipelines(command: str) -> list[list[str]]:
+def split_pipelines(
+    command: str, separators: list[str] | None = None
+) -> list[list[str]]:
     """Split ``command`` into top-level pipelines, each a list of stage texts.
 
     Separators ``&&``, ``||``, ``;``, ``&`` and newlines end a pipeline; ``|``
@@ -174,10 +177,12 @@ def split_pipelines(command: str) -> list[list[str]]:
         stages.append("".join(buf).strip())
         buf.clear()
 
-    def end_pipeline() -> None:
+    def end_pipeline(separator: str = "") -> None:
         end_stage()
         if any(stages):
             pipelines.append(list(stages))
+            if separators is not None:
+                separators.append(separator)
         stages.clear()
 
     while i < n:
@@ -200,7 +205,7 @@ def split_pipelines(command: str) -> list[list[str]]:
                 i = m.end()
                 continue
         if c == "\n":
-            end_pipeline()
+            end_pipeline("\n")
             i += 1
             # Skip pending heredoc bodies up to their terminator lines.
             while heredocs and i < n:
@@ -211,7 +216,7 @@ def split_pipelines(command: str) -> list[list[str]]:
                     heredocs.pop(0)
             continue
         if command.startswith("&&", i) or command.startswith("||", i):
-            end_pipeline()
+            end_pipeline(command[i : i + 2])
             i += 2
             continue
         if command.startswith("|&", i):
@@ -223,7 +228,7 @@ def split_pipelines(command: str) -> list[list[str]]:
             i += 1
             continue
         if c == ";":
-            end_pipeline()
+            end_pipeline(";")
             i += 1
             continue
         if (
@@ -231,7 +236,7 @@ def split_pipelines(command: str) -> list[list[str]]:
             and not command.startswith("&>", i)
             and (i == 0 or command[i - 1] not in "<>")
         ):
-            end_pipeline()
+            end_pipeline("&")
             i += 1
             continue
         buf.append(c)
@@ -365,9 +370,10 @@ def gated_name(stage: str) -> str | None:
 
 def find_violation(command: str) -> tuple[str, str, str] | None:
     """Return (gate, consumer, later command) for the first masked gate."""
-    if "|" not in command or "PIPESTATUS" in command:
+    if "|" not in command:
         return None
-    pipelines = split_pipelines(command)
+    separators: list[str] = []
+    pipelines = split_pipelines(command, separators)
     pipefail_from = None
     for idx, stages in enumerate(pipelines):
         # Only a standalone option change affects the parent shell. Text in
@@ -380,6 +386,30 @@ def find_violation(command: str) -> tuple[str, str, str] | None:
             pipefail_from = idx
     for idx, stages in enumerate(pipelines):
         if len(stages) < 2 or (pipefail_from is not None and pipefail_from <= idx):
+            continue
+        # Recognize only an immediate executable test whose success gates the
+        # entire remaining && chain. Quoted mentions/echoes and later tests do
+        # not check this pipeline, and a semicolon does not gate later work.
+        check_idx = idx + 1
+        status_checked = False
+        if (
+            len(stages) == 2
+            and check_idx < len(pipelines)
+            and len(pipelines[check_idx]) == 1
+            and separators[idx] in {";", "\n", "&&"}
+        ):
+            words = _words(pipelines[check_idx][0])
+            status_checked = (
+                len(words) == 5
+                and words[0] in {"[", "[["}
+                and words[-1] == ("]" if words[0] == "[" else "]]")
+                and words[1] == "${PIPESTATUS[0]}"
+                and words[2] in {"=", "==", "-eq"}
+                and words[3] == "0"
+                and check_idx + 1 < len(pipelines)
+                and all(s == "&&" for s in separators[check_idx:-1])
+            )
+        if status_checked:
             continue
         for stage in stages[:-1]:
             claim = claim_name(stage)

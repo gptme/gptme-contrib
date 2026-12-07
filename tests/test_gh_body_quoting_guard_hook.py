@@ -61,6 +61,24 @@ def test_allows_safe_forms(command: str) -> None:
     assert hook.check(_payload(command)) is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr comment 1 --body 'Example: --title \"use `foo`\"'",
+        "gh pr comment 1 --body 'Example: --body \"Costs $5\"'",
+        "gh pr comment 1 --body 'Example: -f body=\"use `foo`\"'",
+        'gh pr comment 1 --body "Example: --title \\"plain\\""',
+    ],
+)
+def test_flags_inside_quoted_prose_are_not_arguments(command: str) -> None:
+    assert hook.check(_payload(command)) is None
+
+
+def test_real_flag_after_quoted_prose_is_checked() -> None:
+    command = 'gh pr create --body \'Example: --title "safe"\' --title "use `foo`"'
+    assert hook.check(_payload(command)) is not None
+
+
 def test_ignores_non_bash_tools() -> None:
     assert (
         hook.check(

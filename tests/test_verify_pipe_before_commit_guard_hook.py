@@ -150,6 +150,25 @@ def test_allows_safe_shapes(command: str) -> None:
     assert hook.check(_payload(command)) is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'pytest | tail -1 && git commit -m "fix PIPESTATUS handling"',
+        "echo PIPESTATUS; pytest | tail -1 && git commit -m x",
+        'pytest | tail; echo "${PIPESTATUS[0]}"; git commit -m x',
+        "pytest | tail & [ ${PIPESTATUS[0]} = 0 ] && git commit -m x",
+        "pytest | tail || [ ${PIPESTATUS[0]} = 0 ] && git commit -m x",
+        "echo x | pytest | tail; [ ${PIPESTATUS[0]} = 0 ] && git commit -m x",
+        "pytest | tail; [ ${PIPESTATUS[0]} = 0 ]; git commit -m x",
+        "pytest | tail; [ ${PIPESTATUS[0]} = 0 ] || git commit -m x",
+        "[ ${PIPESTATUS[0]} = 0 ] && pytest | tail; git commit -m x",
+        "pytest | tail; [ ${PIPESTATUS[0]} = 0 ] && ruff check x | tail; git commit -m x",
+    ],
+)
+def test_pipestatus_text_or_ungated_check_is_not_protection(command: str) -> None:
+    assert hook.find_violation(command) is not None
+
+
 def test_ignores_non_bash_payloads() -> None:
     assert hook.check({"tool_name": "Read", "tool_input": {"command": C890}}) is None
     assert hook.check({"tool_name": "Bash", "tool_input": "x"}) is None

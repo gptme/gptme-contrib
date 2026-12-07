@@ -93,8 +93,7 @@ _READER_STAGE_RE = re.compile(
 # A later pipeline stage that reduces output to names or counts (grep stages
 # are classified by `_grep_is_names_only`).
 _NAMES_ONLY_STAGE_RE = re.compile(
-    r"^\s*(?:cut\s+-d\s*['\"]?=['\"]?\s+-f\s*1(?![\d,\-])|wc\b"
-    r"|sed\s+(?:-E\s+)?['\"]s([/|#])=\.\*\1)"
+    r"^\s*(?:cut\s+-d\s*['\"]?=['\"]?\s+-f\s*1(?![\d,\-])|wc\b)"
 )
 _GREP_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
 # `grep -o` prints only names when its pattern is anchored at line start and
@@ -102,7 +101,8 @@ _GREP_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
 # Anything that can reach past `=` (`.`, other escapes, other negated
 # classes) is treated as value-printing.
 _NAME_PATTERN_RE = re.compile(r"^\^[A-Za-z0-9_\[\]+*?\-]*=?$")
-_CAPTURE_RE = re.compile(r"\b\w+=\$\(")
+# Only a whole, simple substitution with a literal replacement is a redaction.
+_SED_REDACTION_RE = re.compile(r"s([/|#])=\.\*\1([^&\\]*)\1g?")
 # Heredoc bodies are prose (file contents) unless the heredoc feeds a shell,
 # in which case the body is executed and must be checked.
 _HEREDOC_RE = re.compile(
@@ -374,8 +374,6 @@ def _stage_dumps_env(stage: str) -> bool:
 
 def _dumps_environment(command: str) -> bool:
     for stages in _split_pipelines(command):
-        if _CAPTURE_RE.search("|".join(stages)):
-            continue
         for i, stage in enumerate(stages):
             if _stage_dumps_env(stage) and not _names_only_after(stages[i + 1 :]):
                 return True
@@ -760,8 +758,6 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
             if target != "-":  # `cd -` goes somewhere unknowable; keep cwd
                 cwd = _abspath(os.path.expandvars(target), cwd)
             continue
-        if _CAPTURE_RE.search(segment):
-            continue
         literal = bool(_CRED_FILE_RE.search(segment))
         for i, stage in enumerate(stages):
             if not _READER_STAGE_RE.search(stage):
@@ -779,9 +775,24 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
     return False
 
 
+def _sed_redacts_values(stage: str) -> bool:
+    tokens = _command_tokens(stage)
+    if not tokens or tokens[0] != "sed":
+        return False
+    args = tokens[1:]
+    if args and args[0] == "-E":
+        args = args[1:]
+    if len(args) != 1:
+        return False
+    match = _SED_REDACTION_RE.fullmatch(args[0])
+    return match is not None and match[1] not in match[2]
+
+
 def _names_only_after(later_stages: list[str]) -> bool:
     return any(
-        _NAMES_ONLY_STAGE_RE.search(later) or _grep_is_names_only(later)
+        _NAMES_ONLY_STAGE_RE.search(later)
+        or _sed_redacts_values(later)
+        or _grep_is_names_only(later)
         for later in later_stages
     )
 
@@ -823,8 +834,6 @@ def _mangos_stage_prints_values(stage: str) -> bool:
 
 def _prints_mangos_values(command: str) -> bool:
     for stages in _split_pipelines(command):
-        if _CAPTURE_RE.search("|".join(stages)):
-            continue
         for i, stage in enumerate(stages):
             if not _READER_STAGE_RE.search(stage):
                 continue
@@ -884,8 +893,6 @@ def _remote_prints_credential_values(command: str) -> bool:
         if _prints_mangos_values(remote):
             return True
         for stages in _split_pipelines(remote):
-            if _CAPTURE_RE.search("|".join(stages)):
-                continue
             for i, stage in enumerate(stages):
                 if not _READER_STAGE_RE.search(stage):
                     continue
@@ -980,8 +987,6 @@ def _prints_systemd_environment(command: str, cwd: str) -> bool:
         if cd and cd[0] in {"cd", "pushd"}:
             if len(cd) > 1 and cd[1] != "-":
                 cwd = _abspath(os.path.expandvars(cd[1]), cwd)
-            continue
-        if _CAPTURE_RE.search("|".join(stages)):
             continue
         for i, stage in enumerate(stages):
             tokens = _command_tokens(stage)
