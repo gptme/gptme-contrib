@@ -2142,10 +2142,9 @@ latest_comment_is_bot_waiting() {
     # Keep emitting on an error — dropping a possible human ask is worse than a
     # NOOP dispatch — but say so on stderr.
     local jq_err jq_rc=0
-    jq_err=$(jq -en --arg bot "$bot" --arg author "$author" --arg head "$head_sha" \
-        --arg marker "$PM_HUMAN_MERGE_MARKER" \
-        --argjson comments "$comments_json" \
-        --argjson reviews "$reviews_json" '
+    jq_err=$(printf '%s\n' "$comments_json" "$reviews_json" \
+        | jq -se --arg bot "$bot" --arg author "$author" --arg head "$head_sha" \
+        --arg marker "$PM_HUMAN_MERGE_MARKER" '
         def login: (.user.login // "" | ascii_downcase);
         def is_bot_author:
             (login == ($bot | ascii_downcase))
@@ -2166,8 +2165,8 @@ latest_comment_is_bot_waiting() {
             (.user.type // "") == "User"
             and (login != ($bot | ascii_downcase))
             and (login != ($author | ascii_downcase));
-        ($comments | flatten) as $comments
-        | ($reviews | flatten) as $reviews
+        (.[0] | flatten) as $comments
+        | (.[1] | flatten) as $reviews
         | ($comments | map(select(is_waiting_handoff)) | first) as $handoff
         | $handoff != null
           and (([
@@ -2524,6 +2523,65 @@ notification_comment_is_closed_noise() {
     [ "$actor" = "bot" ] || [ "$actor" = "self" ]
 }
 
+# Collect comment/review actors in timestamp order, bounded to a notification
+# snapshot. Shared by noise classification and mention attribution so pagination
+# and post-snapshot edits have the same semantics in both paths.
+# Args: <owner/repo> <number> [kind: pr|pr-all|issue] [until].
+notification_activity_json() {
+    local repo=$1 number=$2 kind="${3:-pr}" until="${4:-}"
+    local comments_json reviews_json review_comments_json
+    comments_json=$(gh api --paginate --slurp \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: 2022-11-28" \
+        "repos/$repo/issues/$number/comments?per_page=100" 2>/dev/null) || return 1
+    if [ "$kind" = "issue" ]; then
+        reviews_json='[[]]'
+        review_comments_json='[[]]'
+    else
+        reviews_json=$(gh api --paginate --slurp \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "repos/$repo/pulls/$number/reviews?per_page=100" 2>/dev/null) || return 1
+        if [ "$kind" = "pr-all" ]; then
+            review_comments_json=$(gh api --paginate --slurp \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "repos/$repo/pulls/$number/comments?per_page=100" 2>/dev/null) || return 1
+        else
+            review_comments_json='[[]]'
+        fi
+    fi
+    # Histories contain full bodies and can exceed execve's per-argument limit.
+    # Feed them on stdin, then retain only actor/timing fields.
+    printf '%s\n' "$comments_json" "$reviews_json" "$review_comments_json" \
+        | jq -sc --arg until "$until" \
+            --arg bot "${BOT_USERNAME:-$AUTHOR}" --arg author "$AUTHOR" '
+        [ ((.[0] | flatten)[]
+              | {login: (.user.login // ""), type: (.user.type // ""),
+                 body: (.body // ""),
+                 created: (.created_at // ""), updated: (.updated_at // .created_at // "")}),
+           ((.[1] | flatten)[]
+              | {login: (.user.login // ""), type: (.user.type // ""),
+                 body: (.body // ""),
+                 created: (.submitted_at // ""), updated: (.submitted_at // "")}),
+           ((.[2] | flatten)[]
+              | {login: (.user.login // ""), type: (.user.type // ""),
+                 body: (.body // ""),
+                 created: (.created_at // ""), updated: (.updated_at // .created_at // "")}) ]
+         | map(.mentions_agent = ([.body | ascii_downcase | scan("@[a-z0-9_-]+")]
+                   | any(. == ("@" + ($bot | ascii_downcase))
+                         or . == ("@" + ($author | ascii_downcase))))
+               | del(.body))
+         # A post-snapshot edit must not erase activity that was already present
+         # in the notification snapshot. Use the edit time only when it falls
+         # inside the snapshot; otherwise retain the creation/submission time.
+         | map(.time = (if $until != "" and .updated > $until
+                        then .created else .updated end))
+         | map(select(.time != "" and ($until == "" or .time <= $until)))
+         | sort_by(.time)
+    ' 2>/dev/null
+}
+
 # Return the actor class of the most recent comment/review on a PR subject:
 # "bot" (automation), "human", "self" (the running identity), or "unknown"
 # (no activity or API error — fail open). Used to decide whether an
@@ -2544,33 +2602,10 @@ notification_latest_actor_class() {
     local repo=$1 number=$2 kind="${3:-pr}" since="${4:-}" until="${5:-}"
     local bot="${BOT_USERNAME:-$AUTHOR}"
     local author="${AUTHOR:-$bot}"
-    local comments_json reviews_json review_comments_json
-    comments_json=$(gh api --paginate --slurp \
-        -H "Accept: application/vnd.github+json" \
-        -H "X-GitHub-Api-Version: 2022-11-28" \
-        "repos/$repo/issues/$number/comments?per_page=100" 2>/dev/null) || { printf 'unknown'; return 0; }
-    if [ "$kind" = "issue" ]; then
-        reviews_json='[[]]'
-        review_comments_json='[[]]'
-    else
-        reviews_json=$(gh api --paginate --slurp \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "repos/$repo/pulls/$number/reviews?per_page=100" 2>/dev/null) || { printf 'unknown'; return 0; }
-        if [ "$kind" = "pr-all" ]; then
-            review_comments_json=$(gh api --paginate --slurp \
-                -H "Accept: application/vnd.github+json" \
-                -H "X-GitHub-Api-Version: 2022-11-28" \
-                "repos/$repo/pulls/$number/comments?per_page=100" 2>/dev/null) || { printf 'unknown'; return 0; }
-        else
-            review_comments_json='[[]]'
-        fi
-    fi
-    jq -nr --arg bot "$bot" --arg author "$author" \
-        --arg since "$since" --arg until "$until" \
-        --argjson comments "$comments_json" \
-        --argjson reviews "$reviews_json" \
-        --argjson review_comments "$review_comments_json" '
+    local activity_json
+    activity_json=$(notification_activity_json "$repo" "$number" "$kind" "$until") || { printf 'unknown'; return 0; }
+    printf '%s' "$activity_json" | jq -r --arg bot "$bot" --arg author "$author" \
+        --arg since "$since" '
         def is_self_login:
             (ascii_downcase == ($bot | ascii_downcase))
             or (ascii_downcase == ($author | ascii_downcase));
@@ -2582,23 +2617,7 @@ notification_latest_actor_class() {
         def is_human_actor:
             .type == "User"
             or ((.type == "") and (.login | is_bot_login | not));
-        ([ (($comments | flatten)[]
-              | {login: (.user.login // ""), type: (.user.type // ""),
-                 created: (.created_at // ""), updated: (.updated_at // .created_at // "")}),
-           (($reviews | flatten)[]
-              | {login: (.user.login // ""), type: (.user.type // ""),
-                 created: (.submitted_at // ""), updated: (.submitted_at // "")}),
-           (($review_comments | flatten)[]
-              | {login: (.user.login // ""), type: (.user.type // ""),
-                 created: (.created_at // ""), updated: (.updated_at // .created_at // "")}) ]
-         # A post-snapshot edit must not erase activity that was already present
-         # in the notification snapshot. Use the edit time only when it falls
-         # inside the snapshot; otherwise retain the creation/submission time.
-         | map(.time = (if $until != "" and .updated > $until
-                        then .created else .updated end))
-         | map(select(.time != "" and ($until == "" or .time <= $until)))
-         | sort_by(.time)) as $activity
-        | ($activity | last) as $latest
+        . as $activity | ($activity | last) as $latest
         # GitHub timestamps have one-second precision. A comment created in the
         # same second as the prior notification watermark may still be unseen,
         # so ties must fail open for non-self human activity.
@@ -2614,22 +2633,8 @@ notification_latest_actor_class() {
     ' 2>/dev/null || printf 'unknown'
 }
 
-# Return the login of the comment a notification's subject.latest_comment_url
-# points at, or empty when there is no URL / the lookup fails. The notification
-# reason alone carries no actor, so the asks projection classified a principal
-# mention as the generic human budget. Recording who commented last lets mention
-# routing tell who is asking. One gh api call per emitted notification; failure
-# is non-fatal (detail simply omits the field and the old fallback applies).
-# Args: <comment_api_url>
-notification_latest_commenter_login() {
-    local comment_url="$1" path
-    [ -n "$comment_url" ] || return 0
-    # gh api takes an API path; strip the host when the payload carries a full URL.
-    path="${comment_url#https://api.github.com/}"
-    # Any other host left intact would be passed to gh api as a bogus path.
-    case "$path" in *"://"*) return 0 ;; esac
-    gh api "$path" --jq '.user.login // ""' 2>/dev/null || true
-}
+# shellcheck source=activity-gate-mention-actor.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-mention-actor.sh"
 
 # Check for actionable unread notifications (review requests, mentions, assigns, author, comments)
 # State-tracked by notification ID to avoid re-triggering for the same unread notification.
@@ -2725,7 +2730,7 @@ def notification_priority:
                 # mention/assign/review_requested stay emit-eligible — those
                 # are human asks. Persist so we don't retry until updated_at
                 # advances, but do not count against the per-run cap.
-                local _subj_type _notif_reason _actor_class="" _last_commenter=""
+                local _subj_type _notif_reason _actor_class="" _last_commenter="" _comment_kind=""
                 _subj_type=$(echo "$item" | jq -r '.subject_type // ""')
                 _notif_reason=$(echo "$item" | jq -r '.detail // ""')
                 if [ "$_subj_type" = "PullRequest" ] \
@@ -2800,10 +2805,17 @@ def notification_priority:
                     # human budget, so a principal's mention was classed
                     # human/medium. Resolve the author of the
                     # comment the notification points at and carry the login on
-                    # the detail. Only inside the emit branch: one gh api call per
-                    # emitted notification, not per emit-eligible candidate.
+                    # the detail. Restrict activity fallback to mentions: an
+                    # assignment or review request is not authored by a commenter.
+                    if [ "$_notif_reason" = "mention" ]; then
+                        case "$_subj_type" in
+                            PullRequest) _comment_kind=pr-all ;;
+                            Issue) _comment_kind=issue ;;
+                        esac
+                    fi
                     _last_commenter=$(notification_latest_commenter_login \
-                        "$(printf '%s' "$item" | jq -r '.latest_comment_url // ""')")
+                        "$(printf '%s' "$item" | jq -r '.latest_comment_url // ""')" \
+                        "$repo" "$number" "$_comment_kind" "$prior" "$notif_updated")
                     # Emit first so a jq failure leaves the state file untouched and the
                     # notification is retried on the next run (emit-before-persist semantics).
                     # carry the actor class on the detail string so reason + actor
