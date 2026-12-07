@@ -36,6 +36,9 @@ def ensure_private_dir(path: str | Path, *, tighten_existing: bool = True) -> No
             directory.mkdir(mode=PRIVATE_DIR_MODE)
         except FileExistsError:
             pass
+        else:
+            # Restore owner access masked by umask before creating children.
+            os.chmod(directory, PRIVATE_DIR_MODE)
     if not path.is_dir():
         raise NotADirectoryError(str(path))
     if (missing or tighten_existing) and path.stat().st_uid == os.geteuid():

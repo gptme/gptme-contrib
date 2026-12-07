@@ -47,6 +47,23 @@ def test_ensure_private_dir_creates_and_tightens(tmp_path: Path) -> None:
     assert _mode(shared) == 0o755
 
 
+def test_private_parents_remain_traversable_under_owner_mask(tmp_path: Path) -> None:
+    from gptmail.communication_utils.private_io import ensure_private_dir
+
+    leaf = tmp_path / "masked" / "nested" / "inbox"
+    previous = os.umask(0o700)
+    try:
+        ensure_private_dir(leaf, tighten_existing=False)
+        for path in (leaf.parent.parent, leaf.parent, leaf):
+            assert _mode(path) == 0o700
+    finally:
+        os.umask(previous)
+        # Allow pytest cleanup even if the regression creates an inaccessible parent.
+        for path in (leaf.parent.parent, leaf.parent, leaf):
+            if path.exists():
+                path.chmod(0o700)
+
+
 def test_agent_message_dirs_are_owner_only(tmp_path: Path) -> None:
     transport = AgentTransport(tmp_path / "messages", "alice")
     transport._ensure_dirs()
