@@ -422,9 +422,13 @@ def test_claude_teammates_cross_cwd_and_nested_subagent(tmp_path: Path) -> None:
     assert by_name["triage-B"]["label"] == "acting"
     assert by_name["triage-B"]["agent_type"] == "general-purpose"
 
-    # Usage totals roll up while parent's model identity stays intact
-    assert extracted["usage"]["total_tokens"] == 180 + 640
+    # Lead's own usage & deliverables stay isolated from standalone teammate sessions
+    # so fleet-wide sums across discover_cc_sessions() do not double-count teammates.
+    assert extracted["usage"]["total_tokens"] == 180
     assert extracted["usage"]["model"] == "claude-opus-5-5"
+    # Each teammate owns its own tokens (including its nested inline subagent).
+    assert extract_from_path(tm_a_path)["usage"]["total_tokens"] == 240 + 40
+    assert extract_from_path(tm_b_path)["usage"]["total_tokens"] == 360
 
 
 def test_claude_teammates_resolved_after_config_cleanup_via_tool_use_result(
@@ -933,14 +937,19 @@ def test_agy_subagent_tree_nested_truncated_and_summary(tmp_path: Path) -> None:
     assert summary["subagent_tokens_total"] == 1690
     assert summary["subagent_tool_output_bytes"] > 0
 
-    # Parent usage sums tokens across tree while keeping parent model & context peak
+    # Parent usage & file_writes stay isolated from standalone child agy brains
+    # (discovered separately by discover_agy_sessions()) to avoid double-counting;
+    # tree-wide totals remain available in subagent_summary and via combine_agy_usage.
     usage = extracted["usage"]
     assert usage["model"] == "gemini-4-neon-high"
     assert usage["sys_prompt_tokens"] == 1200
     assert usage["context_peak_tokens"] == 1500
-    assert usage["total_tokens"] == (1300 + 1550) + 1690
-    # Unquoted file_writes from child_a rolled up
-    assert "/work/transcript.py" in extracted["file_writes"]
+    assert usage["total_tokens"] == 1300 + 1550
+    assert "/work/transcript.py" not in extracted["file_writes"]
+    # Child brain owns its own unquoted file_writes & tokens when extracted directly.
+    child_a_extracted = extract_from_path(child_a_path)
+    assert "/work/transcript.py" in child_a_extracted["file_writes"]
+    assert child_a_extracted["usage"]["total_tokens"] == 1220
 
 
 def test_agy_swarm_workers_and_cycle_guard(tmp_path: Path) -> None:

@@ -606,11 +606,19 @@ def subagent_record_metadata(
             eff_depth = tm_depth + depth_offset
             meta_copy = dict(tm_meta)
             meta_copy["spawnDepth"] = eff_depth
+            # Top-level teammate transcripts are discovered independently by
+            # discover_cc_sessions(); mark standalone so extract_from_path()
+            # feeds them to subagent_summary only and avoids double-counting
+            # their tokens/deliverables across fleet totals.
+            meta_copy["standalone_session"] = True
             if _add(tm_file, meta_copy, eff_depth):
                 for nested_file, nested_meta, nested_depth in _local_subagent_metadata(
                     tm_file, depth_offset=eff_depth
                 ):
-                    _add(nested_file, nested_meta, nested_depth)
+                    nested_copy = dict(nested_meta)
+                    # Already folded into the teammate's own session extraction.
+                    nested_copy["standalone_session"] = True
+                    _add(nested_file, nested_copy, nested_depth)
                 _collect_teammates(tm_file, eff_depth)
 
     for file, meta, depth in _local_subagent_metadata(parent_jsonl):
@@ -624,7 +632,11 @@ def subagent_record_metadata(
             parent_records=parent_records,
             brain_dir=brain_dir,
         ):
-            _add(agy_file, agy_meta, agy_depth)
+            agy_copy = dict(agy_meta)
+            # Child agy brains live under brain/<uuid>/ and are discovered
+            # independently by discover_agy_sessions().
+            agy_copy["standalone_session"] = True
+            _add(agy_file, agy_copy, agy_depth)
     return out
 
 

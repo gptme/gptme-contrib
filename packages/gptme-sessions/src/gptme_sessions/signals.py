@@ -4821,8 +4821,12 @@ def extract_from_path(jsonl_path: Path) -> dict:
                     "Skipping unreadable child %s: %s", sub_file, exc
                 )
                 continue
-            subagent_msgs.append(child_msgs)
-            msgs.extend(child_msgs)
+            # Separately discovered sessions (CC teammates, agy child brains)
+            # feed subagent_summary only, matching the Codex rollout contract so
+            # fleet totals do not double-count their tokens or deliverables.
+            if not meta.get("standalone_session"):
+                subagent_msgs.append(child_msgs)
+                msgs.extend(child_msgs)
             child_specs.append(
                 ChildSpec(
                     records=child_msgs,
