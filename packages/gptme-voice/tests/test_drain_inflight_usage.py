@@ -513,3 +513,111 @@ def test_short_tool_drains_after_provider_socket_closes(monkeypatch) -> None:
             await client.disconnect()
 
     asyncio.run(_exercise())
+
+
+def test_tool_with_slow_cancel_cleanup_does_not_hold_up_disconnect(
+    monkeypatch,
+) -> None:
+    """A tool whose cancellation cleanup is slow must not stall teardown."""
+
+    async def _exercise() -> float:
+        fake_ws = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return fake_ws
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+        )
+        tool_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _stubborn_tool(_name: str, _args: dict) -> dict:
+            tool_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                # Slow cleanup that ignores the deadline (a subprocess reap,
+                # a remote cancel); stands in for a tool that never finishes.
+                await release.wait()
+                raise
+            return {"ok": True}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _stubborn_tool
+        await client.connect()
+        await client._handle_event({"type": "session.updated"})
+        await fake_ws.feed(
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "c1",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+        )
+        await asyncio.wait_for(tool_started.wait(), timeout=1.0)
+        started = time.monotonic()
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        finally:
+            release.set()
+        assert fake_ws.closed, "socket left open behind a stuck tool"
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(_exercise())
+    assert elapsed < oc._TOOL_CANCEL_GRACE_SECONDS + 0.5
+
+
+def test_straggler_tool_output_never_reaches_a_reconnected_socket(
+    monkeypatch,
+) -> None:
+    """A tool that outlives disconnect() must not answer on the next connection."""
+
+    async def _exercise() -> list[dict]:
+        sockets: list[_QueuedWebSocket] = []
+
+        async def _fake_connect(*_a, **_k):
+            sockets.append(_QueuedWebSocket())
+            return sockets[-1]
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+        )
+        tool_started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def _swallowing_tool(_name: str, _args: dict) -> dict:
+            tool_started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await release.wait()  # swallows the cancel and returns
+            return {"ok": True}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _swallowing_tool
+        await client.connect()
+        await client._handle_event({"type": "session.updated"})
+        await sockets[0].feed(
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "c1",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+        )
+        await asyncio.wait_for(tool_started.wait(), timeout=1.0)
+        (straggler,) = client._tool_tasks
+        straggler.add_done_callback(lambda _t: finished.set())
+        await client.disconnect()
+        await client.connect()
+        new_socket = sockets[-1]
+        new_socket.sent.clear()
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=1.0)
+        await client.disconnect()
+        return new_socket.sent
+
+    sent = asyncio.run(_exercise())
+    assert not [e for e in sent if e.get("type") != "session.update"], sent
