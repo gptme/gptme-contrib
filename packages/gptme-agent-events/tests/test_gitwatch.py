@@ -115,6 +115,28 @@ def test_worktree_commits(repo, tmp_path):
     assert w.watches(str(wt))  # same common dir
 
 
+def test_rediscovery_releases_removed_worktree_state(repo, tmp_path):
+    commit(repo, "base", "sess-base")
+    wt = tmp_path / "wt"
+    git("worktree", "add", "-q", "-b", "feat", str(wt), cwd=repo)
+    commit(wt, "in worktree", "sess-wt")
+    watcher = GitWatcher()
+    common = watcher.watch(str(wt))
+    assert common is not None
+    worktree_log = common / "worktrees" / "wt" / "logs" / "HEAD"
+    assert {event.session for event in watcher.poll()} == {"sess-base", "sess-wt"}
+    assert worktree_log in watcher._logs and worktree_log in watcher._reported
+
+    git("worktree", "remove", str(wt), cwd=repo)
+    assert watcher.poll(rediscover=True) == []
+    assert worktree_log not in watcher._logs
+    assert worktree_log not in watcher._reported
+    assert not watcher.watches(str(wt))
+
+    commit(repo, "still watching", "sess-main")
+    assert [event.session for event in watcher.poll()] == ["sess-main"]
+
+
 def test_non_repo_dirs_are_ignored(tmp_path):
     w = GitWatcher()
     assert w.watch(str(tmp_path)) is None

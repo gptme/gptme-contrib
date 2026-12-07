@@ -231,6 +231,17 @@ class GitWatcher:
 
     def poll(self, rediscover: bool = False) -> list[AgentEvent]:
         """New commits/pushes. ``rediscover`` re-lists worktree and remote reflogs."""
+        if rediscover:
+            # Drop offsets and replay guards for removed reflogs on the full
+            # scan. The hot poll still reads only the changed remote refs.
+            for log in tuple(self._logs):
+                if not log.exists():
+                    del self._logs[log]
+                    self._reported.pop(log, None)
+            for directory in tuple(self._common):
+                if not os.path.isdir(directory):
+                    del self._common[directory]
+
         events: list[AgentEvent] = []
         for common, (slug, since) in list(self._repos.items()):
             if rediscover or common not in self._log_lists:
