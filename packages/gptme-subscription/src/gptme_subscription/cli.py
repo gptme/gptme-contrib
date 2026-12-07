@@ -456,6 +456,11 @@ def _cmd_switch(args: argparse.Namespace, sm: SubscriptionManager) -> int:
     return 1
 
 
+def _pct(utilization: float | None) -> str:
+    """A window that reset without a fresh reading is unknown, not 0%."""
+    return "?" if utilization is None else f"{utilization:.0%}"
+
+
 def _execute_switch_decision(
     sm: SubscriptionManager,
     decision,
@@ -541,11 +546,11 @@ def _execute_switch_decision(
         return 0, payload
 
     payload["verified"] = True
-    w = new_usage.get("seven_day", {}).get("utilization", 0)
-    f5 = new_usage.get("five_hour", {}).get("utilization", 0)
-    s = new_usage.get("seven_day_sonnet", {}).get("utilization", 0)
+    w = new_usage.get("seven_day", {}).get("utilization")
+    f5 = new_usage.get("five_hour", {}).get("utilization")
+    s = new_usage.get("seven_day_sonnet", {}).get("utilization")
     if emit_text:
-        print(f"  New usage: {w:.0%} weekly, {f5:.0%} 5h, {s:.0%} Sonnet")
+        print(f"  New usage: {_pct(w)} weekly, {_pct(f5)} 5h, {_pct(s)} Sonnet")
     weekly_resets = new_usage.get("seven_day", {}).get("resets_in_seconds")
     if (
         target != cfg.primary
@@ -617,12 +622,11 @@ def _cmd_evaluate(args: argparse.Namespace, sm: SubscriptionManager) -> int:
 
     print(f"Active:   {active}")
     print(f"Decision: {decision.action}")
-    if decision.weekly_utilization is not None:
-        print(
-            f"Usage:    {decision.weekly_utilization:.0%} weekly, "
-            f"{decision.five_hour_utilization or 0:.0%} 5h, "
-            f"{decision.sonnet_weekly_utilization or 0:.0%} Sonnet"
-        )
+    print(
+        f"Usage:    {_pct(decision.weekly_utilization)} weekly, "
+        f"{_pct(decision.five_hour_utilization)} 5h, "
+        f"{_pct(decision.sonnet_weekly_utilization)} Sonnet"
+    )
     print(f"Reason:   {decision.reason}")
 
     if decision.action != "switch":
