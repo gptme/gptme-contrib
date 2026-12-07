@@ -2554,16 +2554,24 @@ notification_activity_json() {
     # Histories contain full bodies and can exceed execve's per-argument limit.
     # Feed them on stdin, then retain only actor/timing fields.
     printf '%s\n' "$comments_json" "$reviews_json" "$review_comments_json" \
-        | jq -sc --arg until "$until" '
+        | jq -sc --arg until "$until" \
+            --arg bot "${BOT_USERNAME:-$AUTHOR}" --arg author "$AUTHOR" '
         [ ((.[0] | flatten)[]
               | {login: (.user.login // ""), type: (.user.type // ""),
+                 body: (.body // ""),
                  created: (.created_at // ""), updated: (.updated_at // .created_at // "")}),
            ((.[1] | flatten)[]
               | {login: (.user.login // ""), type: (.user.type // ""),
+                 body: (.body // ""),
                  created: (.submitted_at // ""), updated: (.submitted_at // "")}),
            ((.[2] | flatten)[]
               | {login: (.user.login // ""), type: (.user.type // ""),
+                 body: (.body // ""),
                  created: (.created_at // ""), updated: (.updated_at // .created_at // "")}) ]
+         | map(.mentions_agent = ([.body | ascii_downcase | scan("@[a-z0-9_-]+")]
+                   | any(. == ("@" + ($bot | ascii_downcase))
+                         or . == ("@" + ($author | ascii_downcase))))
+               | del(.body))
          # A post-snapshot edit must not erase activity that was already present
          # in the notification snapshot. Use the edit time only when it falls
          # inside the snapshot; otherwise retain the creation/submission time.
@@ -2625,39 +2633,8 @@ notification_latest_actor_class() {
     ' 2>/dev/null || printf 'unknown'
 }
 
-# Direct comment/review URLs identify their author. GitHub also returns null
-# or a PR URL for inline-review notifications; a PR's .user is its author, not
-# the actor. For mentions only, fall back to activity within the poll's window.
-# Lookup failures leave attribution unknown and never suppress dispatch.
-# Args: <comment_api_url> [repo] [number] [kind: pr-all|issue] [since] [until].
-notification_latest_commenter_login() {
-    local comment_url="$1" repo="${2:-}" number="${3:-}" kind="${4:-}"
-    local since="${5:-}" until="${6:-}" path activity_json
-    path="${comment_url#https://api.github.com/}"
-    case "$path" in *"://"*) return 0 ;; esac
-    if [[ "$path" =~ ^repos/[^/]+/[^/]+/((issues/|pulls/)?comments/[0-9]+|pulls/[0-9]+/reviews/[0-9]+)$ ]]; then
-        gh api "$path" --jq '.user.login // ""' 2>/dev/null || true
-        return 0
-    fi
-    [ -n "$repo" ] && [ -n "$number" ] && [ -n "$kind" ] || return 0
-    activity_json=$(notification_activity_json "$repo" "$number" "$kind" "$until") || return 0
-    # Later automation or our own reply must not replace the human asking.
-    # Keep the same identity and bot heuristics as actor classification above.
-    printf '%s' "$activity_json" | jq -r --arg since "$since" \
-        --arg bot "${BOT_USERNAME:-$AUTHOR}" --arg author "$AUTHOR" '
-        def is_self_login:
-            (ascii_downcase == ($bot | ascii_downcase))
-            or (ascii_downcase == ($author | ascii_downcase));
-        def is_bot_login:
-            test("(\\[bot\\]$)|(-bot$)|(-apps$)|(^github-actions$)|(^dependabot)|(^renovate)|(^codecov)|(^coderabbitai$)|(^copilot)|(^greptile)"; "i");
-        def is_human_actor:
-            .type == "User"
-            or ((.type == "") and (.login | is_bot_login | not));
-        map(select(.login != "" and ($since == "" or .time >= $since)
-                   and (.login | is_self_login | not) and is_human_actor))
-        | last | .login // ""
-    ' 2>/dev/null || true
-}
+# shellcheck source=activity-gate-mention-actor.sh
+. "$(dirname "${BASH_SOURCE[0]}")/activity-gate-mention-actor.sh"
 
 # Check for actionable unread notifications (review requests, mentions, assigns, author, comments)
 # State-tracked by notification ID to avoid re-triggering for the same unread notification.

@@ -235,7 +235,7 @@ def _bot_comment(
 def _human_comment(created_at: str = "2026-08-26T17:00:00Z") -> dict:
     return {
         "user": {"login": "ErikBjare", "type": "User"},
-        "body": "Please update the changelog.",
+        "body": "@test-author Please update the changelog.",
         "created_at": created_at,
     }
 
@@ -719,6 +719,7 @@ def test_mention_resolves_activity_when_comment_url_is_missing_or_pr(
         state_dir.mkdir()
         activity = {
             "user": {"login": "ErikBjare"},
+            "body": "@TEST-AUTHOR please review",
             "created_at": "2026-08-26T17:14:00Z",
         }
         result = _run_gate(
@@ -727,7 +728,13 @@ def test_mention_resolves_activity_when_comment_url_is_missing_or_pr(
             reason="mention",
             latest_comment_url=latest_url,
             comments=[activity] if activity_kind == "comment" else [],
-            reviews=[{"user": activity["user"], "submitted_at": activity["created_at"]}]
+            reviews=[
+                {
+                    "user": activity["user"],
+                    "body": activity["body"],
+                    "submitted_at": activity["created_at"],
+                }
+            ]
             if activity_kind == "review"
             else [],
             inline_comments=[activity] if activity_kind == "inline" else [],
@@ -761,6 +768,7 @@ def test_mention_fallback_uses_notification_snapshot_and_prior_watermark():
             inline_comments=[
                 {
                     "user": {"login": "ErikBjare"},
+                    "body": "@test-author please review",
                     "created_at": "2026-08-26T17:14:00Z",
                     "updated_at": "2026-08-26T17:17:00Z",
                 }
@@ -917,3 +925,40 @@ def test_large_waiting_handoff_still_suppresses_author_notification(
     assert _emitted_notifications(result.stdout) == [], result.stdout
     assert "Argument list too long" not in result.stderr
     assert "maintainer-waiting check failed" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "later_body", ["Unrelated follow-up", "@test-author-extra review"]
+)
+def test_mention_fallback_ignores_unrelated_human_activity(tmp_path, later_body):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="mention",
+        prior_timestamp="2026-08-26T16:59:00Z",
+        inline_comments=[_human_comment()],
+        comments=[
+            {
+                "user": {"login": "another-human", "type": "User"},
+                "body": later_body,
+                "created_at": "2026-08-26T17:10:00Z",
+            }
+        ],
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        _emitted_notifications(result.stdout)[0]["detail"]
+        == "mention; last_commenter: ErikBjare"
+    )
+
+
+def test_mention_fallback_without_matching_mention_stays_unknown(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    comment = _human_comment()
+    comment["body"] = "Unrelated comment, no mention"
+    result = _run_gate(tmp_path, state_dir, reason="mention", comments=[comment])
+    assert result.returncode == 0, result.stderr
+    assert _emitted_notifications(result.stdout)[0]["detail"] == "mention"
