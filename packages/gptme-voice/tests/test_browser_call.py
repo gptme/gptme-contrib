@@ -866,3 +866,45 @@ def test_conversation_bound_call_runs_lookups_in_the_conversation(
         assert runner._conversation_id == "conv-1"
     else:
         assert runner is None
+
+
+class _BoomBrowserWebSocket(_DummyBrowserWebSocket):
+    async def receive(self) -> dict[str, object]:
+        raise RuntimeError("boom")
+
+
+class _BoomPeerWebSocket(_PeerWebSocket):
+    def iter_text(self):
+        async def _gen():
+            raise RuntimeError("boom")
+            yield ""  # pragma: no cover
+
+        return _gen()
+
+
+def test_browser_probe_call_does_not_swallow_an_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe branch of the teardown must not discard an error in flight."""
+    server = VoiceServer(enable_browser_transport=True)
+    websocket = _BoomBrowserWebSocket([])
+    websocket.query_params = {"probe": "1"}
+    with pytest.raises(RuntimeError, match="boom"):
+        _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+
+
+def test_local_probe_call_does_not_swallow_an_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = VoiceServer()
+    websocket = _BoomPeerWebSocket("127.0.0.1")
+    websocket.query_params = {"probe": "1"}
+
+    async def _build(*, caller_id: str, handoff_id: str | None) -> str:
+        return "You are Bob."
+
+    monkeypatch.setattr(server, "_build_session_instructions", _build)
+    monkeypatch.setattr(server, "_make_client", lambda *_a, **_k: _FakeRealtimeClient())
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+    with pytest.raises(RuntimeError, match="boom"):
+        asyncio.run(server.handle_local_websocket(websocket))
