@@ -214,6 +214,59 @@ def test_session_stale_pid_pruning(workspace: Path) -> None:
     assert r_takeover.exit_code == 0, r_takeover.output
 
 
+@pytest.mark.parametrize("bad_pid", [2**40, agent_sessions.MAX_PID + 1])
+def test_session_register_rejects_out_of_range_pid(workspace: Path, bad_pid: int) -> None:
+    """Regression for gptme/gptme-contrib#2846: an unbounded --pid used to be stored."""
+    r = CliRunner().invoke(agent, ["session", "register", "poison", "--pid", str(bad_pid)])
+    assert r.exit_code != 0
+    assert not isinstance(r.exception, OverflowError)
+    assert not (workspace / "messages" / "sessions" / "poison.json").exists()
+
+
+def test_out_of_range_pid_registration_is_pruned_not_crashing(workspace: Path) -> None:
+    """A registration whose pid overflows pid_t (e.g. hand-edited) must not crash readers."""
+    assert agent_sessions.pid_is_alive(2**40) is False
+    assert agent_sessions.pid_is_alive(2**70) is False
+
+    sessions = workspace / "messages" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    poisoned = {
+        "session": "poison",
+        "agent": "worker-agent",
+        "host": "localhost",
+        "harness": "unknown",
+        "session_id": None,
+        "cwd": str(workspace),
+        "pid": 2**40,
+        "started": "2026-12-07T00:00:00+00:00",
+        "allowed_senders": None,
+    }
+    (sessions / "poison.json").write_text(json.dumps(poisoned), encoding="utf-8")
+
+    listed = CliRunner().invoke(agent, ["sessions", "--json"])
+    assert listed.exit_code == 0, listed.output
+    assert json.loads(listed.output) == []
+
+    (sessions / "poison.json").write_text(json.dumps(poisoned), encoding="utf-8")
+    watched = CliRunner().invoke(
+        agent, ["inbox-watch", "--session", "poison", "--once", "--timeout", "0.2s"]
+    )
+    assert not isinstance(watched.exception, OverflowError), watched.output
+
+    (sessions / "poison.json").write_text(json.dumps(poisoned), encoding="utf-8")
+    rereg = CliRunner().invoke(agent, ["session", "register", "poison", "--pid", str(os.getpid())])
+    assert rereg.exit_code == 0, rereg.output
+
+
+def test_env_session_pid_ignores_out_of_range(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GPTMAIL_SESSION_PID", str(2**40))
+    r = CliRunner().invoke(agent, ["session", "register", "envpid", "--json"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.output)["pid"] is None
+
+
 def test_session_register_without_pid_persists_and_guards_collisions(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -915,7 +968,7 @@ def test_list_sessions_does_not_unlink_dead_pid_allowlist_policy(
         messages_dir,
         "worker",
         agent="erbot",
-        pid=99999999,
+        pid=_dead_pid(),
         allowed_senders=["trusted"],
     )
     reg_path = agent_sessions.session_file_path(messages_dir, "worker")
