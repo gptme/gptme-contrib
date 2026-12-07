@@ -2142,10 +2142,9 @@ latest_comment_is_bot_waiting() {
     # Keep emitting on an error — dropping a possible human ask is worse than a
     # NOOP dispatch — but say so on stderr.
     local jq_err jq_rc=0
-    jq_err=$(jq -en --arg bot "$bot" --arg author "$author" --arg head "$head_sha" \
-        --arg marker "$PM_HUMAN_MERGE_MARKER" \
-        --argjson comments "$comments_json" \
-        --argjson reviews "$reviews_json" '
+    jq_err=$(printf '%s\n' "$comments_json" "$reviews_json" \
+        | jq -se --arg bot "$bot" --arg author "$author" --arg head "$head_sha" \
+        --arg marker "$PM_HUMAN_MERGE_MARKER" '
         def login: (.user.login // "" | ascii_downcase);
         def is_bot_author:
             (login == ($bot | ascii_downcase))
@@ -2166,8 +2165,8 @@ latest_comment_is_bot_waiting() {
             (.user.type // "") == "User"
             and (login != ($bot | ascii_downcase))
             and (login != ($author | ascii_downcase));
-        ($comments | flatten) as $comments
-        | ($reviews | flatten) as $reviews
+        (.[0] | flatten) as $comments
+        | (.[1] | flatten) as $reviews
         | ($comments | map(select(is_waiting_handoff)) | first) as $handoff
         | $handoff != null
           and (([
@@ -2642,8 +2641,20 @@ notification_latest_commenter_login() {
     fi
     [ -n "$repo" ] && [ -n "$number" ] && [ -n "$kind" ] || return 0
     activity_json=$(notification_activity_json "$repo" "$number" "$kind" "$until") || return 0
-    printf '%s' "$activity_json" | jq -r --arg since "$since" '
-        map(select(.login != "" and ($since == "" or .time >= $since)))
+    # Later automation or our own reply must not replace the human asking.
+    # Keep the same identity and bot heuristics as actor classification above.
+    printf '%s' "$activity_json" | jq -r --arg since "$since" \
+        --arg bot "${BOT_USERNAME:-$AUTHOR}" --arg author "$AUTHOR" '
+        def is_self_login:
+            (ascii_downcase == ($bot | ascii_downcase))
+            or (ascii_downcase == ($author | ascii_downcase));
+        def is_bot_login:
+            test("(\\[bot\\]$)|(-bot$)|(-apps$)|(^github-actions$)|(^dependabot)|(^renovate)|(^codecov)|(^coderabbitai$)|(^copilot)|(^greptile)"; "i");
+        def is_human_actor:
+            .type == "User"
+            or ((.type == "") and (.login | is_bot_login | not));
+        map(select(.login != "" and ($since == "" or .time >= $since)
+                   and (.login | is_self_login | not) and is_human_actor))
         | last | .login // ""
     ' 2>/dev/null || true
 }

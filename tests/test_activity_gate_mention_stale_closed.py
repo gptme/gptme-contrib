@@ -503,7 +503,7 @@ def test_mention_emits_when_issue_is_open() -> None:
         assert (
             len(emitted) == 1
         ), f"Expected mention on open issue to dispatch, got: {result.stdout!r}"
-        assert emitted[0]["detail"] == "mention; last_commenter: test-author"
+        assert emitted[0]["detail"] == "mention"
 
 
 def test_mention_emits_when_pr_is_open() -> None:
@@ -524,7 +524,7 @@ def test_mention_emits_when_pr_is_open() -> None:
         assert (
             len(emitted) == 1
         ), f"Expected mention on open PR to dispatch, got: {result.stdout!r}"
-        assert emitted[0]["detail"] == "mention; last_commenter: test-author"
+        assert emitted[0]["detail"] == "mention"
 
 
 def _run_gate_markdown(

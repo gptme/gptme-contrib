@@ -52,7 +52,7 @@ reviews = json.loads(os.environ.get("TEST_REVIEWS_JSON", "[]"))
 inline_comments = json.loads(os.environ.get("TEST_INLINE_COMMENTS_JSON", "[]"))
 if os.environ.get("TEST_LARGE_BODY"):
     for comment in comments + inline_comments:
-        comment["body"] = "x" * 200_000
+        comment["body"] = comment.get("body", "") + "x" * 200_000
 latest_comment_url = os.environ.get("TEST_LATEST_COMMENT_URL", "")
 latest_comment_login = os.environ.get("TEST_LATEST_COMMENT_LOGIN", "ErikBjare")
 
@@ -411,7 +411,7 @@ def test_direct_mention_not_suppressed_by_bot_activity() -> None:
         assert result.returncode in (0, 1), result.stderr
         emitted = _emitted_notifications(result.stdout)
         assert len(emitted) == 1, result.stdout
-        assert emitted[0]["detail"] == "mention; last_commenter: codecov[bot]"
+        assert emitted[0]["detail"] == "mention"
 
 
 def test_first_sight_self_comment_emits_with_actor_class() -> None:
@@ -522,10 +522,7 @@ def test_explicit_handoff_after_self_activity_emits(reason: str) -> None:
         assert result.returncode in (0, 1), result.stderr
         emitted = _emitted_notifications(result.stdout)
         assert len(emitted) == 1, result.stdout
-        expected = (
-            "mention; last_commenter: test-author" if reason == "mention" else reason
-        )
-        assert emitted[0]["detail"] == expected
+        assert emitted[0]["detail"] == reason
 
 
 @pytest.mark.parametrize("reason", ["author", "comment"])
@@ -860,3 +857,63 @@ def test_large_comment_bodies_do_not_exceed_shell_argument_limit(
         else "author; actor_class=human"
     )
     assert _emitted_notifications(result.stdout)[0]["detail"] == detail
+    assert "Argument list too long" not in result.stderr
+    assert "maintainer-waiting check failed" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "later_actor",
+    [
+        {"login": "test-author", "type": "User"},
+        {"login": "TEST-AUTHOR"},
+        {"login": "codecov[bot]", "type": "Bot"},
+        {"login": "greptile-apps"},
+        {"login": "some-app", "type": "Bot"},
+    ],
+)
+def test_mention_fallback_ignores_later_self_and_bot_activity(tmp_path, later_actor):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="mention",
+        prior_timestamp="2026-08-26T16:59:00Z",
+        inline_comments=[_human_comment()],
+        comments=[
+            {
+                "user": later_actor,
+                "created_at": "2026-08-26T17:10:00Z",
+                "updated_at": "2026-08-26T17:14:00Z",
+            }
+        ],
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        _emitted_notifications(result.stdout)[0]["detail"]
+        == "mention; last_commenter: ErikBjare"
+    )
+
+
+def test_large_waiting_handoff_still_suppresses_author_notification(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("TEST_LARGE_BODY", "1")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="author",
+        comments=[
+            {
+                "user": {"login": "test-author", "type": "User"},
+                "body": "Waiting only on a maintainer click. ",
+                "created_at": "2026-08-26T17:00:00Z",
+            }
+        ],
+    )
+    assert result.returncode == 1, result.stderr  # No actionable notifications.
+    assert _emitted_notifications(result.stdout) == [], result.stdout
+    assert "Argument list too long" not in result.stderr
+    assert "maintainer-waiting check failed" not in result.stderr
