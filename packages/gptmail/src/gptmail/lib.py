@@ -524,6 +524,18 @@ def _bare_address(header: str) -> str:
     return parseaddr(header or "")[1].strip().lower()
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_lower(address: str) -> str:
+    """Lowercase ASCII letters only.
+
+    ``str.lower()`` maps some non-ASCII code points onto ASCII letters, so two
+    distinct mailboxes could compare equal. Non-ASCII characters are kept as-is.
+    """
+    return address.translate(_ASCII_LOWER)
+
+
 class AgentEmail:
     """Handles email operations for agent communication.
 
@@ -878,7 +890,7 @@ class AgentEmail:
             ]
 
         # Remove +tag from email address for comparison
-        clean_sender = sender.lower()
+        clean_sender = _ascii_lower(sender)
         if "+" in clean_sender and "@" in clean_sender:
             local, domain = clean_sender.split("@", 1)
             if "+" in local:
@@ -886,7 +898,7 @@ class AgentEmail:
                 clean_sender = f"{local}@{domain}"
 
         # Don't reply to emails from ourselves
-        clean_own_email = self.own_email.lower()
+        clean_own_email = _ascii_lower(self.own_email)
         if "+" in clean_own_email and "@" in clean_own_email:
             local, domain = clean_own_email.split("@", 1)
             if "+" in local:
@@ -903,7 +915,7 @@ class AgentEmail:
         # Check if sender's domain matches any allowlisted domain
         sender_domain = clean_sender.split("@")[-1] if "@" in clean_sender else ""
         for allowed in allowlisted:
-            allowed_lower = allowed.lower()
+            allowed_lower = _ascii_lower(allowed)
             # Match full email OR domain
             if clean_sender == allowed_lower or sender_domain == allowed_lower:
                 return True
@@ -961,13 +973,13 @@ class AgentEmail:
                 "rickard@example.com",
             ]
             if self.own_email:
-                allowlisted.append(self.own_email.lower())
+                allowlisted.append(_ascii_lower(self.own_email))
 
         # Every address in a list must be allowlisted on its own.
-        allowed_lower = [allowed.lower() for allowed in allowlisted]
+        allowed_lower = [_ascii_lower(allowed) for allowed in allowlisted]
 
         def _allowed(address: str) -> bool:
-            clean = address.lower()
+            clean = _ascii_lower(address)
             if "+" in clean and "@" in clean:
                 local, domain = clean.split("@", 1)
                 if "+" in local:
