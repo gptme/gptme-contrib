@@ -1133,10 +1133,10 @@ class OpenAIRealtimeClient:
                     timeout=min(idle_timeout_seconds, remaining),
                 )
             except asyncio.TimeoutError:
-                # A reply still being generated has not sent response.done,
-                # which carries its billable usage. Keep waiting for it, still
-                # bounded by the hard deadline.
-                if not self._response_idle.is_set():
+                # Wait for billable response.done and any running tools. A
+                # response can finish before its tool's side effects do; both
+                # share the same hard deadline.
+                if not self._response_idle.is_set() or self._tool_tasks:
                     continue
                 return
 
@@ -1509,11 +1509,21 @@ class OpenAIRealtimeClient:
             if self.on_function_call:
                 call_id = event.get("call_id", "")
                 name = event.get("name", "")
-                arguments = json.loads(event.get("arguments", "{}"))
-                logger.info(f"Function call: {name}({arguments})")
-                result = await self._call_callback(
-                    self.on_function_call, name, arguments
-                )
+                try:
+                    arguments = json.loads(event.get("arguments", "{}"))
+                    logger.info(f"Function call: {name}({arguments})")
+                    result = await self._call_callback(
+                        self.on_function_call, name, arguments
+                    )
+                    output = json.dumps(result) if result else ""
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Function call failed: %s", name)
+                    # Resolve the call so the model can explain the failure.
+                    # Keep internal exception details out of provider context.
+                    result = {"error": "Function call failed"}
+                    output = json.dumps(result)
                 # Send function result back
                 await self._send_event(
                     "conversation.item.create",
@@ -1521,7 +1531,7 @@ class OpenAIRealtimeClient:
                         "item": {
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": json.dumps(result) if result else "",
+                            "output": output,
                         }
                     },
                 )
