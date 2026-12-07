@@ -441,3 +441,47 @@ def test_duplicate_inbox_ids_are_forwarded_once_per_run(tmp_path, env):
     code, _, recorder = _run(tmp_path)
     assert code == 0
     assert len(recorder.sent) == 1
+
+
+def test_repeated_delivery_header_preserves_quarantine(tmp_path, env):
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
+    _write(
+        tmp_path,
+        "canary.md",
+        "human@example.net",
+        extra=("Delivered-To: agent+canary@example.org\nDelivered-To: agent@example.org\n"),
+    )
+    assert _run(tmp_path)[2].sent[0][1].startswith("[QUARANTINED]")
+
+
+@pytest.mark.parametrize("sender", [AGENT, ""])
+def test_quarantine_bypasses_missing_or_self_sender(tmp_path, env, sender):
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", AGENT)
+    _write(tmp_path, "canary.md", sender)
+    assert _run(tmp_path)[2].sent[0][1].startswith("[QUARANTINED]")
+
+
+def test_truncated_ledger_tail_does_not_swallow_next_success(tmp_path, env):
+    ledger = tmp_path / mod.DEFAULT_LEDGER
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text('{"message_id": "<old')
+    _write(tmp_path, "a.md", "human@example.net")
+    assert len(_run(tmp_path)[2].sent) == 1
+    assert _run(tmp_path)[2].sent == []
+
+
+def test_archived_candidate_does_not_abort_later_mail(tmp_path, env):
+    _write(tmp_path, "a.md", "human@example.net")
+    missing = _write(tmp_path, "b.md", "human@example.net")
+    _write(tmp_path, "c.md", "human@example.net")
+    delivered = []
+
+    def send(workspace, agent_email, target, subject, body):
+        missing.unlink(missing_ok=True)
+        delivered.append(subject)
+        return "draft-ok"
+
+    assert (
+        mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda line: None) == 1
+    )
+    assert len(delivered) == 2

@@ -172,7 +172,17 @@ def parse_headers(path: Path) -> dict[str, str]:
         if not sep:
             continue
         current = name.strip().lower()
-        headers[current] = value.strip()
+        if current in headers and current in {
+            "to",
+            "cc",
+            "bcc",
+            "delivered-to",
+            "x-original-to",
+            "envelope-to",
+        }:
+            headers[current] += ", " + value.strip()
+        else:
+            headers[current] = value.strip()
     return headers
 
 
@@ -284,8 +294,13 @@ def load_forwarded_ids(ledger: Path) -> set[str]:
 
 def record_forward(ledger: Path, entry: dict[str, str]) -> None:
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with ledger.open("a") as fh:
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+    with ledger.open("a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                fh.write(b"\n")
+        fh.write((json.dumps(entry, sort_keys=True) + "\n").encode())
 
 
 def already_handled(workspace: Path, message_id: str, agent_email: str) -> bool:
@@ -428,7 +443,7 @@ def _forward_untrusted(
         if not is_quarantined and inbound_recipient_role(headers, tuple(own_addresses)) is None:
             continue
         sender = sender_address(headers.get("from", ""))
-        if not sender or sender in own_addresses:
+        if not is_quarantined and (not sender or sender in own_addresses):
             continue
         if not is_quarantined:
             # Quarantine wins over the wildcard/allowlist/automated filters: a
@@ -540,6 +555,12 @@ def _forward_untrusted(
             break
         # The body is read here and passed straight to the mail layer.
         # It is never printed: that is the containment guarantee.
+        try:
+            original = path.read_text(errors="replace")
+        except OSError:
+            failures += 1
+            echo(f"    cannot read message (ref {ref}); continuing with later mail")
+            continue
         fields = {
             "agent_name": agent_name,
             "agent_email": agent_email,
@@ -548,7 +569,7 @@ def _forward_untrusted(
             "date": headers.get("date", "(unknown)"),
             "message_id": message_id,
             "path": rel(path),
-            "original": path.read_text(errors="replace"),
+            "original": original,
         }
         if failed_auth is not None:
             body = AUTH_FAILED_BANNER.format(auth_results=failed_auth, **fields)
