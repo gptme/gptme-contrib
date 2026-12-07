@@ -57,6 +57,10 @@ _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # Keep the newer default, but retry once with the generic alias if the
 # websocket handshake rejects the newer name.
 _OPENAI_MODEL_FALLBACKS = {"gpt-realtime-2": "gpt-realtime"}
+# Function-call events run their tool off the receive loop (see _receive_loop).
+_FUNCTION_CALL_EVENT_TYPES = frozenset(
+    {"response.function_call", "response.function_call_arguments.done"}
+)
 # Event types that carry transcript text — only these reset the drain idle timer.
 _TRANSCRIPT_EVENT_TYPES = frozenset(
     {
@@ -480,6 +484,7 @@ class OpenAIRealtimeClient:
 
         self._ws: websockets.ClientConnection | None = None
         self._receive_task: asyncio.Task | None = None
+        self._tool_tasks: set[asyncio.Task] = set()
         self._responding = False  # True while AI is generating a response
         # Set between response.done and the next response.created.
         self._response_idle = asyncio.Event()
@@ -1080,6 +1085,12 @@ class OpenAIRealtimeClient:
             except asyncio.CancelledError:
                 pass
 
+        tool_tasks, self._tool_tasks = self._tool_tasks, set()
+        for task in tool_tasks:
+            task.cancel()
+        if tool_tasks:
+            await asyncio.gather(*tool_tasks, return_exceptions=True)
+
         if self._ws:
             # The socket may already be closed (e.g. _fail_session closed it after
             # a rejected session.update). A second close must not raise out of
@@ -1363,11 +1374,33 @@ class OpenAIRealtimeClient:
         try:
             async for message in self._ws:
                 event = json.loads(message)
+                if (
+                    self.on_function_call
+                    and event.get("type") in _FUNCTION_CALL_EVENT_TYPES
+                ):
+                    # Run the tool off the receive loop: awaiting it inline
+                    # would leave later provider events unread while it runs,
+                    # including the response.done carrying billable usage.
+                    task = asyncio.create_task(self._handle_tool_event(event))
+                    self._tool_tasks.add(task)
+                    task.add_done_callback(self._tool_tasks.discard)
+                    continue
                 await self._handle_event(event)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
             raise
+
+    async def _handle_tool_event(self, event: dict) -> None:
+        """Handle a function-call event in its own task; a failing tool is logged."""
+        try:
+            await self._handle_event(event)
+        except asyncio.CancelledError:
+            raise
+        except websockets.ConnectionClosed:
+            pass
+        except Exception:
+            logger.exception("Function call handling failed")
 
     async def _handle_event(self, event: dict) -> None:
         """Handle an event from OpenAI Realtime API."""

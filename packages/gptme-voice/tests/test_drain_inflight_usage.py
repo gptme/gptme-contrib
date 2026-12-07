@@ -221,3 +221,61 @@ def test_cancel_send_backpressure_does_not_outlive_grace(monkeypatch) -> None:
             await client.disconnect()
 
     asyncio.run(_exercise())
+
+
+def test_slow_tool_at_hangup_still_has_its_reply_billed(monkeypatch) -> None:
+    """A tool running through teardown must not hide its reply's response.done."""
+
+    async def _exercise() -> tuple[list[dict], float]:
+        fake_ws = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return fake_ws
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+        )
+        got: list[dict] = []
+        tool_cancelled = asyncio.Event()
+
+        async def _slow_tool(_name: str, _args: dict) -> dict:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                tool_cancelled.set()
+                raise
+            return {"ok": True}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_response_usage = got.append
+        client.on_function_call = _slow_tool
+        await client.connect()
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event(
+            {"type": "response.created", "response": {"id": "r1"}}
+        )
+        await fake_ws.feed(
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "c1",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+        )
+        await fake_ws.feed(
+            {
+                "type": "response.done",
+                "response": {"id": "r1", "status": "completed", "usage": USAGE},
+            }
+        )
+        server = VoiceServer.__new__(VoiceServer)
+        started = time.monotonic()
+        await VoiceServer._disconnect_realtime_client(server, client)
+        elapsed = time.monotonic() - started
+        assert tool_cancelled.is_set(), "tool task outlived the client"
+        return got, elapsed
+
+    got, elapsed = asyncio.run(_exercise())
+    assert [r["id"] for r in got] == ["r1"], "reply behind a slow tool never billed"
+    bound = srv._CALL_END_DRAIN_TIMEOUT_SECONDS + oc._DRAIN_CANCEL_GRACE_SECONDS
+    assert elapsed < bound + 0.25
