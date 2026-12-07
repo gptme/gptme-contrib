@@ -265,6 +265,9 @@ def publish_message(
     Returns the published path. Readers glob ``*.md``, so the dot-prefixed
     staging file is invisible until the link makes it a complete message.
     """
+    # Match readers' universal-newline handling before both validation and
+    # storage. Older senders can still deliver CRLF or lone-CR messages safely.
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     meta = validate_message(raw, expected_sender=expected_sender, self_name=self_name)
     # A legacy pull or previous push may already have delivered this logical
     # message. Keep its local read/replied stamps rather than publishing again.

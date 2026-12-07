@@ -62,20 +62,37 @@ def test_publish_writes_valid_message_atomically(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("newline", ["\r", "\r\n"])
-def test_publish_refuses_carriage_returns(tmp_path: Path, newline: str) -> None:
+@pytest.mark.parametrize("body_only", [True, False])
+def test_publish_normalizes_legacy_line_endings(
+    tmp_path: Path, newline: str, body_only: bool
+) -> None:
+    canonical = _message(body="one\ntwo\nthree")
+    raw = (
+        _message(body=newline.join(["one", "two", "three"]))
+        if body_only
+        else canonical.replace("\n", newline)
+    )
+    published = publish_message(raw, tmp_path / "inbox", expected_sender="alice", self_name="bob")
+    # Check stored bytes, not read_text(): universal newlines could hide a
+    # validate/store mismatch by normalizing the output a second time.
+    assert published.read_bytes() == canonical.encode("utf-8")
+
+
+@pytest.mark.parametrize("newline", ["\r", "\r\n"])
+def test_publish_checks_sender_after_normalizing_line_endings(tmp_path: Path, newline: str) -> None:
     # Readers parse stored messages with universal newlines, so a CR changes
     # which frontmatter they see; the validator must judge the same text.
     decoy = newline.join(["---", "from: alice", "to: bob", "subject: Hi", "---", ""])
     raw = decoy + _message(sender="mallory")
     inbox = tmp_path / "inbox"
-    with pytest.raises(ReceiveError, match="carriage return"):
+    with pytest.raises(ReceiveError, match="bound to sender 'mallory', message claims 'alice'"):
         publish_message(raw, inbox, expected_sender="mallory")
     assert not inbox.exists() or not list(inbox.iterdir())
 
 
 def test_sender_normalizes_carriage_returns_to_deliverable_text(tmp_path: Path) -> None:
-    # A body pasted with CRLF or a lone CR must still deliver: the sender writes
-    # the text readers would see (CR as a line break), not bytes receivers refuse.
+    # A body pasted with CRLF or a lone CR is emitted as the same LF-only text
+    # that the receiver stores and readers see.
     rendered = AgentTransport._format("alice", "bob", "Sub\rject", "one\r\ntwo\rthree")
     assert "\r" not in rendered
     assert "one\ntwo\nthree" in rendered

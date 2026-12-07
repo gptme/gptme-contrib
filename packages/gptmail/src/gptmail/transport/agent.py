@@ -309,8 +309,8 @@ class AgentTransport:
         frontmatter = yaml.dump(
             meta, default_flow_style=False, allow_unicode=True, sort_keys=False
         ).rstrip()
-        # Receivers refuse carriage returns, and readers would see each one as
-        # a line break anyway; deliver that text instead of an undeliverable one.
+        # Emit the same LF-only body that readers and receive-only endpoints
+        # produce through universal-newline handling.
         body = body.replace("\r\n", "\n").replace("\r", "\n")
         return f"---\n{frontmatter}\n---\n\n{body}\n"
 
