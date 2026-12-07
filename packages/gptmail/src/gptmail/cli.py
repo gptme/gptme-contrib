@@ -1055,6 +1055,12 @@ def check_complexity(threshold: float, mark_complex: bool) -> None:
 @click.option("--all", "all_ages", is_flag=True, help="Ignore the age cutoff")
 @click.option("--limit", type=int, default=20, show_default=True, help="Max sends per run")
 @click.option("--dry-run", is_flag=True, help="Report what would be sent without sending")
+@click.option(
+    "--baseline",
+    is_flag=True,
+    help="Record every pending message as already handled without sending "
+    "(run once after a fresh clone, before enabling a timer)",
+)
 def forward_untrusted_cmd(
     forward_to: str | None,
     ledger: Path | None,
@@ -1062,6 +1068,7 @@ def forward_untrusted_cmd(
     all_ages: bool,
     limit: int,
     dry_run: bool,
+    baseline: bool,
 ) -> None:
     """Forward mail the agent must not read to the operator, unread.
 
@@ -1078,6 +1085,7 @@ def forward_untrusted_cmd(
         max_age_days=None if all_ages else max_age_days,
         limit=limit,
         dry_run=dry_run,
+        baseline=baseline,
         echo=click.echo,
     )
     if code:
