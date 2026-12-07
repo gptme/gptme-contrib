@@ -480,14 +480,37 @@ def _aql_category_rules(rules: list[list[Any]]) -> str:
     safe_rules = []
     for rule in rules:
         rule = _aql_safe_rule(rule)
-        if ";" in json.dumps(rule, ensure_ascii=False):
+        if _aql_unsendable(rule):
             logger.warning(
                 "Skipping category rule %r: a ';' outside its regex cannot be sent in an AW query",
-                rule[0] if isinstance(rule, list) and rule else rule,
+                _rule_name(rule),
             )
             continue
         safe_rules.append(rule)
     return re.sub(r"\\\\", r"\\", json.dumps(safe_rules, ensure_ascii=False))
+
+
+def _aql_unsendable(rule: Any) -> bool:
+    """Whether ``rule`` still contains a ``;`` after ``_aql_safe_rule`` (e.g. in its name)."""
+    return ";" in json.dumps(_aql_safe_rule(rule), ensure_ascii=False)
+
+
+def _rule_name(rule: Any) -> str:
+    """Display name of a ``categorize()`` rule (``A > B``), for warnings."""
+    name = rule[0] if isinstance(rule, list) and rule else rule
+    return " > ".join(map(str, name)) if isinstance(name, list) else str(name)
+
+
+def _skipped_rules_warning(rules: list[list[Any]]) -> str | None:
+    """Coverage warning naming the rules ``_aql_category_rules`` will skip, if any."""
+    skipped = [_rule_name(rule) for rule in rules if _aql_unsendable(rule)]
+    if not skipped:
+        return None
+    return (
+        f"{len(skipped)} category rule(s) skipped because their name contains ';', "
+        f"which an ActivityWatch query cannot carry; their time counts as Uncategorized: "
+        + ", ".join(repr(name) for name in skipped)
+    )
 
 
 def _fetch_category_usage(
@@ -629,6 +652,9 @@ def fetch_aw_activity(start: date, end: date, hostname: str | None = None) -> AW
     # category is suppressed by the meaningful_categories filter in
     # format_aw_activity_for_prompt)
     rules, activity.category_source = _fetch_category_rules_with_source()
+    skipped_warning = _skipped_rules_warning(rules)
+    if skipped_warning:
+        activity.warnings.append(skipped_warning)
     activity.categories = _fetch_category_usage(
         client, window_bucket, afk_bucket, timeperiod, rules=rules
     )
