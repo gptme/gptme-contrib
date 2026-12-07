@@ -194,6 +194,11 @@ def detect_drift(
         if problem:
             report.abstentions.append(f"{intent.id}: {problem}")
             continue
+        if eligible[0].time_basis == "agent-session" and len(intent.category) != 1:
+            report.abstentions.append(
+                f"{intent.id}: agent-session intentions require a single-component category label"
+            )
+            continue
         evidence = []
         for day in eligible:
             total = sum(c.duration for c in day.categories)

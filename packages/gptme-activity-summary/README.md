@@ -186,7 +186,10 @@ gptme-activity-summary drift --intents intents.yaml --source agent-session \
 ```
 
 For agent sessions, categories are **single-component watcher category labels**
-(e.g. `[code]`). Time is summed **session time**, including concurrent sessions;
+(e.g. `[code]`). A hierarchical intent against this flat source explicitly
+abstains. An applicable category with no observed time still counts as zero,
+so a wholly neglected intention can fire; a typo cannot be inferred from absence
+alone. Use exact category labels from the watcher or AW settings. Time is summed **session time**, including concurrent sessions;
 it can exceed 24 hours per day and does not measure human active time. Session
 contents, model names, window titles and URLs are not included in drift output.
 

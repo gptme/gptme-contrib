@@ -146,11 +146,14 @@ def test_invalid_category_durations_abstain(duration):
 
 def test_agent_time_is_explicit_and_never_treated_as_human_active_time():
     days = timeline([0, 0, 0], afk_filtered=False, time_basis="agent-session")
-    report = detect_drift([intent()], days, today=TODAY)
+    for day in days:
+        day.categories = [CategoryUsage(["maintenance"], 14400)]
+    agent_intent = intent(category=("code",))
+    report = detect_drift([agent_intent], days, today=TODAY)
     assert report.status == "findings"
     assert report.findings[0].time_basis == "agent-session"
     days[0].time_basis = "window"
-    assert detect_drift([intent()], days, today=TODAY).status == "abstained"
+    assert detect_drift([agent_intent], days, today=TODAY).status == "abstained"
 
 
 def test_category_paths_match_components_not_string_prefixes():
@@ -253,3 +256,12 @@ def test_category_word_in_hostname_is_not_a_lost_category_rule():
         warnings=["No browser source for host 'category-laptop'."],
     )
     assert detect_drift([intent()], days, today=TODAY).status == "findings"
+
+
+def test_hierarchical_intent_cannot_judge_flat_agent_categories():
+    days = timeline([0, 0, 0], afk_filtered=False, time_basis="agent-session")
+    for day in days:
+        day.categories = [CategoryUsage(["maintenance"], 14400)]
+    report = detect_drift([intent()], days, today=TODAY)
+    assert report.status == "abstained"
+    assert "single-component" in report.abstentions[0]
