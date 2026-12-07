@@ -246,7 +246,13 @@ def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
     reader that opens the state file directly (without taking the lock) never
     observes a truncated or partially written file.
     Fail-safe: a corrupt / missing file yields an empty dict rather than raising.
+
+    The path is resolved first so a symlinked state file and its target share
+    one lock and the rename lands on the target; otherwise the first write
+    through the link replaces the link with a regular file and the two names
+    diverge.
     """
+    state_file = Path(os.path.realpath(state_file))
     state_file.parent.mkdir(parents=True, exist_ok=True)
     lock_path = state_file.with_name(state_file.name + ".lock")
     with open(lock_path, "w") as lock_file:

@@ -18,6 +18,19 @@ from pathlib import Path
 from .contract import format_timestamp, is_canonical_timestamp, parse_until
 
 
+def _resolve(path: Path) -> Path:
+    """Resolve symlinks so every alias of a block file shares one lock and target.
+
+    The lock name and the ``os.replace`` target both derive from the path. Left
+    unresolved, a symlinked block file gets a second lock (``link.lock`` vs
+    ``real.lock``), and the first write through the link replaces the link
+    itself with a regular file, so the two names silently diverge. Resolving a
+    dangling link yields its intended target, so a write through it creates the
+    target rather than replacing the link.
+    """
+    return Path(os.path.realpath(path))
+
+
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
     """Serialize writers to ``path`` via an advisory POSIX lock on a sibling file.
@@ -49,7 +62,8 @@ def write_block(path: Path | str, until: datetime) -> Path:
     itself is atomic (temp file + rename) so a concurrent reader never observes
     a truncated or partial timestamp.
     """
-    path = Path(path)
+    given = Path(path)
+    path = _resolve(given)
     path.parent.mkdir(parents=True, exist_ok=True)
     new_raw = format_timestamp(until)
 
@@ -67,7 +81,7 @@ def write_block(path: Path | str, until: datetime) -> Path:
                 existing = parse_until(existing_raw)
                 new = parse_until(new_raw)
                 if existing is not None and new is not None and existing > new:
-                    return path  # existing block outlasts the new one; keep it
+                    return given  # existing block outlasts the new one; keep it
 
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
         try:
@@ -79,7 +93,7 @@ def write_block(path: Path | str, until: datetime) -> Path:
                 os.unlink(tmp_name)
             raise
 
-    return path
+    return given
 
 
 def clear_block(path: Path | str) -> bool:
@@ -89,8 +103,12 @@ def clear_block(path: Path | str) -> bool:
     cannot interleave — otherwise a write's temp-file rename could resurrect a
     block right after it was cleared, or a clear could remove a block a writer
     just placed, with either outcome depending on scheduling.
+
+    A symlinked block file is cleared at its target, so every alias stops
+    reporting the block; removing only the link would leave it active for
+    callers using the real path.
     """
-    path = Path(path)
+    path = _resolve(Path(path))
     with _locked(path):
         if path.is_dir():
             raise IsADirectoryError(
