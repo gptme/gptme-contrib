@@ -44,7 +44,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from email import message_from_bytes
-from email.errors import HeaderParseError, ObsoleteHeaderDefect
+from email.errors import HeaderParseError
 from email.header import Header, decode_header
 from email.message import EmailMessage, Message
 from email.mime.multipart import MIMEMultipart
@@ -68,6 +68,7 @@ from gptmail.communication_utils.private_io import open_private, write_private_t
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
 from gptmail.communication_utils.state.locks import FileLock, LockError
 from gptmail.communication_utils.state.tracking import ConversationTracker, MessageState
+from gptmail.maildir_headers import imported_from_headers
 
 logger = logging.getLogger(__name__)
 
@@ -2571,40 +2572,8 @@ class AgentEmail:
                                 [_single_line_header(v) for v in email_msg.get_all(key, [])]
                             )
                         elif key == "From":
-                            # Sender admission must see the original mailbox syntax,
-                            # not headerregistry's decoded/repaired display form.
-                            # Validate before unfolding: malformed folding can be
-                            # repaired into another mailbox by a lenient parser.
-                            raw_from = [
-                                _single_line_header(value)
-                                for name, value in email_msg.raw_items()
-                                if name.lower() == "from"
-                            ]
-                            parsed_from = email_msg["From"]
-                            # Unquoted periods in display names are harmless;
-                            # keep rejecting defects that repair mailbox syntax.
-                            unsafe_defects = [
-                                defect
-                                for defect in getattr(parsed_from, "defects", ())
-                                if not (
-                                    isinstance(defect, ObsoleteHeaderDefect)
-                                    and str(defect) == "period in 'phrase'"
-                                )
-                            ]
-                            if len(raw_from) != 1 or unsafe_defects:
-                                # Retain original evidence, but no admissible sender.
-                                # Never join duplicate fields: quotes can balance
-                                # across them and synthesize a single mailbox.
-                                headers.extend(
-                                    "X-Original-From: "
-                                    + value.encode("utf-8", errors="backslashreplace").decode(
-                                        "utf-8"
-                                    )
-                                    for value in raw_from
-                                )
-                                values = [""]
-                            else:
-                                values = raw_from
+                            headers.extend(imported_from_headers(email_msg))
+                            continue
                         else:
                             values = [_single_line_header(email_msg[key])]
                         headers.extend(f"{key}: {value}" for value in values)
