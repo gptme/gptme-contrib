@@ -653,6 +653,41 @@ def test_quarantined_recipient_hit_checks_recipient_headers(
     )
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        # One unparseable value must not hide a quarantined address in another
+        # recipient header: strict getaddresses drops a whole batch on failure.
+        {"To": "bob+canary@example.com", "Cc": "ops@example.com (Ops, oncall)"},
+        {"Cc": "ops@example.com (Ops, oncall)", "Delivered-To": "bob+canary@example.com"},
+        # An unparseable value naming the quarantined address still matches.
+        {"To": "bob+canary@example.com (Ops, oncall)"},
+    ],
+)
+def test_quarantined_recipient_hit_survives_unparseable_header(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+) -> None:
+    monkeypatch.setenv("EMAIL_QUARANTINE_RECIPIENTS", "bob+canary@example.com")
+    assert quarantined_recipient_hit(headers) == "bob+canary@example.com"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"To": "bob@example.com", "Cc": "ops@example.com (Ops, oncall)"},
+        # Parses the same as a failure; must not quarantine ordinary Bcc'd mail.
+        {"To": "undisclosed-recipients:;", "Bcc": "bob@example.com"},
+    ],
+)
+def test_quarantined_recipient_hit_ignores_unparseable_header_without_match(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+) -> None:
+    monkeypatch.setenv("EMAIL_QUARANTINE_RECIPIENTS", "bob+canary@example.com")
+    assert quarantined_recipient_hit(headers) is None
+
+
 def test_quarantined_message_is_not_an_unreplied_candidate(
     agent: AgentEmail,
     monkeypatch: pytest.MonkeyPatch,

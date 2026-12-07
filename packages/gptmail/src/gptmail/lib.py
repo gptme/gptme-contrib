@@ -370,10 +370,20 @@ def quarantined_recipient_hit(headers: dict[str, str]) -> str | None:
     if not quarantine:
         return None
     names = ("To", "Cc", "Bcc") + _ENVELOPE_RECIPIENT_HEADERS
-    for _name, address in getaddresses(_header_values_ci(headers, names)):
-        normalized = address.strip().lower()
-        if normalized in quarantine:
-            return normalized
+    # Parse one value at a time: strict getaddresses returns [("", "")] for the
+    # whole batch when any value miscounts commas, so a malformed Cc would hide
+    # a quarantined To.
+    for value in _header_values_ci(headers, names):
+        addresses = {addr.strip().lower() for _, addr in getaddresses([value]) if addr}
+        if not addresses:
+            # Unparseable value: match its raw text instead, so quarantine sees
+            # at least what inbound_recipient_role's raw-text fallback sees.
+            # Not a blanket quarantine: "undisclosed-recipients:;" parses the
+            # same way and is ordinary Bcc'd mail.
+            addresses = {entry for entry in quarantine if entry in value.lower()}
+        hits = addresses & quarantine
+        if hits:
+            return min(hits)
     return None
 
 
