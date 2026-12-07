@@ -10,11 +10,22 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAFE_COMMIT = REPO_ROOT / "scripts" / "git" / "git-safe-commit"
 
+# Drop git routing and git-safe-commit settings inherited from the caller (for
+# example when pytest runs inside a pre-commit hook), so the fixture and the
+# script under test only ever touch tmp_path.
+CLEAN_ENV = {
+    k: v
+    for k, v in os.environ.items()
+    if not k.startswith(("GIT_", "PRE_COMMIT", "PREK"))
+}
+
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
     def git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, env=CLEAN_ENV, check=True, capture_output=True
+        )
 
     git("init", "-b", "test-branch")
     git("config", "user.email", "test@test.com")
@@ -71,7 +82,7 @@ def test_safe_commit_reexecs_from_old_bin_bash(git_repo: Path):
         cwd=git_repo,
         capture_output=True,
         text=True,
-        env={**os.environ, "GIT_SAFE_COMMIT_REEXEC": "1"},
+        env={**CLEAN_ENV, "GIT_SAFE_COMMIT_REEXEC": "1"},
     )
     assert result.returncode == 0, result.stderr
     assert "invalid option" not in result.stderr
