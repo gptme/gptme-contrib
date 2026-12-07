@@ -318,7 +318,16 @@ def _load_breaker(
     """
     b = _SlotBreaker(failure_threshold=threshold, cooldown=cooldown)
     try:
-        b._failure_count = int(slot_state.get("failure_count", 0))
+        failure_count = slot_state.get("failure_count", 0)
+        # bool is an int subclass; a float would be silently truncated; a
+        # negative count would need more deaths than the threshold to trip.
+        if (
+            not isinstance(failure_count, int)
+            or isinstance(failure_count, bool)
+            or failure_count < 0
+        ):
+            raise ValueError(f"invalid failure_count: {failure_count!r}")
+        b._failure_count = failure_count
         try:
             b._state = CircuitState[str(slot_state.get("state", "CLOSED")).upper()]
         except KeyError:

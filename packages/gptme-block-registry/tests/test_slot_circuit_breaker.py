@@ -162,6 +162,24 @@ class TestPersistence:
         assert b.state == CircuitState.CLOSED
         assert b.failure_count == 0
 
+    @pytest.mark.parametrize("value", [-999995, -1, 2.9, True, "2"])
+    def test_invalid_failure_count_resets_slot(self, value: Any) -> None:
+        """A negative, float, bool or string count resets like other corrupt fields.
+
+        A negative count kept the slot CLOSED through any number of deaths
+        (gptme/gptme-contrib#2853).
+        """
+        b = _load_breaker({"failure_count": value, "state": "CLOSED"}, 3, 300.0)
+        assert b.state == CircuitState.CLOSED
+        assert b.failure_count == 0
+        for _ in range(3):
+            b.record_failure(1700000000.0)
+        assert b.state == CircuitState.OPEN
+
+    def test_valid_failure_count_is_kept(self) -> None:
+        b = _load_breaker({"failure_count": 2, "state": "CLOSED"}, 3, 300.0)
+        assert b.failure_count == 2
+
     def test_malformed_slot_value_resets_to_closed(self) -> None:
         """A slot value that isn't a dict (e.g. bare int) must reset, not raise."""
         # _load_breaker receives only the slot-level dict; upstream parse already
