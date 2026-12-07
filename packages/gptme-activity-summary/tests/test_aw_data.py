@@ -607,3 +607,47 @@ def test_fetch_category_rules_reports_its_source(response, expected):
 
     assert rules
     assert source == expected
+
+
+def test_aql_rules_close_a_regex_ending_in_escaped_backslash():
+    """``C:\\\\`` must not leave ``\\"`` before the closing quote (an unclosed AQL string)."""
+    import re
+
+    from gptme_activity_summary import aw_data
+
+    rules = [[["Win"], {"type": "regex", "regex": "C:\\\\", "ignore_case": True}]]
+    literal = aw_data._aql_category_rules(rules)
+    assert '"regex": "C:\\\\(?:)"' in literal
+    assert re.search("C:\\\\(?:)", "C:\\Users")
+    assert rules[0][1]["regex"] == "C:\\\\"  # caller's rules are not mutated
+
+
+def test_regex_ending_in_escaped_backslash_runs_in_aw_query():
+    """End-to-end through aw-core's query engine (skipped without aw-server)."""
+    pytest.importorskip("aw_query")
+    from gptme_activity_summary import aw_data
+    from aw_core.models import Event
+    from aw_datastore import Datastore
+    from aw_datastore.storages import MemoryStorage
+    from aw_query.query2 import query as aw_query
+
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    ds = Datastore(MemoryStorage, testing=True)
+    window = ds.create_bucket("aw-watcher-window_h", "currentwindow", "c", "h")
+    afk = ds.create_bucket("aw-watcher-afk_h", "afkstatus", "c", "h")
+    window.insert(Event(timestamp=t0, duration=600, data={"app": "x", "title": "C:\\Users"}))
+    afk.insert(Event(timestamp=t0, duration=3600, data={"status": "not-afk"}))
+
+    class _Client:
+        def query(self, q, timeperiods):
+            start, end = timeperiods[0]
+            result = aw_query("t", q, start, end, ds)
+            events = [e.to_json_dict() if hasattr(e, "to_json_dict") else e for e in result]
+            return [json.loads(json.dumps(events, default=str))]
+
+    rules = [[["Win"], {"type": "regex", "regex": "C:\\\\", "ignore_case": True}]]
+    timeperiod = aw_data._build_timeperiod(t0.date(), t0.date())
+    usage = aw_data._fetch_category_usage(
+        _Client(), "aw-watcher-window_h", "aw-watcher-afk_h", timeperiod, rules=rules
+    )
+    assert {c.name: round(c.duration) for c in usage} == {"Win": 600}
