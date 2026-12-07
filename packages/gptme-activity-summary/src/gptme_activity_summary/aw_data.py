@@ -416,6 +416,16 @@ def _canonical_events_query(
     return [query]
 
 
+def _close_trailing_backslash(rule: Any) -> Any:
+    """Append an empty group to a rule regex that ends in an escaped backslash."""
+    if not (isinstance(rule, list) and len(rule) >= 2 and isinstance(rule[1], dict)):
+        return rule
+    regex = rule[1].get("regex")
+    if isinstance(regex, str) and regex.endswith("\\"):
+        return [rule[0], {**rule[1], "regex": regex + "(?:)"}, *rule[2:]]
+    return rule
+
+
 def _aql_category_rules(rules: list[list[Any]]) -> str:
     """Render category rules as an AQL literal that ``categorize()`` matches as stored.
 
@@ -425,7 +435,13 @@ def _aql_category_rules(rules: list[list[Any]]) -> str:
     Collapse them the way aw-client's ``canonicalEvents`` does. AQL does not
     decode ``\\uXXXX`` escapes either, so non-ASCII names and regexes are
     emitted as-is (``ensure_ascii=False``) instead of as six literal characters.
+
+    aw-server's AQL scanner reads any backslash before a quote as an escaped
+    quote, so a regex ending in an escaped backslash (``C:\\\\``) would leave the
+    string unclosed and the whole query would fail. Such a regex gets an empty
+    group appended (``(?:)``), which matches the same text in every engine.
     """
+    rules = [_close_trailing_backslash(rule) for rule in rules]
     return re.sub(r"\\\\", r"\\", json.dumps(rules, ensure_ascii=False))
 
 
