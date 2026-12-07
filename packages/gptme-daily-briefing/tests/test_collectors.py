@@ -387,3 +387,85 @@ def test_collect_blockers_malformed_issue_keeps_valid_items_and_fetch_error(
         *[f"#{i}: t-{i}" for i in range(4, 101)],
         f"blockers unavailable (o/r, x): {reason}",
     ]
+
+
+def test_failed_fetch_is_distinguishable_from_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    failed = subprocess.CompletedProcess(
+        args=[],
+        returncode=1,
+        stdout='{"message":"API rate limit exceeded"}',
+        stderr="",
+    )
+    monkeypatch.setattr(col.subprocess, "run", lambda *a, **k: failed)
+
+    assert col.collect_active_tasks(tmp_path) == [
+        "active tasks unavailable: unexpected gptodo output"
+    ]
+    errors: list[str] = []
+    assert col.collect_open_prs(["o/a", "o/b"], "alice", errors=errors) == []
+    assert errors == [
+        "open PRs unavailable (o/a): API rate limit exceeded",
+        "open PRs unavailable (o/b): API rate limit exceeded",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("out", "reason"),
+    [
+        ("", "gptodo returned no output"),
+        ("Traceback (most recent call last):", "unparseable gptodo output"),
+        ("[]", "unexpected gptodo output"),
+        ('{"tasks": null}', "unexpected gptodo output"),
+    ],
+)
+def test_collect_active_tasks_bad_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, out: str, reason: str
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    monkeypatch.setattr(col, "_run", lambda *a, **k: out)
+    assert col.collect_active_tasks(tmp_path) == [f"active tasks unavailable: {reason}"]
+
+
+def test_successful_empty_fetch_reports_no_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    monkeypatch.setattr(col, "_run", lambda *a, **k: '{"tasks": [], "count": 0}')
+    assert col.collect_active_tasks(tmp_path) == []
+
+    monkeypatch.setattr(col, "_run", lambda *a, **k: "[]")
+    errors: list[str] = []
+    assert col.collect_open_prs(["o/r"], "alice", errors=errors) == []
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    ("page2", "reason"),
+    [
+        ("", "gh api returned no output"),
+        ("<html>", "unparseable gh api output"),
+        ('{"message":"Bad credentials"}', "Bad credentials"),
+        ('[{"user": {"login": "alice"}}]', "PR without number/title in gh api response"),
+    ],
+)
+def test_collect_open_prs_later_failure_keeps_fetched_prs(
+    monkeypatch: pytest.MonkeyPatch, page2: str, reason: str
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    page1 = json.dumps([_pr_payload(i, "alice") for i in range(100)])
+
+    def fake_run(cmd: list[str], cwd: Path | None = None, timeout: int = 30) -> str:
+        return page1 if cmd[-1].endswith("page=1") else page2
+
+    monkeypatch.setattr(col, "_run", fake_run)
+    errors: list[str] = []
+    prs = col.collect_open_prs(["o/r"], "alice", limit_per_repo=2, errors=errors)
+    assert [p["number"] for p in prs] == [0, 1]
+    assert errors == [f"open PRs unavailable (o/r): {reason}"]

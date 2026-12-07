@@ -60,6 +60,8 @@ class Workstream(TypedDict, total=False):
     """In-flight work: open PRs, optional rich review-guide payload."""
 
     open_prs: list[OpenPR]
+    # Repos whose PR listing failed; `open_prs` is incomplete when non-empty.
+    open_prs_errors: list[str]
     open_prs_guide: dict[str, Any] | None
 
 

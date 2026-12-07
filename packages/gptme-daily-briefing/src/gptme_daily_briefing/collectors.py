@@ -51,6 +51,25 @@ def collect_graphql_rate_limit() -> dict[str, Any] | None:
     return graphql if isinstance(graphql, dict) else None
 
 
+def _parse_gh_list(out: str) -> tuple[list[Any], str | None]:
+    """Parse the stdout of a ``gh api`` list call into ``(items, error)``.
+
+    ``gh api`` prints its JSON error body (rate limit, auth, 404) on stdout,
+    and a successful list call always prints at least ``[]``. Empty,
+    unparseable or non-list output is therefore a failure, not "no items".
+    """
+    if not out:
+        return [], "gh api returned no output"
+    try:
+        batch = json.loads(out)
+    except json.JSONDecodeError:
+        return [], "unparseable gh api output"
+    if not isinstance(batch, list):
+        message = batch.get("message") if isinstance(batch, dict) else None
+        return [], str(message or "unexpected gh api response")[:200]
+    return batch, None
+
+
 PRIORITY_HIGH_LABEL = "priority:high"
 
 
@@ -99,18 +118,7 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
                 ),
             ]
         )
-        if not out:
-            error = "gh api returned no output"
-            break
-        try:
-            batch = json.loads(out)
-        except json.JSONDecodeError:
-            error = "unparseable gh api output"
-            break
-        if not isinstance(batch, list):
-            message = batch.get("message") if isinstance(batch, dict) else None
-            error = str(message or "unexpected gh api response")[:200]
-            break
+        batch, error = _parse_gh_list(out)
         if not batch:
             break
         issues.extend(item for item in batch if "pull_request" not in item)
@@ -132,17 +140,28 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
 
 
 def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
-    """Active and todo task ids via `gptodo list --json` (run inside workspace_root)."""
+    """Active and todo task ids via `gptodo list --json` (run inside workspace_root).
+
+    A failed fetch is not "no active tasks": a successful call always prints
+    ``{"tasks": [...]}``. Anything else returns a single
+    ``"active tasks unavailable: <reason>"`` entry instead of an empty list.
+    """
+
+    def unavailable(reason: str) -> list[str]:
+        print(f"[warn] active tasks: {reason}", file=sys.stderr)
+        return [f"active tasks unavailable: {reason}"]
+
     out = _run(["uv", "run", "gptodo", "list", "--json"], cwd=workspace_root)
     if not out:
-        return []
+        return unavailable("gptodo returned no output")
     try:
-        tasks = json.loads(out).get("tasks", [])
-        return [t["id"] for t in tasks if t.get("state") in ("active", "todo") and t.get("id")][
-            :limit
-        ]
-    except (json.JSONDecodeError, KeyError):
-        return []
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return unavailable("unparseable gptodo output")
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        return unavailable("unexpected gptodo output")
+    return [t["id"] for t in tasks if t.get("state") in ("active", "todo") and t.get("id")][:limit]
 
 
 def collect_waiting_tasks(workspace_root: Path, limit: int = 8) -> list[dict[str, str]]:
@@ -232,6 +251,7 @@ def collect_open_prs(
     username: str,
     limit_per_repo: int = 5,
     max_pages: int = 5,
+    errors: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Open PRs by ``username`` across the given repositories.
 
@@ -239,19 +259,21 @@ def collect_open_prs(
     beyond the first 100 in a repo aren't silently dropped. Stops at the
     first empty page or when ``max_pages`` is reached (default 5 → up to
     500 PRs scanned per repo).
+
+    A failed fetch is not "no open PRs". Each repo whose listing failed adds an
+    ``"open PRs unavailable (<repo>): <reason>"`` entry to ``errors`` (and a
+    warning on stderr). PRs fetched before the failure are still returned.
+    Pass a list as ``errors`` and store it as ``workstream.open_prs_errors``;
+    without it, the return value alone cannot tell failure from "none".
     """
     prs: list[dict[str, Any]] = []
     for repo in repos:
         repo_prs: list[dict[str, Any]] = []
+        error: str | None = None
         for page in range(1, max_pages + 1):
             out = _run(["gh", "api", f"repos/{repo}/pulls?state=open&per_page=100&page={page}"])
-            if not out:
-                break
-            try:
-                batch = json.loads(out)
-            except json.JSONDecodeError:
-                break
-            if not isinstance(batch, list) or not batch:
+            batch, error = _parse_gh_list(out)
+            if not batch:
                 break
             try:
                 for pr in batch:
@@ -267,8 +289,13 @@ def collect_open_prs(
                         }
                     )
             except KeyError:
+                error = "PR without number/title in gh api response"
                 break
             if len(batch) < 100:
                 break
+        if error:
+            print(f"[warn] open PRs for {repo}: {error}", file=sys.stderr)
+            if errors is not None:
+                errors.append(f"open PRs unavailable ({repo}): {error}")
         prs.extend(repo_prs[:limit_per_repo])
     return prs
