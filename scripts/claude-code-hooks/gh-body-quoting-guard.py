@@ -11,8 +11,9 @@ the command (see ``shell_tokens.py``) and denies a gh command when:
   ``$NAME``, ``${...}``), an unquoted glob, or a brace list, in any position;
 * the command uses shell syntax the bounded tokenizer does not model
   (unbalanced quotes, grouping, background ``&``, redirections, heredocs,
-  ANSI-C/locale quotes, backslash-newline). Only a command that mentions a
-  standalone ``gh`` word is denied for this reason;
+  ANSI-C/locale quotes, backslash-newline). Normally this requires a standalone
+  ``gh`` marker; ANSI-C/locale quote markers are conservatively refused even
+  without it, since they can encode the executable itself;
 * gh runs behind a wrapper or assignment the guard does not interpret
   (``env``, ``command``, ``timeout``, ``xargs``, ``bash -c``, ``VAR=x gh``);
 * a text flag or ``gh api`` text field is missing its value.
@@ -57,6 +58,11 @@ def _could_mention_gh(command: str) -> bool:
     # Conservative relevance screen: fragments can spell the executable as
     # g"h", g''h or g\\h. This is not shell decoding; false positives are
     # intentional when the tokenizer cannot classify the actual command.
+    # ANSI-C and locale quotes can encode even the executable's characters.
+    # Do not attempt a second partial decoder after refusing the tokenizer;
+    # conservatively refuse these forms regardless of a literal gh marker.
+    if "$'" in command or '$"' in command:
+        return True
     normalized = command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
     return GH_MARKER.search(normalized) is not None
 
@@ -74,7 +80,7 @@ _TRANSPARENT = frozenset(
         "timeout", "nice", "ionice", "stdbuf", "chrt", "taskset", "xargs",
         "eval", "watch", "sh", "bash", "zsh", "dash", "ksh",
         "if", "then", "elif", "else", "while", "until", "do", "for", "case",
-        "select", "function", "!", "{", "}", "[[",
+        "select", "function", "coproc", "!", "{", "}", "[[",
     },
 )  # fmt: skip
 

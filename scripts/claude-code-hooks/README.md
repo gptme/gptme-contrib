@@ -328,11 +328,13 @@ Denied for a gh command:
   assignment-shaped API field `body=~`; quote literal tildes.
 - **Unsupported shell syntax**: unbalanced quotes, backslash-newline, grouping
   `{ ...; }` and subshells `( ... )`, background `&`, redirections and heredocs
-  (`<`, `>`, `<<`), ANSI-C `$'...'` and locale `$"..."` quotes. Only a command
-  that also has a standalone `gh` word is denied for this reason. Other commands
-  stay allowed.
+  (`<`, `>`, `<<`), ANSI-C `$'...'` and locale `$"..."` quotes. Normally this
+  refusal requires a standalone `gh` marker. On tokenizer refusal, ANSI-C or
+  locale quote markers are denied even without `gh`: their contents can encode
+  the executable itself. This conservative false positive avoids maintaining a
+  second partial shell decoder.
 - **Wrappers and assignments** in front of gh: `env`, `command`, `timeout`,
-  `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `{`).
+  `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `coproc`, `{`).
 - **Missing value**: `--body`/`-b`/`--title`/`-t`/`--notes`/`-n` with nothing
   after it, or a `gh api -f`/`-F` body, title or message field with no `=`.
 
