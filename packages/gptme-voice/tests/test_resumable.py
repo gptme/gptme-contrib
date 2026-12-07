@@ -418,19 +418,58 @@ def test_a_rejoin_lost_before_ready_does_not_strand_the_call(tmp_path) -> None:
     asyncio.run(asyncio.wait_for(_main(), 10))
 
 
-def test_live_rejoin_lost_before_the_browser_spoke_keeps_its_token(
+def test_live_unconfirmed_rejoin_can_be_replaced_before_server_detects_loss(
     monkeypatch, tmp_path
 ) -> None:
+    """No FIN/RST or disconnect event from the rejoined link: a mobile browser
+    that missed ready must retry without waiting for server keepalive timeout."""
+    live = _Live(monkeypatch, tmp_path, grace=5.0)
+
+    async def _case() -> None:
+        ws, ready = await live.join("ticket=t1&resumable=1")
+        ws2, lost = await live.join(f"resume={ready['resume_token']}")
+        # Leave ws2 open and silent: the server cannot distinguish this from
+        # a blackholed mobile connection whose ready frame never arrived.
+        ws3, again = await live.join(f"resume={ready['resume_token']}")
+        assert again["resumed"] is True
+        assert again["resume_token"] != lost["resume_token"]
+        await ws2.wait_closed()  # superseded link cannot end the call
+        assert live.clients[0].disconnect_kwargs is None
+        await _refused(live, lost["resume_token"])
+
+        await ws3.send(json.dumps({"type": "commit"}))
+        await _until(lambda: live.clients[0].commit_count == 1)
+        # Confirmation retires the fallback even while ws3 is still alive.
+        await _refused(live, ready["resume_token"])
+        ws4, last = await live.join(f"resume={again['resume_token']}")
+        assert last["resumed"] is True
+        assert len(live.clients) == 1 and live.redeemed == ["t1"]
+        await ws4.close(code=1000)
+        await _until(lambda: live.clients[0].disconnect_kwargs is not None)
+        await ws.wait_closed()
+        await ws3.wait_closed()
+        assert live.server.gateway_resumes == {}
+
+    live.run(_case)
+
+
+@pytest.mark.parametrize("server_noticed", [True, False])
+def test_live_rejoin_lost_before_the_browser_spoke_keeps_its_token(
+    monkeypatch, tmp_path, server_noticed: bool
+) -> None:
     """The `ready` was sent but may never have arrived: until the browser sends
-    something over the rejoined websocket, the token it came with still works."""
+    something over the rejoined websocket, the token it came with still works,
+    also while the server still thinks that websocket is connected (a silent
+    mobile drop is only noticed when keepalive gives up)."""
     live = _Live(monkeypatch, tmp_path, grace=5.0)
 
     async def _case() -> None:
         ws, ready = await live.join("ticket=t1&resumable=1")
         ws.transport.abort()
         ws2, _lost = await live.join(f"resume={ready['resume_token']}")
-        ws2.transport.abort()  # as if `ready` never reached the browser
-        await asyncio.sleep(0.1)
+        if server_noticed:
+            ws2.transport.abort()  # as if `ready` never reached the browser
+            await asyncio.sleep(0.1)
 
         ws3, again = await live.join(f"resume={ready['resume_token']}")
         assert again["resumed"] is True

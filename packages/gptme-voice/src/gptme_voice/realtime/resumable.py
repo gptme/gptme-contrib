@@ -16,9 +16,10 @@ resumable browser ends its call by closing with 1000.
 The token is the rejoin's only credential. It names exactly one call, works
 once, and dies with the call. One exception: until the browser has sent
 something over the websocket a token brought it back on, the server cannot know
-whether the ``ready`` with the next token arrived. If that websocket is lost
-first, the token it was opened with is honoured once more, so a browser whose
-``ready`` was lost is not locked out of its own call. It lives in this process's memory only: a gateway
+whether the ``ready`` with the next token arrived, so the token it was opened
+with is honoured once more until then. A browser whose ``ready`` was lost is not
+locked out of its own call, even while the server has yet to notice the
+dead connection. It lives in this process's memory only: a gateway
 restart drops the provider session too.
 """
 
@@ -108,6 +109,11 @@ class ResumableSocket:
         self._fallback = token
         self._registry[token] = self
 
+    def _drop_fallback(self, token: str) -> None:
+        if self._fallback == token:
+            self._registry.pop(token, None)
+            self._fallback = None
+
     def _drop_token(self) -> None:
         for token in (self._token, self._fallback):
             if token is not None:
@@ -126,8 +132,8 @@ class ResumableSocket:
     def attach(self, websocket: Any, rejoined_with: str | None = None) -> _Link | None:
         """Carry on over *websocket*; None if the call has ended meanwhile.
 
-        *rejoined_with* is the token it came back with: kept again if this
-        websocket is lost before the browser sends anything over it.
+        *rejoined_with* is the token it came back with: it stays redeemable
+        until the browser sends something over *websocket*.
 
         Also takes over from a websocket that still looks connected: the
         browser notices a dead connection long before the server does.
@@ -135,6 +141,8 @@ class ResumableSocket:
         if self.ended:
             return None
         old, self._link = self._link, _Link(websocket, rejoined_with)
+        if rejoined_with is not None:
+            self.keep_token(rejoined_with)
         self._rejoined.set()
         if old is not None:
             old.release()
@@ -154,13 +162,13 @@ class ResumableSocket:
             if link is not self._link or message is None:
                 continue  # superseded or ended: nothing from it counts any more
             if message.get("type") != "websocket.disconnect":
-                link.unconfirmed_token = None
+                if link.unconfirmed_token is not None:
+                    self._drop_fallback(link.unconfirmed_token)
+                    link.unconfirmed_token = None
                 return message
             if message.get("code") in _FINAL_CLOSE_CODES:
                 self.end()
                 return message
-            if link.unconfirmed_token is not None:
-                self.keep_token(link.unconfirmed_token)
             self._link = None
             self._rejoined.clear()
             self._deadline = asyncio.get_running_loop().time() + self.grace_seconds
