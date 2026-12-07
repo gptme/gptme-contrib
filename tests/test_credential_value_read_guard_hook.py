@@ -969,3 +969,21 @@ def test_override_prefix_does_not_authorize_later_commands(command: str) -> None
 )
 def test_explicit_override_prefix_forms(command: str) -> None:
     assert _reason(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "if true; then cat .env; fi",
+        "for d in a; do grep KEY $d/.env; done",
+        "{ cat .env; }",
+        "true & grep KEY .env",
+        "true & env | grep KEY",
+        "true & systemctl cat foo",
+        "X='a b' cat .env",
+        "AGENT_ALLOW_XTRACE=1 true & bash -x deploy.sh",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 true & python3 -c 'print(collect_secret_literals())'",
+    ],
+)
+def test_compound_readers_and_background_commands_are_checked(command: str) -> None:
+    assert _reason(command) is not None

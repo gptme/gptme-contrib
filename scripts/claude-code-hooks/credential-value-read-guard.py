@@ -91,11 +91,20 @@ _CRED_FILE_RE = re.compile(
     r"|\.env(?=\.)(?!(?:\.[\w-]+)*\.(?:example|sample|template|test)\b)"
     r"|config\.local\.toml\b)"
 )
-# The reader must be the stage's command word (after env assignments/timeout).
-_READER_STAGE_RE = re.compile(
-    r"^\s*\(?\s*(?:\w+=\S*\s+)*(?:timeout\s+\S+\s+)?"
-    r"(?:grep|egrep|fgrep|rg|cat|head|tail|sed|awk|less|more|bat)\b"
-)
+_READER_COMMANDS = {
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "cat",
+    "head",
+    "tail",
+    "sed",
+    "awk",
+    "less",
+    "more",
+    "bat",
+}
 # cut/sed line redactions pass multiline credential continuations through.
 # Only count-only or explicitly name-selecting stages are safe reductions.
 _NAMES_ONLY_STAGE_RE = re.compile(r"^\s*wc\b")
@@ -220,6 +229,14 @@ def _split_pipelines(command: str) -> list[list[str]]:
             stages, buf = [], []
             i += 2 if ch in "&|" else 1
             continue
+        elif (
+            ch == "&"
+            and not command.startswith("&>", i)
+            and (i == 0 or command[i - 1] not in "<>")
+        ):
+            stages.append("".join(buf))
+            segments.append(stages)
+            stages, buf = [], []
         elif ch == "|":
             stages.append("".join(buf))
             buf = []
@@ -325,12 +342,33 @@ def _grep_parts(tokens: list[str]) -> tuple[str, str | None, list[str]]:
 
 def _command_tokens(stage: str) -> list[str] | None:
     try:
-        tokens = shlex.split(stage)
+        tokens = shlex.split(stage.lstrip().lstrip("({"))
     except ValueError:
         return None
-    while tokens and (re.match(r"^\w+=", tokens[0]) or tokens[0] in {"(", "timeout"}):
+    while tokens and (
+        re.match(r"^\w+=", tokens[0])
+        or tokens[0]
+        in {
+            "(",
+            "{",
+            "if",
+            "then",
+            "elif",
+            "else",
+            "do",
+            "while",
+            "until",
+            "!",
+            "timeout",
+        }
+    ):
         tokens = tokens[2:] if tokens[0] == "timeout" else tokens[1:]
     return tokens
+
+
+def _is_reader(stage: str) -> bool:
+    tokens = _command_tokens(stage)
+    return bool(tokens and tokens[0] in _READER_COMMANDS)
 
 
 def _stage_reads_cred_file(stage: str) -> bool:
@@ -763,7 +801,7 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
             continue
         literal = bool(_CRED_FILE_RE.search(segment))
         for i, stage in enumerate(stages):
-            if not _READER_STAGE_RE.search(stage):
+            if not _is_reader(stage):
                 continue
             if not (
                 (literal and _stage_reads_cred_file(stage))
@@ -823,7 +861,7 @@ def _mangos_stage_prints_values(stage: str) -> bool:
 def _prints_mangos_values(command: str) -> bool:
     for stages in _split_pipelines(command):
         for i, stage in enumerate(stages):
-            if not _READER_STAGE_RE.search(stage):
+            if not _is_reader(stage):
                 continue
             if not _mangos_stage_prints_values(stage):
                 continue
@@ -882,7 +920,7 @@ def _remote_prints_credential_values(command: str) -> bool:
             return True
         for stages in _split_pipelines(remote):
             for i, stage in enumerate(stages):
-                if not _READER_STAGE_RE.search(stage):
+                if not _is_reader(stage):
                     continue
                 if not _stage_reads_cred_file(stage):
                     continue
@@ -983,8 +1021,7 @@ def _prints_systemd_environment(command: str, cwd: str) -> bool:
             if _names_only_after(stages[i + 1 :]):
                 continue
             if _systemctl_prints_environment(tokens) or (
-                _READER_STAGE_RE.search(stage)
-                and _unit_read_prints_environment(tokens, cwd)
+                _is_reader(stage) and _unit_read_prints_environment(tokens, cwd)
             ):
                 return True
     return False
