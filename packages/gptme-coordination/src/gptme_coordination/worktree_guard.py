@@ -640,7 +640,7 @@ def run_push_guard(
             work = WorkClaimManager(db)
             # Per push, not per branch: a deny on a later branch must also
             # release the keys newly claimed for earlier branches of this push.
-            newly_claimed: list[str] = []
+            newly_claimed: list[tuple[str, int]] = []
             for branch in pushed_branches(refspec_lines):
                 key = f"pr-branch:{slug}#{branch}"
                 legacy_key = legacy_pr_branch_key(key)
@@ -685,11 +685,22 @@ def run_push_guard(
                     claim = work.claim(aid, claim_key, ttl_minutes=60)
                     now = datetime.now(UTC).isoformat()
                     if claim:
-                        if existing_before and existing_before.claimer == aid:
+                        # A renew extends a grant this agent still held: live
+                        # (claimed, unexpired) and kept at the same epoch. An
+                        # expired or completed own row is re-taken with a new
+                        # epoch — that is a fresh grant, and a later deny in
+                        # this push must release it like any other.
+                        if (
+                            existing_before
+                            and existing_before.claimer == aid
+                            and existing_before.status == "claimed"
+                            and not _claim_expired(existing_before)
+                            and claim.epoch == existing_before.epoch
+                        ):
                             event = "push_renew"
                         else:
                             event = "push_auto_claim"
-                            newly_claimed.append(claim_key)
+                            newly_claimed.append((claim_key, claim.epoch))
                         append_ledger(
                             _brain_root,
                             {
@@ -724,8 +735,13 @@ def run_push_guard(
                         # sibling keys it claimed earlier in this loop: the
                         # push never happened, and the leftover claim would
                         # block the real owner of the fork branch for the TTL.
-                        for acquired in newly_claimed:
-                            work.abandon(aid, acquired, "push denied on alias key")
+                        for acquired, epoch in newly_claimed:
+                            work.abandon(
+                                aid,
+                                acquired,
+                                "push denied on alias key",
+                                expected_epoch=epoch,
+                            )
                         return 1
     except Exception as exc:  # noqa: BLE001 - availability beats push enforcement
         try:
