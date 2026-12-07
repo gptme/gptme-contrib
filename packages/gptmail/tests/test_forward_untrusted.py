@@ -340,3 +340,70 @@ def test_real_mail_secret_gate_blocks_one_message_not_the_batch(tmp_path, env, c
     assert blocked.exists()  # No lost mail or false successful-forward record.
     output = capsys.readouterr()
     assert BODY_MARKER not in "\n".join(lines) + output.out + output.err
+
+
+@pytest.mark.parametrize("header", ["Bcc", "Delivered-To", "X-Original-To", "Envelope-To"])
+def test_quarantine_covers_private_recipient_headers(tmp_path, env, header):
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
+    _write(
+        tmp_path, "canary.md", "human@example.net", extra=f"{header}: agent+canary@example.org\n"
+    )
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert len(recorder.sent) == 1
+    assert recorder.sent[0][1].startswith("[QUARANTINED]")
+    assert BODY_MARKER not in recorder.sent[0][2]
+
+
+def test_forward_target_preserves_plus_routing(tmp_path, env):
+    target = "operator+agent@example.com"
+    env.setenv("EMAIL_UNTRUSTED_FORWARD_TO", target)
+    _write(tmp_path, "a.md", "human@example.net")
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert recorder.sent[0][0] == target
+
+
+def test_overlapping_processes_forward_only_once(tmp_path, env):
+    import multiprocessing
+    import time
+
+    _write(tmp_path, "a.md", "human@example.net")
+    ctx = multiprocessing.get_context("fork")
+    entered = ctx.Event()
+    second_started = ctx.Event()
+    deliveries = tmp_path / "deliveries.txt"
+
+    def worker(first):
+        if not first:
+            second_started.set()
+
+        def send(*args):
+            if first:
+                entered.set()
+                assert second_started.wait(5)
+                time.sleep(0.3)
+            with deliveries.open("a") as fh:
+                fh.write("delivery\n")
+            return "draft-ok"
+
+        assert (
+            mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda line: None)
+            == 0
+        )
+
+    first = ctx.Process(target=worker, args=(True,))
+    second = ctx.Process(target=worker, args=(False,))
+    first.start()
+    try:
+        assert entered.wait(5)
+        second.start()
+        first.join(10)
+        second.join(10)
+        assert first.exitcode == 0 and second.exitcode == 0
+        assert deliveries.read_text().splitlines() == ["delivery"]
+    finally:
+        for process in (first, second):
+            if process.pid is not None and process.is_alive():
+                process.terminate()
+                process.join(5)

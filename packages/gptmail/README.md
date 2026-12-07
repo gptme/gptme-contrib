@@ -418,7 +418,13 @@ canaries: successful forwards have `message_id`, `status: "forwarded"`, and
 `message_id` and `status: "quarantined"`. Existing ledger rows remain valid for
 deduplication. Stdout's `ref` is the first 16 hex characters of SHA-256 of the
 original message ID; raw headers remain in the local mail and ledger, not the
-agent-facing command output.
+agent-facing command output. Runs sharing a ledger serialize selection, delivery,
+and recording with a sidecar file lock; a run unable to acquire it within one
+second exits 1 for a later retry. This prevents overlapping runs from duplicating
+mail, not crash-proof exactly-once SMTP delivery: a process crash after SMTP
+acceptance but before ledger recording can still require manual reconciliation.
+Quarantine uses the same To/Cc/Bcc and envelope-recipient checks as inbound mail
+handling. Operator plus-tags are preserved for delivery.
 
 ### Agent messaging (`gptmail agent <command>`)
 

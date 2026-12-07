@@ -333,6 +333,43 @@ def forward_untrusted(
 
     ``max_age_days=None`` disables the age cutoff.
     """
+    from gptmail.communication_utils.state.locks import FileLock, LockError
+
+    if ledger is None:
+        env_ledger = os.getenv("EMAIL_UNTRUSTED_FORWARD_LEDGER", "").strip()
+        ledger = Path(env_ledger) if env_ledger else workspace / DEFAULT_LEDGER
+    # Selection, delivery and recording form one transaction across invocations.
+    # Never unlink this lock: waiters must continue using the same inode.
+    try:
+        with FileLock(ledger.with_name(ledger.name + ".lock"), timeout=1):
+            return _forward_untrusted(
+                workspace,
+                forward_to=forward_to,
+                ledger=ledger,
+                max_age_days=max_age_days,
+                limit=limit,
+                dry_run=dry_run,
+                echo=echo,
+                send=send,
+            )
+    except LockError:
+        echo("Another forward-untrusted run holds this ledger; retry later.")
+        return 1
+
+
+def _forward_untrusted(
+    workspace: Path,
+    *,
+    forward_to: str | None,
+    ledger: Path,
+    max_age_days: int | None,
+    limit: int,
+    dry_run: bool,
+    echo: Callable[[str], None],
+    send: Callable[[Path, str, str, str, str], str],
+) -> int:
+    from gptmail.lib import inbound_recipient_role, quarantined_recipient_hit
+
     agent_email = os.getenv("AGENT_EMAIL", "").strip()
     if not agent_email:
         echo("ERROR: AGENT_EMAIL is unset; refusing to run.")
@@ -361,14 +398,11 @@ def forward_untrusted(
     if not target.strip():
         echo("ERROR: no operator address; set EMAIL_UNTRUSTED_FORWARD_TO or pass --forward-to.")
         return 2
-    target = normalize(target)
-    if not wildcard_allowlist and not is_allowlisted(target, allowlist):
+    target = target.strip()
+    if not wildcard_allowlist and not is_allowlisted(normalize(target), allowlist):
         echo(f"ERROR: forward target {target} is not on EMAIL_ALLOWLIST; refusing.")
         return 2
 
-    if ledger is None:
-        env_ledger = os.getenv("EMAIL_UNTRUSTED_FORWARD_LEDGER", "").strip()
-        ledger = Path(env_ledger) if env_ledger else workspace / DEFAULT_LEDGER
     skip_domains = tuple(_csv_env("EMAIL_FORWARD_SKIP_DOMAINS"))
     quarantine = set(e for e in _csv_env("EMAIL_QUARANTINE_RECIPIENTS") if "@" in e)
 
@@ -387,9 +421,8 @@ def forward_untrusted(
         message_id = headers.get("message-id", "").strip()
         if not message_id or message_id in already_forwarded:
             continue
-        to_cc = (headers.get("to", ""), headers.get("cc", ""))
-        is_quarantined = bool(raw_addresses(*to_cc) & quarantine)
-        if not is_quarantined and not extract_addresses(*to_cc) & own_addresses:
+        is_quarantined = quarantined_recipient_hit(headers) is not None
+        if not is_quarantined and inbound_recipient_role(headers, tuple(own_addresses)) is None:
             continue
         sender = sender_address(headers.get("from", ""))
         if not sender or sender in own_addresses:
