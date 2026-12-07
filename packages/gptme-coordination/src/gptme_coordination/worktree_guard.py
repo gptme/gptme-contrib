@@ -638,9 +638,11 @@ def run_push_guard(
         resolved_db = db_path or resolve_coordination_db_path(_brain_root)
         with CoordinationDB(resolved_db) as db:
             work = WorkClaimManager(db)
-            # Per push, not per branch: a deny on a later branch must also
-            # release the keys newly claimed for earlier branches of this push.
-            newly_claimed: list[tuple[str, int]] = []
+            # Keep the whole push atomic: denial must restore prior completed
+            # records and live grants, not replace them with abandoned rows.
+            # Initialize the manager first (its schema setup uses executescript).
+            db.conn.execute("BEGIN IMMEDIATE")
+            claim_events: list[dict[str, str]] = []
             for branch in pushed_branches(refspec_lines):
                 key = f"pr-branch:{slug}#{branch}"
                 legacy_key = legacy_pr_branch_key(key)
@@ -685,24 +687,19 @@ def run_push_guard(
                     claim = work.claim(aid, claim_key, ttl_minutes=60)
                     now = datetime.now(UTC).isoformat()
                     if claim:
-                        # A renew extends a grant this agent still held: live
-                        # (claimed, unexpired) and kept at the same epoch. An
-                        # expired or completed own row is re-taken with a new
-                        # epoch — that is a fresh grant, and a later deny in
-                        # this push must release it like any other.
+                        # The serialized DB decision is authoritative: a
+                        # renewal keeps its epoch; any re-take increments it.
+                        # Rechecking expiry here races the decision's clock.
                         if (
                             existing_before
                             and existing_before.claimer == aid
                             and existing_before.status == "claimed"
-                            and not _claim_expired(existing_before)
                             and claim.epoch == existing_before.epoch
                         ):
                             event = "push_renew"
                         else:
                             event = "push_auto_claim"
-                            newly_claimed.append((claim_key, claim.epoch))
-                        append_ledger(
-                            _brain_root,
+                        claim_events.append(
                             {
                                 "type": event,
                                 "session_id": sid,
@@ -731,18 +728,11 @@ def run_push_guard(
                     )
                     print(_push_deny_message(claim_key, holder), file=sys.stderr)
                     if should_deny:
-                        # A refused push must not leave this agent holding the
-                        # sibling keys it claimed earlier in this loop: the
-                        # push never happened, and the leftover claim would
-                        # block the real owner of the fork branch for the TTL.
-                        for acquired, epoch in newly_claimed:
-                            work.abandon(
-                                aid,
-                                acquired,
-                                "push denied on alias key",
-                                expected_epoch=epoch,
-                            )
+                        db.conn.execute("ROLLBACK")
                         return 1
+            db.conn.execute("COMMIT")
+            for claim_event in claim_events:
+                append_ledger(_brain_root, claim_event)
     except Exception as exc:  # noqa: BLE001 - availability beats push enforcement
         try:
             append_ledger(
