@@ -1044,5 +1044,45 @@ def check_complexity(threshold: float, mark_complex: bool) -> None:
         click.echo(f"\nMarked {complex_count} complex emails as no-reply-needed.")
 
 
+@cli.command("forward-untrusted")
+@click.option("--forward-to", help="Operator address (default: EMAIL_UNTRUSTED_FORWARD_TO)")
+@click.option(
+    "--ledger",
+    type=click.Path(path_type=Path),
+    help="Ledger path (default: EMAIL_UNTRUSTED_FORWARD_LEDGER or state/email-untrusted-forwards.jsonl)",
+)
+@click.option("--max-age-days", type=int, default=14, show_default=True)
+@click.option("--all", "all_ages", is_flag=True, help="Ignore the age cutoff")
+@click.option("--limit", type=int, default=20, show_default=True, help="Max sends per run")
+@click.option("--dry-run", is_flag=True, help="Report what would be sent without sending")
+def forward_untrusted_cmd(
+    forward_to: str | None,
+    ledger: Path | None,
+    max_age_days: int,
+    all_ages: bool,
+    limit: int,
+    dry_run: bool,
+) -> None:
+    """Forward mail the agent must not read to the operator, unread.
+
+    Covers non-allowlisted human senders and allowlisted senders whose mail
+    failed SPF/DMARC. Only header metadata is printed; bodies go straight to
+    the operator. See gptmail.forward_untrusted for configuration.
+    """
+    from gptmail.forward_untrusted import forward_untrusted
+
+    code = forward_untrusted(
+        get_workspace_dir(),
+        forward_to=forward_to,
+        ledger=ledger,
+        max_age_days=None if all_ages else max_age_days,
+        limit=limit,
+        dry_run=dry_run,
+        echo=click.echo,
+    )
+    if code:
+        sys.exit(code)
+
+
 if __name__ == "__main__":
     cli()
