@@ -15,7 +15,9 @@ files so a resumed session is picked up, and recomputes which directories are
 warm. Only files active within ``active_window`` are kept open for polling;
 idle ones are kept as a compact (offset, inode) record. An idle file with a tool
 call still open also keeps its extractor, for up to ``warm_horizon``, so the
-result of a long silent call is still paired with it.
+result of a long silent call is still paired with it. Every retired file keeps
+its session id and working directory, so a session that resumes after going
+idle (Codex writes its id only at the top of the rollout) keeps its identity.
 
 Files that appear after startup are read from the start. The follower drops
 events older than the discovery window to avoid replaying moved or copied
@@ -157,6 +159,9 @@ class Follower:
         # (mtime, extractor) of idle files with open tool calls: the result of a
         # long call can arrive after the file went idle.
         self._cold_extractors: dict[Path, tuple[float, Extractor]] = {}
+        # (session, cwd) of idle files: a fresh extractor would fall back to the
+        # filename stem and lose the cwd until the session re-states them.
+        self._cold_identity: dict[Path, tuple[str, str | None]] = {}
         # matching subdirectory names at the last listing, for non-leaf directories
         self._children: dict[Path, set[str]] = {}
         self._warm: set[Path] = set()  # directories quick scans descend into
@@ -252,6 +257,7 @@ class Follower:
                 for p, (mtime, ex) in self._cold_extractors.items()
                 if p in self._cold and now - mtime <= self.warm_horizon
             }
+            self._cold_identity = {p: v for p, v in self._cold_identity.items() if p in self._cold}
 
     def _consider(self, harness: str, path: Path, full: bool, first: bool, now: float) -> None:
         if path in self._files or (path in self._cold and not full):
@@ -266,7 +272,13 @@ class Follower:
                 return
             del self._cold[path]
             _, extractor = self._cold_extractors.pop(path, (0.0, None))
+            identity = self._cold_identity.pop(path, None)
             appended = st.st_ino == inode and st.st_size > offset
+            if appended and extractor is None and identity is not None:
+                extractor = self._new_extractor(harness, path)
+                extractor.session, extractor.cwd = identity
+                if harness == "gptme":
+                    extractor.cwd = gptme_workspace(path.parent) or extractor.cwd
             self._files[path] = _File(
                 harness,
                 path,
@@ -316,13 +328,16 @@ class Follower:
 
     # -- reading -----------------------------------------------------------
 
+    def _new_extractor(self, harness: str, path: Path) -> Extractor:
+        return EXTRACTORS[harness](
+            session_name(harness, path),
+            agent=self.agent,
+            subagent="subagents" in path.parts,
+        )
+
     def _extractor(self, f: _File) -> Extractor:
         if f.extractor is None:
-            f.extractor = EXTRACTORS[f.harness](
-                session_name(f.harness, f.path),
-                agent=self.agent,
-                subagent="subagents" in f.path.parts,
-            )
+            f.extractor = self._new_extractor(f.harness, f.path)
             if f.harness == "gptme":
                 f.extractor.cwd = gptme_workspace(f.path.parent)
         return f.extractor
@@ -396,8 +411,10 @@ class Follower:
             if f.path in self._files and now - f.mtime > self.active_window:
                 del self._files[f.path]
                 self._cold[f.path] = (f.offset - len(f.buf), f.inode)
-                if f.extractor is not None and f.extractor.has_open_calls:
-                    self._cold_extractors[f.path] = (f.mtime, f.extractor)
+                if f.extractor is not None:
+                    self._cold_identity[f.path] = (f.extractor.session, f.extractor.cwd)
+                    if f.extractor.has_open_calls:
+                        self._cold_extractors[f.path] = (f.mtime, f.extractor)
         for e in events:
             self._session_harness[e.session] = e.harness
         if self.git is not None:
