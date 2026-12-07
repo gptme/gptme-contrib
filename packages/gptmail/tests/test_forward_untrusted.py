@@ -677,13 +677,99 @@ def test_baseline_dry_run_writes_nothing(tmp_path, env):
     assert not (tmp_path / mod.DEFAULT_LEDGER).exists()
 
 
-def test_baseline_still_sends_quarantine_notices(tmp_path, env):
+def test_baseline_records_quarantined_backlog_without_notices(tmp_path, env):
+    """A quarantined backlog after a fresh clone must not drain as notices."""
     env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
     _backlog(tmp_path, 1)
-    _write(tmp_path, "q.md", "svc@example.org", to="canary+x@example.com")
-    code, _, recorder = _run(tmp_path, baseline=True)
+    for i in range(3):
+        _write(tmp_path, f"q{i}.md", "svc@example.org", to="canary+x@example.com")
+    code, out, recorder = _run(tmp_path, limit=2, baseline=True)
     assert code == 0
-    assert [s[1] for s in recorder.sent] == ["[QUARANTINED] message held for manual inspection"]
+    assert recorder.sent == []
+    assert "Baselined 1 message(s) and 3 quarantined message(s)" in out
+    rows = mod._ledger_rows(tmp_path / mod.DEFAULT_LEDGER)
+    assert [r.get("kind") for r in rows] == [None, "quarantine", "quarantine", "quarantine"]
+    assert {r["status"] for r in rows} == {"baseline"}
+
+    code, _, recorder = _run(tmp_path, limit=2)
+    assert code == 0
+    assert recorder.sent == []
+
+
+def test_baseline_ignores_the_age_cutoff_and_is_idempotent(tmp_path, env):
+    """Old-mtime mail must be baselined, or a later checkout resurfaces it."""
+    import os
+    import time
+
+    old = time.time() - 30 * 86400
+    for i in range(3):
+        path = _write(tmp_path, f"old{i}.md", f"person{i}@example.org")
+        os.utime(path, (old, old))
+    ledger = tmp_path / mod.DEFAULT_LEDGER
+
+    def run(**kwargs):
+        recorder = Recorder()
+        code = mod.forward_untrusted(
+            tmp_path, limit=1, echo=lambda line: None, send=recorder, **kwargs
+        )
+        return code, recorder
+
+    # The real default cutoff applies to normal runs: nothing is pending.
+    code, recorder = run()
+    assert code == 0 and recorder.sent == []
+    code, recorder = run(baseline=True)
+    assert code == 0 and recorder.sent == []
+    assert len(mod._ledger_rows(ledger)) == 3
+    # A second baseline records nothing new.
+    assert run(baseline=True)[0] == 0
+    assert len(mod._ledger_rows(ledger)) == 3
+
+    # A checkout resets every mtime: the baselined mail stays handled.
+    for i in range(3):
+        os.utime(tmp_path / "email" / "inbox" / f"old{i}.md")
+    code, recorder = run()
+    assert code == 0 and recorder.sent == []
+
+
+def test_failed_quarantine_notice_is_recorded_and_capped(tmp_path, env):
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
+    _write(tmp_path, "q.md", "svc@example.org", to="canary+x@example.com")
+    ledger = tmp_path / mod.DEFAULT_LEDGER
+    attempts = []
+
+    def send(workspace, agent_email, to, subject, body):
+        # Raises after delivery, the case that would otherwise resend forever.
+        attempts.append(subject)
+        raise ValueError("timeout after delivery")
+
+    def run():
+        return mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda _: None)
+
+    for _ in range(mod.MAX_DELIVERY_ATTEMPTS):
+        assert run() == 1
+    assert len(attempts) == mod.MAX_DELIVERY_ATTEMPTS
+    # Gives up once (a failed run), without another send, then stays quiet.
+    assert run() == 1
+    assert run() == 0
+    assert len(attempts) == mod.MAX_DELIVERY_ATTEMPTS
+    rows = mod._ledger_rows(ledger)
+    assert rows[-1]["status"] == "quarantine-notice-failed"
+    assert {r.get("kind") for r in rows} == {"quarantine"}
+
+
+def test_failed_quarantine_rows_do_not_disable_the_backlog_guard(tmp_path, env):
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
+    _write(tmp_path, "q.md", "svc@example.org", to="canary+x@example.com")
+
+    def failing(workspace, agent_email, to, subject, body):
+        raise ValueError("down")
+
+    mod.forward_untrusted(tmp_path, max_age_days=None, send=failing, echo=lambda _: None)
+    _backlog(tmp_path, 3)
+    code, out, recorder = _run(tmp_path, limit=2)
+    assert code == 2
+    assert "--baseline" in out
+    assert not any(s[1].startswith("[UNTRUSTED FWD]") for s in recorder.sent)
 
 
 def test_backlog_refusal_still_sends_quarantine_notices(tmp_path, env):
