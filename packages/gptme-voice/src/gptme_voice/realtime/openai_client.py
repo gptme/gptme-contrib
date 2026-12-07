@@ -8,6 +8,7 @@ voice conversations.
 import asyncio
 import base64
 import contextlib
+import contextvars
 import json
 import logging
 import uuid
@@ -53,6 +54,17 @@ _DRAIN_CANCEL_GRACE_SECONDS = 0.5
 # cancellation cleanup is slow (or that swallows the cancel) must not hold the
 # socket open and stall call teardown; it is left to finish on its own.
 _TOOL_CANCEL_GRACE_SECONDS = 0.5
+# The provider socket a tool task was started on. A tool left running past
+# disconnect() must not send its output onto a later connection's socket.
+_TOOL_TASK_SOCKET: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "_TOOL_TASK_SOCKET"
+)
+
+
+class _StaleToolOutput(RuntimeError):
+    """A tool from an earlier connection tried to send on the current one."""
+
+
 # response.create metadata key that identifies a typed message's own reply.
 _TYPED_RESPONSE_KEY = "typed_message"
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
@@ -1379,6 +1391,9 @@ class OpenAIRealtimeClient:
         """Send an event to the WebSocket."""
         if not self._ws:
             raise RuntimeError("Not connected to OpenAI Realtime API")
+        bound = _TOOL_TASK_SOCKET.get(None)
+        if bound is not None and bound is not self._ws:
+            raise _StaleToolOutput(event_type)
 
         event = {"type": event_type, **data}
         if event_type == "response.create":
@@ -1403,7 +1418,7 @@ class OpenAIRealtimeClient:
                     # Run the tool off the receive loop: awaiting it inline
                     # would leave later provider events unread while it runs,
                     # including the response.done carrying billable usage.
-                    task = asyncio.create_task(self._handle_tool_event(event))
+                    task = asyncio.create_task(self._handle_tool_event(event, self._ws))
                     self._tool_tasks.add(task)
                     task.add_done_callback(self._tool_tasks.discard)
                     continue
@@ -1413,14 +1428,18 @@ class OpenAIRealtimeClient:
         except asyncio.CancelledError:
             raise
 
-    async def _handle_tool_event(self, event: dict) -> None:
+    async def _handle_tool_event(self, event: dict, ws: Any) -> None:
         """Handle a function-call event in its own task; a failing tool is logged."""
+        # Runs in the task's own context copy, so it binds only this task.
+        _TOOL_TASK_SOCKET.set(ws)
         try:
             await self._handle_event(event)
         except asyncio.CancelledError:
             raise
         except websockets.ConnectionClosed:
             pass
+        except _StaleToolOutput as exc:
+            logger.info("Dropped %s from a tool of a closed connection", exc)
         except Exception:
             logger.exception("Function call handling failed")
 
