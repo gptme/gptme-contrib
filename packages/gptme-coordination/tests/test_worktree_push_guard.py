@@ -1216,3 +1216,81 @@ def test_denied_multi_branch_push_releases_earlier_branch_claims(
     assert (
         a is None or a.status != "claimed"
     ), f"refused push left claim on branch a held by {a.claimer}"
+
+
+def _push_a_then_denied_b(tmp_path: Path, db_path: Path) -> int:
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    return run_push_guard(
+        [
+            "refs/heads/a 1111111 refs/heads/a 2222222",
+            "refs/heads/b 3333333 refs/heads/b 4444444",
+        ],
+        deny=True,
+        worktree_root=tmp_path / "wt",
+        brain_root=tmp_path / "brain",
+        remote_url="git@github.com:org/repo.git",
+        upstream_url="",
+        session_id="sess-1",
+        agent_id="agent-b",
+        db_path=db_path,
+    )
+
+
+@pytest.mark.parametrize("prior", ["expired", "completed"])
+def test_denied_push_releases_lapsed_own_claim_reacquired(
+    tmp_path: Path, prior: str
+) -> None:
+    """gptme/gptme-contrib#2871: re-taking this agent's own *lapsed* grant is a
+    fresh claim (new epoch), not a renew — a refused push must release it."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    with CoordinationDB(db_path) as db:
+        w = WorkClaimManager(db)
+        assert w.claim("agent-b", "pr-branch:org/repo#a", ttl_minutes=60)
+        if prior == "expired":
+            db.conn.execute(
+                "UPDATE work SET expires_at = datetime('now', '-5 minutes') "
+                "WHERE task_id = 'pr-branch:org/repo#a'"
+            )
+        else:
+            assert w.complete("agent-b", "pr-branch:org/repo#a", result="merged")
+        before = w.get("pr-branch:org/repo#a")
+        assert before is not None
+        assert w.claim("holder-agent", "pr-branch:org/repo#b", ttl_minutes=60)
+
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        a = WorkClaimManager(db).get("pr-branch:org/repo#a")
+    assert a is not None
+    assert not (a.status == "claimed" and a.epoch > before.epoch), (
+        f"refused push left a new grant on branch a: status={a.status} "
+        f"claimer={a.claimer} epoch {before.epoch}->{a.epoch}"
+    )
+
+
+def test_denied_push_keeps_live_own_claim_it_renewed(tmp_path: Path) -> None:
+    """A live own grant that the push only renewed predates the push and must
+    survive the deny (only grants taken by this push are released)."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    with CoordinationDB(db_path) as db:
+        w = WorkClaimManager(db)
+        assert w.claim("agent-b", "pr-branch:org/repo#a", ttl_minutes=60)
+        before = w.get("pr-branch:org/repo#a")
+        assert before is not None
+        assert w.claim("holder-agent", "pr-branch:org/repo#b", ttl_minutes=60)
+
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        a = WorkClaimManager(db).get("pr-branch:org/repo#a")
+    assert a is not None
+    assert a.status == "claimed"
+    assert a.claimer == "agent-b"
+    assert a.epoch == before.epoch
