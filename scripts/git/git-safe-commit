@@ -24,11 +24,11 @@
 # See: https://github.com/ErikBjare/bob/issues/465
 
 # Associative arrays and namerefs below need bash >= 4. macOS ships bash 3.2 as
-# /bin/bash, so re-exec under a newer bash (Homebrew) when one is installed.
+# /bin/bash, so re-exec under a newer bash (Homebrew, MacPorts, PATH) if found.
 # Each candidate is version-checked before the exec, so this cannot loop and
 # needs no marker variable in the environment.
 if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
-    for _gsc_bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    for _gsc_bash in /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash "$(command -v bash 2>/dev/null)"; do
         if [ -x "$_gsc_bash" ] && "$_gsc_bash" -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; then
             exec "$_gsc_bash" "$0" "$@"
         fi

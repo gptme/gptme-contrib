@@ -1,6 +1,7 @@
 """git-safe-commit on old bash: macOS /bin/bash is 3.2, the script needs bash >= 4."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -46,13 +47,14 @@ def _bash_major(path: str) -> int:
 
 
 @pytest.mark.skipif(
-    not Path("/bin/bash").exists()
+    shutil.which("flock") is None
+    or not Path("/bin/bash").exists()
     or _bash_major("/bin/bash") >= 4
     or not any(
         Path(p).exists() and _bash_major(p) >= 4
         for p in ("/opt/homebrew/bin/bash", "/usr/local/bin/bash")
     ),
-    reason="needs an old /bin/bash (macOS) plus a Homebrew bash >= 4",
+    reason="needs an old /bin/bash (macOS), a Homebrew bash >= 4, and flock",
 )
 def test_safe_commit_reexecs_from_old_bin_bash(git_repo: Path):
     """Invoked through bash 3.2 (macOS /bin/bash), it re-execs and commits.
