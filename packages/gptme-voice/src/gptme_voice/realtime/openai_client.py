@@ -46,6 +46,9 @@ _MAX_PENDING_AUDIO_CHUNKS = 500
 # turns so a missing ready event cannot pin a /local connection forever.
 # How long a typed message waits for an interrupted reply to end.
 _TYPED_CANCEL_WAIT_SECONDS = 2.0
+# How long teardown waits for response.done after cancelling a reply that
+# outlived the drain cap. The cancelled reply's response.done carries its usage.
+_DRAIN_CANCEL_GRACE_SECONDS = 0.5
 # response.create metadata key that identifies a typed message's own reply.
 _TYPED_RESPONSE_KEY = "typed_message"
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
@@ -1109,6 +1112,7 @@ class OpenAIRealtimeClient:
         while not receive_task.done():
             remaining = deadline - loop.time()
             if remaining <= 0:
+                await self._cancel_unfinished_reply_for_usage()
                 return
 
             event_notice.clear()
@@ -1124,6 +1128,26 @@ class OpenAIRealtimeClient:
                 if not self._response_idle.is_set():
                     continue
                 return
+
+    async def _cancel_unfinished_reply_for_usage(self) -> None:
+        """Cancel a reply that is still running when the drain cap is reached.
+
+        Closing the socket would drop the reply together with its
+        response.done, so its usage would never be reported. A cancel makes
+        the provider stop generating and send response.done with the usage so
+        far. Replies that finish inside the cap are never cancelled.
+        """
+        if not self._responding or self._ws is None:
+            return
+        try:
+            await self._send_event("response.cancel", {})
+            await asyncio.wait_for(
+                self._response_idle.wait(), _DRAIN_CANCEL_GRACE_SECONDS
+            )
+        except (asyncio.TimeoutError, websockets.ConnectionClosed):
+            # No confirmation in time, or the provider already hung up.
+            # Teardown must still finish.
+            pass
 
     async def send_audio(self, pcm_data: bytes) -> None:
         """
