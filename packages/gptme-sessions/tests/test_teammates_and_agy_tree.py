@@ -1162,3 +1162,208 @@ def test_codex_read_session_tree_resolves_nested_rollouts_and_guards_cycles(
     assert summary["subagents_depth_max"] == 2
     assert summary["subagent_children"][0]["member_name"] == "Banach"
     assert summary["subagent_children"][0]["agent_type"] == "explorer"
+
+
+def test_agy_fallback_rejects_non_spawn_output_starting_at_offset_zero() -> None:
+    """GENERIC results starting with 'Showing lines ' or 'Command exited ' are rejected even at offset 0."""
+    from gptme_sessions.agy import extract_agy_child_spawns
+
+    records = [
+        {"type": "USER_INPUT", "content": "spawn worker and read another transcript"},
+        {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {
+                    "name": "invoke_subagent",
+                    "args": {"TypeName": '"self"', "Role": '"Worker"', "Prompt": '"go"'},
+                },
+                {
+                    "name": "read_file",
+                    "args": {"Path": '"/tmp/other/transcript.jsonl"'},
+                },
+            ],
+        },
+        # Only 1 GENERIC for 2 calls (spawn result missing) — triggers fallback loop.
+        # Content starts at offset 0 with "Showing lines " (no leading newline).
+        {
+            "type": "GENERIC",
+            "content": (
+                "Showing lines 1-10 of 10\n"
+                '{"conversationId": "99999999-aaaa-bbbb-cccc-dddddddddddd", '
+                '"logAbsoluteUri": "file:///brain/99999999-aaaa-bbbb-cccc-dddddddddddd/.system_generated/logs/transcript.jsonl"}'
+            ),
+        },
+    ]
+    assert extract_agy_child_spawns(records) == []
+
+
+def test_claude_teammates_rejects_unrelated_member_when_team_name_reused(
+    tmp_path: Path,
+) -> None:
+    """Reusing a team name across sessions must not attach another lead's teammates."""
+    claude_home = tmp_path / "claude"
+    lead_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    tm_a = "aaaaaaaa-5555-6666-7777-888888888888"
+    tm_other = "bbbbbbbb-5555-6666-7777-888888888888"
+    team = "reused-team"
+
+    lead_path = claude_home / "projects" / "-work-a" / f"{lead_a}.jsonl"
+    _write_jsonl(
+        lead_path,
+        [
+            {
+                "type": "user",
+                "timestamp": "2026-12-06T10:00:00Z",
+                "sessionId": lead_a,
+                "message": {"role": "user", "content": "go"},
+            },
+            _cc_assistant(
+                "2026-12-06T10:00:01Z",
+                session_id=lead_a,
+                tool_name="Agent",
+                tool_id="ta1",
+                tool_input={"name": "worker-a"},
+            ),
+            _cc_teammate_spawn_result(
+                "2026-12-06T10:00:02Z",
+                session_id=lead_a,
+                tool_use_id="ta1",
+                team_name=team,
+                member_name="worker-a",
+                tmux_pane_id="%10",
+            ),
+        ],
+    )
+    _write_jsonl(
+        claude_home / "projects" / "-work-a" / f"{tm_a}.jsonl",
+        [
+            {
+                "type": "user",
+                "timestamp": "2026-12-06T10:00:03Z",
+                "sessionId": tm_a,
+                "teamName": team,
+                "agentName": "worker-a",
+                "message": {"role": "user", "content": "hi"},
+            }
+        ],
+    )
+    # Later session reused team="reused-team" with a different member name "worker-b".
+    _write_jsonl(
+        claude_home / "projects" / "-work-b" / f"{tm_other}.jsonl",
+        [
+            {
+                "type": "user",
+                "timestamp": "2026-12-07T10:00:03Z",
+                "sessionId": tm_other,
+                "teamName": team,
+                "agentName": "worker-b",
+                "message": {"role": "user", "content": "unrelated"},
+            }
+        ],
+    )
+
+    found = claude_teammate_metadata(
+        lead_path,
+        teams_dir=claude_home / "teams",
+        projects_dir=claude_home / "projects",
+    )
+    assert [meta["member_name"] for _, meta, _ in found] == ["worker-a"]
+
+
+def test_nested_subteam_parity_between_read_session_tree_and_extract_from_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sub-teams led by a teammate are collected by both read_session_tree and extract_from_path."""
+    claude_home = tmp_path / "claude"
+    monkeypatch.setenv("CLAUDE_HOME", str(claude_home))
+    root_id = "11111111-1111-1111-1111-111111111111"
+    mid_id = "22222222-2222-2222-2222-222222222222"
+    leaf_id = "33333333-3333-3333-3333-333333333333"
+    proj = claude_home / "projects" / "-work-nested"
+
+    root_path = proj / f"{root_id}.jsonl"
+    _write_jsonl(
+        root_path,
+        [
+            {
+                "type": "user",
+                "timestamp": "2026-12-06T10:00:00Z",
+                "sessionId": root_id,
+                "message": {"role": "user", "content": "start"},
+            },
+            _cc_assistant(
+                "2026-12-06T10:00:01Z",
+                session_id=root_id,
+                tool_name="Agent",
+                tool_id="t1",
+                tool_input={"name": "mid-lead"},
+            ),
+            _cc_teammate_spawn_result(
+                "2026-12-06T10:00:02Z",
+                session_id=root_id,
+                tool_use_id="t1",
+                team_name="team-outer",
+                member_name="mid-lead",
+                tmux_pane_id="%1",
+            ),
+        ],
+    )
+    _write_jsonl(
+        proj / f"{mid_id}.jsonl",
+        [
+            {
+                "type": "user",
+                "timestamp": "2026-12-06T10:00:03Z",
+                "sessionId": mid_id,
+                "teamName": "team-outer",
+                "agentName": "mid-lead",
+                "message": {"role": "user", "content": "spawn sub-team"},
+            },
+            _cc_assistant(
+                "2026-12-06T10:00:04Z",
+                session_id=mid_id,
+                tool_name="Agent",
+                tool_id="t2",
+                tool_input={"name": "leaf-worker"},
+            ),
+            _cc_teammate_spawn_result(
+                "2026-12-06T10:00:05Z",
+                session_id=mid_id,
+                tool_use_id="t2",
+                team_name="team-inner",
+                member_name="leaf-worker",
+                tmux_pane_id="%2",
+            ),
+        ],
+    )
+    _write_jsonl(
+        proj / f"{leaf_id}.jsonl",
+        [
+            {
+                "type": "user",
+                "timestamp": "2026-12-06T10:00:06Z",
+                "sessionId": leaf_id,
+                "teamName": "team-inner",
+                "agentName": "leaf-worker",
+                "message": {"role": "user", "content": "done"},
+            },
+            _cc_assistant(
+                "2026-12-06T10:00:07Z",
+                session_id=leaf_id,
+                tool_name="Read",
+                tool_id="r1",
+                tool_input={"file_path": "a.py"},
+                usage={"input_tokens": 25, "output_tokens": 5},
+            ),
+        ],
+    )
+
+    tree = read_session_tree(
+        root_path, teams_dir=claude_home / "teams", projects_dir=claude_home / "projects"
+    )
+    via_tree = summarize_session_tree(tree)
+    via_extract = extract_from_path(root_path)["subagent_summary"]
+    assert via_tree["subagents_total"] == via_extract["subagents_total"] == 2
+    assert via_tree["teammates_total"] == via_extract["teammates_total"] == 2
+    assert via_tree["subagents_depth_max"] == via_extract["subagents_depth_max"] == 2

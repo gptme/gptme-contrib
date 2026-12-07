@@ -4811,7 +4811,9 @@ def extract_from_path(jsonl_path: Path) -> dict:
         from .subagent_summary import ChildSpec
         from .transcript import subagent_record_metadata
 
-        for sub_file, meta, depth in subagent_record_metadata(jsonl_path):
+        for sub_file, meta, depth in subagent_record_metadata(
+            jsonl_path, parent_records=parent_msgs
+        ):
             try:
                 child_msgs = parse_trajectory(sub_file)
             except (OSError, UnicodeDecodeError) as exc:

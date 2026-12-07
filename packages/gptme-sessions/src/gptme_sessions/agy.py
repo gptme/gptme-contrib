@@ -155,7 +155,7 @@ def _parse_agy_spawn_result(content: str) -> list[tuple[str | None, str | None]]
 
 def _looks_like_non_spawn_output(content: str) -> bool:
     """Reject obvious read_file/run_command outputs during fallback result matching."""
-    head = content[:256]
+    head = "\n" + content[:256]
     return any(marker in head for marker in _AGY_NON_SPAWN_OUTPUT_MARKERS)
 
 

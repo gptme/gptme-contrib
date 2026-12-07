@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .agy import agy_subagent_records, agy_subagent_tree_entries
+from .agy import agy_subagent_records, agy_subagent_tree_entries, is_agy_native
 from .discovery import (
     DEFAULT_CC_PROJECTS_DIR,
     DEFAULT_CC_TEAMS_DIR,
@@ -501,8 +501,10 @@ def claude_teammate_metadata(
             team_name, agent_name, child_sid = header
             if child_sid == parent_session_id or candidate.stem == parent_session_id:
                 continue
+            info = merged_members.get((team_name, agent_name))
+            if info is None:
+                continue
             seen_paths.add(resolved)
-            info = merged_members.get((team_name, agent_name), {})
             meta: dict[str, Any] = {
                 "kind": "teammate",
                 "team_name": team_name,
@@ -572,6 +574,7 @@ def subagent_record_files(
 def subagent_record_metadata(
     path: Path,
     *,
+    parent_records: list[dict[str, Any]] | None = None,
     teams_dir: Path | None = None,
     projects_dir: Path | None = None,
     brain_dir: Path | None = None,
@@ -589,25 +592,39 @@ def subagent_record_metadata(
         out.append((file, meta, depth))
         return True
 
+    def _collect_teammates(
+        src_jsonl: Path,
+        depth_offset: int,
+        src_records: list[dict[str, Any]] | None = None,
+    ) -> None:
+        for tm_file, tm_meta, tm_depth in claude_teammate_metadata(
+            src_jsonl,
+            parent_records=src_records,
+            teams_dir=teams_dir,
+            projects_dir=projects_dir,
+        ):
+            eff_depth = tm_depth + depth_offset
+            meta_copy = dict(tm_meta)
+            meta_copy["spawnDepth"] = eff_depth
+            if _add(tm_file, meta_copy, eff_depth):
+                for nested_file, nested_meta, nested_depth in _local_subagent_metadata(
+                    tm_file, depth_offset=eff_depth
+                ):
+                    _add(nested_file, nested_meta, nested_depth)
+                _collect_teammates(tm_file, eff_depth)
+
     for file, meta, depth in _local_subagent_metadata(parent_jsonl):
         _add(file, meta, depth)
     for file, meta, depth in _native_subagents(parent_jsonl):
         _add(file, meta, depth)
-    for tm_file, tm_meta, tm_depth in claude_teammate_metadata(
-        parent_jsonl,
-        teams_dir=teams_dir,
-        projects_dir=projects_dir,
-    ):
-        if _add(tm_file, tm_meta, tm_depth):
-            for nested_file, nested_meta, nested_depth in _local_subagent_metadata(
-                tm_file, depth_offset=tm_depth
-            ):
-                _add(nested_file, nested_meta, nested_depth)
-    for agy_file, agy_meta, agy_depth in agy_subagent_records(
-        parent_jsonl,
-        brain_dir=brain_dir,
-    ):
-        _add(agy_file, agy_meta, agy_depth)
+    _collect_teammates(parent_jsonl, 0, src_records=parent_records)
+    if parent_records is None or is_agy_native(parent_records):
+        for agy_file, agy_meta, agy_depth in agy_subagent_records(
+            parent_jsonl,
+            parent_records=parent_records,
+            brain_dir=brain_dir,
+        ):
+            _add(agy_file, agy_meta, agy_depth)
     return out
 
 
