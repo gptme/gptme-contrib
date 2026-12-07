@@ -167,7 +167,10 @@ def _gh_reason(words: tuple[Word, ...]) -> str | None:
         # These options consume data, which must not be reinterpreted as a
         # text flag (for example --template '--body'). Active expansion has
         # already been rejected across every word above.
-        if arg in {"--template", "--json", "--jq", "-q", "--repo", "-R", "--body-file"}:
+        if arg in {
+            "--template", "--json", "--jq", "-q", "--repo", "-R", "--body-file",
+            "--description",
+        }:  # fmt: skip
             i += 2
             continue
         # Short flags and --comment have subcommand-specific meanings.

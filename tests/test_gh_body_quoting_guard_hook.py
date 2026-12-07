@@ -196,6 +196,8 @@ ALLOWED_GH = [
     "gh pr comment 1 --body 'x `cmd` $5 $(not) ${NOPE}'",
     "gh pr comment 1 --body '$(cmd)'",
     "gh pr comment 1 --body-file notes.md",
+    "gh repo edit --description '--body'",
+    "gh repo edit --description '--title'",
     "gh pr comment 1 --body-file -",
     "gh pr comment 1 --body-file=notes.md",
     "gh pr comment 1 --body \\`x\\`",
