@@ -970,3 +970,99 @@ def test_inbox_watch_json_handles_non_string_yaml_frontmatter_values(
     payload = json.loads(r.output.strip())
     assert payload["from"] == "peer1"
     assert payload["to"] == "2026-01-01"
+
+
+def _inject_registration_during_stale_check(
+    monkeypatch: pytest.MonkeyPatch, messages_dir: Path, name: str
+) -> list[bool]:
+    """Register a fresh live ``name`` from another thread right after a stale check.
+
+    Widens the window between a reader observing a stale record and acting on it.
+    """
+    original = agent_sessions._registration_is_stale
+    fired: list[bool] = []
+
+    def hooked(data: dict[str, object]) -> bool:
+        result = original(data)
+        if result and data.get("session") == name and not fired:
+            fired.append(True)
+            worker = threading.Thread(
+                target=agent_sessions.register_session,
+                args=(messages_dir, name),
+                kwargs={"agent": "w", "pid": os.getpid(), "allowed_senders": ["trusted"]},
+            )
+            worker.start()
+            worker.join(timeout=10)
+            assert not worker.is_alive(), "concurrent register_session deadlocked"
+        return result
+
+    monkeypatch.setattr(agent_sessions, "_registration_is_stale", hooked)
+    return fired
+
+
+def test_list_sessions_prune_keeps_concurrent_fresh_registration(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    fired = _inject_registration_during_stale_check(monkeypatch, messages_dir, "worker")
+
+    agent_sessions.list_sessions(messages_dir, prune_stale=True)
+
+    assert fired
+    reg = agent_sessions.get_session(messages_dir, "worker", prune_stale=False)
+    assert reg is not None
+    assert reg["pid"] == os.getpid()
+    assert reg["allowed_senders"] == ["trusted"]
+
+
+def test_get_session_prune_keeps_concurrent_fresh_registration(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    fired = _inject_registration_during_stale_check(monkeypatch, messages_dir, "worker")
+
+    agent_sessions.get_session(messages_dir, "worker", prune_stale=True)
+
+    assert fired
+    path = agent_sessions.session_file_path(messages_dir, "worker")
+    assert path.is_file()
+    assert json.loads(path.read_text(encoding="utf-8"))["allowed_senders"] == ["trusted"]
+
+
+def test_stale_prune_still_removes_unchanged_record(workspace: Path) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    path = agent_sessions.session_file_path(messages_dir, "worker")
+
+    assert agent_sessions.list_sessions(messages_dir, prune_stale=True) == []
+    assert not path.exists()
+
+
+def test_stale_prune_waits_for_registry_lock(workspace: Path) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    path = agent_sessions.session_file_path(messages_dir, "worker")
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        with agent_sessions._session_registry_lock(messages_dir):
+            locked.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert locked.wait(10)
+    pruner = threading.Thread(target=agent_sessions.list_sessions, args=(messages_dir,))
+    pruner.start()
+    pruner.join(0.3)
+    try:
+        assert pruner.is_alive(), "prune did not wait for the registry lock"
+        assert path.is_file()
+    finally:
+        release.set()
+        holder.join(10)
+        pruner.join(10)
+    assert not path.exists()
