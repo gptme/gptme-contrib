@@ -826,12 +826,18 @@ if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
         read -r _l_ref _l_sha _r_ref _r_sha <<< "$_line"
         if [ -z "${_l_sha:-}" ] || [ "$_l_sha" = "$ZERO" ]; then continue; fi
         # Existing remote tip: only the new commits. New branch (or a tip not
-        # available locally): what no remote-tracking ref contains. Bounded so
-        # a first push of a large history cannot hang; a failed log fails open.
+        # available locally): what the destination's tracking refs do not
+        # contain. Bounded so a first push of a large history cannot hang; a
+        # failed log fails open.
         if [ "${_r_sha:-$ZERO}" != "$ZERO" ] && git cat-file -e "${_r_sha}^{commit}" 2>/dev/null; then
             _t_range=("$_l_sha" --not "$_r_sha")
         else
-            _t_range=("$_l_sha" --not --remotes)
+            # Exclude only the destination's tracking refs: commits that live
+            # on another (possibly private) remote are NOT published here.
+            _t_range=("$_l_sha")
+            if [ -n "$PUSH_REMOTE_NAME" ]; then
+                _t_range+=(--not "--remotes=${PUSH_REMOTE_NAME}")
+            fi
         fi
         _push_text="$(
             git log --max-count=500 --format=%B "${_t_range[@]}" 2>/dev/null || true

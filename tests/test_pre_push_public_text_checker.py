@@ -137,6 +137,28 @@ def test_removed_and_context_lines_are_not_scanned(tmp_path: Path):
         text=True,
     )
     assert result.returncode == 0, result.stderr
+    scanned = (tmp_path / "check.log.in").read_text()
+    assert "new" in scanned and "BADWORD" not in scanned
+
+
+def test_new_branch_scans_commits_only_other_remotes_have(tmp_path: Path):
+    """Commits on a different remote's tracking ref are not published to the
+    destination, so they must still be scanned."""
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    bad = _commit(repo, "x\n", "fix: BADWORD")
+    sha = _commit(repo, "y\n", "fix: fine")
+    _git(repo, "update-ref", "refs/remotes/private/feature", bad)
+    _git(repo, "update-ref", "refs/remotes/origin/main", base)
+    assert _push(tmp_path, repo, sha).returncode == 1
+
+
+def test_new_branch_skips_commits_the_destination_already_has(tmp_path: Path):
+    repo = _repo(tmp_path)
+    bad = _commit(repo, "x\n", "fix: BADWORD")
+    sha = _commit(repo, "y\n", "fix: fine")
+    _git(repo, "update-ref", "refs/remotes/origin/main", bad)
+    assert _push(tmp_path, repo, sha).returncode == 0
 
 
 def test_clean_push_passes(tmp_path: Path):
