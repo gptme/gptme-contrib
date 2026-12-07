@@ -50,6 +50,7 @@ import click
 import yaml
 
 from gptmail.agent_sessions import attach_session_commands
+from gptmail.pull_validation import safe_pull_filename
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
     ConversationTracker,
@@ -1720,16 +1721,7 @@ def pending(
 def _pull_destination(row: dict, *, fallback_mailbox: str) -> Path | None:
     """Return a contained local inbox path for a remote pending row."""
     filename = str(row.get("file") or "")
-    # Pending rows originate on another host. Requiring a basename protects
-    # both the local destination and the separately constructed remote source.
-    # Control characters and over-long names would make path operations raise.
-    if (
-        not filename
-        or Path(filename).name != filename
-        or Path(filename).suffix != ".md"
-        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in filename)
-        or len(os.fsencode(filename)) > 255
-    ):
+    if not safe_pull_filename(filename):
         return None
     row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
     inbox = _mailbox_root(row_mailbox) / "inbox"
@@ -1826,28 +1818,29 @@ def _fetch_from_agent(
                     err=True,
                 )
             continue
-        already_received = any(
-            meta.get("message_id") == filename
-            and str(meta.get("from", "")).lower() == agent_name.lower()
-            for path in dest.parent.glob("*.md")
-            if (meta := meta_of(path))
-        )
-        if dest.exists() or already_received:
-            # Skip-if-exists is load-bearing: local inbox copies carry
-            # read/replied stamps that the sender's outbox never has.
-            # Recopying would silently reset tracking (gptme/gptme-contrib#1476).
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # The row's mailbox field tells us which remote outbox subfolder to look in.
-        row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
-        if row_mailbox == "default":
-            remote_path = f"{workspace}/messages/outbox/{filename}"
-        else:
-            remote_path = f"{workspace}/messages/mailboxes/{row_mailbox}/outbox/{filename}"
-        fd, temp_name = tempfile.mkstemp(prefix=".delivery-", dir=dest.parent)
-        os.close(fd)
-        temp_dest = Path(temp_name)
+        temp_dest = None
         try:
+            already_received = any(
+                meta.get("message_id") == filename
+                and str(meta.get("from", "")).lower() == agent_name.lower()
+                for path in dest.parent.glob("*.md")
+                if (meta := meta_of(path))
+            )
+            if dest.exists() or already_received:
+                # Skip-if-exists is load-bearing: local inbox copies carry
+                # read/replied stamps that the sender's outbox never has.
+                # Recopying would silently reset tracking (gptme/gptme-contrib#1476).
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # The row's mailbox field tells us which remote outbox subfolder to look in.
+            row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
+            if row_mailbox == "default":
+                remote_path = f"{workspace}/messages/outbox/{filename}"
+            else:
+                remote_path = f"{workspace}/messages/mailboxes/{row_mailbox}/outbox/{filename}"
+            fd, temp_name = tempfile.mkstemp(prefix=".delivery-", dir=dest.parent)
+            temp_dest = Path(temp_name)
+            os.close(fd)
             subprocess.run(
                 [
                     "scp",
@@ -1871,11 +1864,16 @@ def _fetch_from_agent(
             except FileExistsError:
                 continue  # A concurrent pull published this message first.
             new_files.append(dest)
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {e}", err=True)
             any_scp_failure = True
         finally:
-            temp_dest.unlink(missing_ok=True)
+            if temp_dest is not None:
+                try:
+                    temp_dest.unlink(missing_ok=True)
+                except OSError as e:
+                    click.echo(f"Warning: failed to clean up {temp_dest}: {e}", err=True)
+                    any_scp_failure = True
     return new_files, any_scp_failure, False
 
 
