@@ -745,7 +745,16 @@ def test_mention_resolves_activity_when_comment_url_is_missing_or_pr(
         assert emitted[0]["detail"] == "mention; last_commenter: ErikBjare"
 
 
-def test_mention_fallback_uses_notification_snapshot_and_prior_watermark():
+@pytest.mark.parametrize(
+    ("updated_at", "expected"),
+    [
+        ("2026-08-26T17:15:00Z", "mention; last_commenter: ErikBjare"),
+        ("2026-08-26T17:17:00Z", "mention"),
+    ],
+)
+def test_mention_fallback_uses_notification_snapshot_and_prior_watermark(
+    updated_at, expected
+):
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
         state_dir = tmp / "state"
@@ -770,15 +779,12 @@ def test_mention_fallback_uses_notification_snapshot_and_prior_watermark():
                     "user": {"login": "ErikBjare"},
                     "body": "@test-author please review",
                     "created_at": "2026-08-26T17:14:00Z",
-                    "updated_at": "2026-08-26T17:17:00Z",
+                    "updated_at": updated_at,
                 }
             ],
         )
         assert result.returncode == 0, result.stderr
-        assert (
-            _emitted_notifications(result.stdout)[0]["detail"]
-            == "mention; last_commenter: ErikBjare"
-        )
+        assert _emitted_notifications(result.stdout)[0]["detail"] == expected
 
 
 def test_mention_fallback_does_not_attribute_old_activity():
@@ -891,6 +897,7 @@ def test_mention_fallback_ignores_later_self_and_bot_activity(tmp_path, later_ac
         comments=[
             {
                 "user": later_actor,
+                "body": "@test-author review",
                 "created_at": "2026-08-26T17:10:00Z",
                 "updated_at": "2026-08-26T17:14:00Z",
             }
@@ -952,6 +959,37 @@ def test_mention_fallback_ignores_unrelated_human_activity(tmp_path, later_body)
         _emitted_notifications(result.stdout)[0]["detail"]
         == "mention; last_commenter: ErikBjare"
     )
+
+
+@pytest.mark.parametrize("activity_kind", ["comments", "inline_comments"])
+@pytest.mark.parametrize("has_snapshot_mention", [False, True])
+def test_mention_fallback_does_not_backdate_post_snapshot_body(
+    tmp_path, activity_kind, has_snapshot_mention
+):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    activity = [_human_comment()] if has_snapshot_mention else []
+    activity.append(
+        {
+            "user": {"login": "another-human", "type": "User"},
+            "body": "@test-author added after the notification snapshot",
+            "created_at": "2026-08-26T17:14:00Z",
+            "updated_at": "2026-08-26T17:17:00Z",
+        }
+    )
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="mention",
+        prior_timestamp="2026-08-26T16:59:00Z",
+        comments=activity if activity_kind == "comments" else [],
+        inline_comments=activity if activity_kind == "inline_comments" else [],
+    )
+    assert result.returncode == 0, result.stderr
+    expected = (
+        "mention; last_commenter: ErikBjare" if has_snapshot_mention else "mention"
+    )
+    assert _emitted_notifications(result.stdout)[0]["detail"] == expected
 
 
 def test_mention_fallback_without_matching_mention_stays_unknown(tmp_path):

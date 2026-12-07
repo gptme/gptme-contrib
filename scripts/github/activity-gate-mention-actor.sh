@@ -19,7 +19,9 @@ notification_latest_commenter_login() {
     activity_json=$(notification_activity_json "$repo" "$number" "$kind" "$until") || return 0
     # Later automation or our own reply must not replace the human asking.
     # Keep the same identity and bot heuristics as actor classification.
-    printf '%s' "$activity_json" | jq -r --arg since "$since" \
+    # Unlike actor identity, the current body cannot prove a historical mention
+    # after a post-snapshot edit. Leave that activity unattributed, not backdated.
+    printf '%s' "$activity_json" | jq -r --arg since "$since" --arg until "$until" \
         --arg bot "${BOT_USERNAME:-$AUTHOR}" --arg author "$AUTHOR" '
         def is_self_login:
             (ascii_downcase == ($bot | ascii_downcase))
@@ -30,6 +32,7 @@ notification_latest_commenter_login() {
             .type == "User"
             or ((.type == "") and (.login | is_bot_login | not));
         map(select(.login != "" and ($since == "" or .time >= $since)
+                   and ($until == "" or .updated <= $until)
                    and .mentions_agent
                    and (.login | is_self_login | not) and is_human_actor))
         | last | .login // ""
