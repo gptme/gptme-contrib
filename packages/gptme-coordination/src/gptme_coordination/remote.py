@@ -310,8 +310,11 @@ def _parse_response(stdout: str) -> dict[str, Any]:
     ``claim-serve`` prints exactly one JSON line, last. A login shell on the
     home account may print lines first (``.bashrc`` echo, "Last login: ...")
     before the forced command runs, so when the whole of stdout is not JSON,
-    fall back to its last non-empty line. The response is still checked
-    against the request's op/key/agent by the caller.
+    fall back to its last non-empty line. A preamble written without a
+    trailing newline (``echo -n``, a terminal-title escape) shares that line
+    with the response, so the response is then the JSON object that ends the
+    line. The response is still checked against the request's op/key/agent
+    by the caller.
     """
     try:
         response = json.loads(stdout)
@@ -319,10 +322,29 @@ def _parse_response(stdout: str) -> dict[str, Any]:
         lines = [line for line in stdout.splitlines() if line.strip()]
         if not lines:
             raise
-        response = json.loads(lines[-1])
+        response = _trailing_object(lines[-1])
     if not isinstance(response, dict):
         raise ValueError("response is not an object")
     return response
+
+
+def _trailing_object(line: str) -> Any:
+    """Decode ``line``, or the JSON object that runs to the end of it."""
+    try:
+        return json.loads(line)
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    start = line.find("{")
+    while start != -1:
+        try:
+            obj, end = decoder.raw_decode(line, start)
+        except ValueError:
+            obj, end = None, -1
+        if end != -1 and not line[end:].strip():
+            return obj
+        start = line.find("{", start + 1)
+    raise ValueError("no JSON object ends the last line")
 
 
 def _unreachable(
