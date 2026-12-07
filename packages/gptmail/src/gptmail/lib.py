@@ -2570,6 +2570,31 @@ class AgentEmail:
                             values = _receiver_auth_results(
                                 [_single_line_header(v) for v in email_msg.get_all(key, [])]
                             )
+                        elif key == "From":
+                            # Sender admission must see the original mailbox syntax,
+                            # not headerregistry's decoded/repaired display form.
+                            # Validate before unfolding: malformed folding can be
+                            # repaired into another mailbox by a lenient parser.
+                            raw_from = [
+                                _single_line_header(value)
+                                for name, value in email_msg.raw_items()
+                                if name.lower() == "from"
+                            ]
+                            parsed_from = email_msg["From"]
+                            if len(raw_from) != 1 or getattr(parsed_from, "defects", False):
+                                # Retain original evidence, but no admissible sender.
+                                # Never join duplicate fields: quotes can balance
+                                # across them and synthesize a single mailbox.
+                                headers.extend(
+                                    "X-Original-From: "
+                                    + value.encode("utf-8", errors="backslashreplace").decode(
+                                        "utf-8"
+                                    )
+                                    for value in raw_from
+                                )
+                                values = [""]
+                            else:
+                                values = raw_from
                         else:
                             values = [_single_line_header(email_msg[key])]
                         headers.extend(f"{key}: {value}" for value in values)
