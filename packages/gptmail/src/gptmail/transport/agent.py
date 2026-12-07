@@ -309,6 +309,9 @@ class AgentTransport:
         frontmatter = yaml.dump(
             meta, default_flow_style=False, allow_unicode=True, sort_keys=False
         ).rstrip()
+        # Emit the same LF-only body that readers and receive-only endpoints
+        # produce through universal-newline handling.
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
         return f"---\n{frontmatter}\n---\n\n{body}\n"
 
     def _meta_of(self, path: Path) -> dict | None:
