@@ -2059,6 +2059,17 @@ def _execute_plan(
                 ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
                 stop_file = Path(ack_dir) / "stop"
                 executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+
+                def stop_waiter():
+                    try:
+                        (Path(ack_dir) / "stop").touch()
+                    except OSError as exc:
+                        _log(
+                            f"WARN: could not signal assigned-issue ack shutdown: {exc}"
+                        )
+
+                # Also signal on interruption during submit, before shutdown joins.
+                stack.callback(stop_waiter)
                 # Keep hooks.run_cmd as the side-effect seam (including test fakes).
                 ack_future = executor.submit(
                     _run_assigned_issue_ack,

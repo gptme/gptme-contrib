@@ -429,3 +429,41 @@ def test_ack_setup_failure_does_not_prevent_runner(tmp_path, monkeypatch):
     assert outcome.exit_code == 0
     assert len(fake.find("/fake/run.sh")) == 1
     assert not fake.find("ack-hook")
+
+
+def test_interruption_during_submit_signals_before_join(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    original_submit = ThreadPoolExecutor.submit
+    observed_stop = threading.Event()
+    fake = FakeRunCmd()
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--await-response" in argv:
+            stop = Path(argv[argv.index("--stop-file") + 1])
+            for _ in range(100):
+                if stop.exists():
+                    observed_stop.set()
+                    break
+                threading.Event().wait(0.01)
+        return fake(argv, **kwargs)
+
+    def interrupted_submit(self, *args, **kwargs):
+        original_submit(self, *args, **kwargs)
+        raise SystemExit(143)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", interrupted_submit)
+    with pytest.raises(SystemExit) as exc:
+        execute_plan(
+            plan,
+            item,
+            make_config(tmp_path),
+            make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
+        )
+    assert exc.value.code == 143
+    assert observed_stop.is_set(), "executor joined without signalling the waiter"
+    calls = fake.find("ack-hook")
+    assert len(calls) == 2
+    assert "--cleanup" in calls[1]["argv"]
