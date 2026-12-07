@@ -154,3 +154,31 @@ def test_fresh_blocking_finding_overrides_carried_demotion() -> None:
     }
     final = {"sha": "a" * 12, "findings": [{"fp": fp, "severity": "P2"}]}
     assert carried_non_blocking_findings(previous, final, "a" * 40) == []
+
+
+def test_reopened_retired_p2_overrides_demotion_at_gate() -> None:
+    row = _row(severity="P2", non_blocking=True, retired_unchanged=True)
+    assert blocking_shortfall([row], block_p2=True)[0]["reason"] == (
+        "P2 finding is not resolved"
+    )
+    row["isResolved"] = True
+    assert blocking_shortfall([row], block_p2=True) == []
+    # Other consumers retain the existing P0/P1-only contract.
+    row["isResolved"] = False
+    assert blocking_shortfall([row]) == []
+
+
+def test_gate_demotion_selection_shares_writer_override_contract() -> None:
+    from gptme_review.policy import non_blocking_finding_fps
+
+    fp = "abcdef123456"
+    marker = {
+        "findings": [{"fp": fp, "severity": "P2"}],
+        "non_blocking_findings": [
+            {"fp": fp, "severity": "P2", "non_blocking": True},
+        ],
+    }
+    assert non_blocking_finding_fps(marker, review_current=True) == set()
+    marker["findings"] = []
+    assert non_blocking_finding_fps(marker, review_current=True) == {fp}
+    assert non_blocking_finding_fps(marker, review_current=False) == set()

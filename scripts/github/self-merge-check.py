@@ -167,10 +167,14 @@ if TYPE_CHECKING:
     # heavy gptme_review/__init__. mypy resolves annotations from the package.
     from gptme_review import merge_policy  # noqa: F401
     from gptme_review.check_runs import latest_checks  # noqa: F401
-    from gptme_review.policy import blocking_shortfall  # noqa: F401
+    from gptme_review.policy import (  # noqa: F401
+        blocking_shortfall,
+        non_blocking_finding_fps,
+    )
     from gptme_review.release_notes_exemption import verbatim_release_notes
 else:
     blocking_shortfall = _load_review_module("policy").blocking_shortfall
+    non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
     verbatim_release_notes = _load_review_module(
@@ -1342,6 +1346,7 @@ def _ai_review_disposition_shortfall(
     score: int | None = None,
     expected_author: str | None = None,
     head_sha: str = "",
+    marker_current: bool = False,
 ) -> str | None:
     """Why the AI-review path should not satisfy the gate, or None if it may.
 
@@ -1424,28 +1429,8 @@ def _ai_review_disposition_shortfall(
     # NOT `... or []`: that reads a present-but-empty list as an absent key and
     # silently drops to the weaker score-only guard. Presence is the signal.
     current_findings = (marker or {}).get("findings")
-    marker_advisories = (marker or {}).get("advisories")
-    prior_demotions = (marker or {}).get("non_blocking_findings")
-    # The reviewer's own demotions (round cap, round-2+ test-file findings). A
-    # thread posted in an earlier round can outlive its demotion; it must not
-    # demand a disposition the current marker says is not needed. Same
-    # current-head provenance rule as `advisory_fps`.
-    non_blocking_fps = (
-        {
-            str(item["fp"])
-            for item in [
-                *(current_findings if isinstance(current_findings, list) else []),
-                *(marker_advisories if isinstance(marker_advisories, list) else []),
-                *(prior_demotions if isinstance(prior_demotions, list) else []),
-            ]
-            if isinstance(item, dict)
-            and item.get("non_blocking")
-            and isinstance(item.get("fp"), str)
-            and item.get("severity") == "P2"
-        }
-        if head_sha
-        and _sha_matches_head(str((marker or {}).get("sha") or ""), head_sha)
-        else set()
+    non_blocking_fps = non_blocking_finding_fps(
+        marker or {}, review_current=marker_current
     )
     _, threads = review_data
     disposed: dict[str, int] = {sev: 0 for sev in AI_REVIEW_BLOCKING_SEVERITIES}
@@ -2065,6 +2050,7 @@ def fetch_ai_review_status(
             score=raw_score if type(raw_score) is int else None,
             expected_author=expected_author,
             head_sha=head_sha,
+            marker_current=marker_current,
         )
         if disposition:
             return {
@@ -2143,6 +2129,7 @@ def fetch_ai_review_status(
         score=score,
         expected_author=expected_author,
         head_sha=head_sha,
+        marker_current=marker_current,
     )
     if disposition:
         return {

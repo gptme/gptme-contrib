@@ -34,8 +34,8 @@ def blocking_shortfall(
     ``block_p2=True`` is the self-merge gate's rule (operator decision
     2026-12-07, the P2 half of ``clean-is-no-literal-5of5``): an undisposed
     finding of any severity blocks. Rows the reviewer marked ``non_blocking``
-    (round cap, round-2+ test-file demotion) stay exempt because they have no
-    thread to dispose. The reviewer's own verdict and the sweep keep the
+    (round cap, round-2+ test-file demotion) stay exempt, unless a retired
+    thread was reopened to restore its hold. The reviewer's own verdict and the sweep keep the
     P0/P1-only rule until they are aligned separately.
     """
     shortfalls: list[Shortfall] = []
@@ -47,7 +47,13 @@ def blocking_shortfall(
             and severity.startswith("P")
             and severity[1:].isdigit()
             and int(severity[1:]) >= 2
-            and (not block_p2 or row.get("non_blocking"))
+            and (
+                not block_p2
+                or (
+                    row.get("non_blocking")
+                    and not (row.get("retired_unchanged") and not row.get("isResolved"))
+                )
+            )
         ):
             continue
         if row.get("disposition") or row.get("superseded"):
@@ -70,6 +76,21 @@ def blocking_shortfall(
             {"fp": str(row.get("fp") or ""), "severity": severity, "reason": reason}
         )
     return shortfalls
+
+
+def non_blocking_finding_fps(
+    marker: Mapping[str, object], *, review_current: bool
+) -> set[str]:
+    """Explicit P2 demotions from a review validated for the head's diff.
+
+    Currency is supplied by the gate's existing exact-head/equivalent-diff
+    predicate, never inferred from an arbitrary older marker. A fresh blocking
+    finding overrides historical demotions, just as it does in the writer.
+    Reopening a retired thread restores its hold in ``blocking_shortfall``.
+    """
+    if not review_current:
+        return set()
+    return {str(entry["fp"]) for entry in carried_non_blocking_findings({}, marker, "")}
 
 
 def carried_non_blocking_findings(

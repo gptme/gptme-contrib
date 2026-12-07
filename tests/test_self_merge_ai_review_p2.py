@@ -248,3 +248,83 @@ def test_stale_marker_demotion_cannot_exempt_unanchored_p2() -> None:
         head_sha=_marker()["sha"],
     )
     assert reason and "1 P2" in reason
+
+
+@pytest.mark.parametrize("with_thread", [False, True])
+@pytest.mark.parametrize("equivalent_diff", [False, True])
+@pytest.mark.parametrize("advisory", [False, True])
+def test_writer_demotion_uses_validated_review_currency(
+    gh_comments: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    with_thread: bool,
+    equivalent_diff: bool,
+    advisory: bool,
+) -> None:
+    """Base-only moves carry demotions, but a genuinely changed diff does not."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="bob-ai-review"))
+    finding = {"file": "src/main.py", "line": 12, "severity": "P2", "body": "bug"}
+    w.apply_round_cap([finding], review_round_count=6)
+    marker = w.build_marker_state(
+        head_sha=_marker()["sha"],
+        score=core.confidence_score([finding]),
+        engine="test",
+        findings=[] if advisory else [finding],
+        advisories=[finding] if advisory else [],
+        consensus=_marker()["consensus"],
+    )
+    if advisory:
+        marker["score"] = 5
+    fp = core.finding_fingerprint(finding)
+    threads = (
+        [_finding_thread("P2", resolved=False, total=1, fp=fp)] if with_thread else []
+    )
+    gh_comments([_comment(marker)])
+    # Exercise the real currency predicate; only GitHub's diff lookup is stubbed.
+    monkeypatch.setattr(
+        smc,
+        "_pr_diff_patch_id",
+        lambda repo, base, sha: "same"
+        if equivalent_diff or sha == marker["sha"]
+        else "changed",
+    )
+    status = smc.fetch_ai_review_status(
+        "gptme/gptme-contrib",
+        2931,
+        head_sha="b" * 40,
+        base_ref="master",
+        expected_author="TimeToBuildBob",
+        review_data=([], threads),
+    )
+    assert status["accepted"] is equivalent_diff, status["detail"]
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_writer_advisory_reopen_restores_hold_immediately(
+    gh_comments: Any, reopened: bool
+) -> None:
+    """Retirement plus an unresolved thread is a reopen, not an exemption."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="bob-ai-review"))
+    finding = {
+        "file": "tests/test_main.py",
+        "line": 12,
+        "severity": "P2",
+        "body": "bug",
+        "non_blocking": True,
+    }
+    fp = core.finding_fingerprint(finding)
+    marker = w.build_marker_state(
+        head_sha=_marker()["sha"],
+        score=5,
+        engine="test",
+        findings=[],
+        advisories=[finding],
+        consensus=_marker()["consensus"],
+    )
+    marker["auto_resolved"] = [fp]
+    thread = _retired_p1_thread(fp, isOutdated=False, isResolved=not reopened)
+    node = thread["comments"]["nodes"][0]
+    node["body"] = node["body"].replace("**P1**", "**P2**")
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is not reopened, status["detail"]
+    if reopened:
+        assert "P2 finding is not resolved" in status["detail"]
