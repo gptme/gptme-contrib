@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 
 from gptmail import agent_cli, agent_sessions
 from gptmail.agent_cli import agent
@@ -1023,3 +1023,158 @@ def test_inbox_watch_json_handles_non_string_yaml_frontmatter_values(
     payload = json.loads(r.output.strip())
     assert payload["from"] == "peer1"
     assert payload["to"] == "2026-01-01"
+
+
+def _inject_registration_during_stale_check(
+    monkeypatch: pytest.MonkeyPatch, messages_dir: Path, name: str
+) -> list[bool]:
+    """Register a fresh live ``name`` from another thread right after a stale check.
+
+    Widens the window between a reader observing a stale record and acting on it.
+    """
+    original = agent_sessions._registration_is_stale
+    fired: list[bool] = []
+
+    def hooked(data: dict[str, object]) -> bool:
+        result = original(data)
+        if result and data.get("session") == name and not fired:
+            fired.append(True)
+            worker = threading.Thread(
+                target=agent_sessions.register_session,
+                args=(messages_dir, name),
+                kwargs={"agent": "w", "pid": os.getpid(), "allowed_senders": ["trusted"]},
+            )
+            worker.start()
+            worker.join(timeout=10)
+            assert not worker.is_alive(), "concurrent register_session deadlocked"
+        return result
+
+    monkeypatch.setattr(agent_sessions, "_registration_is_stale", hooked)
+    return fired
+
+
+def test_list_sessions_prune_keeps_concurrent_fresh_registration(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    fired = _inject_registration_during_stale_check(monkeypatch, messages_dir, "worker")
+
+    agent_sessions.list_sessions(messages_dir, prune_stale=True)
+
+    assert fired
+    reg = agent_sessions.get_session(messages_dir, "worker", prune_stale=False)
+    assert reg is not None
+    assert reg["pid"] == os.getpid()
+    assert reg["allowed_senders"] == ["trusted"]
+
+
+def test_get_session_prune_keeps_concurrent_fresh_registration(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    fired = _inject_registration_during_stale_check(monkeypatch, messages_dir, "worker")
+
+    agent_sessions.get_session(messages_dir, "worker", prune_stale=True)
+
+    assert fired
+    path = agent_sessions.session_file_path(messages_dir, "worker")
+    assert path.is_file()
+    assert json.loads(path.read_text(encoding="utf-8"))["allowed_senders"] == ["trusted"]
+
+
+def test_stale_prune_still_removes_unchanged_record(workspace: Path) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    path = agent_sessions.session_file_path(messages_dir, "worker")
+
+    assert agent_sessions.list_sessions(messages_dir, prune_stale=True) == []
+    assert not path.exists()
+
+
+def test_stale_prune_waits_for_registry_lock(workspace: Path) -> None:
+    messages_dir = workspace / "messages"
+    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
+    path = agent_sessions.session_file_path(messages_dir, "worker")
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        with agent_sessions._session_registry_lock(messages_dir):
+            locked.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert locked.wait(10)
+    pruner = threading.Thread(target=agent_sessions.list_sessions, args=(messages_dir,))
+    pruner.start()
+    pruner.join(0.3)
+    try:
+        assert pruner.is_alive(), "prune did not wait for the registry lock"
+        assert path.is_file()
+    finally:
+        release.set()
+        holder.join(10)
+        pruner.join(10)
+    assert not path.exists()
+
+
+def _register_cli(*args: str) -> Result:
+    return CliRunner().invoke(agent, ["session", "register", "steering", *args])
+
+
+def test_same_pid_reregister_keeps_allowlist_when_omitted(workspace: Path) -> None:
+    pid = str(os.getpid())
+    r1 = _register_cli("--pid", pid, "--allowed-senders", "erik")
+    assert r1.exit_code == 0, r1.output
+
+    r2 = _register_cli("--pid", pid, "--harness", "other", "--json")
+    assert r2.exit_code == 0, r2.output
+
+    reg = agent_sessions.get_session(workspace / "messages", "steering")
+    assert reg is not None
+    assert reg["allowed_senders"] == ["erik"]
+
+    session_inbox = workspace / "messages" / "mailboxes" / "session-steering" / "inbox"
+    _write_msg(
+        session_inbox,
+        "20261207-000000-000001-mallory-x.md",
+        sender="mallory",
+        mailbox="session-steering",
+    )
+    r = CliRunner().invoke(
+        agent,
+        ["inbox-watch", "--session", "steering", "--once", "--timeout", "1s", "--interval", "0.1"],
+    )
+    assert r.exit_code == 124, r.output
+    assert "mallory" not in r.output
+
+
+def test_same_pid_reregister_cannot_widen_allowlist_without_force(workspace: Path) -> None:
+    pid = str(os.getpid())
+    assert _register_cli("--pid", pid, "--allowed-senders", "erik").exit_code == 0
+
+    widened = _register_cli("--pid", pid, "--allowed-senders", "erik,mallory")
+    assert widened.exit_code == 1
+    assert "--force" in widened.output
+    reg = agent_sessions.get_session(workspace / "messages", "steering")
+    assert reg is not None and reg["allowed_senders"] == ["erik"]
+
+    # Narrowing or repeating is allowed; --force may replace the policy outright.
+    assert _register_cli("--pid", pid, "--allowed-senders", "ERIK").exit_code == 0
+    forced = _register_cli("--pid", pid, "--force", "--json")
+    assert forced.exit_code == 0, forced.output
+    assert json.loads(forced.output)["allowed_senders"] is None
+
+
+def test_same_pid_reregister_refuses_malformed_stored_allowlist(workspace: Path) -> None:
+    pid = os.getpid()
+    path = agent_sessions.session_file_path(workspace / "messages", "steering")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"session": "steering", "pid": pid, "allowed_senders": []}))
+
+    r = _register_cli("--pid", str(pid))
+    assert r.exit_code == 1
+    assert json.loads(path.read_text())["allowed_senders"] == []

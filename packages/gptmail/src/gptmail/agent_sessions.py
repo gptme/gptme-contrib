@@ -26,6 +26,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -227,21 +228,74 @@ def _can_unlink_stale(data: dict[str, Any]) -> bool:
     return data.get("allowed_senders") is None
 
 
+def _same_owner_allowed_senders(
+    existing: dict[str, Any], incoming: list[str] | None, name: str, path: Path
+) -> list[str] | None:
+    """Return the allowlist for a non-forced same-PID re-registration.
+
+    A same-PID re-register may keep or narrow a stored ``allowed_senders``
+    policy but never drop or widen it; that takes ``force=True``.
+    """
+    try:
+        current = _extract_registration_allowed_senders(existing, path)
+    except ValueError:
+        raise FileExistsError(
+            f"Session '{name}' has a malformed allowed_senders policy. Use --force to replace it."
+        ) from None
+    if current is None:
+        return incoming
+    if incoming is None:
+        return list(existing["allowed_senders"])
+    if not {sender.strip().lower() for sender in incoming} <= current:
+        raise FileExistsError(
+            f"Re-registering session '{name}' would widen its allowed_senders. "
+            "Use --force to replace it."
+        )
+    return incoming
+
+
+_registry_lock_state = threading.local()
+
+
 @contextmanager
 def _session_registry_lock(messages_dir: Path) -> Iterator[None]:
-    """Serialize read-check-write registration updates on this host."""
+    """Serialize read-check-write registration updates on this host.
+
+    Re-entrant within a thread: ``register_session`` prunes through
+    ``get_session`` while already holding the lock.
+    """
     root = sessions_dir(messages_dir)
     root.mkdir(parents=True, exist_ok=True)
     lock_path = root / ".register.lock"
+    held: set[str] = getattr(_registry_lock_state, "held", set())
+    _registry_lock_state.held = held
+    key = os.path.realpath(lock_path)
+    if key in held:
+        yield
+        return
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        held.add(key)
         try:
             yield
         finally:
+            held.discard(key)
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _prune_stale_registration(messages_dir: Path, path: Path) -> None:
+    """Unlink ``path`` only if, under the registry lock, it is still prunable.
+
+    Callers observe staleness without the lock; a concurrent
+    ``register_session`` may have replaced the record since, so re-read it.
+    """
+    with _session_registry_lock(messages_dir):
+        current = _read_session_file(path)
+        if current is not None and _registration_is_stale(current) and _can_unlink_stale(current):
+            path.unlink(missing_ok=True)
 
 
 def get_session(
@@ -266,7 +320,7 @@ def get_session(
         return None
     if _registration_is_stale(data):
         if prune_stale and not include_stale and _can_unlink_stale(data):
-            path.unlink(missing_ok=True)
+            _prune_stale_registration(messages_dir, path)
         if not include_stale:
             return None
     return data
@@ -298,7 +352,7 @@ def list_sessions(
             continue
         if _registration_is_stale(data):
             if prune_stale and _can_unlink_stale(data):
-                path.unlink(missing_ok=True)
+                _prune_stale_registration(messages_dir, path)
             continue
         live.append(data)
     live.sort(key=lambda item: str(item.get("session") or ""))
@@ -362,6 +416,10 @@ def register_session(
                 )
 
         path = session_file_path(messages_dir, normalized)
+        if existing is not None and not force:
+            record["allowed_senders"] = _same_owner_allowed_senders(
+                existing, allowed_senders, normalized, path
+            )
         write_private_text(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 
