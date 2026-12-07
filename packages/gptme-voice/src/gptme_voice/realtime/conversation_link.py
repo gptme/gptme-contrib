@@ -400,8 +400,15 @@ _LOOKUP_SUFFIX = (
 )
 
 
-# Reasoning blocks some models emit inline; never read aloud.
-_THINK_RE = re.compile(r"<think(?:ing)?>.*?(?:</think(?:ing)?>|$)", re.DOTALL)
+# Reasoning blocks some models emit inline; never read aloud. A closed block
+# is stripped wherever it is; an unclosed one counts as reasoning running to
+# the end only when it opens the message (a cut-off reasoning turn). An answer
+# that merely mentions the tag mid-text keeps everything after it.
+_THINK_RE = re.compile(
+    r"<think(?:ing)?>.*?</think(?:ing)?>"
+    r"|\A\s*<think(?:ing)?>(?!.*</think(?:ing)?>).*",
+    re.DOTALL,
+)
 
 
 class _LookupFailed(Exception):
