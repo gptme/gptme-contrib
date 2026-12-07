@@ -36,9 +36,10 @@ guards cover that:
 - ``baseline=True`` (``--baseline``) records every currently pending message as
   ``status=baseline`` without sending. Run it once before enabling a timer on a
   freshly cloned inbox.
-- With an empty ledger, a run that would forward more than ``limit`` messages
-  refuses to send and points at ``--baseline``: that count is a backlog, not
-  new mail.
+- With no ordinary-forward history in the ledger, a run that would forward
+  more than ``limit`` messages forwards none of them, exits 2 and points at
+  ``--baseline``: that count is a backlog, not new mail. Quarantine notices
+  are still sent; their ledger rows do not count as forward history.
 
 Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 
@@ -498,7 +499,9 @@ def _forward_untrusted(
     cutoff = (
         None if max_age_days is None else datetime.now(timezone.utc) - timedelta(days=max_age_days)
     )
-    ledger_was_empty = not _ledger_rows(ledger)
+    # Quarantine notices are recipient controls that also run during a refused
+    # backlog, so their rows say nothing about ordinary-forward history.
+    ledger_was_empty = not any(r.get("status") != "quarantined" for r in _ledger_rows(ledger))
     already_forwarded = load_forwarded_ids(ledger)
     failure_counts = load_failure_counts(ledger)
 
@@ -584,14 +587,17 @@ def _forward_untrusted(
         candidates = []
         if not quarantined:
             return 0
-    elif ledger_was_empty and len(candidates) > limit and not dry_run:
+    backlog_refused = False
+    if not baseline and ledger_was_empty and len(candidates) > limit and not dry_run:
         echo(
-            f"Ledger is empty and {len(candidates)} messages are pending (limit {limit}): "
+            f"No forward history and {len(candidates)} messages are pending (limit {limit}): "
             "that is a backlog, not new mail (a fresh clone resets every mtime). "
-            "Nothing sent. Run with --baseline to record them without sending, "
+            "No message forwarded. Run with --baseline to record them without sending, "
             "or raise --limit to forward them all."
         )
-        return 2
+        # Hold ordinary forwards only; quarantine notices still go out below.
+        candidates = []
+        backlog_refused = True
 
     def message_ref(message_id: str) -> str:
         return hashlib.sha256(message_id.encode()).hexdigest()[:16]
@@ -762,4 +768,6 @@ def _forward_untrusted(
             f"sent {quarantine_notices} quarantine notice(s), "
             f"{failure_notices} failure notice(s), {failures} failed delivery(s)."
         )
+    if backlog_refused:
+        return 2
     return 1 if failures else 0
