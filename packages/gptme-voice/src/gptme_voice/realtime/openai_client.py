@@ -1110,6 +1110,11 @@ class OpenAIRealtimeClient:
                     timeout=min(idle_timeout_seconds, remaining),
                 )
             except asyncio.TimeoutError:
+                # A reply still being generated has not sent response.done,
+                # which carries its billable usage. Keep waiting for it, still
+                # bounded by the hard deadline.
+                if not self._response_idle.is_set():
+                    continue
                 return
 
     async def send_audio(self, pcm_data: bytes) -> None:
