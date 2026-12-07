@@ -35,12 +35,11 @@ def fetch_agent_activity(day: date, *, hostname: str, workspace: str) -> AWActiv
         events = client.get_events(bucket, start=start, end=end, limit=-1)
         period = Event(timestamp=start, duration=end - start, data={})
         clipped = []
+        missing_workspace = False
         for event in events:
             if event.data.get("workspace") != workspace:
                 if not event.data.get("workspace") and event.duration.total_seconds() > 0:
-                    activity.warnings.append(
-                        "Session workspace missing; scope coverage is incomplete"
-                    )
+                    missing_workspace = True
                 continue
             seconds = event.duration.total_seconds()
             if not math.isfinite(seconds) or seconds < 0:
@@ -60,6 +59,8 @@ def fetch_agent_activity(day: date, *, hostname: str, workspace: str) -> AWActiv
                         data={"category": category},
                     )
                 )
+        if missing_workspace:
+            activity.warnings.append("Session workspace missing; scope coverage is incomplete")
         totals = merge_events_by_keys(clipped, ["category"])
         activity.categories = [
             CategoryUsage([event.data["category"]], event.duration.total_seconds())

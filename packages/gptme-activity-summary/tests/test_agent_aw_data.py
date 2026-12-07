@@ -84,3 +84,14 @@ def test_unreachable_and_missing_workspace_are_not_clean_observations(monkeypatc
     client.get_events.return_value = [event(), event(workspace=None)]
     activity = agent_aw_data.fetch_agent_activity(DAY, hostname="synthetic", workspace="fixture")
     assert activity.warnings
+
+
+def test_many_unscoped_sessions_produce_one_coverage_warning(monkeypatch):
+    client = Mock()
+    client.get_buckets.return_value = BUCKETS
+    client.get_events.return_value = [event(), *[event(workspace=None) for _ in range(500)]]
+    monkeypatch.setattr(agent_aw_data, "_get_client", lambda: client)
+    activity = agent_aw_data.fetch_agent_activity(DAY, hostname="synthetic", workspace="fixture")
+    assert activity.total_active_seconds == 3600
+    assert len(activity.warnings) == 1
+    assert "workspace missing" in activity.warnings[0]
