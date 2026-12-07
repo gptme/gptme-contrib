@@ -894,6 +894,41 @@ def test_dependent_counts_file_supplies_external_counts(tmp_path: Path) -> None:
     assert rows["idle"]["flags"] == ["Remove"]
 
 
+def test_dev_only_declarations_count_as_dependents(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#2859: [dependency-groups] and [tool.uv] dev deps count."""
+    repo = tmp_path / "workspace"
+    _init_repo(repo)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "ws"\nversion = "0.1"\n'
+        '[dependency-groups]\ndev = ["grouped>=1", {include-group = "lint"}]\nlint = []\n'
+        '[tool.uv]\ndev-dependencies = ["Legacy_Dev"]\n'
+    )
+    alpha = 'classifiers = ["Development Status :: 3 - Alpha"]\n'
+    for name in ("grouped", "legacy-dev", "idle"):
+        (repo / f"packages/{name}").mkdir(parents=True)
+        (repo / f"packages/{name}/pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "0.1"\n{alpha}'
+        )
+        _write(repo, f"packages/{name}/src/logic.py", 10)
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    (agent / "pyproject.toml").write_text(
+        '[project]\nname = "agent"\n[dependency-groups]\ndev = ["grouped"]\n'
+    )
+    _git(repo, "add", "-A")
+    old_date = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
+    _git(repo, "commit", "-qm", "scaffold", date=old_date)
+
+    report = collect_codesize_section(repo, agent_repos=(agent,))
+    rows = {row["name"]: row for row in report["packages"]}
+    assert rows["grouped"]["internal_dependents"] == 1
+    assert rows["grouped"]["external_dependents"] == 1
+    assert rows["legacy-dev"]["internal_dependents"] == 1
+    assert "Remove" not in rows["grouped"]["flags"]
+    assert "Remove" not in rows["legacy-dev"]["flags"]
+    assert rows["idle"]["flags"] == ["Remove"]
+
+
 def test_dependent_counts_and_repos_are_mutually_exclusive(tmp_path: Path) -> None:
     repo = tmp_path / "workspace"
     _init_repo(repo)

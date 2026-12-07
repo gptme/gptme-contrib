@@ -34,7 +34,7 @@ from gptme_dashboard.codesize_section import (
     _dependencies,
     _manifests,
     _package_name,
-    _read_project,
+    _read_manifest,
 )
 
 
@@ -54,7 +54,7 @@ def count_workspace(workspace: Path) -> Counter[str]:
     workspace = workspace.resolve()
     declared: set[str] = set()
     for manifest in _manifests(workspace):
-        declared |= _dependencies(_read_project(manifest))
+        declared |= _dependencies(_read_manifest(manifest))
     return Counter(declared)
 
 
@@ -84,7 +84,9 @@ def main(argv: list[str] | None = None) -> int:
     allowed: set[str] = set()
     if args.filter_to.is_dir():
         for manifest in _manifests(args.filter_to.resolve()):
-            name = _package_name(_read_project(manifest).get("name", ""))
+            name = _package_name(
+                _read_manifest(manifest).get("project", {}).get("name", "")
+            )
             if name:  # a nameless manifest (e.g. a uv workspace root) is not a package
                 allowed.add(name)
     if not allowed:
