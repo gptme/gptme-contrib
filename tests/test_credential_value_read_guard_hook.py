@@ -818,3 +818,58 @@ def test_main_in_process_denies_and_fails_open(
     monkeypatch.setattr(sys, "stdout", out)
     assert hook.main() == 0
     assert out.getvalue() == ""
+
+
+def test_extra_secret_glob_deep_paths_enter_index(
+    secret_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (secret_dir / "openai.env").unlink()
+    deep = secret_dir / "a" / "b"
+    deep.mkdir(parents=True)
+    credential = deep / "service.env"
+    credential.write_text("SYNTHETIC_KEY=value\n")
+    monkeypatch.setenv("AGENT_SECRET_PATH_GLOBS", f"{secret_dir}/*.env")
+    index = tmp_path / "index.json"
+    monkeypatch.setenv("AGENT_CREDENTIAL_PATH_INDEX", str(index))
+    assert _reason_in(f"cat {credential}", secret_dir) is not None
+    refreshed = hook.refresh_index([secret_dir], output=index)
+    assert str(credential) in refreshed["paths"]
+    assert _reason_in("grep -rn SYNTHETIC_KEY .", secret_dir) is not None
+    assert _reason_in("grep -rln SYNTHETIC_KEY .", secret_dir) is None
+    assert _reason_in("grep -rn unrelated .", secret_dir) is None
+
+
+@pytest.mark.parametrize("home", ["$HOME", "${HOME}"])
+def test_extra_secret_glob_home_variable(
+    secret_dir: Path, monkeypatch: pytest.MonkeyPatch, home: str
+) -> None:
+    monkeypatch.setenv("HOME", str(secret_dir.parent))
+    monkeypatch.setenv("AGENT_SECRET_PATH_GLOBS", "~/secrets/*.env")
+    assert _reason_in(f"cat {home}/secrets/openai.env", secret_dir.parent) is not None
+    assert (
+        _reason_in(f"grep -rn SYNTHETIC_KEY {home}/secrets", secret_dir.parent)
+        is not None
+    )
+
+
+@pytest.mark.parametrize("cwd", ["/", "/home", "/home/agent/workspace"])
+def test_refresh_default_roots_skip_home_ancestors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cwd: str
+) -> None:
+    home = Path("/home/agent")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: Path(cwd)))
+    monkeypatch.setattr(sys, "argv", [str(HOOK_PATH), "--refresh-index"])
+    calls = []
+
+    def refresh(roots, **kwargs):
+        calls.append(roots)
+        return {"visited_dirs": 0, "scan_errors": 0, "truncated": False, "paths": []}
+
+    monkeypatch.setattr(hook, "refresh_index", refresh)
+    assert hook.main() == 0
+    expected = [home / ".config", home]
+    if cwd == "/home/agent/workspace":
+        expected.insert(0, Path(cwd))
+    assert calls == [expected]
+    assert json.loads(capsys.readouterr().out)["indexed_paths"] == 0

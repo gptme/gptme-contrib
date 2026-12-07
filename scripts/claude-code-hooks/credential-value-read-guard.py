@@ -433,7 +433,9 @@ def _is_cred_path(path: str) -> bool:
 
 
 def _abspath(arg: str, cwd: str) -> str:
-    return os.path.normpath(os.path.join(cwd, os.path.expanduser(arg)))
+    return os.path.normpath(
+        os.path.join(cwd, os.path.expanduser(os.path.expandvars(arg)))
+    )
 
 
 _INDEX_MAX_AGE = 3 * 60 * 60
@@ -539,8 +541,9 @@ def refresh_index(
                 and not os.path.islink(os.path.join(directory, d))
             )
             for name in files:
-                if _is_cred_path(name):
-                    found.add(os.path.join(directory, name))
+                candidate = os.path.join(directory, name)
+                if _is_cred_path(candidate):
+                    found.add(candidate)
                     if len(found) >= _INDEX_MAX_PATHS:
                         truncated = True
                         break
@@ -1025,11 +1028,15 @@ def main() -> int:
         # Explicit CLI only. Hourly maintenance calls this outside PreToolUse.
         # Scan the caller's checkout (cwd) before broad home discovery can exhaust
         # the budget; pass explicit roots to choose another order.
-        roots = [Path(p).expanduser() for p in sys.argv[2:]] or [
-            Path.cwd(),
-            Path.home() / ".config",
-            Path.home(),
-        ]
+        roots = [Path(p).expanduser() for p in sys.argv[2:]]
+        if not roots:
+            home = Path.home().resolve()
+            cwd = Path.cwd().resolve()
+            # A service may start at / (or /home). Do not spend the shared
+            # budget scanning home ancestors before reaching the user's files.
+            roots = [home / ".config", home]
+            if cwd != home and cwd not in home.parents:
+                roots.insert(0, cwd)
         refreshed = refresh_index(roots, exclude_roots=(Path.home() / "data",))
         print(
             json.dumps(

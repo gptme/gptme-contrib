@@ -338,11 +338,17 @@ Credential guard environment (the `BOB_*` names are accepted as legacy aliases):
 - `AGENT_SECRET_PATH_GLOBS`: colon-separated absolute globs for secret files
   the built-in names miss, e.g. `~/.config/secrets/*.env`. Matching paths are
   treated like `.env` for direct reads, glob arguments and recursive greps.
-  Set it in the environment the hook (and the index refresh) runs in.
+  `*` conservatively matches path separators too. Deep recursive coverage
+  requires a fresh index built with these globs; the tool hook never performs
+  an unbounded recursive walk. Set it in the environment the hook (and the
+  index refresh) runs in.
 - `AGENT_CREDENTIAL_PATH_INDEX`: names-only index that covers deep files under
   a recursive grep (default `~/.cache/gptme/credential-path-index.json`).
   `credential-value-read-guard.py --refresh-index [ROOT ...]` rebuilds it
   (mode 0600; prints counts, never paths or values). Without roots it walks
-  the current directory, `~/.config`, then `~`. Refresh it periodically: an
-  index older than 3 hours is ignored and coverage falls back to shallow
-  candidates.
+  the current directory, `~/.config`, then `~`, skipping the current directory
+  when it is home or an ancestor of home (e.g. `/` for a service). Pass explicit
+  roots to choose another order. Refresh it periodically: an index older than
+  3 hours is ignored and coverage falls back to shallow candidates. A bounded
+  refresh may be partial (`truncated: true`); paths it did discover stay usable,
+  but files outside the scanned portion are not covered by the index.
