@@ -49,6 +49,10 @@ _TYPED_CANCEL_WAIT_SECONDS = 2.0
 # How long teardown waits for response.done after cancelling a reply that
 # outlived the drain cap. The cancelled reply's response.done carries its usage.
 _DRAIN_CANCEL_GRACE_SECONDS = 0.5
+# How long disconnect() waits for cancelled tool tasks to finish. A tool whose
+# cancellation cleanup is slow (or that swallows the cancel) must not hold the
+# socket open and stall call teardown; it is left to finish on its own.
+_TOOL_CANCEL_GRACE_SECONDS = 0.5
 # response.create metadata key that identifies a typed message's own reply.
 _TYPED_RESPONSE_KEY = "typed_message"
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
@@ -1091,7 +1095,20 @@ class OpenAIRealtimeClient:
         for task in tool_tasks:
             task.cancel()
         if tool_tasks:
-            await asyncio.gather(*tool_tasks, return_exceptions=True)
+            _, stragglers = await asyncio.wait(
+                tool_tasks, timeout=_TOOL_CANCEL_GRACE_SECONDS
+            )
+            if stragglers:
+                logger.warning(
+                    "%d tool task(s) still running %.1fs after cancel; "
+                    "continuing disconnect",
+                    len(stragglers),
+                    _TOOL_CANCEL_GRACE_SECONDS,
+                )
+                for task in stragglers:
+                    # Retrieve the eventual outcome so it is not reported as a
+                    # never-retrieved exception.
+                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
         if self._ws:
             # The socket may already be closed (e.g. _fail_session closed it after
