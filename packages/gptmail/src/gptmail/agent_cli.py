@@ -1722,7 +1722,14 @@ def _pull_destination(row: dict, *, fallback_mailbox: str) -> Path | None:
     filename = str(row.get("file") or "")
     # Pending rows originate on another host. Requiring a basename protects
     # both the local destination and the separately constructed remote source.
-    if not filename or Path(filename).name != filename or Path(filename).suffix != ".md":
+    # Control characters and over-long names would make path operations raise.
+    if (
+        not filename
+        or Path(filename).name != filename
+        or Path(filename).suffix != ".md"
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in filename)
+        or len(os.fsencode(filename)) > 255
+    ):
         return None
     row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
     inbox = _mailbox_root(row_mailbox) / "inbox"
@@ -1967,13 +1974,18 @@ def pull(
             continue
 
         if dry_run:
-            _dry_rows = _remote_pending_rows(
-                agent_name,
-                agent_cfg,
-                recipient=self_name,
-                mailboxes=remote_mailboxes,
-                all_mailboxes=all_mailboxes,
-            )
+            try:
+                _dry_rows = _remote_pending_rows(
+                    agent_name,
+                    agent_cfg,
+                    recipient=self_name,
+                    mailboxes=remote_mailboxes,
+                    all_mailboxes=all_mailboxes,
+                )
+            except (OSError, ValueError) as e:
+                # One peer's malformed data must not stop the others being polled.
+                click.echo(f"Warning: pull from {agent_name} failed: {e}", err=True)
+                _dry_rows = None
             if _dry_rows is None:
                 failed_agents.append(agent_name)
                 continue
@@ -2004,13 +2016,19 @@ def pull(
                         )
             continue
 
-        fetched, had_failure, was_unreachable = _fetch_from_agent(
-            agent_name,
-            agent_cfg,
-            self_name=self_name,
-            mailboxes=remote_mailboxes,
-            all_mailboxes=all_mailboxes,
-        )
+        try:
+            fetched, had_failure, was_unreachable = _fetch_from_agent(
+                agent_name,
+                agent_cfg,
+                self_name=self_name,
+                mailboxes=remote_mailboxes,
+                all_mailboxes=all_mailboxes,
+            )
+        except (OSError, ValueError) as e:
+            # One peer's malformed data must not stop the others being polled.
+            click.echo(f"Warning: pull from {agent_name} failed: {e}", err=True)
+            failed_agents.append(agent_name)
+            continue
         new_files.extend(fetched)
         if was_unreachable:
             failed_agents.append(agent_name)

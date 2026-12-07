@@ -562,7 +562,16 @@ def test_pull_as_override(pull_workspace: Path, monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.parametrize(
-    "filename", ["../../../../escaped.md", "subdir/message.md", "20261207-1015", "x.md.txt"]
+    "filename",
+    [
+        "../../../../escaped.md",
+        "subdir/message.md",
+        "20261207-1015",
+        "x.md.txt",
+        "a\x00b.md",
+        "a\nb.md",
+        "x" * 300 + ".md",
+    ],
 )
 def test_pull_refuses_unsafe_remote_filename(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, filename: str
@@ -1088,3 +1097,31 @@ def test_pull_unknown_from_fails_before_any_probe(
     result = CliRunner().invoke(agent, ["pull", "--from", "unknown"])
     assert result.exit_code == 2
     assert "unknown agent 'unknown'" in result.output
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_pull_one_failing_peer_does_not_block_later_peers(
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    agents_yaml = pull_workspace / "erik" / "messages" / "agents.yaml"
+    agents = yaml.safe_load(agents_yaml.read_text())
+    agents["aaa-broken"] = {"ssh": "aaa@host", "workspace": "/nonexistent"}
+    agents_yaml.write_text(yaml.dump(agents))  # sorted: aaa-broken is polled first
+    gordon_outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    _write_outbox_msg(gordon_outbox, sender="gordon", recipient="erik", subject="Still here")
+
+    rows = agent_cli._remote_pending_rows
+
+    def _rows(agent_name, *args, **kwargs):
+        if agent_name == "aaa-broken":
+            raise ValueError("embedded null character in path")
+        return rows(agent_name, *args, **kwargs)
+
+    monkeypatch.setattr(agent_cli, "_remote_pending_rows", _rows)
+    args = ["pull", "--json"] + (["--dry-run"] if dry_run else [])
+    result = CliRunner().invoke(agent, args)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["new_count"] == 1
+    assert "aaa-broken" in payload["failed_agents"]
+    assert "gordon" in payload["agents_polled"]
