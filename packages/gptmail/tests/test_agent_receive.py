@@ -19,6 +19,7 @@ from click.testing import CliRunner
 
 from gptmail import agent_cli
 from gptmail.agent_cli import agent
+from gptmail.transport.agent import AgentTransport
 from gptmail.transport.receive import (
     ReceiveError,
     check_original_command,
@@ -70,6 +71,17 @@ def test_publish_refuses_carriage_returns(tmp_path: Path, newline: str) -> None:
     with pytest.raises(ReceiveError, match="carriage return"):
         publish_message(raw, inbox, expected_sender="mallory")
     assert not inbox.exists() or not list(inbox.iterdir())
+
+
+def test_sender_normalizes_carriage_returns_to_deliverable_text(tmp_path: Path) -> None:
+    # A body pasted with CRLF or a lone CR must still deliver: the sender writes
+    # the text readers would see (CR as a line break), not bytes receivers refuse.
+    rendered = AgentTransport._format("alice", "bob", "Sub\rject", "one\r\ntwo\rthree")
+    assert "\r" not in rendered
+    assert "one\ntwo\nthree" in rendered
+    inbox = tmp_path / "inbox"
+    publish_message(rendered, inbox, expected_sender="alice")
+    assert len(list(inbox.iterdir())) == 1
 
 
 @pytest.mark.parametrize(

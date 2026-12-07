@@ -309,6 +309,9 @@ class AgentTransport:
         frontmatter = yaml.dump(
             meta, default_flow_style=False, allow_unicode=True, sort_keys=False
         ).rstrip()
+        # Receivers refuse carriage returns, and readers would see each one as
+        # a line break anyway; deliver that text instead of an undeliverable one.
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
         return f"---\n{frontmatter}\n---\n\n{body}\n"
 
     def _meta_of(self, path: Path) -> dict | None:
