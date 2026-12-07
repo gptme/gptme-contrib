@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any, Dict, List, cast
 
 from gptme.llm import reply
+from gptme.llm.models import get_recommended_model, get_summary_model
 from gptme.message import Message
+
+
+def _model(cheap: bool = False) -> str:
+    """Current Anthropic model from gptme's table (cheap = summary model)."""
+    main = get_recommended_model("anthropic")
+    name = (get_summary_model("anthropic") or main) if cheap else main
+    return f"anthropic/{name}"
 
 
 def extract_json_from_response(content: str) -> str:
@@ -118,9 +126,7 @@ Return ONLY valid JSON."""
     messages_llm = [Message("system", system_prompt), Message("user", user_prompt)]
 
     try:
-        response = reply(
-            messages_llm, model="anthropic/claude-3-5-haiku-20241022", stream=True
-        )
+        response = reply(messages_llm, model=_model(cheap=True), stream=True)
 
         if isinstance(response, list):
             content = response[-1].content
@@ -281,9 +287,7 @@ The very first characters of your response must be the opening "---" of the YAML
     messages = [Message("system", system_prompt), Message("user", user_prompt)]
 
     # Generate lesson with LLM (use streaming to avoid timeout)
-    response = reply(
-        messages, model="anthropic/claude-3-5-sonnet-20241022", stream=True
-    )
+    response = reply(messages, model=_model(), stream=True)
 
     # reply() with stream=True returns a list of messages
     if isinstance(response, list):
@@ -430,7 +434,7 @@ Return ONLY valid JSON."""
     # Use Haiku for fast/cheap judging
     response = reply(
         messages,
-        model="anthropic/claude-3-5-haiku-20241022",
+        model=_model(cheap=True),
         stream=True,
     )
 
