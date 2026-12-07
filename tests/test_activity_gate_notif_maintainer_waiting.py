@@ -333,7 +333,7 @@ def test_mention_still_emits_on_waiting_pr() -> None:
         assert result.returncode in (0, 1), result.stderr
         emitted = _emitted_notifications(result.stdout)
         assert len(emitted) == 1, result.stdout
-        assert emitted[0]["detail"] == "mention"
+        assert emitted[0]["detail"] == "mention; last_commenter: test-author"
         assert "subject_type" not in emitted[0]
 
 

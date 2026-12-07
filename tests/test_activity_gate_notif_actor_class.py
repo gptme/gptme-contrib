@@ -50,6 +50,9 @@ head_sha = os.environ.get("TEST_HEAD_SHA", "a65ead926a4080f6a17de9af384a6a87774f
 comments = json.loads(os.environ.get("TEST_COMMENTS_JSON", "[]"))
 reviews = json.loads(os.environ.get("TEST_REVIEWS_JSON", "[]"))
 inline_comments = json.loads(os.environ.get("TEST_INLINE_COMMENTS_JSON", "[]"))
+if os.environ.get("TEST_LARGE_BODY"):
+    for comment in comments + inline_comments:
+        comment["body"] = "x" * 200_000
 latest_comment_url = os.environ.get("TEST_LATEST_COMMENT_URL", "")
 latest_comment_login = os.environ.get("TEST_LATEST_COMMENT_LOGIN", "ErikBjare")
 
@@ -88,6 +91,8 @@ if not argv:
 
 if argv[0] == "api":
     endpoint, jq_expr = parse_endpoint_and_jq(argv)
+    if os.environ.get("TEST_FAIL_ENDPOINT") and os.environ["TEST_FAIL_ENDPOINT"] in endpoint:
+        sys.exit(1)
     if "notifications" in endpoint:
         notifs = [{
             "id": notif_id,
@@ -104,7 +109,7 @@ if argv[0] == "api":
         print(apply_jq(notifs, jq_expr))
         sys.exit(0)
     # Single-comment lookup for subject.latest_comment_url (last_commenter).
-    if re.search(r"/comments/\d+$", endpoint):
+    if re.search(r"/(comments|reviews)/\d+$", endpoint):
         print(apply_jq({"user": {"login": latest_comment_login}}, jq_expr))
         sys.exit(0)
     if "/issues/" in endpoint and "/comments" in endpoint:
@@ -129,7 +134,7 @@ if argv[0] == "api":
         print(apply_jq({"state": subject_state}, jq_expr))
         sys.exit(0)
     if "/pulls/" in endpoint and endpoint.endswith(str(notif_number)):
-        print(apply_jq({"head": {"sha": head_sha}}, jq_expr))
+        print(apply_jq({"head": {"sha": head_sha}, "user": {"login": "pr-author"}}, jq_expr))
         sys.exit(0)
     print("[]")
     sys.exit(0)
@@ -397,7 +402,7 @@ def test_author_notification_preserves_review_before_later_bot_edit() -> None:
 
 
 def test_direct_mention_not_suppressed_by_bot_activity() -> None:
-    """mention stays emit-eligible and keeps its bare token (routing contract)."""
+    """mention stays emit-eligible and keeps its reason token (routing contract)."""
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
         state_dir = tmp / "state"
@@ -406,7 +411,7 @@ def test_direct_mention_not_suppressed_by_bot_activity() -> None:
         assert result.returncode in (0, 1), result.stderr
         emitted = _emitted_notifications(result.stdout)
         assert len(emitted) == 1, result.stdout
-        assert emitted[0]["detail"] == "mention"
+        assert emitted[0]["detail"] == "mention; last_commenter: codecov[bot]"
 
 
 def test_first_sight_self_comment_emits_with_actor_class() -> None:
@@ -517,7 +522,10 @@ def test_explicit_handoff_after_self_activity_emits(reason: str) -> None:
         assert result.returncode in (0, 1), result.stderr
         emitted = _emitted_notifications(result.stdout)
         assert len(emitted) == 1, result.stdout
-        assert emitted[0]["detail"] == reason
+        expected = (
+            "mention; last_commenter: test-author" if reason == "mention" else reason
+        )
+        assert emitted[0]["detail"] == expected
 
 
 @pytest.mark.parametrize("reason", ["author", "comment"])
@@ -647,7 +655,16 @@ def test_first_sight_human_before_coverage_report_is_preserved(
             assert "notifications — 1 actionable" in result.stdout
 
 
-def test_mention_detail_carries_last_commenter_login():
+@pytest.mark.parametrize(
+    "comment_path",
+    [
+        "comments/123456",
+        "issues/comments/123456",
+        "pulls/comments/123456",
+        "pulls/660/reviews/123456",
+    ],
+)
+def test_mention_detail_carries_last_commenter_login(comment_path):
     """A mention notification records who commented last, for mention routing.
 
     The notification reason alone carries no actor, so the asks projection
@@ -664,7 +681,7 @@ def test_mention_detail_carries_last_commenter_login():
             subject_type="Issue",
             latest_comment_url=(
                 "https://api.github.com/repos/ActivityWatch/aw-server-rust"
-                "/issues/comments/123456"
+                f"/{comment_path}"
             ),
         )
         assert result.returncode == 0, result.stderr
@@ -689,3 +706,157 @@ def test_notification_detail_omits_last_commenter_without_url():
         emitted = _emitted_notifications(result.stdout)
         assert len(emitted) == 1, result.stdout
         assert emitted[0]["detail"] == "mention"
+
+
+@pytest.mark.parametrize(
+    "latest_url",
+    ["", "https://api.github.com/repos/ActivityWatch/aw-server-rust/pulls/660"],
+)
+@pytest.mark.parametrize("activity_kind", ["comment", "review", "inline"])
+def test_mention_resolves_activity_when_comment_url_is_missing_or_pr(
+    latest_url, activity_kind
+):
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        activity = {
+            "user": {"login": "ErikBjare"},
+            "created_at": "2026-08-26T17:14:00Z",
+        }
+        result = _run_gate(
+            tmp,
+            state_dir,
+            reason="mention",
+            latest_comment_url=latest_url,
+            comments=[activity] if activity_kind == "comment" else [],
+            reviews=[{"user": activity["user"], "submitted_at": activity["created_at"]}]
+            if activity_kind == "review"
+            else [],
+            inline_comments=[activity] if activity_kind == "inline" else [],
+        )
+        assert result.returncode == 0, result.stderr
+        emitted = _emitted_notifications(result.stdout)
+        assert len(emitted) == 1, result.stdout
+        assert emitted[0]["detail"] == "mention; last_commenter: ErikBjare"
+
+
+def test_mention_fallback_uses_notification_snapshot_and_prior_watermark():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        result = _run_gate(
+            tmp,
+            state_dir,
+            reason="mention",
+            prior_timestamp="2026-08-26T17:13:00Z",
+            comments=[
+                {
+                    "user": {"login": "old-commenter"},
+                    "created_at": "2026-08-26T17:12:00Z",
+                },
+                {
+                    "user": {"login": "TimeToBuildBob"},
+                    "created_at": "2026-08-26T17:16:00Z",
+                },
+            ],
+            inline_comments=[
+                {
+                    "user": {"login": "ErikBjare"},
+                    "created_at": "2026-08-26T17:14:00Z",
+                    "updated_at": "2026-08-26T17:17:00Z",
+                }
+            ],
+        )
+        assert result.returncode == 0, result.stderr
+        assert (
+            _emitted_notifications(result.stdout)[0]["detail"]
+            == "mention; last_commenter: ErikBjare"
+        )
+
+
+def test_mention_fallback_does_not_attribute_old_activity():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        result = _run_gate(
+            tmp,
+            state_dir,
+            reason="mention",
+            prior_timestamp="2026-08-26T17:13:00Z",
+            inline_comments=[
+                {"user": {"login": "ErikBjare"}, "created_at": "2026-08-26T17:12:00Z"}
+            ],
+        )
+        assert result.returncode == 0, result.stderr
+        assert _emitted_notifications(result.stdout)[0]["detail"] == "mention"
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["/issues/660/comments", "/pulls/660/reviews", "/pulls/660/comments"]
+)
+def test_mention_activity_lookup_failure_keeps_notification(
+    tmp_path, monkeypatch, endpoint
+):
+    monkeypatch.setenv("TEST_FAIL_ENDPOINT", endpoint)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path, state_dir, reason="mention", inline_comments=[_human_comment()]
+    )
+    assert result.returncode == 0, result.stderr
+    assert _emitted_notifications(result.stdout)[0]["detail"] == "mention"
+
+
+def test_mention_fallback_finds_inline_actor_beyond_first_page(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="mention",
+        inline_comments=[_bot_comment("2026-08-26T16:30:00Z")] * 100
+        + [_human_comment()],
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        _emitted_notifications(result.stdout)[0]["detail"]
+        == "mention; last_commenter: ErikBjare"
+    )
+
+
+def test_mention_fallback_on_issue_skips_pull_request_endpoints(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_FAIL_ENDPOINT", "/pulls/")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        reason="mention",
+        subject_type="Issue",
+        comments=[_human_comment()],
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        _emitted_notifications(result.stdout)[0]["detail"]
+        == "mention; last_commenter: ErikBjare"
+    )
+
+
+@pytest.mark.parametrize("reason", ["mention", "author"])
+def test_large_comment_bodies_do_not_exceed_shell_argument_limit(
+    tmp_path, monkeypatch, reason
+):
+    monkeypatch.setenv("TEST_LARGE_BODY", "1")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    result = _run_gate(tmp_path, state_dir, reason=reason, comments=[_human_comment()])
+    assert result.returncode == 0, result.stderr
+    detail = (
+        "mention; last_commenter: ErikBjare"
+        if reason == "mention"
+        else "author; actor_class=human"
+    )
+    assert _emitted_notifications(result.stdout)[0]["detail"] == detail
