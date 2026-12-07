@@ -83,64 +83,6 @@ This is the executor's closeout contract, not a new reviewer or merge gate. Full
 review for new defects and explicit maintainer requests still apply. Score-4
 instructions still forbid trivial pushes merely to chase a higher score.
 
-### Which session owns a PR?
-
-```bash
-gptme-runloops pr-owner OWNER/REPO#N --trusted-author <agent login>
-```
-
-Read-only. Prints which session last pushed to the PR (from its `Git-Session-Id` trailer) and whether
-an event should be sent as a `message` to it, `resume` it, or start `fresh`, with the reason. Idle
-owners are resumed only while cache-warm unless `--cold-max-context-tokens` is given. A gptme owner
-also reports `logs_home`: set `GPTME_LOGS_HOME` to it, or `--resume` will not find the conversation.
-`pr-owner` itself never acts; `run-item` can.
-
-### Routing PR events to the owner (`run-item`)
-
-Off by default. In `config/pm-run-item.toml`:
-
-```toml
-[config]
-pr_owner_mode = "shadow"            # "off" | "shadow" (log only) | "on"
-pr_owner_event_types = "ci_failure" # "on" acts only if all of an item's types are listed
-pr_owner_cache_ttl_sec = 300        # idle time within which the prompt cache counts as warm
-pr_owner_cold_max_context_tokens = 0  # 0 = never resume a cold owner
-pr_owner_message_wait_sec = 0       # >0 = message running owners; needs the hook below
-```
-
-When `on`, for `claude-code` owners and runs:
-
-| Owner | What happens |
-|-------|--------------|
-| running | The event is posted to its inbox. If the hook takes it in time, no session starts; otherwise it is withdrawn and the item runs fresh |
-| idle, cheap to resume | The runner gets `--claude-args "--resume <owner> --fork-session"`, so it must forward that to `claude` next to its own `--session-id`. The fork is the next owner |
-| being resumed for another event | The item is deferred to the next dispatcher cycle |
-| anything else, or any error | Fresh session, as before. So is a resume that never starts |
-
-The dispatch-slot lock still takes precedence over owner routing. If the running owner is itself
-a `run-item` session holding the same slot, the new dispatch defers through the existing lock-busy
-path (clearing its event marker for retry); it does not message that owner mid-run. Inbox delivery
-is for owners running outside that slot, such as the session that created the PR. This opt-in does
-not bypass slot serialization.
-
-An acknowledged inbox handoff consumes the item's pre-delivery gate snapshot and its carried
-notification watermarks, not the shared pending state as it exists after waiting. The completed
-ledger reports an observed **handoff**, not proof that the owner has already fixed the PR.
-
-Message delivery needs this in the owner sessions' Claude Code settings, for both `PostToolUse`
-and `Stop`:
-
-```bash
-python3 <contrib>/scripts/claude-code-hooks/pr-event-inbox.py --inbox <workspace>/state/pr-owner/inbox
-```
-
-Every decision is appended to `state/pr-owner/routes.jsonl` with this run's session id; join it to
-session records to compare resumed and fresh runs. The record of a resumed run points at
-`state/pr-owner/trajectories/`, which holds only what the run added; the full fork stays in
-`~/.claude/projects/`. gptme owners are not resumed yet: headless resume works
-(same `--name` and `GPTME_LOGS_HOME`), but the runner has no way to pass them
-([#2692](https://github.com/gptme/gptme-contrib/issues/2692)).
-
 ## Commands
 
 | Command | Description |

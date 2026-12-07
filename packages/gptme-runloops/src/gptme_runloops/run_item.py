@@ -106,20 +106,6 @@ from gptme_runloops.pm_dispatch import (
     is_direct_mention,
     is_erik_agent_message,
 )
-from gptme_runloops.pr_resume import (
-    ACTION_DEFER,
-    ACTION_DELIVERED,
-    ACTION_FRESH,
-    ACTION_RESUME,
-    Routing,
-    log_route,
-    policy_from,
-    resume_gptme,
-    route_item,
-    transcript_uuids,
-    with_prompt,
-    write_delta,
-)
 from gptme_runloops.prompt_templates import (
     ItemPromptParams,
     build_investigate,
@@ -474,27 +460,11 @@ class RunItemConfig:
     poll_budget_sec: int = 1800
     claim_ttl_minutes: int = 60
 
-    # Route PR events to the session that owns the PR (:mod:`.pr_resume`).
-    # "off" = always fresh; "shadow" = log the decision only; "on" = act, for
-    # items whose types are all listed in ``pr_owner_event_types``.
-    pr_owner_mode: str = "off"
-    pr_owner_event_types: str = ""
-    pr_owner_cache_ttl_sec: int = 300
-    # 0 = only resume a cache-warm owner (no measured threshold).
-    pr_owner_cold_max_context_tokens: int = 0
-    # 0 = never message a running owner. Set only with the inbox hook installed.
-    pr_owner_message_wait_sec: int = 0
-    pr_owner_state_dir: Path | None = None  # None → workspace/state/pr-owner
-
     def resolved(self, name: str, default_rel: str) -> Path:
         value = getattr(self, name)
         if value is not None:
             return Path(value)
         return self.workspace / default_rel
-
-    @property
-    def resolved_pr_owner_state_dir(self) -> Path:
-        return self.resolved("pr_owner_state_dir", "state/pr-owner")
 
     @property
     def resolved_dispatch_ledger(self) -> Path:
@@ -616,8 +586,6 @@ class RunItemHooks:
     append_latency_records: Callable[..., Any] | None = None
     upgrade_outcome: Callable[[dict[str, Any]], Any] | None = None
     capture_latency_context: Callable[..., Any] | None = None
-    # ``(ref, ResumePolicy) -> RouteDecision``; None disables owner routing.
-    resolve_pr_owner: Callable[[str, Any], Any] | None = None
     fetch_pr_snapshot: Callable[[str, int], dict[str, str]] | None = None
 
     # Subprocess seam (tests replace with a fake dispatcher)
@@ -3687,117 +3655,6 @@ def _config_for_runner_home(
     )
 
 
-def _route_to_owner(
-    item: RunItem,
-    plan: ItemPlan,
-    config: RunItemConfig,
-    hooks: RunItemHooks,
-    runner_base_env: Mapping[str, str] | None,
-) -> Routing:
-    """Ask :mod:`.pr_resume` whether this PR event belongs to an existing session."""
-    if (
-        config.pr_owner_mode == "off"
-        or hooks.resolve_pr_owner is None
-        or not PR_OBSERVE_TYPES & set(item.types)
-        or not plan.number.isdigit()
-    ):
-        return Routing(ACTION_FRESH, "not-routable")
-    env = os.environ if runner_base_env is None else runner_base_env
-    transcript_dir = None
-    if plan.trajectory_path:
-        transcript_dir = Path(plan.trajectory_path).parent
-        if env.get("CLAUDE_CONFIG_DIR"):
-            transcript_dir = (
-                Path(env["CLAUDE_CONFIG_DIR"]) / "projects" / transcript_dir.name
-            )
-    ref = f"{item.repo}#{plan.number}"
-    return route_item(
-        ref=ref,
-        types=item.types,
-        mode=config.pr_owner_mode,
-        event_types=config.pr_owner_event_types,
-        state_dir=config.resolved_pr_owner_state_dir,
-        policy=policy_from(
-            config.pr_owner_cache_ttl_sec, config.pr_owner_cold_max_context_tokens
-        ),
-        message_wait_sec=config.pr_owner_message_wait_sec,
-        backend=plan.backend,
-        session_id=plan.session_id,
-        transcript_dir=transcript_dir,
-        message=(
-            f"PR: {ref} - {item.title}\nEvent: {', '.join(item.types)}\n{item.detail}"
-        ),
-        resolve=hooks.resolve_pr_owner,
-    )
-
-
-def _execute_routed(
-    routing: Routing,
-    plan: ItemPlan,
-    item: RunItem,
-    config: RunItemConfig,
-    hooks: RunItemHooks,
-    **kwargs: Any,
-) -> tuple[ItemPlan, RunItemOutcome]:
-    """:func:`execute_plan`, resuming the owner when ``routing`` says so.
-
-    Returns the plan that actually ran. A resume that never started a session
-    (no forked transcript) falls back to the fresh plan in the same dispatch.
-    """
-    owner = routing.decision.owner if routing.decision else None
-    if routing.action != ACTION_RESUME or owner is None or not owner.resume_id:
-        return plan, execute_plan(plan, item, config, hooks, **kwargs)
-    if owner.harness == "gptme":
-        return resume_gptme(
-            owner,
-            plan,
-            config.resolved_pr_owner_state_dir,
-            lambda p: execute_plan(p, item, config, hooks, **kwargs),
-        )
-    fork = Path(plan.trajectory_path)
-    source = fork.parent / f"{owner.resume_id}.jsonl"
-    runner_env = kwargs.get("runner_base_env")
-    config_dir = (os.environ if runner_env is None else runner_env).get(
-        "CLAUDE_CONFIG_DIR"
-    )
-    if config_dir:
-        source = Path(config_dir) / "projects" / fork.parent.name / source.name
-        fork = source.parent / fork.name
-    try:
-        inherited = transcript_uuids(source)
-    except OSError as exc:
-        _log(f"WARN: owner transcript unreadable ({exc}); starting fresh")
-        return plan, execute_plan(plan, item, config, hooks, **kwargs)
-    resumed = with_prompt(plan, owner.resume_id, f"{plan.repo}#{plan.number}")
-    fork_pre = snapshot_cc_predicted(str(fork))
-    outcome = execute_plan(resumed, item, config, hooks, **kwargs)
-    state_dir = config.resolved_pr_owner_state_dir
-    fork_post = snapshot_cc_predicted(str(fork))
-    started = fork_post is not None and fork_post != fork_pre
-    log_route(
-        state_dir,
-        {
-            "phase": "resume-result",
-            "session_id": plan.session_id,
-            "owner_session_id": owner.session_id,
-            "started": started,
-            "exit_code": outcome.exit_code,
-            "duration_seconds": outcome.duration_seconds,
-        },
-    )
-    if started:
-        try:
-            delta = write_delta(fork, inherited, state_dir / "trajectories" / fork.name)
-            outcome.trajectory_path = str(delta)
-        except OSError as exc:
-            _log(f"WARN: could not separate resumed transcript: {exc}")
-        return resumed, outcome
-    if outcome.counted_failure and not (outcome.rate_limited or outcome.infra_failure):
-        _log("WARN: resume did not start a session; falling back to a fresh one")
-        return plan, execute_plan(plan, item, config, hooks, **kwargs)
-    return resumed, outcome
-
-
 def run_work_file(
     work_file: Path,
     config: RunItemConfig,
@@ -4007,65 +3864,6 @@ def run_work_file(
                 _log(f"Rate-limited: skipping item {index} and remaining items")
                 break
 
-            # Before the claim: a running owner may itself hold it, and handing
-            # it the event launches nothing.
-            # Freeze this item's gate snapshot before waiting for a hook. The
-            # parent sweep may replace pending_state_dir while delivery waits;
-            # acknowledging this payload must not consume a later event.
-            with tempfile.TemporaryDirectory(prefix="pr-owner-state.") as snapshot:
-                snapshot_dir = Path(snapshot)
-                try:
-                    if config.pr_owner_mode == "on":
-                        promote_item_state(
-                            replace(config, state_dir=snapshot_dir),
-                            item.repo,
-                            item.number,
-                            reset_redelivery_counter=False,
-                            include_notifications=not bool(item.notification_states),
-                        )
-                except OSError as exc:
-                    _log(f"WARN: owner gate snapshot failed ({exc}); starting fresh")
-                    routing = Routing(ACTION_FRESH, "snapshot-error")
-                else:
-                    routing = _route_to_owner(
-                        item, plan, config, hooks, item_runner_env
-                    )
-                if routing.action == ACTION_DELIVERED:
-                    promote_item_state(
-                        replace(config, pending_state_dir=snapshot_dir),
-                        item.repo,
-                        item.number,
-                    )
-                    promote_carried_notification_states(config, item)
-            if routing.action == ACTION_DELIVERED:
-                # The owner's hook acknowledged taking this exact payload. It
-                # now owns the work: consume only this item's watermarks so the
-                # gate does not redeliver it after the event marker expires.
-                # This is an observed handoff, not a claim that the owner has
-                # already pushed a fix. Recovery must not grade delivery as an
-                # ineffective fresh session merely because none was launched.
-                item_effects.append(EFFECT_OBSERVED)
-                _append_ledger(
-                    config,
-                    "delivered_to_owner",
-                    lane,
-                    dispatch_id,
-                    str(work_file),
-                    f"pr_owner_message:{item.repo}#{item.number_str}",
-                )
-                continue
-            if routing.action == ACTION_DEFER:
-                # Queue behind the in-flight resume: re-emit next cycle, with
-                # the same lock-busy exit signal as a runner-level defer.
-                deferred_items += 1
-                if _exit_severity(overall_exit) < _exit_severity(75):
-                    overall_exit = 75
-                clear_slot_event_markers(
-                    config, resolve_slot_key(config, item, fallback=slot_key)
-                )
-                purge_pending_notif_state(config, item.repo, item.number)
-                continue
-
             # Bash ordering (p-m.sh:614-676): latency capture and the
             # assigned-issue ack happen BEFORE the coordination claim.
             latency_context_json = _capture_latency_context(item, config, hooks)
@@ -4082,13 +3880,11 @@ def run_work_file(
                     str(work_file),
                     f"coordination_claim_denied:{item.repo}#{item.number_str}",
                 )
-                routing.release()
                 continue
 
             try:
                 _log(f"Dispatching item {index}/{group_count}")
-                plan, item_outcome = _execute_routed(
-                    routing,
+                item_outcome = execute_plan(
                     plan,
                     item,
                     config,
@@ -4146,9 +3942,6 @@ def run_work_file(
                 # path, including SIGTERM (the CLI converts it to SystemExit
                 # so this finally fires on RuntimeMaxSec kills).
                 _abandon_claim(plan, config, hooks)
-                # Held through post-session: the record that makes the fork
-                # resolvable as the next owner is written there.
-                routing.release()
 
         promote_notification_states(config)
 
