@@ -133,7 +133,10 @@ class _SlotBreaker:
         self._probe_timeout_started_at: float | None = None
         # Grant time of a probe abandoned by a backward clock step that made it
         # look timed out. Verdicts stamped at or after it belong to the old
-        # epoch and must not settle the replacement probe.
+        # epoch and must not settle the replacement probe. It outlives the
+        # replacement's settlement: the abandoned probe can still report after
+        # the replacement has closed (or re-opened) the breaker, and the
+        # replacement's recovery watermark lies below it in the new epoch.
         self._probe_abandoned_at: float | None = None
         self._probe_requires_timestamp: bool = False
         # Grant time of the probe that last closed the breaker. Verdicts from
@@ -209,7 +212,8 @@ class _SlotBreaker:
             self._opened_at = now
             self._probe_started_at = None
             self._probe_timeout_started_at = None
-            self._probe_abandoned_at = None
+            # Keep _probe_abandoned_at: the next grant clears it only once it
+            # starts past the abandoned grant (see is_open()).
             self._probe_requires_timestamp = False
         else:
             self._failure_count += 1
@@ -226,8 +230,25 @@ class _SlotBreaker:
         self._probe_pending = False
         self._probe_started_at = None
         self._probe_timeout_started_at = None
-        self._probe_abandoned_at = None
+        # Keep _probe_abandoned_at: the abandoned probe's late verdict must not
+        # count against the recovered slot (see is_abandoned_probe_verdict()).
         self._probe_requires_timestamp = False
+
+    def is_abandoned_probe_verdict(self, verdict_started_at: float) -> bool:
+        """Return True if a verdict may come from the abandoned probe.
+
+        The abandoned probe was the only attempt granted from its grant on, so
+        its start stamp lies just after the grant. A stamp more than
+        ``probe_timeout`` past the grant cannot be that probe's, so the window
+        is bounded: once the clock catches up, new-epoch attempts stamped past
+        it count again instead of being ignored forever.
+        """
+        return (
+            self._probe_abandoned_at is not None
+            and self._probe_abandoned_at
+            <= verdict_started_at
+            < self._probe_abandoned_at + self.probe_timeout
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -474,6 +495,16 @@ def _apply_verdict(
         and verdict_started_at < b._recovered_at
     ):
         # The attempt started before the probe that proved the slot healthy.
+        return check_only()
+
+    if (
+        b.state == CircuitState.CLOSED
+        and verdict_started_at is not None
+        and b.is_abandoned_probe_verdict(verdict_started_at)
+    ):
+        # A probe abandoned by a backward clock step reported after its
+        # replacement closed the breaker. Its outcome is old-epoch evidence: it
+        # must neither re-open the recovered slot nor add to its failure count.
         return check_only()
 
     if b.state == CircuitState.HALF_OPEN and (
