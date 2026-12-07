@@ -11,6 +11,7 @@ from gptme_voice.realtime import gateway as gw
 from gptme_voice.realtime import resumable
 from gptme_voice.realtime.conversation_link import ConversationContext
 from gptme_voice.realtime.server import VoiceServer
+from starlette.websockets import WebSocketDisconnect
 
 from .voice_fakes import _DummyToolBridge, _FakeRealtimeClient
 
@@ -370,5 +371,194 @@ def test_two_rejoins_with_one_token_cannot_both_take_the_call(
         assert json.loads(one.sent[0])["resumed"] is True
         call.end()
         await asyncio.gather(*tasks)
+
+    live.run(_case)
+
+
+def test_current_and_fallback_cannot_start_concurrent_rejoins(tmp_path) -> None:
+    async def _main() -> None:
+        server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+        server.gateway_redeem_url = "http://fo/redeem"
+        call = resumable.ResumableSocket(_Socket(), server.gateway_resumes)
+        fallback = call.issue_token()
+        current = call.issue_token()
+        call.keep_token(fallback)
+        accepting = asyncio.Event()
+        started = asyncio.Event()
+
+        class _Rejoining(_Socket):
+            def __init__(self, token: str, slow: bool = False) -> None:
+                super().__init__()
+                self.query_params = {"resume": token}
+                self.slow = slow
+
+            async def accept(self) -> None:
+                if self.slow:
+                    started.set()
+                    await accepting.wait()
+
+        one, two = _Rejoining(fallback, slow=True), _Rejoining(current)
+        task = asyncio.create_task(server.handle_browser_websocket(one))
+        await started.wait()  # first redemption waits in the handshake
+        other = asyncio.create_task(server.handle_browser_websocket(two))
+        try:
+            await _until(lambda: two.sent or two.close_codes)
+            assert two.close_codes == [1008] and two.sent == []
+            accepting.set()
+            await _until(lambda: one.sent)
+            next_token = json.loads(one.sent[0])["resume_token"]
+            assert server.gateway_resumes[next_token] is call
+        finally:
+            accepting.set()
+            call.end()
+            await asyncio.gather(task, other)
+        assert server.gateway_resumes == {}
+
+    asyncio.run(asyncio.wait_for(_main(), 10))
+
+
+@pytest.mark.parametrize("failure", ["accept", "ready"])
+def test_failed_fallback_handshake_preserves_the_attached_browsers_token(
+    tmp_path, failure: str
+) -> None:
+    class _Retry(_Socket):
+        def __init__(self, token: str) -> None:
+            super().__init__()
+            self.query_params = {"resume": token}
+
+        async def accept(self) -> None:
+            if failure == "accept":
+                raise WebSocketDisconnect(1006)
+
+        async def send_text(self, message: str) -> None:
+            raise WebSocketDisconnect(1006)
+
+    async def _main() -> None:
+        server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+        server.gateway_redeem_url = "http://fo/redeem"
+        call = resumable.ResumableSocket(_Socket(), server.gateway_resumes)
+        fallback = call.issue_token()
+        current = call.issue_token()
+        attached = _Socket()
+        call.attach(attached, rejoined_with=fallback)
+        await server.handle_browser_websocket(_Retry(fallback))
+        attached.incoming.put_nowait({"type": "websocket.receive", "text": "hi"})
+        assert (await call.receive())["text"] == "hi"
+        assert server.gateway_resumes.get(current) is call
+        assert fallback not in server.gateway_resumes
+        call.end()
+        assert server.gateway_resumes == {}
+
+    asyncio.run(asyncio.wait_for(_main(), 10))
+
+
+def test_a_rejoin_lost_before_ready_does_not_strand_the_call(tmp_path) -> None:
+    """gptme/gptme-contrib#2870: the rejoin's `ready` (with the next token)
+    cannot be sent; the browser holds only the token it just used."""
+
+    class _Rejoining(_Socket):
+        def __init__(self, token: str, fail_send: bool = False) -> None:
+            super().__init__()
+            self.query_params = {"resume": token}
+            self.fail_send = fail_send
+
+        async def accept(self) -> None:
+            pass
+
+        async def send_text(self, message: str) -> None:
+            if self.fail_send:
+                raise WebSocketDisconnect(1006)
+            await super().send_text(message)
+
+    async def _main() -> None:
+        server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+        server.gateway_redeem_url = "http://fo/redeem"
+        first = _Socket()
+        call = resumable.ResumableSocket(first, server.gateway_resumes, 5.0)
+        token = call.issue_token()
+        receiving = asyncio.create_task(call.receive())
+        first.drop(1006)
+        await asyncio.sleep(0.01)
+
+        await server.handle_browser_websocket(_Rejoining(token, fail_send=True))
+        assert not call.ended
+
+        retry = _Rejoining(token)
+        task = asyncio.create_task(server.handle_browser_websocket(retry))
+        await _until(lambda: retry.sent or retry.close_codes)
+        assert retry.close_codes == []
+        assert json.loads(retry.sent[0])["resumed"] is True
+        call.end()
+        await asyncio.gather(task, receiving)
+        assert server.gateway_resumes == {}
+
+    asyncio.run(asyncio.wait_for(_main(), 10))
+
+
+def test_live_unconfirmed_rejoin_can_be_replaced_before_server_detects_loss(
+    monkeypatch, tmp_path
+) -> None:
+    """No FIN/RST or disconnect event from the rejoined link: a mobile browser
+    that missed ready must retry without waiting for server keepalive timeout."""
+    live = _Live(monkeypatch, tmp_path, grace=5.0)
+
+    async def _case() -> None:
+        ws, ready = await live.join("ticket=t1&resumable=1")
+        ws2, lost = await live.join(f"resume={ready['resume_token']}")
+        # Leave ws2 open and silent: the server cannot distinguish this from
+        # a blackholed mobile connection whose ready frame never arrived.
+        ws3, again = await live.join(f"resume={ready['resume_token']}")
+        assert again["resumed"] is True
+        assert again["resume_token"] != lost["resume_token"]
+        await ws2.wait_closed()  # superseded link cannot end the call
+        assert live.clients[0].disconnect_kwargs is None
+        await _refused(live, lost["resume_token"])
+
+        await ws3.send(json.dumps({"type": "commit"}))
+        await _until(lambda: live.clients[0].commit_count == 1)
+        # Confirmation retires the fallback even while ws3 is still alive.
+        await _refused(live, ready["resume_token"])
+        ws4, last = await live.join(f"resume={again['resume_token']}")
+        assert last["resumed"] is True
+        assert len(live.clients) == 1 and live.redeemed == ["t1"]
+        await ws4.close(code=1000)
+        await _until(lambda: live.clients[0].disconnect_kwargs is not None)
+        await ws.wait_closed()
+        await ws3.wait_closed()
+        assert live.server.gateway_resumes == {}
+
+    live.run(_case)
+
+
+@pytest.mark.parametrize("server_noticed", [True, False])
+def test_live_rejoin_lost_before_the_browser_spoke_keeps_its_token(
+    monkeypatch, tmp_path, server_noticed: bool
+) -> None:
+    """The `ready` was sent but may never have arrived: until the browser sends
+    something over the rejoined websocket, the token it came with still works,
+    also while the server still thinks that websocket is connected (a silent
+    mobile drop is only noticed when keepalive gives up)."""
+    live = _Live(monkeypatch, tmp_path, grace=5.0)
+
+    async def _case() -> None:
+        ws, ready = await live.join("ticket=t1&resumable=1")
+        ws.transport.abort()
+        ws2, _lost = await live.join(f"resume={ready['resume_token']}")
+        if server_noticed:
+            ws2.transport.abort()  # as if `ready` never reached the browser
+            await asyncio.sleep(0.1)
+
+        ws3, again = await live.join(f"resume={ready['resume_token']}")
+        assert again["resumed"] is True
+        await ws3.send(json.dumps({"type": "commit"}))
+        await _until(lambda: live.clients[0].commit_count == 1)
+        ws3.transport.abort()  # this time the browser had spoken: it got `ready`
+        await asyncio.sleep(0.1)
+        await _refused(live, ready["resume_token"])
+        ws4, last = await live.join(f"resume={again['resume_token']}")
+        assert last["resumed"] is True and len(live.clients) == 1
+        await ws4.close(code=1000)
+        await _until(lambda: live.clients[0].disconnect_kwargs is not None)
+        assert live.server.gateway_resumes == {}
 
     live.run(_case)
