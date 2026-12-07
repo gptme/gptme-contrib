@@ -141,6 +141,27 @@ def test_removed_and_context_lines_are_not_scanned(tmp_path: Path):
     assert "new" in scanned and "BADWORD" not in scanned
 
 
+def test_merge_conflict_resolution_is_scanned(tmp_path: Path):
+    """Both parents and every message are clean; only the conflict
+    resolution adds BADWORD. `git log -p` alone omits merge diffs."""
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "other")
+    _commit(repo, "theirs\n", "chore: theirs")
+    _git(repo, "checkout", "-q", "feature")
+    _commit(repo, "ours\n", "chore: ours")
+    merge = subprocess.run(
+        ["git", "merge", "-q", "other"], cwd=repo, capture_output=True, text=True
+    )
+    assert merge.returncode != 0  # conflict on f.txt
+    (repo / "f.txt").write_text("ours\ntheirs\nBADWORD\n")
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-q", "--no-edit", "-m", "Merge branch 'other'")
+    sha = _git(repo, "rev-parse", "HEAD")
+    result = _push(tmp_path, repo, sha)
+    assert result.returncode == 1, result.stderr
+    assert "PUSH BLOCKED" in result.stderr
+
+
 def test_new_branch_scans_commits_only_other_remotes_have(tmp_path: Path):
     """Commits on a different remote's tracking ref are not published to the
     destination, so they must still be scanned."""
