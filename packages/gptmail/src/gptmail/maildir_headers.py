@@ -18,7 +18,7 @@ def imported_from_headers(message: Message) -> list[str]:
     raw_from = [
         # Unfold without adding whitespace to quoted local parts, then sanitize
         # remaining line breaks so they cannot forge markdown header lines.
-        re.sub(r"[\r\n]+", " ", re.sub(r"\r?\n(?=[ \t])", "", value))
+        re.sub(r"[\r\n]+", " ", re.sub(r"(?:\r\n|\r|\n)(?=[ \t])", "", value))
         for name, value in message.raw_items()
         if name.lower() == "from"
     ]

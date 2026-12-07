@@ -59,7 +59,7 @@ def test_sync_admits_only_the_original_sender(
         assert candidates[0].sender == "erik@example.com"
 
 
-@pytest.mark.parametrize("fold", ["\r\n ", "\n ", "\r\n\t", "\r\n  "])
+@pytest.mark.parametrize("fold", ["\r\n ", "\n ", "\r ", "\r\n\t", "\r\n  "])
 def test_sync_unfolds_quoted_sender_without_adding_whitespace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fold: str
 ) -> None:
