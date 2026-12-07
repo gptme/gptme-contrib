@@ -172,3 +172,22 @@ def test_main_emits_deny_json_and_fails_open() -> None:
         check=True,
     )
     assert proc.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "echo 'set -o pipefail'",
+        "printf '%s' 'set -euo pipefail'",
+        "set -o pipefail | cat",
+        "(set -o pipefail)",
+    ],
+)
+def test_pipefail_text_or_child_shell_does_not_protect_later_pipeline(
+    prefix: str,
+) -> None:
+    assert hook.find_violation(f"{prefix}; pytest | tail -1 && git commit -m x") == (
+        "pytest",
+        "tail",
+        "git commit",
+    )

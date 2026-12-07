@@ -873,3 +873,21 @@ def test_refresh_default_roots_skip_home_ancestors(
         expected.insert(0, Path(cwd))
     assert calls == [expected]
     assert json.loads(capsys.readouterr().out)["indexed_paths"] == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -oE -e '^[A-Z_]+=' -e '.*' .env",
+        "cat .env | grep -oE -e '^[A-Z_]+=' -e '.*'",
+        "grep -oE -e '^[A-Z_]+=' -f patterns .env",
+    ],
+)
+def test_only_matching_requires_all_patterns_names_only(command: str) -> None:
+    assert _reason(command) is not None
+
+
+@pytest.mark.parametrize("context", ["-A1", "-B1", "-C1", "--after-context=1"])
+def test_recursive_grep_context_can_print_values(tmp_path: Path, context: str) -> None:
+    (tmp_path / ".env").write_text("# comment\nSYNTHETIC_KEY=value\n# comment\n")
+    assert _reason_in(f"grep -r {context} '^# comment' .", tmp_path) is not None

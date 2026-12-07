@@ -370,7 +370,13 @@ def find_violation(command: str) -> tuple[str, str, str] | None:
     pipelines = split_pipelines(command)
     pipefail_from = None
     for idx, stages in enumerate(pipelines):
-        if pipefail_from is None and any(_PIPEFAIL_RE.search(s) for s in stages):
+        # Only a standalone option change affects the parent shell. Text in
+        # echo/printf, a subshell, or a pipeline stage does not enable it here.
+        if (
+            pipefail_from is None
+            and len(stages) == 1
+            and _PIPEFAIL_RE.fullmatch(stages[0])
+        ):
             pipefail_from = idx
     for idx, stages in enumerate(pipelines):
         if len(stages) < 2 or (pipefail_from is not None and pipefail_from <= idx):

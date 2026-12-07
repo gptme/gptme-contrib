@@ -387,10 +387,15 @@ def _grep_is_names_only(stage: str) -> bool:
     tokens = _command_tokens(stage)
     if not tokens or tokens[0] not in _GREP_COMMANDS:
         return False
-    letters, pattern, _files = _grep_parts(tokens[1:])
-    if set(letters) & set("lcqL"):
+    g = _parse_grep(tokens[1:])
+    if set(g.letters) & set("lcqL"):
         return True
-    return "o" in letters and pattern is not None and _is_name_pattern(pattern)
+    return (
+        "o" in g.letters
+        and not g.pattern_file
+        and bool(g.patterns)
+        and all(_is_name_pattern(pattern) for pattern in g.patterns)
+    )
 
 
 _GLOB_CHARS_RE = re.compile(r"[*?\[]")
@@ -643,7 +648,17 @@ def _python_regexes(pattern: str, letters: str) -> list[re.Pattern[str]] | None:
 
 def _pattern_hits_values(g: _Grep, path: str) -> bool:
     """True when grep would print a NAME=value line of a credential file."""
-    if g.pattern_file or "v" in g.letters or not g.patterns:
+    if (
+        g.pattern_file
+        or "v" in g.letters
+        or not g.patterns
+        or set(g.letters) & set("ABC")
+        or any(
+            opt.partition("=")[0]
+            in {"--context", "--before-context", "--after-context"}
+            for opt in g.long_opts
+        )
+    ):
         return True
     try:
         lines = Path(path).read_text(errors="replace").splitlines()
