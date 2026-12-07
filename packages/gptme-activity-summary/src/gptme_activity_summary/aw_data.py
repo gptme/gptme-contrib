@@ -12,7 +12,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -84,6 +84,8 @@ class AWActivity:
     # caller can certify the totals it prints. None when categories were not queried,
     # or when the category query failed (then ``warnings`` says so).
     category_source: str | None = None
+    # Concurrent agent sessions sum to session-seconds, not human active time.
+    time_basis: Literal["window", "agent-session"] = "window"
 
     @property
     def total_active_hours(self) -> float:

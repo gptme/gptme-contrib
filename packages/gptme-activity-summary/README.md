@@ -138,12 +138,87 @@ coverage diagnostics, with no application or GitHub activity, skips the model.
 | `smart` | Daily + weekly/monthly when due | `--date`, `--repo` |
 | `backfill` | Daily summaries for a date range | `--from` (required), `--to`, `--force`, `--repo` |
 | `standup` | Standup context from recent journal outcomes | `--since` (`24h`, `3d`, ISO time), `--format json\|text`, `--limit`, `--include-low-signal` |
+| `drift` | Compare dated intentions with AW category time, locally | `--intents`, `--days`, `--end`, `--source`, `--aw-host`, `--workspace`, `--limit`, `--format` |
 | `stats` | Journal entry and existing-summary counts | — |
 
 Global options: `-v/--verbose`, `--dry-run` (print without saving).
 
 `--repo` defaults to the workspace's own `origin` repository plus the gptme
 project repos.
+
+## Intent and activity drift
+
+`drift` compares **explicit category-share intentions** with complete UTC days
+of ActivityWatch time. It runs locally, without a model, and prints candidate
+questions with daily evidence. It does not send notifications or write files.
+The intended consumer is a daily briefing that owns delivery and feedback.
+
+Create a version-1 YAML intent ledger (the order is your priority order):
+
+```yaml
+version: 1
+intents:
+  - id: release-week
+    statement: Give the release at least half my recorded work time
+    category: [Work, Release]
+    declared_on: 2026-12-01
+    through: 2026-12-10
+    min_share: 0.5
+```
+
+Dates are inclusive. Category paths match whole components and descendants, so
+`[Work, Release]` includes `[Work, Release, Build]`, but not `[Work, Releases]`.
+Shares are user-supplied fractions in `(0, 1]`; priorities or prose are never
+silently converted into time targets. To re-plan, close the old `through` date
+and append a new intention with a new id. Keep old records for context.
+
+```bash
+# Last three complete UTC days; --aw-host selects one machine
+# The ledger below must have intentions applicable to the selected dates.
+gptme-activity-summary drift --intents intents.yaml --aw-host laptop
+
+# Read a longer window or print the questions and evidence as text
+gptme-activity-summary drift --intents intents.yaml --days 7 --format text
+
+# Agent sessions, scoped to an exact workspace label and host
+gptme-activity-summary drift --intents intents.yaml --source agent-session \
+  --aw-host workstation --workspace my-agent
+```
+
+For agent sessions, categories are **single-component watcher category labels**
+(e.g. `[code]`). A hierarchical intent against this flat source explicitly
+abstains. An applicable category with no observed time still counts as zero,
+so a wholly neglected intention can fire; a typo cannot be inferred from absence
+alone. Use exact category labels from the watcher or AW settings. Time is summed **session time**, including concurrent sessions;
+it can exceed 24 hours per day and does not measure human active time. Session
+contents, model names, window titles and URLs are not included in drift output.
+
+A finding requires at least three consecutive complete days after declaration,
+and a share below the target on **every** eligible day in the requested window.
+One off-day does not fire. The detector abstains on stale data (latest day more
+than two days old), gaps, mixed hosts or time bases, less than one recorded hour
+per day, over 20% uncategorized time, unavailable category rules or ambiguous
+sources. Window time also needs AFK filtering. Optional browser coverage does
+not affect category drift. All calculations use the category aggregation's own
+total as the denominator, avoiding a second fetch for the same evidence.
+
+`--end` selects the last observation day, while freshness is always measured
+against the real current UTC date. Only yesterday and the day before are fresh;
+older windows explicitly abstain. This command supplies current briefing
+candidates. A historical replay mode is outside this initial interface.
+
+JSON distinguishes `findings`, `silent` and `abstained`. Findings include the
+original statement and dates, target, hostname, time basis, daily matched/total
+seconds, observed shares and largest category. Missing observations never count
+as zero effort. Totals describe recorded time, not unobserved work or outcomes.
+The thresholds are conservative initial heuristics tested on synthetic cases;
+they have not been calibrated against human feedback.
+
+The default budget is two questions **per invocation** (`--limit 1..3`). A daily
+interruption cap, seven-day dismissal suppression and endorsement tracking belong
+to the delivering briefing and are not implemented by this primitive. Repeated
+manual invocations can repeat questions. Human data needs the user's own intent
+ledger and local AW access; no service or background collection is installed.
 
 ## Configuration
 

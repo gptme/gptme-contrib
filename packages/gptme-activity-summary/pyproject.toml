@@ -26,6 +26,8 @@ dependencies = [
     "click>=8.0",
     "aw-client>=0.5.8",
     "json-repair>=0.61.0",
+    "PyYAML>=6.0",
+    "aw-core>=0.5.13",
 ]
 
 [project.urls]

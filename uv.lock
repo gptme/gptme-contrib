@@ -1646,10 +1646,12 @@ version = "0.1.0"
 source = { editable = "packages/gptme-activity-summary" }
 dependencies = [
     { name = "aw-client" },
+    { name = "aw-core" },
     { name = "click" },
     { name = "gptme" },
     { name = "gptme-sessions" },
     { name = "json-repair" },
+    { name = "pyyaml" },
 ]
 
 [package.optional-dependencies]
@@ -1666,6 +1668,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aw-client", specifier = ">=0.5.8" },
+    { name = "aw-core", specifier = ">=0.5.13" },
     { name = "click", specifier = ">=8.0" },
     { name = "gptme", git = "https://github.com/gptme/gptme.git?branch=master" },
     { name = "gptme-sessions", editable = "packages/gptme-sessions" },
@@ -1675,6 +1678,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0" },
     { name = "pytest-cov", marker = "extra == 'test'", specifier = ">=4.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
 ]
 provides-extras = ["dev", "test"]
 
