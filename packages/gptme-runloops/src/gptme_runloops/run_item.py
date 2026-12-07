@@ -80,9 +80,12 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from gptme_runloops.merge_lifecycle import (
@@ -1739,10 +1742,7 @@ def plan_item(
         claim_mode=claim_mode,
         claim_key=claim_key,
         claim_agent=claim_agent if claim_key else None,
-        ack_intent=(
-            "assigned_issue" in item.types
-            and "pending_reply_followup" not in item.detail
-        ),
+        ack_intent="assigned_issue" in item.types,
         arc_id=arc.arc_id if arc else None,
         runner_argv=runner_argv,
         runner_env=runner_env,
@@ -1881,34 +1881,46 @@ def _run_assigned_issue_ack(
     plan: ItemPlan,
     config: RunItemConfig,
     hooks: RunItemHooks,
-    latency_context_json: str,
+    latency_context_json: str = "[]",
+    stop_file: Path | None = None,
 ) -> str:
-    """p-m.sh:645-665 — early ack for assigned issues; failures tolerated."""
+    """Delegate first-response gating to the agent's acknowledgement hook."""
     if not plan.ack_intent or hooks.assigned_issue_ack is None:
         return ""
+    options = {
+        "--repo-root": str(config.workspace),
+        "--repo": item.repo,
+        "--number": item.number_str,
+        "--author": config.author,
+    }
+    if stop_file is not None:
+        options.update(
+            {
+                "--title": item.title,
+                "--latency-context-json": latency_context_json,
+                "--backend": plan.backend,
+                "--session-id": plan.session_id,
+                "--stop-file": str(stop_file),
+                "--max-wait-seconds": str(plan.timeout),
+                "--detail": item.detail,
+            }
+        )
+    argv = [*hooks.assigned_issue_ack]
+    argv.extend(part for pair in options.items() for part in pair)
+    argv.append("--cleanup" if stop_file is None else "--await-response")
     try:
         proc = hooks.run_cmd(
-            [
-                *hooks.assigned_issue_ack,
-                "--repo-root",
-                str(config.workspace),
-                "--repo",
-                item.repo,
-                "--number",
-                item.number_str,
-                "--title",
-                item.title,
-                "--author",
-                config.author,
-                "--latency-context-json",
-                latency_context_json,
-            ],
+            argv,
             capture_output=True,
             text=True,
             cwd=str(config.workspace),
+            timeout=plan.timeout + 30,
         )
         result = (proc.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
+        if proc.returncode:
+            _log(f"WARN: assigned-issue ack exited {proc.returncode}: {proc.stderr}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log(f"WARN: assigned-issue ack failed: {exc}")
         result = ""
     if result:
         _log(f"Assigned-issue ack: {result}")
@@ -2004,9 +2016,8 @@ def execute_plan(
     callers must explicitly include needed credentials and execution settings.
     Other hooks and subprocesses are outside this runner-only boundary.
 
-    ``latency_context_json`` / ``ack_result_json`` are captured by the caller
-    BEFORE the coordination claim, preserving the bash ordering
-    (p-m.sh:614-676: latency capture → ack → claim → worker).
+    After the caller acquires coordination, the optional ack hook waits for the
+    first response alongside the runner and supplies ``ack_result_json`` telemetry.
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
@@ -2057,17 +2068,39 @@ def execute_plan(
     env["BOB_AUTONOMOUS_AGENT_ID"] = f"project-monitoring-{os.getpid()}"
     env["BOB_SESSION_PID"] = str(os.getpid())
     exit_code = 0
-    try:
-        proc = hooks.run_cmd(
-            plan.runner_argv,
-            cwd=str(config.workspace),
-            env=env,
-            stdin=subprocess.DEVNULL,
-        )
-        exit_code = proc.returncode
-    except (OSError, subprocess.SubprocessError) as exc:
-        _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
-        exit_code = 1
+    with ExitStack() as stack:
+        ack_future = None
+        stop_file = None
+        if plan.ack_intent and hooks.assigned_issue_ack is not None:
+            ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
+            stop_file = Path(ack_dir) / "stop"
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            # Keep hooks.run_cmd as the side-effect seam (including test fakes).
+            ack_future = executor.submit(
+                _run_assigned_issue_ack,
+                item,
+                plan,
+                config,
+                hooks,
+                latency_context_json,
+                stop_file,
+            )
+        try:
+            proc = hooks.run_cmd(
+                plan.runner_argv,
+                cwd=str(config.workspace),
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+            exit_code = proc.returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
+            exit_code = 1
+        finally:
+            if stop_file is not None:
+                stop_file.touch()
+            if ack_future is not None:
+                ack_result_json = ack_future.result()
 
     duration = int(time.time()) - started_epoch
 
@@ -2885,6 +2918,9 @@ def run_post_session(
             delivery_outcome = "failed"
             needs_fallback = "false"
             fallback_posted = "false"
+        # The hook verifies substantive delivery itself; the check's permissive
+        # fallback outcome is not sufficient evidence to remove a reaction.
+        _run_assigned_issue_ack(item, plan, config, hooks)
         if delivery_outcome == "orphan_no_delivery":
             _log(
                 f"WARN: PM delivery post-condition FAILED — {plan.repo}#{plan.number}: "
@@ -3864,12 +3900,7 @@ def run_work_file(
                 _log(f"Rate-limited: skipping item {index} and remaining items")
                 break
 
-            # Bash ordering (p-m.sh:614-676): latency capture and the
-            # assigned-issue ack happen BEFORE the coordination claim.
             latency_context_json = _capture_latency_context(item, config, hooks)
-            ack_result_json = _run_assigned_issue_ack(
-                item, plan, config, hooks, latency_context_json
-            )
 
             if not _acquire_claim(plan, config, hooks):
                 _append_ledger(
@@ -3892,7 +3923,6 @@ def run_work_file(
                     ambient_env=ambient,
                     runner_base_env=item_runner_env,
                     latency_context_json=latency_context_json,
-                    ack_result_json=ack_result_json,
                 )
                 if item_outcome.counted_failure:
                     failures += 1

@@ -509,12 +509,12 @@ def test_plan_agent_msg_prompt_uses_supervisor_claimer(tmp_path, monkeypatch) ->
     assert "pm-agent-msg-$$" not in plan.prompt
 
 
-def test_plan_pending_reply_followup_skips_ack(tmp_path) -> None:
+def test_plan_pending_reply_followup_acks(tmp_path) -> None:
     item = make_item(
         types=["assigned_issue"], detail="pending_reply_followup; updated: x"
     )
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
-    assert plan.ack_intent is False
+    assert plan.ack_intent is True
 
 
 def test_plan_notification_has_no_claim(tmp_path) -> None:
