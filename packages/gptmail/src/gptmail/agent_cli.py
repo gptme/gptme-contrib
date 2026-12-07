@@ -723,11 +723,12 @@ def _message_id_candidates(message_id: str) -> list[str]:
     Callers routinely have a message *stem* or a timestamp prefix in hand (from a
     journal, a task file, or an agent mail notification) rather than the exact
     inbox filename, so a bare stem must resolve to its ``.md`` file.
+    Only ``.md`` files are messages (``list`` and ``pending`` glob ``*.md``), so
+    a suffix-less file never resolves.
     """
-    candidates = [message_id]
-    if Path(message_id).suffix != ".md":
-        candidates.append(f"{message_id}.md")
-    return candidates
+    if Path(message_id).suffix == ".md":
+        return [message_id]
+    return [f"{message_id}.md"]
 
 
 def _prefix_matches(base: Path, message_id: str) -> list[Path]:
@@ -764,8 +765,9 @@ def _message_matches(
     if not message_id:
         return []
     mailboxes = [_normalize_mailbox(mailbox)] if mailbox is not None else _known_mailboxes()
-    # Exhaust exact filenames (then stems) across the whole scope before trying
-    # prefixes. A prefix in default must not shadow an exact id in a named mailbox.
+    # An explicit ``name.md`` names one file in any mailbox and never falls back
+    # to prefixes. A bare id resolves by stem and prefix together across the
+    # whole scope, and is ambiguous when both hit different messages.
     for candidate in _message_id_candidates(message_id):
         matches = []
         for mailbox_name in mailboxes:
@@ -773,8 +775,19 @@ def _message_matches(
             if path is not None and path.is_file():
                 matches.append((mailbox_name, path))
         if matches:
+            if allow_prefix and candidate != message_id:
+                # A bare id that names one file and prefixes others is ambiguous:
+                # pulled filenames are peer-chosen, so an exact stem hit must not
+                # shadow the message the prefix was meant to select.
+                seen = {(mailbox_name, path.name) for mailbox_name, path in matches}
+                matches += [
+                    (mailbox_name, path)
+                    for mailbox_name in mailboxes
+                    for path in _prefix_matches(_mailbox_root(mailbox_name) / folder, message_id)
+                    if (mailbox_name, path.name) not in seen
+                ]
             return matches
-    if not allow_prefix:
+    if not allow_prefix or Path(message_id).suffix == ".md":
         return []
     return [
         (mailbox_name, path)
@@ -1709,7 +1722,7 @@ def _pull_destination(row: dict, *, fallback_mailbox: str) -> Path | None:
     filename = str(row.get("file") or "")
     # Pending rows originate on another host. Requiring a basename protects
     # both the local destination and the separately constructed remote source.
-    if not filename or Path(filename).name != filename:
+    if not filename or Path(filename).name != filename or Path(filename).suffix != ".md":
         return None
     row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
     inbox = _mailbox_root(row_mailbox) / "inbox"

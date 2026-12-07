@@ -561,7 +561,9 @@ def test_pull_as_override(pull_workspace: Path, monkeypatch: pytest.MonkeyPatch)
     assert payload["new_count"] == 1, "pull --as bob must fetch message addressed to bob"
 
 
-@pytest.mark.parametrize("filename", ["../../../../escaped.md", "subdir/message.md"])
+@pytest.mark.parametrize(
+    "filename", ["../../../../escaped.md", "subdir/message.md", "20261207-1015", "x.md.txt"]
+)
 def test_pull_refuses_unsafe_remote_filename(
     pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, filename: str
 ) -> None:
