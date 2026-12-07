@@ -63,6 +63,9 @@ def _push(
         CHECK_LOG=str(tmp_path / "check.log"),
         BOB_SKIP_GLOBAL_PREPUSH="1",
         BOB_SKIP_PREPUSH_TESTS="1",
+        # The worktree push guard would otherwise claim the fake branch in the
+        # live coordination database.
+        COORDINATION_DB=str(tmp_path / "coord.db"),
     )
     env.update(extra)
     if configure:
@@ -127,6 +130,9 @@ def test_removed_and_context_lines_are_not_scanned(tmp_path: Path):
         CHECK_LOG=str(tmp_path / "check.log"),
         BOB_SKIP_GLOBAL_PREPUSH="1",
         BOB_SKIP_PREPUSH_TESTS="1",
+        # The worktree push guard would otherwise claim the fake branch in the
+        # live coordination database.
+        COORDINATION_DB=str(tmp_path / "coord.db"),
     )
     result = subprocess.run(
         [str(HOOK), "origin", URL],
@@ -220,6 +226,9 @@ def test_non_github_url_is_not_checked(tmp_path: Path):
         CHECK_LOG=str(tmp_path / "check.log"),
         BOB_SKIP_GLOBAL_PREPUSH="1",
         BOB_SKIP_PREPUSH_TESTS="1",
+        # The worktree push guard would otherwise claim the fake branch in the
+        # live coordination database.
+        COORDINATION_DB=str(tmp_path / "coord.db"),
     )
     result = subprocess.run(
         [str(HOOK), "origin", "https://example.com/r.git"],
