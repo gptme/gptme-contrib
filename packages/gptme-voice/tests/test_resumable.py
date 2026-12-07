@@ -417,6 +417,66 @@ def test_current_and_fallback_cannot_start_concurrent_rejoins(tmp_path) -> None:
     asyncio.run(asyncio.wait_for(_main(), 10))
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_superseded_ready_send_cannot_replace_or_roll_back_a_newer_rejoin(
+    tmp_path, failure: bool
+) -> None:
+    async def _main() -> None:
+        server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+        server.gateway_redeem_url = "http://fo/redeem"
+        original = _Socket()
+        call = resumable.ResumableSocket(original, server.gateway_resumes)
+        initial_token = call.issue_token()
+        sent = asyncio.Event()
+        finish_send = asyncio.Event()
+
+        class _Rejoining(_Socket):
+            def __init__(self, token: str, slow: bool = False) -> None:
+                super().__init__()
+                self.query_params = {"resume": token}
+                self.slow = slow
+
+            async def accept(self) -> None:
+                pass
+
+            async def send_text(self, message: str) -> None:
+                await super().send_text(message)
+                if self.slow:
+                    sent.set()  # ready reached the browser before send returned
+                    await finish_send.wait()
+                    if failure:
+                        raise WebSocketDisconnect(1006)
+
+        one = _Rejoining(initial_token, slow=True)
+        first = asyncio.create_task(server.handle_browser_websocket(one))
+        second = None
+        try:
+            await sent.wait()
+            intermediate = json.loads(one.sent[0])["resume_token"]
+            two = _Rejoining(intermediate)
+            second = asyncio.create_task(server.handle_browser_websocket(two))
+            await _until(lambda: original.close_codes)  # second handshake attached
+            latest = json.loads(two.sent[0])["resume_token"]
+            finish_send.set()
+            await asyncio.wait_for(first, 1)
+            assert server.gateway_resumes.get(latest) is call
+            assert initial_token not in server.gateway_resumes
+            # The last completed handshake keeps both the media link and its
+            # fallback, even if the earlier send returns late or raises.
+            two.incoming.put_nowait({"type": "websocket.receive", "text": "latest"})
+            assert (await asyncio.wait_for(call.receive(), 1))["text"] == "latest"
+            await call.send_text("audio-status")
+            assert two.sent[-1] == "audio-status"
+            assert intermediate not in server.gateway_resumes
+        finally:
+            finish_send.set()
+            call.end()
+            await asyncio.gather(first, *([second] if second is not None else []))
+        assert server.gateway_resumes == {}
+
+    asyncio.run(asyncio.wait_for(_main(), 10))
+
+
 @pytest.mark.parametrize("failure", ["accept", "ready"])
 def test_failed_fallback_handshake_preserves_the_attached_browsers_token(
     tmp_path, failure: str
