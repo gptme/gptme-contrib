@@ -1021,22 +1021,29 @@ class OpenAIRealtimeClient:
         Used to deliver async subagent results back into the voice conversation.
         """
         logger.info(f"Injecting message: {text[:100]}...")
-        await self._send_event(
-            "conversation.item.create",
-            {
-                "item": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": f"[Subagent result]: {text}",
-                        }
-                    ],
-                }
-            },
-        )
-        await self._send_event("response.create", {})
+        # A subagent task spawned from a tool callback inherits that tool's
+        # socket binding. Its result is a new user message for the current
+        # connection, not output for the old call, so it is not stale.
+        token = _TOOL_TASK_SOCKET.set(None)
+        try:
+            await self._send_event(
+                "conversation.item.create",
+                {
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": f"[Subagent result]: {text}",
+                            }
+                        ],
+                    }
+                },
+            )
+            await self._send_event("response.create", {})
+        finally:
+            _TOOL_TASK_SOCKET.reset(token)
 
     @staticmethod
     def _should_auto_respond_after_function_output(name: str, result: Any) -> bool:
