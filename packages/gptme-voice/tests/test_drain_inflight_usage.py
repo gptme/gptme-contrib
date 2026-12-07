@@ -221,3 +221,295 @@ def test_cancel_send_backpressure_does_not_outlive_grace(monkeypatch) -> None:
             await client.disconnect()
 
     asyncio.run(_exercise())
+
+
+def test_slow_tool_at_hangup_still_has_its_reply_billed(monkeypatch) -> None:
+    """A tool running through teardown must not hide its reply's response.done."""
+
+    async def _exercise() -> tuple[list[dict], float]:
+        fake_ws = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return fake_ws
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+        )
+        got: list[dict] = []
+        tool_cancelled = asyncio.Event()
+
+        async def _slow_tool(_name: str, _args: dict) -> dict:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                tool_cancelled.set()
+                raise
+            return {"ok": True}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_response_usage = got.append
+        client.on_function_call = _slow_tool
+        await client.connect()
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event(
+            {"type": "response.created", "response": {"id": "r1"}}
+        )
+        await fake_ws.feed(
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "c1",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+        )
+        await fake_ws.feed(
+            {
+                "type": "response.done",
+                "response": {"id": "r1", "status": "completed", "usage": USAGE},
+            }
+        )
+        server = VoiceServer.__new__(VoiceServer)
+        started = time.monotonic()
+        await VoiceServer._disconnect_realtime_client(server, client)
+        elapsed = time.monotonic() - started
+        assert tool_cancelled.is_set(), "tool task outlived the client"
+        return got, elapsed
+
+    got, elapsed = asyncio.run(_exercise())
+    assert [r["id"] for r in got] == ["r1"], "reply behind a slow tool never billed"
+    bound = srv._CALL_END_DRAIN_TIMEOUT_SECONDS + oc._DRAIN_CANCEL_GRACE_SECONDS
+    assert elapsed < bound + 0.25
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ["response.function_call", "response.function_call_arguments.done"],
+)
+@pytest.mark.parametrize("failure", ["callback", "arguments", "serialization"])
+def test_failed_tool_returns_error_and_requests_reply(
+    monkeypatch, event_type, failure
+) -> None:
+    """A failed tool must resolve its call, not leave a live session silent."""
+
+    async def _exercise() -> None:
+        class ReplySocket(_QueuedWebSocket):
+            def __init__(self) -> None:
+                super().__init__()
+                self.reply_requested = asyncio.Event()
+
+            async def send(self, message: str) -> None:
+                await super().send(message)
+                if json.loads(message)["type"] == "response.create":
+                    self.reply_requested.set()
+
+        socket = ReplySocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        called = []
+
+        async def _tool(name: str, args: dict):
+            called.append((name, args))
+            if failure == "callback":
+                raise RuntimeError("private internal detail")
+            return object()  # A non-JSON result must also resolve the call.
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _tool
+        await client.connect()
+        socket.sent.clear()
+        try:
+            await socket.feed(
+                {
+                    "type": event_type,
+                    "call_id": "c1",
+                    "name": "subagent",
+                    "arguments": "{" if failure == "arguments" else "{}",
+                }
+            )
+            await asyncio.wait_for(socket.reply_requested.wait(), timeout=0.5)
+            assert [e["type"] for e in socket.sent] == [
+                "conversation.item.create",
+                "response.create",
+            ]
+            item = socket.sent[0]["item"]
+            assert item["type"] == "function_call_output"
+            assert item["call_id"] == "c1"
+            assert json.loads(item["output"])["error"]
+            assert "private internal detail" not in item["output"]
+            assert len(called) == (0 if failure == "arguments" else 1)
+            assert not client._receive_task.done()
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_short_tool_finishes_inside_hangup_drain_budget(monkeypatch) -> None:
+    """response.done must not shorten a running tool's bounded drain window."""
+
+    async def _exercise() -> None:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        started = asyncio.Event()
+        completed = asyncio.Event()
+        billed = asyncio.Event()
+
+        async def _tool(_name: str, _args: dict) -> dict:
+            started.set()
+            await asyncio.sleep(0.1)
+            completed.set()
+            return {"status": "dispatched"}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _tool
+        client.on_response_usage = lambda _response: billed.set()
+        await client.connect()
+        try:
+            await socket.feed(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "c1",
+                    "name": "subagent",
+                    "arguments": "{}",
+                }
+            )
+            await asyncio.wait_for(started.wait(), timeout=0.5)
+            await socket.feed(
+                {
+                    "type": "response.done",
+                    "response": {"id": "r1", "usage": USAGE},
+                }
+            )
+            await asyncio.wait_for(billed.wait(), timeout=0.5)
+            await client.disconnect(
+                drain_timeout_seconds=0.5, idle_timeout_seconds=0.01
+            )
+            assert completed.is_set(), "short tool was cancelled at idle cutoff"
+            outputs = [
+                e["item"]
+                for e in socket.sent
+                if e["type"] == "conversation.item.create"
+            ]
+            assert len(outputs) == 1
+            assert outputs[0]["call_id"] == "c1"
+            assert not client._tool_tasks
+            assert socket.closed
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize("originating_reply_active", [False, True])
+@pytest.mark.parametrize("next_voice_reply", [False, True])
+def test_tool_replies_wait_for_active_response(
+    monkeypatch, originating_reply_active, next_voice_reply
+) -> None:
+    """Two tool completions must not request overlapping provider responses."""
+
+    async def _exercise() -> None:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = lambda _name, _args: {"ok": True}
+        await client.connect()
+        socket.sent.clear()
+
+        async def _wait_for_count(kind: str, count: int) -> None:
+            async def _poll() -> None:
+                while sum(e["type"] == kind for e in socket.sent) < count:
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(_poll(), timeout=0.5)
+
+        try:
+            if originating_reply_active:
+                await client._handle_event({"type": "response.created"})
+            for call_id in ("c1", "c2"):
+                await socket.feed(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": call_id,
+                        "name": "lookup",
+                        "arguments": "{}",
+                    }
+                )
+            await _wait_for_count("conversation.item.create", 2)
+            if originating_reply_active:
+                assert not any(e["type"] == "response.create" for e in socket.sent)
+                await socket.feed({"type": "response.done", "response": {}})
+                await _wait_for_count("response.create", 1)
+            assert sum(e["type"] == "response.create" for e in socket.sent) == 1
+            await socket.feed({"type": "response.created"})
+            await socket.feed({"type": "response.done", "response": {}})
+            if next_voice_reply:
+                # Both events are queued before the tool waiter can resume.
+                await socket.feed({"type": "response.created"})
+                await asyncio.sleep(0.01)
+                assert sum(e["type"] == "response.create" for e in socket.sent) == 1
+                await socket.feed({"type": "response.done", "response": {}})
+            await _wait_for_count("response.create", 2)
+            assert [
+                e["item"]["call_id"]
+                for e in socket.sent
+                if e["type"] == "conversation.item.create"
+            ] == ["c1", "c2"]
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_short_tool_drains_after_provider_socket_closes(monkeypatch) -> None:
+    """Socket EOF must not cancel side effects that fit in the drain budget."""
+
+    async def _exercise() -> None:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        started = asyncio.Event()
+        completed = asyncio.Event()
+
+        async def _tool(_name: str, _args: dict) -> dict:
+            started.set()
+            await asyncio.sleep(0.1)
+            completed.set()
+            return {"status": "dispatched"}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _tool
+        await client.connect()
+        try:
+            await socket.feed(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "c1",
+                    "name": "subagent",
+                    "arguments": "{}",
+                }
+            )
+            await asyncio.wait_for(started.wait(), timeout=0.5)
+            await socket.close()
+            await client._receive_task
+            await client.disconnect(
+                drain_timeout_seconds=0.5, idle_timeout_seconds=0.01
+            )
+            assert completed.is_set()
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_exercise())
