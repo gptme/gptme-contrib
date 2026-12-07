@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 
 from gptmail import agent_cli, agent_sessions
 from gptmail.agent_cli import agent
@@ -1066,3 +1066,62 @@ def test_stale_prune_waits_for_registry_lock(workspace: Path) -> None:
         holder.join(10)
         pruner.join(10)
     assert not path.exists()
+
+
+def _register_cli(*args: str) -> Result:
+    return CliRunner().invoke(agent, ["session", "register", "steering", *args])
+
+
+def test_same_pid_reregister_keeps_allowlist_when_omitted(workspace: Path) -> None:
+    pid = str(os.getpid())
+    r1 = _register_cli("--pid", pid, "--allowed-senders", "erik")
+    assert r1.exit_code == 0, r1.output
+
+    r2 = _register_cli("--pid", pid, "--harness", "other", "--json")
+    assert r2.exit_code == 0, r2.output
+
+    reg = agent_sessions.get_session(workspace / "messages", "steering")
+    assert reg is not None
+    assert reg["allowed_senders"] == ["erik"]
+
+    session_inbox = workspace / "messages" / "mailboxes" / "session-steering" / "inbox"
+    _write_msg(
+        session_inbox,
+        "20261207-000000-000001-mallory-x.md",
+        sender="mallory",
+        mailbox="session-steering",
+    )
+    r = CliRunner().invoke(
+        agent,
+        ["inbox-watch", "--session", "steering", "--once", "--timeout", "1s", "--interval", "0.1"],
+    )
+    assert r.exit_code == 124, r.output
+    assert "mallory" not in r.output
+
+
+def test_same_pid_reregister_cannot_widen_allowlist_without_force(workspace: Path) -> None:
+    pid = str(os.getpid())
+    assert _register_cli("--pid", pid, "--allowed-senders", "erik").exit_code == 0
+
+    widened = _register_cli("--pid", pid, "--allowed-senders", "erik,mallory")
+    assert widened.exit_code == 1
+    assert "--force" in widened.output
+    reg = agent_sessions.get_session(workspace / "messages", "steering")
+    assert reg is not None and reg["allowed_senders"] == ["erik"]
+
+    # Narrowing or repeating is allowed; --force may replace the policy outright.
+    assert _register_cli("--pid", pid, "--allowed-senders", "ERIK").exit_code == 0
+    forced = _register_cli("--pid", pid, "--force", "--json")
+    assert forced.exit_code == 0, forced.output
+    assert json.loads(forced.output)["allowed_senders"] is None
+
+
+def test_same_pid_reregister_refuses_malformed_stored_allowlist(workspace: Path) -> None:
+    pid = os.getpid()
+    path = agent_sessions.session_file_path(workspace / "messages", "steering")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"session": "steering", "pid": pid, "allowed_senders": []}))
+
+    r = _register_cli("--pid", str(pid))
+    assert r.exit_code == 1
+    assert json.loads(path.read_text())["allowed_senders"] == []

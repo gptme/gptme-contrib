@@ -213,6 +213,32 @@ def _can_unlink_stale(data: dict[str, Any]) -> bool:
     return data.get("allowed_senders") is None
 
 
+def _same_owner_allowed_senders(
+    existing: dict[str, Any], incoming: list[str] | None, name: str, path: Path
+) -> list[str] | None:
+    """Return the allowlist for a non-forced same-PID re-registration.
+
+    A same-PID re-register may keep or narrow a stored ``allowed_senders``
+    policy but never drop or widen it; that takes ``force=True``.
+    """
+    try:
+        current = _extract_registration_allowed_senders(existing, path)
+    except ValueError:
+        raise FileExistsError(
+            f"Session '{name}' has a malformed allowed_senders policy. Use --force to replace it."
+        ) from None
+    if current is None:
+        return incoming
+    if incoming is None:
+        return list(existing["allowed_senders"])
+    if not {sender.strip().lower() for sender in incoming} <= current:
+        raise FileExistsError(
+            f"Re-registering session '{name}' would widen its allowed_senders. "
+            "Use --force to replace it."
+        )
+    return incoming
+
+
 _registry_lock_state = threading.local()
 
 
@@ -377,6 +403,10 @@ def register_session(
                 )
 
         path = session_file_path(messages_dir, normalized)
+        if existing is not None and not force:
+            record["allowed_senders"] = _same_owner_allowed_senders(
+                existing, allowed_senders, normalized, path
+            )
         write_private_text(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 
