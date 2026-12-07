@@ -81,7 +81,8 @@ class AWActivity:
     warnings: list[str] = field(default_factory=list)
     # Which category rules produced ``categories``: saved classes or aw-client
     # defaults (and why). Set from the same fetch that built the query, so a
-    # caller can certify the totals it prints. None when categories were not queried.
+    # caller can certify the totals it prints. None when categories were not queried,
+    # or when the category query failed (then ``warnings`` says so).
     category_source: str | None = None
 
     @property
@@ -519,14 +520,15 @@ def _fetch_category_usage(
     afk_bucket: str | None,
     timeperiod: tuple[datetime, datetime],
     rules: list[list[Any]] | None = None,
-) -> list[CategoryUsage]:
+) -> list[CategoryUsage] | None:
     """Fetch time per category using AW's saved categorization rules.
 
     Uses AW's built-in ``categorize()`` function with rules loaded from the
     ActivityWatch settings API. When the server has no saved classes, or the
     settings fetch fails, the rules fall back to aw-webui's defaults (see
     ``_fetch_category_rules``), so this never queries with an empty rule set.
-    Returns an empty list only if the query fails. Pass ``rules`` to query with
+    Returns None if the query fails, so a caller can tell a lost breakdown from
+    an empty one. Pass ``rules`` to query with
     rules the caller already fetched (and whose source it reports).
 
     The $category field in results is a list like ["Coding", "Python"] or
@@ -546,7 +548,7 @@ def _fetch_category_usage(
     results = _run_aw_query(client, query, timeperiod)
     if results is None:
         logger.warning("AW category query failed; the summary has no category breakdown")
-        return []
+        return None
 
     categories: list[CategoryUsage] = []
     for event in results:
@@ -655,9 +657,16 @@ def fetch_aw_activity(start: date, end: date, hostname: str | None = None) -> AW
     skipped_warning = _skipped_rules_warning(rules)
     if skipped_warning:
         activity.warnings.append(skipped_warning)
-    activity.categories = _fetch_category_usage(
-        client, window_bucket, afk_bucket, timeperiod, rules=rules
-    )
+    categories = _fetch_category_usage(client, window_bucket, afk_bucket, timeperiod, rules=rules)
+    if categories is None:
+        # The rules were never applied, so don't report them as the categories' source.
+        activity.warnings.append(
+            "the category query failed, so no category breakdown is shown; "
+            f"category rules from {activity.category_source} were not applied"
+        )
+        activity.category_source = None
+    else:
+        activity.categories = categories
 
     return activity
 
