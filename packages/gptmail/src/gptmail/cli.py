@@ -1058,7 +1058,8 @@ def check_complexity(threshold: float, mark_complex: bool) -> None:
 @click.option(
     "--baseline",
     is_flag=True,
-    help="Record every pending message as already handled without sending "
+    help="Record every pending message as already handled without sending, "
+    "quarantined mail and mail older than --max-age-days included "
     "(run once after a fresh clone, before enabling a timer)",
 )
 def forward_untrusted_cmd(

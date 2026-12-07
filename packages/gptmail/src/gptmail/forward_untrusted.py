@@ -33,13 +33,19 @@ not the sender-controlled ``Date`` header. A fresh clone or a ``git checkout``
 that touches the inbox resets every mtime, so an old backlog looks new. Two
 guards cover that:
 
-- ``baseline=True`` (``--baseline``) records every currently pending message as
-  ``status=baseline`` without sending. Run it once before enabling a timer on a
-  freshly cloned inbox.
+- ``baseline=True`` (``--baseline``) records every currently pending message,
+  quarantined ones included, as ``status=baseline`` without sending anything.
+  It ignores the age cutoff, so mail whose mtime is already old is baselined
+  too and cannot resurface after a later checkout touches it. Run it once
+  before enabling a timer on a freshly cloned inbox.
 - With no ordinary-forward history in the ledger, a run that would forward
   more than ``limit`` messages forwards none of them, exits 2 and points at
   ``--baseline``: that count is a backlog, not new mail. Quarantine notices
   are still sent; their ledger rows do not count as forward history.
+
+A quarantine notice that fails is recorded too. After ``MAX_DELIVERY_ATTEMPTS``
+failures it is given up (``status=quarantine-notice-failed``), so a send that
+raises after delivering cannot resend every run.
 
 Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 
@@ -76,6 +82,9 @@ DEFAULT_LEDGER = Path("state") / "email-untrusted-forwards.jsonl"
 MAX_DELIVERY_ATTEMPTS = 3
 # Ledger status for a failed attempt; every other status is terminal.
 FAILED_STATUS = "delivery-failed"
+# Rows about quarantined mail carry this kind. They are recipient controls that
+# also run during a refused backlog, so they are not ordinary-forward history.
+QUARANTINE_KIND = "quarantine"
 
 # Only complete header blocks are parsed; bodies are never inspected or printed.
 
@@ -496,12 +505,17 @@ def _forward_untrusted(
     skip_domains = tuple(_csv_env("EMAIL_FORWARD_SKIP_DOMAINS"))
     quarantine = set(e for e in _csv_env("EMAIL_QUARANTINE_RECIPIENTS") if "@" in e)
 
+    # A baseline covers the whole inbox: mail skipped here for its old mtime
+    # would resurface once a checkout touches the file.
     cutoff = (
-        None if max_age_days is None else datetime.now(timezone.utc) - timedelta(days=max_age_days)
+        None
+        if max_age_days is None or baseline
+        else datetime.now(timezone.utc) - timedelta(days=max_age_days)
     )
-    # Quarantine notices are recipient controls that also run during a refused
-    # backlog, so their rows say nothing about ordinary-forward history.
-    ledger_was_empty = not any(r.get("status") != "quarantined" for r in _ledger_rows(ledger))
+    ledger_was_empty = not any(
+        r.get("status") != "quarantined" and r.get("kind") != QUARANTINE_KIND
+        for r in _ledger_rows(ledger)
+    )
     already_forwarded = load_forwarded_ids(ledger)
     failure_counts = load_failure_counts(ledger)
 
@@ -563,32 +577,38 @@ def _forward_untrusted(
         return str(path.relative_to(workspace))
 
     if baseline:
-        for date, path, headers, sender in candidates:
-            message_id = headers["message-id"]
-            echo(
-                f"  {date.isoformat()}  ref={hashlib.sha256(message_id.encode()).hexdigest()[:16]}"
-            )
-            if not dry_run:
-                record_forward(
-                    ledger,
-                    {
+        # Quarantined mail is baselined too: a quarantined backlog after a fresh
+        # clone would otherwise drain as notices, ``limit`` per run.
+        for kind, items in ((None, candidates), (QUARANTINE_KIND, quarantined)):
+            for date, path, headers, sender in items:
+                message_id = headers["message-id"]
+                if message_id in already_forwarded:
+                    continue
+                echo(
+                    f"  {date.isoformat()}  "
+                    f"ref={hashlib.sha256(message_id.encode()).hexdigest()[:16]}"
+                )
+                if not dry_run:
+                    entry = {
                         "message_id": message_id,
                         "status": "baseline",
                         "sender": sender,
                         "source_file": rel(path),
                         "baselined_at": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
+                    }
+                    if kind:
+                        entry["kind"] = kind
+                    record_forward(ledger, entry)
                 already_forwarded.add(message_id)
         echo(
             f"{'Would baseline' if dry_run else 'Baselined'} {len(candidates)} message(s) "
-            "without sending."
+            f"and {len(quarantined)} quarantined message(s) without sending."
         )
-        candidates = []
-        if not quarantined:
-            return 0
+        if quarantined:
+            echo("Quarantined mail gets no notice; open it by hand in the mail client.")
+        return 0
     backlog_refused = False
-    if not baseline and ledger_was_empty and len(candidates) > limit and not dry_run:
+    if ledger_was_empty and len(candidates) > limit and not dry_run:
         echo(
             f"No forward history and {len(candidates)} messages are pending (limit {limit}): "
             "that is a backlog, not new mail (a fresh clone resets every mtime). "
@@ -630,6 +650,26 @@ def _forward_untrusted(
         echo(f"  {date.isoformat()}  ref={ref}")
         if dry_run:
             continue
+        attempts = failure_counts[message_id]
+        if attempts >= MAX_DELIVERY_ATTEMPTS:
+            # The notice is already header-only, so there is nothing safer to
+            # fall back to. Give up once, and count it as a failed run.
+            record_forward(
+                ledger,
+                {
+                    "message_id": message_id,
+                    "status": "quarantine-notice-failed",
+                    "kind": QUARANTINE_KIND,
+                    "sender": sender,
+                    "source_file": rel(path),
+                    "attempts": str(attempts),
+                    "gave_up_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            already_forwarded.add(message_id)
+            failures += 1
+            echo(f"    quarantine notice failed {attempts} times; retries stopped")
+            continue
         if sent >= limit:
             echo(f"  (limit {limit} reached; rerun for the rest)")
             break
@@ -644,6 +684,16 @@ def _forward_untrusted(
         )
         draft_id = deliver("[QUARANTINED] message held for manual inspection", body, ref)
         if draft_id is None:
+            record_forward(
+                ledger,
+                {
+                    "message_id": message_id,
+                    "status": FAILED_STATUS,
+                    "kind": QUARANTINE_KIND,
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            failure_counts[message_id] += 1
             continue
         record_forward(
             ledger,
