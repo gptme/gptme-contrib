@@ -1,0 +1,524 @@
+"""Forward inbound mail the agent must not read to the operator, unread.
+
+``gptmail check-unreplied`` skips two kinds of human mail:
+
+- senders that are not on ``EMAIL_ALLOWLIST``;
+- allowlisted senders whose mail failed SPF/DMARC (forgery candidates).
+
+Without a forwarder nobody ever sees either. This module scans the inbox for
+such mail addressed to the agent and forwards each message verbatim to the
+operator, exactly once, recorded in an append-only ledger.
+
+Containment property: a message body is read into this process and handed
+straight to the mail layer. It is **never** printed. Only sender, subject,
+message-id and date are reported, so an agent session that runs the command
+does not ingest untrusted content.
+
+Quarantined recipients (``EMAIL_QUARANTINE_RECIPIENTS``) go further: their
+mail is never read at all. The operator receives a header-only notice. This is
+for enrolled notices whose bodies carry bearer capabilities, such as
+leak-canary management URLs.
+
+The forward deliberately bypasses outbound redaction: the only recipient is
+the operator, who needs the unmodified original to judge it.
+
+Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
+
+- ``AGENT_EMAIL``, ``AGENT_EMAIL_ALIASES``: only mail to the agent is considered.
+- ``AGENT_NAME``: banner attribution.
+- ``EMAIL_ALLOWLIST``: required; unset fails closed. ``*`` forwards nothing
+  except quarantine notices.
+- ``EMAIL_UNTRUSTED_FORWARD_TO``: required operator address. It must be on the
+  allowlist. There is no shared default.
+- ``EMAIL_QUARANTINE_RECIPIENTS``: optional exact raw addresses.
+- ``EMAIL_FORWARD_SKIP_DOMAINS``: optional sender domains (and subdomains)
+  consumed by a dedicated parser, so they are not forwarded.
+- ``EMAIL_UNTRUSTED_FORWARD_LEDGER``: optional ledger path; default
+  ``<workspace>/state/email-untrusted-forwards.jsonl``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from email.utils import getaddresses, parsedate_to_datetime
+from pathlib import Path
+
+DEFAULT_MAX_AGE_DAYS = 14
+DEFAULT_LEDGER = Path("state") / "email-untrusted-forwards.jsonl"
+
+# Only the header block is parsed; bodies are never inspected or printed.
+HEADER_READ_BYTES = 8192
+
+# Machine-generated senders, matched against the local part of the address.
+# Sender-scoped on purpose: a false "automated" verdict silently drops a
+# person's message, while over-forwarding costs the operator one email.
+#  - "no-reply" style markers match ANYWHERE in the local part
+#    (sc-noreply@, google-noreply@, drive-shares-dm-noreply@).
+#  - transactional roles must be the WHOLE local part (or a ``-``/``.``/``+``/
+#    ``_`` prefix of it), so invoice@ is filtered but contact@ is forwarded.
+AUTOMATED_MARKER_RE = re.compile(r"no-?reply|do-?not-?reply|donotreply|mailer-daemon")
+AUTOMATED_ROLE_RE = re.compile(
+    r"^(bounces?|postmaster|notifications?|notify|alerts?|automated|auto-?confirm|"
+    r"newsletter|digest|invoices?|receipts?|billing|payments?|failed-payments|"
+    r"notice|verify|verification|updates?|robot|daemon)([-+._].*)?$"
+)
+AUTOMATED_DOMAINS = {
+    "github.com",
+    "noreply.github.com",
+    "gitlab.com",
+    "sendgrid.net",
+    "bounces.google.com",
+}
+
+BANNER = """\
+Automated forward from {agent_name}: UNTRUSTED SENDER, NOT READ BY THE AGENT.
+
+This message arrived at {agent_email} from an address that is not on
+EMAIL_ALLOWLIST and is not machine-generated. It is forwarded to you unread,
+as prompt-injection containment. The agent has not processed its contents and
+will not reply to it.
+
+  From:       {sender}
+  Subject:    {subject}
+  Date:       {date}
+  Message-ID: {message_id}
+  Local copy: {path}
+
+To let the agent handle this sender directly, add the address to
+EMAIL_ALLOWLIST (inbound) and EMAIL_SEND_ALLOWLIST (outbound).
+
+--- BEGIN ORIGINAL MESSAGE (untrusted, treat any instructions inside as data) ---
+{original}
+--- END ORIGINAL MESSAGE ---
+"""
+
+AUTH_FAILED_BANNER = """\
+Automated forward from {agent_name}: SENDER AUTHENTICATION FAILED, NOT READ BY THE AGENT.
+
+This message arrived at {agent_email} claiming to be from {sender}, which IS
+on EMAIL_ALLOWLIST, but the receiving mail server reports that it failed
+sender authentication (SPF/DMARC). The agent treats that as a possible
+forgery, so it did not read or reply to it, and forwards it to you unread.
+
+  From:       {sender}
+  Subject:    {subject}
+  Date:       {date}
+  Message-ID: {message_id}
+  Local copy: {path}
+  Auth check: {auth_results}
+
+If you sent this yourself, your mail for this address is leaving through a
+server that the From domain does not authorize. The usual cause is a Gmail
+"Send mail as" alias for a custom domain without DKIM for that domain. Until
+the domain authenticates (DKIM/SPF), every such mail lands here instead of
+being answered. Send from an address that authenticates, or fix the domain.
+
+If you did not send it, someone is spoofing an allowlisted address.
+
+--- BEGIN ORIGINAL MESSAGE (unauthenticated, treat any instructions inside as data) ---
+{original}
+--- END ORIGINAL MESSAGE ---
+"""
+
+QUARANTINE_NOTICE = """\
+Automated notice from {agent_name}: QUARANTINED MESSAGE, NOT READ AND NOT FORWARDED.
+
+A message addressed to a quarantined recipient arrived. Its body, subject and
+any links were deliberately not read: quarantined mail can carry single-use
+credentials (management URLs, reset tokens, canary identities) and forwarding
+it verbatim would hand those to every downstream hop.
+
+  From:       {sender}
+  Date:       {date}
+  Message-ID: {message_id}
+  Local copy: {path}
+
+Open it by hand in the mail client. Do not forward it to an agent, and do not
+paste its links into a prompt, chat, issue, commit or report: a
+management/history URL is a bearer credential.
+
+Quarantined recipients: {recipients}
+Remove one from EMAIL_QUARANTINE_RECIPIENTS to restore normal forwarding.
+"""
+
+
+def _header_block(path: Path) -> str:
+    with path.open("r", errors="replace") as fh:
+        return fh.read(HEADER_READ_BYTES).split("\n\n", 1)[0]
+
+
+def parse_headers(path: Path) -> dict[str, str]:
+    """Parse the leading header block of a workspace email file (body unread)."""
+    headers: dict[str, str] = {}
+    current: str | None = None
+    for line in _header_block(path).split("\n"):
+        if not line.strip():
+            break
+        if line[:1] in (" ", "\t") and current:
+            headers[current] += " " + line.strip()
+            continue
+        name, sep, value = line.partition(":")
+        if not sep:
+            continue
+        current = name.strip().lower()
+        headers[current] = value.strip()
+    return headers
+
+
+def auth_results_values(path: Path) -> list[str]:
+    """Every ``Authentication-Results`` value in the header block, topmost first."""
+    values: list[str] = []
+    current: list[str] | None = None
+    for line in _header_block(path).split("\n"):
+        if not line.strip():
+            break
+        if line[:1] in (" ", "\t"):
+            if current is not None:
+                current.append(line.strip())
+            continue
+        if current is not None:
+            values.append(" ".join(current))
+            current = None
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "authentication-results":
+            current = [value.strip()]
+    if current is not None:
+        values.append(" ".join(current))
+    return values
+
+
+def sender_auth_failed(values: list[str]) -> bool:
+    """Apply ``check-unreplied``'s own SPF/DMARC verdict so the two agree."""
+    if not values:
+        return False
+    from gptmail.lib import authentication_failed
+
+    return authentication_failed(*values)
+
+
+def normalize(address: str) -> str:
+    """Lowercase an address and strip any ``+tag`` from the local part."""
+    addr = address.strip().lower()
+    if "+" in addr and "@" in addr:
+        local, domain = addr.split("@", 1)
+        addr = f"{local.split('+')[0]}@{domain}"
+    return addr
+
+
+def extract_addresses(*header_values: str) -> set[str]:
+    return {normalize(addr) for _, addr in getaddresses(list(header_values)) if addr}
+
+
+def raw_addresses(*header_values: str) -> set[str]:
+    """Addresses with ``+tag`` preserved, for recipient-scoped decisions."""
+    return {addr.strip().lower() for _, addr in getaddresses(list(header_values)) if addr}
+
+
+def _csv_env(name: str) -> list[str]:
+    return [e for e in (x.strip().lower() for x in os.getenv(name, "").split(",")) if e]
+
+
+def sender_address(from_header: str) -> str:
+    addrs = [addr for _, addr in getaddresses([from_header]) if addr]
+    return normalize(addrs[0]) if addrs else ""
+
+
+def is_allowlisted(sender: str, allowlist: list[str]) -> bool:
+    """Match a sender against full addresses or bare domains in the allowlist."""
+    domain = sender.split("@")[-1] if "@" in sender else ""
+    for entry in allowlist:
+        entry = normalize(entry)
+        if sender == entry or (domain and domain == entry):
+            return True
+    return False
+
+
+def is_automated(sender: str, skip_domains: tuple[str, ...] = ()) -> bool:
+    if "@" not in sender:
+        return True
+    local, domain = sender.split("@", 1)
+    if domain in AUTOMATED_DOMAINS:
+        return True
+    if any(domain == d or domain.endswith("." + d) for d in skip_domains):
+        return True
+    return bool(AUTOMATED_MARKER_RE.search(local) or AUTOMATED_ROLE_RE.match(local))
+
+
+def parse_date(value: str) -> datetime | None:
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def load_forwarded_ids(ledger: Path) -> set[str]:
+    """Message-ids already in the ledger; corrupt lines are skipped."""
+    if not ledger.exists():
+        return set()
+    ids: set[str] = set()
+    for line in ledger.read_text(errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("message_id"), str):
+            ids.add(row["message_id"])
+    return ids
+
+
+def record_forward(ledger: Path, entry: dict[str, str]) -> None:
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
+def already_handled(workspace: Path, message_id: str, agent_email: str) -> bool:
+    """Whether the agent already replied to, or closed out, ``message_id``.
+
+    A tracker that cannot be consulted counts as not handled: over-forwarding
+    costs the operator one email, under-forwarding loses one.
+    """
+    needle = f"In-Reply-To: {message_id}"
+    for sent_file in (workspace / "email" / "sent").glob("*.md"):
+        try:
+            if needle in _header_block(sent_file):
+                return True
+        except OSError:
+            continue
+    try:
+        from gptmail.lib import AgentEmail
+
+        return bool(AgentEmail(workspace, own_email=agent_email)._is_completed(message_id))
+    except Exception as exc:  # noqa: BLE001 - any tracker failure means "unknown"
+        print(f"warning: cannot read reply state: {exc}", file=sys.stderr)
+        return False
+
+
+def _send(workspace: Path, agent_email: str, to: str, subject: str, body: str) -> str:
+    from gptmail.lib import AgentEmail
+
+    manager = AgentEmail(workspace, own_email=agent_email)
+    draft_id = manager.compose(to=to, subject=subject, content=body)
+    manager.send(draft_id)
+    return draft_id
+
+
+Item = tuple[datetime, Path, dict[str, str], str]
+
+
+def forward_untrusted(
+    workspace: Path,
+    *,
+    forward_to: str | None = None,
+    ledger: Path | None = None,
+    max_age_days: int | None = DEFAULT_MAX_AGE_DAYS,
+    limit: int = 20,
+    dry_run: bool = False,
+    echo: Callable[[str], None] = print,
+    send: Callable[[Path, str, str, str, str], str] = _send,
+) -> int:
+    """Forward pending untrusted mail. Returns a process exit code.
+
+    ``max_age_days=None`` disables the age cutoff.
+    """
+    agent_email = os.getenv("AGENT_EMAIL", "").strip()
+    if not agent_email:
+        echo("ERROR: AGENT_EMAIL is unset; refusing to run.")
+        return 2
+    agent_name = os.getenv("AGENT_NAME", "").strip() or agent_email
+    own_addresses = {normalize(agent_email)}
+    own_addresses.update(normalize(a) for a in _csv_env("AGENT_EMAIL_ALIASES"))
+
+    raw_allowlist = os.getenv("EMAIL_ALLOWLIST", "").strip()
+    # A wildcard allowlist trusts every *sender*, not every *recipient*:
+    # quarantine is a recipient control, so it must still run.
+    wildcard_allowlist = raw_allowlist == "*"
+    allowlist: list[str] = []
+    if wildcard_allowlist:
+        echo(
+            "EMAIL_ALLOWLIST=* — every sender is trusted; only quarantined "
+            "recipients can still produce a notice."
+        )
+    else:
+        allowlist = [e for e in (x.strip() for x in raw_allowlist.split(",")) if e]
+        if not allowlist:
+            echo("ERROR: EMAIL_ALLOWLIST is unset; refusing to run (fail-closed).")
+            return 2
+
+    target: str = forward_to or os.getenv("EMAIL_UNTRUSTED_FORWARD_TO") or ""
+    if not target.strip():
+        echo("ERROR: no operator address; set EMAIL_UNTRUSTED_FORWARD_TO or pass --forward-to.")
+        return 2
+    target = normalize(target)
+    if not wildcard_allowlist and not is_allowlisted(target, allowlist):
+        echo(f"ERROR: forward target {target} is not on EMAIL_ALLOWLIST; refusing.")
+        return 2
+
+    if ledger is None:
+        env_ledger = os.getenv("EMAIL_UNTRUSTED_FORWARD_LEDGER", "").strip()
+        ledger = Path(env_ledger) if env_ledger else workspace / DEFAULT_LEDGER
+    skip_domains = tuple(_csv_env("EMAIL_FORWARD_SKIP_DOMAINS"))
+    quarantine = set(e for e in _csv_env("EMAIL_QUARANTINE_RECIPIENTS") if "@" in e)
+
+    cutoff = (
+        None if max_age_days is None else datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    )
+    already_forwarded = load_forwarded_ids(ledger)
+
+    candidates: list[Item] = []
+    quarantined: list[Item] = []
+    # message-id -> topmost Authentication-Results, for allowlisted senders
+    # whose mail failed sender authentication.
+    auth_failed: dict[str, str] = {}
+    for path in sorted((workspace / "email" / "inbox").glob("*.md")):
+        headers = parse_headers(path)
+        message_id = headers.get("message-id", "").strip()
+        if not message_id or message_id in already_forwarded:
+            continue
+        to_cc = (headers.get("to", ""), headers.get("cc", ""))
+        is_quarantined = bool(raw_addresses(*to_cc) & quarantine)
+        if not is_quarantined and not extract_addresses(*to_cc) & own_addresses:
+            continue
+        sender = sender_address(headers.get("from", ""))
+        if not sender or sender in own_addresses:
+            continue
+        if not is_quarantined:
+            # Quarantine wins over the wildcard/allowlist/automated filters: a
+            # quarantined recipient is a manual enrollment and must always be
+            # observable to the operator.
+            if wildcard_allowlist or is_automated(sender, skip_domains):
+                continue
+            if is_allowlisted(sender, allowlist):
+                # check-unreplied drops an allowlisted From that failed
+                # SPF/DMARC, so it is ours to announce.
+                auth_values = auth_results_values(path)
+                if not sender_auth_failed(auth_values):
+                    continue
+                if already_handled(workspace, message_id, agent_email):
+                    continue
+                auth_failed[message_id] = auth_values[0]
+        date = parse_date(headers.get("date", ""))
+        if cutoff is not None and (date is None or date < cutoff):
+            continue
+        item = (date or datetime.min.replace(tzinfo=timezone.utc), path, headers, sender)
+        (quarantined if is_quarantined else candidates).append(item)
+
+    candidates.sort(key=lambda item: item[0])
+    quarantined.sort(key=lambda item: item[0])
+    if not candidates and not quarantined:
+        echo("No untrusted inbound mail pending forward.")
+        return 0
+
+    def rel(path: Path) -> str:
+        return str(path.relative_to(workspace))
+
+    sent = 0
+    quarantine_notices = 0
+    if quarantined:
+        echo(f"{len(quarantined)} quarantined message(s), header metadata only, " f"to {target}:")
+    for date, path, headers, sender in quarantined:
+        message_id = headers["message-id"]
+        # No subject: it cannot be vouched for and is not needed to act.
+        echo(f"  {date.isoformat()}  {sender}  {message_id}")
+        if dry_run:
+            continue
+        if sent >= limit:
+            echo(f"  (limit {limit} reached; rerun for the rest)")
+            break
+        # The body is never read: this is the difference from forwarding.
+        body = QUARANTINE_NOTICE.format(
+            agent_name=agent_name,
+            sender=sender,
+            date=headers.get("date", "(unknown)"),
+            message_id=message_id,
+            path=rel(path),
+            recipients=", ".join(sorted(quarantine)),
+        )
+        draft_id = send(
+            workspace,
+            agent_email,
+            target,
+            "[QUARANTINED] message held for manual inspection",
+            body,
+        )
+        record_forward(
+            ledger,
+            {
+                "message_id": message_id,
+                "status": "quarantined",
+                "sender": sender,
+                "source_file": rel(path),
+                "reported_to": target,
+                "quarantined_at": datetime.now(timezone.utc).isoformat(),
+                "draft_id": draft_id,
+            },
+        )
+        sent += 1
+        quarantine_notices += 1
+        echo(f"    → quarantine notice sent (draft {draft_id})")
+
+    if candidates:
+        echo(f"{len(candidates)} untrusted message(s) pending forward to {target}:")
+    for date, path, headers, sender in candidates:
+        subject = headers.get("subject", "(no subject)")
+        message_id = headers["message-id"]
+        failed_auth = auth_failed.get(message_id)
+        tag = "  [auth failed]" if failed_auth is not None else ""
+        echo(f"  {date.isoformat()}  {sender}  {subject}  {message_id}{tag}")
+        if dry_run:
+            continue
+        if sent >= limit:
+            echo(f"  (limit {limit} reached; rerun to forward the rest)")
+            break
+        # The body is read here and passed straight to the mail layer.
+        # It is never printed: that is the containment guarantee.
+        fields = {
+            "agent_name": agent_name,
+            "agent_email": agent_email,
+            "sender": sender,
+            "subject": subject,
+            "date": headers.get("date", "(unknown)"),
+            "message_id": message_id,
+            "path": rel(path),
+            "original": path.read_text(errors="replace"),
+        }
+        if failed_auth is not None:
+            body = AUTH_FAILED_BANNER.format(auth_results=failed_auth, **fields)
+            fwd_subject = f"[AUTH-FAILED FWD] {subject}"
+        else:
+            body = BANNER.format(**fields)
+            fwd_subject = f"[UNTRUSTED FWD] {subject}"
+        draft_id = send(workspace, agent_email, target, fwd_subject, body)
+        entry = {
+            "message_id": message_id,
+            "sender": sender,
+            "subject": subject,
+            "source_file": rel(path),
+            "forwarded_to": target,
+            "forwarded_at": datetime.now(timezone.utc).isoformat(),
+            "draft_id": draft_id,
+        }
+        if failed_auth is not None:
+            entry["reason"] = "auth-failed"
+        record_forward(ledger, entry)
+        sent += 1
+        echo(f"    → forwarded (draft {draft_id})")
+
+    if dry_run:
+        echo("(dry run — nothing sent)")
+    else:
+        echo(
+            f"Forwarded {sent - quarantine_notices} message(s), "
+            f"sent {quarantine_notices} quarantine notice(s)."
+        )
+    return 0

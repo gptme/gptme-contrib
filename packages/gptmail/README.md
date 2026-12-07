@@ -397,6 +397,7 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `thread MESSAGE_ID [--structure] [--stats]` | Show the conversation thread, its outline, or statistics. |
 | `archive MESSAGE_ID` | Move a message to `archive/`. |
 | `check-unreplied [-f FOLDER ...]` | List unreplied mail from allowlisted senders; exits 1 if any are found. |
+| `forward-untrusted [--dry-run] [--limit N] [--max-age-days N \| --all] [--ledger PATH]` | Forward mail the agent must not read to the operator, unread and once: non-allowlisted human senders, and allowlisted senders whose mail failed SPF/DMARC (which `check-unreplied` drops). Prints header metadata only, never bodies. Mail to a quarantined recipient gets a header-only notice instead. |
 | `mark-no-reply MESSAGE_ID [--reason TEXT]` | Mark a message handled without replying. |
 | `list-completed [--status all\|replied\|no_reply_needed]` | Show reply-tracking history. |
 | `check-completion-status MESSAGE_ID` | Debug the tracker entry for one message. |
@@ -455,6 +456,10 @@ All configuration is through environment variables or `<workspace>/.env`.
 | `AGENT_EMAIL_ALIASES` | email | Comma-separated extra addresses that also count as the agent. |
 | `EMAIL_SEND_ALLOWLIST` | `send` | Comma-separated recipients or bare domains allowed for outbound mail; `*` allows all. `+tag` suffixes are ignored when matching. Fails closed. |
 | `EMAIL_ALLOWLIST` | unreplied detection | Comma-separated senders or domains whose mail should be answered; `*` allows all senders except the agent itself. |
+| `EMAIL_UNTRUSTED_FORWARD_TO` | `forward-untrusted` (**required**) | Operator address. It must be on `EMAIL_ALLOWLIST`, and there is no default. |
+| `EMAIL_QUARANTINE_RECIPIENTS` | `forward-untrusted` | Exact raw addresses (plus-tags significant) whose mail is never read; the operator gets a header-only notice. |
+| `EMAIL_FORWARD_SKIP_DOMAINS` | `forward-untrusted` | Sender domains (and subdomains) consumed by a dedicated parser, so they are never forwarded. |
+| `EMAIL_UNTRUSTED_FORWARD_LEDGER` | `forward-untrusted` | Append-only ledger path (default `state/email-untrusted-forwards.jsonl`). |
 | `MAILDIR_INBOX`, `MAILDIR_SENT` | `sync-maildir` | External Maildir paths (defaults under `~/.local/share/mail/gmail/`). |
 | `MAILDIR_<NAME>` | `sync-maildir <name>` | Map additional folders, for example `MAILDIR_ARCHIVE`. |
 | `EDITOR` | `compose`, `reply` | Editor used when no content is given (default `vim`). |
