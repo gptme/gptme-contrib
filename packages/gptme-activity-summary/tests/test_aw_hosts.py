@@ -97,6 +97,36 @@ def test_semicolon_named_rule_is_skipped_with_a_coverage_warning(client, monkeyp
     assert f"- **Coverage**: {warning}" in aw_data.format_aw_activity_for_prompt(activity)
 
 
+def test_failed_category_query_is_reported_not_silent(client, monkeypatch):
+    """A category query the server rejects loses every category; the summary must say so.
+
+    The app query still succeeds, so without a warning the prompt would just
+    lack a category section while ``category_source`` claimed the saved classes.
+    """
+    rules = [[["Work"], {"type": "regex", "regex": "Code"}]]
+    monkeypatch.setattr(
+        aw_data, "_fetch_category_rules_with_source", lambda: (rules, "saved classes (1 rule(s))")
+    )
+    client.add("aw-watcher-window_A", "currentwindow", "A", 3600, {"app": "Code"})
+    real_query = client.query
+
+    def query(source, periods):
+        if "categorize(" in source:
+            raise RuntimeError("query parse error")
+        return real_query(source, periods)
+
+    monkeypatch.setattr(client, "query", query)
+
+    activity = aw_data.fetch_aw_activity(DAY, DAY)
+
+    assert activity.total_active_seconds == 3600
+    assert activity.categories == []
+    assert activity.category_source is None
+    [warning] = [w for w in activity.warnings if "category query failed" in w]
+    assert "saved classes (1 rule(s))" in warning
+    assert f"- **Coverage**: {warning}" in aw_data.format_aw_activity_for_prompt(activity)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_auto_host_does_not_borrow_other_host_watchers(client, reverse):
     sources = [
