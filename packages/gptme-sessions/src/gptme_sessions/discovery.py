@@ -1073,7 +1073,7 @@ def _first_event_cwd(jsonl_path: Path) -> str | None:
         payload: dict[str, object] = event.get("payload", {})
         cwd: object = payload.get("cwd")
         return str(cwd) if isinstance(cwd, str) else None
-    except (OSError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
         return None
 
 

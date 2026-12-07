@@ -1552,6 +1552,16 @@ class TestExtractProject:
         jsonl.write_text(json.dumps(event) + "\n" + json.dumps({"type": "x"}) + "\n")
         assert extract_project("codex", jsonl) == "/home/bob/bob"
 
+    @pytest.mark.parametrize("invalid_bytes", [b"\xe2\x82", b"\xff"])
+    def test_codex_invalid_utf8_header_returns_none(
+        self, tmp_path: Path, invalid_bytes: bytes
+    ) -> None:
+        """codex: partial or invalid UTF-8 beyond 8 KiB must not abort discovery."""
+        jsonl = tmp_path / "session.jsonl"
+        prefix = b'{"type":"session_meta","payload":{"base_instructions":"' + b"x" * 30_000
+        jsonl.write_bytes(prefix + invalid_bytes)
+        assert extract_project("codex", jsonl) is None
+
     def test_codex_first_line_over_limit_returns_none(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
