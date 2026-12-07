@@ -311,3 +311,78 @@ unmarked repos are unaffected apart from the broad-staging and stash-stack rules
 
 The matcher, `detect(command, cwd)`, is a pure function, so other runtimes can
 reuse it. Lesson: `lessons/workflow/shared-checkout-git-safety.md`.
+
+## `gh-body-quoting-guard.py` — Deny gh text that shell quoting would expand
+
+A PreToolUse hook for the Bash tool. A gh text argument is built by the shell,
+so `--body 'x '"$(cmd)"` runs `$(cmd)` even though the quote characters look
+balanced. The hook tokenizes the command with `shell_tokens.py` (a sibling
+module in the same directory, which keeps each word's quote fragments) and
+denies a gh command when a text value or argument would be expanded at run time.
+
+Denied for a gh command:
+
+- **Active expansion** in any word: `$(...)`, backticks, `${...}`, `$NAME`,
+  `$5`, unquoted globs (`*`, `?`, `[`) and brace lists (`{a,b}`). Unquoted
+  tildes anywhere in a word are conservatively refused too, including the
+  assignment-shaped API field `body=~`; quote literal tildes.
+- **Unsupported shell syntax**: unbalanced quotes, backslash-newline, grouping
+  `{ ...; }` and subshells `( ... )`, background `&`, redirections and heredocs
+  (`<`, `>`, `<<`), ANSI-C `$'...'` and locale `$"..."` quotes. Only a command
+  that also has a standalone `gh` word is denied for this reason. Other commands
+  stay allowed.
+- **Wrappers and assignments** in front of gh: `env`, `command`, `timeout`,
+  `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `{`).
+- **Missing value**: `--body`/`-b`/`--title`/`-t`/`--notes`/`-n` with nothing
+  after it, or a `gh api -f`/`-F` body, title or message field with no `=`.
+
+Allowed:
+
+- Single-quoted or escaped text, with `$`, backticks and `$5` inside it:
+  `--body 'x `cmd` $5'`, `--body \`x\``, `--body 'it'\''s fine'`.
+- `--body-file FILE` (a literal filename) and `--body-file -`.
+- Every text-flag form: `--body V`, `--body=V`, `-b V`, `-bV`, `-b=V`, and a
+  quoted flag name such as `'--body' 'V'`.
+- `gh api -f body=V`, `-fbody=V`, `-F body=@file`, `--field body=V`.
+- Absolute `/path/to/gh`, `gh -R owner/repo ...`, `gh --repo=owner/repo ...`.
+- Trailing `# comments`, and commands that only mention gh in quoted prose
+  (`echo 'gh pr comment --body "$(x)"'`).
+
+Known limits (this is a mistake guard, not a sandbox or an alias evaluator):
+
+- A `$`-prefixed text value is refused even when it is harmless. `"cost $"`
+  is denied; use single quotes for a literal `$`.
+- A command with unsupported syntax that mentions gh only in prose is denied
+  (false positive): `echo $(date) and gh` is refused. The conservative fallback
+  also removes backslash-newline pairs and quote/escape markers when screening
+  for gh, so fragmented
+  executable spellings such as `g"h"` and `g\h` cannot bypass the refusal.
+- Nested programs are not inspected: `python3 -c`, `make`, `source script.sh`,
+  or a dynamic command name such as `$GH pr comment` that never spells `gh`.
+- The hook only reads the command text. It never runs or expands it, so a
+  dangerous substitution in a denied command is not executed.
+
+The deny reason is generic and never echoes the command, since it may carry
+sensitive text. Malformed hook JSON or a non-Bash payload is a no-op, and the
+hook exits 0.
+
+Register it in `~/.claude/settings.json` (or a project's settings). The path
+must point at the guard file, and `shell_tokens.py` must sit beside it:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/gh-body-quoting-guard.py"
+      }]
+    }]
+  }
+}
+```
+
+`check(payload)` returns the Claude Code deny JSON or `None`, and
+`evaluate(command)` returns the reason or `None`, so other runtimes can reuse
+the matcher.
