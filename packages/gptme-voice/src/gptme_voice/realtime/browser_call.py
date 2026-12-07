@@ -526,21 +526,25 @@ def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:
 
 async def _rejoin(server: VoiceServer, websocket, token: str) -> None:
     """Put *websocket* under the call *token* was issued for, until it ends."""
-    # Taking the token out first is what makes it single-use.
+    # Consume both aliases before yielding: fallback and current tokens must
+    # not start competing handshakes for the same call.
     call = server.gateway_resumes.pop(token, None)
+    if call is not None:
+        call.reserve_rejoin()
     # Accept even to refuse: a browser cannot tell a refused handshake from a
     # network failure, and would keep retrying.
-    await websocket.accept()
-    if call is None or call.ended:
-        await _close_quietly(websocket, 1008)
-        return
-    # Before attaching, so the browser hears this ahead of any call audio.
     try:
+        await websocket.accept()
+        if call is None or call.ended:
+            await _close_quietly(websocket, 1008)
+            return
+        # Before attaching, so the browser hears this ahead of any call audio.
         await websocket.send_text(json.dumps({**_ready_message(call), "resumed": True}))
     except (RuntimeError, WebSocketDisconnect):
         # Lost again before it could take over; the browser never got the
         # next token, so the one it holds must still bring it back.
-        call.keep_token(token)
+        if call is not None:
+            call.keep_token(token)
         return
     link = call.attach(websocket, rejoined_with=token)
     if link is None:  # the call ended while we were accepting

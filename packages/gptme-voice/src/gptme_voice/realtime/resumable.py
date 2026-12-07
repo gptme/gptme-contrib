@@ -96,6 +96,14 @@ class ResumableSocket:
         self._registry[self._token] = self
         return self._token
 
+    def reserve_rejoin(self) -> None:
+        """Consume every token before a rejoin yields to its handshake.
+
+        The current and fallback tokens name the same call: neither may start
+        another handshake while the first rotates its token and attaches.
+        """
+        self._drop_token()
+
     def keep_token(self, token: str) -> None:
         """Honour an already redeemed *token* once more.
 

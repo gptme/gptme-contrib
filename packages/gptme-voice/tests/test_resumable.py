@@ -375,6 +375,48 @@ def test_two_rejoins_with_one_token_cannot_both_take_the_call(
     live.run(_case)
 
 
+def test_current_and_fallback_cannot_start_concurrent_rejoins(tmp_path) -> None:
+    async def _main() -> None:
+        server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+        server.gateway_redeem_url = "http://fo/redeem"
+        call = resumable.ResumableSocket(_Socket(), server.gateway_resumes)
+        fallback = call.issue_token()
+        current = call.issue_token()
+        call.keep_token(fallback)
+        accepting = asyncio.Event()
+        started = asyncio.Event()
+
+        class _Rejoining(_Socket):
+            def __init__(self, token: str, slow: bool = False) -> None:
+                super().__init__()
+                self.query_params = {"resume": token}
+                self.slow = slow
+
+            async def accept(self) -> None:
+                if self.slow:
+                    started.set()
+                    await accepting.wait()
+
+        one, two = _Rejoining(fallback, slow=True), _Rejoining(current)
+        task = asyncio.create_task(server.handle_browser_websocket(one))
+        await started.wait()  # first redemption waits in the handshake
+        other = asyncio.create_task(server.handle_browser_websocket(two))
+        try:
+            await _until(lambda: two.sent or two.close_codes)
+            assert two.close_codes == [1008] and two.sent == []
+            accepting.set()
+            await _until(lambda: one.sent)
+            next_token = json.loads(one.sent[0])["resume_token"]
+            assert server.gateway_resumes[next_token] is call
+        finally:
+            accepting.set()
+            call.end()
+            await asyncio.gather(task, other)
+        assert server.gateway_resumes == {}
+
+    asyncio.run(asyncio.wait_for(_main(), 10))
+
+
 def test_a_rejoin_lost_before_ready_does_not_strand_the_call(tmp_path) -> None:
     """gptme/gptme-contrib#2870: the rejoin's `ready` (with the next token)
     cannot be sent; the browser holds only the token it just used."""
