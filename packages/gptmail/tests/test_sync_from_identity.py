@@ -13,6 +13,9 @@ from gptmail.lib import AgentEmail
         ("erik@example.com <mallory@evil.example>", False),
         ('"erik@example.com" <mallory@evil.example>', False),
         ("erik@example.com", True),
+        ("Erik J. Smith <erik@example.com>", True),
+        ("Dr. Erik <erik@example.com>", True),
+        ("<@relay.example:erik@example.com>", False),
         ("=?utf-8?q?Erik_Bj=C3=A4reholt?= <erik@example.com>", True),
         ("Erik <erik@example.com>\r\nFrom: mallory@evil.example", False),
         ('"mallory@evil.example\r\nFrom: " <erik@example.com>', False),
@@ -48,6 +51,8 @@ def test_sync_admits_only_the_original_sender(
 
     stored = list((agent.email_dir / "inbox").glob("*.md"))
     assert len(stored) == 1  # Untrusted mail remains available for manual triage.
+    if sender in ("Erik J. Smith <erik@example.com>", "Dr. Erik <erik@example.com>"):
+        assert f"From: {sender}\n" in stored[0].read_text()
     candidates = agent.get_unreplied_emails()
     assert bool(candidates) is accepted
     if accepted:

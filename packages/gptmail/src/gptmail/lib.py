@@ -44,7 +44,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from email import message_from_bytes
-from email.errors import HeaderParseError
+from email.errors import HeaderParseError, ObsoleteHeaderDefect
 from email.header import Header, decode_header
 from email.message import EmailMessage, Message
 from email.mime.multipart import MIMEMultipart
@@ -2581,7 +2581,17 @@ class AgentEmail:
                                 if name.lower() == "from"
                             ]
                             parsed_from = email_msg["From"]
-                            if len(raw_from) != 1 or getattr(parsed_from, "defects", False):
+                            # Unquoted periods in display names are harmless;
+                            # keep rejecting defects that repair mailbox syntax.
+                            unsafe_defects = [
+                                defect
+                                for defect in getattr(parsed_from, "defects", ())
+                                if not (
+                                    isinstance(defect, ObsoleteHeaderDefect)
+                                    and str(defect) == "period in 'phrase'"
+                                )
+                            ]
+                            if len(raw_from) != 1 or unsafe_defects:
                                 # Retain original evidence, but no admissible sender.
                                 # Never join duplicate fields: quotes can balance
                                 # across them and synthesize a single mailbox.
