@@ -333,3 +333,28 @@ def test_stop_signal_failure_does_not_discard_runner_result(tmp_path, monkeypatc
         make_hooks(run_cmd=FakeRunCmd(), assigned_issue_ack=["ack-hook"]),
     )
     assert outcome.exit_code == 0
+
+
+def test_interruption_while_collecting_ack_still_cleans_up(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    fake = FakeRunCmd()
+
+    def interrupted_result(self, *args, **kwargs):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(Future, "result", interrupted_result)
+    with pytest.raises(SystemExit) as exc:
+        execute_plan(
+            plan,
+            item,
+            make_config(tmp_path),
+            make_hooks(run_cmd=fake, assigned_issue_ack=["ack-hook"]),
+        )
+    assert exc.value.code == 143
+    calls = fake.find("ack-hook")
+    assert len(calls) == 2
+    assert "--await-response" in calls[0]["argv"]
+    assert "--cleanup" in calls[1]["argv"]

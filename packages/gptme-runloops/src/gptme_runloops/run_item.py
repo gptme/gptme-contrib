@@ -2072,13 +2072,23 @@ def execute_plan(
     env["BOB_AUTONOMOUS_AGENT_ID"] = f"project-monitoring-{os.getpid()}"
     env["BOB_SESSION_PID"] = str(os.getpid())
     exit_code = 0
-    interrupted = False
     with ExitStack() as stack:
         ack_future = None
         stop_file = None
         if plan.ack_intent and hooks.assigned_issue_ack is not None:
             ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
             stop_file = Path(ack_dir) / "stop"
+
+            def cleanup_interrupted(exc_type, exc_value, traceback):
+                # Registered before the executor so its shutdown joins the
+                # waiter before cleanup, even if collecting its result is
+                # interrupted. Normal outcomes clean up after delivery checks.
+                if exc_type is not None:
+                    _run_assigned_issue_ack(
+                        item, plan, config, hooks, started_iso=started_iso
+                    )
+
+            stack.push(cleanup_interrupted)
             executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
             # Keep hooks.run_cmd as the side-effect seam (including test fakes).
             ack_future = executor.submit(
@@ -2102,9 +2112,6 @@ def execute_plan(
         except (OSError, subprocess.SubprocessError) as exc:
             _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
             exit_code = 1
-        except BaseException:
-            interrupted = True
-            raise
         finally:
             if stop_file is not None:
                 try:
@@ -2113,12 +2120,6 @@ def execute_plan(
                     _log(f"WARN: could not signal assigned-issue ack shutdown: {exc}")
             if ack_future is not None:
                 ack_result_json = ack_future.result()
-            if interrupted:
-                # No outcome will reach post-session on SIGTERM/SystemExit.
-                # Join the waiter first so cleanup cannot race a late ack post.
-                _run_assigned_issue_ack(
-                    item, plan, config, hooks, started_iso=started_iso
-                )
 
     duration = int(time.time()) - started_epoch
 
