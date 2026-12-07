@@ -3574,22 +3574,24 @@ class VoiceServer:
             if realtime_client:
                 await self._disconnect_realtime_client(realtime_client)
             if probe:
+                # No `return` here: inside `finally` it would discard an error
+                # or cancellation already in flight.
                 logger.info(
                     "Probe call ended (%d turns); no call record", len(transcript)
                 )
-                return
-            await self._on_call_end(
-                caller_id,
-                "local",
-                transcript,
-                {
-                    "caller_id": caller_id,
-                    "provider": self.provider,
-                    **({"handoff_id": handoff_id} if handoff_id else {}),
-                },
-                tool_bridge=tool_bridge,
-                started_at=started_at,
-            )
+            else:
+                await self._on_call_end(
+                    caller_id,
+                    "local",
+                    transcript,
+                    {
+                        "caller_id": caller_id,
+                        "provider": self.provider,
+                        **({"handoff_id": handoff_id} if handoff_id else {}),
+                    },
+                    tool_bridge=tool_bridge,
+                    started_at=started_at,
+                )
 
     async def _schedule_hangup(
         self,

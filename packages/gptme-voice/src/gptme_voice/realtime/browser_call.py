@@ -489,27 +489,29 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         if probe or not same_workspace:
             # Probes leave no trace; a call about another workspace must not
             # land in this server workspace's call history or post-call runs.
+            # No `return` here: inside `finally` it would discard an error or
+            # cancellation already in flight.
             _srv.logger.info(
                 "%s call ended (%d turns); no call record",
                 "Probe" if probe else "Other-workspace",
                 len(transcript),
             )
-            return
-        await server._on_call_end(
-            caller_id,
-            "browser",
-            transcript,
-            {
-                "caller_id": caller_id,
-                "provider": server.provider,
-                **({"handoff_id": handoff_id} if handoff_id else {}),
-                # Already posted turn by turn to the real conversation; the
-                # end-of-call promotion (keyed by caller id) must not repost.
-                **({"transcript_posted_live": "1"} if live_sink else {}),
-            },
-            tool_bridge=tool_bridge,
-            started_at=started_at,
-        )
+        else:
+            await server._on_call_end(
+                caller_id,
+                "browser",
+                transcript,
+                {
+                    "caller_id": caller_id,
+                    "provider": server.provider,
+                    **({"handoff_id": handoff_id} if handoff_id else {}),
+                    # Already posted turn by turn to the real conversation; the
+                    # end-of-call promotion (keyed by caller id) must not repost.
+                    **({"transcript_posted_live": "1"} if live_sink else {}),
+                },
+                tool_bridge=tool_bridge,
+                started_at=started_at,
+            )
 
 
 def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:
