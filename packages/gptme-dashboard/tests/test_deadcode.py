@@ -39,6 +39,21 @@ def test_test_references_suppress_and_tests_are_never_reported(tmp_path: Path) -
     assert report["min_confidence"] == 60
 
 
+@pytest.mark.parametrize(
+    "test_file",
+    ["test/helpers.py", "pkg/test/helpers.py", "conftest.py", "src/test_support.py"],
+)
+def test_helpers_in_any_test_file_are_never_reported(tmp_path: Path, test_file: str) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "src/app.py": "def main():\n    return 1\nmain()\n",
+            test_file: "def make_fixture_data():\n    return {}\n",
+        },
+    )
+    assert scan(root)["candidates"] == []
+
+
 def test_pathspecs_scope_the_scan_and_broken_files_are_visible(tmp_path: Path) -> None:
     root = _repo(
         tmp_path,
