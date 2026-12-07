@@ -76,6 +76,7 @@ class ResumableSocket:
         self._registry = registry
         self._token: str | None = None
         self._fallback: str | None = None
+        self._rejoin_generation = 0
         self._link: _Link | None = _Link(websocket)
         loop = asyncio.get_running_loop()
         self._ended: asyncio.Future[Any] = loop.create_future()
@@ -96,21 +97,24 @@ class ResumableSocket:
         self._registry[self._token] = self
         return self._token
 
-    def reserve_rejoin(self) -> str | None:
-        """Consume every token before a rejoin yields to its handshake.
+    def reserve_rejoin(self) -> tuple[str | None, int]:
+        """Consume aliases and identify this handshake before it yields.
 
-        The current and fallback tokens name the same call: neither may start
-        another handshake while the first rotates its token and attaches.
+        A browser can redeem the next token before its ready send returns.
+        Only the newest reservation may attach or roll back token rotation.
         """
         current = self._token
         self._drop_token()
-        return current
+        self._rejoin_generation += 1
+        return current, self._rejoin_generation
 
-    def restore_rejoin(self, current: str | None, redeemed: str) -> None:
-        """Roll back a failed handshake without stranding the attached browser."""
-        self._drop_token()
-        if self.ended:
+    def restore_rejoin(
+        self, current: str | None, redeemed: str, generation: int
+    ) -> None:
+        """Roll back a failed handshake unless a newer one has taken over."""
+        if self.ended or generation != self._rejoin_generation:
             return
+        self._drop_token()
         self._token = current
         if current is not None:
             self._registry[current] = self
@@ -156,16 +160,25 @@ class ResumableSocket:
         if link is not None:
             link.release()
 
-    def attach(self, websocket: Any, rejoined_with: str | None = None) -> _Link | None:
-        """Carry on over *websocket*; None if the call has ended meanwhile.
+    def attach(
+        self,
+        websocket: Any,
+        rejoined_with: str | None = None,
+        *,
+        generation: int | None = None,
+    ) -> _Link | None:
+        """Carry on over *websocket* unless ended or the handshake is stale.
 
         *rejoined_with* is the token it came back with: it stays redeemable
-        until the browser sends something over *websocket*.
+        until the browser sends something over *websocket*. When supplied,
+        *generation* must still name the latest reserved handshake.
 
         Also takes over from a websocket that still looks connected: the
         browser notices a dead connection long before the server does.
         """
-        if self.ended:
+        if self.ended or (
+            generation is not None and generation != self._rejoin_generation
+        ):
             return None
         old, self._link = self._link, _Link(websocket, rejoined_with)
         if rejoined_with is not None:
