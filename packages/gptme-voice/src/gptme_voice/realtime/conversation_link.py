@@ -401,12 +401,13 @@ _LOOKUP_SUFFIX = (
 
 
 # Reasoning blocks some models emit inline; never read aloud. A closed block
-# is stripped wherever it is; an unclosed one counts as reasoning running to
-# the end only when it opens the message (a cut-off reasoning turn). An answer
-# that merely mentions the tag mid-text keeps everything after it.
+# is stripped wherever it is. An unclosed one counts as reasoning running to
+# the end only when its tag opens the message alone on its line, as gptme
+# emits it (a cut-off reasoning turn). An answer that merely mentions the tag,
+# even as its first word, keeps everything after it.
 _THINK_RE = re.compile(
     r"<think(?:ing)?>.*?</think(?:ing)?>"
-    r"|\A\s*<think(?:ing)?>(?!.*</think(?:ing)?>).*",
+    r"|\A\s*<think(?:ing)?>[ \t]*(?:\r?\n|\Z)(?!.*</think(?:ing)?>).*",
     re.DOTALL,
 )
 

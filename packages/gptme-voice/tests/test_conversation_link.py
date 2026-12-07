@@ -566,9 +566,12 @@ def test_answer_mentioning_think_tag_is_not_truncated() -> None:
         ("<thinking>a</thinking>4321 <think>b</think>stars.", "4321 stars."),
         # A reasoning turn cut off before its closing tag says nothing.
         ("<think>\nstill reasoning", ""),
-        ("\n  <thinking>still reasoning", ""),
-        # A mention mid-answer is part of the answer.
+        ("\n  <thinking>\r\nstill reasoning", ""),
+        ("<think>", ""),
+        # A mention is part of the answer, even as its first word.
         ("Use a <think> tag.", "Use a <think> tag."),
+        ("<think> tags wrap reasoning.", "<think> tags wrap reasoning."),
+        ("  <thinking> is Gemini's tag.", "<thinking> is Gemini's tag."),
         ("<think>r</think>Use a <think> tag.", "Use a <think> tag."),
     ],
 )
