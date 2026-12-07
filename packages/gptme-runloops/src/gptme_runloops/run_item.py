@@ -1883,6 +1883,7 @@ def _run_assigned_issue_ack(
     hooks: RunItemHooks,
     latency_context_json: str = "[]",
     stop_file: Path | None = None,
+    started_iso: str = "",
 ) -> str:
     """Delegate first-response gating to the agent's acknowledgement hook."""
     if not plan.ack_intent or hooks.assigned_issue_ack is None:
@@ -1892,17 +1893,18 @@ def _run_assigned_issue_ack(
         "--repo": item.repo,
         "--number": item.number_str,
         "--author": config.author,
+        "--backend": plan.backend,
+        "--session-id": plan.session_id,
+        "--detail": item.detail,
+        "--since": started_iso,
     }
     if stop_file is not None:
         options.update(
             {
                 "--title": item.title,
                 "--latency-context-json": latency_context_json,
-                "--backend": plan.backend,
-                "--session-id": plan.session_id,
                 "--stop-file": str(stop_file),
                 "--max-wait-seconds": str(plan.timeout),
-                "--detail": item.detail,
             }
         )
     argv = [*hooks.assigned_issue_ack]
@@ -1919,7 +1921,9 @@ def _run_assigned_issue_ack(
         result = (proc.stdout or "").strip()
         if proc.returncode:
             _log(f"WARN: assigned-issue ack exited {proc.returncode}: {proc.stderr}")
-    except (OSError, subprocess.SubprocessError) as exc:
+    except Exception as exc:
+        # Optional acknowledgement/telemetry must not discard a completed run,
+        # including when decoding hook output or a command adapter fails.
         _log(f"WARN: assigned-issue ack failed: {exc}")
         result = ""
     if result:
@@ -2084,6 +2088,7 @@ def execute_plan(
                 hooks,
                 latency_context_json,
                 stop_file,
+                started_iso,
             )
         try:
             proc = hooks.run_cmd(
@@ -2918,14 +2923,16 @@ def run_post_session(
             delivery_outcome = "failed"
             needs_fallback = "false"
             fallback_posted = "false"
-        # The hook verifies substantive delivery itself; the check's permissive
-        # fallback outcome is not sufficient evidence to remove a reaction.
-        _run_assigned_issue_ack(item, plan, config, hooks)
         if delivery_outcome == "orphan_no_delivery":
             _log(
                 f"WARN: PM delivery post-condition FAILED — {plan.repo}#{plan.number}: "
                 "session exited without a thread reply"
             )
+
+    # Cleanup is independent of the optional delivery checker. The hook uses
+    # the session identity/start to verify a fresh substantive reply itself;
+    # a permissive check result or fallback is not evidence to remove an ack.
+    _run_assigned_issue_ack(item, plan, config, hooks, started_iso=outcome.started_iso)
 
     latency_outcome = compute_latency_outcome(
         delivery_outcome,
@@ -3939,6 +3946,9 @@ def run_work_file(
                 ):
                     overall_exit = item_outcome.exit_code
                 if item_outcome.deferred:
+                    _run_assigned_issue_ack(
+                        item, plan, config, hooks, started_iso=item_outcome.started_iso
+                    )
                     deferred_items += 1
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)

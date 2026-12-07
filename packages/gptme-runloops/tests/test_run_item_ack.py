@@ -84,6 +84,7 @@ def test_delivery_check_then_best_effort_ack_cleanup(tmp_path, check_fails):
     fake = FakeRunCmd()
     outcome = execute_plan(plan, item, config, make_hooks(run_cmd=fake))
     events = []
+    cleanup_argv = []
 
     def run_cmd(argv, **kwargs):
         if argv[0] == "delivery-hook":
@@ -93,18 +94,7 @@ def test_delivery_check_then_best_effort_ack_cleanup(tmp_path, check_fails):
             return subprocess.CompletedProcess(argv, 0, stdout='{"outcome":"handled"}')
         if argv[0] == "ack-hook":
             events.append("cleanup")
-            assert argv == [
-                "ack-hook",
-                "--repo-root",
-                str(config.workspace),
-                "--repo",
-                item.repo,
-                "--number",
-                item.number_str,
-                "--author",
-                config.author,
-                "--cleanup",
-            ]
+            cleanup_argv.extend(argv)
             raise OSError("cleanup unavailable")  # must not break finalization
         return fake(argv, **kwargs)
 
@@ -120,6 +110,26 @@ def test_delivery_check_then_best_effort_ack_cleanup(tmp_path, check_fails):
         ),
     )
     assert events == ["delivery", "cleanup"]
+    assert cleanup_argv == [
+        "ack-hook",
+        "--repo-root",
+        str(config.workspace),
+        "--repo",
+        item.repo,
+        "--number",
+        item.number_str,
+        "--author",
+        config.author,
+        "--backend",
+        plan.backend,
+        "--session-id",
+        plan.session_id,
+        "--detail",
+        item.detail,
+        "--since",
+        outcome.started_iso,
+        "--cleanup",
+    ]
 
 
 @pytest.mark.parametrize("hook_enabled", [False, True])
@@ -160,7 +170,15 @@ def test_live_claim_precedes_ack_and_telemetry_reaches_post_session(
     assert len(fake.find("/fake/run.sh")) == 1
 
 
-def test_waiter_failure_is_best_effort(tmp_path):
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.TimeoutExpired("ack-hook", 1),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        RuntimeError("hook adapter failed"),
+    ],
+)
+def test_waiter_failure_is_best_effort(tmp_path, error):
     item = make_item(types=["assigned_issue"])
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
     fake = FakeRunCmd()
@@ -169,7 +187,7 @@ def test_waiter_failure_is_best_effort(tmp_path):
     def run_cmd(argv, **kwargs):
         if argv[0] == "ack-hook":
             stop_paths.append(Path(argv[argv.index("--stop-file") + 1]))
-            raise subprocess.TimeoutExpired(argv, 1)
+            raise error
         return fake(argv, **kwargs)
 
     outcome = execute_plan(
@@ -183,7 +201,7 @@ def test_waiter_failure_is_best_effort(tmp_path):
     assert stop_paths and not stop_paths[0].parent.exists()
 
 
-def test_no_cleanup_without_delivery_check(tmp_path):
+def test_cleanup_without_delivery_check(tmp_path):
     item = make_item(types=["assigned_issue"])
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
     config = make_config(tmp_path)
@@ -196,7 +214,9 @@ def test_no_cleanup_without_delivery_check(tmp_path):
         config,
         make_hooks(run_cmd=fake, assigned_issue_ack=["ack-hook"]),
     )
-    assert not fake.find("ack-hook")
+    calls = fake.find("ack-hook")
+    assert len(calls) == 1
+    assert "--cleanup" in calls[0]["argv"]
 
 
 def test_skipped_lifecycle_never_starts_ack(tmp_path, monkeypatch):
@@ -224,3 +244,36 @@ def test_skipped_lifecycle_never_starts_ack(tmp_path, monkeypatch):
     )
     assert not fake.find("ack-hook")
     assert not fake.find("/fake/run.sh")
+
+
+@pytest.mark.parametrize("exit_code", [0, 75, 76])
+def test_ack_failure_preserves_bookkeeping_and_cleanup(tmp_path, exit_code):
+    from .test_run_item import _ledger_rows
+
+    item = make_item(types=["assigned_issue"], detail="pending_reply_followup")
+    config = make_config(tmp_path)
+    fake = FakeRunCmd().on("/fake/run.sh", returncode=exit_code)
+    ack_calls = []
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            ack_calls.append(argv)
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return fake(argv, **kwargs)
+
+    result = run_work_file(
+        _write_work_file(tmp_path, item),
+        config,
+        make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
+        backend="codex",
+    )
+    assert result == exit_code
+    assert len(ack_calls) == 2
+    startup = next(argv for argv in ack_calls if "--await-response" in argv)
+    cleanup = next(argv for argv in ack_calls if "--cleanup" in argv)
+    for flag in ("--session-id", "--backend", "--detail", "--since"):
+        assert cleanup[cleanup.index(flag) + 1] == startup[startup.index(flag) + 1]
+    assert cleanup[cleanup.index("--since") + 1]
+    completed = [row for row in _ledger_rows(config) if row["phase"] == "completed"]
+    assert len(completed) == 1
+    assert completed[0]["outcome"] == ("deferred" if exit_code else "succeeded")
