@@ -70,3 +70,33 @@ def blocking_shortfall(
             {"fp": str(row.get("fp") or ""), "severity": severity, "reason": reason}
         )
     return shortfalls
+
+
+def carried_non_blocking_findings(
+    previous: Mapping[str, object], final: Mapping[str, object], full_sha: str
+) -> list[dict[str, object]]:
+    """Retain explicit P2 demotions across omissions, but only on the same head."""
+    previous_sha = str(previous.get("sha") or previous.get("publishing_sha") or "")
+    sources = [final]
+    if len(previous_sha) >= 7 and full_sha.startswith(previous_sha):
+        sources.insert(0, previous)
+    demotions: dict[str, dict[str, object]] = {}
+    for source in sources:
+        for key in ("findings", "advisories", "non_blocking_findings"):
+            entries = source.get(key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("fp"), str)
+                    and entry["fp"]
+                    and entry.get("severity") == "P2"
+                    and entry.get("non_blocking") is True
+                ):
+                    demotions[entry["fp"]] = {
+                        "fp": entry["fp"],
+                        "severity": "P2",
+                        "non_blocking": True,
+                    }
+    return list(demotions.values())

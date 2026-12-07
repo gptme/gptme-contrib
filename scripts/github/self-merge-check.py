@@ -1425,6 +1425,7 @@ def _ai_review_disposition_shortfall(
     # silently drops to the weaker score-only guard. Presence is the signal.
     current_findings = (marker or {}).get("findings")
     marker_advisories = (marker or {}).get("advisories")
+    prior_demotions = (marker or {}).get("non_blocking_findings")
     # The reviewer's own demotions (round cap, round-2+ test-file findings). A
     # thread posted in an earlier round can outlive its demotion; it must not
     # demand a disposition the current marker says is not needed. Same
@@ -1435,6 +1436,7 @@ def _ai_review_disposition_shortfall(
             for item in [
                 *(current_findings if isinstance(current_findings, list) else []),
                 *(marker_advisories if isinstance(marker_advisories, list) else []),
+                *(prior_demotions if isinstance(prior_demotions, list) else []),
             ]
             if isinstance(item, dict)
             and item.get("non_blocking")
@@ -1626,10 +1628,15 @@ def _ai_review_disposition_shortfall(
         # The list must also account for the score. `confidence_score` is
         # arithmetic over the same findings, so a score claiming a P0 with no
         # P0 entry published is a self-contradictory marker, not a clean head.
-        claimed = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1)}.get(score or 0)
+        claimed = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1), 4: ("P2", 1)}.get(
+            score or 0
+        )
         if claimed:
             need_severity, need_count = claimed
             published = sum(1 for _, sev in blocking_findings if sev == need_severity)
+            if need_severity == "P2":
+                # Explicit reviewer demotions legitimately still score 4/5.
+                published += len(non_blocking_fps)
             if published < need_count:
                 return (
                     f"marker scores {score}/5 but publishes {published} "
@@ -1639,7 +1646,7 @@ def _ai_review_disposition_shortfall(
 
     # Legacy fallback for markers that predate the `findings` key: bind the
     # recall guard to what the score claims by severity/count only.
-    required = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1)}.get(score or 0)
+    required = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1), 4: ("P2", 1)}.get(score or 0)
     if required:
         need_severity, need_count = required
         have = disposed[need_severity]

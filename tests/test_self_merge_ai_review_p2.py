@@ -92,7 +92,7 @@ def test_round_capped_writer_marker_does_not_block(
     assert w.apply_round_cap([finding], review_round_count=6) == 1
     marker = w.build_marker_state(
         head_sha=_marker()["sha"],
-        score=5,
+        score=core.confidence_score([finding]),
         engine="test",
         findings=[finding],
         consensus=_marker()["consensus"],
@@ -201,3 +201,32 @@ def test_advisory_requires_explicit_current_head_demotion(
     status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
     assert status["accepted"] is False
     assert "P2 finding is not resolved" in (status["detail"] or "")
+
+
+@pytest.mark.parametrize("findings", [None, []])
+def test_score_four_requires_verifiable_p2_disposition(
+    gh_comments: Any, findings: Any
+) -> None:
+    marker = _marker(score=4)
+    if findings is not None:
+        marker["findings"] = findings
+    status = _status(gh_comments, [_comment(marker)], review_data=([], []))
+    assert status["accepted"] is False
+    assert "P2" in (status["detail"] or "")
+
+
+def test_carried_demotion_exempts_omitted_retired_thread(gh_comments: Any) -> None:
+    fp = "abcdef123456"
+    marker = _marker(
+        score=5,
+        findings=[],
+        auto_resolved=[fp],
+        non_blocking_findings=[
+            {"fp": fp, "severity": "P2", "non_blocking": True},
+        ],
+    )
+    thread = _retired_p1_thread(fp, isOutdated=False)
+    node = thread["comments"]["nodes"][0]
+    node["body"] = node["body"].replace("**P1**", "**P2**")
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True, status["detail"]

@@ -104,6 +104,7 @@ from gptme_review.lockfile_diff import (
     condense_lockfile_section,
     is_lockfile,
 )
+from gptme_review.policy import carried_non_blocking_findings
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -648,6 +649,7 @@ def provisional_marker_state(
         "auto_resolved": (
             list(auto_resolved) if isinstance(auto_resolved, list) else []
         ),
+        "non_blocking_findings": final.get("non_blocking_findings") or [],
     }
     served = previous.get("served_through")
     if isinstance(served, str) and served:
@@ -918,6 +920,13 @@ def publish_review(
     if host is None:
         host = _bound_host()
     head_sha = full_sha[:12]
+    # A same-head re-review can omit a previously demoted finding. Preserve
+    # that decision separately from the fresh findings; omission must not
+    # turn a round-capped thread back into a blocker on unchanged lines.
+    final_state = dict(final_state)
+    demotions = carried_non_blocking_findings(previous_state, final_state, full_sha)
+    if demotions:
+        final_state["non_blocking_findings"] = demotions
     prior_publication_id = previous_state.get("publication_id")
     prior_publishing_sha = str(previous_state.get("publishing_sha") or "")
     # A receipt proves only the payload from that publication, not a fresh
