@@ -52,8 +52,11 @@ from gptme_coordination.work import WorkClaim, WorkClaimManager
 #: across hosts (#2797 Q1). Anything else is refused, not silently served.
 DEFAULT_ALLOWED_PREFIXES: tuple[str, ...] = ("agent-msg:reply:",)
 
-#: One request is one small JSON object; refuse a stream.
-MAX_REQUEST_BYTES = 4096
+#: One request is one small JSON object; refuse a stream. Sized for the
+#: largest valid request: a 1024-character result of 4-byte UTF-8 characters
+#: (4096 bytes) plus the key (512), agent (128) and JSON envelope. The client
+#: sends raw UTF-8 (``ensure_ascii=False``), not 6-12 byte ``\uXXXX`` escapes.
+MAX_REQUEST_BYTES = 8192
 
 OPS = ("claim", "complete", "abandon", "status")
 
@@ -237,7 +240,7 @@ def request(
     granted there. Retrying ``claim`` with the same agent is safe: the home
     renews the agent's own grant and returns the same fence.
     """
-    body = json.dumps(payload)
+    body = json.dumps(payload, ensure_ascii=False)
     started = time.monotonic()
     if home.startswith("-"):
         # ssh would parse it as an option (e.g. -oProxyCommand=...).
@@ -265,7 +268,12 @@ def request(
     ]
     try:
         proc = subprocess.run(
-            argv, input=body, capture_output=True, text=True, timeout=timeout
+            argv,
+            input=body,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return _unreachable(payload, home, "timeout", started)
