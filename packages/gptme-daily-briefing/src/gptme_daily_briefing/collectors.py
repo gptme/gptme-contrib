@@ -159,7 +159,7 @@ def collect_active_tasks(workspace_root: Path, limit: int = 6) -> list[str]:
     except json.JSONDecodeError:
         return unavailable("unparseable gptodo output")
     tasks = data.get("tasks") if isinstance(data, dict) else None
-    if not isinstance(tasks, list):
+    if not isinstance(tasks, list) or not all(isinstance(t, dict) for t in tasks):
         return unavailable("unexpected gptodo output")
     return [t["id"] for t in tasks if t.get("state") in ("active", "todo") and t.get("id")][:limit]
 

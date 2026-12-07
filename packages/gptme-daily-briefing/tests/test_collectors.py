@@ -420,6 +420,8 @@ def test_failed_fetch_is_distinguishable_from_empty(
         ("Traceback (most recent call last):", "unparseable gptodo output"),
         ("[]", "unexpected gptodo output"),
         ('{"tasks": null}', "unexpected gptodo output"),
+        ('{"tasks": [null]}', "unexpected gptodo output"),
+        ('{"tasks": ["foo"]}', "unexpected gptodo output"),
     ],
 )
 def test_collect_active_tasks_bad_output(
