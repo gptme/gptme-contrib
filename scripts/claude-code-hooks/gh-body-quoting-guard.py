@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Deny gh calls whose double-quoted body/comment text bash would rewrite.
+
+Inside a double-quoted ``--body``/``--comment``/``--title`` argument, bash runs
+every backtick span as command substitution and expands ``$1``-style
+positionals. The comment is posted with those spans silently blanked, and the
+span text is executed as a command. Example (gptme/gptme#4264, 2026-10-14):
+``--comment "Fixed by #4265 (merged `a8a9feeac`)"`` published
+``Fixed by #4265 (merged )``. A 14-day trajectory scan found about a dozen such
+public comments despite an advisory lesson.
+
+The damage happens inside the same tool call, so a warning is too late: deny,
+and point at the safe forms (single quotes, a quoted heredoc, ``--body-file``).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from typing import Any, Mapping
+
+_GH_RE = re.compile(r"\bgh\s+(?:issue|pr|release|api|discussion)\b")
+# Text-carrying flags followed by an opening double quote.
+_FLAG_RE = re.compile(
+    r"(?:--(?:body|comment|title|notes)|(?<=\s)-[btn]|(?<=\s)-[fF]\s+(?:body|title|message)=)"
+    r"(?:\s+|=)?\""
+)
+_POSITIONAL_ONLY_RE = re.compile(r"\$(?:\d|\{\d+\})")
+
+_REASON = (
+    "Blocked: this gh call has {what} inside a double-quoted body/comment/title. "
+    "Bash would run `...` spans as commands (posting them blank) or expand $N "
+    "to empty before gh sees the text: {snippet!r}.\n"
+    "Use one of: single quotes; --body-file with a file written via a QUOTED "
+    "heredoc (cat > f <<'EOF'); or --body \"$(cat <<'EOF' ... EOF)\"; or escape "
+    "each backtick as \\`.\n"
+    "Pass prose through --body-file or a quoted heredoc."
+)
+
+
+def find_unsafe_span(command: str) -> tuple[str, str] | None:
+    """Return (kind, snippet) for the first unsafe double-quoted gh text arg."""
+    if not _GH_RE.search(command):
+        return None
+    for match in _FLAG_RE.finditer(command):
+        start = match.end()
+        if command.startswith("$(", start):
+            continue  # intentional substitution, e.g. a quoted heredoc
+        i = start
+        while i < len(command):
+            char = command[i]
+            if char == "\\":
+                i += 2
+                continue
+            if char == '"':
+                break
+            if command.startswith("$(", i):
+                break  # deliberate substitution mid-string; stop scanning this arg
+            snippet = command[max(start, i - 30) : i + 30]
+            if char == "`":
+                return "a backtick", snippet
+            if char == "$":
+                positional = _POSITIONAL_ONLY_RE.match(command, i)
+                if positional:
+                    end = positional.end()
+                    whole_arg = i == start and command.startswith('"', end)
+                    if not whole_arg:  # "$3" forwarding a function arg is fine
+                        return "a $N positional", snippet
+            i += 1
+    return None
+
+
+def check(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    if payload.get("tool_name") != "Bash":
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, Mapping):
+        return None
+    command = tool_input.get("command", "")
+    if not isinstance(command, str):
+        return None
+    found = find_unsafe_span(command)
+    if found is None:
+        return None
+    what, snippet = found
+    reason = _REASON.format(what=what, snippet=snippet)
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def main() -> int:
+    try:
+        payload = json.load(sys.stdin)
+        result = check(payload) if isinstance(payload, dict) else None
+        if result is not None:
+            json.dump(result, sys.stdout)
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
