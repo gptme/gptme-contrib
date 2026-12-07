@@ -358,3 +358,53 @@ def test_interruption_while_collecting_ack_still_cleans_up(tmp_path, monkeypatch
     assert len(calls) == 2
     assert "--await-response" in calls[0]["argv"]
     assert "--cleanup" in calls[1]["argv"]
+
+
+@pytest.mark.parametrize(
+    "stage,error_type",
+    [
+        ("trajectory", RuntimeError),
+        ("trajectory", SystemExit),
+        ("delivery", SystemExit),
+    ],
+)
+def test_finalization_failure_still_cleans_ack(
+    tmp_path, monkeypatch, stage, error_type
+):
+    item = make_item(types=["assigned_issue"])
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    ack_calls = []
+
+    def fail(*args, **kwargs):
+        raise error_type(143)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            ack_calls.append(argv)
+        if argv[0] == "delivery-hook":
+            fail()
+        return fake(argv, **kwargs)
+
+    if stage == "trajectory":
+        monkeypatch.setattr("gptme_runloops.run_item.resolve_backend_trajectory", fail)
+    with pytest.raises(error_type) as exc:
+        run_work_file(
+            _write_work_file(tmp_path, item),
+            config,
+            make_hooks(
+                run_cmd=run_cmd,
+                assigned_issue_ack=["ack-hook"],
+                delivery_check=["delivery-hook"],
+                claim_tool=["claim-hook"],
+            ),
+            backend="codex",
+        )
+    assert exc.value.args == (143,)
+    assert len(ack_calls) == 2
+    startup, cleanup = ack_calls
+    assert "--await-response" in startup
+    assert "--cleanup" in cleanup
+    for flag in ("--session-id", "--backend", "--detail", "--since"):
+        assert cleanup[cleanup.index(flag) + 1] == startup[startup.index(flag) + 1]
+    assert fake.find("work-abandon"), "cleanup must not prevent claim release"

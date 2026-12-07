@@ -147,6 +147,8 @@ from gptme_runloops.worker_records import (
     write_worker_result_manifest,
 )
 
+from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
+
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
 # steps (worker.sh:72,379,555 — `grep -qwE "pr_update|merge_ready"`).
 #
@@ -1876,61 +1878,6 @@ def _capture_latency_context(
         return "[]"
 
 
-def _run_assigned_issue_ack(
-    item: RunItem,
-    plan: ItemPlan,
-    config: RunItemConfig,
-    hooks: RunItemHooks,
-    latency_context_json: str = "[]",
-    stop_file: Path | None = None,
-    started_iso: str = "",
-) -> str:
-    """Delegate first-response gating to the agent's acknowledgement hook."""
-    if not plan.ack_intent or hooks.assigned_issue_ack is None:
-        return ""
-    options = {
-        "--repo-root": str(config.workspace),
-        "--repo": item.repo,
-        "--number": item.number_str,
-        "--author": config.author,
-        "--backend": plan.backend,
-        "--session-id": plan.session_id,
-        "--detail": item.detail,
-        "--since": started_iso,
-    }
-    if stop_file is not None:
-        options.update(
-            {
-                "--title": item.title,
-                "--latency-context-json": latency_context_json,
-                "--stop-file": str(stop_file),
-                "--max-wait-seconds": str(plan.timeout),
-            }
-        )
-    argv = [*hooks.assigned_issue_ack]
-    argv.extend(part for pair in options.items() for part in pair)
-    argv.append("--cleanup" if stop_file is None else "--await-response")
-    try:
-        proc = hooks.run_cmd(
-            argv,
-            capture_output=True,
-            text=True,
-            cwd=str(config.workspace),
-            timeout=plan.timeout + 30,
-        )
-        result = (proc.stdout or "").strip()
-        if proc.returncode:
-            _log(f"WARN: assigned-issue ack exited {proc.returncode}: {proc.stderr}")
-    except Exception as exc:
-        # Optional acknowledgement/telemetry must not discard a completed run,
-        # including when decoding hook output or a command adapter fails.
-        _log(f"WARN: assigned-issue ack failed: {exc}")
-        result = ""
-    if result:
-        _log(f"Assigned-issue ack: {result}")
-    return result
-
-
 def _acquire_claim(plan: ItemPlan, config: RunItemConfig, hooks: RunItemHooks) -> bool:
     """``claim_project_monitoring_issue_work`` (lib.sh:168-188).
 
@@ -2025,7 +1972,39 @@ def execute_plan(
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
+    try:
+        return _execute_plan(
+            plan,
+            item,
+            config,
+            hooks,
+            ambient_env=ambient_env,
+            runner_base_env=runner_base_env,
+            latency_context_json=latency_context_json,
+            ack_result_json=ack_result_json,
+            started_epoch=started_epoch,
+            started_iso=started_iso,
+        )
+    except BaseException:
+        # The inner ExitStack has joined the waiter before this cleanup, even
+        # if trajectory resolution or backend inspection failed afterwards.
+        _run_assigned_issue_ack(item, plan, config, hooks, started_iso=started_iso)
+        raise
 
+
+def _execute_plan(
+    plan: ItemPlan,
+    item: RunItem,
+    config: RunItemConfig,
+    hooks: RunItemHooks,
+    *,
+    ambient_env: dict[str, str] | None,
+    runner_base_env: Mapping[str, str] | None,
+    latency_context_json: str,
+    ack_result_json: str,
+    started_epoch: int,
+    started_iso: str,
+) -> RunItemOutcome:
     copilot_pre = None
     codex_pre = None
     cc_predicted_pre = None
@@ -2079,16 +2058,6 @@ def execute_plan(
             ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
             stop_file = Path(ack_dir) / "stop"
 
-            def cleanup_interrupted(exc_type, exc_value, traceback):
-                # Registered before the executor so its shutdown joins the
-                # waiter before cleanup, even if collecting its result is
-                # interrupted. Normal outcomes clean up after delivery checks.
-                if exc_type is not None:
-                    _run_assigned_issue_ack(
-                        item, plan, config, hooks, started_iso=started_iso
-                    )
-
-            stack.push(cleanup_interrupted)
             executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
             # Keep hooks.run_cmd as the side-effect seam (including test fakes).
             ack_future = executor.submit(
@@ -2719,6 +2688,23 @@ def run_post_session(
     Returns the observable-effect signal for this item (``observed`` /
     ``none`` / ``unknown``) — see :func:`derive_effect_signal`.
     """
+    try:
+        return _run_post_session(plan, item, outcome, config, hooks)
+    finally:
+        # Includes interruption in record writes, trajectory reads and delivery
+        # checks. The hook verifies fresh substantive delivery before removal.
+        _run_assigned_issue_ack(
+            item, plan, config, hooks, started_iso=outcome.started_iso
+        )
+
+
+def _run_post_session(
+    plan: ItemPlan,
+    item: RunItem,
+    outcome: RunItemOutcome,
+    config: RunItemConfig,
+    hooks: RunItemHooks,
+) -> str:
     record_file = Path(plan.record_file)
     exit_code = outcome.exit_code
     duration = outcome.duration_seconds
@@ -2942,11 +2928,6 @@ def run_post_session(
                 f"WARN: PM delivery post-condition FAILED — {plan.repo}#{plan.number}: "
                 "session exited without a thread reply"
             )
-
-    # Cleanup is independent of the optional delivery checker. The hook uses
-    # the session identity/start to verify a fresh substantive reply itself;
-    # a permissive check result or fallback is not evidence to remove an ack.
-    _run_assigned_issue_ack(item, plan, config, hooks, started_iso=outcome.started_iso)
 
     latency_outcome = compute_latency_outcome(
         delivery_outcome,
