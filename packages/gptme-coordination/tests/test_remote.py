@@ -568,6 +568,12 @@ if mode in ("latin1-stderr", "latin1-stderr-no-json"):
     sys.stderr.buffer.write("Willkommen auf dem Server \\u00e4\\u00f6\\u00fc\\n".encode("latin-1"))
 if mode == "latin1-stderr-no-json":
     sys.exit(255)
+if mode == "stdout-banner":
+    # e.g. ~/.bashrc echo on the home account before the forced command runs
+    sys.stdout.write("Last login: Mon Dec  7 09:00:00 2026\\n")
+if mode == "title-escape":
+    # e.g. ~/.bashrc setting the terminal title: no trailing newline
+    sys.stdout.write("\\x1b]0;bob@home1\\x07")
 sys.stdout.write(json.dumps(resp) + "\\n")
 """
 
@@ -626,3 +632,67 @@ def test_remote_claim_client_exception_is_unreachable_not_denied(
     assert out["unreachable"] and not out["ok"]
     assert "RuntimeError" in out["error"]
     assert exit_code(out) == rc
+
+
+@pytest.mark.parametrize("mode", ["stdout-banner", "title-escape"])
+def test_shell_stdout_preamble_end_to_end_is_granted(
+    fake_ssh: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    """gptme/gptme-contrib#2874 through a real ssh subprocess and the CLI:
+    the home granted, so the caller must not be told unreachable."""
+    fake_ssh.setenv("FAKE_SSH_MODE", mode)
+    out = request("home1", {"op": "claim", "key": KEY, "agent": "bob-laptop"})
+    assert exit_code(out) == EXIT_GRANTED, out
+    rc = cli.main(["remote-claim", "--home", "home1", "claim", KEY, "bob-laptop"])
+    assert rc == EXIT_GRANTED
+    assert json.loads(capsys.readouterr().out)["holder"] == "bob-laptop"
+
+
+@pytest.mark.parametrize(
+    "preamble",
+    ["welcome", "\x1b]0;bob@home1\x07", "half {open brace ", 'prior {"a": 1} '],
+)
+def test_unterminated_preamble_on_response_line_is_still_granted(
+    monkeypatch: pytest.MonkeyPatch, preamble: str
+) -> None:
+    import subprocess
+
+    payload = {"op": "claim", "key": KEY, "agent": "bob"}
+    granted = {**payload, "ok": True, "status": "claimed", "holder": "bob", "fence": 1}
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a[0], 0, stdout=preamble + json.dumps(granted) + "\n", stderr=""
+        ),
+    )
+    out = request("home1", payload)
+    assert exit_code(out) == EXIT_GRANTED and out["fence"] == 1, out
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        # The object must end the line: trailing text means no response.
+        'welcome{"ok": true, "op": "claim", "key": "'
+        + KEY
+        + '", "agent": "bob"} bye\n',
+        "welcome[1, 2]\n",
+        "welcome{not json\n",
+        # An embedded response for another agent is still refused.
+        'welcome{"ok": true, "op": "claim", "key": "' + KEY + '", "agent": "x"}\n',
+    ],
+)
+def test_unterminated_preamble_without_valid_response_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch, stdout: str
+) -> None:
+    import subprocess
+
+    payload = {"op": "claim", "key": KEY, "agent": "bob"}
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=stdout, stderr=""),
+    )
+    out = request("home1", payload)
+    assert out["unreachable"] and exit_code(out) == EXIT_UNREACHABLE
