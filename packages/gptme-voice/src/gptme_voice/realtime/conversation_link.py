@@ -404,10 +404,11 @@ _LOOKUP_SUFFIX = (
 # is stripped wherever it is. An unclosed one counts as reasoning running to
 # the end only when its tag opens the message alone on its line, as gptme
 # emits it (a cut-off reasoning turn). An answer that merely mentions the tag,
-# even as its first word, keeps everything after it.
-_THINK_RE = re.compile(
-    r"<think(?:ing)?>.*?</think(?:ing)?>"
-    r"|\A\s*<think(?:ing)?>[ \t]*(?:\r?\n|\Z)(?!.*</think(?:ing)?>).*",
+# even as its first word, keeps everything after it. Closed blocks go first so
+# that a cut-off block after one still sits at the start of the message.
+_THINK_CLOSED_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL)
+_THINK_UNCLOSED_RE = re.compile(
+    r"\A\s*<think(?:ing)?>[ \t]*(?:\r?\n|\Z)(?!.*</think(?:ing)?>).*",
     re.DOTALL,
 )
 
@@ -678,7 +679,9 @@ class ConversationLookup:
                 message = event.get("message")
                 if not generating or not isinstance(message, dict):
                     continue
-                content = _THINK_RE.sub("", str(message.get("content") or "")).strip()
+                content = str(message.get("content") or "")
+                content = _THINK_UNCLOSED_RE.sub("", _THINK_CLOSED_RE.sub("", content))
+                content = content.strip()
                 if message.get("role") == "assistant" and content:
                     answer = content
                 if content and on_progress:

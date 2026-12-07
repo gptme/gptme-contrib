@@ -559,6 +559,33 @@ def test_answer_mentioning_think_tag_is_not_truncated() -> None:
     assert result.output == answer
 
 
+def test_lookup_does_not_speak_truncated_reasoning_after_closed_block() -> None:
+    progress: list[str] = []
+    server = _LookupServer(
+        [
+            {"type": "connected", "session_id": "s1", "generating": False},
+            {"type": "generation_started"},
+            _msg("assistant", "<think>first</think>\n<think>\nstill reasoning"),
+            {"type": "generation_complete"},
+            {"type": "step_complete"},
+        ]
+    )
+
+    async def run():
+        transport = httpx.MockTransport(server.handler)
+        async with httpx.AsyncClient(transport=transport) as c:
+            return await server.lookup(c)(
+                "star count?",
+                mode="fast",
+                on_progress=lambda text, _at: progress.append(text),
+            )
+
+    result = asyncio.run(run())
+    assert progress == []
+    assert "still reasoning" not in result.output
+    assert not result.success
+
+
 @pytest.mark.parametrize(
     ("content", "spoken"),
     [
@@ -573,12 +600,31 @@ def test_answer_mentioning_think_tag_is_not_truncated() -> None:
         ("<think> tags wrap reasoning.", "<think> tags wrap reasoning."),
         ("  <thinking> is Gemini's tag.", "<thinking> is Gemini's tag."),
         ("<think>r</think>Use a <think> tag.", "Use a <think> tag."),
+        # A closed block before a cut-off one: the cut-off one is still reasoning.
+        ("<think>first</think>\n<think>\nstill reasoning", ""),
+        ("<thinking>a</thinking><think>\nstill reasoning", ""),
+        ("<think>a</think>\r\n<thinking>\r\nstill reasoning", ""),
+        ("<thinking>a</thinking>\n  <think>\nstill reasoning", ""),
+        ("<think>r</think>  <think>", ""),
+        # ...and a mention after a closed block is still part of the answer.
+        (
+            "<think>r</think>\n<think> tags wrap reasoning.",
+            "<think> tags wrap reasoning.",
+        ),
+        ("<think>r</think>\nUse a <think> tag.", "Use a <think> tag."),
+        (
+            "<think>r</think>\r\n  <thinking> is Gemini's tag.",
+            "<thinking> is Gemini's tag.",
+        ),
     ],
 )
 def test_think_blocks_are_stripped_but_mentions_are_kept(
     content: str, spoken: str
 ) -> None:
-    assert conversation_link._THINK_RE.sub("", content).strip() == spoken
+    # Two stages, in the order the lookup applies them.
+    closed = conversation_link._THINK_CLOSED_RE.sub("", content)
+    unclosed = conversation_link._THINK_UNCLOSED_RE.sub("", closed)
+    assert unclosed.strip() == spoken
 
 
 def test_lookup_waits_for_a_running_reply_before_adding_to_the_chat() -> None:
