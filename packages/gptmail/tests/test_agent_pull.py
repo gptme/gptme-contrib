@@ -561,9 +561,23 @@ def test_pull_as_override(pull_workspace: Path, monkeypatch: pytest.MonkeyPatch)
     assert payload["new_count"] == 1, "pull --as bob must fetch message addressed to bob"
 
 
-@pytest.mark.parametrize("filename", ["../../../../escaped.md", "subdir/message.md"])
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "../../../../escaped.md",
+        "subdir/message.md",
+        "20261207-1015",
+        "x.md.txt",
+        "a\x00b.md",
+        "a\nb.md",
+        "\ud800.md",
+        "\udfff.md",
+        "x" * 300 + ".md",
+    ],
+)
 def test_pull_refuses_unsafe_remote_filename(
-    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, filename: str, dry_run: bool
 ) -> None:
     """A remote row cannot escape either the source outbox or local inbox."""
     outside = pull_workspace / "escaped.md"
@@ -579,7 +593,7 @@ def test_pull_refuses_unsafe_remote_filename(
         lambda cmd, **kwargs: scp_calls.append(cmd),
     )
 
-    result = CliRunner().invoke(agent, ["pull"])
+    result = CliRunner().invoke(agent, ["pull"] + (["--dry-run"] if dry_run else []))
 
     assert result.exit_code == 0, result.output
     assert "refusing unsafe filename" in result.output
@@ -920,9 +934,9 @@ def test_pull_json_failed_agents_populated_on_scp_failure(
     assert json_line is not None, f"No JSON in output: {result.output!r}"
     payload = json.loads(json_line)
     assert "gordon" in payload["failed_agents"]
-    assert "gordon" in payload["agents_polled"], (
-        "SCP-failed agent was reachable and should appear in agents_polled: " f"{payload}"
-    )
+    assert (
+        "gordon" in payload["agents_polled"]
+    ), f"SCP-failed agent was reachable and should appear in agents_polled: {payload}"
     assert payload["new_count"] == 0
 
 
@@ -1086,3 +1100,112 @@ def test_pull_unknown_from_fails_before_any_probe(
     result = CliRunner().invoke(agent, ["pull", "--from", "unknown"])
     assert result.exit_code == 2
     assert "unknown agent 'unknown'" in result.output
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_pull_one_failing_peer_does_not_block_later_peers(
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    agents_yaml = pull_workspace / "erik" / "messages" / "agents.yaml"
+    agents = yaml.safe_load(agents_yaml.read_text())
+    agents["aaa-broken"] = {"ssh": "aaa@host", "workspace": "/nonexistent"}
+    agents_yaml.write_text(yaml.dump(agents))  # sorted: aaa-broken is polled first
+    gordon_outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    _write_outbox_msg(gordon_outbox, sender="gordon", recipient="erik", subject="Still here")
+
+    rows = agent_cli._remote_pending_rows
+
+    def _rows(agent_name, *args, **kwargs):
+        if agent_name == "aaa-broken":
+            raise ValueError("embedded null character in path")
+        return rows(agent_name, *args, **kwargs)
+
+    monkeypatch.setattr(agent_cli, "_remote_pending_rows", _rows)
+    args = ["pull", "--json"] + (["--dry-run"] if dry_run else [])
+    result = CliRunner().invoke(agent, args)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["new_count"] == 1
+    assert "aaa-broken" in payload["failed_agents"]
+    assert "gordon" in payload["agents_polled"]
+
+
+@pytest.mark.parametrize("failure", ["metadata", "mkdir", "mkstemp", "cleanup"])
+def test_pull_preserves_deliveries_across_local_row_errors(
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """One row's local I/O error cannot erase earlier delivery receipts or notifications."""
+    outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    names = [
+        _write_outbox_msg(outbox, sender="gordon", recipient="erik", subject=f"Row {i}")
+        for i in range(3)
+    ]
+    monkeypatch.setattr(
+        agent_cli,
+        "_remote_pending_rows",
+        lambda *args, **kwargs: [{"file": name} for name in names],
+    )
+    calls = 0
+
+    def fail_second(original):
+        def wrapped(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("local row failure")
+            return original(*args, **kwargs)
+
+        return wrapped
+
+    if failure == "metadata":
+        # Seed a file so the de-duplication scan reads metadata for every row.
+        inbox = pull_workspace / "erik" / "messages" / "inbox"
+        (inbox / "seed.md").write_text(_PULLED_MSG.format(body="already here"))
+        original_meta = agent_cli.meta_of
+
+        def fail_next_scan(path):
+            nonlocal calls
+            if path.name == names[0] and calls == 0:
+                calls += 1
+                raise OSError("local row failure")
+            return original_meta(path)
+
+        monkeypatch.setattr(agent_cli, "meta_of", fail_next_scan)
+    elif failure == "mkdir":
+        monkeypatch.setattr(Path, "mkdir", fail_second(Path.mkdir))
+    elif failure == "mkstemp":
+        monkeypatch.setattr(agent_cli.tempfile, "mkstemp", fail_second(agent_cli.tempfile.mkstemp))
+    else:
+        monkeypatch.setattr(Path, "unlink", fail_second(Path.unlink))
+    notified = pull_workspace / "notified.txt"
+    result = CliRunner().invoke(agent, ["pull", "--json", "--notify-cmd", f"touch {notified}"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    expected = names if failure == "cleanup" else [names[0], names[2]]
+    assert payload["files"] == expected
+    assert payload["new_count"] == len(expected)
+    assert payload["agents_polled"] == ["gordon"]
+    assert payload["failed_agents"] == ["gordon"]
+    assert notified.exists()
+    assert "local row failure" in result.stderr
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_pull_continues_after_unencodable_filename(
+    pull_workspace: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    outbox = pull_workspace / "gordon" / "messages" / "outbox"
+    name = _write_outbox_msg(outbox, sender="gordon", recipient="erik", subject="Valid row")
+    monkeypatch.setattr(
+        agent_cli,
+        "_remote_pending_rows",
+        lambda *args, **kwargs: [{"file": "\ud800.md"}, {"file": name}],
+    )
+    result = CliRunner().invoke(agent, ["pull", "--json"] + (["--dry-run"] if dry_run else []))
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["files"] == [name]
+    assert payload["new_count"] == 1
+    assert payload["agents_polled"] == ["gordon"]
+    assert payload["failed_agents"] == []
