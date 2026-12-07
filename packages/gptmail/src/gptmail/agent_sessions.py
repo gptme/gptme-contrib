@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import click
 
@@ -51,6 +51,10 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 SESSIONS_SUBDIR = "sessions"
 SESSION_PID_ENV_VAR = "GPTMAIL_SESSION_PID"
+# Upper bound for a plausible PID: Linux PID_MAX_LIMIT on 64-bit (2**22).
+# macOS/BSD PIDs are far smaller. Larger values cannot name a process and
+# overflow ``os.kill``'s C ``pid_t`` argument.
+MAX_PID = 2**22
 PEER_DATA_SOURCE = "peer_message"
 PEER_DATA_TRUST = "untrusted_peer_data"
 PEER_DATA_WARNING = (
@@ -101,12 +105,23 @@ def parse_allowed_senders(values: Sequence[str] | None) -> list[str] | None:
     return senders
 
 
+def _is_valid_pid(pid: object) -> TypeGuard[int]:
+    """Return True if ``pid`` is an int in ``1..MAX_PID`` (bools excluded)."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid <= MAX_PID
+
+
 def pid_is_alive(pid: object) -> bool:
-    """Return True if ``pid`` is a positive integer referencing a live process."""
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    """Return True if ``pid`` is a valid PID referencing a live process.
+
+    Out-of-range values (e.g. a hand-edited registration) count as not alive,
+    so they are treated as stale instead of crashing every reader.
+    """
+    if not _is_valid_pid(pid):
         return False
     try:
         os.kill(pid, 0)
+    except (OverflowError, ValueError):
+        return False
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -150,7 +165,7 @@ def _env_session_pid() -> int | None:
         parsed = int(raw)
     except ValueError:
         return None
-    return parsed if parsed > 0 else None
+    return parsed if _is_valid_pid(parsed) else None
 
 
 def _registration_is_stale(data: dict[str, Any]) -> bool:
@@ -315,10 +330,8 @@ def register_session(
     """
     normalized = validate_session_name(name)
     resolved_pid = _env_session_pid() if pid is None else pid
-    if resolved_pid is not None and (
-        not isinstance(resolved_pid, int) or isinstance(resolved_pid, bool) or resolved_pid <= 0
-    ):
-        raise ValueError(f"pid must be a positive integer (got {resolved_pid!r}).")
+    if resolved_pid is not None and not _is_valid_pid(resolved_pid):
+        raise ValueError(f"pid must be an integer in 1..{MAX_PID} (got {resolved_pid!r}).")
 
     record: dict[str, Any] = {
         "session": normalized,
