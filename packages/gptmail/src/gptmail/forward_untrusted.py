@@ -53,8 +53,7 @@ from pathlib import Path
 DEFAULT_MAX_AGE_DAYS = 14
 DEFAULT_LEDGER = Path("state") / "email-untrusted-forwards.jsonl"
 
-# Only the header block is parsed; bodies are never inspected or printed.
-HEADER_READ_BYTES = 8192
+# Only complete header blocks are parsed; bodies are never inspected or printed.
 
 # Machine-generated senders, matched against the local part of the address.
 # Sender-scoped on purpose: a false "automated" verdict silently drops a
@@ -150,8 +149,13 @@ Remove one from EMAIL_QUARANTINE_RECIPIENTS to restore normal forwarding.
 
 
 def _header_block(path: Path) -> str:
+    lines: list[str] = []
     with path.open("r", errors="replace") as fh:
-        return fh.read(HEADER_READ_BYTES).split("\n\n", 1)[0]
+        for line in fh:
+            if not line.strip():
+                break
+            lines.append(line)
+    return "".join(lines)
 
 
 def parse_headers(path: Path) -> dict[str, str]:
@@ -290,10 +294,9 @@ def already_handled(workspace: Path, message_id: str, agent_email: str) -> bool:
     A tracker that cannot be consulted counts as not handled: over-forwarding
     costs the operator one email, under-forwarding loses one.
     """
-    needle = f"In-Reply-To: {message_id}"
     for sent_file in (workspace / "email" / "sent").glob("*.md"):
         try:
-            if needle in _header_block(sent_file):
+            if parse_headers(sent_file).get("in-reply-to", "").strip() == message_id.strip():
                 return True
         except OSError:
             continue
@@ -480,6 +483,8 @@ def _forward_untrusted(
         echo(f"{len(quarantined)} quarantined message(s), header metadata only, " f"to {target}:")
     for date, path, headers, sender in quarantined:
         message_id = headers["message-id"]
+        if message_id in already_forwarded:
+            continue
         # No subject: it cannot be vouched for and is not needed to act.
         ref = message_ref(message_id)
         echo(f"  {date.isoformat()}  ref={ref}")
@@ -512,6 +517,7 @@ def _forward_untrusted(
                 "draft_id": draft_id,
             },
         )
+        already_forwarded.add(message_id)
         sent += 1
         quarantine_notices += 1
         echo("    → quarantine notice sent")
@@ -521,6 +527,8 @@ def _forward_untrusted(
     for date, path, headers, sender in candidates:
         subject = headers.get("subject", "(no subject)")
         message_id = headers["message-id"]
+        if message_id in already_forwarded:
+            continue
         failed_auth = auth_failed.get(message_id)
         tag = "  [auth failed]" if failed_auth is not None else ""
         ref = message_ref(message_id)
@@ -563,6 +571,7 @@ def _forward_untrusted(
             "draft_id": draft_id,
         }
         record_forward(ledger, entry)
+        already_forwarded.add(message_id)
         sent += 1
         echo("    → forwarded")
 

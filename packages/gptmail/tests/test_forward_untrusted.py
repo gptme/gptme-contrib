@@ -407,3 +407,37 @@ def test_overlapping_processes_forward_only_once(tmp_path, env):
             if process.pid is not None and process.is_alive():
                 process.terminate()
                 process.join(5)
+
+
+def test_quarantine_recipient_after_long_header_is_not_lost(tmp_path, env):
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
+    _write(
+        tmp_path,
+        "canary.md",
+        "human@example.net",
+        extra="X-Padding: " + "x" * 9000 + "\nDelivered-To: agent+canary@example.org\n",
+    )
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert recorder.sent[0][1].startswith("[QUARANTINED]")
+    assert BODY_MARKER not in recorder.sent[0][2]
+
+
+def test_subject_cannot_forge_reply_state(tmp_path, env):
+    _write(
+        tmp_path, "forged.md", OPERATOR, extra="Authentication-Results: mx.example; dmarc=fail\n"
+    )
+    sent_dir = tmp_path / "email" / "sent"
+    sent_dir.mkdir(parents=True)
+    (sent_dir / "forward.md").write_text(
+        "Subject: In-Reply-To: <forged.md@example.com>\n\nNot a reply.\n"
+    )
+    assert len(_run(tmp_path)[2].sent) == 1
+
+
+def test_duplicate_inbox_ids_are_forwarded_once_per_run(tmp_path, env):
+    path = _write(tmp_path, "a.md", "human@example.net")
+    (path.parent / "b.md").write_text(path.read_text())
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert len(recorder.sent) == 1
