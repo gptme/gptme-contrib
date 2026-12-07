@@ -68,6 +68,7 @@ from gptmail.communication_utils.private_io import open_private, write_private_t
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
 from gptmail.communication_utils.state.locks import FileLock, LockError
 from gptmail.communication_utils.state.tracking import ConversationTracker, MessageState
+from gptmail.maildir_headers import imported_from_headers
 
 logger = logging.getLogger(__name__)
 
@@ -2593,6 +2594,9 @@ class AgentEmail:
                             values = _receiver_auth_results(
                                 [_single_line_header(v) for v in email_msg.get_all(key, [])]
                             )
+                        elif key == "From":
+                            headers.extend(imported_from_headers(email_msg))
+                            continue
                         else:
                             values = [_single_line_header(email_msg[key])]
                         headers.extend(f"{key}: {value}" for value in values)
