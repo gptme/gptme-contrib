@@ -191,9 +191,13 @@ AI_REVIEW_CLEAN_SCORE = 5
 # check and be read as "a very bad review we can still tolerate", when it is
 # in fact a marker the rubric cannot have produced.
 AI_REVIEW_MIN_SCORE = 1
-# Only P0/P1 participate in the disposition recall guard. Lower severities do
-# not block self-merge, and the gate must never guess them into existence.
-AI_REVIEW_BLOCKING_SEVERITIES = frozenset({"P0", "P1"})
+# Severities that participate in the disposition recall guard. Operator decision
+# 2026-12-07 (`clean-is-no-literal-5of5`, the P2 half): an undisposed finding of
+# any severity at head blocks self-merge. Findings the reviewer marks
+# `non_blocking` (round cap, round-2+ test-file demotion) and late-pass advisory
+# findings stay exempt: they have no thread to dispose. The gate must never guess
+# a severity into existence.
+AI_REVIEW_BLOCKING_SEVERITIES = frozenset({"P0", "P1", "P2"})
 # GitHub labels that record an operator hold. An exact case-insensitive match
 # on any of these makes the PR permanently ineligible until the label is removed.
 _HOLD_LABELS = frozenset({"do-not-merge", "hold", "on-hold"})
@@ -1419,8 +1423,26 @@ def _ai_review_disposition_shortfall(
     # NOT `... or []`: that reads a present-but-empty list as an absent key and
     # silently drops to the weaker score-only guard. Presence is the signal.
     current_findings = (marker or {}).get("findings")
+    # The reviewer's own demotions (round cap, round-2+ test-file findings). A
+    # thread posted in an earlier round can outlive its demotion; it must not
+    # demand a disposition the current marker says is not needed. Same
+    # current-head provenance rule as `advisory_fps`.
+    non_blocking_fps = (
+        {
+            str(item["fp"])
+            for item in current_findings
+            if isinstance(item, dict)
+            and item.get("non_blocking")
+            and isinstance(item.get("fp"), str)
+            and item.get("severity") not in ("P0", "P1")
+        }
+        if head_sha
+        and _sha_matches_head(str((marker or {}).get("sha") or ""), head_sha)
+        and isinstance(current_findings, list)
+        else set()
+    )
     _, threads = review_data
-    disposed: dict[str, int] = {"P0": 0, "P1": 0}
+    disposed: dict[str, int] = {sev: 0 for sev in AI_REVIEW_BLOCKING_SEVERITIES}
     disposed_fps: set[tuple[str, str]] = set()
     policy_rows: list[dict[str, object]] = []
     for thread in threads:
@@ -1455,7 +1477,7 @@ def _ai_review_disposition_shortfall(
         # cleared the same way a P0/P1 is: resolved, with a reply.
         severity = m.group(1) if m else None
         if severity is not None and severity not in AI_REVIEW_BLOCKING_SEVERITIES:
-            continue  # surviving P2s never block
+            continue  # below P2: never blocks
         fp = _ai_review_fp_from_body(body)
         if severity is not None and fp and fp in advisory_fps:
             # Advisory, not a merge blocker: only a late pass raised it and
@@ -1492,6 +1514,9 @@ def _ai_review_disposition_shortfall(
             {
                 "fp": fp or "",
                 "severity": severity,
+                "non_blocking": bool(
+                    severity is not None and fp and fp in non_blocking_fps
+                ),
                 "isResolved": bool(thread.get("isResolved")),
                 "replied": replied,
                 "superseded": superseded,
@@ -1527,7 +1552,7 @@ def _ai_review_disposition_shortfall(
                 # guard is the only thing left checking.
                 disposed_fps.add((fp, severity))
 
-    shortfalls = blocking_shortfall(policy_rows)
+    shortfalls = blocking_shortfall(policy_rows, block_p2=True)
     if shortfalls:
         return str(shortfalls[0]["reason"])
 
@@ -1554,6 +1579,10 @@ def _ai_review_disposition_shortfall(
                 continue
             if severity not in AI_REVIEW_BLOCKING_SEVERITIES:
                 continue
+            if item.get("non_blocking"):
+                # Round-cap / test-file demotion: summary-only, no thread exists
+                # to dispose, so demanding one would block forever.
+                continue
             out.append((fp, severity))
         return out, malformed
 
@@ -1579,12 +1608,12 @@ def _ai_review_disposition_shortfall(
             if (fp, severity) not in disposed_fps and fp not in advisory_fps
         ]
         if missing:
-            counts: dict[str, int] = {"P0": 0, "P1": 0}
+            counts: dict[str, int] = {sev: 0 for sev in AI_REVIEW_BLOCKING_SEVERITIES}
             for _, severity in missing:
                 counts[severity] += 1
             parts = [
                 f"{counts[severity]} {severity}"
-                for severity in ("P0", "P1")
+                for severity in ("P0", "P1", "P2")
                 if counts[severity]
             ]
             return "current marker findings lack disposed threads for: " + ", ".join(

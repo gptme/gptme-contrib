@@ -1415,30 +1415,6 @@ def test_retired_p1_with_a_bare_second_comment_still_blocks(
         assert "not disposed" in (status["detail"] or "")
 
 
-def test_retired_p2_on_unchanged_lines_still_does_not_block(
-    gh_comments: Any,
-) -> None:
-    """P2 behaviour is unchanged: a surviving or retired P2 never blocks."""
-    fp = "cf0fa961d63c"
-    thread = _retired_p1_thread(fp, isOutdated=False)
-    node = thread["comments"]["nodes"][0]
-    node["body"] = node["body"].replace("**P1**", "**P2**")
-    marker = _marker(score=5, findings=[], auto_resolved=[fp])
-    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
-    assert status["accepted"] is True
-
-
-def test_surviving_p2_never_blocks(gh_comments: Any) -> None:
-    """Even an OPEN P2 finding thread must not block — P2s regenerate on
-    unchanged code, so gating on them is the treadmill failure mode."""
-    status = _status(
-        gh_comments,
-        [_comment(_marker(score=4))],
-        review_data=([], [_finding_thread("P2", resolved=False, total=1)]),
-    )
-    assert status["accepted"] is True
-
-
 def test_unanchored_p0p1_fails_closed(gh_comments: Any) -> None:
     """A score <= 3 with no P0/P1 finding thread at all is unverifiable. The
     finding may be unanchored (only in the summary body) or the reviewer may

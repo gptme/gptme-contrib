@@ -109,3 +109,34 @@ def test_merge_gate_imports_the_shared_predicate() -> None:
     )
     assert gate.__name__ == blocking_shortfall.__name__
     assert gate.__code__.co_code == blocking_shortfall.__code__.co_code
+
+
+def test_block_p2_makes_an_open_p2_block_until_disposed() -> None:
+    # Operator decision 2026-12-07: the self-merge gate blocks on any open finding.
+    assert blocking_shortfall([_row(severity="P2")], block_p2=True)[0]["reason"] == (
+        "P2 finding is not resolved"
+    )
+    assert blocking_shortfall([_row(severity="P3")], block_p2=True)
+    assert (
+        blocking_shortfall(
+            [_row(severity="P2", isResolved=True, replied=True)], block_p2=True
+        )
+        == []
+    )
+    assert (
+        blocking_shortfall(
+            [_row(severity="P2", disposition={"reason": "won't fix"})], block_p2=True
+        )
+        == []
+    )
+
+
+def test_block_p2_exempts_reviewer_demoted_non_blocking_rows() -> None:
+    # Round-cap and round-2+ test-file demotions have no thread to reply on.
+    assert (
+        blocking_shortfall([_row(severity="P2", non_blocking=True)], block_p2=True)
+        == []
+    )
+    # The exemption never reaches P0/P1 or an unreadable severity.
+    assert blocking_shortfall([_row(severity="P1", non_blocking=True)], block_p2=True)
+    assert blocking_shortfall([_row(severity=None, non_blocking=True)], block_p2=True)

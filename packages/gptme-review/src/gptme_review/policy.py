@@ -16,7 +16,9 @@ class Shortfall(TypedDict):
     reason: str
 
 
-def blocking_shortfall(rows: Sequence[FindingRow]) -> list[Shortfall]:
+def blocking_shortfall(
+    rows: Sequence[FindingRow], *, block_p2: bool = False
+) -> list[Shortfall]:
     """Return every finding that remains blocking under the shared policy.
 
     Producers normalize transport-specific GitHub payloads into rows. This
@@ -28,6 +30,13 @@ def blocking_shortfall(rows: Sequence[FindingRow]) -> list[Shortfall]:
     lines changed. A row the reviewer retired on unchanged lines carries
     ``retired_unchanged`` instead, which only sharpens the refusal reason:
     omission by a later pass is not a disposition (ErikBjare/bob#1810).
+
+    ``block_p2=True`` is the self-merge gate's rule (operator decision
+    2026-12-07, the P2 half of ``clean-is-no-literal-5of5``): an undisposed
+    finding of any severity blocks. Rows the reviewer marked ``non_blocking``
+    (round cap, round-2+ test-file demotion) stay exempt because they have no
+    thread to dispose. The reviewer's own verdict and the sweep keep the
+    P0/P1-only rule until they are aligned separately.
     """
     shortfalls: list[Shortfall] = []
     for row in rows:
@@ -38,6 +47,7 @@ def blocking_shortfall(rows: Sequence[FindingRow]) -> list[Shortfall]:
             and severity.startswith("P")
             and severity[1:].isdigit()
             and int(severity[1:]) >= 2
+            and (not block_p2 or row.get("non_blocking"))
         ):
             continue
         if row.get("disposition") or row.get("superseded"):
