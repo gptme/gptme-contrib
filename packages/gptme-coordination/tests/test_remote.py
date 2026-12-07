@@ -157,6 +157,17 @@ def test_unencodable_payload_fails_closed_before_transport(
     assert not db.exists()
 
 
+def test_undecodable_ssh_output_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def invalid_output(argv, **kwargs):  # noqa: ANN001, ANN003
+        b"\xe9".decode("utf-8")
+
+    monkeypatch.setattr(subprocess, "run", invalid_output)
+    out = request("claim-home", {"op": "claim", "key": KEY, "agent": "bob"})
+    assert not out["ok"] and out["unreachable"]
+    assert exit_code(out) == EXIT_UNREACHABLE
+    assert "ssh failed" in out["error"]
+
+
 def test_racing_contenders_get_exactly_one_grant(db: Path) -> None:
     _serve(db, op="status", key=KEY, agent="bob")  # create schema up front
     for trial in range(20):

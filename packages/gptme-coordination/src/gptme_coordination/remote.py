@@ -281,7 +281,7 @@ def request(
         )
     except subprocess.TimeoutExpired:
         return _unreachable(payload, home, "timeout", started)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return _unreachable(payload, home, f"ssh failed: {exc}", started)
     try:
         response = json.loads(proc.stdout)
