@@ -458,7 +458,10 @@ def claude_teammate_metadata(
     ):
         return []
 
-    records = parent_records if parent_records is not None else parse_trajectory(parent_jsonl)
+    try:
+        records = parent_records if parent_records is not None else parse_trajectory(parent_jsonl)
+    except FileNotFoundError:
+        return []
     parent_session_id = _cc_session_id_from_records(records, parent_jsonl)
 
     teams_dirs = _resolve_cc_teams_dirs(parent_jsonl, teams_dir=teams_dir)
@@ -825,7 +828,10 @@ def _agent_tool_use_ids(records: list[dict]) -> list[tuple[str, dict]]:
     for r in records:
         if r.get("type") != "assistant":
             continue
-        content = r.get("message", {}).get("content", [])
+        message = r.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content", [])
         if not isinstance(content, list):
             continue
         for block in content:
