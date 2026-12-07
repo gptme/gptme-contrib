@@ -1585,7 +1585,7 @@ def _ai_review_disposition_shortfall(
                 continue
             if severity not in AI_REVIEW_BLOCKING_SEVERITIES:
                 continue
-            if severity == "P2" and item.get("non_blocking"):
+            if severity == "P2" and item.get("non_blocking") and fp in non_blocking_fps:
                 # Reviewer demotion: the finding may be unanchored, or its
                 # earlier inline thread may survive. Neither needs disposal.
                 continue

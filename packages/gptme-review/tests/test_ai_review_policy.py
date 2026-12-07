@@ -140,3 +140,17 @@ def test_block_p2_exempts_reviewer_demoted_non_blocking_rows() -> None:
     # The exemption never reaches P0/P1 or an unreadable severity.
     assert blocking_shortfall([_row(severity="P1", non_blocking=True)], block_p2=True)
     assert blocking_shortfall([_row(severity=None, non_blocking=True)], block_p2=True)
+
+
+def test_fresh_blocking_finding_overrides_carried_demotion() -> None:
+    from gptme_review.policy import carried_non_blocking_findings
+
+    fp = "abcdef123456"
+    previous = {
+        "sha": "a" * 12,
+        "non_blocking_findings": [
+            {"fp": fp, "severity": "P2", "non_blocking": True},
+        ],
+    }
+    final = {"sha": "a" * 12, "findings": [{"fp": fp, "severity": "P2"}]}
+    assert carried_non_blocking_findings(previous, final, "a" * 40) == []

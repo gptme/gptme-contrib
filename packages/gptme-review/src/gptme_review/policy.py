@@ -99,4 +99,11 @@ def carried_non_blocking_findings(
                         "severity": "P2",
                         "non_blocking": True,
                     }
+    # A fresh blocking entry (including a deliberately reopened hold) wins
+    # over historical demotion evidence, even when the head has not moved.
+    current = final.get("findings")
+    if isinstance(current, list):
+        for entry in current:
+            if isinstance(entry, dict) and not entry.get("non_blocking"):
+                demotions.pop(str(entry.get("fp") or ""), None)
     return list(demotions.values())

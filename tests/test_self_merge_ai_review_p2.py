@@ -230,3 +230,21 @@ def test_carried_demotion_exempts_omitted_retired_thread(gh_comments: Any) -> No
     node["body"] = node["body"].replace("**P1**", "**P2**")
     status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
     assert status["accepted"] is True, status["detail"]
+
+
+def test_stale_marker_demotion_cannot_exempt_unanchored_p2() -> None:
+    marker = _marker(
+        score=5,
+        findings=[
+            {"fp": "abcdef123456", "severity": "P2", "non_blocking": True},
+        ],
+    )
+    marker["sha"] = "abcdef123456"
+    reason = smc._ai_review_disposition_shortfall(
+        ([], []),
+        marker=marker,
+        score=5,
+        expected_author="TimeToBuildBob",
+        head_sha=_marker()["sha"],
+    )
+    assert reason and "1 P2" in reason
