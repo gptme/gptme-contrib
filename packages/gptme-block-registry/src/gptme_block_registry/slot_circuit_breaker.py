@@ -54,6 +54,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import math
 import os
 import tempfile
@@ -62,6 +63,8 @@ from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Three-way verdict constants
@@ -290,20 +293,34 @@ def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
             except (json.JSONDecodeError, ValueError):
                 data = {}
             yield data
-            out = json.dumps(data, indent=2, sort_keys=True)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(state_file.parent), prefix=f".{state_file.name}."
-            )
-            try:
-                with os.fdopen(fd, "w") as tmp_file:
-                    tmp_file.write(out)
-                os.replace(tmp_name, state_file)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name)
-                raise
+            _write_state(state_file, data)
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def _write_state(state_file: Path, data: dict[str, Any]) -> None:
+    """Atomically replace *state_file*; a filesystem error is logged, not raised.
+
+    An unwritable directory or a full disk must not brick the spawn loop: the
+    caller's decision was already computed in memory, so it stands, and only
+    the counter update for this call is lost.
+    """
+    out = json.dumps(data, indent=2, sort_keys=True)
+    tmp_name: str | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(state_file.parent), prefix=f".{state_file.name}."
+        )
+        with os.fdopen(fd, "w") as tmp_file:
+            tmp_file.write(out)
+        os.replace(tmp_name, state_file)
+    except BaseException as exc:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        if not isinstance(exc, OSError):
+            raise
+        logger.warning("slot circuit breaker: cannot persist %s: %s", state_file, exc)
 
 
 def _load_breaker(
