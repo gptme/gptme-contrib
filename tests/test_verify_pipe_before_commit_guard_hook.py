@@ -211,3 +211,23 @@ def test_pipefail_text_or_child_shell_does_not_protect_later_pipeline(
         "tail",
         "git commit",
     )
+
+
+@pytest.mark.parametrize("separator", ["; ", "\n", " || ", " & "])
+@pytest.mark.parametrize("gate", ["pytest", "coordination work-claim agent artifact:x"])
+def test_pipefail_requires_success_gating(separator: str, gate: str) -> None:
+    assert (
+        hook.find_violation(
+            f"set -o pipefail; {gate} | tail -1{separator}git commit -m x"
+        )
+        is not None
+    )
+
+
+def test_pipefail_chain_cannot_escape_through_semicolon() -> None:
+    assert (
+        hook.find_violation(
+            "set -o pipefail; pytest | tail && echo passed; git commit -m x"
+        )
+        is not None
+    )

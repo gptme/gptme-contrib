@@ -96,8 +96,8 @@ def test_denies_value_printing_reads(command: str) -> None:
     "command",
     [
         "grep -oE '^[A-Z_]+=' /home/agent/workspace/.env",
-        "cat .env | cut -d= -f1",
-        "grep SUPABASE .env | cut -d '=' -f 1",
+        "cat .env | grep -oE '^[A-Z_]+='",
+        "grep SUPABASE .env | grep -oE '^[A-Z_]+='",
         "grep -c KEY .env",
         "grep -l SUPABASE_URL .env",
         "grep -q '^OPENROUTER_API_KEY=' .env && echo set",
@@ -135,8 +135,8 @@ def test_sed_replacement_must_remove_values(script: str) -> None:
 
 
 @pytest.mark.parametrize("script", ["s/=.*/=hidden/", "s|=.*||", "s#=.*#=hidden#g"])
-def test_simple_sed_redaction_remains_allowed(script: str) -> None:
-    assert _reason(f"cat .env | sed '{script}'") is None
+def test_simple_sed_redaction_is_not_multiline_safe(script: str) -> None:
+    assert _reason(f"cat .env | sed '{script}'") is not None
 
 
 @pytest.mark.parametrize(
@@ -179,7 +179,7 @@ def test_denies_environment_dumps(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "env | cut -d= -f1",
+        "env | grep -oE '^[A-Z_]+='",
         "env | grep -c OPENROUTER",
         "env | grep -oE '^[A-Z_]+='",
         "env | wc -l",
@@ -229,8 +229,8 @@ def test_main_fails_open_and_emits_deny() -> None:
     "command",
     [
         # Replay false positives from 2026-10-20 transcripts.  # clock-ok: incident date in a comment, no time comparison
-        "grep -n KEY .env 2>/dev/null | sed 's/=.*/=…/'",
-        "grep -rn NAME ~/.config/gptme/config.local.toml | sed 's/=.*/=<redacted>/'",
+        "grep -n KEY .env 2>/dev/null | wc -l",
+        "grep -rn NAME ~/.config/gptme/config.local.toml | wc -l",
         "grep -nE 'bash -x|set -x|xtrace' tasks/x.md",
         'git commit -m "docs: never run bash -x on secrets"',
         "cat > /tmp/note.md <<'EOF'\nuse strace -v carefully, never bash -x\nEOF",
@@ -649,7 +649,7 @@ def test_systemd_value_diagnostics_are_denied(command):
         "systemctl --user list-units --failed",
         "systemctl --user is-active example.service",
         "systemctl --user cat example.service | wc -l",
-        "systemctl --user show example.service -p Environment | cut -d= -f1",
+        "systemctl --user show example.service -p Environment | grep -oE '^[A-Z_]+='",
         "BOB_ALLOW_CREDENTIAL_READ=1 systemctl --user cat example.service",
     ],
 )
@@ -668,7 +668,7 @@ def test_systemd_safe_directive_read_and_names_remain_allowed(tmp_path):
         f"grep -q TOKEN {unit}",
         f"grep -l TOKEN {unit}",
         f"cat {unit} | wc -l",
-        f"grep TOKEN {unit} | sed 's/=.*/=<redacted>/'",
+        f"grep TOKEN {unit} | grep -oE '^[A-Z_]+='",
     ]:
         assert _reason_in(command, tmp_path) is None
     assert _reason_in(f"grep -A2 BindReadOnlyPaths {unit}", tmp_path) is not None
@@ -774,7 +774,7 @@ def test_denies_remote_and_mangos_credential_reads(command: str) -> None:
         "ssh root@host 'grep -c DatabaseInfo /home/mangos/run/etc/mangosd.conf'",
         "ssh root@host 'grep -l KEY /srv/.env'",
         "ssh root@host 'grep -oE \"^[A-Z_]+=\" /srv/.env'",
-        "ssh root@host 'cat /srv/.env' | cut -d= -f1",
+        "ssh root@host 'cat /srv/.env' | grep -oE '^[A-Z_]+='",
         'ssh root@host \'PW=$(cat /root/.mangos-db-pw); mysql -umangos -p"$PW" -e "select 1"\'',
         "ssh root@host 'systemctl is-active mangosd realmd'",
         "ssh root@host 'ls -la /home/mangos/run/etc/'",
@@ -921,3 +921,51 @@ def test_only_matching_requires_all_patterns_names_only(command: str) -> None:
 def test_recursive_grep_context_can_print_values(tmp_path: Path, context: str) -> None:
     (tmp_path / ".env").write_text("# comment\nSYNTHETIC_KEY=value\n# comment\n")
     assert _reason_in(f"grep -r {context} '^# comment' .", tmp_path) is not None
+
+
+@pytest.mark.parametrize("name", ["AGENT", "BOB"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "printf '%s\\n' '{name}_ALLOW_CREDENTIAL_READ=1'; cat .env",
+        "echo {name}_ALLOW_CREDENTIAL_READ=1; env",
+        "cat .env; {name}_ALLOW_CREDENTIAL_READ=1 true",
+        "printf '%s\\n' '{name}_ALLOW_XTRACE=1'; bash -x probe.sh",
+        "echo {name}_ALLOW_XTRACE=1; set -x",
+        "printf '%s' '{name}_ALLOW_CREDENTIAL_READ=1'; python3 -c 'print(collect_secret_literals())'",
+    ],
+)
+def test_override_text_is_not_a_command_prefix(name: str, template: str) -> None:
+    assert _reason(template.format(name=name)) is not None
+
+
+@pytest.mark.parametrize("filter_stage", ["sed 's/=.*/=hidden/'", "cut -d= -f1"])
+@pytest.mark.parametrize("reader", ["cat .env", "env", "ssh host 'cat .env'"])
+def test_line_filters_are_not_multiline_redactions(
+    tmp_path: Path, filter_stage: str, reader: str
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN='first\nsecond-secret\n'\n")
+    assert _reason_in(f"{reader} | {filter_stage}", tmp_path) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "AGENT_ALLOW_CREDENTIAL_READ=1 true; cat .env",
+        "AGENT_ALLOW_XTRACE=1 true; bash -x probe.sh",
+    ],
+)
+def test_override_prefix_does_not_authorize_later_commands(command: str) -> None:
+    assert _reason(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "FOO=bar AGENT_ALLOW_CREDENTIAL_READ=1 cat .env",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 sh -c 'cat .env; env'",
+        "AGENT_ALLOW_XTRACE=1 sh -c 'set -x; echo synthetic'",
+    ],
+)
+def test_explicit_override_prefix_forms(command: str) -> None:
+    assert _reason(command) is None

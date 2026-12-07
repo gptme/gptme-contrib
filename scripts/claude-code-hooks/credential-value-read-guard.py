@@ -15,7 +15,7 @@ Denied shapes:
   loads secrets, so xtrace is denied outright. Override: ``AGENT_ALLOW_XTRACE=1``.
 - Value-printing reads of ``.env`` / ``config.local.toml`` with
   grep/cat/head/tail/sed/awk/less/more/rg/bat, unless the pipeline reduces
-  output to names or counts (``cut -d= -f1``, ``grep -o '...='``,
+  output to names or counts (``grep -oE '^[A-Z_]+='``,
   ``grep -l/-c/-q``, ``wc``) or the read is captured into a variable.
   ``source .env`` / ``. .env`` are never matched.
   Override: ``AGENT_ALLOW_CREDENTIAL_READ=1``.
@@ -65,8 +65,14 @@ from pathlib import Path
 from typing import Any, Mapping
 
 # AGENT_* names are canonical; BOB_* are accepted as aliases.
-_XTRACE_OVERRIDE_RE = re.compile(r"\b(?:AGENT|BOB)_ALLOW_XTRACE=1\b")
-_READ_OVERRIDE_RE = re.compile(r"\b(?:AGENT|BOB)_ALLOW_CREDENTIAL_READ=1\b")
+# Overrides must be explicit leading assignments, never quoted prose/arguments.
+_OVERRIDE_PREFIX = r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;'\"|&]+\s+)*"
+_XTRACE_OVERRIDE_RE = re.compile(
+    _OVERRIDE_PREFIX + r"(?:AGENT|BOB)_ALLOW_XTRACE=1(?=\s|$)"
+)
+_READ_OVERRIDE_RE = re.compile(
+    _OVERRIDE_PREFIX + r"(?:AGENT|BOB)_ALLOW_CREDENTIAL_READ=1(?=\s|$)"
+)
 
 # A shell invoked with an option cluster containing x. The lookbehind keeps
 # `./run.sh -x` (script argument) out while allowing `/bin/bash -x`.
@@ -90,19 +96,16 @@ _READER_STAGE_RE = re.compile(
     r"^\s*\(?\s*(?:\w+=\S*\s+)*(?:timeout\s+\S+\s+)?"
     r"(?:grep|egrep|fgrep|rg|cat|head|tail|sed|awk|less|more|bat)\b"
 )
-# A later pipeline stage that reduces output to names or counts (grep stages
-# are classified by `_grep_is_names_only`).
-_NAMES_ONLY_STAGE_RE = re.compile(
-    r"^\s*(?:cut\s+-d\s*['\"]?=['\"]?\s+-f\s*1(?![\d,\-])|wc\b)"
-)
+# cut/sed line redactions pass multiline credential continuations through.
+# Only count-only or explicitly name-selecting stages are safe reductions.
+_NAMES_ONLY_STAGE_RE = re.compile(r"^\s*wc\b")
 _GREP_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
 # `grep -o` prints only names when its pattern is anchored at line start and
 # built from name characters (`^[A-Z_]+=`, `^OPENROUTER[A-Z_]*`, `^[^=]+`).
 # Anything that can reach past `=` (`.`, other escapes, other negated
 # classes) is treated as value-printing.
 _NAME_PATTERN_RE = re.compile(r"^\^[A-Za-z0-9_\[\]+*?\-]*=?$")
-# Only a whole, simple substitution with a literal replacement is a redaction.
-_SED_REDACTION_RE = re.compile(r"s([/|#])=\.\*\1([^&\\]*)\1g?")
+
 # Heredoc bodies are prose (file contents) unless the heredoc feeds a shell,
 # in which case the body is executed and must be checked.
 _HEREDOC_RE = re.compile(
@@ -130,7 +133,7 @@ _XTRACE_REASON = (
 _READ_REASON = (
     "⛔ This prints credential values from .env / config.local.toml into the "
     "transcript "
-    "Print names only: grep -oE '^[A-Z_]+=' FILE, or ... | cut -d= -f1; check "
+    "Print names only: grep -oE '^[A-Z_]+=' FILE; check "
     'presence/length with [ -n "${VAR:-}" ] && echo set. If the output '
     "provably contains no values, prefix AGENT_ALLOW_CREDENTIAL_READ=1."
 )
@@ -139,7 +142,7 @@ _ENV_DUMP_REASON = (
     "declare -x / set) and a filter stage still prints values, so live keys "
     "reach the transcript (2026-10-26: `env | rg -i OPENROUTER` in a gptme PM "
     "session printed OPENROUTER_API_KEY). List names with `compgen -e` or "
-    "`env | cut -d= -f1`; check one value's presence with "
+    "`env | grep -oE '^[A-Z_]+='`; check one value's presence with "
     '[ -n "${VAR:-}" ] && echo set. Known non-secret launcher variables: name '
     "them, e.g. `printenv CASCADE_SELECTED_ID CASCADE_COORDINATION_KEY`. If the "
     "output provably contains no values, prefix AGENT_ALLOW_CREDENTIAL_READ=1."
@@ -775,30 +778,9 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
     return False
 
 
-def _sed_redacts_values(stage: str) -> bool:
-    tokens = _command_tokens(stage)
-    if not tokens or tokens[0] != "sed":
-        return False
-    args = tokens[1:]
-    if args and args[0] == "-E":
-        args = args[1:]
-    if len(args) != 1:
-        return False
-    match = _SED_REDACTION_RE.fullmatch(args[0])
-    return match is not None and match[1] not in match[2]
-
-
 def _names_only_after(later_stages: list[str]) -> bool:
     return any(
-        (
-            _NAMES_ONLY_STAGE_RE.search(later)
-            and not any(
-                token.startswith("--complement")
-                for token in (_command_tokens(later) or [])
-            )
-        )
-        or _sed_redacts_values(later)
-        or _grep_is_names_only(later)
+        _NAMES_ONLY_STAGE_RE.search(later) or _grep_is_names_only(later)
         for later in later_stages
     )
 
@@ -1017,30 +999,34 @@ def check(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     command = tool_input.get("command", "")
     if not isinstance(command, str):
         return None
+    # A prefix authorizes this pipeline, not unrelated later commands. For a
+    # multi-command override, explicitly wrap the reviewed script in sh -c.
+    single_pipeline = len(_split_pipelines(command)) == 1
+    read_override = single_pipeline and bool(_READ_OVERRIDE_RE.search(command))
+    xtrace_override = single_pipeline and bool(_XTRACE_OVERRIDE_RE.search(command))
     # Checked on the raw text: the call lives inside a heredoc or ``-c`` string.
     if (
         _PYTHON_RUN_RE.search(command)
         and any(m.group(1) is None for m in _SECRET_LITERALS_RE.finditer(command))
-        and not _READ_OVERRIDE_RE.search(command)
+        and not read_override
     ):
         return _deny(_SECRET_LITERALS_REASON)
     command = _strip_prose(command)
-    if _uses_xtrace(_strip_quoted_data(command)) and not _XTRACE_OVERRIDE_RE.search(
-        command
-    ):
+    if _uses_xtrace(_strip_quoted_data(command)) and not xtrace_override:
         return _deny(_XTRACE_REASON)
     cwd = payload.get("cwd")
-    if _prints_credential_values(
-        command, cwd if isinstance(cwd, str) else None
-    ) and not _READ_OVERRIDE_RE.search(command):
+    if (
+        _prints_credential_values(command, cwd if isinstance(cwd, str) else None)
+        and not read_override
+    ):
         return _deny(_READ_REASON)
-    if not _READ_OVERRIDE_RE.search(command) and (
+    if not read_override and (
         _prints_mangos_values(command) or _remote_prints_credential_values(command)
     ):
         return _deny(_READ_REASON)
-    if _dumps_environment(command) and not _READ_OVERRIDE_RE.search(command):
+    if _dumps_environment(command) and not read_override:
         return _deny(_ENV_DUMP_REASON)
-    if not _READ_OVERRIDE_RE.search(command) and _prints_systemd_environment(
+    if not read_override and _prints_systemd_environment(
         command, cwd if isinstance(cwd, str) else os.getcwd()
     ):
         return _deny(_SYSTEMD_REASON)

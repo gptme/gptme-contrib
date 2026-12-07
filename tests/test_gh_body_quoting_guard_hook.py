@@ -90,3 +90,16 @@ def test_ignores_non_bash_tools() -> None:
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "argument",
+    ['"Fixed ""using `date`"', '"Fixed "\'literal\'" costs $5"', '"""$3"'],
+)
+def test_adjacent_body_fragments_are_checked(argument: str) -> None:
+    assert hook.check(_payload(f"gh pr comment 1 --body {argument}")) is not None
+
+
+@pytest.mark.parametrize("argument", ["\"Fixed \"'`date`'", '"safe ""text"', '"$3"'])
+def test_safe_adjacent_body_fragments(argument: str) -> None:
+    assert hook.check(_payload(f"gh pr comment 1 --body {argument}")) is None

@@ -85,13 +85,13 @@ _PIPEFAIL_RE = re.compile(
 
 _REASON = (
     "Blocked: `{verify}` is piped into `{consumer}` and a later step runs "
-    "`{gated}`. A pipeline exits with its LAST stage's status and this shell "
-    "has no pipefail, so `{gated}` runs even when `{verify}` fails. "
+    "`{gated}` without a reliable success gate. A pipeline normally exits with "
+    "its LAST stage's status; pipefail alone does not stop later ;/||/& commands. "
     "This can commit failed verification or bypass a denied work claim.\n"
     "Fix one of: split into two Bash calls and read the result first; or "
     '`cmd > "$CLAUDE_JOB_DIR/tmp/v.log" 2>&1 && <next-command>` then inspect the log; '
-    "or prefix `set -o pipefail;`.\n"
-    "Use set -o pipefail or check PIPESTATUS before committing."
+    "or prefix `set -o pipefail;` AND join subsequent work with `&&`.\n"
+    "Use pipefail with success gating or check PIPESTATUS before committing."
 )
 
 
@@ -383,7 +383,11 @@ def find_violation(command: str) -> tuple[str, str, str] | None:
                 pipefail = False
             elif _PIPEFAIL_RE.fullmatch(stages[0]):
                 pipefail = True
-        if len(stages) < 2 or pipefail:
+        if len(stages) < 2:
+            continue
+        # pipefail reports failure; it does not stop commands after ;/||/&.
+        # Require a success-gated chain all the way to subsequent work.
+        if pipefail and all(s == "&&" for s in separators[idx:-1]):
             continue
         # Recognize only an immediate executable test whose success gates the
         # entire remaining && chain. Quoted mentions/echoes and later tests do

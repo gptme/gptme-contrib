@@ -104,13 +104,28 @@ def find_unsafe_span(command: str) -> tuple[str, str] | None:
             continue
         start = match.end()
         i = start
+        quote: str | None = '"'
         while i < len(command):
             char = command[i]
-            if char == "\\":
+            if char == "\\" and quote != "'":
                 i += 2
                 continue
-            if char == '"':
-                break
+            if quote == "'":
+                if char == "'":
+                    quote = None
+                i += 1
+                continue
+            if char == quote:
+                quote = None
+                i += 1
+                continue
+            if quote is None:
+                if char.isspace() or char in ";|&<>()":
+                    break  # Only an unquoted word boundary ends the argument.
+                if char in "'\"":
+                    quote = char
+                    i += 1
+                    continue
             if command.startswith("$(", i):
                 i = _skip_substitution(command, i)
                 continue
@@ -121,7 +136,15 @@ def find_unsafe_span(command: str) -> tuple[str, str] | None:
                 positional = _POSITIONAL_ONLY_RE.match(command, i)
                 if positional:
                     end = positional.end()
-                    whole_arg = i == start and command.startswith('"', end)
+                    whole_arg = (
+                        i == start
+                        and command.startswith('"', end)
+                        and (
+                            end + 1 == len(command)
+                            or command[end + 1].isspace()
+                            or command[end + 1] in ";|&<>()"
+                        )
+                    )
                     if not whole_arg:  # "$3" forwarding a function arg is fine
                         return "a $N positional", snippet
             i += 1

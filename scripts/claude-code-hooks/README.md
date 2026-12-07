@@ -329,12 +329,18 @@ fails open on a payload it cannot read. Register each like the guard above.
 |------|--------|
 | `gh-body-quoting-guard.py` | `gh` calls whose double-quoted `--body`/`--comment`/`--title`/`--notes` bash would rewrite before `gh` sees it (backticks, `$1`, `$5/month`). Use `--body-file` or a quoted heredoc. |
 | `credential-value-read-guard.py` | Commands that print credential values into the transcript: xtrace (`bash -x`, `set -x`), value-printing reads of `.env*` / `config.local.toml` (names-only pipelines, captures and `source .env` stay allowed), globs or recursive greps that reach such a file unnamed, environment-bearing systemd unit reads, `strace -v`, the same reads through `ssh`/`pct exec`/`sh -c`, and inline Python that prints the redactor's raw secret-literal collection. Best-effort shell-shape guard, not same-user confinement. |
-| `verify-pipe-before-commit-guard.py` | A verification stage (`pytest`, `ruff`, `mypy`, `prek`, `make test`, ...) piped into a filter and followed by `git commit`/`push` or `gh pr create`/`merge` in the same command: the pipeline reports the filter's exit 0, so a red check commits. Also a piped claim command followed by any later command. `set -o pipefail` or an immediate `PIPESTATUS[0]` success test gating the remaining `&&` chain (two-stage pipelines only) is allowed. |
+| `verify-pipe-before-commit-guard.py` | A verification stage (`pytest`, `ruff`, `mypy`, `prek`, `make test`, ...) piped into a filter and followed by `git commit`/`push` or `gh pr create`/`merge` in the same command: the pipeline reports the filter's exit 0, so a red check commits. Also a piped claim command followed by any later command. `set -o pipefail` with a success-gated `&&` chain, or an immediate `PIPESTATUS[0]` success test gating the remaining `&&` chain (two-stage pipelines only), is allowed. Pipefail alone does not stop work after `;`, newlines, `||` or `&`. |
 
 Credential guard environment (the `BOB_*` names are accepted as legacy aliases):
 
-- `AGENT_ALLOW_CREDENTIAL_READ=1` / `AGENT_ALLOW_XTRACE=1` as a command
-  prefix: override for a reviewed secret-free read or trace.
+- `AGENT_ALLOW_CREDENTIAL_READ=1` / `AGENT_ALLOW_XTRACE=1` as leading unquoted
+  assignments: override for a reviewed secret-free read or trace. Applies only
+  to a single pipeline; use an explicitly prefixed `sh -c '...'` for a reviewed
+  multi-command script. Quoted mentions and later assignments are not overrides.
+- Names/counts reductions must discard continuation lines too: use
+  `grep -oE '^[A-Z_]+='`, `grep -l/-c/-q`, or `wc`. Plain `cut -d= -f1`
+  and `sed 's/=.*/=hidden/'` are **not** safe: multiline dotenv, TOML and
+  environment values can contain secret continuation lines without `=`.
 - `AGENT_SECRET_PATH_GLOBS`: colon-separated absolute globs for secret files
   the built-in names miss, e.g. `~/.config/secrets/*.env`. Matching paths are
   treated like `.env` for direct reads, glob arguments and recursive greps.
