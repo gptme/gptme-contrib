@@ -553,3 +553,76 @@ def test_shell_preamble_without_valid_response_is_unreachable(
     )
     out = request("home1", payload)
     assert out["unreachable"] and exit_code(out) == EXIT_UNREACHABLE
+
+
+_FAKE_SSH = """\
+# Fake ssh: ignore argv, read the request, answer as the home would.
+import json, os, sys
+req = json.loads(sys.stdin.read())
+resp = {"ok": True, "op": req["op"], "key": req["key"], "agent": req["agent"],
+        "home": "home1", "status": "claimed", "holder": req["agent"], "fence": 1,
+        "expires_at": "2026-12-07T12:30:00"}
+mode = os.environ.get("FAKE_SSH_MODE", "")
+if mode in ("latin1-stderr", "latin1-stderr-no-json"):
+    # e.g. a pre-auth Banner / ssh warning in a latin-1 locale
+    sys.stderr.buffer.write("Willkommen auf dem Server \\u00e4\\u00f6\\u00fc\\n".encode("latin-1"))
+if mode == "latin1-stderr-no-json":
+    sys.exit(255)
+sys.stdout.write(json.dumps(resp) + "\\n")
+"""
+
+
+@pytest.fixture
+def fake_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    import os
+    import sys
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ssh = bindir / "ssh"
+    ssh.write_text(f"#!{sys.executable}\n{_FAKE_SSH}")
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    return monkeypatch
+
+
+def test_non_utf8_ssh_stderr_does_not_turn_grant_into_denial(
+    fake_ssh: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """gptme/gptme-contrib#2872: a latin-1 ssh banner on stderr must not crash.
+
+    A strict UTF-8 decode raised UnicodeDecodeError after the home granted, and
+    the traceback exited 1 == EXIT_DENIED.
+    """
+    fake_ssh.setenv("FAKE_SSH_MODE", "latin1-stderr")
+    rc = cli.main(["remote-claim", "--home", "home1", "claim", KEY, "bob-laptop"])
+    assert rc == EXIT_GRANTED
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] and out["holder"] == "bob-laptop"
+
+
+def test_non_utf8_ssh_stderr_without_response_is_unreachable(
+    fake_ssh: pytest.MonkeyPatch,
+) -> None:
+    fake_ssh.setenv("FAKE_SSH_MODE", "latin1-stderr-no-json")
+    out = request("home1", {"op": "claim", "key": KEY, "agent": "bob-laptop"})
+    assert exit_code(out) == EXIT_UNREACHABLE
+    assert "Willkommen" in out["error"]
+
+
+def test_remote_claim_client_exception_is_unreachable_not_denied(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Any uncaught client exception used to exit 1, which reads as denied."""
+    from gptme_coordination import remote
+
+    def boom(*args: object, **kwargs: object) -> dict:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(remote, "request", boom)
+    rc = cli.main(["remote-claim", "--home", "home1", "claim", KEY, "bob-laptop"])
+    assert rc == EXIT_UNREACHABLE
+    out = json.loads(capsys.readouterr().out)
+    assert out["unreachable"] and not out["ok"]
+    assert "RuntimeError" in out["error"]
+    assert exit_code(out) == rc

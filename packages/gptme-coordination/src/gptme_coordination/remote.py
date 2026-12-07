@@ -271,12 +271,16 @@ def request(
         serve_command,
     ]
     try:
+        # ssh can emit bytes that are not UTF-8 (a latin-1 pre-auth banner or
+        # warning on stderr). Decode leniently: a strict decode raises
+        # UnicodeDecodeError here, after the home may already have granted.
         proc = subprocess.run(
             argv,
             input=body,
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:

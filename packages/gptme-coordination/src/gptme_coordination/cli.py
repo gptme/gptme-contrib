@@ -373,14 +373,29 @@ def cmd_remote_claim(args: argparse.Namespace) -> int:
         payload["fence"] = args.fence
     if args.result is not None:
         payload["result"] = args.result
-    response = request(
-        args.home,
-        payload,
-        db_path=args.db or get_db_path(),
-        serve_command=args.serve_command,
-        connect_timeout=args.connect_timeout,
-        timeout=args.timeout,
-    )
+    try:
+        response = request(
+            args.home,
+            payload,
+            db_path=args.db or get_db_path(),
+            serve_command=args.serve_command,
+            connect_timeout=args.connect_timeout,
+            timeout=args.timeout,
+        )
+    except Exception as exc:
+        # An uncaught exception exits 1, which callers read as EXIT_DENIED
+        # ("someone else holds it") even when the home granted. Report an
+        # unreachable outcome instead: the caller must not act, and retrying
+        # claim with the same agent is safe.
+        response = {
+            "ok": False,
+            "unreachable": True,
+            "op": args.op,
+            "key": args.key,
+            "agent": args.agent,
+            "home": args.home,
+            "error": f"client error: {type(exc).__name__}: {exc}",
+        }
     print(json.dumps(response))
     return exit_code(response)
 
