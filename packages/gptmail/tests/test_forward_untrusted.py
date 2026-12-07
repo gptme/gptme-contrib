@@ -142,7 +142,7 @@ def test_dry_run_reports_metadata_only(tmp_path, env):
     _write(tmp_path, "a.md", "Judel <security@pal0x.dev>")
     code, out, recorder = _run(tmp_path, dry_run=True)
     assert code == 0
-    assert "security@pal0x.dev" in out and "Subject of a.md" in out
+    assert "Subject of a.md" not in out
     assert BODY_MARKER not in out
     assert "nothing sent" in out
     assert recorder.sent == []
@@ -235,9 +235,108 @@ def test_cli_dry_run(tmp_path, env):
     env.setattr(cli_mod, "get_workspace_dir", lambda *a, **k: tmp_path)
     result = CliRunner().invoke(cli_mod.cli, ["forward-untrusted", "--dry-run", "--all"])
     assert result.exit_code == 0, result.output
-    assert "security@pal0x.dev" in result.output
+    assert "untrusted message(s) pending forward" in result.output
     assert BODY_MARKER not in result.output
 
     env.delenv("EMAIL_UNTRUSTED_FORWARD_TO")
     result = CliRunner().invoke(cli_mod.cli, ["forward-untrusted", "--dry-run"])
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("quarantined", [True, False])
+def test_attacker_headers_never_reach_output(tmp_path, env, dry_run, quarantined):
+    marker = "ATTACKER-INSTRUCTION-MARKER"
+    if quarantined:
+        env.setenv("EMAIL_QUARANTINE_RECIPIENTS", AGENT)
+    _write(
+        tmp_path,
+        "attack.md",
+        f'"{marker}"@example.net',
+        extra=f"Subject: {marker}\nMessage-ID: <{marker}@example.net>\n",
+    )
+    code, out, _ = _run(tmp_path, dry_run=dry_run)
+    assert code == 0
+    assert marker not in out
+
+
+def test_wildcard_still_forwards_failed_authentication(tmp_path, env):
+    env.setenv("EMAIL_ALLOWLIST", "*")
+    _write(
+        tmp_path, "forged.md", OPERATOR, extra="Authentication-Results: mx.example; dmarc=fail\n"
+    )
+    _write(
+        tmp_path,
+        "authentic.md",
+        "human@example.net",
+        extra="Authentication-Results: mx.example; dmarc=pass\n",
+    )
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert [s[1] for s in recorder.sent] == ["[AUTH-FAILED FWD] Subject of forged.md"]
+
+
+def test_failed_send_does_not_starve_later_mail_or_echo_exception(tmp_path, env, capsys):
+    _write(tmp_path, "a.md", "human@example.net")
+    _write(tmp_path, "b.md", "human@example.net")
+    delivered = []
+
+    def send(workspace, agent_email, to, subject, body):
+        if "Subject of a.md" in subject:
+            print(BODY_MARKER)
+            raise ValueError(BODY_MARKER)
+        delivered.append(subject)
+        return "draft-ok"
+
+    lines = []
+    code = mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lines.append)
+    assert code == 1
+    assert delivered == ["[UNTRUSTED FWD] Subject of b.md"]
+    assert mod.load_forwarded_ids(tmp_path / mod.DEFAULT_LEDGER) == {"<b.md@example.com>"}
+    assert BODY_MARKER not in "\n".join(lines) + capsys.readouterr().out
+
+
+def test_real_mail_secret_gate_blocks_one_message_not_the_batch(tmp_path, env, capsys):
+    import json
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from gptmail.lib import AgentEmail
+
+    for folder in ("sent", "archive", "drafts", "filters"):
+        (tmp_path / "email" / folder).mkdir(parents=True)
+    blocked = _write(tmp_path, "a.md", "human@example.net")
+    clean = _write(tmp_path, "b.md", "human@example.net")
+    clean.write_text(clean.read_text().replace(BODY_MARKER, "Ordinary human mail."))
+    env.setenv("EMAIL_SEND_ALLOWLIST", OPERATOR)
+    env.setattr(AgentEmail, "_validate_msmtp_config", lambda self: True)
+    env.setattr(AgentEmail, "_get_msmtp_account_for_address", lambda self, sender: None)
+    deliveries = []
+
+    def run(command, **kwargs):
+        deliveries.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    env.setattr(subprocess, "run", run)
+    env.setitem(
+        sys.modules,
+        "redact",
+        SimpleNamespace(
+            collect_secret_literals=lambda: [BODY_MARKER],
+            redact=lambda text, literals: SimpleNamespace(
+                blocked=BODY_MARKER in text, block_reasons=["1 literal (critical)"]
+            ),
+        ),
+    )
+    lines = []
+    code = mod.forward_untrusted(tmp_path, max_age_days=None, echo=lines.append)
+    assert code == 1
+    assert deliveries == [["msmtp", "--", OPERATOR]]
+    rows = [json.loads(line) for line in (tmp_path / mod.DEFAULT_LEDGER).read_text().splitlines()]
+    assert [(row["message_id"], row["status"], row["reason"]) for row in rows] == [
+        ("<b.md@example.com>", "forwarded", "untrusted-sender")
+    ]
+    assert blocked.exists()  # No lost mail or false successful-forward record.
+    output = capsys.readouterr()
+    assert BODY_MARKER not in "\n".join(lines) + output.out + output.err

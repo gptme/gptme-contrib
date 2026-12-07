@@ -10,8 +10,8 @@ such mail addressed to the agent and forwards each message verbatim to the
 operator, exactly once, recorded in an append-only ledger.
 
 Containment property: a message body is read into this process and handed
-straight to the mail layer. It is **never** printed. Only sender, subject,
-message-id and date are reported, so an agent session that runs the command
+straight to the mail layer. It is **never** printed. Only a hash of the
+message-id and the parsed date are reported, so an agent session that runs the command
 does not ingest untrusted content.
 
 Quarantined recipients (``EMAIL_QUARANTINE_RECIPIENTS``) go further: their
@@ -19,15 +19,15 @@ mail is never read at all. The operator receives a header-only notice. This is
 for enrolled notices whose bodies carry bearer capabilities, such as
 leak-canary management URLs.
 
-The forward deliberately bypasses outbound redaction: the only recipient is
-the operator, who needs the unmodified original to judge it.
+The normal outbound secret gate remains enabled. A blocked or failed send
+is left pending for retry/manual inspection, without stopping later mail.
 
 Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 
 - ``AGENT_EMAIL``, ``AGENT_EMAIL_ALIASES``: only mail to the agent is considered.
 - ``AGENT_NAME``: banner attribution.
-- ``EMAIL_ALLOWLIST``: required; unset fails closed. ``*`` forwards nothing
-  except quarantine notices.
+- ``EMAIL_ALLOWLIST``: required; unset fails closed. ``*`` still forwards
+  authentication failures and produces quarantine notices.
 - ``EMAIL_UNTRUSTED_FORWARD_TO``: required operator address. It must be on the
   allowlist. There is no shared default.
 - ``EMAIL_QUARANTINE_RECIPIENTS``: optional exact raw addresses.
@@ -39,11 +39,13 @@ Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
 from collections.abc import Callable
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
@@ -299,8 +301,8 @@ def already_handled(workspace: Path, message_id: str, agent_email: str) -> bool:
         from gptmail.lib import AgentEmail
 
         return bool(AgentEmail(workspace, own_email=agent_email)._is_completed(message_id))
-    except Exception as exc:  # noqa: BLE001 - any tracker failure means "unknown"
-        print(f"warning: cannot read reply state: {exc}", file=sys.stderr)
+    except Exception:  # noqa: BLE001 - any tracker failure means "unknown"
+        print("warning: cannot read reply state", file=sys.stderr)
         return False
 
 
@@ -346,8 +348,8 @@ def forward_untrusted(
     allowlist: list[str] = []
     if wildcard_allowlist:
         echo(
-            "EMAIL_ALLOWLIST=* — every sender is trusted; only quarantined "
-            "recipients can still produce a notice."
+            "EMAIL_ALLOWLIST=* — authenticated senders are trusted; "
+            "authentication failures and quarantined recipients are still reported."
         )
     else:
         allowlist = [e for e in (x.strip() for x in raw_allowlist.split(",")) if e]
@@ -396,9 +398,9 @@ def forward_untrusted(
             # Quarantine wins over the wildcard/allowlist/automated filters: a
             # quarantined recipient is a manual enrollment and must always be
             # observable to the operator.
-            if wildcard_allowlist or is_automated(sender, skip_domains):
+            if is_automated(sender, skip_domains):
                 continue
-            if is_allowlisted(sender, allowlist):
+            if wildcard_allowlist or is_allowlisted(sender, allowlist):
                 # check-unreplied drops an allowlisted From that failed
                 # SPF/DMARC, so it is ours to announce.
                 auth_values = auth_results_values(path)
@@ -422,6 +424,23 @@ def forward_untrusted(
     def rel(path: Path) -> str:
         return str(path.relative_to(workspace))
 
+    def message_ref(message_id: str) -> str:
+        return hashlib.sha256(message_id.encode()).hexdigest()[:16]
+
+    failures = 0
+
+    def deliver(subject: str, body: str, ref: str) -> str | None:
+        nonlocal failures
+        try:
+            # Mail-layer diagnostics may quote attacker-controlled input.
+            # Discard them rather than buffering or replaying them to the agent.
+            with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                return send(workspace, agent_email, target, subject, body)
+        except Exception:  # noqa: BLE001 - isolate each delivery; never echo payloads
+            failures += 1
+            echo(f"    delivery failed (ref {ref}); left pending for retry/manual inspection")
+            return None
+
     sent = 0
     quarantine_notices = 0
     if quarantined:
@@ -429,7 +448,8 @@ def forward_untrusted(
     for date, path, headers, sender in quarantined:
         message_id = headers["message-id"]
         # No subject: it cannot be vouched for and is not needed to act.
-        echo(f"  {date.isoformat()}  {sender}  {message_id}")
+        ref = message_ref(message_id)
+        echo(f"  {date.isoformat()}  ref={ref}")
         if dry_run:
             continue
         if sent >= limit:
@@ -444,13 +464,9 @@ def forward_untrusted(
             path=rel(path),
             recipients=", ".join(sorted(quarantine)),
         )
-        draft_id = send(
-            workspace,
-            agent_email,
-            target,
-            "[QUARANTINED] message held for manual inspection",
-            body,
-        )
+        draft_id = deliver("[QUARANTINED] message held for manual inspection", body, ref)
+        if draft_id is None:
+            continue
         record_forward(
             ledger,
             {
@@ -465,7 +481,7 @@ def forward_untrusted(
         )
         sent += 1
         quarantine_notices += 1
-        echo(f"    → quarantine notice sent (draft {draft_id})")
+        echo("    → quarantine notice sent")
 
     if candidates:
         echo(f"{len(candidates)} untrusted message(s) pending forward to {target}:")
@@ -474,7 +490,8 @@ def forward_untrusted(
         message_id = headers["message-id"]
         failed_auth = auth_failed.get(message_id)
         tag = "  [auth failed]" if failed_auth is not None else ""
-        echo(f"  {date.isoformat()}  {sender}  {subject}  {message_id}{tag}")
+        ref = message_ref(message_id)
+        echo(f"  {date.isoformat()}  ref={ref}{tag}")
         if dry_run:
             continue
         if sent >= limit:
@@ -498,9 +515,13 @@ def forward_untrusted(
         else:
             body = BANNER.format(**fields)
             fwd_subject = f"[UNTRUSTED FWD] {subject}"
-        draft_id = send(workspace, agent_email, target, fwd_subject, body)
+        draft_id = deliver(fwd_subject, body, ref)
+        if draft_id is None:
+            continue
         entry = {
             "message_id": message_id,
+            "status": "forwarded",
+            "reason": "auth-failed" if failed_auth is not None else "untrusted-sender",
             "sender": sender,
             "subject": subject,
             "source_file": rel(path),
@@ -508,17 +529,15 @@ def forward_untrusted(
             "forwarded_at": datetime.now(timezone.utc).isoformat(),
             "draft_id": draft_id,
         }
-        if failed_auth is not None:
-            entry["reason"] = "auth-failed"
         record_forward(ledger, entry)
         sent += 1
-        echo(f"    → forwarded (draft {draft_id})")
+        echo("    → forwarded")
 
     if dry_run:
         echo("(dry run — nothing sent)")
     else:
         echo(
             f"Forwarded {sent - quarantine_notices} message(s), "
-            f"sent {quarantine_notices} quarantine notice(s)."
+            f"sent {quarantine_notices} quarantine notice(s), {failures} failed delivery(s)."
         )
-    return 0
+    return 1 if failures else 0
