@@ -621,3 +621,62 @@ def test_straggler_tool_output_never_reaches_a_reconnected_socket(
 
     sent = asyncio.run(_exercise())
     assert not [e for e in sent if e.get("type") != "session.update"], sent
+
+
+def test_background_result_from_a_tool_reaches_the_reconnected_socket(
+    monkeypatch,
+) -> None:
+    """A subagent spawned by a tool delivers its result after a reconnect."""
+
+    async def _exercise() -> list[dict]:
+        sockets: list[_QueuedWebSocket] = []
+
+        async def _fake_connect(*_a, **_k):
+            sockets.append(_QueuedWebSocket())
+            return sockets[-1]
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+        )
+        client = OpenAIRealtimeClient(api_key="k")
+        release = asyncio.Event()
+        background: list[asyncio.Task] = []
+
+        async def _deliver() -> None:
+            await release.wait()
+            await client.inject_message("answer")
+
+        async def _dispatching_tool(_name: str, _args: dict) -> dict:
+            # Like tool_bridge's async subagent: the task copies this context.
+            background.append(asyncio.create_task(_deliver()))
+            return {"status": "dispatched"}
+
+        client.on_function_call = _dispatching_tool
+        await client.connect()
+        await client._handle_event({"type": "session.updated"})
+        await sockets[0].feed(
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "c1",
+                "name": "subagent",
+                "arguments": "{}",
+            }
+        )
+        for _ in range(50):
+            if background:
+                break
+            await asyncio.sleep(0.01)
+        await client.disconnect()
+        await client.connect()
+        new_socket = sockets[-1]
+        new_socket.sent.clear()
+        release.set()
+        await asyncio.wait_for(background[0], timeout=1.0)
+        await client.disconnect()
+        return new_socket.sent
+
+    sent = asyncio.run(_exercise())
+    assert [e["type"] for e in sent if e["type"] != "session.update"] == [
+        "conversation.item.create",
+        "response.create",
+    ], sent
