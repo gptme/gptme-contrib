@@ -81,6 +81,10 @@ DENIED_EXPANSIONS = [
     'gh pr comment 1 --body="$(cmd)"',
     'gh pr comment 1 -b"$(cmd)"',
     'gh pr comment 1 -b="$(cmd)"',
+    'g"h" pr comment 1 -b "$(cmd)"',
+    'gh pr create -t "$(cmd)"',
+    'gh release create v1 -n "$(cmd)"',
+    'gh api -F title="$(cmd)"',
     'gh pr create --title "$(cmd)"',
     'gh release create v1 --notes "`cmd`"',
     'gh api -fbody="$(cmd)"',
@@ -243,6 +247,17 @@ ALLOWED_NON_GH = [
     "echo $(date)",
     "ls `pwd`",
     'echo "$HOME" && make test',
+    # Unsupported syntax is not gh evidence merely because common tools use
+    # options beginning with (or exactly equal to) gh's short text flags.
+    "find . -name '*.py' 2>/dev/null",
+    "find . -type f -follow -newer stamp 2>/dev/null",
+    "head -n 20 log.txt 2>&1",
+    "pytest -n auto 2>&1 | tail",
+    "tail -f out > x",
+    "rm -f $(ls *.tmp)",
+    "sort -t : input > output",
+    "grep -b needle input 2>/dev/null",
+    "awk -F : '{print $1}' input > output",
 ]
 
 

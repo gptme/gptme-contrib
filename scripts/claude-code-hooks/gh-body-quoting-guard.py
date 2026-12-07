@@ -64,9 +64,11 @@ def _could_mention_gh(command: str) -> bool:
     if "$'" in command or '$"' in command:
         return True
     # Unsupported substitutions can also construct the executable itself.
-    # A text-carrying flag is sufficient relevance evidence in that case;
+    # A gh-style long text flag is sufficient relevance evidence in that case;
     # refuse rather than interpret nested programs to recover their output.
-    if re.search(r"--(?:body|comment|title|notes)\b|(?:^|\s)-[btnfF]", command):
+    # Short flags alone are not evidence: -n/-f/-t/-b/-F are common on unrelated
+    # commands, including commands with redirections and substitutions.
+    if re.search(r"--(?:body|comment|title|notes)\b", command):
         return True
     normalized = command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
     return GH_MARKER.search(normalized) is not None

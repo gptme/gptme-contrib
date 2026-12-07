@@ -332,10 +332,13 @@ Denied for a gh command:
   refusal requires a standalone `gh` marker. On tokenizer refusal, ANSI-C or
   locale quote markers are denied even without `gh`: their contents can encode
   the executable itself. This conservative false positive avoids maintaining a
-  second partial shell decoder. After tokenizer refusal, a text-carrying flag
-  is also sufficient evidence to deny, even without a literal gh marker;
+  second partial shell decoder. After tokenizer refusal, a long text flag
+  (`--body`, `--comment`, `--title`, `--notes`, including `--body-file`) is
+  also sufficient evidence to deny, even without a literal gh marker;
   substitutions can construct the executable itself. Unrelated unsupported
-  commands using those same flags can therefore false-positive.
+  commands using those long flags can therefore false-positive. Short options
+  alone are not gh evidence: `find . -name '*.py' 2>/dev/null`,
+  `head -n 20 log.txt 2>&1` and `rm -f $(ls *.tmp)` remain allowed.
 - **Wrappers and assignments** in front of gh: `env`, `command`, `timeout`,
   `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `coproc`, `{`).
 - **Missing value**: `--body`/`-b`/`--title`/`-t`/`--notes`/`-n` with nothing
@@ -364,6 +367,10 @@ Known limits (this is a mistake guard, not a sandbox or an alias evaluator):
   executable spellings such as `g"h"` and `g\h` cannot bypass the refusal.
 - Nested programs are not inspected: `python3 -c`, `make`, `source script.sh`,
   or a dynamic command name such as `$GH pr comment` that never spells `gh`.
+  Substitution-built names using only short options (for example
+  `g$()h pr comment 1 -b "$(cmd)"`) are likewise outside the relevance screen.
+  Treating `-b`/`-t`/`-n`/`-f`/`-F` alone as gh evidence would block ordinary
+  non-gh commands user-wide; use a literal gh executable for checked calls.
 - The hook only reads the command text. It never runs or expands it, so a
   dangerous substitution in a denied command is not executed.
 
