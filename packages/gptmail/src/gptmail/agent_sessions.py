@@ -420,7 +420,7 @@ def format_inbox_event_text(event: dict[str, Any]) -> str:
     msg_id = _sanitize_single_line(str(event.get("id") or ""))
     return (
         f"[UNTRUSTED PEER DATA] [{mailbox}] from={sender!r} age={age} "
-        f"subject={subject!r} id={msg_id}"
+        f"subject={subject!r} id={msg_id!r}"
     )
 
 
