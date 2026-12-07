@@ -932,7 +932,9 @@ def publish_review(
     ):
         aliases = demoted_thread_identities(
             final_state,
-            _io.open_finding_threads(_io.fetch_review_threads(repo, number)),
+            _io.fetch_review_threads(repo, number),
+            reviewer_login=_io.REVIEWER_IDENTITY.login,
+            marker_namespace=_io.MARKER_NAMESPACE,
         )
         prior_demotions = final_state.get("non_blocking_findings")
         final_state["non_blocking_findings"] = [

@@ -14,7 +14,9 @@ from test_review_writer import _publish_io, _publish_kwargs, _scripted_run  # no
 
 
 @pytest.mark.parametrize("severity", ["P2", "P1", None])
-def test_publish_demotion_retains_reworded_thread_identity(severity):
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("author", ["alice-agent", "contributor", ""])
+def test_publish_demotion_retains_reworded_thread_identity(severity, resolved, author):
     original = {
         "file": "tests/test_main.py",
         "line": 12,
@@ -39,7 +41,8 @@ def test_publish_demotion_retains_reworded_thread_identity(severity):
     threads = [
         {
             "id": "old-thread",
-            "isResolved": False,
+            "isResolved": resolved,
+            "author": author,
             "body": (
                 f"<!-- alice-ai-review-finding -->\n<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
                 f"**{severity}** — response leak"
@@ -56,7 +59,7 @@ def test_publish_demotion_retains_reworded_thread_identity(severity):
     assert (
         entry["fp"]
         in {item["fp"] for item in published.get("non_blocking_findings", [])}
-    ) is (severity == "P2")
+    ) is (severity == "P2" and author == "alice-agent")
 
 
 def test_demotion_alias_requires_matching_claim():
@@ -80,6 +83,16 @@ def test_demotion_alias_requires_matching_claim():
         }
     )
     assert (
-        demoted_thread_identities(marker, [{"entry": unrelated, "severity": "P2"}])
+        demoted_thread_identities(
+            marker,
+            [
+                {
+                    "author": "alice-agent",
+                    "body": f"<!-- alice-ai-review-finding -->\n<!-- alice-ai-review-fp {json.dumps(unrelated)} -->\n**P2**",
+                }
+            ],
+            reviewer_login="alice-agent",
+            marker_namespace="alice-ai-review",
+        )
         == []
     )
