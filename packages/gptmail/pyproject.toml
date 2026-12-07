@@ -1,6 +1,6 @@
 [project]
 name = "gptmail"
-version = "0.3.0"
+version = "0.3.1"
 description = "Email automation for gptme agents with shared communication utilities"
 authors = [
     {name = "gptme contributors", email = "gptme@superuserlabs.org"}
