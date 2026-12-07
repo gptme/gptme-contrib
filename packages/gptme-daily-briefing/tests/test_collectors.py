@@ -317,3 +317,44 @@ def test_collect_open_prs_respects_max_pages(
 
     # Exactly 2 pages walked, no more
     assert len(captured) == 2, captured
+
+
+def test_collect_blockers_gh_failure_is_not_zero_blockers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """gh api prints its error body on stdout; that must not read as "no blockers"."""
+    from gptme_daily_briefing import collectors as col
+
+    failed = subprocess.CompletedProcess(
+        args=[],
+        returncode=1,
+        stdout='{"message":"API rate limit exceeded","documentation_url":"x"}',
+        stderr="",
+    )
+    monkeypatch.setattr(col.subprocess, "run", lambda *a, **k: failed)
+    assert col.collect_blockers("o/r", "request-for-erik") == [
+        "blockers unavailable (o/r, request-for-erik): API rate limit exceeded"
+    ]
+
+    monkeypatch.setattr(col, "_run", lambda *a, **k: "")
+    assert col.collect_blockers("o/r", "request-for-erik") == [
+        "blockers unavailable (o/r, request-for-erik): gh api returned no output"
+    ]
+
+
+def test_collect_blockers_later_page_failure_keeps_fetched_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    page1 = [{"number": i, "title": f"t-{i}", "labels": []} for i in range(1, 101)]
+
+    def fake_run(cmd: list[str], cwd: Path | None = None, timeout: int = 30) -> str:
+        if cmd[-1].endswith("page=1"):
+            return json.dumps(page1)
+        return '{"message":"Bad credentials"}'
+
+    monkeypatch.setattr(col, "_run", fake_run)
+    assert col.collect_blockers("o/r", "x", limit=3) == [
+        "#1: t-1",
+        "#2: t-2",
+        "blockers unavailable (o/r, x): Bad credentials",
+    ]

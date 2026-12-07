@@ -78,9 +78,16 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
     does, so a later ``priority:high`` issue is not dropped when more than
     100 matching issues exist. Stops at the first empty/short page or
     ``max_pages`` (default 5 → up to 500 issues scanned).
+
+    A failed fetch is not "no blockers": ``gh api`` prints its JSON error body
+    (rate limit, auth, 404) on stdout, and a successful list call always prints
+    at least ``[]``. Empty, unparseable or non-list output therefore ends the
+    list with a ``"blockers unavailable (...)"`` entry instead of returning
+    an empty list.
     """
     encoded_label = quote(label, safe="")
     issues: list[dict[str, Any]] = []
+    error: str | None = None
     for page in range(1, max_pages + 1):
         out = _run(
             [
@@ -93,12 +100,18 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
             ]
         )
         if not out:
+            error = "gh api returned no output"
             break
         try:
             batch = json.loads(out)
         except json.JSONDecodeError:
+            error = "unparseable gh api output"
             break
-        if not isinstance(batch, list) or not batch:
+        if not isinstance(batch, list):
+            message = batch.get("message") if isinstance(batch, dict) else None
+            error = str(message or "unexpected gh api response")[:200]
+            break
+        if not batch:
             break
         issues.extend(item for item in batch if "pull_request" not in item)
         if len(batch) < 100:
@@ -108,7 +121,11 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
         issues.sort(key=lambda item: not _is_priority_high(item))
         blockers = [f"#{item['number']}: {item['title']}" for item in issues]
     except KeyError:
-        return []
+        blockers, error = [], "issue without number/title in gh api response"
+    if error:
+        print(f"[warn] blockers for {repo} ({label}): {error}", file=sys.stderr)
+        unavailable = f"blockers unavailable ({repo}, {label}): {error}"
+        return [*blockers[: max(limit - 1, 0)], unavailable]
     return blockers[:limit]
 
 
