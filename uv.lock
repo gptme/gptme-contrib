@@ -1471,7 +1471,7 @@ wheels = [
 
 [[package]]
 name = "gptmail"
-version = "0.2.1"
+version = "0.3.0"
 source = { editable = "packages/gptmail" }
 dependencies = [
     { name = "click" },
