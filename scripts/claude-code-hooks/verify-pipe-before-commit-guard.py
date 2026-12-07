@@ -374,18 +374,16 @@ def find_violation(command: str) -> tuple[str, str, str] | None:
         return None
     separators: list[str] = []
     pipelines = split_pipelines(command, separators)
-    pipefail_from = None
+    pipefail = False
     for idx, stages in enumerate(pipelines):
         # Only a standalone option change affects the parent shell. Text in
         # echo/printf, a subshell, or a pipeline stage does not enable it here.
-        if (
-            pipefail_from is None
-            and len(stages) == 1
-            and _PIPEFAIL_RE.fullmatch(stages[0])
-        ):
-            pipefail_from = idx
-    for idx, stages in enumerate(pipelines):
-        if len(stages) < 2 or (pipefail_from is not None and pipefail_from <= idx):
+        if len(stages) == 1:
+            if re.fullmatch(r"set\s+\+[A-Za-z]*o\s+pipefail", stages[0]):
+                pipefail = False
+            elif _PIPEFAIL_RE.fullmatch(stages[0]):
+                pipefail = True
+        if len(stages) < 2 or pipefail:
             continue
         # Recognize only an immediate executable test whose success gates the
         # entire remaining && chain. Quoted mentions/echoes and later tests do

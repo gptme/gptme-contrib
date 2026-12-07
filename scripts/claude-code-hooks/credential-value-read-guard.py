@@ -386,7 +386,7 @@ def _grep_is_names_only(stage: str) -> bool:
     if not tokens or tokens[0] not in _GREP_COMMANDS:
         return False
     g = _parse_grep(tokens[1:])
-    if set(g.letters) & set("lcqL"):
+    if set(g.letters) & (set("lcq") if tokens[0] == "rg" else set("lcqL")):
         return True
     return (
         "o" in g.letters
@@ -790,7 +790,13 @@ def _sed_redacts_values(stage: str) -> bool:
 
 def _names_only_after(later_stages: list[str]) -> bool:
     return any(
-        _NAMES_ONLY_STAGE_RE.search(later)
+        (
+            _NAMES_ONLY_STAGE_RE.search(later)
+            and not any(
+                token.startswith("--complement")
+                for token in (_command_tokens(later) or [])
+            )
+        )
         or _sed_redacts_values(later)
         or _grep_is_names_only(later)
         for later in later_stages

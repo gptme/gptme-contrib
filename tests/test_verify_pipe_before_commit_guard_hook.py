@@ -154,6 +154,7 @@ def test_allows_safe_shapes(command: str) -> None:
     "command",
     [
         'pytest | tail -1 && git commit -m "fix PIPESTATUS handling"',
+        "set -o pipefail; set +o pipefail; pytest | tail -1 && git commit -m x",
         "echo PIPESTATUS; pytest | tail -1 && git commit -m x",
         'pytest | tail; echo "${PIPESTATUS[0]}"; git commit -m x',
         "pytest | tail & [ ${PIPESTATUS[0]} = 0 ] && git commit -m x",

@@ -60,6 +60,40 @@ def _unquoted_positions(command: str) -> set[int]:
     return positions
 
 
+def _skip_substitution(command: str, start: int) -> int:
+    """Skip a deliberate $(...) argument fragment, including quoted heredocs."""
+    depth, i = 1, start + 2
+    quote: str | None = None
+    while i < len(command):
+        char = command[i]
+        if char == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = None
+        elif command.startswith("<<", i):
+            heredoc = re.match(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n", command[i:])
+            if heredoc:
+                end = re.search(
+                    rf"(?m)^\s*{re.escape(heredoc[2])}\s*$",
+                    command[i + heredoc.end() :],
+                )
+                if end:
+                    i += heredoc.end() + end.end()
+                    continue
+        elif char in "'\"`":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(command)
+
+
 def find_unsafe_span(command: str) -> tuple[str, str] | None:
     """Return (kind, snippet) for the first unsafe double-quoted gh text arg."""
     if not _GH_RE.search(command):
@@ -69,8 +103,6 @@ def find_unsafe_span(command: str) -> tuple[str, str] | None:
         if match.start() not in unquoted:
             continue
         start = match.end()
-        if command.startswith("$(", start):
-            continue  # intentional substitution, e.g. a quoted heredoc
         i = start
         while i < len(command):
             char = command[i]
@@ -80,7 +112,8 @@ def find_unsafe_span(command: str) -> tuple[str, str] | None:
             if char == '"':
                 break
             if command.startswith("$(", i):
-                break  # deliberate substitution mid-string; stop scanning this arg
+                i = _skip_substitution(command, i)
+                continue
             snippet = command[max(start, i - 30) : i + 30]
             if char == "`":
                 return "a backtick", snippet

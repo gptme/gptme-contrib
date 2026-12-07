@@ -32,6 +32,8 @@ def _payload(command: str) -> dict[str, object]:
         'gh api repos/o/r/pulls/1/comments/2/replies -f body="Fixed in `abc123`"',
         'gh issue comment 3 --body "Costs $5/month now"',
         'gh release create v1 --notes "See `CHANGELOG`"',
+        'gh issue comment 1 --body "Count: $(printf 1) uses `date`"',
+        'gh issue comment 1 --body "$(printf 1) costs $5"',
     ],
 )
 def test_denies_unsafe_double_quoted_text(command: str) -> None:
@@ -50,8 +52,7 @@ def test_denies_unsafe_double_quoted_text(command: str) -> None:
         "gh pr comment 1 --body \"$(cat <<'EOF'\nUses `foo` and $5\nEOF\n)\"",
         "gh pr comment 1 --body-file /tmp/body.md",
         'c() { gh issue close $1 --repo $R --reason "$2" --comment "$3"; }',
-        # Known blind spot: scanning stops at a deliberate mid-string $(...).
-        'gh issue comment 1 --body "Count: $(wc -l < f) lines `x`"',
+        'gh issue comment 1 --body "Count: $(wc -l < f) lines"',
         'echo "`date`" && gh pr list',
         'gh issue comment 1 --body "plain text with #12 and $HOME"',
         'gh pr view 1 --json title --jq ".title"',

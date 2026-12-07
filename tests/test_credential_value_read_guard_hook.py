@@ -139,6 +139,13 @@ def test_simple_sed_redaction_remains_allowed(script: str) -> None:
     assert _reason(f"cat .env | sed '{script}'") is None
 
 
+@pytest.mark.parametrize(
+    "command", ["rg -L KEY .env", "cat .env | cut -d= -f1 --complement"]
+)
+def test_reader_specific_options_must_not_print_values(command: str) -> None:
+    assert _reason(command) is not None
+
+
 def test_denies_strace_verbose_without_scrub() -> None:
     reason = _reason("strace -f -e trace=execve -v ./app")
     assert reason is not None and "strace" in reason
