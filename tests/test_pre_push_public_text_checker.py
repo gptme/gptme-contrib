@@ -1,0 +1,190 @@
+"""The opt-in `pre-push.publicTextChecker` hook: a push to a public GitHub repo
+feeds the pushed commit messages and added diff lines to the configured checker,
+and a checker exit 2 blocks the push."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOK = ROOT / "dotfiles" / ".config" / "git" / "hooks" / "pre-push"
+ZERO = "0" * 40
+URL = "git@github.com:Some/Repo.git"
+
+
+def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, env=env
+    ).stdout.strip()
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "feature")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    _git(repo, "config", "core.hooksPath", "/dev/null")
+    (repo / "base.txt").write_text("base\n")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-q", "-m", "chore: base")
+    return repo
+
+
+def _commit(repo: Path, body: str, message: str) -> str:
+    (repo / "f.txt").write_text(body)
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _checker(tmp_path: Path) -> Path:
+    """Exits 2 when stdin contains BADWORD; records its argv and stdin."""
+    script = tmp_path / "checker.sh"
+    script.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" > "$CHECK_LOG"\n'
+        'cat > "$CHECK_LOG.in"\n'
+        'grep -q BADWORD "$CHECK_LOG.in" && exit 2\nexit 0\n'
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _push(
+    tmp_path: Path, repo: Path, sha: str, *, configure: bool = True, **extra: str
+) -> subprocess.CompletedProcess[str]:
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=str(gitconfig),
+        CHECK_LOG=str(tmp_path / "check.log"),
+        BOB_SKIP_GLOBAL_PREPUSH="1",
+        BOB_SKIP_PREPUSH_TESTS="1",
+    )
+    env.update(extra)
+    if configure:
+        subprocess.run(
+            [
+                "git",
+                "config",
+                "--file",
+                str(gitconfig),
+                "pre-push.publicTextChecker",
+                str(_checker(tmp_path)),
+            ],
+            check=True,
+        )
+    return subprocess.run(
+        [str(HOOK), "origin", URL],
+        cwd=repo,
+        env=env,
+        input=f"refs/heads/feature {sha} refs/heads/feature {ZERO}\n",
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_checker_exit_2_on_commit_message_blocks(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD in message")
+    result = _push(tmp_path, repo, sha)
+    assert result.returncode == 1, result.stderr
+    assert "PUSH BLOCKED" in result.stderr
+    assert (tmp_path / "check.log").read_text().strip() == "--repo Some/Repo"
+
+
+def test_checker_sees_added_diff_lines(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    assert _push(tmp_path, repo, sha).returncode == 1
+
+
+def test_removed_and_context_lines_are_not_scanned(tmp_path: Path):
+    repo = _repo(tmp_path)
+    (repo / "f.txt").write_text("BADWORD\nkeep\n")
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-q", "-m", "seed")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "f.txt").write_text("keep\nnew\n")
+    _git(repo, "commit", "-q", "-am", "chore: drop it")
+    sha = _git(repo, "rev-parse", "HEAD")
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("")
+    _git(
+        repo,
+        "config",
+        "--file",
+        str(gitconfig),
+        "pre-push.publicTextChecker",
+        str(_checker(tmp_path)),
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=str(gitconfig),
+        CHECK_LOG=str(tmp_path / "check.log"),
+        BOB_SKIP_GLOBAL_PREPUSH="1",
+        BOB_SKIP_PREPUSH_TESTS="1",
+    )
+    result = subprocess.run(
+        [str(HOOK), "origin", URL],
+        cwd=repo,
+        env=env,
+        input=f"refs/heads/feature {sha} refs/heads/feature {base}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_clean_push_passes(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "hello\n", "fix: fine")
+    assert _push(tmp_path, repo, sha).returncode == 0
+
+
+def test_unset_config_is_a_noop(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD")
+    assert _push(tmp_path, repo, sha, configure=False).returncode == 0
+    assert not (tmp_path / "check.log").exists()
+
+
+def test_skip_env_bypasses(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD")
+    assert _push(tmp_path, repo, sha, SKIP_PUBLIC_TEXT_CHECK="1").returncode == 0
+
+
+def test_non_github_url_is_not_checked(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD")
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("")
+    _git(
+        repo,
+        "config",
+        "--file",
+        str(gitconfig),
+        "pre-push.publicTextChecker",
+        str(_checker(tmp_path)),
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=str(gitconfig),
+        CHECK_LOG=str(tmp_path / "check.log"),
+        BOB_SKIP_GLOBAL_PREPUSH="1",
+        BOB_SKIP_PREPUSH_TESTS="1",
+    )
+    result = subprocess.run(
+        [str(HOOK), "origin", "https://example.com/r.git"],
+        cwd=repo,
+        env=env,
+        input=f"refs/heads/feature {sha} refs/heads/feature {ZERO}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "check.log").exists()

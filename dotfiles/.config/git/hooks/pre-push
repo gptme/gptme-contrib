@@ -803,6 +803,52 @@ if [ -n "$_GUARD" ] && [ -x "$_GUARD" ]; then
     fi
 fi
 
+# --- Optional public-text checker (opt-in, fail-open) ---
+# A branch push to a public GitHub repo publishes the commit text before any PR
+# exists, so a checker that only runs at PR creation sees it too late. When
+# `git config --global pre-push.publicTextChecker` names an executable, feed it
+# the pushed commits' messages plus their added diff lines on stdin, with
+# `--repo OWNER/REPO` for the destination. The checker decides scope; exit 2
+# blocks the push, any other status is allowed. Machine-wide config, never read
+# from the pushed repository (see the SECURITY note above). Unset: no-op.
+# Bypass for a false positive: SKIP_PUBLIC_TEXT_CHECK=1.
+_text_checker="$(git config --global --get pre-push.publicTextChecker 2>/dev/null || true)"
+_text_repo=""
+case "${2:-}" in
+    *github.com*)
+        _text_repo="$(printf '%s' "${2:-}" |
+            sed -E 's#^.*github\.com[:/]+##; s#/+$##; s#\.git$##')"
+        ;;
+esac
+if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
+    [ "${SKIP_PUBLIC_TEXT_CHECK:-}" != "1" ]; then
+    for _line in "${STDIN_LINES[@]}"; do
+        read -r _l_ref _l_sha _r_ref _r_sha <<< "$_line"
+        if [ -z "${_l_sha:-}" ] || [ "$_l_sha" = "$ZERO" ]; then continue; fi
+        # Existing remote tip: only the new commits. New branch (or a tip not
+        # available locally): what no remote-tracking ref contains. Bounded so
+        # a first push of a large history cannot hang; a failed log fails open.
+        if [ "${_r_sha:-$ZERO}" != "$ZERO" ] && git cat-file -e "${_r_sha}^{commit}" 2>/dev/null; then
+            _t_range=("$_l_sha" --not "$_r_sha")
+        else
+            _t_range=("$_l_sha" --not --remotes)
+        fi
+        _push_text="$(
+            git log --max-count=500 --format=%B "${_t_range[@]}" 2>/dev/null || true
+            git log --max-count=500 --format= -p "${_t_range[@]}" 2>/dev/null |
+                grep '^+' || true
+        )"
+        [ -n "$_push_text" ] || continue
+        _TEXT_RC=0
+        printf '%s\n' "$_push_text" |
+            "$_text_checker" --repo "$_text_repo" || _TEXT_RC=$?
+        if [ "$_TEXT_RC" -eq 2 ]; then
+            echo "PUSH BLOCKED: pushed commit text refused by $_text_checker (${_l_ref:-?})" >&2
+            exit 1
+        fi
+    done
+fi
+
 # --- Refuse a queued PR, else disarm auto-merge, before a gptme/gptme PR
 # branch moves (fail-closed) ---
 # Runs last, so a push another guard rejects leaves the request alone. The script
