@@ -1294,3 +1294,92 @@ def test_denied_push_keeps_live_own_claim_it_renewed(tmp_path: Path) -> None:
     assert a.status == "claimed"
     assert a.claimer == "agent-b"
     assert a.epoch == before.epoch
+
+
+@pytest.mark.parametrize("previous_owner", ["agent-b", "previous-agent"])
+def test_denied_push_restores_completed_record(
+    tmp_path: Path, previous_owner: str
+) -> None:
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    key = "pr-branch:org/repo#a"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim(previous_owner, key, metadata="history", secret=b"test")
+        assert work.complete(previous_owner, key, result="merged at abc123")
+        before = dict(
+            db.conn.execute("SELECT * FROM work WHERE task_id=?", (key,)).fetchone()
+        )
+        assert work.claim("holder-agent", "pr-branch:org/repo#b")
+
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        after = dict(
+            db.conn.execute("SELECT * FROM work WHERE task_id=?", (key,)).fetchone()
+        )
+    assert after == before
+
+
+def test_denied_push_preserves_renewal_crossing_clock_boundary(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from gptme_coordination import worktree_guard
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    key = "pr-branch:org/repo#a"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("agent-b", key)
+        before = work.get(key)
+        assert work.claim("holder-agent", "pr-branch:org/repo#b")
+
+    class LaterClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(timezone.utc) + timedelta(hours=2)
+
+    # The DB renews under its real clock; the guard observes a later instant.
+    # A same-epoch renewal must never turn into a newly acquired grant.
+    monkeypatch.setattr(worktree_guard, "datetime", LaterClock)
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        after = WorkClaimManager(db).get(key)
+    assert after == before
+
+
+def test_push_claim_error_rolls_back_whole_batch(tmp_path: Path, monkeypatch) -> None:
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("agent-b", "pr-branch:org/repo#a")
+        assert work.complete("agent-b", "pr-branch:org/repo#a", result="retain me")
+        before = work.get("pr-branch:org/repo#a")
+
+    def broken_admission(self, agent_id, task_id):
+        if task_id.endswith("#b"):
+            raise RuntimeError("admission unavailable")
+        return None
+
+    monkeypatch.setattr(WorkClaimManager, "_claim_admission", broken_admission)
+    assert _push_a_then_denied_b(tmp_path, db_path) == 0  # existing fail-open policy
+    with CoordinationDB(db_path) as db:
+        after = WorkClaimManager(db).get("pr-branch:org/repo#a")
+    assert after == before
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "brain/state/coordination/worktree-guard.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [event["type"] for event in events] == ["push_warning"]

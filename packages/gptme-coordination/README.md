@@ -207,3 +207,13 @@ agents that share git worktrees under `/tmp/worktrees/`. Both fail open, warn by
 default, and log to `state/coordination/worktree-guard.jsonl`; set
 `AGENT_WORKTREE_PUSH_GUARD_DENY=1` to block pushes over a live sibling's branch
 claim. No hook scripts are shipped — call these from your own git hooks.
+
+Each push claims its branch keys and fork aliases in one SQLite write
+transaction. A denial rolls back the entire batch, preserving prior completed
+results and live grants exactly; warn mode commits the successful claims.
+Successful claim events are logged only after that commit. Database errors
+still fail open, with uncommitted claims rolled back when the connection closes.
+`WorkClaimManager.claim()` uses a savepoint when called inside an existing
+transaction, so a denied or dry-run claim does not roll back earlier batch work.
+Initialize the manager before starting a batch (schema setup uses
+`executescript`), then let the outer transaction owner commit or roll back.
