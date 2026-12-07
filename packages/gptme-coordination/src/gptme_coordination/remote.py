@@ -272,9 +272,7 @@ def request(
     except OSError as exc:
         return _unreachable(payload, home, f"ssh failed: {exc}", started)
     try:
-        response = json.loads(proc.stdout)
-        if not isinstance(response, dict):
-            raise ValueError("response is not an object")
+        response = _parse_response(proc.stdout)
     except ValueError:
         detail = (proc.stderr or proc.stdout).strip().splitlines()
         reason = detail[-1] if detail else f"ssh exit {proc.returncode}"
@@ -287,6 +285,27 @@ def request(
                 payload, home, "response does not match request", started
             )
     response["latency_ms"] = round((time.monotonic() - started) * 1000, 1)
+    return response
+
+
+def _parse_response(stdout: str) -> dict[str, Any]:
+    """Parse the home's JSON response from ssh stdout.
+
+    ``claim-serve`` prints exactly one JSON line, last. A login shell on the
+    home account may print lines first (``.bashrc`` echo, "Last login: ...")
+    before the forced command runs, so when the whole of stdout is not JSON,
+    fall back to its last non-empty line. The response is still checked
+    against the request's op/key/agent by the caller.
+    """
+    try:
+        response = json.loads(stdout)
+    except ValueError:
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        if not lines:
+            raise
+        response = json.loads(lines[-1])
+    if not isinstance(response, dict):
+        raise ValueError("response is not an object")
     return response
 
 
