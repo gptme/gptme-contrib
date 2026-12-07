@@ -1,13 +1,12 @@
 """Per-session subagent summary derived from parent + child trajectories.
 
-Phase 1.1 of the session-record subagent fields: compute a ``subagent_summary``
-dict from an already-resolved :class:`~gptme_sessions.transcript.SessionTree`
-(or equivalent parent/child records). The classifier and wait/concurrency
-metrics are the 2026-09-10 analysis port
-(``scripts/analysis/subagent_usage.py``), so backfill matches that baseline.
-
-Codex child-rollout resolution (``thread_spawn.parent_thread_id``) is phase 1.3
-and is not done here — Codex parents still get ``session_kind`` / ``active_seconds``.
+Compute a ``subagent_summary`` dict from an already-resolved
+:class:`~gptme_sessions.transcript.SessionTree` (or equivalent parent/child
+records). Supports Claude Code subagents and Agent Teams teammates, native
+``gptme`` sibling subagents, native ``agy`` subagents and ``/swarm`` workers,
+and Codex child rollouts (``thread_spawn.parent_thread_id``). The classifier
+and wait/concurrency metrics preserve the 2026-09-10 analysis port
+(``scripts/analysis/subagent_usage.py``).
 """
 
 from __future__ import annotations
@@ -318,6 +317,7 @@ _KIND_RULES: tuple[tuple[str, str], ...] = (
 
 EMPTY_SUMMARY: dict[str, Any] = {
     "subagents_total": 0,
+    "teammates_total": 0,
     "subagents_depth_max": 0,
     "subagents_max_concurrent": 0,
     "subagents_readonly": 0,
@@ -526,6 +526,8 @@ def infer_session_kind(
         return "autonomous"
     if harness == "gptme":
         return "autonomous" if first_prompt else "unknown"
+    if harness == "agy":
+        return "interactive" if origin == "agy-native" else "oneshot"
     return "unknown"
 
 
@@ -544,11 +546,12 @@ def _ts(value: str | None) -> float | None:
 
 
 def _record_ts(record: dict[str, Any]) -> float | None:
-    raw = record.get("timestamp")
-    if isinstance(raw, str):
-        parsed = _ts(raw)
-        if parsed is not None:
-            return parsed
+    for key in ("timestamp", "created_at", "recorded_at"):
+        raw = record.get(key)
+        if isinstance(raw, str):
+            parsed = _ts(raw)
+            if parsed is not None:
+                return parsed
     payload = record.get("payload")
     if isinstance(payload, dict):
         raw = payload.get("timestamp")
@@ -967,16 +970,115 @@ def _scan_generic(records: list[dict[str, Any]]) -> TranscriptScan:
     return scan
 
 
+def _scan_agy(records: list[dict[str, Any]]) -> TranscriptScan:
+    """Scan an Antigravity CLI (``agy``) trajectory (native step log or wrapper)."""
+    from .agy import (
+        AGY_WRITE_TOOLS,
+        _unquote_agy_arg,
+        extract_agy_child_spawns,
+        is_agy_wrapper_meta,
+    )
+
+    scan = TranscriptScan()
+    prev: float | None = None
+    if records and is_agy_wrapper_meta(records[0]):
+        scan.originator = "agy-wrapper"
+        for record in records:
+            ts = _record_ts(record)
+            prev = _bump_active(scan, ts, prev)
+            rec_type = record.get("type")
+            if rec_type == "user" and not scan.first_prompt:
+                content = record.get("content")
+                if isinstance(content, str) and content.strip():
+                    scan.first_prompt = content[:400]
+            elif rec_type == "result":
+                if ts is not None:
+                    scan.turn_ts.append(ts)
+                resp = record.get("response")
+                if isinstance(resp, str):
+                    scan.final_text_len = len(resp)
+        return scan
+
+    scan.originator = "agy-native"
+    for spawn in extract_agy_child_spawns(records):
+        spawn_ts = _ts(spawn.get("spawn_ts"))
+        scan.agent_calls.append(
+            {
+                "id": spawn.get("conversation_id"),
+                "ts": spawn_ts,
+                "type": spawn.get("agent_type") or "default",
+            }
+        )
+        if spawn_ts is not None:
+            scan.spawn_turn_ts.add(spawn_ts)
+
+    for record in records:
+        ts = _record_ts(record)
+        rec_type = record.get("type")
+        if rec_type in ("USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"):
+            prev = _bump_active(scan, ts, prev)
+        if rec_type == "USER_INPUT":
+            content = record.get("content")
+            if not scan.first_prompt and isinstance(content, str) and content.strip():
+                scan.first_prompt = content[:400]
+        elif rec_type == "PLANNER_RESPONSE":
+            if ts is not None:
+                scan.turn_ts.append(ts)
+            content = record.get("content")
+            if isinstance(content, str) and content:
+                scan.final_text_len = len(content)
+            for call in record.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                name = call.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                scan.tools[name] = scan.tools.get(name, 0) + 1
+                raw_args = call.get("args")
+                args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+                if name == "run_command":
+                    cmd = _unquote_agy_arg(args.get("CommandLine"))
+                    if cmd:
+                        scan.bash_cmds.append(cmd)
+                elif name in AGY_WRITE_TOOLS:
+                    target = _unquote_agy_arg(args.get("Path"))
+                    if target:
+                        scan.write_paths.append(target)
+                elif name == "send_message":
+                    scan.sendmessages += 1
+                elif name == "invoke_subagent" or (
+                    name == "swarm" and _unquote_agy_arg(args.get("action")) == "add"
+                ):
+                    if ts is not None:
+                        scan.spawn_turn_ts.add(ts)
+        elif rec_type == "GENERIC":
+            content = record.get("content")
+            error = record.get("error")
+            text = (
+                content
+                if isinstance(content, str) and content
+                else (error if isinstance(error, str) else "")
+            )
+            scan.result_bytes += len(text)
+    return scan
+
+
 def scan_records(records: list[dict[str, Any]], harness: str | None) -> TranscriptScan:
     """Scan one transcript according to harness."""
+    from .agy import is_agy_records
+
     if harness == "codex":
         return _scan_codex(records)
     if harness in ("claude-code", "claude_code"):
         return _scan_cc(records)
     if harness == "gptme":
         return _scan_gptme(records)
+    if harness == "agy":
+        return _scan_agy(records)
     if harness in ("grok", "grok-build", "pi", "copilot"):
         return _scan_generic(records)
+    if is_agy_records(records):
+        return _scan_agy(records)
     if any(record.get("type") == "session_meta" for record in records):
         return _scan_codex(records)
     if any(record.get("type") == "assistant" for record in records):
@@ -986,11 +1088,14 @@ def scan_records(records: list[dict[str, Any]], harness: str | None) -> Transcri
 
 def _child_tokens(records: list[dict[str, Any]], harness: str | None) -> int:
     try:
+        from .agy import extract_usage_agy, is_agy_records
         from .signals import extract_usage_cc, extract_usage_codex, extract_usage_gptme
     except Exception:
         return 0
     usage: dict[str, Any] = {}
-    if harness in ("claude-code", "claude_code", None):
+    if harness == "agy" or (harness is None and is_agy_records(records)):
+        usage = extract_usage_agy(records)
+    elif harness in ("claude-code", "claude_code", None):
         if any(r.get("type") == "assistant" for r in records):
             usage = extract_usage_cc(records)
         elif harness == "codex" or any(r.get("type") == "session_meta" for r in records):
@@ -1015,6 +1120,10 @@ class ChildSpec:
     session_id: str = ""
     tool_use_id: str | None = None
     agent_type: str | None = None
+    kind: str = "subagent"
+    team_name: str | None = None
+    member_name: str | None = None
+    tmux_pane_id: str | None = None
 
 
 def _walk_tree_children(tree: Any) -> list[ChildSpec]:
@@ -1029,6 +1138,10 @@ def _walk_tree_children(tree: Any) -> list[ChildSpec]:
                     session_id=str(getattr(node, "session_id", "") or ""),
                     tool_use_id=getattr(node, "tool_use_id", None),
                     agent_type=getattr(node, "agent_type", None),
+                    kind=str(getattr(node, "kind", "subagent") or "subagent"),
+                    team_name=getattr(node, "team_name", None),
+                    member_name=getattr(node, "member_name", None),
+                    tmux_pane_id=getattr(node, "tmux_pane_id", None),
                 )
             )
             walk(getattr(node, "children", []) or [])
@@ -1099,19 +1212,26 @@ def summarize_subagents(
             if child.tool_use_id:
                 child_done_ts[str(child.tool_use_id)] = scanned.last_ts
         tool_output_bytes += scanned.result_bytes
-        child_rows.append(
-            {
-                "agent_type": child.agent_type or "default",
-                "label": label,
-                "spawn_depth": child.spawn_depth,
-                "duration_s": duration_s,
-                "tokens": child_tokens,
-                "tool_output_bytes": scanned.result_bytes,
-                "result_used": None,
-            }
-        )
+        row: dict[str, Any] = {
+            "agent_type": child.agent_type or "default",
+            "kind": child.kind or "subagent",
+            "label": label,
+            "spawn_depth": child.spawn_depth,
+            "duration_s": duration_s,
+            "tokens": child_tokens,
+            "tool_output_bytes": scanned.result_bytes,
+            "result_used": None,
+        }
+        if child.team_name:
+            row["team_name"] = child.team_name
+        if child.member_name:
+            row["member_name"] = child.member_name
+        if child.tmux_pane_id:
+            row["tmux_pane_id"] = child.tmux_pane_id
+        child_rows.append(row)
 
     summary["subagents_total"] = len(children)
+    summary["teammates_total"] = sum(1 for child in children if child.kind == "teammate")
     summary["subagents_depth_max"] = depth_max
     summary["subagents_max_concurrent"] = max_concurrency(intervals)
     summary["subagents_readonly"] = int(labels.get("readonly", 0))

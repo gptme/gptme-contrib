@@ -20,13 +20,399 @@ between the two.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 AGY_HARNESS = "agy"
 AGY_FULL_COMPANION = "transcript_full.jsonl"
 # Tool names whose ``Path`` argument is a file the agent wrote.
 AGY_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+
+_AGY_CONV_ID_RE = re.compile(r'"(?:conversationId|conversation_id)"\s*:\s*"([^"\\]+)"')
+_AGY_LOG_URI_RE = re.compile(r'"(?:logAbsoluteUri|log_absolute_uri)"\s*:\s*"(file://[^"\\]+)"')
+_AGY_NON_SPAWN_OUTPUT_MARKERS = (
+    "\nShowing lines ",
+    "\nPartial read ",
+    "\nCommand exited ",
+)
+
+
+def _unquote_agy_arg(value: object) -> str | None:
+    """Decode native agy JSON-quoted string tool arguments (or plain strings)."""
+    if not isinstance(value, str):
+        return None
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        try:
+            loaded = json.loads(value)
+        except ValueError:
+            return value
+        if isinstance(loaded, str):
+            return loaded
+    return value
+
+
+def _is_safe_conversation_id(value: object) -> bool:
+    """Return True if *value* is a single safe brain directory name."""
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        return False
+    if "/" in value or "\\" in value:
+        return False
+    return Path(value).name == value
+
+
+def _parse_file_uri(uri: str) -> Path | None:
+    """Convert a ``file://`` URI to a local :class:`Path`, rejecting other schemes."""
+    if not isinstance(uri, str) or not uri.startswith("file:"):
+        return None
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+    path_str = url2pathname(parsed.path)
+    if not path_str:
+        return None
+    return Path(path_str)
+
+
+def _extract_pairs_from_obj(obj: object) -> list[tuple[str | None, str | None]]:
+    pairs: list[tuple[str | None, str | None]] = []
+    if isinstance(obj, dict):
+        cid = obj.get("conversationId") or obj.get("conversation_id")
+        uri = obj.get("logAbsoluteUri") or obj.get("log_absolute_uri")
+        valid_cid = cid if _is_safe_conversation_id(cid) else None
+        valid_uri = uri if isinstance(uri, str) and uri.startswith("file:") else None
+        if valid_cid or valid_uri:
+            pairs.append((valid_cid, valid_uri))
+        for key in ("workers", "subagents", "agents", "created"):
+            nested = obj.get(key)
+            if isinstance(nested, list):
+                for item in nested:
+                    pairs.extend(_extract_pairs_from_obj(item))
+    elif isinstance(obj, list):
+        for item in obj:
+            pairs.extend(_extract_pairs_from_obj(item))
+    return pairs
+
+
+def _parse_agy_spawn_result(content: str) -> list[tuple[str | None, str | None]]:
+    """Extract ``(conversation_id, log_absolute_uri)`` pairs from a spawn tool result.
+
+    Handles both complete JSON payloads emitted by ``invoke_subagent`` / ``swarm``
+    and compact ``transcript.jsonl`` rows whose trailing JSON was truncated before
+    the closing brace.
+    """
+    if not content:
+        return []
+    decoder = json.JSONDecoder()
+    pairs: list[tuple[str | None, str | None]] = []
+    idx = 0
+    length = len(content)
+    while idx < length:
+        brace = content.find("{", idx)
+        bracket = content.find("[", idx)
+        starts = [p for p in (brace, bracket) if p != -1]
+        if not starts:
+            break
+        start = min(starts)
+        try:
+            obj, end = decoder.raw_decode(content, start)
+        except ValueError:
+            idx = start + 1
+            continue
+        pairs.extend(_extract_pairs_from_obj(obj))
+        idx = end
+
+    if not pairs:
+        # Fallback for compact logs truncated mid-JSON before the closing '}'.
+        cids = [
+            m.group(1)
+            for m in _AGY_CONV_ID_RE.finditer(content)
+            if _is_safe_conversation_id(m.group(1))
+        ]
+        uris = [m.group(1) for m in _AGY_LOG_URI_RE.finditer(content)]
+        if cids or uris:
+            count = max(len(cids), len(uris))
+            for i in range(count):
+                cid = cids[i] if i < len(cids) else None
+                uri = uris[i] if i < len(uris) else None
+                pairs.append((cid, uri))
+
+    deduped: list[tuple[str | None, str | None]] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    seen_cids: set[str] = set()
+    for cid, uri in pairs:
+        key = (cid, uri)
+        if key in seen or (cid is not None and cid in seen_cids):
+            continue
+        seen.add(key)
+        if cid is not None:
+            seen_cids.add(cid)
+        deduped.append(key)
+    return deduped
+
+
+def _looks_like_non_spawn_output(content: str) -> bool:
+    """Reject obvious read_file/run_command outputs during fallback result matching."""
+    head = "\n" + content[:256]
+    return any(marker in head for marker in _AGY_NON_SPAWN_OUTPUT_MARKERS)
+
+
+def extract_agy_child_spawns(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract child subagent / swarm spawns from a native agy trajectory.
+
+    Native agy ``PLANNER_RESPONSE`` steps emit ``tool_calls`` and immediately
+    follow them with positional ``GENERIC`` tool-result steps. Pairing spawn
+    calls (``invoke_subagent`` and ``swarm(action="add")``) strictly with their
+    corresponding ``GENERIC`` result(s) prevents false positives when an agent
+    merely reads another session's transcript via ``read_file`` or ``run_command``.
+    """
+    if not is_agy_native(records):
+        return []
+    spawns: list[dict[str, Any]] = []
+    n = len(records)
+    idx = 0
+    while idx < n:
+        rec = records[idx]
+        if rec.get("type") != "PLANNER_RESPONSE":
+            idx += 1
+            continue
+        tool_calls = rec.get("tool_calls")
+        next_idx = idx + 1
+        generics: list[dict[str, Any]] = []
+        while next_idx < n and records[next_idx].get("type") not in (
+            "PLANNER_RESPONSE",
+            "USER_INPUT",
+        ):
+            if records[next_idx].get("type") == "GENERIC":
+                generics.append(records[next_idx])
+            next_idx += 1
+
+        if not isinstance(tool_calls, list) or not tool_calls or not generics:
+            idx = next_idx
+            continue
+
+        spawn_calls: list[tuple[int, str, dict[str, Any]]] = []
+        for call_i, call in enumerate(tool_calls):
+            if not isinstance(call, dict):
+                continue
+            name = call.get("name")
+            raw_args = call.get("args")
+            args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+            if name == "invoke_subagent":
+                spawn_calls.append((call_i, "subagent", args))
+            elif name == "swarm" and _unquote_agy_arg(args.get("action")) == "add":
+                spawn_calls.append((call_i, "swarm", args))
+
+        if not spawn_calls:
+            idx = next_idx
+            continue
+
+        claimed: set[int] = set()
+        exact_alignment = len(generics) == len(tool_calls)
+        spawn_ts = rec.get("created_at") if isinstance(rec.get("created_at"), str) else None
+
+        for call_i, kind, args in spawn_calls:
+            pairs: list[tuple[str | None, str | None]] = []
+            if call_i < len(generics) and call_i not in claimed:
+                content = generics[call_i].get("content")
+                if isinstance(content, str) and (
+                    exact_alignment or not _looks_like_non_spawn_output(content)
+                ):
+                    parsed = _parse_agy_spawn_result(content)
+                    if parsed:
+                        claimed.add(call_i)
+                        pairs = parsed
+            if not pairs and not exact_alignment:
+                for gen_i, gen in enumerate(generics):
+                    if gen_i in claimed:
+                        continue
+                    content = gen.get("content")
+                    if not isinstance(content, str) or _looks_like_non_spawn_output(content):
+                        continue
+                    parsed = _parse_agy_spawn_result(content)
+                    if parsed:
+                        claimed.add(gen_i)
+                        pairs = parsed
+                        break
+
+            if not pairs:
+                continue
+
+            if kind == "subagent":
+                role = _unquote_agy_arg(args.get("Role"))
+                type_name = _unquote_agy_arg(args.get("TypeName"))
+                prompt = _unquote_agy_arg(args.get("Prompt"))
+                agent_type = type_name or role or "subagent"
+                base_member_name = role
+                description = role or (prompt[:200] if prompt else None)
+            else:
+                base_member_name = _unquote_agy_arg(args.get("name"))
+                brief = _unquote_agy_arg(args.get("brief"))
+                agent_type = "swarm"
+                description = brief[:200] if brief else base_member_name
+
+            for pair_i, (cid, uri) in enumerate(pairs, 1):
+                member_name = base_member_name
+                if kind == "swarm" and base_member_name and len(pairs) > 1:
+                    member_name = f"{base_member_name}-{pair_i}"
+                spawns.append(
+                    {
+                        "conversation_id": cid,
+                        "log_absolute_uri": uri,
+                        "kind": kind,
+                        "agent_type": agent_type,
+                        "member_name": member_name,
+                        "description": description,
+                        "spawn_ts": spawn_ts,
+                    }
+                )
+        idx = next_idx
+    return spawns
+
+
+def resolve_agy_child_path(
+    parent_jsonl: Path,
+    conversation_id: str | None,
+    log_absolute_uri: str | None,
+    *,
+    brain_dir: Path | None = None,
+) -> Path | None:
+    """Resolve an agy child transcript path from ``conversationId`` / ``logAbsoluteUri``.
+
+    Prefers an explicit *brain_dir*, then the sibling brain directory beside
+    *parent_jsonl* (so copied/relocated brain trees resolve cleanly), and
+    finally the ``file://`` URI recorded in ``logAbsoluteUri``.
+    """
+    if conversation_id and _is_safe_conversation_id(conversation_id):
+        if brain_dir is not None:
+            candidate = (
+                brain_dir / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            if candidate.is_file():
+                return candidate
+        if (
+            parent_jsonl.parent.name == "logs"
+            and parent_jsonl.parent.parent.name == ".system_generated"
+        ):
+            sibling_root = parent_jsonl.parent.parent.parent.parent
+            candidate = (
+                sibling_root / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            if candidate.is_file():
+                return candidate
+
+    if log_absolute_uri:
+        uri_path = _parse_file_uri(log_absolute_uri)
+        if uri_path is not None and uri_path.is_file():
+            return uri_path
+    return None
+
+
+def agy_subagent_tree_entries(
+    parent_jsonl: Path,
+    *,
+    parent_records: list[dict[str, Any]] | None = None,
+    brain_dir: Path | None = None,
+) -> list[tuple[Path, str, Path, dict[str, Any], int]]:
+    """Resolve agy subagent and swarm child brains recursively, cycle-safely.
+
+    Returns ``(child_path, child_session_id, direct_parent_resolved, meta, depth)``
+    in DFS pre-order. Missing child transcripts are skipped gracefully.
+    """
+    records = (
+        parent_records
+        if parent_records is not None
+        else restore_truncated_fields(_read_jsonl_tolerant(parent_jsonl), parent_jsonl)
+    )
+    if not is_agy_native(records):
+        return []
+
+    root_resolved = parent_jsonl.resolve()
+    root_id = agy_session_id(records, parent_jsonl)
+    visited: set[Path] = {root_resolved}
+    seen_ids: set[str] = {root_id} if root_id else set()
+    out: list[tuple[Path, str, Path, dict[str, Any], int]] = []
+
+    def walk(current_path: Path, current_records: list[dict[str, Any]], depth: int) -> None:
+        current_resolved = current_path.resolve()
+        for spawn in extract_agy_child_spawns(current_records):
+            cid = spawn.get("conversation_id")
+            uri = spawn.get("log_absolute_uri")
+            child_path = resolve_agy_child_path(current_path, cid, uri, brain_dir=brain_dir)
+            if child_path is None:
+                continue
+            child_resolved = child_path.resolve()
+            if child_resolved in visited:
+                continue
+            child_records = restore_truncated_fields(_read_jsonl_tolerant(child_path), child_path)
+            child_id = (
+                cid if isinstance(cid, str) and cid else agy_session_id(child_records, child_path)
+            )
+            if child_id and child_id in seen_ids:
+                continue
+            visited.add(child_resolved)
+            if child_id:
+                seen_ids.add(child_id)
+            meta: dict[str, Any] = {
+                "session_id": child_id or child_path.stem,
+                "agentType": spawn.get("agent_type"),
+                "description": spawn.get("description"),
+                "kind": spawn.get("kind") or "subagent",
+                "member_name": spawn.get("member_name"),
+                "spawnDepth": depth,
+            }
+            out.append((child_path, str(meta["session_id"]), current_resolved, meta, depth))
+            if is_agy_native(child_records):
+                walk(child_path, child_records, depth + 1)
+
+    walk(parent_jsonl, records, 1)
+    return out
+
+
+def agy_subagent_records(
+    parent_jsonl: Path,
+    *,
+    parent_records: list[dict[str, Any]] | None = None,
+    brain_dir: Path | None = None,
+) -> list[tuple[Path, dict[str, Any], int]]:
+    """Return ``(child_path, meta, depth)`` for all resolved agy subagents/swarm workers."""
+    return [
+        (child_path, meta, depth)
+        for child_path, _child_id, _parent_path, meta, depth in agy_subagent_tree_entries(
+            parent_jsonl,
+            parent_records=parent_records,
+            brain_dir=brain_dir,
+        )
+    ]
+
+
+def combine_agy_usage(
+    parent_usage: dict[str, Any],
+    child_usages: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Sum token counts across an agy parent and its children while keeping parent identity."""
+    parts = [u for u in [parent_usage, *child_usages] if u]
+    if not parts:
+        return {}
+    combined: dict[str, Any] = {}
+    # Identity and context-size fields belong to the parent alone.
+    for key in ("model", "sys_prompt_tokens", "context_peak_tokens"):
+        if key in parent_usage:
+            combined[key] = parent_usage[key]
+    for field in ("input_tokens", "output_tokens", "cache_read_tokens"):
+        values = [p[field] for p in parts if isinstance(p.get(field), int)]
+        if values:
+            combined[field] = sum(values)
+    total_values = [p["total_tokens"] for p in parts if isinstance(p.get("total_tokens"), int)]
+    if total_values:
+        combined["total_tokens"] = sum(total_values)
+    elif any(f in combined for f in ("input_tokens", "output_tokens", "cache_read_tokens")):
+        combined["total_tokens"] = sum(
+            combined.get(f, 0) for f in ("input_tokens", "output_tokens", "cache_read_tokens")
+        )
+    return combined
 
 
 def is_agy_native_record(record: object) -> bool:
@@ -299,8 +685,8 @@ def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
                 tool_calls[name] = tool_calls.get(name, 0) + 1
                 args = call.get("args")
                 if name in AGY_WRITE_TOOLS and isinstance(args, dict):
-                    target = args.get("Path")
-                    if isinstance(target, str) and target:
+                    target = _unquote_agy_arg(args.get("Path"))
+                    if target:
                         (journal_paths if "/journal/" in target else file_writes).append(target)
         elif rec_type == "GENERIC" and record.get("status") == "ERROR":
             error_count += 1
