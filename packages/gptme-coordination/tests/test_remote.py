@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import subprocess
 import threading
 from pathlib import Path
 
@@ -98,8 +99,73 @@ def test_requests_refused_before_db(db: Path, payload: dict, error: str) -> None
 
 
 def test_oversized_and_non_json_requests_refused(db: Path) -> None:
-    assert "larger" in serve_request(b"x" * 5000, db)["error"]
+    assert "larger" in serve_request(b"x" * 9000, db)["error"]
     assert "not JSON" in serve_request(b"{nope", db)["error"]
+
+
+@pytest.mark.parametrize("char", ["ä", "€", "😀"])
+def test_non_ascii_result_at_documented_limit_is_accepted(db: Path, char: str) -> None:
+    """A result within the 1024-character limit must not trip the byte cap."""
+    grant = request("local", {"op": "claim", "key": KEY, "agent": "bob"}, db_path=db)
+    out = request(
+        "local",
+        {
+            "op": "complete",
+            "key": KEY,
+            "agent": "bob",
+            "fence": grant["fence"],
+            "result": char * 1024,
+        },
+        db_path=db,
+    )
+    assert out["ok"], out
+
+
+def test_non_ascii_result_is_sent_as_utf8_over_ssh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict = {}
+
+    def fake_run(argv, **kwargs):  # noqa: ANN001, ANN003
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    payload = {"op": "claim", "key": KEY, "agent": "bob", "result": "ä" * 700}
+    request("home1", payload)
+    assert seen["encoding"] == "utf-8"
+    assert len(seen["input"].encode("utf-8")) < 2000  # not 6 bytes per char
+
+
+@pytest.mark.parametrize("home", ["local", "claim-home"])
+@pytest.mark.parametrize("field", ["result", "key", "agent"])
+def test_unencodable_payload_fails_closed_before_transport(
+    db: Path, home: str, field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Undecodable CLI bytes must not crash or look like claim contention."""
+
+    def no_ssh(argv, **kwargs):  # noqa: ANN001, ANN003
+        kwargs["input"].encode("utf-8")
+        pytest.fail("an unencodable request must not start ssh")
+
+    monkeypatch.setattr(subprocess, "run", no_ssh)
+    payload = {"op": "claim", "key": KEY, "agent": "bob", field: "\udcff"}
+    out = request(home, payload, db_path=db)
+    assert not out["ok"] and out["unreachable"]
+    assert exit_code(out) == EXIT_UNREACHABLE
+    assert "UTF-8" in out["error"]
+    assert not db.exists()
+
+
+def test_undecodable_ssh_output_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def invalid_output(argv, **kwargs):  # noqa: ANN001, ANN003
+        b"\xe9".decode("utf-8")
+
+    monkeypatch.setattr(subprocess, "run", invalid_output)
+    out = request("claim-home", {"op": "claim", "key": KEY, "agent": "bob"})
+    assert not out["ok"] and out["unreachable"]
+    assert exit_code(out) == EXIT_UNREACHABLE
+    assert "ssh failed" in out["error"]
 
 
 def test_racing_contenders_get_exactly_one_grant(db: Path) -> None:
