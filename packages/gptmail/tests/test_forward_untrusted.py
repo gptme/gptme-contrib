@@ -485,3 +485,42 @@ def test_archived_candidate_does_not_abort_later_mail(tmp_path, env):
         mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda line: None) == 1
     )
     assert len(delivered) == 2
+
+
+@pytest.mark.parametrize(
+    "header", ["To", "Cc", "Bcc", "Delivered-To", "X-Original-To", "Envelope-To"]
+)
+@pytest.mark.parametrize("auth_failed", [False, True])
+def test_plus_tagged_agent_recipient_is_forwarded(tmp_path, env, header, auth_failed):
+    extra = f"{header}: Agent <AGENT+staging@EXAMPLE.ORG>\n"
+    if auth_failed:
+        extra += "Authentication-Results: mx.example; dmarc=fail\n"
+    _write(
+        tmp_path,
+        "tagged.md",
+        OPERATOR if auth_failed else "human@example.net",
+        to="someone-else@example.org",
+        extra=extra,
+    )
+    code, out, recorder = _run(tmp_path)
+    assert code == 0
+    assert len(recorder.sent) == 1
+    prefix = "[AUTH-FAILED FWD]" if auth_failed else "[UNTRUSTED FWD]"
+    assert recorder.sent[0][1].startswith(prefix)
+    assert BODY_MARKER in recorder.sent[0][2]
+    assert BODY_MARKER not in out
+
+
+def test_plus_tag_normalization_does_not_broaden_quarantine(tmp_path, env):
+    env.setenv("AGENT_EMAIL_ALIASES", "alias+configured@example.net")
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "alias+canary@example.net")
+    _write(tmp_path, "ordinary.md", "human@example.net", to="alias+ordinary@example.net")
+    _write(tmp_path, "canary.md", "human@example.net", to="alias+canary@example.net")
+    _write(tmp_path, "other.md", "human@example.net", to="other+ordinary@example.net")
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert len(recorder.sent) == 2
+    assert recorder.sent[0][1].startswith("[QUARANTINED]")
+    assert BODY_MARKER not in recorder.sent[0][2]
+    assert recorder.sent[1][1] == "[UNTRUSTED FWD] Subject of ordinary.md"
+    assert BODY_MARKER in recorder.sent[1][2]

@@ -386,7 +386,7 @@ def _forward_untrusted(
     echo: Callable[[str], None],
     send: Callable[[Path, str, str, str, str], str],
 ) -> int:
-    from gptmail.lib import inbound_recipient_role, quarantined_recipient_hit
+    from gptmail.lib import quarantined_recipient_hit
 
     agent_email = os.getenv("AGENT_EMAIL", "").strip()
     if not agent_email:
@@ -440,7 +440,13 @@ def _forward_untrusted(
         if not message_id or message_id in already_forwarded:
             continue
         is_quarantined = quarantined_recipient_hit(headers) is not None
-        if not is_quarantined and inbound_recipient_role(headers, tuple(own_addresses)) is None:
+        # Ordinary recipient matching accepts plus aliases; quarantine above
+        # deliberately sees raw addresses so its exact enrollment stays intact.
+        addressed_to_us = any(
+            extract_addresses(headers.get(name, "")) & own_addresses
+            for name in ("to", "cc", "bcc", "delivered-to", "x-original-to", "envelope-to")
+        )
+        if not is_quarantined and not addressed_to_us:
             continue
         sender = sender_address(headers.get("from", ""))
         if not is_quarantined and (not sender or sender in own_addresses):
