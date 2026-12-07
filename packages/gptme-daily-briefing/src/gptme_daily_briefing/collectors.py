@@ -116,12 +116,14 @@ def collect_blockers(repo: str, label: str, limit: int = 6, max_pages: int = 5) 
         issues.extend(item for item in batch if "pull_request" not in item)
         if len(batch) < 100:
             break
-    try:
-        # Stable sort keeps the API's oldest-first order within each band.
-        issues.sort(key=lambda item: not _is_priority_high(item))
-        blockers = [f"#{item['number']}: {item['title']}" for item in issues]
-    except KeyError:
-        blockers, error = [], "issue without number/title in gh api response"
+    # Stable sort keeps the API's oldest-first order within each band.
+    issues.sort(key=lambda item: not _is_priority_high(item))
+    blockers = []
+    for item in issues:
+        try:
+            blockers.append(f"#{item['number']}: {item['title']}")
+        except KeyError:
+            error = error or "issue without number/title in gh api response"
     if error:
         print(f"[warn] blockers for {repo} ({label}): {error}", file=sys.stderr)
         unavailable = f"blockers unavailable ({repo}, {label}): {error}"

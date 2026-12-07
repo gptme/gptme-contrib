@@ -358,3 +358,32 @@ def test_collect_blockers_later_page_failure_keeps_fetched_items(
         "#2: t-2",
         "blockers unavailable (o/r, x): Bad credentials",
     ]
+
+
+@pytest.mark.parametrize("later_failure", [False, True])
+def test_collect_blockers_malformed_issue_keeps_valid_items_and_fetch_error(
+    monkeypatch: pytest.MonkeyPatch, later_failure: bool
+) -> None:
+    from gptme_daily_briefing import collectors as col
+
+    page1 = [{"number": i, "title": f"t-{i}", "labels": []} for i in range(1, 101)]
+    del page1[0]["title"]
+    del page1[1]["number"]
+    page1[2]["labels"] = [{"name": "priority:high"}]
+
+    def fake_run(cmd: list[str], cwd: Path | None = None, timeout: int = 30) -> str:
+        if cmd[-1].endswith("page=1"):
+            return json.dumps(page1)
+        return '{"message":"API rate limit exceeded"}' if later_failure else "[]"
+
+    monkeypatch.setattr(col, "_run", fake_run)
+    reason = (
+        "API rate limit exceeded"
+        if later_failure
+        else "issue without number/title in gh api response"
+    )
+    assert col.collect_blockers("o/r", "x", limit=101) == [
+        "#3: t-3",
+        *[f"#{i}: t-{i}" for i in range(4, 101)],
+        f"blockers unavailable (o/r, x): {reason}",
+    ]
