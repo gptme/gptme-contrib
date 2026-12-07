@@ -38,35 +38,6 @@ def test_safe_commit_runs_under_env_bash_with_version_guard():
     assert guard < text.index("local -n")
 
 
-def test_safe_commit_reexec_guard_not_leaked_to_hooks(git_repo: Path):
-    """The re-exec loop guard is unset before hooks and nested runs start."""
-    hooks = git_repo / "hooks"
-    hooks.mkdir()
-    seen = git_repo / "hook-env.txt"
-    hook = hooks / "commit-msg"
-    hook.write_text(
-        f'#!/bin/sh\necho "reexec=${{GIT_SAFE_COMMIT_REEXEC-unset}}" > "{seen}"\n'
-    )
-    hook.chmod(0o755)
-    subprocess.run(
-        ["git", "config", "core.hooksPath", str(hooks)],
-        cwd=git_repo,
-        check=True,
-        capture_output=True,
-    )
-    (git_repo / "test.txt").write_text("hello")
-
-    result = subprocess.run(
-        [str(SAFE_COMMIT), "test.txt", "-m", "test: guard env"],
-        cwd=git_repo,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "GIT_SAFE_COMMIT_REEXEC": "1"},
-    )
-    assert result.returncode == 0, result.stderr
-    assert seen.read_text().strip() == "reexec=unset"
-
-
 def _bash_major(path: str) -> int:
     out = subprocess.run(
         [path, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True
@@ -84,13 +55,17 @@ def _bash_major(path: str) -> int:
     reason="needs an old /bin/bash (macOS) plus a Homebrew bash >= 4",
 )
 def test_safe_commit_reexecs_from_old_bin_bash(git_repo: Path):
-    """Invoked through bash 3.2 (macOS /bin/bash), it re-execs and commits."""
+    """Invoked through bash 3.2 (macOS /bin/bash), it re-execs and commits.
+
+    No environment marker can turn that into a false "install bash" error.
+    """
     (git_repo / "test.txt").write_text("hello")
     result = subprocess.run(
         ["/bin/bash", str(SAFE_COMMIT), "test.txt", "-m", "test: old bash"],
         cwd=git_repo,
         capture_output=True,
         text=True,
+        env={**os.environ, "GIT_SAFE_COMMIT_REEXEC": "1"},
     )
     assert result.returncode == 0, result.stderr
     assert "invalid option" not in result.stderr
