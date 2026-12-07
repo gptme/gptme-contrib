@@ -263,6 +263,9 @@ class _SlotBreaker:
 def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
     """Yield the mutable per-slot state dict under an exclusive file lock.
 
+    The caller persists changes with :func:`_write_state` before leaving the
+    block, so it learns whether the write landed.
+
     Locking uses a sibling ``.lock`` file rather than the state file itself,
     so the state file can be replaced atomically (temp file + rename) without
     invalidating an in-progress flock — renaming over a locked fd's own inode
@@ -293,17 +296,16 @@ def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
             except (json.JSONDecodeError, ValueError):
                 data = {}
             yield data
-            _write_state(state_file, data)
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
-def _write_state(state_file: Path, data: dict[str, Any]) -> None:
-    """Atomically replace *state_file*; a filesystem error is logged, not raised.
+def _write_state(state_file: Path, data: dict[str, Any]) -> bool:
+    """Atomically replace *state_file*; return whether it was written.
 
-    An unwritable directory or a full disk must not brick the spawn loop: the
-    caller's decision was already computed in memory, so it stands, and only
-    the counter update for this call is lost.
+    A filesystem error (unwritable directory, full disk) is logged rather than
+    raised so it cannot brick the spawn loop; the caller decides what an
+    unrecorded transition means.
     """
     out = json.dumps(data, indent=2, sort_keys=True)
     tmp_name: str | None = None
@@ -314,6 +316,7 @@ def _write_state(state_file: Path, data: dict[str, Any]) -> None:
         with os.fdopen(fd, "w") as tmp_file:
             tmp_file.write(out)
         os.replace(tmp_name, state_file)
+        return True
     except BaseException as exc:
         if tmp_name is not None:
             with contextlib.suppress(OSError):
@@ -321,6 +324,7 @@ def _write_state(state_file: Path, data: dict[str, Any]) -> None:
         if not isinstance(exc, OSError):
             raise
         logger.warning("slot circuit breaker: cannot persist %s: %s", state_file, exc)
+        return False
 
 
 def _load_breaker(
@@ -473,12 +477,14 @@ def decide_respawn(
     -------
     (suppress, breaker_state):
         ``suppress`` is ``True`` when the breaker is open and the respawn
-        should be skipped.  ``breaker_state`` is the post-decision state name
+        should be skipped, or when a half-open probe grant could not be
+        persisted (a state write failure is logged, never raised).  ``breaker_state`` is the post-decision state name
         for logging.
     """
     if verdict not in _VERDICTS:
         raise ValueError(f"unknown verdict {verdict!r}; expected one of {_VERDICTS}")
 
+    state_file = Path(os.path.realpath(state_file))
     with _locked_state(state_file) as data:
         # Sample after acquiring the lock: a pre-lock timestamp could accept
         # evidence from an attempt that started while we waited for the grant.
@@ -493,6 +499,12 @@ def decide_respawn(
         suppress = _apply_verdict(b, verdict, now, verdict_started_at)
 
         data[slot] = _save_breaker(b)
+        persisted = _write_state(state_file, data)
+        if not persisted and not suppress and b.state == CircuitState.HALF_OPEN:
+            # A half-open probe grant that cannot be recorded would be granted
+            # again on every call: fail closed instead of overlapping probes.
+            # Other unrecorded transitions only lose this call's counter update.
+            suppress = True
         return suppress, b._state.name
 
 

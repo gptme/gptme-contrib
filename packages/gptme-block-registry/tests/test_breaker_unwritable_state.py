@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 import pytest
@@ -61,3 +62,28 @@ def test_non_os_error_during_write_still_raises(
     with pytest.raises(KeyboardInterrupt):
         decide_respawn(state_file=sf, slot="s", verdict=AUTH_DEATH)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["cb.json", "cb.json.lock"]
+
+
+def test_unrecordable_probe_grant_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OPEN slot past cooldown must not grant a fresh probe on every call."""
+    clock = [100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    sf = tmp_path / "cb.json"
+    decide_respawn(
+        state_file=sf, slot="s", verdict=AUTH_DEATH, threshold=1, cooldown=10
+    )
+    assert json.loads(sf.read_text())["s"]["state"] == "OPEN"
+    clock[0] = 200.0
+
+    def full(*_args: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(slot_circuit_breaker.os, "replace", full)
+    for _ in range(3):
+        suppress, _state = decide_respawn(
+            state_file=sf, slot="s", verdict=NEUTRAL, threshold=1, cooldown=10
+        )
+        assert suppress is True
+    assert json.loads(sf.read_text())["s"]["state"] == "OPEN"
