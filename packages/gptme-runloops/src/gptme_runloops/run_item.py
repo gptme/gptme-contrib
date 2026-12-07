@@ -80,9 +80,12 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from gptme_runloops.merge_lifecycle import (
@@ -143,6 +146,8 @@ from gptme_runloops.worker_records import (
     write_post_session_record,
     write_worker_result_manifest,
 )
+
+from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
 # steps (worker.sh:72,379,555 — `grep -qwE "pr_update|merge_ready"`).
@@ -1739,10 +1744,7 @@ def plan_item(
         claim_mode=claim_mode,
         claim_key=claim_key,
         claim_agent=claim_agent if claim_key else None,
-        ack_intent=(
-            "assigned_issue" in item.types
-            and "pending_reply_followup" not in item.detail
-        ),
+        ack_intent="assigned_issue" in item.types,
         arc_id=arc.arc_id if arc else None,
         runner_argv=runner_argv,
         runner_env=runner_env,
@@ -1876,45 +1878,6 @@ def _capture_latency_context(
         return "[]"
 
 
-def _run_assigned_issue_ack(
-    item: RunItem,
-    plan: ItemPlan,
-    config: RunItemConfig,
-    hooks: RunItemHooks,
-    latency_context_json: str,
-) -> str:
-    """p-m.sh:645-665 — early ack for assigned issues; failures tolerated."""
-    if not plan.ack_intent or hooks.assigned_issue_ack is None:
-        return ""
-    try:
-        proc = hooks.run_cmd(
-            [
-                *hooks.assigned_issue_ack,
-                "--repo-root",
-                str(config.workspace),
-                "--repo",
-                item.repo,
-                "--number",
-                item.number_str,
-                "--title",
-                item.title,
-                "--author",
-                config.author,
-                "--latency-context-json",
-                latency_context_json,
-            ],
-            capture_output=True,
-            text=True,
-            cwd=str(config.workspace),
-        )
-        result = (proc.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        result = ""
-    if result:
-        _log(f"Assigned-issue ack: {result}")
-    return result
-
-
 def _acquire_claim(plan: ItemPlan, config: RunItemConfig, hooks: RunItemHooks) -> bool:
     """``claim_project_monitoring_issue_work`` (lib.sh:168-188).
 
@@ -2004,13 +1967,44 @@ def execute_plan(
     callers must explicitly include needed credentials and execution settings.
     Other hooks and subprocesses are outside this runner-only boundary.
 
-    ``latency_context_json`` / ``ack_result_json`` are captured by the caller
-    BEFORE the coordination claim, preserving the bash ordering
-    (p-m.sh:614-676: latency capture → ack → claim → worker).
+    After the caller acquires coordination, the optional ack hook waits for the
+    first response alongside the runner and supplies ``ack_result_json`` telemetry.
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
+    try:
+        return _execute_plan(
+            plan,
+            item,
+            config,
+            hooks,
+            ambient_env=ambient_env,
+            runner_base_env=runner_base_env,
+            latency_context_json=latency_context_json,
+            ack_result_json=ack_result_json,
+            started_epoch=started_epoch,
+            started_iso=started_iso,
+        )
+    except BaseException:
+        # The inner ExitStack has joined the waiter before this cleanup, even
+        # if trajectory resolution or backend inspection failed afterwards.
+        _run_assigned_issue_ack(item, plan, config, hooks, started_iso=started_iso)
+        raise
 
+
+def _execute_plan(
+    plan: ItemPlan,
+    item: RunItem,
+    config: RunItemConfig,
+    hooks: RunItemHooks,
+    *,
+    ambient_env: dict[str, str] | None,
+    runner_base_env: Mapping[str, str] | None,
+    latency_context_json: str,
+    ack_result_json: str,
+    started_epoch: int,
+    started_iso: str,
+) -> RunItemOutcome:
     copilot_pre = None
     codex_pre = None
     cc_predicted_pre = None
@@ -2057,17 +2051,58 @@ def execute_plan(
     env["BOB_AUTONOMOUS_AGENT_ID"] = f"project-monitoring-{os.getpid()}"
     env["BOB_SESSION_PID"] = str(os.getpid())
     exit_code = 0
-    try:
-        proc = hooks.run_cmd(
-            plan.runner_argv,
-            cwd=str(config.workspace),
-            env=env,
-            stdin=subprocess.DEVNULL,
-        )
-        exit_code = proc.returncode
-    except (OSError, subprocess.SubprocessError) as exc:
-        _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
-        exit_code = 1
+    with ExitStack() as stack:
+        ack_future = None
+        stop_file = None
+        if plan.ack_intent and hooks.assigned_issue_ack is not None:
+            try:
+                ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
+                stop_file = Path(ack_dir) / "stop"
+                executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+
+                def stop_waiter():
+                    try:
+                        (Path(ack_dir) / "stop").touch()
+                    except OSError as exc:
+                        _log(
+                            f"WARN: could not signal assigned-issue ack shutdown: {exc}"
+                        )
+
+                # Also signal on interruption during submit, before shutdown joins.
+                stack.callback(stop_waiter)
+                # Keep hooks.run_cmd as the side-effect seam (including test fakes).
+                ack_future = executor.submit(
+                    _run_assigned_issue_ack,
+                    item,
+                    plan,
+                    config,
+                    hooks,
+                    latency_context_json,
+                    stop_file,
+                    started_iso,
+                )
+            except Exception as exc:
+                _log(f"WARN: assigned-issue ack setup failed: {exc}")
+                stop_file = None
+        try:
+            proc = hooks.run_cmd(
+                plan.runner_argv,
+                cwd=str(config.workspace),
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+            exit_code = proc.returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
+            exit_code = 1
+        finally:
+            if stop_file is not None:
+                try:
+                    stop_file.touch()
+                except OSError as exc:
+                    _log(f"WARN: could not signal assigned-issue ack shutdown: {exc}")
+            if ack_future is not None:
+                ack_result_json = ack_future.result()
 
     duration = int(time.time()) - started_epoch
 
@@ -2667,6 +2702,23 @@ def run_post_session(
     Returns the observable-effect signal for this item (``observed`` /
     ``none`` / ``unknown``) — see :func:`derive_effect_signal`.
     """
+    try:
+        return _run_post_session(plan, item, outcome, config, hooks)
+    finally:
+        # Includes interruption in record writes, trajectory reads and delivery
+        # checks. The hook verifies fresh substantive delivery before removal.
+        _run_assigned_issue_ack(
+            item, plan, config, hooks, started_iso=outcome.started_iso
+        )
+
+
+def _run_post_session(
+    plan: ItemPlan,
+    item: RunItem,
+    outcome: RunItemOutcome,
+    config: RunItemConfig,
+    hooks: RunItemHooks,
+) -> str:
     record_file = Path(plan.record_file)
     exit_code = outcome.exit_code
     duration = outcome.duration_seconds
@@ -3864,12 +3916,7 @@ def run_work_file(
                 _log(f"Rate-limited: skipping item {index} and remaining items")
                 break
 
-            # Bash ordering (p-m.sh:614-676): latency capture and the
-            # assigned-issue ack happen BEFORE the coordination claim.
             latency_context_json = _capture_latency_context(item, config, hooks)
-            ack_result_json = _run_assigned_issue_ack(
-                item, plan, config, hooks, latency_context_json
-            )
 
             if not _acquire_claim(plan, config, hooks):
                 _append_ledger(
@@ -3892,7 +3939,6 @@ def run_work_file(
                     ambient_env=ambient,
                     runner_base_env=item_runner_env,
                     latency_context_json=latency_context_json,
-                    ack_result_json=ack_result_json,
                 )
                 if item_outcome.counted_failure:
                     failures += 1
@@ -3909,6 +3955,9 @@ def run_work_file(
                 ):
                     overall_exit = item_outcome.exit_code
                 if item_outcome.deferred:
+                    _run_assigned_issue_ack(
+                        item, plan, config, hooks, started_iso=item_outcome.started_iso
+                    )
                     deferred_items += 1
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)
