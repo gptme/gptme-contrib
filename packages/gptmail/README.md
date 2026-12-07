@@ -397,7 +397,7 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `thread MESSAGE_ID [--structure] [--stats]` | Show the conversation thread, its outline, or statistics. |
 | `archive MESSAGE_ID` | Move a message to `archive/`. |
 | `check-unreplied [-f FOLDER ...]` | List unreplied mail from allowlisted senders; exits 1 if any are found. |
-| `forward-untrusted [--dry-run] [--limit N] [--max-age-days N \| --all] [--ledger PATH]` | Forward mail the agent must not read to the operator, unread and once: non-allowlisted human senders, and allowlisted senders whose mail failed SPF/DMARC (which `check-unreplied` drops). Prints parsed dates and hashed message references, never raw headers or bodies. Mail to a quarantined recipient gets a header-only notice instead. |
+| `forward-untrusted [--dry-run] [--baseline] [--limit N] [--max-age-days N \| --all] [--ledger PATH]` | Forward mail the agent must not read to the operator, unread and once: non-allowlisted human senders, and allowlisted senders whose mail failed SPF/DMARC (which `check-unreplied` drops). Prints parsed dates and hashed message references, never raw headers or bodies. Mail to a quarantined recipient gets a header-only notice instead. |
 | `mark-no-reply MESSAGE_ID [--reason TEXT]` | Mark a message handled without replying. |
 | `list-completed [--status all\|replied\|no_reply_needed]` | Show reply-tracking history. |
 | `check-completion-status MESSAGE_ID` | Debug the tracker entry for one message. |
@@ -411,6 +411,13 @@ If a send fails or is blocked, it continues with later messages, leaves the fail
 message pending for retry/manual inspection, and exits 1. Failures are never
 recorded as successful forwards. Raw mail-layer diagnostics are suppressed to
 avoid echoing untrusted content.
+
+The age cutoff reads the inbox file mtime, which a fresh clone or a checkout
+resets for every file. With an empty ledger, a run that would send more than
+`--limit` messages sends nothing and exits 2: that is a backlog, not new mail.
+Run `forward-untrusted --baseline` once to record the pending messages as
+`status=baseline` without sending, then enable the timer. `--dry-run
+--baseline` shows the count first.
 
 The append-only forwarding ledger is also a consumer contract for unreplied-mail
 canaries: successful forwards have `message_id`, `status: "forwarded"`, and

@@ -29,7 +29,16 @@ After ``MAX_DELIVERY_ATTEMPTS`` failures the operator gets a header-only
 notice instead and retries stop.
 
 The age cutoff uses the time the message landed in the inbox (file mtime),
-not the sender-controlled ``Date`` header.
+not the sender-controlled ``Date`` header. A fresh clone or a ``git checkout``
+that touches the inbox resets every mtime, so an old backlog looks new. Two
+guards cover that:
+
+- ``baseline=True`` (``--baseline``) records every currently pending message as
+  ``status=baseline`` without sending. Run it once before enabling a timer on a
+  freshly cloned inbox.
+- With an empty ledger, a run that would forward more than ``limit`` messages
+  refuses to send and points at ``--baseline``: that count is a backlog, not
+  new mail.
 
 Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 
@@ -403,6 +412,7 @@ def forward_untrusted(
     max_age_days: int | None = DEFAULT_MAX_AGE_DAYS,
     limit: int = 20,
     dry_run: bool = False,
+    baseline: bool = False,
     echo: Callable[[str], None] = print,
     send: Callable[[Path, str, str, str, str], str] = _send,
 ) -> int:
@@ -426,6 +436,7 @@ def forward_untrusted(
                 max_age_days=max_age_days,
                 limit=limit,
                 dry_run=dry_run,
+                baseline=baseline,
                 echo=echo,
                 send=send,
             )
@@ -442,6 +453,7 @@ def _forward_untrusted(
     max_age_days: int | None,
     limit: int,
     dry_run: bool,
+    baseline: bool,
     echo: Callable[[str], None],
     send: Callable[[Path, str, str, str, str], str],
 ) -> int:
@@ -486,6 +498,7 @@ def _forward_untrusted(
     cutoff = (
         None if max_age_days is None else datetime.now(timezone.utc) - timedelta(days=max_age_days)
     )
+    ledger_was_empty = not _ledger_rows(ledger)
     already_forwarded = load_forwarded_ids(ledger)
     failure_counts = load_failure_counts(ledger)
 
@@ -546,6 +559,40 @@ def _forward_untrusted(
     def rel(path: Path) -> str:
         return str(path.relative_to(workspace))
 
+    if baseline:
+        for date, path, headers, sender in candidates:
+            message_id = headers["message-id"]
+            echo(
+                f"  {date.isoformat()}  ref={hashlib.sha256(message_id.encode()).hexdigest()[:16]}"
+            )
+            if not dry_run:
+                record_forward(
+                    ledger,
+                    {
+                        "message_id": message_id,
+                        "status": "baseline",
+                        "sender": sender,
+                        "source_file": rel(path),
+                        "baselined_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                already_forwarded.add(message_id)
+        echo(
+            f"{'Would baseline' if dry_run else 'Baselined'} {len(candidates)} message(s) "
+            "without sending."
+        )
+        candidates = []
+        if not quarantined:
+            return 0
+    elif ledger_was_empty and len(candidates) > limit and not dry_run:
+        echo(
+            f"Ledger is empty and {len(candidates)} messages are pending (limit {limit}): "
+            "that is a backlog, not new mail (a fresh clone resets every mtime). "
+            "Nothing sent. Run with --baseline to record them without sending, "
+            "or raise --limit to forward them all."
+        )
+        return 2
+
     def message_ref(message_id: str) -> str:
         return hashlib.sha256(message_id.encode()).hexdigest()[:16]
 
@@ -567,7 +614,7 @@ def _forward_untrusted(
     quarantine_notices = 0
     failure_notices = 0
     if quarantined:
-        echo(f"{len(quarantined)} quarantined message(s), header metadata only, " f"to {target}:")
+        echo(f"{len(quarantined)} quarantined message(s), header metadata only, to {target}:")
     for date, path, headers, sender in quarantined:
         message_id = headers["message-id"]
         if message_id in already_forwarded:

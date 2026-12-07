@@ -626,3 +626,61 @@ def test_repeated_failures_end_in_header_only_notice(tmp_path, env):
         mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda line: None) == 0
     )
     assert len(attempts) == mod.MAX_DELIVERY_ATTEMPTS + 1
+
+
+def _backlog(tmp_path, n: int) -> None:
+    for i in range(n):
+        _write(tmp_path, f"old{i}.md", f"person{i}@example.org")
+
+
+def test_empty_ledger_backlog_over_limit_sends_nothing(tmp_path, env):
+    """A fresh clone resets every mtime; a backlog must not flood the operator."""
+    _backlog(tmp_path, 3)
+    code, out, recorder = _run(tmp_path, limit=2)
+    assert code == 2
+    assert recorder.sent == []
+    assert "--baseline" in out
+    assert not (tmp_path / mod.DEFAULT_LEDGER).exists()
+
+
+def test_empty_ledger_backlog_within_limit_still_forwards(tmp_path, env):
+    _backlog(tmp_path, 2)
+    code, _, recorder = _run(tmp_path, limit=2)
+    assert code == 0
+    assert len(recorder.sent) == 2
+
+
+def test_baseline_records_backlog_without_sending(tmp_path, env):
+    _backlog(tmp_path, 3)
+    code, out, recorder = _run(tmp_path, limit=2, baseline=True)
+    assert code == 0
+    assert recorder.sent == []
+    assert "Baselined 3 message(s)" in out
+    assert BODY_MARKER not in out
+    rows = mod._ledger_rows(tmp_path / mod.DEFAULT_LEDGER)
+    assert {r["status"] for r in rows} == {"baseline"}
+    assert len(mod.load_forwarded_ids(tmp_path / mod.DEFAULT_LEDGER)) == 3
+
+    # Mail arriving after the baseline is forwarded normally.
+    _write(tmp_path, "new.md", "fresh@example.org")
+    code, _, recorder = _run(tmp_path, limit=2)
+    assert code == 0
+    assert [s[1] for s in recorder.sent] == ["[UNTRUSTED FWD] Subject of new.md"]
+
+
+def test_baseline_dry_run_writes_nothing(tmp_path, env):
+    _backlog(tmp_path, 2)
+    code, out, recorder = _run(tmp_path, baseline=True, dry_run=True)
+    assert code == 0
+    assert "Would baseline 2 message(s)" in out
+    assert recorder.sent == []
+    assert not (tmp_path / mod.DEFAULT_LEDGER).exists()
+
+
+def test_baseline_still_sends_quarantine_notices(tmp_path, env):
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
+    _backlog(tmp_path, 1)
+    _write(tmp_path, "q.md", "svc@example.org", to="canary+x@example.com")
+    code, _, recorder = _run(tmp_path, baseline=True)
+    assert code == 0
+    assert [s[1] for s in recorder.sent] == ["[QUARANTINED] message held for manual inspection"]
