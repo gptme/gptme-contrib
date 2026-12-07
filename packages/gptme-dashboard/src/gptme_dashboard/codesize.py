@@ -385,8 +385,9 @@ def ratchet_threshold(root: Path, warnings: list[str] | None = None) -> int | No
         return None
 
 
-def _looks_binary(sample: bytes) -> bool:
-    return b"\x00" in sample
+def _looks_binary(data: bytes) -> bool:
+    # git's own sniff, so the current numbers agree with the `git grep -I` trend
+    return b"\x00" in data[:8000]
 
 
 def _count_lines(path: Path) -> int:

@@ -641,6 +641,23 @@ def test_code_only_filters_current_and_history(tmp_path: Path) -> None:
     assert build_report(tmp_path).largest_files[0].path == "docs/big.md"
 
 
+# git sniffs only the first 8000 bytes for a NUL: offset 7999 is binary, 8000 is text
+@pytest.mark.parametrize(("nul_offset", "big_lines"), [(7999, 0), (8000, 2001)])
+def test_current_totals_and_trend_agree_on_binary_files(
+    tmp_path: Path, nul_offset: int, big_lines: int
+) -> None:
+    _init_repo(tmp_path)
+    body = bytearray(b"x = 1\n" * 2000)
+    body[nul_offset] = 0
+    (tmp_path / "big.py").write_bytes(bytes(body) + b"y = 2\n")
+    _write(tmp_path, "small.py", 1)
+    _commit_all(tmp_path)
+
+    report = build_report(tmp_path, history_weeks=1)
+
+    assert report.total_source_lines == report.history[-1].source_lines == big_lines + 1
+
+
 @pytest.mark.parametrize("brain", [False, True])
 def test_dashboard_codesize_uses_matrix_and_distinct_agent_checkouts(
     tmp_path: Path, brain: bool
