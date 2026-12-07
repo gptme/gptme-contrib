@@ -242,6 +242,10 @@ def request(
     """
     body = json.dumps(payload, ensure_ascii=False)
     started = time.monotonic()
+    try:
+        body.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return _unreachable(payload, home, f"request is not UTF-8: {exc}", started)
     if home.startswith("-"):
         # ssh would parse it as an option (e.g. -oProxyCommand=...).
         return _unreachable(payload, home, "home must not start with '-'", started)

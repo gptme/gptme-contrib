@@ -137,6 +137,26 @@ def test_non_ascii_result_is_sent_as_utf8_over_ssh(
     assert len(seen["input"].encode("utf-8")) < 2000  # not 6 bytes per char
 
 
+@pytest.mark.parametrize("home", ["local", "claim-home"])
+@pytest.mark.parametrize("field", ["result", "key", "agent"])
+def test_unencodable_payload_fails_closed_before_transport(
+    db: Path, home: str, field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Undecodable CLI bytes must not crash or look like claim contention."""
+
+    def no_ssh(argv, **kwargs):  # noqa: ANN001, ANN003
+        kwargs["input"].encode("utf-8")
+        pytest.fail("an unencodable request must not start ssh")
+
+    monkeypatch.setattr(subprocess, "run", no_ssh)
+    payload = {"op": "claim", "key": KEY, "agent": "bob", field: "\udcff"}
+    out = request(home, payload, db_path=db)
+    assert not out["ok"] and out["unreachable"]
+    assert exit_code(out) == EXIT_UNREACHABLE
+    assert "UTF-8" in out["error"]
+    assert not db.exists()
+
+
 def test_racing_contenders_get_exactly_one_grant(db: Path) -> None:
     _serve(db, op="status", key=KEY, agent="bob")  # create schema up front
     for trial in range(20):
