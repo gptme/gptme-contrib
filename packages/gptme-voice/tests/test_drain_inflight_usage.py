@@ -1,23 +1,34 @@
-"""Teardown drain must wait for an in-flight reply's usage (gptme/gptme-contrib#2869)."""
+"""Teardown drain must report an in-flight reply's usage (gptme/gptme-contrib#2869)."""
 
 import asyncio
 import json
 import time
 
 import pytest
+from gptme_voice.realtime import openai_client as oc
 from gptme_voice.realtime import server as srv
 from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
 from gptme_voice.realtime.server import VoiceServer
 
 
 class _QueuedWebSocket:
-    def __init__(self) -> None:
+    def __init__(self, *, confirm_cancel: bool = False) -> None:
         self.sent: list[dict] = []
         self.closed = False
+        self.confirm_cancel = confirm_cancel
         self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
 
     async def send(self, message: str) -> None:
-        self.sent.append(json.loads(message))
+        event = json.loads(message)
+        self.sent.append(event)
+        if self.confirm_cancel and event["type"] == "response.cancel":
+            # The provider confirms a cancel with response.done, usage included.
+            await self.feed(
+                {
+                    "type": "response.done",
+                    "response": {"id": "r1", "status": "cancelled", "usage": USAGE},
+                }
+            )
 
     async def feed(self, event: dict) -> None:
         await self._incoming.put(json.dumps(event))
@@ -40,9 +51,11 @@ class _QueuedWebSocket:
 USAGE = {"input_tokens": 4000, "output_tokens": 50}
 
 
-def _run_hangup(monkeypatch, done_delay: float | None) -> tuple[list[dict], float]:
-    async def _exercise() -> tuple[list[dict], float]:
-        fake_ws = _QueuedWebSocket()
+def _run_hangup(
+    monkeypatch, done_delay: float | None, *, confirm_cancel: bool = False
+) -> tuple[list[dict], float, list[str]]:
+    async def _exercise() -> tuple[list[dict], float, list[str]]:
+        fake_ws = _QueuedWebSocket(confirm_cancel=confirm_cancel)
 
         async def _fake_connect(*_a, **_k):
             return fake_ws
@@ -78,7 +91,7 @@ def _run_hangup(monkeypatch, done_delay: float | None) -> tuple[list[dict], floa
         elapsed = time.monotonic() - started
         late.cancel()
         await asyncio.gather(late, return_exceptions=True)
-        return got, elapsed
+        return got, elapsed, [event["type"] for event in fake_ws.sent]
 
     return asyncio.run(_exercise())
 
@@ -88,16 +101,29 @@ def test_reply_in_flight_at_hangup_has_its_usage_reported(monkeypatch) -> None:
     delay = 0.4
     assert srv._CALL_END_IDLE_TIMEOUT_SECONDS < delay
     assert srv._CALL_END_DRAIN_TIMEOUT_SECONDS > delay
-    got, _ = _run_hangup(monkeypatch, delay)
+    got, _, sent = _run_hangup(monkeypatch, delay)
     assert [r["id"] for r in got] == ["r1"], "in-flight reply's usage never billed"
+    assert "response.cancel" not in sent, "a reply inside the cap must not be cut"
+
+
+def test_reply_past_hard_cap_is_cancelled_and_billed(monkeypatch) -> None:
+    """A reply still running at the cap is cancelled; its usage is reported."""
+    got, elapsed, sent = _run_hangup(monkeypatch, None, confirm_cancel=True)
+    assert sent.count("response.cancel") == 1
+    assert [r["id"] for r in got] == ["r1"], "reply past the cap never billed"
+    assert [r["status"] for r in got] == ["cancelled"]
+    assert srv._CALL_END_DRAIN_TIMEOUT_SECONDS <= elapsed
+    assert elapsed < srv._CALL_END_DRAIN_TIMEOUT_SECONDS + 0.25
 
 
 def test_reply_in_flight_drain_still_bounded_by_hard_cap(monkeypatch) -> None:
-    """A reply that never finishes cannot hold teardown past the hard cap."""
-    got, elapsed = _run_hangup(monkeypatch, None)
+    """A provider that never confirms cannot hold teardown past cap plus grace."""
+    got, elapsed, sent = _run_hangup(monkeypatch, None)
     assert got == []
-    assert srv._CALL_END_DRAIN_TIMEOUT_SECONDS <= elapsed
-    assert elapsed < srv._CALL_END_DRAIN_TIMEOUT_SECONDS + 0.25
+    assert sent.count("response.cancel") == 1
+    bound = srv._CALL_END_DRAIN_TIMEOUT_SECONDS + oc._DRAIN_CANCEL_GRACE_SECONDS
+    assert bound <= elapsed
+    assert elapsed < bound + 0.25
 
 
 @pytest.mark.parametrize("reply_started", [False, True])
