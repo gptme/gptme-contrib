@@ -1359,8 +1359,9 @@ def _ai_review_disposition_shortfall(
       the thread outdated, i.e. the flagged lines changed after it was posted.
       Retirement alone only means a later pass omitted the finding, which is
       not evidence of a fix (ErikBjare/bob#1810, gptme/gptme-cloud#1430);
-    - **surviving P2s do not block** — they regenerate on unchanged code, so
-      gating on them is the treadmill failure mode on file;
+    - **open P2s block too** — the self-merge gate requires a disposition,
+      except for current-head reviewer demotions (round cap or test-file
+      advisory); a demotion never exempts a P0/P1 thread;
     - **an unreadable severity is not a P2** — a thread carrying our finding
       marker whose ``**P0**``/``**P1**``/``**P2**`` text does not parse blocks
       and must be disposed like a P0/P1. Defaulting it to P2 would be a
@@ -1423,6 +1424,7 @@ def _ai_review_disposition_shortfall(
     # NOT `... or []`: that reads a present-but-empty list as an absent key and
     # silently drops to the weaker score-only guard. Presence is the signal.
     current_findings = (marker or {}).get("findings")
+    marker_advisories = (marker or {}).get("advisories")
     # The reviewer's own demotions (round cap, round-2+ test-file findings). A
     # thread posted in an earlier round can outlive its demotion; it must not
     # demand a disposition the current marker says is not needed. Same
@@ -1430,15 +1432,17 @@ def _ai_review_disposition_shortfall(
     non_blocking_fps = (
         {
             str(item["fp"])
-            for item in current_findings
+            for item in [
+                *(current_findings if isinstance(current_findings, list) else []),
+                *(marker_advisories if isinstance(marker_advisories, list) else []),
+            ]
             if isinstance(item, dict)
             and item.get("non_blocking")
             and isinstance(item.get("fp"), str)
-            and item.get("severity") not in ("P0", "P1")
+            and item.get("severity") == "P2"
         }
         if head_sha
         and _sha_matches_head(str((marker or {}).get("sha") or ""), head_sha)
-        and isinstance(current_findings, list)
         else set()
     )
     _, threads = review_data
@@ -1515,7 +1519,7 @@ def _ai_review_disposition_shortfall(
                 "fp": fp or "",
                 "severity": severity,
                 "non_blocking": bool(
-                    severity is not None and fp and fp in non_blocking_fps
+                    severity == "P2" and fp and fp in non_blocking_fps
                 ),
                 "isResolved": bool(thread.get("isResolved")),
                 "replied": replied,
@@ -1579,9 +1583,9 @@ def _ai_review_disposition_shortfall(
                 continue
             if severity not in AI_REVIEW_BLOCKING_SEVERITIES:
                 continue
-            if item.get("non_blocking"):
-                # Round-cap / test-file demotion: summary-only, no thread exists
-                # to dispose, so demanding one would block forever.
+            if severity == "P2" and item.get("non_blocking"):
+                # Reviewer demotion: the finding may be unanchored, or its
+                # earlier inline thread may survive. Neither needs disposal.
                 continue
             out.append((fp, severity))
         return out, malformed

@@ -470,7 +470,10 @@ def build_marker_state(
             # fingerprint override.
             fp = str(kept_identity or suppression_entry(f)["fp"])
             severity = normalize_severity(f.get("severity"))
-        posted_entries.append({"fp": fp, "severity": severity})
+        entry: dict[str, object] = {"fp": fp, "severity": severity}
+        if f.get("non_blocking") and severity == "P2":
+            entry["non_blocking"] = True
+        posted_entries.append(entry)
     state: dict = {
         "sha": head_sha,
         "score": score,
@@ -508,6 +511,7 @@ def build_marker_state(
                 "severity": normalize_severity(f.get("severity")),
                 "class": normalize_finding_class(f.get("class")),
                 "source": str(f.get("aspect") or "model"),
+                **({"non_blocking": True} if f.get("non_blocking") else {}),
             }
             for f in all_advisories
         ]

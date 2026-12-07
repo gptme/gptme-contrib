@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from gptme_review import core, writer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -80,18 +82,122 @@ def test_marker_p2_without_a_disposed_thread_blocks(gh_comments: Any) -> None:
     assert "1 P2" in (status["detail"] or "")
 
 
-def test_reviewer_demoted_non_blocking_p2_does_not_block(gh_comments: Any) -> None:
-    """Round-cap / round-2+ test-file demotions are summary-only: no thread
-    exists to dispose, and an older thread for the same fp is exempt too."""
-    fp = "aaaabbbbcccc"
+@pytest.mark.parametrize("with_thread", [False, True])
+def test_round_capped_writer_marker_does_not_block(
+    gh_comments: Any, with_thread: bool
+) -> None:
+    """Real round-cap -> writer -> gate, including a surviving inline thread."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="bob-ai-review"))
+    finding = {"file": "src/main.py", "line": 12, "severity": "P2", "body": "bug"}
+    assert w.apply_round_cap([finding], review_round_count=6) == 1
+    marker = w.build_marker_state(
+        head_sha=_marker()["sha"],
+        score=5,
+        engine="test",
+        findings=[finding],
+        consensus=_marker()["consensus"],
+    )
+    fp = core.finding_fingerprint(finding)
+    threads = (
+        [_finding_thread("P2", resolved=False, total=1, fp=fp)] if with_thread else []
+    )
+    status = _status(gh_comments, [_comment(marker)], review_data=([], threads))
+    assert status["accepted"] is True, status["detail"]
+
+
+def test_test_demoted_advisory_writer_marker_exempts_retired_p2(
+    gh_comments: Any,
+) -> None:
+    """The test-round hook sends demotions via advisories, not findings."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="bob-ai-review"))
+    finding = {
+        "file": "tests/test_main.py",
+        "line": 12,
+        "severity": "P2",
+        "body": "bug",
+        "non_blocking": True,
+        "non_blocking_reason": "test_finding_round_cap",
+    }
+    fp = core.finding_fingerprint(finding)
+    marker = w.build_marker_state(
+        head_sha=_marker()["sha"],
+        score=5,
+        engine="test",
+        findings=[],
+        advisories=[finding],
+        consensus=_marker()["consensus"],
+    )
+    marker["auto_resolved"] = [fp]
+    thread = _retired_p1_thread(fp, isOutdated=False)
+    thread["comments"]["nodes"][0]["body"] = thread["comments"]["nodes"][0][
+        "body"
+    ].replace("**P1**", "**P2**")
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True, status["detail"]
+
+
+@pytest.mark.parametrize("severity", ["P0", "P1"])
+def test_non_blocking_flag_never_exempts_unanchored_high_severity(
+    gh_comments: Any, severity: str
+) -> None:
     marker = _marker(
-        score=4, findings=[{"fp": fp, "severity": "P2", "non_blocking": True}]
+        score=4,
+        findings=[
+            {
+                "fp": "aaaabbbbcccc",
+                "severity": severity,
+                "non_blocking": True,
+            }
+        ],
     )
     status = _status(gh_comments, [_comment(marker)], review_data=([], []))
-    assert status["accepted"] is True
-    status = _status(
-        gh_comments,
-        [_comment(marker)],
-        review_data=([], [_finding_thread("P2", resolved=False, total=1, fp=fp)]),
+    assert status["accepted"] is False
+    assert f"1 {severity}" in (status["detail"] or "")
+
+
+@pytest.mark.parametrize("severity", ["P0", "P1", None])
+def test_p2_demotion_never_exempts_higher_or_unreadable_thread(
+    gh_comments: Any, severity: str | None
+) -> None:
+    fp = "aaaabbbbcccc"
+    marker = _marker(
+        score=5,
+        findings=[],
+        advisories=[
+            {
+                "fp": fp,
+                "severity": "P2",
+                "non_blocking": True,
+            }
+        ],
     )
-    assert status["accepted"] is True
+    thread = _finding_thread(severity or "P2", resolved=False, total=1, fp=fp)
+    if severity is None:
+        node = thread["comments"]["nodes"][0]
+        node["body"] = node["body"].replace("**P2**", "unreadable")
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is False
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_advisory_requires_explicit_current_head_demotion(
+    gh_comments: Any, stale: bool
+) -> None:
+    fp = "aaaabbbbcccc"
+    marker = _marker(
+        score=5,
+        findings=[],
+        advisories=[
+            {
+                "fp": fp,
+                "severity": "P2",
+                "non_blocking": stale,
+            }
+        ],
+    )
+    if stale:
+        marker["sha"] = "abcdef123456"
+    thread = _finding_thread("P2", resolved=False, total=1, fp=fp)
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is False
+    assert "P2 finding is not resolved" in (status["detail"] or "")
