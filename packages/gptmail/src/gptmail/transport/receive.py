@@ -275,7 +275,7 @@ def publish_message(
                 and prior_sender.lower() == meta["from"].lower()
             ):
                 return existing
-    ensure_private_dir(inbox)
+    ensure_private_dir(inbox, tighten_existing=False)
     fence = meta.get("reply_fence")
     if fence is None:
         return _stage_and_link(raw, inbox, meta)

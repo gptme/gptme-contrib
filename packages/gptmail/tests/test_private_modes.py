@@ -55,6 +55,42 @@ def test_agent_message_dirs_are_owner_only(tmp_path: Path) -> None:
     assert _mode(tmp_path / "messages") == 0o700
 
 
+@pytest.mark.parametrize("mode", [0o770, 0o2770])
+def test_agent_preserves_existing_shared_inbox(tmp_path: Path, mode: int) -> None:
+    inbox = tmp_path / "messages" / "inbox"
+    inbox.mkdir(parents=True)
+    inbox.chmod(mode)
+    transport = AgentTransport(tmp_path / "messages", "alice")
+    transport._ensure_dirs()
+    assert _mode(inbox) == mode
+    assert _mode(transport.outbox) == 0o700
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o2770])
+def test_receive_preserves_existing_shared_inbox(tmp_path: Path, mode: int) -> None:
+    from gptmail.transport.receive import publish_message
+
+    inbox = tmp_path / "messages" / "inbox"
+    inbox.mkdir(parents=True)
+    inbox.chmod(mode)
+    raw = "---\nfrom: alice\nto: bob\nsubject: Hello\n---\n\nHi Bob.\n"
+    published = publish_message(raw, inbox)
+    assert _mode(inbox) == mode
+    assert _mode(published) == 0o600
+
+
+def test_local_delivery_new_tree_and_message_are_owner_only(tmp_path: Path) -> None:
+    source = tmp_path / "message.md"
+    source.write_text("private message")
+    source.chmod(0o600)
+    inbox = tmp_path / "messages" / "mailboxes" / "work" / "inbox"
+    assert AgentTransport.local_deliver(inbox)(source, "bob")
+    for path in (inbox, inbox.parent, inbox.parent.parent, inbox.parent.parent.parent):
+        assert _mode(path) == 0o700
+    assert _mode(inbox / source.name) == 0o600
+    assert (inbox / source.name).read_text() == "private message"
+
+
 def test_local_sent_record_is_owner_only(tmp_path: Path) -> None:
     for folder in ("inbox", "sent", "archive", "drafts", "filters"):
         (tmp_path / "email" / folder).mkdir(parents=True)

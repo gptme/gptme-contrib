@@ -260,7 +260,8 @@ class AgentTransport:
         return self._dir / "outbox"
 
     def _ensure_dirs(self) -> None:
-        ensure_private_dir(self.inbox)
+        # Preserve explicitly configured sharing on an existing inbox.
+        ensure_private_dir(self.inbox, tighten_existing=False)
         ensure_private_dir(self.outbox)
 
     @staticmethod
@@ -544,8 +545,11 @@ class AgentTransport:
     def local_deliver(recipient_inbox: str | Path) -> Deliver:
         """A ``deliver`` hook that copies into a local recipient inbox.
 
-        For single-host setups and tests that want delivery without SSH. The
-        SSH/SCP delivery from ``agent-msg.py`` plugs in here as an alternative.
+        For same-user single-host setups and tests that want delivery without
+        SSH. New directories and message files are owner-only; this hook does
+        not transfer ownership to another uid. For cross-user delivery, run
+        ``gptmail agent receive`` as the recipient via the receive-only SSH
+        transport. Existing inbox permissions are left as configured.
         """
         dest = Path(recipient_inbox)
 
