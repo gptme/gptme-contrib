@@ -35,7 +35,7 @@ if [ -z "${BASH_VERSINFO:-}" ] || ! eval "$_gsc_bash_ok"; then
             exec "$_gsc_bash" "$0" "$@"
         fi
     done
-    echo "error: git-safe-commit needs bash >= 4.4 (found ${BASH_VERSION:-unknown}); on macOS: brew install bash" >&2
+    echo "error: git-safe-commit needs bash >= 4.4 (found ${BASH_VERSION:-unknown}); install a newer bash (macOS: brew install bash) and put it on PATH" >&2
     exit 1
 fi
 unset _gsc_bash _gsc_bash_ok
