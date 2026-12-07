@@ -434,3 +434,56 @@ def test_status_completed_key_does_not_expire(db: Path, agent: str) -> None:
     assert status["status"] == "completed"
     assert exit_code(status) == (EXIT_GRANTED if agent == "bob-laptop" else EXIT_DENIED)
     assert not _serve(db, op="claim", key=KEY, agent=agent)["ok"]
+
+
+@pytest.mark.parametrize(
+    "preamble",
+    [
+        "Last login: Mon Dec  7 09:00:00 2026 from 10.0.0.2\n",
+        "welcome\n\n{not json\n",
+    ],
+)
+def test_shell_preamble_before_response_is_still_granted(
+    monkeypatch: pytest.MonkeyPatch, preamble: str
+) -> None:
+    """A login-shell line printed before the JSON must not turn a grant into
+    'unreachable' (gptme/gptme-contrib#2874)."""
+    import subprocess
+
+    payload = {"op": "claim", "key": KEY, "agent": "bob"}
+    granted = {**payload, "ok": True, "status": "claimed", "holder": "bob", "fence": 1}
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a[0], 0, stdout=preamble + json.dumps(granted) + "\n", stderr=""
+        ),
+    )
+    out = request("home1", payload)
+    assert not out.get("unreachable"), out
+    assert exit_code(out) == EXIT_GRANTED and out["fence"] == 1
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "Last login: Mon Dec  7 09:00:00 2026\n",
+        "",
+        "Last login: today\n[1, 2]\n",
+        # A banner cannot hide a response that answers a different request.
+        'banner\n{"ok": true, "op": "claim", "key": "' + KEY + '", "agent": "x"}\n',
+    ],
+)
+def test_shell_preamble_without_valid_response_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch, stdout: str
+) -> None:
+    import subprocess
+
+    payload = {"op": "claim", "key": KEY, "agent": "bob"}
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout=stdout, stderr=""),
+    )
+    out = request("home1", payload)
+    assert out["unreachable"] and exit_code(out) == EXIT_UNREACHABLE
