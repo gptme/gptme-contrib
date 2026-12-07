@@ -116,7 +116,7 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
         if path.suffix != ".py" or path.is_symlink():
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8-sig")
             tree = ast.parse(text, filename=rel, type_comments=True)
         except (OSError, UnicodeError, SyntaxError, ValueError):
             unparsed.append(rel)
@@ -133,7 +133,7 @@ def scan(root: Path, pathspecs: tuple[str, ...] = ()) -> Report:
         if item.typ not in {"function", "method"} or _is_test(rel):
             continue
         if rel not in defs:
-            tree = ast.parse((root / rel).read_text(encoding="utf-8"), filename=rel)
+            tree = ast.parse((root / rel).read_text(encoding="utf-8-sig"), filename=rel)
             # Vulture reports a decorated function at its first decorator line.
             defs[rel] = {
                 (min([func.lineno, *(d.lineno for d in func.decorator_list)]), func.name): (

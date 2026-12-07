@@ -53,6 +53,20 @@ def test_pathspecs_scope_the_scan_and_broken_files_are_visible(tmp_path: Path) -
     assert report["unparsed"] == ["src/broken.py"]
 
 
+def test_utf8_bom_file_is_parsed_and_its_calls_count(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "src/app.py": "def helper():\n    return 1\n",
+            "src/bom.py": "\ufefffrom app import helper\nhelper()\n",
+        },
+    )
+    report = scan(root)
+    assert report["unparsed"] == []
+    assert report["checked_files"] == 2
+    assert report["candidates"] == []
+
+
 def test_framework_callbacks_are_counted_not_reported(tmp_path: Path) -> None:
     root = _repo(
         tmp_path,
