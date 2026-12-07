@@ -225,7 +225,7 @@ def _get_default_anthropic_model() -> str:
     Checks in order:
     1. GPTME_ACE_MODEL environment variable
     2. gptme's configured default model (if Anthropic)
-    3. Falls back to claude-sonnet-4-5
+    3. Falls back to claude-sonnet-5-5
 
     This allows the model to follow gptme's config instead of drifting
     as new models are released.
@@ -258,7 +258,7 @@ def _get_default_anthropic_model() -> str:
         pass
 
     # Default fallback
-    return "claude-sonnet-4-5"
+    return "claude-sonnet-5-5"
 
 
 @dataclass
@@ -434,11 +434,10 @@ Return JSON array of insights following the good example format:
             response = self.client.messages.create(
                 model=self.model,
                 max_tokens=4000,
-                temperature=0.3,
                 messages=[{"role": "user", "content": prompt}],
             )
 
-            content = response.content[0].text
+            content = "".join(b.text for b in response.content if b.type == "text")
 
             # Try to extract JSON from markdown code fence first
             json_match = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL)
