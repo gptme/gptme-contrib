@@ -14,7 +14,11 @@ and a lost connection look the same here (uvicorn reports 1005 for both): a
 resumable browser ends its call by closing with 1000.
 
 The token is the rejoin's only credential. It names exactly one call, works
-once, and dies with the call. It lives in this process's memory only: a gateway
+once, and dies with the call. One exception: until the browser has sent
+something over the websocket a token brought it back on, the server cannot know
+whether the ``ready`` with the next token arrived. If that websocket is lost
+first, the token it was opened with is honoured once more, so a browser whose
+``ready`` was lost is not locked out of its own call. It lives in this process's memory only: a gateway
 restart drops the provider session too.
 """
 
@@ -39,8 +43,11 @@ _DISCONNECT: dict[str, Any] = {"type": "websocket.disconnect", "code": 1000}
 class _Link:
     """One browser websocket, until the call lets go of it."""
 
-    def __init__(self, websocket: Any) -> None:
+    def __init__(self, websocket: Any, rejoined_with: str | None = None) -> None:
         self.websocket = websocket
+        # The token this link was rejoined with, until the browser shows it is
+        # here (and so got the ``ready`` with the next one) by sending anything.
+        self.unconfirmed_token = rejoined_with
         self.released: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
     def release(self) -> None:
@@ -67,6 +74,7 @@ class ResumableSocket:
         )
         self._registry = registry
         self._token: str | None = None
+        self._fallback: str | None = None
         self._link: _Link | None = _Link(websocket)
         loop = asyncio.get_running_loop()
         self._ended: asyncio.Future[Any] = loop.create_future()
@@ -87,10 +95,24 @@ class ResumableSocket:
         self._registry[self._token] = self
         return self._token
 
+    def keep_token(self, token: str) -> None:
+        """Honour an already redeemed *token* once more.
+
+        For a rejoin whose ``ready`` may not have reached the browser: the
+        browser still holds only *token*. Replaces any earlier kept token.
+        """
+        if self.ended:
+            return
+        if self._fallback is not None and self._fallback != token:
+            self._registry.pop(self._fallback, None)
+        self._fallback = token
+        self._registry[token] = self
+
     def _drop_token(self) -> None:
-        if self._token is not None:
-            self._registry.pop(self._token, None)
-            self._token = None
+        for token in (self._token, self._fallback):
+            if token is not None:
+                self._registry.pop(token, None)
+        self._token = self._fallback = None
 
     def end(self) -> None:
         """The call is over: no rejoin from here on. Idempotent."""
@@ -101,15 +123,18 @@ class ResumableSocket:
         if link is not None:
             link.release()
 
-    def attach(self, websocket: Any) -> _Link | None:
+    def attach(self, websocket: Any, rejoined_with: str | None = None) -> _Link | None:
         """Carry on over *websocket*; None if the call has ended meanwhile.
+
+        *rejoined_with* is the token it came back with: kept again if this
+        websocket is lost before the browser sends anything over it.
 
         Also takes over from a websocket that still looks connected: the
         browser notices a dead connection long before the server does.
         """
         if self.ended:
             return None
-        old, self._link = self._link, _Link(websocket)
+        old, self._link = self._link, _Link(websocket, rejoined_with)
         self._rejoined.set()
         if old is not None:
             old.release()
@@ -129,10 +154,13 @@ class ResumableSocket:
             if link is not self._link or message is None:
                 continue  # superseded or ended: nothing from it counts any more
             if message.get("type") != "websocket.disconnect":
+                link.unconfirmed_token = None
                 return message
             if message.get("code") in _FINAL_CLOSE_CODES:
                 self.end()
                 return message
+            if link.unconfirmed_token is not None:
+                self.keep_token(link.unconfirmed_token)
             self._link = None
             self._rejoined.clear()
             self._deadline = asyncio.get_running_loop().time() + self.grace_seconds

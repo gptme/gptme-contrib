@@ -538,8 +538,11 @@ async def _rejoin(server: VoiceServer, websocket, token: str) -> None:
     try:
         await websocket.send_text(json.dumps({**_ready_message(call), "resumed": True}))
     except (RuntimeError, WebSocketDisconnect):
-        return  # lost again before it could take over
-    link = call.attach(websocket)
+        # Lost again before it could take over; the browser never got the
+        # next token, so the one it holds must still bring it back.
+        call.keep_token(token)
+        return
+    link = call.attach(websocket, rejoined_with=token)
     if link is None:  # the call ended while we were accepting
         await _close_quietly(websocket, 1008)
         return
