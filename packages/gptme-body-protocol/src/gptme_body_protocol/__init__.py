@@ -43,7 +43,12 @@ def encode_message(message: Handshake | Command) -> bytes:
     """Encode one newline-framed protocol message."""
     # allow_nan=False: NaN/Infinity are not JSON, and a non-finite goal must be
     # refused here rather than framed for the body node.
-    payload = json.dumps(asdict(message), separators=(",", ":"), allow_nan=False)
+    try:
+        payload = json.dumps(asdict(message), separators=(",", ":"), allow_nan=False)
+    except RecursionError as exc:
+        # Deeply nested args overflow ``asdict``/``json``; keep the documented
+        # ValueError contract instead of leaking RecursionError to callers.
+        raise ValueError("body message is nested too deeply to encode") from exc
     return (payload + "\n").encode()
 
 
@@ -66,9 +71,14 @@ def _reject_non_finite(raw: str) -> float:
 
 def decode_message(line: bytes) -> dict[str, Any]:
     """Decode one response, rejecting non-object JSON and foreign protocols."""
-    value = json.loads(
-        line, parse_constant=_reject_constant, parse_float=_reject_non_finite
-    )
+    try:
+        value = json.loads(
+            line, parse_constant=_reject_constant, parse_float=_reject_non_finite
+        )
+    except RecursionError as exc:
+        # A hostile or corrupt frame with ~100k nested ``[``/``{`` overflows the
+        # parser; callers catch ValueError for malformed frames.
+        raise ValueError("body-node response is nested too deeply") from exc
     if not isinstance(value, dict):
         raise ValueError("body-node response must be a JSON object")
     protocol = value.get("protocol")
