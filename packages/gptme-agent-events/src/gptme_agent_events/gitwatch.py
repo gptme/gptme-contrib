@@ -238,8 +238,13 @@ class GitWatcher:
                 if not log.exists():
                     del self._logs[log]
                     self._reported.pop(log, None)
-            for directory in tuple(self._common):
-                if not os.path.isdir(directory):
+            for common in tuple(self._repos):
+                if not common.is_dir():
+                    del self._repos[common]
+                    self._log_lists.pop(common, None)
+                    self._ref_dirs.pop(common, None)
+            for directory, common in tuple(self._common.items()):
+                if not os.path.isdir(directory) or not common.is_dir():
                     del self._common[directory]
 
         events: list[AgentEvent] = []
