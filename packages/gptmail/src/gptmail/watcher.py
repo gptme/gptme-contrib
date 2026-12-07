@@ -18,6 +18,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from gptmail.communication_utils.private_io import open_private
 from gptmail.communication_utils.state.locks import FileLock, LockError
 from gptmail.lib import AgentEmail
 
@@ -64,10 +65,13 @@ def _setup_logging() -> None:
     directory that may not exist.
     """
     EMAIL_DIR.mkdir(parents=True, exist_ok=True)
+    # The log records senders and subjects: create it owner-only.
+    log_path = EMAIL_DIR / "watcher.log"
+    os.close(open_private(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(levelname)s - %(message)s",
-        handlers=[logging.FileHandler(EMAIL_DIR / "watcher.log"), logging.StreamHandler()],
+        handlers=[logging.FileHandler(log_path), logging.StreamHandler()],
     )
 
 

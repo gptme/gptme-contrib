@@ -1748,7 +1748,8 @@ class AgentEmail:
             digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
             record = self.email_dir / _LOCAL_SENT_RECORD
             record.parent.mkdir(parents=True, exist_ok=True)
-            with open(record, "a", encoding="utf-8") as f:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            with os.fdopen(open_private(record, flags), "a", encoding="utf-8") as f:
                 f.write(f"{filename} {digest}\n")
         except Exception as e:
             # The send itself already succeeded; a failed provenance record only

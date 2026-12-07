@@ -35,7 +35,7 @@ from pathlib import Path
 
 import yaml
 
-from gptmail.communication_utils.private_io import write_private_text
+from gptmail.communication_utils.private_io import ensure_private_dir, write_private_text
 from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
@@ -260,8 +260,9 @@ class AgentTransport:
         return self._dir / "outbox"
 
     def _ensure_dirs(self) -> None:
-        self.inbox.mkdir(parents=True, exist_ok=True)
-        self.outbox.mkdir(parents=True, exist_ok=True)
+        # Preserve explicitly configured sharing on an existing inbox.
+        ensure_private_dir(self.inbox, tighten_existing=False)
+        ensure_private_dir(self.outbox)
 
     @staticmethod
     def _make_filename(sender: str, subject: str) -> str:
@@ -544,13 +545,16 @@ class AgentTransport:
     def local_deliver(recipient_inbox: str | Path) -> Deliver:
         """A ``deliver`` hook that copies into a local recipient inbox.
 
-        For single-host setups and tests that want delivery without SSH. The
-        SSH/SCP delivery from ``agent-msg.py`` plugs in here as an alternative.
+        For same-user single-host setups and tests that want delivery without
+        SSH. New directories and message files are owner-only; this hook does
+        not transfer ownership to another uid. For cross-user delivery, run
+        ``gptmail agent receive`` as the recipient via the receive-only SSH
+        transport. Existing inbox permissions are left as configured.
         """
         dest = Path(recipient_inbox)
 
         def _deliver(local_path: Path, _recipient: str) -> bool:
-            dest.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(dest, tighten_existing=False)
             fd, name = tempfile.mkstemp(prefix=".delivery-", dir=dest)
             os.close(fd)
             try:
