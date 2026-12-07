@@ -27,16 +27,20 @@ def git_repo(tmp_path: Path) -> Path:
 
 
 def test_safe_commit_runs_under_env_bash_with_version_guard():
-    """macOS /bin/bash is 3.2; the script needs bash >= 4 (declare -A, local -n).
+    """macOS /bin/bash is 3.2; the script needs bash >= 4.4 (local -n, mapfile -d).
 
     It must not hard-code /bin/bash, and the version guard must run before the
     first bash-4-only statement.
     """
     text = SAFE_COMMIT.read_text()
     assert text.splitlines()[0] == "#!/usr/bin/env bash"
-    guard = text.index('"${BASH_VERSINFO[0]}" -lt 4')
-    assert guard < text.index("declare -A")
-    assert guard < text.index("local -n")
+    guard = text.index('exec "$_gsc_bash" "$0" "$@"')
+    # >= 4.4: namerefs need 4.3, `mapfile -d` needs 4.4.
+    assert '[ "${BASH_VERSINFO[1]}" -ge 4 ]' in text[:guard]
+    # First real use of each feature (the guard comment mentions them too).
+    assert guard < text.index("declare -A GSC_")
+    assert guard < text.index("local -n _gsc_map")
+    assert guard < text.index("mapfile -d '' ")
 
 
 def _bash_major(path: str) -> int:

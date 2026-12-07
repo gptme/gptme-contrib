@@ -23,19 +23,22 @@
 #
 # See: https://github.com/ErikBjare/bob/issues/465
 
-# Associative arrays and namerefs below need bash >= 4. macOS ships bash 3.2 as
-# /bin/bash, so re-exec under a newer bash (Homebrew, MacPorts, PATH) if found.
-# Each candidate is version-checked before the exec, so this cannot loop and
-# needs no marker variable in the environment.
-if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+# Needs bash >= 4.4: associative arrays (4.0), namerefs (`local -n`, 4.3) and
+# `mapfile -d` (4.4). macOS ships bash 3.2 as /bin/bash, so re-exec under a newer
+# bash (Homebrew, MacPorts, PATH) if one is found. Each candidate is
+# version-checked before the exec, so this cannot loop and needs no marker
+# variable in the environment.
+_gsc_bash_ok='[ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }'
+if [ -z "${BASH_VERSINFO:-}" ] || ! eval "$_gsc_bash_ok"; then
     for _gsc_bash in /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash "$(command -v bash 2>/dev/null)"; do
-        if [ -x "$_gsc_bash" ] && "$_gsc_bash" -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; then
+        if [ -x "$_gsc_bash" ] && "$_gsc_bash" -c "$_gsc_bash_ok" 2>/dev/null; then
             exec "$_gsc_bash" "$0" "$@"
         fi
     done
-    echo "error: git-safe-commit needs bash >= 4 (found ${BASH_VERSION:-unknown}); on macOS: brew install bash" >&2
+    echo "error: git-safe-commit needs bash >= 4.4 (found ${BASH_VERSION:-unknown}); on macOS: brew install bash" >&2
     exit 1
 fi
+unset _gsc_bash _gsc_bash_ok
 
 set -uo pipefail
 
