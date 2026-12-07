@@ -277,3 +277,59 @@ def test_ack_failure_preserves_bookkeeping_and_cleanup(tmp_path, exit_code):
     completed = [row for row in _ledger_rows(config) if row["phase"] == "completed"]
     assert len(completed) == 1
     assert completed[0]["outcome"] == ("deferred" if exit_code else "succeeded")
+
+
+def test_termination_joins_waiter_then_cleans_up(tmp_path):
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    events = []
+    waiting = threading.Event()
+    fake = FakeRunCmd()
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            if "--cleanup" in argv:
+                events.append("cleanup")
+            else:
+                stop = Path(argv[argv.index("--stop-file") + 1])
+                waiting.set()
+                for _ in range(500):
+                    if stop.exists():
+                        break
+                    threading.Event().wait(0.01)
+                events.append("waiter_stopped")
+            return subprocess.CompletedProcess(argv, 0, stdout="{}")
+        if argv[0] == "/fake/run.sh":
+            assert waiting.wait(1)
+            raise SystemExit(143)
+        return fake(argv, **kwargs)
+
+    with pytest.raises(SystemExit) as exc:
+        execute_plan(
+            plan,
+            item,
+            make_config(tmp_path),
+            make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
+        )
+    assert exc.value.code == 143
+    assert events == ["waiter_stopped", "cleanup"]
+
+
+def test_stop_signal_failure_does_not_discard_runner_result(tmp_path, monkeypatch):
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    original_touch = Path.touch
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    outcome = execute_plan(
+        plan,
+        item,
+        make_config(tmp_path),
+        make_hooks(run_cmd=FakeRunCmd(), assigned_issue_ack=["ack-hook"]),
+    )
+    assert outcome.exit_code == 0

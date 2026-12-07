@@ -2072,6 +2072,7 @@ def execute_plan(
     env["BOB_AUTONOMOUS_AGENT_ID"] = f"project-monitoring-{os.getpid()}"
     env["BOB_SESSION_PID"] = str(os.getpid())
     exit_code = 0
+    interrupted = False
     with ExitStack() as stack:
         ack_future = None
         stop_file = None
@@ -2101,11 +2102,23 @@ def execute_plan(
         except (OSError, subprocess.SubprocessError) as exc:
             _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
             exit_code = 1
+        except BaseException:
+            interrupted = True
+            raise
         finally:
             if stop_file is not None:
-                stop_file.touch()
+                try:
+                    stop_file.touch()
+                except OSError as exc:
+                    _log(f"WARN: could not signal assigned-issue ack shutdown: {exc}")
             if ack_future is not None:
                 ack_result_json = ack_future.result()
+            if interrupted:
+                # No outcome will reach post-session on SIGTERM/SystemExit.
+                # Join the waiter first so cleanup cannot race a late ack post.
+                _run_assigned_issue_ack(
+                    item, plan, config, hooks, started_iso=started_iso
+                )
 
     duration = int(time.time()) - started_epoch
 
