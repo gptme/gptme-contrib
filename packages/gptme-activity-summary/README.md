@@ -199,6 +199,11 @@ sources. Window time also needs AFK filtering. Optional browser coverage does
 not affect category drift. All calculations use the category aggregation's own
 total as the denominator, avoiding a second fetch for the same evidence.
 
+`--end` selects the last observation day, while freshness is always measured
+against the real current UTC date. Only yesterday and the day before are fresh;
+older windows explicitly abstain. This command supplies current briefing
+candidates. A historical replay mode is outside this initial interface.
+
 JSON distinguishes `findings`, `silent` and `abstained`. Findings include the
 original statement and dates, target, hostname, time basis, daily matched/total
 seconds, observed shares and largest category. Missing observations never count

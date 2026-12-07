@@ -237,10 +237,13 @@ def test_coverage_before_declaration_cannot_hide_a_later_shortfall():
     days = timeline([0] * 7)
     days[0].available = False
     days[0].hostname = None
+    days[0].time_basis = "agent-session"
     recent = intent(declared_on=date(2026, 12, 4))
     report = detect_drift([recent], days, today=TODAY)
     assert report.status == "findings"
     assert len(report.findings[0].evidence) == 3
+    assert report.findings[0].hostname == "synthetic"
+    assert report.findings[0].time_basis == "window"
 
 
 def test_category_word_in_hostname_is_not_a_lost_category_rule():

@@ -133,3 +133,14 @@ def test_invalid_yaml_is_a_cli_error_without_traceback(tmp_path):
     assert result.exit_code == 1
     assert "Error:" in result.output
     assert "Traceback" not in result.output
+
+
+def test_old_end_is_explicit_stale_abstention_not_a_historical_replay(tmp_path, monkeypatch):
+    path = write_ledger(tmp_path)
+    monkeypatch.setattr(drift_cli, "fetch_aw_activity", lambda start, end, **kw: observation(start))
+    result = CliRunner().invoke(cli, ["drift", "--intents", str(path), "--end", "2026-12-03"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["status"] == "abstained"
+    assert report["findings"] == []
+    assert "stale" in report["abstentions"][0]

@@ -222,8 +222,8 @@ def detect_drift(
                 through=intent.through,
                 target_share=intent.min_share,
                 category=intent.category,
-                hostname=days[0].hostname or "",
-                time_basis=days[0].time_basis,
+                hostname=eligible[0].hostname or "",
+                time_basis=eligible[0].time_basis,
                 evidence=tuple(evidence),
                 question=(
                     f'You stated "{intent.statement}" on {intent.declared_on}, targeting '

@@ -20,7 +20,7 @@ from .drift import detect_drift, load_intents
 @click.option(
     "--end",
     type=click.DateTime(formats=["%Y-%m-%d"]),
-    help="Last complete UTC day (default: yesterday)",
+    help="Last complete UTC day (default: yesterday; ends more than two days old abstain)",
 )
 @click.option(
     "--source", type=click.Choice(["window", "agent-session"]), default="window", show_default=True
