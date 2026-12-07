@@ -2055,21 +2055,24 @@ def _execute_plan(
         ack_future = None
         stop_file = None
         if plan.ack_intent and hooks.assigned_issue_ack is not None:
-            ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
-            stop_file = Path(ack_dir) / "stop"
-
-            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-            # Keep hooks.run_cmd as the side-effect seam (including test fakes).
-            ack_future = executor.submit(
-                _run_assigned_issue_ack,
-                item,
-                plan,
-                config,
-                hooks,
-                latency_context_json,
-                stop_file,
-                started_iso,
-            )
+            try:
+                ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
+                stop_file = Path(ack_dir) / "stop"
+                executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                # Keep hooks.run_cmd as the side-effect seam (including test fakes).
+                ack_future = executor.submit(
+                    _run_assigned_issue_ack,
+                    item,
+                    plan,
+                    config,
+                    hooks,
+                    latency_context_json,
+                    stop_file,
+                    started_iso,
+                )
+            except Exception as exc:
+                _log(f"WARN: assigned-issue ack setup failed: {exc}")
+                stop_file = None
         try:
             proc = hooks.run_cmd(
                 plan.runner_argv,

@@ -297,6 +297,7 @@ def test_termination_joins_waiter_then_cleans_up(tmp_path):
                     if stop.exists():
                         break
                     threading.Event().wait(0.01)
+                assert stop.exists(), "waiter timed out without a shutdown signal"
                 events.append("waiter_stopped")
             return subprocess.CompletedProcess(argv, 0, stdout="{}")
         if argv[0] == "/fake/run.sh":
@@ -408,3 +409,23 @@ def test_finalization_failure_still_cleans_ack(
     for flag in ("--session-id", "--backend", "--detail", "--since"):
         assert cleanup[cleanup.index(flag) + 1] == startup[startup.index(flag) + 1]
     assert fake.find("work-abandon"), "cleanup must not prevent claim release"
+
+
+def test_ack_setup_failure_does_not_prevent_runner(tmp_path, monkeypatch):
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    fake = FakeRunCmd()
+
+    def no_temp_space(*args, **kwargs):
+        raise OSError("temporary filesystem full")
+
+    monkeypatch.setattr("gptme_runloops.run_item.TemporaryDirectory", no_temp_space)
+    outcome = execute_plan(
+        plan,
+        item,
+        make_config(tmp_path),
+        make_hooks(run_cmd=fake, assigned_issue_ack=["ack-hook"]),
+    )
+    assert outcome.exit_code == 0
+    assert len(fake.find("/fake/run.sh")) == 1
+    assert not fake.find("ack-hook")
