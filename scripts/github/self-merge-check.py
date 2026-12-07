@@ -1517,20 +1517,19 @@ def _ai_review_disposition_shortfall(
                 "disposition": None,
             }
         )
-        if fp and fp in auto_resolved:
-            # Never counted as a disposition for the recall guard below: a
-            # retired thread is the reviewer's bookkeeping, not this head's
-            # P0/P1. Whether it still blocks was decided by `superseded` above.
+        if (
+            fp
+            and fp in auto_resolved
+            and not (
+                thread.get("isResolved") and _ai_review_thread_disposed_fp(thread, fp)
+            )
+        ):
+            # Retirement alone is bookkeeping, not a disposition. A later
+            # explicit stamped disposition can settle a republished hold.
             continue
-        # Counted only here — after the thread proved disposed — and only for a
-        # severity we could actually read. Two exclusions, both fail-closed:
-        #   * `auto_resolved` is the reviewer's own record that this finding
-        #     stopped reproducing and it retired the thread as bookkeeping, so
-        #     by construction it is not a finding on this head and must not
-        #     stand in for a real disposition;
-        #   * an unreadable severity could be anything, so crediting it against
-        #     a P0 the score reports would be guessing in the merge direction.
-        if severity in disposed and not (fp and fp in auto_resolved):
+        # Only explicit disposition can credit a retired thread (above).
+        # An unreadable severity cannot satisfy a severity-specific recall.
+        if severity in disposed:
             disposed[severity] += 1
             if fp:
                 # Keyed by (fp, severity), not fp alone. A fingerprint outlives

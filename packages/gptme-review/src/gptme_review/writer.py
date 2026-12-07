@@ -92,6 +92,7 @@ from gptme_review.core import (
     summary_disclaims_coverage,
     suppression_entry,
 )
+from gptme_review.demotions import demoted_thread_identities
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -924,6 +925,20 @@ def publish_review(
     # that decision separately from the fresh findings; omission must not
     # turn a round-capped thread back into a blocker on unchanged lines.
     final_state = dict(final_state)
+    advisories = final_state.get("advisories")
+    if isinstance(advisories, list) and any(
+        isinstance(entry, dict) and entry.get("non_blocking") is True
+        for entry in advisories
+    ):
+        aliases = demoted_thread_identities(
+            final_state,
+            _io.open_finding_threads(_io.fetch_review_threads(repo, number)),
+        )
+        prior_demotions = final_state.get("non_blocking_findings")
+        final_state["non_blocking_findings"] = [
+            *(prior_demotions if isinstance(prior_demotions, list) else []),
+            *aliases,
+        ]
     demotions = carried_non_blocking_findings(previous_state, final_state, full_sha)
     if demotions:
         final_state["non_blocking_findings"] = demotions

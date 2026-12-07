@@ -328,3 +328,28 @@ def test_writer_advisory_reopen_restores_hold_immediately(
     assert status["accepted"] is not reopened, status["detail"]
     if reopened:
         assert "P2 finding is not resolved" in status["detail"]
+
+
+@pytest.mark.parametrize("severity,score", [("P0", 1), ("P1", 3), ("P2", 4)])
+def test_republished_retired_hold_clears_after_explicit_disposition(
+    gh_comments: Any, severity: str, score: int
+) -> None:
+    fp = "abcdef123456"
+    thread = _retired_p1_thread(fp, isOutdated=False)
+    thread["comments"]["nodes"][0]["body"] = thread["comments"]["nodes"][0][
+        "body"
+    ].replace("**P1**", f"**{severity}**")
+    thread["comments"]["totalCount"] = 2
+    thread["comments"]["nodes"].append(
+        {
+            "author": {"login": "TimeToBuildBob"},
+            "body": f'Fixed. <!-- bob-ai-review-disposition {{"fp": "{fp}", "reason": "fixed"}} -->',
+        }
+    )
+    marker = _marker(
+        score=score,
+        auto_resolved=[fp],
+        findings=[{"fp": fp, "severity": severity}],
+    )
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True, status["detail"]
