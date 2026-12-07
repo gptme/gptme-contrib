@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # git-safe-commit: Serialize git commits to prevent concurrent staging conflicts
 #
 # Problem: When multiple sessions (autonomous, operator, meta-operator) run
@@ -22,6 +22,18 @@
 # stash; commit-msg and the other commit hooks still run.
 #
 # See: https://github.com/ErikBjare/bob/issues/465
+
+# Associative arrays and namerefs below need bash >= 4. macOS ships bash 3.2 as
+# /bin/bash, so re-exec under a newer bash (Homebrew) when one is installed.
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+    for _gsc_bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        if [ -x "$_gsc_bash" ] && [ -z "${GIT_SAFE_COMMIT_REEXEC:-}" ]; then
+            GIT_SAFE_COMMIT_REEXEC=1 exec "$_gsc_bash" "$0" "$@"
+        fi
+    done
+    echo "error: git-safe-commit needs bash >= 4 (found ${BASH_VERSION:-unknown}); on macOS: brew install bash" >&2
+    exit 1
+fi
 
 set -uo pipefail
 
