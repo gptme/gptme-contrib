@@ -13,7 +13,6 @@ import pytest
 from gptme_coordination import cli
 from gptme_coordination.remote import (
     EXIT_DENIED,
-    EXIT_ERROR,
     EXIT_GRANTED,
     EXIT_UNREACHABLE,
     exit_code,
@@ -611,7 +610,7 @@ def test_non_utf8_ssh_stderr_without_response_is_unreachable(
     assert "Willkommen" in out["error"]
 
 
-def test_remote_claim_client_exception_is_error_not_denied(
+def test_remote_claim_client_exception_is_unreachable_not_denied(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Any uncaught client exception used to exit 1, which reads as denied."""
@@ -622,6 +621,8 @@ def test_remote_claim_client_exception_is_error_not_denied(
 
     monkeypatch.setattr(remote, "request", boom)
     rc = cli.main(["remote-claim", "--home", "home1", "claim", KEY, "bob-laptop"])
-    assert rc == EXIT_ERROR != EXIT_DENIED
+    assert rc == EXIT_UNREACHABLE
     out = json.loads(capsys.readouterr().out)
-    assert not out["ok"] and "RuntimeError" in out["error"]
+    assert out["unreachable"] and not out["ok"]
+    assert "RuntimeError" in out["error"]
+    assert exit_code(out) == rc
