@@ -408,8 +408,9 @@ def test_short_tool_finishes_inside_hangup_drain_budget(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("originating_reply_active", [False, True])
+@pytest.mark.parametrize("next_voice_reply", [False, True])
 def test_tool_replies_wait_for_active_response(
-    monkeypatch, originating_reply_active
+    monkeypatch, originating_reply_active, next_voice_reply
 ) -> None:
     """Two tool completions must not request overlapping provider responses."""
 
@@ -452,6 +453,12 @@ def test_tool_replies_wait_for_active_response(
             assert sum(e["type"] == "response.create" for e in socket.sent) == 1
             await socket.feed({"type": "response.created"})
             await socket.feed({"type": "response.done", "response": {}})
+            if next_voice_reply:
+                # Both events are queued before the tool waiter can resume.
+                await socket.feed({"type": "response.created"})
+                await asyncio.sleep(0.01)
+                assert sum(e["type"] == "response.create" for e in socket.sent) == 1
+                await socket.feed({"type": "response.done", "response": {}})
             await _wait_for_count("response.create", 2)
             assert [
                 e["item"]["call_id"]

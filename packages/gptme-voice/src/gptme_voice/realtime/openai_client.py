@@ -1545,7 +1545,8 @@ class OpenAIRealtimeClient:
                     # originating response.done. Serialize reply requests and
                     # wait for the preceding reply to finish before each send.
                     async with self._tool_response_lock:
-                        await self._response_idle.wait()
+                        while not self._response_idle.is_set():
+                            await self._response_idle.wait()
                         await self._send_event("response.create", {})
 
         # Errors
