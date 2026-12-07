@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -113,6 +114,67 @@ def test_worktree_commits(repo, tmp_path):
     events = [e for e in w.poll(rediscover=True) if e.kind == "commit"]
     assert [(e.session, e.detail["sha"]) for e in events] == [("sess-wt", sha[:12])]
     assert w.watches(str(wt))  # same common dir
+
+
+def test_rediscovery_releases_removed_worktree_state(repo, tmp_path):
+    commit(repo, "base", "sess-base")
+    wt = tmp_path / "wt"
+    git("worktree", "add", "-q", "-b", "feat", str(wt), cwd=repo)
+    commit(wt, "in worktree", "sess-wt")
+    watcher = GitWatcher()
+    common = watcher.watch(str(wt))
+    assert common is not None
+    worktree_log = common / "worktrees" / "wt" / "logs" / "HEAD"
+    assert {event.session for event in watcher.poll()} == {"sess-base", "sess-wt"}
+    assert worktree_log in watcher._logs and worktree_log in watcher._reported
+
+    git("worktree", "remove", str(wt), cwd=repo)
+    assert watcher.poll(rediscover=True) == []
+    assert worktree_log not in watcher._logs
+    assert worktree_log not in watcher._reported
+    assert not watcher.watches(str(wt))
+
+    commit(repo, "still watching", "sess-main")
+    assert [event.session for event in watcher.poll()] == ["sess-main"]
+
+
+@pytest.mark.parametrize("remove_checkout", [True, False])
+def test_rediscovery_releases_removed_repository_state(repo, remove_checkout):
+    now = [1e10]
+    watcher = GitWatcher(slack=0, clock=lambda: now[0])
+    common = watcher.watch(str(repo))
+    assert common is not None
+    commit(repo, "old history", "sess-old")
+    assert watcher.poll() == []
+    assert all(common in cache for cache in (watcher._repos, watcher._log_lists, watcher._ref_dirs))
+    assert str(repo) in watcher._common
+    assert watcher._logs and watcher._reported
+
+    shutil.rmtree(repo if remove_checkout else common)
+    assert watcher.poll(rediscover=True) == []
+    assert all(
+        not cache
+        for cache in (
+            watcher._repos,
+            watcher._log_lists,
+            watcher._ref_dirs,
+            watcher._common,
+            watcher._logs,
+            watcher._reported,
+        )
+    )
+
+    repo.mkdir(exist_ok=True)
+    git("init", "-q", "-b", "main", cwd=repo)
+    git("remote", "add", "origin", "https://github.com/gptme/gptme-contrib.git", cwd=repo)
+    now[0] = 0  # Fresh registration must not inherit the old history floor.
+    assert watcher.watch(str(repo)) == common
+    sha = commit(repo, "replacement", "sess-new")
+    (event,) = watcher.poll()
+    assert event.detail["sha"] == sha[:12]
+    assert event.detail["repo"] == "gptme/gptme-contrib"
+    assert event.session == "sess-new"
+    assert watcher.poll() == []
 
 
 def test_non_repo_dirs_are_ignored(tmp_path):
