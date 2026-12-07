@@ -1139,11 +1139,15 @@ class OpenAIRealtimeClient:
         """
         if not self._responding or self._ws is None:
             return
-        try:
+
+        async def send_and_confirm() -> None:
             await self._send_event("response.cancel", {})
-            await asyncio.wait_for(
-                self._response_idle.wait(), _DRAIN_CANCEL_GRACE_SECONDS
-            )
+            await self._response_idle.wait()
+
+        try:
+            # Socket backpressure can stall the write too. Both the write and
+            # its acknowledgement must fit inside the same teardown grace.
+            await asyncio.wait_for(send_and_confirm(), _DRAIN_CANCEL_GRACE_SECONDS)
         except (asyncio.TimeoutError, websockets.ConnectionClosed):
             # No confirmation in time, or the provider already hung up.
             # Teardown must still finish.

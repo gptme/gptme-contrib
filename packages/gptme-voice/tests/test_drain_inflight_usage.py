@@ -165,3 +165,59 @@ def test_reconnect_after_unfinished_reply_starts_idle(
             await client.disconnect()
 
     asyncio.run(_exercise())
+
+
+def test_cancel_send_backpressure_does_not_outlive_grace(monkeypatch) -> None:
+    """The cancel write itself shares the deadline with its acknowledgement."""
+
+    async def _exercise() -> None:
+        class StalledCancelSocket(_QueuedWebSocket):
+            def __init__(self) -> None:
+                super().__init__()
+                self.cancel_started = asyncio.Event()
+                self.cancel_stopped = asyncio.Event()
+
+            async def send(self, message: str) -> None:
+                if json.loads(message)["type"] == "response.cancel":
+                    self.cancel_started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        self.cancel_stopped.set()
+                else:
+                    await super().send(message)
+
+        socket = StalledCancelSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        monkeypatch.setattr(oc, "_DRAIN_CANCEL_GRACE_SECONDS", 0.02)
+        client = OpenAIRealtimeClient(api_key="k")
+        await client.connect()
+        await client._handle_event(
+            {"type": "response.created", "response": {"id": "r1"}}
+        )
+        try:
+            # Outer watchdog makes the old unbounded implementation fail instead
+            # of hanging the suite. The inner grace must cancel the stalled send.
+            started = time.monotonic()
+            await asyncio.wait_for(
+                client.disconnect(
+                    drain_timeout_seconds=0.01, idle_timeout_seconds=0.005
+                ),
+                timeout=0.5,
+            )
+            # disconnect deliberately suppresses caller cancellation to clean up,
+            # so elapsed time also detects the outer watchdog doing the work.
+            assert time.monotonic() - started < 0.25
+            assert socket.cancel_started.is_set()
+            assert socket.cancel_stopped.is_set()
+            assert socket.closed
+            assert client._ws is None
+            assert client._receive_task.done()
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_exercise())
