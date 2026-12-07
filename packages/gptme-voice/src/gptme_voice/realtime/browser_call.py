@@ -529,8 +529,7 @@ async def _rejoin(server: VoiceServer, websocket, token: str) -> None:
     # Consume both aliases before yielding: fallback and current tokens must
     # not start competing handshakes for the same call.
     call = server.gateway_resumes.pop(token, None)
-    if call is not None:
-        call.reserve_rejoin()
+    previous_token = call.reserve_rejoin() if call is not None else None
     # Accept even to refuse: a browser cannot tell a refused handshake from a
     # network failure, and would keep retrying.
     try:
@@ -544,7 +543,7 @@ async def _rejoin(server: VoiceServer, websocket, token: str) -> None:
         # Lost again before it could take over; the browser never got the
         # next token, so the one it holds must still bring it back.
         if call is not None:
-            call.keep_token(token)
+            call.restore_rejoin(previous_token, token)
         return
     link = call.attach(websocket, rejoined_with=token)
     if link is None:  # the call ended while we were accepting

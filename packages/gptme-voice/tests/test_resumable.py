@@ -417,6 +417,41 @@ def test_current_and_fallback_cannot_start_concurrent_rejoins(tmp_path) -> None:
     asyncio.run(asyncio.wait_for(_main(), 10))
 
 
+@pytest.mark.parametrize("failure", ["accept", "ready"])
+def test_failed_fallback_handshake_preserves_the_attached_browsers_token(
+    tmp_path, failure: str
+) -> None:
+    class _Retry(_Socket):
+        def __init__(self, token: str) -> None:
+            super().__init__()
+            self.query_params = {"resume": token}
+
+        async def accept(self) -> None:
+            if failure == "accept":
+                raise WebSocketDisconnect(1006)
+
+        async def send_text(self, message: str) -> None:
+            raise WebSocketDisconnect(1006)
+
+    async def _main() -> None:
+        server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+        server.gateway_redeem_url = "http://fo/redeem"
+        call = resumable.ResumableSocket(_Socket(), server.gateway_resumes)
+        fallback = call.issue_token()
+        current = call.issue_token()
+        attached = _Socket()
+        call.attach(attached, rejoined_with=fallback)
+        await server.handle_browser_websocket(_Retry(fallback))
+        attached.incoming.put_nowait({"type": "websocket.receive", "text": "hi"})
+        assert (await call.receive())["text"] == "hi"
+        assert server.gateway_resumes.get(current) is call
+        assert fallback not in server.gateway_resumes
+        call.end()
+        assert server.gateway_resumes == {}
+
+    asyncio.run(asyncio.wait_for(_main(), 10))
+
+
 def test_a_rejoin_lost_before_ready_does_not_strand_the_call(tmp_path) -> None:
     """gptme/gptme-contrib#2870: the rejoin's `ready` (with the next token)
     cannot be sent; the browser holds only the token it just used."""

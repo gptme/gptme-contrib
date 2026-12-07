@@ -96,13 +96,32 @@ class ResumableSocket:
         self._registry[self._token] = self
         return self._token
 
-    def reserve_rejoin(self) -> None:
+    def reserve_rejoin(self) -> str | None:
         """Consume every token before a rejoin yields to its handshake.
 
         The current and fallback tokens name the same call: neither may start
         another handshake while the first rotates its token and attaches.
         """
+        current = self._token
         self._drop_token()
+        return current
+
+    def restore_rejoin(self, current: str | None, redeemed: str) -> None:
+        """Roll back a failed handshake without stranding the attached browser."""
+        self._drop_token()
+        if self.ended:
+            return
+        self._token = current
+        if current is not None:
+            self._registry[current] = self
+        # An attached browser may have confirmed its token while the retry
+        # was accepting/sending. Do not revive its retired fallback then.
+        if (
+            self._link is None
+            or self._link.unconfirmed_token == redeemed
+            or redeemed == current
+        ):
+            self.keep_token(redeemed)
 
     def keep_token(self, token: str) -> None:
         """Honour an already redeemed *token* once more.
