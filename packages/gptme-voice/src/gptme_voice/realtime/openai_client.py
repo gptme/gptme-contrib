@@ -485,6 +485,7 @@ class OpenAIRealtimeClient:
         self._ws: websockets.ClientConnection | None = None
         self._receive_task: asyncio.Task | None = None
         self._tool_tasks: set[asyncio.Task] = set()
+        self._tool_response_lock = asyncio.Lock()
         self._responding = False  # True while AI is generating a response
         # Set between response.done and the next response.created.
         self._response_idle = asyncio.Event()
@@ -801,6 +802,7 @@ class OpenAIRealtimeClient:
         # Its reply state must not keep the new session busy or extend its drain.
         self._responding = False
         self._response_requested = False
+        self._tool_response_lock = asyncio.Lock()
         self._response_idle = asyncio.Event()
         self._response_idle.set()
         self._response_started = asyncio.Event()
@@ -1115,15 +1117,16 @@ class OpenAIRealtimeClient:
 
         receive_task = self._receive_task
         event_notice = self._event_notice
-        if receive_task is None or receive_task.done() or event_notice is None:
+        if receive_task is None or event_notice is None:
             return
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
-        while not receive_task.done():
+        while not receive_task.done() or self._tool_tasks:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                await self._cancel_unfinished_reply_for_usage()
+                if not receive_task.done():
+                    await self._cancel_unfinished_reply_for_usage()
                 return
 
             event_notice.clear()
@@ -1136,7 +1139,9 @@ class OpenAIRealtimeClient:
                 # Wait for billable response.done and any running tools. A
                 # response can finish before its tool's side effects do; both
                 # share the same hard deadline.
-                if not self._response_idle.is_set() or self._tool_tasks:
+                if self._tool_tasks or (
+                    not receive_task.done() and not self._response_idle.is_set()
+                ):
                     continue
                 return
 
@@ -1536,9 +1541,12 @@ class OpenAIRealtimeClient:
                     },
                 )
                 if self._should_auto_respond_after_function_output(name, result):
-                    # Trigger a new response after function output when the
-                    # tool returned an answer the caller should hear now.
-                    await self._send_event("response.create", {})
+                    # Tools can finish concurrently, including before the
+                    # originating response.done. Serialize reply requests and
+                    # wait for the preceding reply to finish before each send.
+                    async with self._tool_response_lock:
+                        await self._response_idle.wait()
+                        await self._send_event("response.create", {})
 
         # Errors
         elif event_type == "error":

@@ -405,3 +405,104 @@ def test_short_tool_finishes_inside_hangup_drain_budget(monkeypatch) -> None:
             await client.disconnect()
 
     asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize("originating_reply_active", [False, True])
+def test_tool_replies_wait_for_active_response(
+    monkeypatch, originating_reply_active
+) -> None:
+    """Two tool completions must not request overlapping provider responses."""
+
+    async def _exercise() -> None:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = lambda _name, _args: {"ok": True}
+        await client.connect()
+        socket.sent.clear()
+
+        async def _wait_for_count(kind: str, count: int) -> None:
+            async def _poll() -> None:
+                while sum(e["type"] == kind for e in socket.sent) < count:
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(_poll(), timeout=0.5)
+
+        try:
+            if originating_reply_active:
+                await client._handle_event({"type": "response.created"})
+            for call_id in ("c1", "c2"):
+                await socket.feed(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": call_id,
+                        "name": "lookup",
+                        "arguments": "{}",
+                    }
+                )
+            await _wait_for_count("conversation.item.create", 2)
+            if originating_reply_active:
+                assert not any(e["type"] == "response.create" for e in socket.sent)
+                await socket.feed({"type": "response.done", "response": {}})
+                await _wait_for_count("response.create", 1)
+            assert sum(e["type"] == "response.create" for e in socket.sent) == 1
+            await socket.feed({"type": "response.created"})
+            await socket.feed({"type": "response.done", "response": {}})
+            await _wait_for_count("response.create", 2)
+            assert [
+                e["item"]["call_id"]
+                for e in socket.sent
+                if e["type"] == "conversation.item.create"
+            ] == ["c1", "c2"]
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_short_tool_drains_after_provider_socket_closes(monkeypatch) -> None:
+    """Socket EOF must not cancel side effects that fit in the drain budget."""
+
+    async def _exercise() -> None:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        started = asyncio.Event()
+        completed = asyncio.Event()
+
+        async def _tool(_name: str, _args: dict) -> dict:
+            started.set()
+            await asyncio.sleep(0.1)
+            completed.set()
+            return {"status": "dispatched"}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _tool
+        await client.connect()
+        try:
+            await socket.feed(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "c1",
+                    "name": "subagent",
+                    "arguments": "{}",
+                }
+            )
+            await asyncio.wait_for(started.wait(), timeout=0.5)
+            await socket.close()
+            await client._receive_task
+            await client.disconnect(
+                drain_timeout_seconds=0.5, idle_timeout_seconds=0.01
+            )
+            assert completed.is_set()
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_exercise())
