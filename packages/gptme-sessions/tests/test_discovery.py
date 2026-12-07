@@ -1542,36 +1542,36 @@ class TestExtractProject:
         jsonl.write_text(json.dumps(event) + "\n")
         assert extract_project("codex", jsonl) == "/home/bob/bob"
 
-    def test_codex_large_first_line_uses_bounded_read(
+    def test_codex_realistic_session_meta_extracts_cwd(self, tmp_path: Path) -> None:
+        """codex: session_meta embeds base instructions (~30 KiB in practice)."""
+        jsonl = tmp_path / "session.jsonl"
+        event = {
+            "type": "session_meta",
+            "payload": {"cwd": "/home/bob/bob", "base_instructions": "x" * 30_000},
+        }
+        jsonl.write_text(json.dumps(event) + "\n" + json.dumps({"type": "x"}) + "\n")
+        assert extract_project("codex", jsonl) == "/home/bob/bob"
+
+    @pytest.mark.parametrize("invalid_bytes", [b"\xe2\x82", b"\xff"])
+    def test_codex_invalid_utf8_header_returns_none(
+        self, tmp_path: Path, invalid_bytes: bytes
+    ) -> None:
+        """codex: partial or invalid UTF-8 beyond 8 KiB must not abort discovery."""
+        jsonl = tmp_path / "session.jsonl"
+        prefix = b'{"type":"session_meta","payload":{"base_instructions":"' + b"x" * 30_000
+        jsonl.write_bytes(prefix + invalid_bytes)
+        assert extract_project("codex", jsonl) is None
+
+    def test_codex_first_line_over_limit_returns_none(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """codex: uses a bounded read instead of readline() for huge first lines."""
+        """codex: a first line past the bound is not parsed (no unbounded read)."""
+        import gptme_sessions.discovery as discovery
+
+        monkeypatch.setattr(discovery, "_CODEX_FIRST_LINE_LIMIT", 1024)
         jsonl = tmp_path / "session.jsonl"
-        oversized_event = json.dumps(
-            {"type": "session_meta", "payload": {"cwd": "/home/bob/bob", "blob": "x" * 9000}}
-        )
-
-        class FakeFile:
-            def __enter__(self) -> FakeFile:
-                return self
-
-            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
-                return False
-
-            def read(self, size: int = -1) -> str:
-                assert size == 8192
-                return oversized_event[:size]
-
-            def readline(self) -> str:
-                raise AssertionError("_first_event_cwd should not call readline()")
-
-        def fake_open(path: Path, encoding: str = "utf-8") -> FakeFile:
-            assert path == jsonl
-            assert encoding == "utf-8"
-            return FakeFile()
-
-        monkeypatch.setattr(Path, "open", fake_open)
-
+        event = {"type": "session_meta", "payload": {"cwd": "/x", "blob": "x" * 2048}}
+        jsonl.write_text(json.dumps(event) + "\n")
         assert _first_event_cwd(jsonl) is None
 
     def test_codex_non_dict_first_event_returns_none(self, tmp_path: Path) -> None:

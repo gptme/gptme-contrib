@@ -1056,20 +1056,24 @@ def extract_project(harness: str, path: Path) -> str | None:
     return None
 
 
+# Codex's first event (``session_meta``) embeds the full base instructions,
+# so it is routinely tens of KiB. The bound only guards against pathological
+# single-line files; a too-small bound silently drops every session's cwd.
+_CODEX_FIRST_LINE_LIMIT = 1 << 20
+
+
 def _first_event_cwd(jsonl_path: Path) -> str | None:
     """Extract ``payload.cwd`` from the first event in a Codex JSONL file."""
     try:
         with jsonl_path.open(encoding="utf-8") as f:
-            # Read at most 8 KiB to avoid hanging on huge single-line files.
-            chunk = f.read(8192)
-        first_line = chunk.split("\n", 1)[0].strip()
+            first_line = f.readline(_CODEX_FIRST_LINE_LIMIT).strip()
         if not first_line:
             return None
         event = json.loads(first_line)
         payload: dict[str, object] = event.get("payload", {})
         cwd: object = payload.get("cwd")
         return str(cwd) if isinstance(cwd, str) else None
-    except (OSError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
         return None
 
 
