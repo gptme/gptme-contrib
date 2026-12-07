@@ -76,6 +76,27 @@ def test_category_source_comes_from_the_query_fetch(client, monkeypatch):
     assert [c.category for c in activity.categories] == [["Work"]]
 
 
+def test_semicolon_named_rule_is_skipped_with_a_coverage_warning(client, monkeypatch):
+    """A rule named with ';' cannot be queried; it is skipped visibly, not silently."""
+    rules = [
+        [["Work;Home"], {"type": "regex", "regex": "Mail"}],
+        [["Work;Home", "Email"], {"type": "regex", "regex": "Thunderbird"}],
+        [["Coding"], {"type": "regex", "regex": "a;b"}],
+    ]
+    monkeypatch.setattr(
+        aw_data, "_fetch_category_rules_with_source", lambda: (rules, "saved classes (3 rule(s))")
+    )
+    client.add("aw-watcher-window_A", "currentwindow", "A", 3600, {"app": "a;b"})
+
+    activity = aw_data.fetch_aw_activity(DAY, DAY)
+
+    assert [(c.name, c.duration) for c in activity.categories] == [("Coding", 3600)]
+    [warning] = [w for w in activity.warnings if "skipped" in w]
+    assert "2 category rule(s) skipped" in warning
+    assert "'Work;Home'" in warning and "'Work;Home > Email'" in warning
+    assert f"- **Coverage**: {warning}" in aw_data.format_aw_activity_for_prompt(activity)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_auto_host_does_not_borrow_other_host_watchers(client, reverse):
     sources = [

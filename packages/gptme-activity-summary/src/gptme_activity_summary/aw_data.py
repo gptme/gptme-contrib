@@ -416,14 +416,44 @@ def _canonical_events_query(
     return [query]
 
 
-def _close_trailing_backslash(rule: Any) -> Any:
-    """Append an empty group to a rule regex that ends in an escaped backslash."""
+def _escape_semicolons(regex: str) -> str:
+    """Rewrite every ``;`` in ``regex`` as ``\\x3b``, which matches the same character.
+
+    An escaped ``\\;`` is rewritten as a unit, so the backslash is not left
+    escaping the ``\\`` of the replacement. ``\\x3b`` means ``;`` in Python ``re``
+    and in the Rust ``regex`` crate, inside and outside character classes.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(regex):
+        ch = regex[i]
+        if ch == "\\" and i + 1 < len(regex):
+            nxt = regex[i + 1]
+            out.append("\\x3b" if nxt == ";" else ch + nxt)
+            i += 2
+            continue
+        out.append("\\x3b" if ch == ";" else ch)
+        i += 1
+    return "".join(out)
+
+
+def _aql_safe_rule(rule: Any) -> Any:
+    """Rewrite a rule regex so it survives aw-server's AQL parser unchanged in meaning.
+
+    A ``;`` becomes ``\\x3b`` (see ``_escape_semicolons``), and a regex that ends
+    in an escaped backslash gets an empty group appended (``(?:)``).
+    """
     if not (isinstance(rule, list) and len(rule) >= 2 and isinstance(rule[1], dict)):
         return rule
     regex = rule[1].get("regex")
-    if isinstance(regex, str) and regex.endswith("\\"):
-        return [rule[0], {**rule[1], "regex": regex + "(?:)"}, *rule[2:]]
-    return rule
+    if not isinstance(regex, str):
+        return rule
+    regex = _escape_semicolons(regex)
+    if regex.endswith("\\"):
+        regex += "(?:)"
+    if regex == rule[1]["regex"]:
+        return rule
+    return [rule[0], {**rule[1], "regex": regex}, *rule[2:]]
 
 
 def _aql_category_rules(rules: list[list[Any]]) -> str:
@@ -440,9 +470,47 @@ def _aql_category_rules(rules: list[list[Any]]) -> str:
     quote, so a regex ending in an escaped backslash (``C:\\\\``) would leave the
     string unclosed and the whole query would fail. Such a regex gets an empty
     group appended (``(?:)``), which matches the same text in every engine.
+
+    aw-server also splits the query into statements on every ``;``, quoted or
+    not, so a single ``;`` would cut ``categorize()`` in half and every category
+    would be lost. A ``;`` in a regex is rewritten as ``\\x3b``. A category name
+    cannot be rewritten without changing it, so a rule whose name contains ``;``
+    is skipped with a warning; its events come back ``Uncategorized``.
     """
-    rules = [_close_trailing_backslash(rule) for rule in rules]
-    return re.sub(r"\\\\", r"\\", json.dumps(rules, ensure_ascii=False))
+    safe_rules = []
+    for rule in rules:
+        rule = _aql_safe_rule(rule)
+        if _aql_unsendable(rule):
+            logger.warning(
+                "Skipping category rule %r: a ';' outside its regex cannot be sent in an AW query",
+                _rule_name(rule),
+            )
+            continue
+        safe_rules.append(rule)
+    return re.sub(r"\\\\", r"\\", json.dumps(safe_rules, ensure_ascii=False))
+
+
+def _aql_unsendable(rule: Any) -> bool:
+    """Whether ``rule`` still contains a ``;`` after ``_aql_safe_rule`` (e.g. in its name)."""
+    return ";" in json.dumps(_aql_safe_rule(rule), ensure_ascii=False)
+
+
+def _rule_name(rule: Any) -> str:
+    """Display name of a ``categorize()`` rule (``A > B``), for warnings."""
+    name = rule[0] if isinstance(rule, list) and rule else rule
+    return " > ".join(map(str, name)) if isinstance(name, list) else str(name)
+
+
+def _skipped_rules_warning(rules: list[list[Any]]) -> str | None:
+    """Coverage warning naming the rules ``_aql_category_rules`` will skip, if any."""
+    skipped = [_rule_name(rule) for rule in rules if _aql_unsendable(rule)]
+    if not skipped:
+        return None
+    return (
+        f"{len(skipped)} category rule(s) skipped because their name contains ';', "
+        f"which an ActivityWatch query cannot carry; their time counts as Uncategorized: "
+        + ", ".join(repr(name) for name in skipped)
+    )
 
 
 def _fetch_category_usage(
@@ -477,6 +545,7 @@ def _fetch_category_usage(
 
     results = _run_aw_query(client, query, timeperiod)
     if results is None:
+        logger.warning("AW category query failed; the summary has no category breakdown")
         return []
 
     categories: list[CategoryUsage] = []
@@ -583,6 +652,9 @@ def fetch_aw_activity(start: date, end: date, hostname: str | None = None) -> AW
     # category is suppressed by the meaningful_categories filter in
     # format_aw_activity_for_prompt)
     rules, activity.category_source = _fetch_category_rules_with_source()
+    skipped_warning = _skipped_rules_warning(rules)
+    if skipped_warning:
+        activity.warnings.append(skipped_warning)
     activity.categories = _fetch_category_usage(
         client, window_bucket, afk_bucket, timeperiod, rules=rules
     )

@@ -651,3 +651,86 @@ def test_regex_ending_in_escaped_backslash_runs_in_aw_query():
         _Client(), "aw-watcher-window_h", "aw-watcher-afk_h", timeperiod, rules=rules
     )
     assert {c.name: round(c.duration) for c in usage} == {"Win": 600}
+
+
+@pytest.mark.parametrize(
+    ("regex", "expected"),
+    [
+        ("a;b", "a\\x3bb"),
+        ("[^;]+", "[^\\x3b]+"),
+        ("a\\;b", "a\\x3bb"),  # escaped ';' is rewritten as a unit
+        ("a\\\\;b", "a\\\\\\x3bb"),  # escaped backslash, then a bare ';'
+        ("no-semicolon\\.", "no-semicolon\\."),
+    ],
+)
+def test_escape_semicolons_matches_the_same_text(regex, expected):
+    """``;`` becomes ``\\x3b`` and the rewritten regex matches what the original did."""
+    import re
+
+    from gptme_activity_summary import aw_data
+
+    rewritten = aw_data._escape_semicolons(regex)
+    assert rewritten == expected
+    assert ";" not in rewritten
+    for text in ["a;b", "x;y;z", "a\\;b", "plain", "no-semicolon."]:
+        assert bool(re.search(rewritten, text)) == bool(re.search(regex, text)), text
+
+
+def test_aql_rules_contain_no_semicolon():
+    """aw-server splits the query on every ``;``, so the literal must contain none."""
+    from gptme_activity_summary import aw_data
+
+    rules = [
+        [["Docs"], {"type": "regex", "regex": "a;b"}],
+        [["Bad;Name"], {"type": "regex", "regex": "x"}],
+        [["Code"], {"type": "regex", "regex": "nvim"}],
+    ]
+    literal = aw_data._aql_category_rules(rules)
+    assert ";" not in literal
+    assert '"regex": "a\\x3bb"' in literal
+    assert "Bad" not in literal  # a ';' in a name cannot be rewritten, so the rule is skipped
+    assert '"Code"' in literal
+    assert rules[0][1]["regex"] == "a;b"  # caller's rules are not mutated
+
+
+@pytest.mark.parametrize(
+    ("rules", "expected"),
+    [
+        ([[["Docs"], {"type": "regex", "regex": "a;b"}]], {"Docs": 600}),
+        (
+            [
+                [["Bad;Name"], {"type": "regex", "regex": "x"}],
+                [["Docs"], {"type": "regex", "regex": "a;b"}],
+            ],
+            {"Docs": 600},
+        ),
+    ],
+)
+def test_regex_containing_semicolon_runs_in_aw_query(rules, expected):
+    """End-to-end through aw-core's query engine (skipped without aw-server)."""
+    pytest.importorskip("aw_query")
+    from gptme_activity_summary import aw_data
+    from aw_core.models import Event
+    from aw_datastore import Datastore
+    from aw_datastore.storages import MemoryStorage
+    from aw_query.query2 import query as aw_query
+
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    ds = Datastore(MemoryStorage, testing=True)
+    window = ds.create_bucket("aw-watcher-window_h", "currentwindow", "c", "h")
+    afk = ds.create_bucket("aw-watcher-afk_h", "afkstatus", "c", "h")
+    window.insert(Event(timestamp=t0, duration=600, data={"app": "x", "title": "a;b"}))
+    afk.insert(Event(timestamp=t0, duration=3600, data={"status": "not-afk"}))
+
+    class _Client:
+        def query(self, q, timeperiods):
+            start, end = timeperiods[0]
+            result = aw_query("t", q, start, end, ds)
+            events = [e.to_json_dict() if hasattr(e, "to_json_dict") else e for e in result]
+            return [json.loads(json.dumps(events, default=str))]
+
+    timeperiod = aw_data._build_timeperiod(t0.date(), t0.date())
+    usage = aw_data._fetch_category_usage(
+        _Client(), "aw-watcher-window_h", "aw-watcher-afk_h", timeperiod, rules=rules
+    )
+    assert {c.name: round(c.duration) for c in usage} == expected
