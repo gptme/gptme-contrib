@@ -63,6 +63,11 @@ def _could_mention_gh(command: str) -> bool:
     # conservatively refuse these forms regardless of a literal gh marker.
     if "$'" in command or '$"' in command:
         return True
+    # Unsupported substitutions can also construct the executable itself.
+    # A text-carrying flag is sufficient relevance evidence in that case;
+    # refuse rather than interpret nested programs to recover their output.
+    if re.search(r"--(?:body|comment|title|notes)\b|(?:^|\s)-[btnfF]", command):
+        return True
     normalized = command.replace("\\\n", "").translate(str.maketrans("", "", "'\"\\"))
     return GH_MARKER.search(normalized) is not None
 
@@ -160,8 +165,17 @@ def _gh_reason(words: tuple[Word, ...]) -> str | None:
         # These options consume data, which must not be reinterpreted as a
         # text flag (for example --template '--body'). Active expansion has
         # already been rejected across every word above.
-        if arg in {"--template", "--json", "--jq", "-q", "--repo", "-R"}:
+        if arg in {"--template", "--json", "--jq", "-q", "--repo", "-R", "--body-file"}:
             i += 2
+            continue
+        # Short flags and --comment have subcommand-specific meanings.
+        # All dynamic words are already refused, so only check value arity
+        # where this spelling is actually a text argument.
+        if arg == "--comment" and subcommand == "pr" and "review" in args[:i]:
+            i += 1
+            continue
+        if arg == "-n" and subcommand != "release":
+            i += 1
             continue
         matched, inline = _match_flag(arg, _TEXT_LONG, _TEXT_SHORT)
         if matched:

@@ -332,7 +332,10 @@ Denied for a gh command:
   refusal requires a standalone `gh` marker. On tokenizer refusal, ANSI-C or
   locale quote markers are denied even without `gh`: their contents can encode
   the executable itself. This conservative false positive avoids maintaining a
-  second partial shell decoder.
+  second partial shell decoder. After tokenizer refusal, a text-carrying flag
+  is also sufficient evidence to deny, even without a literal gh marker;
+  substitutions can construct the executable itself. Unrelated unsupported
+  commands using those same flags can therefore false-positive.
 - **Wrappers and assignments** in front of gh: `env`, `command`, `timeout`,
   `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `coproc`, `{`).
 - **Missing value**: `--body`/`-b`/`--title`/`-t`/`--notes`/`-n` with nothing
