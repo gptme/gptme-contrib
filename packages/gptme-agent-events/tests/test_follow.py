@@ -236,6 +236,68 @@ def test_quick_scan_skips_cold_dirs_but_finds_new_ones(tmp_path):
     assert [e.session for e in f.poll() if e.kind == "tool"] == ["sess-1"]
 
 
+def listed_dirs(f: Follower) -> set[Path]:
+    return {directory for directory, _ in f._listed_mtime}
+
+
+def test_quick_scan_finds_new_session_subagent(tmp_path):
+    """#2847: the project dir is listed as a leaf for transcripts and as a
+    parent for session dirs; the leaf listing must not hide a new session dir
+    from the subagent pattern until the next full sweep."""
+    clock = Clock()
+    clock.t = NOW
+    proj = tmp_path / "projects" / "-home-bob"
+    proj.mkdir(parents=True)
+    touch(proj, clock)  # explicit dir mtimes: real ones can share a coarse timer tick
+    f = Follower(
+        [claude_code_source(tmp_path / "projects")],
+        rescan_interval=5,
+        full_scan_interval=300,
+        clock=clock,
+    )
+    assert f.poll() == []
+
+    clock.t = NOW + 10
+    (proj / "parent.jsonl").write_text(cc_line("m1", ts=_iso(clock.t)))
+    sub = proj / "parent" / "subagents"
+    sub.mkdir(parents=True)
+    agent = sub / "agent-a.jsonl"
+    agent.write_text(cc_line("s1", ts=_iso(clock.t)))
+    touch(proj, clock)
+    events = f.poll()  # quick scan
+    assert [(e.kind, e.subagent) for e in events] == [
+        ("session_start", False),
+        ("tool", False),
+        ("tool", True),
+    ]
+
+    clock.t = NOW + 20
+    with agent.open("a") as fh:
+        fh.write(cc_line("s2", ts=_iso(clock.t)))
+    assert [(e.kind, e.subagent) for e in f.poll()] == [("tool", True)]
+
+
+def test_quick_scan_finds_new_nested_gptme_log_home(tmp_path):
+    """#2847, gptme flavour: ``*/conversation.jsonl`` lists a log dir as a leaf,
+    ``*/*/conversation.jsonl`` needs the nested conversation dirs inside it."""
+    clock = Clock()
+    clock.t = NOW
+    root = tmp_path / "logs"
+    home = root / "agent-home"
+    home.mkdir(parents=True)
+    touch(home, clock)  # explicit dir mtimes: real ones can share a coarse timer tick
+    f = Follower([gptme_source(root)], rescan_interval=5, full_scan_interval=300, clock=clock)
+    assert f.poll() == []
+
+    clock.t = NOW + 10
+    convo = home / "2026-11-12-convo"
+    convo.mkdir()
+    msg = {"role": "assistant", "content": "hi", "timestamp": _iso(clock.t)}
+    (convo / "conversation.jsonl").write_text(json.dumps(msg) + "\n")
+    touch(home, clock)
+    assert [e.kind for e in f.poll()] == ["session_start", "turn_end"]
+
+
 def test_directory_state_is_bounded(tmp_path):
     """Only matching subdirectory names are kept, and deleted directories are forgotten."""
     clock = Clock()
@@ -253,13 +315,13 @@ def test_directory_state_is_bounded(tmp_path):
     assert f._children[root] == {"proj", "gone"}
     assert f._children[proj] == {"sess"}
     assert all(len(names) <= 2 for names in f._children.values())
-    assert gone in f._listed_mtime
+    assert gone in listed_dirs(f)
     shutil.rmtree(gone)
     clock.t += 61  # next poll runs a full scan
     f.poll()
     assert f._children[root] == {"proj"}
-    assert gone not in f._listed_mtime and gone not in f._children and gone not in f._warm
-    assert proj in f._listed_mtime
+    assert gone not in listed_dirs(f) and gone not in f._children and gone not in f._warm
+    assert proj in listed_dirs(f)
 
 
 def test_full_scan_keeps_first_events_in_a_cold_project(tmp_path):

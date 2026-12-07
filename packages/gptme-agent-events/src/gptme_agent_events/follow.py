@@ -165,7 +165,11 @@ class Follower:
         # matching subdirectory names at the last listing, for non-leaf directories
         self._children: dict[Path, set[str]] = {}
         self._warm: set[Path] = set()  # directories quick scans descend into
-        self._listed_mtime: dict[Path, float] = {}  # directory mtime at last listing
+        # directory mtime at its last listing, per remaining pattern: a listing
+        # for one pattern says nothing about the subdirectories or files another
+        # pattern wants from the same directory (claude-code lists a project dir
+        # as a leaf for transcripts and as a parent of session dirs for subagents)
+        self._listed_mtime: dict[tuple[Path, tuple[str, ...]], float] = {}
         self._full_listed: set[Path] | None = None  # directories listed by the running full scan
         self._last_scan: float | None = None
         self._last_full: float | None = None
@@ -176,14 +180,16 @@ class Follower:
         """Yield files under ``directory`` matching ``parts``, pruning cold dirs on quick scans.
 
         Quick scans don't re-list a directory whose mtime is unchanged since its
-        last listing: no entries were added, so there is nothing new to find
-        there (appends to known files are seen by polling or the full sweep).
+        last listing for the same ``parts``: no entries were added, so there is
+        nothing new to find there (appends to known files are seen by polling or
+        the full sweep).
         """
         try:
             mtime = directory.stat().st_mtime  # before listing: a racing add re-lists next time
         except OSError:
             return
-        if not full and self.rescan_interval > 0 and self._listed_mtime.get(directory) == mtime:
+        key = (directory, parts)
+        if not full and self.rescan_interval > 0 and self._listed_mtime.get(key) == mtime:
             if len(parts) > 1:
                 # Iterate the (small) warm set, not the (possibly huge) listing.
                 for sub in [w for w in self._warm if w.parent == directory]:
@@ -194,7 +200,7 @@ class Follower:
             entries = list(os.scandir(directory))
         except OSError:
             return
-        self._listed_mtime[directory] = mtime
+        self._listed_mtime[key] = mtime
         if self._full_listed is not None:
             self._full_listed.add(directory)
         if len(parts) == 1:
@@ -246,7 +252,7 @@ class Follower:
         if listed is not None:
             # A full scan lists every directory it can reach; forget the rest
             # (deleted worktree and project dirs) instead of keeping them forever.
-            self._listed_mtime = {d: m for d, m in self._listed_mtime.items() if d in listed}
+            self._listed_mtime = {k: m for k, m in self._listed_mtime.items() if k[0] in listed}
             self._children = {d: c for d, c in self._children.items() if d in listed}
             self._warm &= listed
             for gone in [p for p in self._cold if p not in seen]:
