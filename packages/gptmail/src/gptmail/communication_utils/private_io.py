@@ -13,6 +13,33 @@ import uuid
 from pathlib import Path
 
 PRIVATE_FILE_MODE = 0o600
+PRIVATE_DIR_MODE = 0o700
+
+
+def ensure_private_dir(path: str | Path, *, tighten_existing: bool = True) -> None:
+    """Create ``path`` and any missing parents as owner-only (0700) directories.
+
+    Message filenames carry sender and subject, so a traversable directory
+    leaks them. An existing leaf directory owned by this user is tightened too,
+    unless ``tighten_existing`` is False (for example a peer's shared inbox).
+    """
+    path = Path(path)
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=PRIVATE_DIR_MODE)
+        except FileExistsError:
+            pass
+    if not path.is_dir():
+        raise NotADirectoryError(str(path))
+    if (missing or tighten_existing) and path.stat().st_uid == os.geteuid():
+        os.chmod(path, PRIVATE_DIR_MODE)
 
 
 def open_private(path: str | Path, flags: int = os.O_WRONLY | os.O_CREAT | os.O_TRUNC) -> int:

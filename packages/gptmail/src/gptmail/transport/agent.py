@@ -35,7 +35,7 @@ from pathlib import Path
 
 import yaml
 
-from gptmail.communication_utils.private_io import write_private_text
+from gptmail.communication_utils.private_io import ensure_private_dir, write_private_text
 from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
@@ -260,8 +260,8 @@ class AgentTransport:
         return self._dir / "outbox"
 
     def _ensure_dirs(self) -> None:
-        self.inbox.mkdir(parents=True, exist_ok=True)
-        self.outbox.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.inbox)
+        ensure_private_dir(self.outbox)
 
     @staticmethod
     def _make_filename(sender: str, subject: str) -> str:
@@ -550,7 +550,7 @@ class AgentTransport:
         dest = Path(recipient_inbox)
 
         def _deliver(local_path: Path, _recipient: str) -> bool:
-            dest.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(dest, tighten_existing=False)
             fd, name = tempfile.mkstemp(prefix=".delivery-", dir=dest)
             os.close(fd)
             try:

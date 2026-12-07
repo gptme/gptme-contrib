@@ -60,6 +60,7 @@ from pathlib import Path
 
 import yaml
 
+from gptmail.communication_utils.private_io import ensure_private_dir
 from gptmail.transport.agent import _FM_DELIM, meta_of, split_frontmatter
 
 #: A single message, not a bulk import. Guards the receiver against a stream.
@@ -274,7 +275,7 @@ def publish_message(
                 and prior_sender.lower() == meta["from"].lower()
             ):
                 return existing
-    inbox.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(inbox)
     fence = meta.get("reply_fence")
     if fence is None:
         return _stage_and_link(raw, inbox, meta)
