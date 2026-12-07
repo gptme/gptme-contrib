@@ -343,7 +343,10 @@ Credential guard environment (the `BOB_*` names are accepted as legacy aliases):
   environment values can contain secret continuation lines without `=`.
 - `AGENT_SECRET_PATH_GLOBS`: colon-separated absolute globs for secret files
   the built-in names miss, e.g. `~/.config/secrets/*.env`. Matching paths are
-  treated like `.env` for direct reads, glob arguments and recursive greps.
+  treated like `.env` for direct reads, glob arguments and recursive greps,
+  including local `sh -c` / `bash -c` scripts (up to four nested shells).
+  Remote `ssh` / `pct exec` scripts keep literal-name checks only: local files
+  and configured globs do not describe the remote filesystem.
   `*` conservatively matches path separators too. Deep recursive coverage
   requires a fresh index built with these globs; the tool hook never performs
   an unbounded recursive walk. Set it in the environment the hook (and the

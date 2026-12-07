@@ -987,3 +987,65 @@ def test_explicit_override_prefix_forms(command: str) -> None:
 )
 def test_compound_readers_and_background_commands_are_checked(command: str) -> None:
     assert _reason(command) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -F 'OPENROUTER' .env",
+        'grep -F "OPENROUTER" .env',
+        "rg -F 'OPENROUTER' .env",
+        "grep -i -F 'OPENROUTER' .env",
+        "grep -m '1' OPENROUTER .env",
+        "grep -rF 'OPENROUTER' .",
+        "ssh host \"grep -F 'KEY' .env\"",
+    ],
+)
+def test_quoted_grep_options_are_not_prose(command: str, cred_tree: Path) -> None:
+    assert _reason_in(command, cred_tree) is not None
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash", "/bin/bash"])
+@pytest.mark.parametrize(
+    "script",
+    [
+        "cat {secrets}/openai.env",
+        "grep SYNTHETIC_KEY {secrets}/openai.env",
+        "cat openai.env",
+        "cat {secrets}/*.env",
+        "grep -rn SYNTHETIC_KEY .",
+        "cd {secrets} && cat openai.env",
+        "sh -c 'cat openai.env'",
+    ],
+)
+def test_local_shell_checks_configured_secret_paths(
+    secret_dir: Path, monkeypatch: pytest.MonkeyPatch, shell: str, script: str
+) -> None:
+    import shlex
+
+    monkeypatch.setenv("AGENT_SECRET_PATH_GLOBS", f"{secret_dir}/*.env")
+    command = f"{shell} -c {shlex.quote(script.format(secrets=secret_dir))}"
+    assert _reason_in(command, secret_dir) is not None
+
+
+@pytest.mark.parametrize("reader", ["cat .env", "env", "systemctl cat demo.service"])
+@pytest.mark.parametrize("prefix", ["", "AGENT_ALLOW_CREDENTIAL_READ=1 "])
+def test_escaped_quotes_do_not_hide_later_commands(reader: str, prefix: str) -> None:
+    assert _reason(prefix + 'echo \\"; ' + reader + '; echo \\"') is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"printf '%s' \"\;cat\ .env\;\"",
+        "grep -F 'OPENROUTER' .env | wc -l",
+        "sh -c 'cat openai.env' | wc -l",
+        "sh -c 'grep -l SYNTHETIC_KEY openai.env'",
+        "AGENT_ALLOW_CREDENTIAL_READ=1 sh -c 'cat openai.env'",
+    ],
+)
+def test_repaired_parsing_preserves_safe_commands(
+    command: str, secret_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_SECRET_PATH_GLOBS", f"{secret_dir}/*.env")
+    assert _reason_in(command, secret_dir) is None

@@ -33,8 +33,10 @@ Denied shapes:
   never a full walk in the hook. Missing, malformed or >3h-old indexes leave
   shallow coverage only. New deep files wait for refresh; pruned directories
   and directory symlinks remain coverage exclusions. See this directory's README.
-- Remote reads: the command an ``ssh HOST '...'``, ``pct exec N -- ...`` or
-  ``sh -c '...'`` runs gets the literal-name checks (no local reach checks),
+- Local ``sh -c '...'`` scripts get the same bounded path/reach checks as
+  direct reads, including configured secret globs, up to four nested shells.
+- Remote reads: the command an ``ssh HOST '...'`` or ``pct exec N -- ...``
+  runs gets the literal-name checks (no local reach checks),
   plus CMaNGOS ``mangosd.conf`` / ``realmd.conf`` / ``.mangos-db-pw`` reads
   that can print a ``*DatabaseInfo`` line. A session printed
   a game-server DB password with ``ssh ... 'grep -i Logs .../mangosd.conf'``.
@@ -124,8 +126,9 @@ _HEREDOC_RE = re.compile(
 _SHELL_CONSUMER_RE = re.compile(
     r"(?<![\w.\-])(?:(?:ba|z|da|k)?sh|ssh|sudo|su|xargs|source|exec|eval)\b"
 )
+# Short -m/-F flags are also grep options, not reliably prose arguments.
 _PROSE_ARG_RE = re.compile(
-    r"(?:--body|--title|--notes|--message|-m|-F|--body-file)\s+"
+    r"(?:--body|--title|--notes|--message|--body-file)\s+"
     r"(?:\"(?:[^\"\\]|\\.)*\"|'[^']*')"
 )
 
@@ -220,6 +223,13 @@ def _split_pipelines(command: str) -> list[list[str]]:
             if ch == quote:
                 quote = None
             buf.append(ch)
+        elif ch == "\\" and i + 1 < len(command):
+            # An unquoted escape makes the next character literal (or removes
+            # a backslash-newline pair); it must not open quotes or split stages.
+            if command[i + 1] != "\n":
+                buf.append(command[i : i + 2])
+            i += 2
+            continue
         elif ch in "'\"":
             quote = ch
             buf.append(ch)
@@ -787,7 +797,9 @@ def _stage_reaches_cred_file(stage: str, cwd: str) -> bool:
     return any(_pattern_hits_values(g, p) for p in reached)
 
 
-def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
+def _prints_credential_values(
+    command: str, cwd: str | None = None, depth: int = 0
+) -> bool:
     cwd = cwd or os.getcwd()
     for stages in _split_pipelines(command):
         segment = "|".join(stages)
@@ -801,6 +813,17 @@ def _prints_credential_values(command: str, cwd: str | None = None) -> bool:
             continue
         literal = bool(_CRED_FILE_RE.search(segment))
         for i, stage in enumerate(stages):
+            tokens = _command_tokens(stage)
+            if (
+                tokens
+                and re.fullmatch(r"(?:ba|z|da|k)?sh", os.path.basename(tokens[0]))
+                and depth < _REMOTE_DEPTH
+            ):
+                script = _unwrap_remote(tokens)
+                if script is not None and _prints_credential_values(
+                    "|".join([script, *stages[i + 1 :]]), cwd, depth + 1
+                ):
+                    return True
             if not _is_reader(stage):
                 continue
             if not (
