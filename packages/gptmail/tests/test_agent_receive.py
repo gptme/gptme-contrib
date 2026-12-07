@@ -60,6 +60,18 @@ def test_publish_writes_valid_message_atomically(tmp_path: Path) -> None:
     assert not [p for p in inbox.iterdir() if p.name.startswith(".receive-")]
 
 
+@pytest.mark.parametrize("newline", ["\r", "\r\n"])
+def test_publish_refuses_carriage_returns(tmp_path: Path, newline: str) -> None:
+    # Readers parse stored messages with universal newlines, so a CR changes
+    # which frontmatter they see; the validator must judge the same text.
+    decoy = newline.join(["---", "from: alice", "to: bob", "subject: Hi", "---", ""])
+    raw = decoy + _message(sender="mallory")
+    inbox = tmp_path / "inbox"
+    with pytest.raises(ReceiveError, match="carriage return"):
+        publish_message(raw, inbox, expected_sender="mallory")
+    assert not inbox.exists() or not list(inbox.iterdir())
+
+
 @pytest.mark.parametrize(
     "raw, match",
     [

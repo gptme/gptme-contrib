@@ -168,6 +168,10 @@ def validate_message(
     """
     if "\x00" in raw:
         raise ReceiveError("refused: message contains a NUL byte")
+    # Readers open stored messages with universal newlines, which turn a CR into
+    # a line break. Validate exactly the text they will parse.
+    if "\r" in raw:
+        raise ReceiveError("refused: message contains a carriage return")
     # Reject aliases before construction, including aliases in optional/unknown
     # fields and YAML merge keys. Otherwise a bounded document can expand during
     # parsing or later when a mailbox consumer stringifies its metadata.
