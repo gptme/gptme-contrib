@@ -684,3 +684,22 @@ def test_baseline_still_sends_quarantine_notices(tmp_path, env):
     code, _, recorder = _run(tmp_path, baseline=True)
     assert code == 0
     assert [s[1] for s in recorder.sent] == ["[QUARANTINED] message held for manual inspection"]
+
+
+def test_backlog_refusal_still_sends_quarantine_notices(tmp_path, env):
+    """The backlog guard holds ordinary forwards only; quarantine notices go out."""
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
+    _backlog(tmp_path, 3)
+    _write(tmp_path, "q.md", "svc@example.org", to="canary+x@example.com")
+    code, out, recorder = _run(tmp_path, limit=2)
+    assert code == 2
+    assert "--baseline" in out
+    assert [s[1] for s in recorder.sent] == ["[QUARANTINED] message held for manual inspection"]
+    rows = mod._ledger_rows(tmp_path / mod.DEFAULT_LEDGER)
+    assert [r["status"] for r in rows] == ["quarantined"]
+
+    # The notice is recorded, so the next refused run does not resend it, and the
+    # guard still holds: a quarantine row is not a baseline of ordinary mail.
+    code, _, recorder = _run(tmp_path, limit=2)
+    assert code == 2
+    assert recorder.sent == []
