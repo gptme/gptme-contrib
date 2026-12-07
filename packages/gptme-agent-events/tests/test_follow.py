@@ -9,7 +9,7 @@ from pathlib import Path
 
 from gptme_agent_events import Follower
 from gptme_agent_events.event import normalize_ts
-from gptme_agent_events.follow import _iso, claude_code_source, gptme_source
+from gptme_agent_events.follow import _iso, claude_code_source, codex_source, gptme_source
 
 
 class Clock:
@@ -419,3 +419,70 @@ def test_idle_file_without_open_calls_keeps_no_extractor(tmp_path):
     clock.t += f.active_window + 1
     f.poll()
     assert t in f._cold and f._cold_extractors == {}
+
+
+def codex_call(call_id: str, ts: float) -> dict:
+    payload = {"type": "function_call", "name": "exec_command", "call_id": call_id}
+    payload["arguments"] = json.dumps({"cmd": "ls"})
+    return {"type": "response_item", "timestamp": _iso(ts), "payload": payload}
+
+
+def codex_rollout_gone_idle(tmp_path, clock):
+    """A Codex rollout that states its id and cwd, then idles with no call open."""
+    day = tmp_path / "sessions" / "2026" / "12" / "07"
+    day.mkdir(parents=True)
+    t = day / "rollout-2026-12-07T10-00-00-0199aaaa-bbbb.jsonl"
+    t.write_text("")
+    touch(t, clock)
+    f = Follower(
+        [codex_source(tmp_path / "sessions")], rescan_interval=0, full_scan_interval=60, clock=clock
+    )
+    f.poll()
+    recs = [
+        {"type": "session_meta", "timestamp": _iso(clock.t), "payload": {"id": "real-id"}},
+        {"type": "turn_context", "timestamp": _iso(clock.t), "payload": {"cwd": str(tmp_path)}},
+        codex_call("c1", clock.t),
+        {
+            "type": "response_item",
+            "timestamp": _iso(clock.t),
+            "payload": {"type": "function_call_output", "call_id": "c1", "output": "{}"},
+        },
+    ]
+    t.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    touch(t, clock)
+    events = f.poll()
+    assert [(e.kind, e.session, e.detail.get("cwd")) for e in events] == [
+        ("tool", "real-id", str(tmp_path))
+    ]
+    clock.t += f.active_window + 1
+    assert f.poll() == []
+    assert t in f._cold and f._cold_extractors == {}
+    return f, t
+
+
+def test_resumed_idle_codex_rollout_keeps_session_and_cwd(tmp_path):
+    clock = Clock()
+    f, t = codex_rollout_gone_idle(tmp_path, clock)
+    clock.t += 300
+    with t.open("a") as fh:
+        fh.write(json.dumps(codex_call("c2", clock.t)) + "\n")
+    touch(t, clock)
+    events = []
+    for _ in range(3):
+        clock.t += 61
+        events += f.poll()
+    # Codex writes session_meta only at the top: a fresh extractor would report
+    # the filename stem and no cwd until the next turn_context.
+    assert [(e.kind, e.session, e.detail.get("cwd")) for e in events] == [
+        ("tool", "real-id", str(tmp_path))
+    ]
+
+
+def test_deleted_idle_file_drops_its_identity(tmp_path):
+    clock = Clock()
+    f, t = codex_rollout_gone_idle(tmp_path, clock)
+    assert t in f._cold_identity
+    t.unlink()
+    clock.t += 61
+    f.poll()
+    assert f._cold_identity == {}
