@@ -1,8 +1,11 @@
 """Write-side helpers: the same never-shorten rule every writer must obey.
 
 A single writer that shortens a block re-opens an arm that another detector
-deliberately closed. Centralizing the rule here is the point: the shell writer
-and the Python writers cannot drift.
+deliberately closed. All cooperating writers must use the same resolved target
+and sibling lock; external writers that bypass this protocol are not serialized.
+
+Paths and their symlink targets must be in directories trusted by the caller.
+Writes replace the resolved target, and clears unlink it, not the symlink.
 """
 
 from __future__ import annotations
@@ -38,8 +41,9 @@ def _locked(path: Path) -> Iterator[None]:
     Without this, two concurrent writers can both read the same stale existing
     deadline, both decide their own value should win, and the later `os.replace`
     silently overwrites the other — the never-shorten guarantee only holds
-    within a single writer otherwise. POSIX-only (`fcntl`), matching the shell
-    writer's own `flock`-based bash implementation.
+    within a single writer otherwise. POSIX-only (`fcntl`). A cooperating shell
+    writer must resolve the target first and hold an exclusive ``flock`` on
+    ``<resolved-target>.lock`` throughout its read-compare-write operation.
     """
     lock_path = path.with_name(path.name + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
