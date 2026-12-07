@@ -266,9 +266,8 @@ def test_denies_value_capturing_o_patterns(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "grep -oE '^OPENROUTER_API_KEY[A-Z_]*' .env | sort -u",
+        "grep -oE '^OPENROUTER_API_KEY[A-Z_]*=' .env | sort -u",
         "grep -hoE '^[A-Z_]+=' .env",
-        "grep -oE '^[^=]+' .env",
         "cat .env | grep -oE '^[A-Z_]+='",
         "grep -rnl SUPABASE .env",
     ],
@@ -302,7 +301,7 @@ def test_cat_heredoc_body_is_still_prose() -> None:
     [
         "grep -nE '\"env\"|\\[.env.\\]|os\\.environ' scripts/github/ai-review.py | head",
         'grep -n "EVAL\\|\\.env" scripts/x.py',
-        "grep -o '^[A-Z_]*OPENROUTER[A-Z_]*\\|^OPENROUTER[A-Z_]*' .env | sort -u",
+        "grep -o '^[A-Z_]*OPENROUTER[A-Z_]*=\\|^OPENROUTER[A-Z_]*=' .env | sort -u",
     ],
 )
 def test_allows_pattern_mentions_and_name_alternations(command: str) -> None:
@@ -1049,3 +1048,31 @@ def test_repaired_parsing_preserves_safe_commands(
 ) -> None:
     monkeypatch.setenv("AGENT_SECRET_PATH_GLOBS", f"{secret_dir}/*.env")
     assert _reason_in(command, secret_dir) is None
+
+
+@pytest.mark.parametrize("pattern", ["^[^=]+", "^[A-Z_]+", "^OPENROUTER[A-Z_]*"])
+def test_name_reductions_must_discard_continuation_lines(
+    tmp_path: Path, pattern: str
+) -> None:
+    (tmp_path / ".env").write_text("TOKEN='first\nSECOND_SECRET\n'\n")
+    assert _reason_in(f"grep -oE '{pattern}' .env", tmp_path) is not None
+
+
+@pytest.mark.parametrize("options", ["-lc", "-ec", "-l -c", "--noprofile -lc"])
+def test_clustered_shell_command_options_are_checked(options: str) -> None:
+    assert _reason(f"bash {options} 'cat .env'") is not None
+    assert _reason(f"ssh host \"bash {options} 'cat .env'\"") is not None
+
+
+@pytest.mark.parametrize("script", ["env", "systemctl cat demo.service", "sh -c env"])
+def test_local_shell_environment_diagnostics_are_checked(script: str) -> None:
+    import shlex
+
+    assert _reason(f"sh -c {shlex.quote(script)}") is not None
+    assert _reason(f"sh -c {shlex.quote(script)} | wc -l") is None
+
+
+def test_local_shell_unit_read_uses_its_cwd(tmp_path: Path) -> None:
+    unit = tmp_path / "demo.service"
+    unit.write_text('Environment="SYNTHETIC_TOKEN=value"\n')
+    assert _reason_in("sh -c 'cat demo.service'", tmp_path) is not None

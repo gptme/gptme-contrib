@@ -341,10 +341,13 @@ Credential guard environment (the `BOB_*` names are accepted as legacy aliases):
   `grep -oE '^[A-Z_]+='`, `grep -l/-c/-q`, or `wc`. Plain `cut -d= -f1`
   and `sed 's/=.*/=hidden/'` are **not** safe: multiline dotenv, TOML and
   environment values can contain secret continuation lines without `=`.
+  Name-extraction patterns must end in a literal `=`; `^[^=]+` and bare
+  name-prefix patterns can print those continuation lines too.
 - `AGENT_SECRET_PATH_GLOBS`: colon-separated absolute globs for secret files
   the built-in names miss, e.g. `~/.config/secrets/*.env`. Matching paths are
   treated like `.env` for direct reads, glob arguments and recursive greps,
-  including local `sh -c` / `bash -c` scripts (up to four nested shells).
+  including local `sh -c` / `bash -lc` scripts (up to four nested shells).
+  Local scripts also get environment-dump and systemd-unit checks.
   Remote `ssh` / `pct exec` scripts keep literal-name checks only: local files
   and configured globs do not describe the remote filesystem.
   `*` conservatively matches path separators too. Deep recursive coverage

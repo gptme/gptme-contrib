@@ -111,8 +111,8 @@ _READER_COMMANDS = {
 # Only count-only or explicitly name-selecting stages are safe reductions.
 _NAMES_ONLY_STAGE_RE = re.compile(r"^\s*wc\b")
 _GREP_COMMANDS = {"grep", "egrep", "fgrep", "rg"}
-# `grep -o` prints only names when its pattern is anchored at line start and
-# built from name characters (`^[A-Z_]+=`, `^OPENROUTER[A-Z_]*`, `^[^=]+`).
+# `grep -o` prints only assignment names when its pattern is anchored at line
+# start, built from name characters and ends in `=` (`^[A-Z_]+=`, `^KEY=`).
 # Anything that can reach past `=` (`.`, other escapes, other negated
 # classes) is treated as value-printing.
 _NAME_PATTERN_RE = re.compile(r"^\^[A-Za-z0-9_\[\]+*?\-]*=?$")
@@ -269,8 +269,14 @@ def _uses_xtrace(command: str) -> bool:
 def _is_name_pattern(pattern: str) -> bool:
     alternatives = re.split(r"\\\||\|", pattern)
     for alt in alternatives:
-        normalized = alt.replace("[^=]", "").replace("\\s", "")
-        if "[^" in normalized or not _NAME_PATTERN_RE.match(normalized):
+        # Without a literal assignment delimiter, even name characters may be
+        # a secret's continuation line. Negated classes can consume values too.
+        normalized = alt.replace("\\s", "")
+        if (
+            not normalized.endswith("=")
+            or "[^" in normalized
+            or not _NAME_PATTERN_RE.fullmatch(normalized)
+        ):
             return False
     return True
 
@@ -820,10 +826,14 @@ def _prints_credential_values(
                 and depth < _REMOTE_DEPTH
             ):
                 script = _unwrap_remote(tokens)
-                if script is not None and _prints_credential_values(
-                    "|".join([script, *stages[i + 1 :]]), cwd, depth + 1
-                ):
-                    return True
+                if script is not None:
+                    nested = "|".join([script, *stages[i + 1 :]])
+                    if (
+                        _prints_credential_values(nested, cwd, depth + 1)
+                        or _dumps_environment(nested)
+                        or _prints_systemd_environment(nested, cwd)
+                    ):
+                        return True
             if not _is_reader(stage):
                 continue
             if not (
@@ -914,8 +924,17 @@ def _unwrap_remote(tokens: list[str]) -> str | None:
             remote = tokens[tokens.index("--") + 1 :]
             return shlex.join(remote) if remote else None
         return None
-    if re.fullmatch(r"(?:ba|z|da|k)?sh", word) and "-c" in tokens[1:-1]:
-        return tokens[tokens.index("-c", 1) + 1]
+    if re.fullmatch(r"(?:ba|z|da|k)?sh", word):
+        for i, option in enumerate(tokens[1:], 1):
+            if option in {"-o", "+o", "-O", "+O"}:
+                # These flags consume the next word, not a command string.
+                continue
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", option):
+                return tokens[i + 1] if i + 1 < len(tokens) else None
+            if not option.startswith(("-", "+")) and (
+                i == 1 or tokens[i - 1] not in {"-o", "+o", "-O", "+O"}
+            ):
+                break  # script filename, not shell options
     return None
 
 

@@ -382,7 +382,9 @@ def find_violation(command: str) -> tuple[str, str, str] | None:
             if re.fullmatch(r"set\s+\+[A-Za-z]*o\s+pipefail", stages[0]):
                 pipefail = False
             elif _PIPEFAIL_RE.fullmatch(stages[0]):
-                pipefail = True
+                # A conditional option change may be skipped. Do not infer
+                # shell state across &&/|| or background execution.
+                pipefail = pipefail or idx == 0 or separators[idx - 1] in {";", "\n"}
         if len(stages) < 2:
             continue
         # pipefail reports failure; it does not stop commands after ;/||/&.

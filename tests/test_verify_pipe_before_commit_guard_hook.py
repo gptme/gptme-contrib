@@ -231,3 +231,13 @@ def test_pipefail_chain_cannot_escape_through_semicolon() -> None:
         )
         is not None
     )
+
+
+@pytest.mark.parametrize("prefix", ["false &&", "true ||", "true &"])
+def test_conditional_pipefail_is_not_guaranteed(prefix: str) -> None:
+    assert (
+        hook.find_violation(
+            f"{prefix} set -o pipefail; pytest | tail -1 && git commit -m x"
+        )
+        is not None
+    )

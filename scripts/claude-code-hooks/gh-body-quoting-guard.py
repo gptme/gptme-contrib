@@ -20,7 +20,11 @@ import re
 import sys
 from typing import Any, Mapping
 
-_GH_RE = re.compile(r"\bgh\s+(?:issue|pr|release|api|discussion)\b")
+_GH_RE = re.compile(
+    r"\bgh\s+(?:(?:-R\s*|--repo(?:\s+|=))"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s;|&]+)\s+)*"
+    r"(?:issue|pr|release|api|discussion)\b"
+)
 # Text-carrying flags followed by an opening double quote.
 _FLAG_RE = re.compile(
     r"(?:--(?:body|comment|title|notes)|(?<=\s)-[btn]|(?<=\s)-[fF]\s+(?:body|title|message)=)"
