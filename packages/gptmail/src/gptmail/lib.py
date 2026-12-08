@@ -321,10 +321,12 @@ def _header_mentions_agent(values: list[str], own_emails: tuple[str, ...]) -> bo
     """True if any address in ``values`` is one of the agent's own addresses."""
     if not values or not own_emails:
         return False
-    addrs = {addr.lower() for _, addr in getaddresses(values) if addr}
+    # ASCII-only fold, as for the sender allowlist: `str.lower()` maps e.g.
+    # U+212A KELVIN SIGN onto `k`, so a different mailbox would match.
+    addrs = {_ascii_lower(addr) for _, addr in getaddresses(values) if addr}
     if addrs:
         return bool(addrs.intersection(own_emails))
-    blob = " ".join(values).lower()
+    blob = _ascii_lower(" ".join(values))
     return any(own in blob for own in own_emails)
 
 
@@ -599,11 +601,13 @@ class AgentEmail:
                 "own_email must be provided or AGENT_EMAIL environment variable must be set"
             )
         aliases = [
-            alias.strip().lower()
+            _ascii_lower(alias.strip())
             for alias in os.getenv("AGENT_EMAIL_ALIASES", "").split(",")
             if alias.strip()
         ]
-        self.own_emails: tuple[str, ...] = tuple(dict.fromkeys([self.own_email.lower(), *aliases]))
+        self.own_emails: tuple[str, ...] = tuple(
+            dict.fromkeys([_ascii_lower(self.own_email), *aliases])
+        )
         # Optional display name for the agent's email
         self.own_email_name: str | None = (
             own_email_name if own_email_name is not None else os.getenv("AGENT_EMAIL_NAME")

@@ -853,3 +853,23 @@ def test_sender_allowlist_uses_the_real_address_not_the_display_name(
     assert bool(senders) is expected
     if expected:
         assert senders == ["friend@example.com"]
+
+
+@pytest.mark.parametrize("address", ["Ünal@example.com", "bob@Kmail.com"])
+@pytest.mark.parametrize("use_alias", [False, True])
+def test_configured_non_ascii_recipient_matches_only_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, address: str, use_alias: bool
+) -> None:
+    monkeypatch.setenv("AGENT_EMAIL_ALIASES", f" {address} " if use_alias else "")
+    for subdir in ["inbox", "sent", "archive", "drafts", "filters"]:
+        (tmp_path / "email" / subdir).mkdir(parents=True, exist_ok=True)
+    agent = AgentEmail(tmp_path, "other@example.com" if use_alias else address)
+    assert inbound_recipient_role({"To": address}, agent.own_emails) == "to"
+    assert inbound_recipient_role({"To": address.lower()}, agent.own_emails) is None
+
+
+def test_inbound_recipient_role_does_not_fold_non_ascii_onto_own_address() -> None:
+    """U+212A KELVIN SIGN lowercases to ASCII `k`; that is a different mailbox."""
+    own = ("bob@kmail.com",)
+    assert inbound_recipient_role({"To": "Bob <bob@\u212amail.com>"}, own) is None
+    assert inbound_recipient_role({"To": "Bob <Bob@KMAIL.com>"}, own) == "to"
