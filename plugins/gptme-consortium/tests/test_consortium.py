@@ -268,7 +268,7 @@ class TestConsortiumIntegration:
         result = query_consortium(
             question="What is 2+2?",
             models=[
-                "anthropic/claude-sonnet-4-5",
+                "anthropic/claude-sonnet-5-5",
                 "openai/gpt-5.1",
             ],
             confidence_threshold=0.7,
@@ -278,7 +278,7 @@ class TestConsortiumIntegration:
         assert result.consensus  # Should have some answer
         assert result.confidence >= 0  # Should have confidence score
         assert len(result.responses) == 2
-        assert result.models_used == ["anthropic/claude-sonnet-4-5", "openai/gpt-5.1"]
+        assert result.models_used == ["anthropic/claude-sonnet-5-5", "openai/gpt-5.1"]
 
     @pytest.mark.slow
     def test_consensus_convergence(self):
