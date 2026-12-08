@@ -888,6 +888,60 @@ def test_only_disposed_or_demoted_p2_allows_same_head_upgrade(
         assert found is not None and found[0]["same_head_upgrade"] is True
 
 
+@pytest.mark.parametrize("severity", ["P0", "P1", "P2"])
+def test_hand_resolved_finding_does_not_select_same_head_upgrade(
+    severity: str,
+) -> None:
+    """Only a stamped disposition settles a finding for the sweep (#2961).
+
+    A replied-and-resolved thread passes the self-merge gate's thread rule, but
+    it never writes ``marker.dispositions``. Thread state copied onto the marker
+    finding, a disposition entry with no reason, and a bare inline reply all
+    stay outstanding, so an unchanged head is not selected for an upgrade.
+    """
+    finding = {"fp": "x", "severity": severity, "isResolved": True, "replied": True}
+    unsettled: list[dict[str, dict[str, str]]] = [{}, {"x": {}}, {"x": {"reason": ""}}]
+    for dispositions in unsettled:
+        marker = {"findings": [finding], "dispositions": dispositions}
+        assert marker_findings_non_blocking(marker) is False
+
+    bare_reply = {
+        "id": 2,
+        "in_reply_to_id": 99,
+        "body": "Fixed in abc123, resolving.",
+        "created_at": "2026-08-07T21:10:00+00:00",
+        "user": {"login": "reviewer-bot"},
+        "author_association": "MEMBER",
+    }
+    for upgrade_repos in (frozenset(), frozenset({"o/r"})):
+        config = SweepConfig(
+            identity=IDENTITY, authors=None, consensus_upgrade_repos=upgrade_repos
+        )
+        host = FakeHost(
+            [_pr(1, "abc123def456")],
+            {
+                1: [
+                    _marker_comment(
+                        "abc123",
+                        extra={
+                            "engine": "llm",
+                            "score": 4,
+                            "findings": [finding],
+                            "dispositions": {},
+                        },
+                    ),
+                    bare_reply,
+                ]
+            },
+            review_only=True,
+        )
+        assert _numbers(select_candidates("o/r", config, host, NOW, dry_run=True)) == []
+
+    # The same finding, once stamped, is settled.
+    marker = {"findings": [finding], "dispositions": {"x": {"reason": "fixed"}}}
+    assert marker_findings_non_blocking(marker) is True
+
+
 def test_duplicate_overlap_beyond_first_file_page_is_detected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
