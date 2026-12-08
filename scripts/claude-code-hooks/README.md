@@ -420,9 +420,11 @@ Reach is decided from the filesystem, never from the search pattern:
   `node_modules`, `.venv`, and honors `--exclude=`, `--exclude-dir=` and
   `rg -g '!GLOB'`. Both `--directories=recurse` and `--directories recurse`
   are recognized. A walk that is too large, has a missing root, or starts from
-  an unresolvable `cd "$DIR"` is denied rather than assumed safe. `cd -L`,
-  `cd -P` and `cd --` are tracked; directory-stack operations and `cd -`
-  invalidate the tracked directory. Searches that follow links (`grep -R`,
+  an unresolvable directory is denied rather than assumed safe. Any `cd`,
+  `pushd` or `popd` invalidates the tracked directory: the tokenizer drops
+  separators, so it cannot tell whether a change ran, succeeded, or was in a
+  pipeline child. Use an absolute search root after a directory change.
+  Searches that follow links (`grep -R`,
   `--dereference-recursive`, `rg -L`/`--follow`) are refused on encountering
   a symlinked directory rather than attempting an unbounded/cyclic walk.
 
@@ -440,10 +442,14 @@ Refused, by design:
 - **Name listings** such as `grep -oE '^[A-Z_]+=' .env`. A continuation line of
   a multiline value can look like `NAME=` and print value text, so a name
   pattern cannot prove the output value-free. Use `grep -c`/`-l`/`-q`.
+- **Brace expansion** in reader operands is refused rather than passed to
+  Python's glob, which does not implement Bash braces. Use explicit paths.
+  Function definitions mentioning a credential file are also refused.
 - **Pipelines**: each pipeline stage is judged alone, so `cat .env | grep -c X`
   is denied at `cat`; write `grep -c X .env`.
 - **Wrappers** that run nested text (`bash -c`, `eval`, `env`, `sudo`, `xargs`,
-  `find -exec`, `ssh`, `python -c`, `for`, ...) when any argument mentions a
+  `find -exec`, `ssh`, `python -c`, `for`, ...) when an argument or leading
+  environment assignment mentions a
   credential file, and **dynamic command names** such as `$READER .env`.
 - **Unsupported syntax** (heredoc, redirection, substitution, backslash-newline,
   grouping, background `&`, unbalanced quotes) when the command text mentions a

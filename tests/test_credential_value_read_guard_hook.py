@@ -232,6 +232,31 @@ def test_review_repros_with_real_readers(
     assert _denied(command, tree)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "egrep -rn SECOND_SECRET .",
+        "fgrep -r SECOND_SECRET .",
+        "cat .env{,.local}",
+        "cat {.env,/dev/null}",
+        "grep SECOND .{env,x}",
+        "function f { cat .env; }; f",
+        "false && cd clean; grep -rn SECOND_SECRET .",
+        "cd clean | true; grep -rn SECOND_SECRET .",
+        "F=.env sh -c 'cat \"$F\"'",
+    ],
+)
+def test_second_review_repros(tree: Path, command: str) -> None:
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize(
+    "command", ["egrep -c KEY .env", "fgrep -q KEY .env", "FOO=1 $EDITOR notes.txt"]
+)
+def test_second_review_value_free_commands(command: str) -> None:
+    assert not _denied(command)
+
+
 # --- Allowed: value-free output, loading, and out-of-scope -----------------
 
 ALLOWED_NAMED = [
@@ -266,7 +291,9 @@ def test_allows_value_free_loading_and_unrelated(command: str) -> None:
 
 def test_allows_recursive_search_that_reaches_no_credential_file(tree: Path) -> None:
     assert not _denied("grep -rn foo clean", tree)
-    assert not _denied("cd clean && grep -rn foo .", tree)
+    # Directory-change outcomes aren't modeled; use an absolute search root.
+    assert _denied("cd clean && grep -rn foo .", tree)
+    assert not _denied("cd clean && grep -rn foo " + str(tree / "clean"), tree)
     assert not _denied("grep -rn foo app.py", tree)
 
 

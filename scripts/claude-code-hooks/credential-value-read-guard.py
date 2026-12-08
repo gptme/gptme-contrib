@@ -23,14 +23,19 @@ The boundary is explicit and fails closed:
   readers and stay allowed.
 * Wrappers that run nested text (``bash -c``, ``eval``, ``env``, ``xargs``,
   ``find -exec``, ``ssh``, ``python -c`` ...) are denied when any argument
-  mentions a credential file; the guard does not interpret nested programs.
+  or leading environment assignment mentions a credential file; the guard
+  does not interpret nested programs.
 * Syntax outside the tokenizer model (heredocs, redirections, command
   substitution, backslash-newline, subshells, background ``&``, unbalanced
   quotes) is denied when the command text mentions a credential file. Commands
   that do not mention one are out of scope. A heredoc commit message that
   mentions ``.env`` is therefore a documented false positive.
-* A recursive walk over an unresolvable directory (``cd "$DIR" && grep -r``)
-  or one too large to check is denied rather than assumed safe.
+* Reader operands with brace expansion are refused (Python glob does not
+  model Bash braces). Function definitions mentioning credentials are refused.
+* A recursive walk over an unresolvable directory or one too large to check
+  is denied rather than assumed safe. Any directory change invalidates cwd:
+  separators and shell exit statuses are not modeled, so use an absolute
+  search root after ``cd``/``pushd``/``popd``.
 
 Override for a deliberate, scoped read: prefix ``AGENT_ALLOW_CREDENTIAL_READ=1``
 (or ``BOB_ALLOW_CREDENTIAL_READ=1``) to that command.
@@ -162,6 +167,7 @@ class _Search:
     """Parsed operands and flags of one grep/rg command."""
 
     def __init__(self, tool: str, args: list[Word]) -> None:
+        tool = "grep" if tool in ("egrep", "fgrep") else tool
         self.tool = tool
         self.operands: list[Word] = []
         self.recursive = tool == "rg"
@@ -298,6 +304,10 @@ def _walk_reaches(root: str, search: _Search) -> bool:
 
 def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> bool:
     value = word.value
+    # Python glob does not implement Bash brace expansion. Refuse it instead
+    # of interpreting an empty glob result as proof that no file is reached.
+    if any(f.kind == "unquoted" and "{" in f.text for f in word.fragments):
+        raise _Unresolved
     if word.expands:
         # An unresolvable path that spells a credential name is refused;
         # other expansions are out of scope (the guard cannot know them).
@@ -368,9 +378,11 @@ def _segment_reason(words: tuple[Word, ...], cwd: str | None) -> str | None:
         return None
     head, args = words[lead], list(words[lead + 1 :])
     name = _basename(head)
-    mentioned = any(_mentions(w) for w in args)
+    mentioned = any(_mentions(w) for w in (*words[:lead], *args))
+    if name == "function":
+        return UNSUPPORTED_REASON if mentioned else None
     if head.dynamic:
-        return WRAPPER_REASON if mentioned or lead else None
+        return WRAPPER_REASON if mentioned else None
     if name in _READERS:
         try:
             reached, value_free = _segment_reaches(name, args, cwd)
@@ -383,31 +395,18 @@ def _segment_reason(words: tuple[Word, ...], cwd: str | None) -> str | None:
 
 
 def _next_cwd(words: tuple[Word, ...], cwd: str | None) -> str | None:
-    """Track ``cd`` so relative walks resolve; None means unknown."""
-    if not words or words[0].value not in ("cd", "pushd", "popd"):
-        return cwd
-    if words[0].value == "popd":
-        return None  # the shell's directory stack is unavailable
-    args = list(words[1:])
-    physical = False
-    while args and args[0].value in ("-L", "-P", "--"):
-        option = args.pop(0).value
-        if option == "--":
-            break
-        physical = option == "-P"
-    if len(args) != 1:
+    """Invalidate cwd after a possible directory change.
+
+    split_commands intentionally drops separators. A cd may be skipped by
+    short-circuiting, fail, or run in a pipeline child; guessing its outcome
+    would make a later relative walk fail open. Absolute roots still work.
+    """
+    lead = 0
+    while lead < len(words) and _ASSIGNMENT_RE.match(words[lead].value):
+        lead += 1
+    if lead < len(words) and words[lead].value in ("cd", "pushd", "popd"):
         return None
-    target = args[0]
-    if target.value.startswith(("-", "+")) or (
-        target.dynamic and not target.value.startswith("~")
-    ):
-        return None
-    try:
-        path = _resolve(target.value, cwd)
-        path = os.path.realpath(path) if physical else os.path.normpath(path)
-        return path if os.path.isdir(path) else None
-    except _Unresolved:
-        return None
+    return cwd
 
 
 def evaluate(command: str, cwd: str | None = None) -> str | None:
