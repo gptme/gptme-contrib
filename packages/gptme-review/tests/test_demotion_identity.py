@@ -96,3 +96,42 @@ def test_demotion_alias_requires_matching_claim():
         )
         == []
     )
+
+
+def test_fresh_blocker_removes_demotion_alias_from_published_marker():
+    """An emptied demotion list must replace the aliases, not leave them behind."""
+    finding = {
+        "file": "tests/test_main.py",
+        "line": 12,
+        "severity": "P2",
+        "body": "the retry loop never closes the response handle so sockets leak",
+    }
+    entry = core.suppression_entry(finding)
+    fake_run, calls = _scripted_run(
+        {
+            ("gh", "api", "repos/o/r/issues/7/comments"): (0, "123\n"),
+            ("gh", "api", "repos/o/r/pulls/7/reviews"): (0, ""),
+            ("gh", "api", "--method", "PATCH"): (0, "https://x/1\n"),
+        }
+    )
+    thread = {
+        "id": "old-thread",
+        "isResolved": False,
+        "author": "alice-agent",
+        "body": (
+            f"<!-- alice-ai-review-finding -->\n<!-- alice-ai-review-fp {json.dumps(entry)} -->\n"
+            "**P2** — response leak"
+        ),
+    }
+    io = writer.default_io(sweep_identity("alice-agent", "alice-ai-review"))
+    w, _ = _publish_io(io, fake_run, fetch_review_threads=lambda repo, number: [thread])
+    final = w.build_marker_state(
+        head_sha="a" * 12,
+        score=4,
+        engine="test",
+        findings=[finding],
+        advisories=[{**finding, "non_blocking": True}],
+    )
+    assert w.publish_review(**_publish_kwargs(final_state=final))
+    published = w.marker_state(calls[-1][6])
+    assert published.get("non_blocking_findings", []) == []

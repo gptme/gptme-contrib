@@ -942,7 +942,7 @@ def publish_review(
             *aliases,
         ]
     demotions = carried_non_blocking_findings(previous_state, final_state, full_sha)
-    if demotions:
+    if demotions or "non_blocking_findings" in final_state:
         final_state["non_blocking_findings"] = demotions
     prior_publication_id = previous_state.get("publication_id")
     prior_publishing_sha = str(previous_state.get("publishing_sha") or "")
