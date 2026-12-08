@@ -166,7 +166,15 @@ intents:
     min_share: 0.5
 ```
 
-Dates are inclusive. Category paths match whole components and descendants, so
+Ledger dates use **UTC**, matching the observation buckets. `declared_on` is the
+UTC calendar date on which the intention was stated, not the user's local date;
+convert the declaration time to UTC before recording its date. For example,
+2026-12-03 at 21:00 in UTC-5 is 2026-12-04 in UTC: record
+`declared_on: 2026-12-04`. That entire UTC day is excluded, so the first eligible
+day is December 5. `through` is the inclusive final UTC date. The date-only ledger
+does not infer a timezone or convert local dates.
+
+Category paths match whole components and descendants, so
 `[Work, Release]` includes `[Work, Release, Build]`, but not `[Work, Releases]`.
 Shares are user-supplied fractions in `(0, 1]`; priorities or prose are never
 silently converted into time targets. To re-plan, close the old `through` date

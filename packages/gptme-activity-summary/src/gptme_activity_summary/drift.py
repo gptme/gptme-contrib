@@ -19,7 +19,11 @@ from .aw_data import AWActivity
 
 @dataclass(frozen=True)
 class Intent:
-    """A dated, explicit minimum share for a category and its descendants."""
+    """An explicit minimum share, with UTC dates matching observation buckets.
+
+    ``declared_on`` is the UTC declaration date (excluded from observations);
+    ``through`` is the inclusive final UTC date. Callers convert local times.
+    """
 
     id: str
     statement: str
@@ -63,7 +67,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 
 
 def load_intents(path: Path) -> list[Intent]:
-    """Read version-1 YAML; reject misspelled fields and ambiguous identities."""
+    """Read version-1 YAML with UTC dates; reject unknown fields and duplicate ids."""
     try:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
         if not isinstance(data, dict) or set(data) != {"version", "intents"}:
@@ -189,7 +193,9 @@ def detect_drift(
         # a new id and closes the old horizon, preserving the original statement.
         if intent.declared_on > days[-1].end_date or intent.through < days[-1].end_date:
             continue
-        eligible = [d for d in days if intent.declared_on <= d.start_date <= intent.through]
+        # Days *after* declaration only: the declaration day is usually partial,
+        # and its hours before the statement must not be scored against it.
+        eligible = [d for d in days if intent.declared_on < d.start_date <= intent.through]
         problem = _coverage_problem(eligible, today)
         if problem:
             report.abstentions.append(f"{intent.id}: {problem}")
