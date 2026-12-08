@@ -328,3 +328,25 @@ def test_emit_end_fallback_duration_ends_now_not_in_the_future(tmp_path, monkeyp
     end_offset = start.timestamp() + event.duration - datetime.now(timezone.utc).timestamp()
     assert event.duration == 600
     assert abs(end_offset) < 5, f"event ends {end_offset:.0f}s from now"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["emit-end", "--duration", "inf"],
+        ["emit-end", "--duration", "nan"],
+        ["emit-end", "--duration", "1e20"],
+        ["emit-activity", "--tool", "t", "--duration-ms", "100000000000000000000"],
+    ],
+)
+def test_unrepresentable_durations_are_usage_errors(argv):
+    """gptme/gptme-contrib#2972: no OverflowError traceback for a bad duration."""
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args(argv)
+    assert exc.value.code == 2
+
+
+def test_representable_durations_still_parse():
+    assert cli.build_parser().parse_args(["emit-end", "--duration", "90.5"]).duration == 90.5
+    args = cli.build_parser().parse_args(["emit-activity", "--tool", "t", "--duration-ms", "1500"])
+    assert args.duration_ms == 1500
