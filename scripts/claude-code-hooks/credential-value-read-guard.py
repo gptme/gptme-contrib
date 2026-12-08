@@ -280,6 +280,10 @@ class _Search:
         if unrestricted >= 2:
             self.hidden = True
         if not has_pattern_flag and self.operands:
+            # Shell expansion precedes option parsing: one unquoted pattern
+            # word can become the pattern AND extra credential-file operands.
+            if self.operands[0].globs:
+                raise _Unresolved
             self.operands.pop(0)  # the pattern
         self.value_free = self.names_only and self.clean
 

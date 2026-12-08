@@ -452,7 +452,8 @@ Refused, by design:
   paths. Function definitions mentioning a credential file are also refused.
 - **Positive rg globs** (`-g '.env'`, `--glob=.env`) are refused: they can
   include hidden files even without `--hidden`. Negative exclusion globs stay
-  supported.
+  supported. Active globs in the implicit grep/rg pattern position are also
+  refused (`grep .env*` can expand into a pattern plus credential-file operands).
 - **Unknown grep/rg long options**, including GNU grep abbreviations such as
   `--recur` and `--dir=recurse`, are refused. Use supported full spellings.
 - **Reader environment settings**: grep/egrep/fgrep with `POSIXLY_CORRECT`, and

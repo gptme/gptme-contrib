@@ -38,6 +38,14 @@ def _load_guard() -> Any:
 guard = _load_guard()
 
 
+@pytest.fixture(autouse=True)
+def clean_reader_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Ordinary cases must not depend on the developer's reader configuration.
+    # Environment-specific cases below explicitly set the settings they test.
+    monkeypatch.delenv("POSIXLY_CORRECT", raising=False)
+    monkeypatch.delenv("RIPGREP_CONFIG_PATH", raising=False)
+
+
 @pytest.fixture()
 def tree(tmp_path: Path) -> Path:
     """A workspace with a multiline-valued .env, config, and plain sources."""
@@ -406,6 +414,22 @@ def test_rg_positive_glob_can_reach_hidden_credentials(tree: Path, option: str) 
             timeout=5,
         )
         assert "SECOND_SECRET" in proc.stdout
+
+
+def test_glob_in_grep_pattern_position_can_add_file_operands(tree: Path) -> None:
+    root = tree / "pattern-glob"
+    root.mkdir()
+    (root / ".env").write_text("FIRST=1\n")
+    (root / ".env.local").write_text("TOKEN=secret.env\n")
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", "grep .env*"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "TOKEN=secret.env" in proc.stdout
+    assert _denied("grep .env*", root)
 
 
 # --- Allowed: value-free output, loading, and out-of-scope -----------------
