@@ -120,6 +120,62 @@ def test_denies_masked_pipeline(command: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "wrapper",
+    [
+        "nice -n 10",
+        "nice --adjustment 10",
+        "env -u SAMPLE",
+        "env --unset SAMPLE",
+        "env -C /tmp",
+        "ionice -c 3",
+        "ionice --class 3 -n 7",
+        "stdbuf -o L",
+        "stdbuf --output L -e 0",
+        "exec -a sample",
+        "env -u SAMPLE nice -n 10 stdbuf -o L",
+        "env --unset=SAMPLE nice -n10 stdbuf -oL",
+    ],
+)
+def test_wrapper_option_values_preserve_command_classification(wrapper: str) -> None:
+    assert (
+        guard.evaluate(f"{wrapper} pytest | tail && git commit") == guard.MASKED_REASON
+    )
+    assert (
+        guard.evaluate(
+            f"{wrapper} coordination work-claim owner artifact:demo | cat && echo ok"
+        )
+        == guard.MASKED_REASON
+    )
+    assert (
+        guard.evaluate(f"pytest | tail && {wrapper} git commit") == guard.MASKED_REASON
+    )
+    assert (
+        guard.evaluate(f"set -o pipefail; {wrapper} pytest | tail && git commit")
+        is None
+    )
+
+
+@pytest.mark.parametrize("flags", ["-Eeuo", "-euxo", "-E -eu -o", "-x -Euo"])
+def test_common_pipefail_option_clusters(flags: str) -> None:
+    assert guard.evaluate(f"set {flags} pipefail; pytest | tail && git commit") is None
+    disabled = flags.rsplit("-", 1)[0] + "+" + flags.rsplit("-", 1)[1]
+    assert (
+        guard.evaluate(
+            f"set -o pipefail; set {disabled} pipefail; pytest | tail && git commit"
+        )
+        == guard.MASKED_REASON
+    )
+
+
+@pytest.mark.parametrize("flags", ["-Zo", "--o", "-o -o", "-E -Zo"])
+def test_invalid_pipefail_flags_do_not_establish_protection(flags: str) -> None:
+    assert (
+        guard.evaluate(f"set {flags} pipefail; pytest | tail && git commit")
+        == guard.MASKED_REASON
+    )
+
+
+@pytest.mark.parametrize(
     "command",
     [
         "pytest -q 2>&1 | tail -1 && git commit -m sample",

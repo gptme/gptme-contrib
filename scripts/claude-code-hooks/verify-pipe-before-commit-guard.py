@@ -46,6 +46,24 @@ _GIT_VALUE_OPTS = frozenset({"-C", "-c"})
 _GH_VALUE_OPTS = frozenset({"-R", "--repo"})
 
 _PASSTHROUGH = {"env", "nice", "command", "exec", "nohup", "stdbuf", "ionice"}
+_WRAPPER_VALUE_OPTS = {
+    "env": {"-u", "--unset", "-C", "--chdir", "--argv0"},
+    "nice": {"-n", "--adjustment"},
+    "ionice": {
+        "-c",
+        "--class",
+        "-n",
+        "--classdata",
+        "-p",
+        "--pid",
+        "-P",
+        "--pgid",
+        "-u",
+        "--uid",
+    },
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "exec": {"-a"},
+}
 _UV_VALUE_OPTS = {
     "--package",
     "--with",
@@ -69,7 +87,11 @@ _CONTROL_WORDS = {
     ".", "source", "eval", "trap", "alias", "enable",
 }  # fmt: skip
 _CLAIM_SCRIPTS = {"claim-cascade-task.py", "claim-github-issue.py"}
-_PIPEFAIL_OPTION = re.compile(r"[+-][eu]*o")
+# Only real Bash set flags: accepting arbitrary letters could treat a failed
+# set invocation as proof that pipefail is enabled.
+_SET_FLAGS = "abefhkmnptuvxBCEHPT"
+_PIPEFAIL_OPTION = re.compile(rf"[+-][{_SET_FLAGS}]*o")
+_SET_OPTION = re.compile(rf"[+-][{_SET_FLAGS}]+")
 _PIPE_MARKER = re.compile(r"(?<![|>])\|(?!\|)")
 _LIST_MARKER = re.compile(r"[;\n]|&&|\|\||(?<![<>|])&(?!>)")
 _UNQUOTE = str.maketrans("", "", "'\"\\")
@@ -174,11 +196,18 @@ def _stage_argv(stage: Command) -> list[str]:
             continue
         base = _basename(word)
         if base in _PASSTHROUGH or base == "builtin":
+            value_opts = _WRAPPER_VALUE_OPTS.get(base, set())
             i += 1
-            while i < len(words) and (
-                words[i].startswith("-") or _ASSIGN_RE.match(words[i])
-            ):
-                i += 1
+            while i < len(words):
+                if words[i] == "--":
+                    i += 1
+                    break
+                if words[i] in value_opts:
+                    i += 2
+                elif words[i].startswith("-") or _ASSIGN_RE.match(words[i]):
+                    i += 1
+                else:
+                    break
             continue
         if base == "timeout":
             i += 1
@@ -266,7 +295,7 @@ def _literal_pipefail(stage: Command) -> bool | None:
         return None
     flags = [word.value for word in stage[1:-1]]
     if _PIPEFAIL_OPTION.fullmatch(flags[-1]) and all(
-        re.fullmatch(r"[+-][eu]+", flag) for flag in flags[:-1]
+        _SET_OPTION.fullmatch(flag) for flag in flags[:-1]
     ):
         return flags[-1].startswith("-")
     return None
