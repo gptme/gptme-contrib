@@ -109,9 +109,17 @@ def test_waterfall_unknown_signed_step_cannot_claim_a_lower_bound(gross) -> None
     )
     assert f"Known: {c.fmt_num(gross, '$')}" in partial
     assert "≥" not in partial
-    assert c.fmt_num(gross - 200, "$") in complete
+    complete_labels = re.findall(r'<text class="viz-val"[^>]*>([^<]*)</text>', complete)
+    assert complete_labels[-1] == c.fmt_num(gross - 200, "$")
     assert "Known:" not in complete
     assert "known part" not in complete
+
+
+def test_waterfall_table_marks_running_subtotals_after_unknown_step() -> None:
+    html = c.waterfall("t", [("a", 100), ("b", None), ("c", -30)], unit="$")
+    assert "<tr><td>a</td><td>$100</td><td>$100</td></tr>" in html
+    assert "<tr><td>b</td><td>—</td><td>Known: $100</td></tr>" in html
+    assert "<tr><td>c</td><td>-$30</td><td>Known: $70</td></tr>" in html
 
 
 def test_waterfall_all_unknown_steps_do_not_claim_a_zero_total() -> None:

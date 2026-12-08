@@ -1174,10 +1174,14 @@ def waterfall(
     svg = f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, quote=True)}">{"".join(out)}</svg>'
     rows = []
     acc = 0.0
+    complete = True
     for name, v in steps:
         if v is not None:
             acc += v
-        rows.append([name, fmt_num(v, unit), fmt_num(acc, unit)])
+        else:
+            complete = False
+        subtotal = ("" if complete else "Known: ") + fmt_num(acc, unit)
+        rows.append([name, fmt_num(v, unit), subtotal])
     table = _table(["Step", "Adds", "Running"], rows)
     return _figure(title, svg, note=note, table=table)
 
