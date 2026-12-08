@@ -103,6 +103,43 @@ def test_subscription_backed_cost_is_labeled_subscription_equivalent(
     assert report.records[0]["cost"]["basis"] == "subscription_equivalent"
 
 
+@pytest.mark.parametrize(
+    ("harness", "model"),
+    [
+        ("codex", "gpt-6.2-sol"),
+        ("gptme", "gpt-6.1-sol"),
+        ("grok-build", "grok-4.6"),
+    ],
+)
+def test_current_subscription_models_with_reported_cost_are_not_cash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    model: str,
+) -> None:
+    # These harnesses report a nominal cost_usd; without a set entry the record
+    # was labelled metered cash.
+    records = tmp_path / "session-records.jsonl"
+    write_jsonl(
+        records,
+        {
+            "session_id": "sub",
+            "timestamp": "2026-12-08T12:00:00+00:00",
+            "harness": harness,
+            "model": model,
+            "cost_usd": 6.5,
+            "input_tokens": 1_000,
+            "output_tokens": 100,
+        },
+    )
+    monkeypatch.setattr(attribution, "estimate_record_cost", lambda _record: 6.5)
+
+    report = attribution.build_report(records_path=records, tenant_map_path=None)
+
+    assert report.records[0]["cost"]["pricing_status"] == "reported"
+    assert report.records[0]["cost"]["basis"] == "subscription_equivalent"
+
+
 def test_tenant_map_resolution_and_explicit_metadata_precedence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
