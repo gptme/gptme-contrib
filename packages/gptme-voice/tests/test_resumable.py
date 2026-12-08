@@ -622,3 +622,36 @@ def test_live_rejoin_lost_before_the_browser_spoke_keeps_its_token(
         assert live.server.gateway_resumes == {}
 
     live.run(_case)
+
+
+def test_a_failed_retry_cannot_revive_a_fallback_confirmed_before_the_drop() -> None:
+    """gptme/gptme-contrib#2972: a confirmed fallback stays retired after a 1006."""
+
+    async def _case(call, first, registry) -> None:
+        call.issue_token()
+        first.drop(1006)
+        receiving = asyncio.create_task(call.receive())
+        await asyncio.sleep(0.01)
+        rejoined_with = next(iter(registry))
+        registry.pop(rejoined_with)  # the rejoin handshake redeems it
+        current = call.issue_token()  # sent in the rejoin's ready
+        second = _Socket()
+        assert call.attach(second, rejoined_with=rejoined_with) is not None
+        # A retry with the fallback starts, then the browser shows it got the
+        # ready by sending something, then the connection drops before the
+        # retry's ready send fails.
+        registry.pop(rejoined_with)
+        previous, generation = call.reserve_rejoin()
+        assert previous == current
+        second.incoming.put_nowait({"type": "websocket.receive", "text": "hi"})
+        assert (await receiving)["text"] == "hi"
+        second.drop(1006)
+        receiving = asyncio.create_task(call.receive())
+        await asyncio.sleep(0.01)
+        call.restore_rejoin(previous, rejoined_with, generation)
+        assert rejoined_with not in registry
+        assert registry == {current: call}
+        call.end()
+        await receiving
+
+    _run(_case)

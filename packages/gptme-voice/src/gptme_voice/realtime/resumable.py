@@ -76,6 +76,9 @@ class ResumableSocket:
         self._registry = registry
         self._token: str | None = None
         self._fallback: str | None = None
+        # Fallbacks a browser retired by sending over the link they rejoined:
+        # it holds the next token, so these must never be honoured again.
+        self._confirmed: set[str] = set()
         self._rejoin_generation = 0
         self._link: _Link | None = _Link(websocket)
         loop = asyncio.get_running_loop()
@@ -119,7 +122,10 @@ class ResumableSocket:
         if current is not None:
             self._registry[current] = self
         # An attached browser may have confirmed its token while the retry
-        # was accepting/sending. Do not revive its retired fallback then.
+        # was accepting/sending. Do not revive its retired fallback then,
+        # including when that link has since dropped too.
+        if redeemed in self._confirmed:
+            return
         if (
             self._link is None
             or self._link.unconfirmed_token == redeemed
@@ -203,6 +209,7 @@ class ResumableSocket:
                 continue  # superseded or ended: nothing from it counts any more
             if message.get("type") != "websocket.disconnect":
                 if link.unconfirmed_token is not None:
+                    self._confirmed.add(link.unconfirmed_token)
                     self._drop_fallback(link.unconfirmed_token)
                     link.unconfirmed_token = None
                 return message
