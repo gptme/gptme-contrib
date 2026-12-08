@@ -963,7 +963,7 @@ tr:hover { background: var(--accent-dim); }
     <tbody>
     {% for ext in community_plugins %}
       <tr>
-        <td><strong><a href="{{ ext.url }}" target="_blank" rel="noopener">{{ ext.name }}</a></strong></td>
+        <td><strong>{% if ext.url %}<a href="{{ ext.url }}" target="_blank" rel="noopener">{{ ext.name }}</a>{% else %}{{ ext.name }}{% endif %}</strong></td>
         <td>{% for t in ext.topics %}<span class="tag">{{ t | replace("gptme-", "") }}</span> {% endfor %}</td>
         <td>{{ ext.language or "" }}</td>
         <td>{{ ext.stars or "" }}</td>

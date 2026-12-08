@@ -1297,7 +1297,20 @@ def scan_community_plugins(workspace: Path) -> list[dict]:
         return []
     try:
         data = json.loads(json_path.read_text())
-        return list(data.get("entries", []))
+        entries = list(data.get("entries", []))
+        for entry in entries:
+            if not isinstance(entry, dict) or "url" not in entry:
+                continue
+            value = entry["url"]
+            url = value.strip() if isinstance(value, str) else ""
+            try:
+                parsed = urlparse(url)
+                valid = parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+            except ValueError:
+                valid = False
+            # Keep extension metadata visible even when its link is unusable.
+            entry["url"] = url if valid else ""
+        return entries
     except Exception as exc:
         logger.warning("Failed to load %s: %s", json_path, exc)
         return []
