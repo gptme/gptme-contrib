@@ -1169,10 +1169,12 @@ def waterfall(
     total_value = escape(fmt_num(running, unit))
     if not known:
         if len("Known: " + fmt_num(running, unit)) * 6 > slot:
-            # Keep the qualifier above the number on dense charts, rather than
-            # extending it into the preceding step's label at the same height.
+            # Keep both lines outside the bar, above positive totals and below
+            # negative totals. Extra footer space separates them from x labels.
+            H += 24
+            qualifier_offset = -12 if running >= 0 else 0
             total_value = (
-                f'<tspan x="{cx:.1f}" dy="-12">Known: </tspan>'
+                f'<tspan x="{cx:.1f}" dy="{qualifier_offset}">Known: </tspan>'
                 f'<tspan x="{cx:.1f}" dy="12">{total_value}</tspan>'
             )
         else:

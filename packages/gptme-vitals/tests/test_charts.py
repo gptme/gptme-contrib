@@ -99,13 +99,16 @@ def _waterfall_total_label(html: str) -> str:
     return re.sub(r"<[^>]+>", "", labels[-1])
 
 
-def test_waterfall_dense_unknown_total_wraps_qualifier() -> None:
+@pytest.mark.parametrize("step", [100, -100])
+def test_waterfall_dense_unknown_total_wraps_qualifier(step) -> None:
     html = c.waterfall(
-        "t", [("unknown", None)] + [(str(i), 100) for i in range(15)], unit="$"
+        "t", [("unknown", None)] + [(str(i), step) for i in range(15)], unit="$"
     )
-    assert _waterfall_total_label(html) == "Known: $1,500"
-    assert 'dy="-12">Known: </tspan>' in html
-    assert 'dy="12">$1,500</tspan>' in html
+    assert _waterfall_total_label(html) == f"Known: {c.fmt_num(15 * step, '$')}"
+    qualifier_offset = -12 if step > 0 else 0
+    assert f'dy="{qualifier_offset}">Known: </tspan>' in html
+    assert f'dy="12">{c.fmt_num(15 * step, "$")}</tspan>' in html
+    assert 'viewBox="0 0 880 224"' in html
 
 
 def test_waterfall_unknown_step_labels_known_subtotal_without_a_bound() -> None:
