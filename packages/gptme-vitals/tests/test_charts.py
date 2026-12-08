@@ -108,7 +108,8 @@ def test_waterfall_dense_unknown_total_wraps_qualifier(step) -> None:
     qualifier_offset = -12 if step > 0 else 0
     assert f'dy="{qualifier_offset}">Known: </tspan>' in html
     assert f'dy="12">{c.fmt_num(15 * step, "$")}</tspan>' in html
-    assert 'viewBox="0 0 880 224"' in html
+    # The upper tspan can land at baseline zero; include its glyphs in the SVG.
+    assert 'viewBox="0 -16 880 240"' in html
 
 
 def test_waterfall_unknown_step_labels_known_subtotal_without_a_bound() -> None:

@@ -1121,6 +1121,7 @@ def waterfall(
     axis_span = (vmax - vmin) or 1.0
     slot = (W - L - R) / (len(steps) + 1)
     bw = min(48.0, slot * 0.6)
+    view_top = 0
     out = [
         _y_axis(vmax, T, B, L, W - R, unit)
         if ticks is None
@@ -1172,6 +1173,7 @@ def waterfall(
             # Keep both lines outside the bar, above positive totals and below
             # negative totals. Extra footer space separates them from x labels.
             H += 24
+            view_top = -16
             qualifier_offset = -12 if running >= 0 else 0
             total_value = (
                 f'<tspan x="{cx:.1f}" dy="{qualifier_offset}">Known: </tspan>'
@@ -1187,7 +1189,7 @@ def waterfall(
     out.append(
         _x_labels([n for n, _ in steps] + [total_label], xs, H - 6, max_labels=20)
     )
-    svg = f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, quote=True)}">{"".join(out)}</svg>'
+    svg = f'<svg viewBox="0 {view_top} {W} {H - view_top}" role="img" aria-label="{escape(title, quote=True)}">{"".join(out)}</svg>'
     rows = []
     acc = 0.0
     complete = True
