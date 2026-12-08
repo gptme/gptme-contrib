@@ -51,6 +51,7 @@ def test_review_result_p2_blocks_without_changing_score(monkeypatch):
     finding = {"file": "a.py", "severity": "P2", "class": "bug", "body": "Bad counter"}
     monkeypatch.setattr(core, "fanout_llm_review", lambda **kw: ([finding], {}))
     monkeypatch.setattr(core, "repo_is_sensitive", lambda repo: False)
+    monkeypatch.setattr(core, "select_aspects", lambda *args, **kwargs: ["general"])
     target = core.ReviewTarget(
         repo="o/r",
         number=1,
@@ -59,8 +60,16 @@ def test_review_result_p2_blocks_without_changing_score(monkeypatch):
         diff="+counter = 2",
         file_contents={"a.py": "counter = 2\n"},
     )
-    config = core.ReviewConfig(passes=2, min_agreement=1, until_dry=False)
+    config = core.ReviewConfig(passes=2, min_agreement=1, until_dry=False, route=None)
     result = core.review(target, config, api_key="test-key")
     assert result.score == 4
     assert result.blocking
     assert result.shortfalls[0]["severity"] == "P2"
+
+
+def test_prompt_describes_p2_disposition_cost():
+    prompt = core.build_review_prompt(
+        owner="o", repo="r", pr_number=1, pr_title="Fix", pr_body="", diff="+value = 2"
+    )
+    assert "P2 does not block the merge gate" not in prompt
+    assert "P2 requires a fix or a reasoned disposition" in prompt
