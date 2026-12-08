@@ -312,6 +312,28 @@ unmarked repos are unaffected apart from the broad-staging and stash-stack rules
 The matcher, `detect(command, cwd)`, is a pure function, so other runtimes can
 reuse it. Lesson: `lessons/workflow/shared-checkout-git-safety.md`.
 
+## `tmux-server-guard.py` — Deny commands that kill the user's tmux server
+
+A PreToolUse hook for the Bash tool. Agent sessions often run inside the
+user's own tmux, so `$TMUX` is set in their shell, and a tmux client follows
+`-S`, then `-L`, then `$TMUX`, and only then `TMUX_TMPDIR`. A scratch-server
+cleanup such as `TMUX_TMPDIR=/tmp/x tmux kill-server` therefore kills the
+user's real server and every pane in it. That happened on 2026-12-08.
+
+Denied: `tmux ... kill-server` (or an abbreviation) without `-L`/`-S`, and
+`pkill`/`killall` with a tmux pattern that names no socket. Allowed: anything
+that names its server (`env -u TMUX tmux -L test kill-server`,
+`tmux -S /tmp/x/sock kill-server`) and every other tmux command. Commands
+outside the `shell_tokens.py` model (redirections, `$(...)`) get a regex
+fallback, so `2>/dev/null` does not open a hole.
+
+```json
+{"matcher": "Bash", "hooks": [{"type": "command",
+  "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/tmux-server-guard.py"}]}
+```
+
+`detect(command)` is a pure function, so other runtimes can reuse it.
+
 ## `gh-body-quoting-guard.py` — Deny gh text that shell quoting would expand
 
 A PreToolUse hook for the Bash tool. A gh text argument is built by the shell,
