@@ -213,6 +213,33 @@ echo "Test 13: Special-character phantom paths stay literal"
 PHANTOM_DELETE_THRESHOLD=2 ALLOW_MASS_DELETE=1 assert_fail "special paths do not bypass phantom refusal" guard_mass_delete_staged
 MASS_DELETE_THRESHOLD=2 ALLOW_UNTRACK=1 assert_pass "special-character untracks are recognised" guard_mass_delete_staged
 
+# Test 14: scoped commits check only the deletions the wrapper declares
+setup_repo
+for i in $(seq 1 60); do
+    git rm -q "file$i.txt"
+done
+echo "Test 14: Scoped commit ignores unrelated staged deletions in the shared index"
+GIT_SAFE_COMMIT_SCOPED_FILES="file99.txt" GIT_SAFE_COMMIT_SCOPED_DELETIONS="" \
+    assert_pass "empty declared deletions pass despite 60 shared-index deletions" guard_mass_delete_staged
+GIT_SAFE_COMMIT_SCOPED_FILES="file1.txt" GIT_SAFE_COMMIT_SCOPED_DELETIONS="file1.txt" \
+    assert_pass "one declared deletion passes" guard_mass_delete_staged
+assert_fail "unscoped commit still sees the 60 deletions" guard_mass_delete_staged
+declared=$(for i in $(seq 1 60); do echo "file$i.txt"; done)
+GIT_SAFE_COMMIT_SCOPED_FILES="$declared" GIT_SAFE_COMMIT_SCOPED_DELETIONS="$declared" \
+    assert_fail "60 declared deletions are still blocked" guard_mass_delete_staged
+
+# Test 15: declared phantom deletions still hit the phantom limit
+setup_repo
+for i in $(seq 1 20); do
+    git rm -q --cached "file$i.txt"
+done
+declared=$(for i in $(seq 1 20); do echo "file$i.txt"; done)
+echo "Test 15: Scoped phantom deletions keep the phantom refusal"
+PHANTOM_DELETE_THRESHOLD=5 ALLOW_MASS_DELETE=1 GIT_SAFE_COMMIT_SCOPED_FILES="$declared" GIT_SAFE_COMMIT_SCOPED_DELETIONS="$declared" \
+    assert_fail "declared phantoms over threshold refused" guard_mass_delete_staged
+MASS_DELETE_THRESHOLD=5 ALLOW_UNTRACK=1 GIT_SAFE_COMMIT_SCOPED_FILES="$declared" GIT_SAFE_COMMIT_SCOPED_DELETIONS="$declared" \
+    assert_pass "declared untrack batch passes with ALLOW_UNTRACK" guard_mass_delete_staged
+
 echo ""
 echo "=== Results ==="
 echo "  Passed: $PASS"

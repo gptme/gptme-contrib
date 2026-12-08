@@ -31,6 +31,26 @@ _guard_get_submodule_filter() {
     fi
 }
 
+# _guard_staged_deletions: NUL-separated staged deletions to check.
+# A scoped commit (git-safe-commit --scope-only) commits from a private index
+# while hooks still read the shared one. When the wrapper exports its scope
+# (GIT_SAFE_COMMIT_SCOPED_FILES set, even empty), check only the deletions it
+# declares in GIT_SAFE_COMMIT_SCOPED_DELETIONS (newline-separated), so another
+# session's staged deletions in the shared index do not block an unrelated
+# scoped commit. An empty declaration means the commit deletes nothing.
+_guard_staged_deletions() {
+    local repo_root="$1" path
+    if [ -n "${GIT_SAFE_COMMIT_SCOPED_FILES+x}" ]; then
+        while IFS= read -r path; do
+            [ -n "$path" ] && printf '%s\0' "$path"
+        done <<< "${GIT_SAFE_COMMIT_SCOPED_DELETIONS:-}"
+        return 0
+    fi
+    # -z preserves literal paths (including quotes, backslashes and newlines).
+    # -M excludes pure renames even when diff.renames is disabled in user config.
+    git -C "$repo_root" diff --cached --name-only --diff-filter=D -M -z
+}
+
 # guard_mass_delete_staged: Check staged deletions (for pre-commit hook).
 # Returns 0 on pass, exits 1 on block.
 guard_mass_delete_staged() {
@@ -49,8 +69,6 @@ guard_mass_delete_staged() {
     # Unless untracking is explicitly approved, phantoms also count toward the
     # ordinary deletion limit: they remove tracked files from the commit tree.
     local phantom_count=0 deleted_count=0 deleted_files="" file
-    # -z preserves literal paths (including quotes, backslashes and newlines).
-    # -M excludes pure renames even when diff.renames is disabled in user config.
     while IFS= read -r -d '' file; do
         if [ -n "$submodule_filter" ] && [[ "$file" =~ $submodule_filter ]]; then
             continue
@@ -64,7 +82,7 @@ guard_mass_delete_staged() {
         printf -v file '%q' "$file"
         deleted_files="${deleted_files}${file}
 "
-    done < <(git -C "$repo_root" diff --cached --name-only --diff-filter=D -M -z)
+    done < <(_guard_staged_deletions "$repo_root")
 
     if [ "$phantom_count" -gt "$phantom_threshold" ] && [ "${ALLOW_UNTRACK:-0}" != "1" ]; then
         echo "" >&2
