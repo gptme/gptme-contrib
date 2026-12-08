@@ -1166,10 +1166,21 @@ def waterfall(
     label = total_label + ("" if known else " (known part)")
     tot_top, tot_bot = y(max(running, 0.0)), y(min(running, 0.0))
     tot_label_y = tot_top - 4 if running >= 0 else tot_bot + 12
+    total_value = escape(fmt_num(running, unit))
+    if not known:
+        if len("Known: " + fmt_num(running, unit)) * 6 > slot:
+            # Keep the qualifier above the number on dense charts, rather than
+            # extending it into the preceding step's label at the same height.
+            total_value = (
+                f'<tspan x="{cx:.1f}" dy="-12">Known: </tspan>'
+                f'<tspan x="{cx:.1f}" dy="12">{total_value}</tspan>'
+            )
+        else:
+            total_value = "Known: " + total_value
     out.append(
         f'<path d="{_bar_path(cx - bw / 2, tot_top, bw, max(tot_bot - tot_top, 1), up=running >= 0)}" fill="var(--viz-ink2)" '
         f'data-tip="{_tip(label, fmt_num(running, unit))}" tabindex="0"/>'
-        f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{escape(("Known: " if not known else "") + fmt_num(running, unit))}</text>'
+        f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{total_value}</text>'
     )
     out.append(
         _x_labels([n for n, _ in steps] + [total_label], xs, H - 6, max_labels=20)

@@ -94,9 +94,23 @@ def test_ranked_bars_folds_tail_into_other() -> None:
     assert "Other (16)" in html
 
 
+def _waterfall_total_label(html: str) -> str:
+    labels = re.findall(r'<text class="viz-val"[^>]*>(.*?)</text>', html)
+    return re.sub(r"<[^>]+>", "", labels[-1])
+
+
+def test_waterfall_dense_unknown_total_wraps_qualifier() -> None:
+    html = c.waterfall(
+        "t", [("unknown", None)] + [(str(i), 100) for i in range(15)], unit="$"
+    )
+    assert _waterfall_total_label(html) == "Known: $1,500"
+    assert 'dy="-12">Known: </tspan>' in html
+    assert 'dy="12">$1,500</tspan>' in html
+
+
 def test_waterfall_unknown_step_labels_known_subtotal_without_a_bound() -> None:
     html = c.waterfall("t", [("a", 10), ("b", None)])
-    assert "Known: 10" in html and "unknown" in html
+    assert _waterfall_total_label(html) == "Known: 10" and "unknown" in html
     assert "Total (known part)" in html
     assert "≥" not in html
 
@@ -107,7 +121,7 @@ def test_waterfall_unknown_signed_step_cannot_claim_a_lower_bound(gross) -> None
     complete = c.waterfall(
         "Net revenue", [("gross", gross), ("refund", -200)], unit="$"
     )
-    assert f"Known: {c.fmt_num(gross, '$')}" in partial
+    assert _waterfall_total_label(partial) == f"Known: {c.fmt_num(gross, '$')}"
     assert "≥" not in partial
     complete_labels = re.findall(r'<text class="viz-val"[^>]*>([^<]*)</text>', complete)
     assert complete_labels[-1] == c.fmt_num(gross - 200, "$")
@@ -127,7 +141,7 @@ def test_waterfall_table_marks_running_subtotals_after_unknown_step() -> None:
 
 def test_waterfall_all_unknown_steps_do_not_claim_a_zero_total() -> None:
     html = c.waterfall("t", [("a", None), ("b", None)])
-    assert "Known: 0" in html
+    assert _waterfall_total_label(html) == "Known: 0"
     assert "≥" not in html
 
 
