@@ -981,6 +981,29 @@ def _build_subagent_nodes(
     return nodes
 
 
+def _append_unvisited_subagents(
+    nodes: list[SubagentNode],
+    agent_map: dict[str, tuple[dict, Path]],
+    parent_depth: int,
+    visited: set[str],
+) -> None:
+    """Keep mapped descendants whose parent's spawn records were unreadable.
+
+    Resolve normal record-based edges first. Remaining files have known session
+    membership but no recoverable parent edge, so attach them at this root while
+    preserving their metadata depth. Shallower nodes get the first chance to
+    claim their own descendants, independent of filename order.
+    """
+    for tool_id, (meta, child_path) in sorted(
+        agent_map.items(), key=lambda entry: int(entry[1][0].get("spawnDepth") or 1)
+    ):
+        if str(child_path.resolve()) in visited:
+            continue
+        node = _try_make_subagent_node(child_path, meta, tool_id, parent_depth, agent_map, visited)
+        if node is not None:
+            nodes.append(node)
+
+
 def read_session_tree(
     path: Path,
     *,
@@ -1021,6 +1044,7 @@ def read_session_tree(
         node = _try_make_subagent_node(child_path, {}, None, 0, agent_map, visited)
         if node is not None:
             tree.subagents.append(node)
+    _append_unvisited_subagents(tree.subagents, agent_map, 0, visited)
 
     # Native gptme sibling subagents
     native_nodes: dict[Path, SubagentNode] = {}
@@ -1065,8 +1089,10 @@ def read_session_tree(
                 visited,
                 depth_override=depth,
             )
-            if node is None:
-                continue
+            # A missing teammate transcript must not hide its independently
+            # discovered subagents or sub-team config. No placeholder transcript
+            # is invented; surviving children attach to the nearest readable lead.
+            children = node.children if node is not None else []
             # Re-level any nested subagents of the teammate relative to the lead.
             for wf_path in tm_workflows:
                 if str(wf_path.resolve()) in visited:
@@ -1081,11 +1107,18 @@ def read_session_tree(
                     depth_override=depth + 1,
                 )
                 if wf_node is not None:
-                    node.children.append(wf_node)
-            _relevel_depths(node.children, depth + 1)
+                    children.append(wf_node)
+            _append_unvisited_subagents(children, tm_agent_map, depth, visited)
+            _relevel_depths(children, depth + 1)
             # Support nested teams if a teammate itself led a sub-team (cycle-safe via visited).
-            _attach_teammates(tm_path, node.records, node.children, depth + 1)
-            target_children.append(node)
+            visited.add(str(tm_path.resolve()))
+            _attach_teammates(
+                tm_path, node.records if node is not None else [], children, depth + 1
+            )
+            if node is not None:
+                target_children.append(node)
+            else:
+                target_children.extend(children)
 
     _attach_teammates(parent_jsonl, parent_records, tree.subagents, 1)
 
