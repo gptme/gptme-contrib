@@ -94,9 +94,59 @@ def test_ranked_bars_folds_tail_into_other() -> None:
     assert "Other (16)" in html
 
 
-def test_waterfall_unknown_step_marks_total_as_lower_bound() -> None:
+def _waterfall_total_label(html: str) -> str:
+    labels = re.findall(r'<text class="viz-val"[^>]*>(.*?)</text>', html)
+    return re.sub(r"<[^>]+>", "", labels[-1])
+
+
+@pytest.mark.parametrize("step", [100, -100])
+def test_waterfall_dense_unknown_total_wraps_qualifier(step) -> None:
+    html = c.waterfall(
+        "t", [("unknown", None)] + [(str(i), step) for i in range(15)], unit="$"
+    )
+    assert _waterfall_total_label(html) == f"Known: {c.fmt_num(15 * step, '$')}"
+    qualifier_offset = -12 if step > 0 else 0
+    assert f'dy="{qualifier_offset}">Known: </tspan>' in html
+    assert f'dy="12">{c.fmt_num(15 * step, "$")}</tspan>' in html
+    # The upper tspan can land at baseline zero; include its glyphs in the SVG.
+    assert 'viewBox="0 -16 880 240"' in html
+
+
+def test_waterfall_unknown_step_labels_known_subtotal_without_a_bound() -> None:
     html = c.waterfall("t", [("a", 10), ("b", None)])
-    assert "≥ 10" in html and "unknown" in html
+    assert _waterfall_total_label(html) == "Known: 10" and "unknown" in html
+    assert "Total (known part)" in html
+    assert "≥" not in html
+
+
+@pytest.mark.parametrize("gross", [100, -100, 0])
+def test_waterfall_unknown_signed_step_cannot_claim_a_lower_bound(gross) -> None:
+    partial = c.waterfall("Net revenue", [("gross", gross), ("refund", None)], unit="$")
+    complete = c.waterfall(
+        "Net revenue", [("gross", gross), ("refund", -200)], unit="$"
+    )
+    assert _waterfall_total_label(partial) == f"Known: {c.fmt_num(gross, '$')}"
+    assert "≥" not in partial
+    complete_labels = re.findall(r'<text class="viz-val"[^>]*>([^<]*)</text>', complete)
+    assert complete_labels[-1] == c.fmt_num(gross - 200, "$")
+    assert "Known:" not in complete
+    assert "known part" not in complete
+
+
+def test_waterfall_table_marks_running_subtotals_after_unknown_step() -> None:
+    html = c.waterfall("t", [("a", 100), ("b", None), ("c", -30)], unit="$")
+    assert "<tr><td>a</td><td>$100</td><td>$100</td></tr>" in html
+    assert "<tr><td>b</td><td>—</td><td>Known: $100</td></tr>" in html
+    assert "<tr><td>c</td><td>-$30</td><td>Known: $70</td></tr>" in html
+    assert "running $100" in html
+    assert "known subtotal $70" in html
+    assert "running $70" not in html
+
+
+def test_waterfall_all_unknown_steps_do_not_claim_a_zero_total() -> None:
+    html = c.waterfall("t", [("a", None), ("b", None)])
+    assert _waterfall_total_label(html) == "Known: 0"
+    assert "≥" not in html
 
 
 def test_axis_ticks_are_round() -> None:

@@ -1100,7 +1100,8 @@ def waterfall(
 ) -> str:
     """A total built step by step: floating increments, then the total column.
     A step whose value is None is drawn as an unknown (hatched outline) and
-    stops the running total from claiming to be complete."""
+    stops the running total from claiming to be complete. Unknown signed steps
+    leave a known subtotal, not a lower bound on the final total."""
     W, H, L, R, T, B = 880, 200, 48, 8, 16, 176
     running = 0.0
     known = True
@@ -1120,12 +1121,14 @@ def waterfall(
     axis_span = (vmax - vmin) or 1.0
     slot = (W - L - R) / (len(steps) + 1)
     bw = min(48.0, slot * 0.6)
+    view_top = 0
     out = [
         _y_axis(vmax, T, B, L, W - R, unit)
         if ticks is None
         else _y_axis_range(vmin, vmax, ticks, T, B, L, W - R, unit)
     ]
     base = 0.0
+    complete = True
 
     def y(v: float) -> float:
         return B - (B - T) * ((v - vmin) / axis_span)
@@ -1135,6 +1138,7 @@ def waterfall(
         cx = L + slot * (i + 0.5)
         xs.append(cx)
         if v is None:
+            complete = False
             out.append(
                 f'<rect x="{cx - bw / 2:.1f}" y="{T}" width="{bw:.1f}" height="{max(y(base) - T, 1.0):.1f}" rx="4" '
                 f'fill="none" stroke="var(--viz-ink2)" stroke-dasharray="4 3" data-tip="{_tip(name, "unknown")}" tabindex="0"/>'
@@ -1146,9 +1150,10 @@ def waterfall(
         y_top, y_bot = y(max(base, base + v)), y(min(base, base + v))
         sign = "+" if i and v > 0 else ""
         label_y = y_top - 4 if v >= 0 else y_bot + 12
+        running_label = "running" if complete else "known subtotal"
         out.append(
             f'<path d="{_bar_path(cx - bw / 2, y_top, bw, max(y_bot - y_top, 1), up=v >= 0)}" fill="var(--s1)" '
-            f'data-tip="{_tip(name, sign + fmt_num(v, unit), f"running {fmt_num(base + v, unit)}")}" tabindex="0"/>'
+            f'data-tip="{_tip(name, sign + fmt_num(v, unit), f"{running_label} {fmt_num(base + v, unit)}")}" tabindex="0"/>'
             f'<text class="viz-val" x="{cx:.1f}" y="{label_y:.1f}" text-anchor="middle">{escape(sign + fmt_num(v, unit))}</text>'
         )
         if i + 1 < len(steps):
@@ -1162,21 +1167,39 @@ def waterfall(
     label = total_label + ("" if known else " (known part)")
     tot_top, tot_bot = y(max(running, 0.0)), y(min(running, 0.0))
     tot_label_y = tot_top - 4 if running >= 0 else tot_bot + 12
+    total_value = escape(fmt_num(running, unit))
+    if not known:
+        if len("Known: " + fmt_num(running, unit)) * 6 > slot:
+            # Keep both lines outside the bar, above positive totals and below
+            # negative totals. Extra footer space separates them from x labels.
+            H += 24
+            view_top = -16
+            qualifier_offset = -12 if running >= 0 else 0
+            total_value = (
+                f'<tspan x="{cx:.1f}" dy="{qualifier_offset}">Known: </tspan>'
+                f'<tspan x="{cx:.1f}" dy="12">{total_value}</tspan>'
+            )
+        else:
+            total_value = "Known: " + total_value
     out.append(
         f'<path d="{_bar_path(cx - bw / 2, tot_top, bw, max(tot_bot - tot_top, 1), up=running >= 0)}" fill="var(--viz-ink2)" '
         f'data-tip="{_tip(label, fmt_num(running, unit))}" tabindex="0"/>'
-        f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{escape(("≥ " if not known else "") + fmt_num(running, unit))}</text>'
+        f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{total_value}</text>'
     )
     out.append(
         _x_labels([n for n, _ in steps] + [total_label], xs, H - 6, max_labels=20)
     )
-    svg = f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, quote=True)}">{"".join(out)}</svg>'
+    svg = f'<svg viewBox="0 {view_top} {W} {H - view_top}" role="img" aria-label="{escape(title, quote=True)}">{"".join(out)}</svg>'
     rows = []
     acc = 0.0
+    complete = True
     for name, v in steps:
         if v is not None:
             acc += v
-        rows.append([name, fmt_num(v, unit), fmt_num(acc, unit)])
+        else:
+            complete = False
+        subtotal = ("" if complete else "Known: ") + fmt_num(acc, unit)
+        rows.append([name, fmt_num(v, unit), subtotal])
     table = _table(["Step", "Adds", "Running"], rows)
     return _figure(title, svg, note=note, table=table)
 
