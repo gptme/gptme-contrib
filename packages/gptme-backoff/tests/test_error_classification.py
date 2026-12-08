@@ -375,3 +375,18 @@ async def test_retry_classified_partial_async_callable_objects() -> None:
     result = await svc()
     assert result == "42!"
     assert calls["n"] == 3
+
+
+def test_retry_classified_keeps_class_factory_partials_sync() -> None:
+    """Calling a class only constructs it, even if its instances are async callables."""
+
+    class Client:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def __call__(self) -> str:
+            return self.url
+
+    client = retry_classified()(functools.partial(Client, "u"))()
+    assert isinstance(client, Client)
+    assert client.url == "u"

@@ -357,6 +357,25 @@ async def test_retry_file_op_retries_partial_async_callable_objects():
     assert call_count[0] == 2
 
 
+@pytest.mark.parametrize("preset", [retry_api_call, retry_file_op])
+def test_presets_keep_class_factory_partials_sync(preset):
+    """Calling a class only constructs it, even if its instances are async callables."""
+
+    class Client:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def __call__(self) -> str:
+            return self.url
+
+    factory = preset(max_attempts=2, min_wait=0, max_wait=0)(
+        functools.partial(Client, "u")
+    )
+    client = factory()
+    assert isinstance(client, Client)
+    assert client.url == "u"
+
+
 # ---- Wait-curve contract (gptme/gptme-contrib#2586) ----
 #
 # Base wait before retry n (n=1 after the first failure):
