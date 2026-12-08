@@ -220,7 +220,8 @@ def _set_effect(pipeline: Pipeline) -> SetEffect | Literal["unknown"]:
         return "unknown"
     if head.value != "set":
         return None
-    if lead or any(word.dynamic for word in stage):
+    # Opening/duplicating a redirection can fail before the builtin runs.
+    if pipeline.has_redirections or lead or any(word.dynamic for word in stage):
         return "unknown"
     effect: SetEffect = None
     args = [word.value for word in stage[1:]]
@@ -293,9 +294,12 @@ def evaluate(command: str) -> str | None:
         if len(pipeline.stages) < 2:
             continue
         gated = [_is_gated(stage) for stage in pipeline.stages]
-        if any(gated) and any(
-            not g and not _is_benign(stage)
-            for g, stage in zip(gated, pipeline.stages, strict=True)
+        if sum(gated) > 1 or (
+            any(gated)
+            and any(
+                not g and not _is_benign(stage)
+                for g, stage in zip(gated, pipeline.stages, strict=True)
+            )
         ):
             return MASKED_REASON
         if pipefail[idx]:

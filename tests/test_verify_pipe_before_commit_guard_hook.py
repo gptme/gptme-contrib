@@ -185,6 +185,8 @@ def test_denies_masked_claim_before_any_later_command(command: str) -> None:
         "git push | pytest",
         "coordination work-claim owner a | git commit -F -",
         "gh pr create --fill | coordination work-claim owner a",
+        "git commit -m x | git push",
+        "git-safe-commit --scope-only f | git-safe-push-master",
     ],
 )
 def test_publication_inside_a_pipeline_with_a_check(prefix: str, command: str) -> None:
@@ -251,6 +253,9 @@ def test_proven_pipefail_allows(command: str) -> None:
         "set -o pipefail; set +o pipefail; pytest | tail && git push",
         "cd pkg && set -o pipefail; pytest | tail && git push",
         "set -e x -o pipefail; pytest | tail && git push",
+        "set -o pipefail < /nonexistent/guard-input; pytest | tail && git push",
+        "set -o pipefail > /nonexistent/guard-output; pytest | tail && git push",
+        "2>&9 set -o pipefail; pytest | tail && git push",
     ],
 )
 def test_unproven_pipefail_still_denies(command: str) -> None:

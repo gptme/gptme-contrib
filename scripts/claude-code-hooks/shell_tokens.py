@@ -98,6 +98,7 @@ class Pipeline:
 
     stages: tuple[tuple[Word, ...], ...]
     separator: Operator
+    has_redirections: bool = False
 
 
 def split_commands(command: str) -> list[tuple[Word, ...]]:
@@ -117,11 +118,15 @@ def split_pipelines(command: str, *, redirects: bool = False) -> list[Pipeline]:
     """
     pipelines: list[Pipeline] = []
     stages: list[tuple[Word, ...]] = []
-    for words, op in _Scanner(command, redirects=redirects).run():
+    scanner = _Scanner(command, redirects=redirects)
+    has_redirections = False
+    for index, (words, op) in enumerate(scanner.run()):
         stages.append(words)
+        has_redirections |= index in scanner.redirected_commands
         if op != "|":
-            pipelines.append(Pipeline(tuple(stages), op))
+            pipelines.append(Pipeline(tuple(stages), op, has_redirections))
             stages = []
+            has_redirections = False
     return pipelines
 
 
@@ -134,6 +139,7 @@ class _Scanner:
         self.words: list[Word] = []
         self.frags: list[Fragment] | None = None  # word in progress, if any
         self.redirect_target = False  # next word is a redirection target
+        self.redirected_commands: set[int] = set()
 
     def run(self) -> list[tuple[tuple[Word, ...], Operator]]:
         text = self.text
@@ -210,6 +216,7 @@ class _Scanner:
             j += 1  # ``N>&M`` / ``N<&M`` duplication; target is the next word
         if j < len(text) and text[j] in "<>&(|":
             raise Unsupported("unsupported redirection form")
+        self.redirected_commands.add(len(self.commands))
         self.redirect_target = True
         self.pos = j
 

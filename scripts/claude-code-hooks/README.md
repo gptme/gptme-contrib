@@ -567,7 +567,9 @@ grammar over `shell_tokens.split_pipelines(..., redirects=True)`:
   `source`/`.` all remove the proof. So do `command`, `builtin`, `eval` and
   dynamic command names: they may invoke an option-changing builtin in the
   parent shell, so even harmless uses conservatively invalidate the proof.
-  `PIPESTATUS` checks are not modelled; use pipefail or a separate call.
+  A redirected `set` never grants proof: opening a file or duplicating a
+  closed descriptor can fail before the builtin runs. `PIPESTATUS` checks
+  are not modelled; use pipefail or a separate call.
 
 Denied (unless pipefail is proven):
 
@@ -579,7 +581,9 @@ Denied (unless pipefail is proven):
 
 Always denied: a publication in the same pipeline as a non-benign stage
 (`pytest | git commit -F -`, `git push | pytest`). Pipefail cannot order
-concurrent stages. `printf msg | git commit -F -` stays allowed.
+concurrent stages. Multiple publications in one pipeline (`git commit -m x |
+git push`) are also denied for the same reason. `printf msg | git commit -F -`
+stays allowed.
 
 Refused as unsupported when the text could publish or claim (quote-stripped
 markers such as `commit`, `push`, `gh ... pr`, `work-claim`):
