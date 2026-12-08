@@ -1,5 +1,6 @@
 """Tests for MIME email construction in gptmail."""
 
+import re
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import parseaddr
@@ -179,3 +180,16 @@ def test_send_to_header_non_ascii_name_is_deliverable(tmp_path, monkeypatch):
     to_header = parsed["To"]
     addrs = [addr for _, addr in getaddresses([to_header])]
     assert "recipient@example.com" in addrs, f"To header undeliverable: {to_header!r}"
+
+
+def test_composed_message_id_is_rfc5322_valid_with_sender_domain(email_agent):
+    """A domainless <uuid> is replaced by the relay, breaking reply joins."""
+    message_id = email_agent.compose("to@example.org", "Subject", "Body")
+    assert re.fullmatch(r"<[0-9a-f-]{36}@example\.com>", message_id)
+    draft = email_agent.email_dir / "drafts" / email_agent._format_filename(message_id)
+    assert f"Message-ID: {message_id}" in draft.read_text()
+
+
+def test_message_id_domain_falls_back_without_leaking_hostname(email_agent):
+    email_agent.own_email = "not-an-address"
+    assert email_agent._generate_message_id().endswith("@localhost>")

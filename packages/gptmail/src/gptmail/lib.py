@@ -1097,13 +1097,18 @@ class AgentEmail:
         callback_func(*legacy_args, **extra_kwargs)
 
     def _generate_message_id(self) -> str:
-        """Generate a unique message ID.
+        """Generate a unique, RFC 5322-valid message ID: ``<uuid@sender-domain>``.
 
-        Returns:
-            A unique message ID in the format <uuid>.
+        A msg-id needs an ``@``. A bare ``<uuid>`` is invalid, and Gmail replaced
+        it on send, so recipients replied to an ID that was never stored and no
+        reply could be joined back to the sent message. The domain comes from
+        the agent's own address, never the host name.
         """
-        unique_id = str(uuid.uuid4())
-        return f"<{unique_id}>"
+        _, at, domain = self.own_email.rpartition("@")
+        domain = domain.strip().lower()
+        if not at or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain):
+            domain = "localhost"
+        return f"<{uuid.uuid4()}@{domain}>"
 
     def _preserve_edited_draft(self, content: str) -> Path | None:
         """Save a draft edit that missed delivery as a new, sendable draft.
