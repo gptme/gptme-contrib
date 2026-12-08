@@ -73,3 +73,17 @@ def test_community_links_allow_only_http_and_https(tmp_path: Path, registry_path
         assert f"Description {index}" in rendered
         assert data["community_plugins"][index]["url"] == ""
     assert len(data["community_plugins"]) == len(entries)
+
+
+@pytest.mark.parametrize("malformed", [None, 42, "url", ["url"]])
+def test_malformed_entry_does_not_hide_other_extensions(tmp_path: Path, malformed: object) -> None:
+    entry = {"name": "example/valid", "url": "https://example.org/plugin"}
+    (tmp_path / "community_plugins.json").write_text(json.dumps({"entries": [malformed, entry]}))
+
+    output = tmp_path / "site"
+    data = generate(tmp_path, output, base_url="-")
+
+    assert data["community_plugins"] == [malformed, entry]
+    rendered = (output / "index.html").read_text()
+    assert 'href="https://example.org/plugin"' in rendered
+    assert "example/valid" in rendered

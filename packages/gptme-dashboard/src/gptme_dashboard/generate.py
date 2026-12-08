@@ -1299,7 +1299,7 @@ def scan_community_plugins(workspace: Path) -> list[dict]:
         data = json.loads(json_path.read_text())
         entries = list(data.get("entries", []))
         for entry in entries:
-            if "url" not in entry:
+            if not isinstance(entry, dict) or "url" not in entry:
                 continue
             value = entry["url"]
             url = value.strip() if isinstance(value, str) else ""
