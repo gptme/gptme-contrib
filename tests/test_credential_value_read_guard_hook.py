@@ -257,6 +257,118 @@ def test_second_review_value_free_commands(command: str) -> None:
     assert not _denied(command)
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "if cd ..; then true; fi",
+        "{ cd ..; }",
+        "command cd ..",
+        "builtin cd ..",
+        "command -p builtin cd ..",
+        "! cd ..",
+    ],
+)
+def test_prefixed_directory_change_invalidates_cwd(tree: Path, prefix: str) -> None:
+    command = f"{prefix}; grep -r SECOND_SECRET ."
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree / "clean",
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree / "clean")
+
+
+@pytest.mark.parametrize(
+    "option", ["--recur", "--recursiv", "--derefer", "--dir=recurse", "--dir recurse"]
+)
+def test_abbreviated_grep_recursion_is_refused(tree: Path, option: str) -> None:
+    command = f"grep {option} SECOND_SECRET ."
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree)
+
+
+def test_bash_negated_bracket_glob_is_refused(tree: Path) -> None:
+    command = "cat .[^.]*"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_posix_grep_environment_is_refused(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, inherited: bool
+) -> None:
+    command = "grep SECOND_SECRET -c .env"
+    if inherited:
+        monkeypatch.setenv("POSIXLY_CORRECT", "1")
+    else:
+        monkeypatch.delenv("POSIXLY_CORRECT", raising=False)
+        command = "POSIXLY_CORRECT=1 " + command
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_rg_config_environment_is_refused(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, inherited: bool
+) -> None:
+    (tree / "hidden-only").mkdir()
+    (tree / "hidden-only" / ".env").write_text("SECOND_SECRET\n")
+    config = tree / "rg.conf"
+    config.write_text("--hidden\n")
+    command = "rg SECOND_SECRET hidden-only"
+    if inherited:
+        monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(config))
+    else:
+        monkeypatch.delenv("RIPGREP_CONFIG_PATH", raising=False)
+        command = f"RIPGREP_CONFIG_PATH={config} " + command
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "export POSIXLY_CORRECT=1; grep SECOND_SECRET -c .env",
+        "RIPGREP_CONFIG_PATH=rg.conf; rg SECOND_SECRET clean",
+    ],
+)
+def test_reader_environment_set_in_prior_segment_is_refused(
+    tree: Path, command: str
+) -> None:
+    assert _denied(command, tree)
+
+
 # --- Allowed: value-free output, loading, and out-of-scope -----------------
 
 ALLOWED_NAMED = [

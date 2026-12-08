@@ -423,7 +423,9 @@ Reach is decided from the filesystem, never from the search pattern:
   an unresolvable directory is denied rather than assumed safe. Any `cd`,
   `pushd` or `popd` invalidates the tracked directory: the tokenizer drops
   separators, so it cannot tell whether a change ran, succeeded, or was in a
-  pipeline child. Use an absolute search root after a directory change.
+  pipeline child. Prefixes such as `if`, `{`, `command` and `builtin` do not
+  hide a change: conservatively, any word mentioning `cd`/`pushd`/`popd` as a
+  word invalidates cwd (even `echo cd`). Use an absolute search root afterwards.
   Searches that follow links (`grep -R`,
   `--dereference-recursive`, `rg -L`/`--follow`) are refused on encountering
   a symlinked directory rather than attempting an unbounded/cyclic walk.
@@ -442,9 +444,19 @@ Refused, by design:
 - **Name listings** such as `grep -oE '^[A-Z_]+=' .env`. A continuation line of
   a multiline value can look like `NAME=` and print value text, so a name
   pattern cannot prove the output value-free. Use `grep -c`/`-l`/`-q`.
-- **Brace expansion** in reader operands is refused rather than passed to
-  Python's glob, which does not implement Bash braces. Use explicit paths.
+- **Brace expansion and Bash-specific bracket patterns** (`[^...]`, POSIX
+  character classes, equivalence/collating symbols) in reader operands are
+  refused rather than approximated with Python glob. Use explicit paths.
   Function definitions mentioning a credential file are also refused.
+- **Unknown grep/rg long options**, including GNU grep abbreviations such as
+  `--recur` and `--dir=recurse`, are refused. Use supported full spellings.
+- **Reader environment settings**: grep/egrep/fgrep with `POSIXLY_CORRECT`, and
+  rg with nonempty `RIPGREP_CONFIG_PATH`, are refused because they can change
+  option parsing or inject hidden/follow flags. This includes inherited
+  settings and conservative mentions anywhere in this command or earlier
+  segments (even an empty assignment or `unset`). Separate environment setup
+  from reads to avoid mention-only false positives; remove inherited settings
+  before starting the agent, or use the deliberate override for a scoped read.
 - **Pipelines**: each pipeline stage is judged alone, so `cat .env | grep -c X`
   is denied at `cat`; write `grep -c X .env`.
 - **Wrappers** that run nested text (`bash -c`, `eval`, `env`, `sudo`, `xargs`,

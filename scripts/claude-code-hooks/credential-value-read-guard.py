@@ -30,8 +30,13 @@ The boundary is explicit and fails closed:
   quotes) is denied when the command text mentions a credential file. Commands
   that do not mention one are out of scope. A heredoc commit message that
   mentions ``.env`` is therefore a documented false positive.
-* Reader operands with brace expansion are refused (Python glob does not
-  model Bash braces). Function definitions mentioning credentials are refused.
+* Reader operands with brace expansion or Bash-specific bracket patterns
+  (``[^...]``, POSIX character classes) are refused rather than approximated
+  with Python glob. Function definitions mentioning credentials are refused.
+* Unknown grep/rg long options (including abbreviations) are refused; use
+  full supported spellings. ``POSIXLY_CORRECT`` for grep and a nonempty
+  ``RIPGREP_CONFIG_PATH`` for rg are refused, including inherited settings
+  and mentions earlier in the command. Their semantics are not modeled.
 * A recursive walk over an unresolvable directory or one too large to check
   is denied rather than assumed safe. Any directory change invalidates cwd:
   separators and shell exit statuses are not modeled, so use an absolute
@@ -219,7 +224,9 @@ class _Search:
                     self.clean = False
                     i += 0 if eq else 1
                 elif name not in _NAMES_LONG:
-                    self.clean = False
+                    # GNU grep accepts long-option abbreviations. Guessing an
+                    # unknown option is nonrecursive would silently miss reads.
+                    raise _Unresolved
                 if name in _NAMES_ONLY:
                     self.names_only = True
                 i += 1
@@ -308,6 +315,10 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
     # of interpreting an empty glob result as proof that no file is reached.
     if any(f.kind == "unquoted" and "{" in f.text for f in word.fragments):
         raise _Unresolved
+    if word.globs and any(mark in value for mark in ("[^", "[:", "[=", "[.")):
+        # Bash negation, character classes, equivalence and collating symbols
+        # do not share Python fnmatch semantics. Refuse rather than miss files.
+        raise _Unresolved
     if word.expands:
         # An unresolvable path that spells a credential name is refused;
         # other expansions are out of scope (the guard cannot know them).
@@ -366,7 +377,9 @@ def _dot_word() -> Word:
     return Word((Fragment("unquoted", "."),))
 
 
-def _segment_reason(words: tuple[Word, ...], cwd: str | None) -> str | None:
+def _segment_reason(
+    words: tuple[Word, ...], cwd: str | None, reader_env: set[str]
+) -> str | None:
     while words and words[0].value in _KEYWORDS and len(words[0].fragments) == 1:
         words = words[1:]
     lead = 0
@@ -384,6 +397,10 @@ def _segment_reason(words: tuple[Word, ...], cwd: str | None) -> str | None:
     if head.dynamic:
         return WRAPPER_REASON if mentioned else None
     if name in _READERS:
+        if (name in (_GREPS - {"rg"}) and "POSIXLY_CORRECT" in reader_env) or (
+            name == "rg" and "RIPGREP_CONFIG_PATH" in reader_env
+        ):
+            return UNRESOLVED_REASON
         try:
             reached, value_free = _segment_reaches(name, args, cwd)
         except _Unresolved:
@@ -401,10 +418,10 @@ def _next_cwd(words: tuple[Word, ...], cwd: str | None) -> str | None:
     short-circuiting, fail, or run in a pipeline child; guessing its outcome
     would make a later relative walk fail open. Absolute roots still work.
     """
-    lead = 0
-    while lead < len(words) and _ASSIGNMENT_RE.match(words[lead].value):
-        lead += 1
-    if lead < len(words) and words[lead].value in ("cd", "pushd", "popd"):
+    # Conservatively include keyword/builtin prefixes and nested command text.
+    # Even `echo cd` invalidates cwd: distinguishing shell grammar here would
+    # duplicate a parser whose separators and execution outcomes we lack.
+    if any(re.search(r"\b(?:cd|pushd|popd)\b", word.value) for word in words):
         return None
     return cwd
 
@@ -418,9 +435,20 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
         # credential file could be involved; other commands are out of scope.
         return UNSUPPORTED_REASON if _CRED_MENTION_RE.search(command) else None
     here: str | None = cwd or os.getcwd()
+    reader_env = set()
+    if "POSIXLY_CORRECT" in os.environ:
+        reader_env.add("POSIXLY_CORRECT")
+    if os.environ.get("RIPGREP_CONFIG_PATH"):
+        reader_env.add("RIPGREP_CONFIG_PATH")
     try:
         for words in commands:
-            reason = _segment_reason(words, here)
+            # Do not execute assignments or infer whether they ran/exported.
+            # A mention taints later readers, even after an unset/empty value;
+            # splitting environment setup and reads avoids this false positive.
+            for variable in ("POSIXLY_CORRECT", "RIPGREP_CONFIG_PATH"):
+                if any(variable in word.value for word in words):
+                    reader_env.add(variable)
+            reason = _segment_reason(words, here, reader_env)
             if reason is not None:
                 return reason
             here = _next_cwd(words, here)
