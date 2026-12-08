@@ -166,6 +166,10 @@ def test_package_runner_option_values(runner: str, subcommand: str) -> None:
         "pytest 2>&1 | git push",
         "set -o pipefail; pytest |& git commit",
         "coordination work-claim owner artifact:demo 2>&1 | git push",
+        "git push 2>&1 | pytest",
+        "git push | pytest 2>&1",
+        "set -o pipefail; git commit |& pytest",
+        "gh pr create 2>&1 | coordination work-claim owner artifact:demo",
     ],
 )
 def test_refuses_unsupported_same_pipeline_publication(command: str) -> None:
@@ -230,6 +234,28 @@ def test_invalid_pipefail_flags_do_not_establish_protection(flags: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "shopt",
+    [
+        "shopt -uo pipefail",
+        "shopt -u -o pipefail",
+        "builtin shopt -uo pipefail",
+        "shopt -uo pipefail | cat",
+    ],
+)
+def test_shopt_cannot_preserve_proven_pipefail(shopt: str) -> None:
+    assert (
+        guard.evaluate(f"set -o pipefail; {shopt}; pytest | cat && git commit")
+        == guard.MASKED_REASON
+    )
+    assert (
+        guard.evaluate(
+            f"set -o pipefail; {shopt}; set -o pipefail; pytest | cat && git commit"
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
     "command",
     [
         "pytest -q 2>&1 | tail -1 && git commit -m sample",
@@ -251,6 +277,8 @@ def test_refuses_relevant_unsupported_syntax(command: str) -> None:
         "pytest | cat",
         "pytest | cat 2>&1",
         "pytest 2>&1 | grep 'git push'",
+        "grep 'git push' 2>&1 | pytest",
+        "git push; printf x 2>&1 | pytest",
         "coordination work-claim test-owner artifact:demo | cat",
         "coordination work-claim test-owner artifact:demo |& cat",
         "echo data | coordination work-claim test-owner artifact:demo && echo ok",

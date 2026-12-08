@@ -173,6 +173,26 @@ def _could_be_relevant(command: str) -> bool:
                 return True
     verify = _VERIFY_MARKER.search(normalized)
     marker = verify if verify is not None else claim
+    if marker is not None:
+        # Publication can also precede verification in a concurrent pipeline.
+        # Trim unsupported redirects when classifying the stage before a pipe;
+        # keep command classification so `grep git push` is still just data.
+        for prior_pipe in _PIPE_MARKER.finditer(normalized, 0, marker.start()):
+            if _LIST_MARKER.search(
+                normalized[prior_pipe.end() : marker.start()].lstrip("&")
+            ):
+                continue
+            prefix = _LIST_MARKER.split(normalized[: prior_pipe.start()])[-1]
+            prefix = re.split(r"\d*[<>]", prefix, maxsplit=1)[0]
+            try:
+                if any(
+                    _is_gated(*_command_kind(stage))
+                    for pipeline in _pipelines(prefix)
+                    for stage in pipeline.stages
+                ):
+                    return True
+            except Unsupported:
+                pass
     pipe = _PIPE_MARKER.search(normalized, marker.end()) if marker is not None else None
     if pipe is None:
         return False
@@ -350,9 +370,10 @@ def _pipefail_before(
             success = skipped_success | ({literal} if incoming else set())
             failure = skipped_failure
         else:
-            # Unknown or wrapped set invocations cannot establish proof for the
-            # next pipeline. A pipeline stage may share the shell via lastpipe.
-            if incoming and any(base == "set" for base, _ in commands):
+            # Unknown or wrapped set/shopt invocations cannot establish proof
+            # for the next pipeline. shopt -o can also change set options; a
+            # pipeline stage may share the shell via lastpipe.
+            if incoming and any(base in {"set", "shopt"} for base, _ in commands):
                 incoming = {False}
             success = skipped_success | incoming
             failure = skipped_failure | incoming

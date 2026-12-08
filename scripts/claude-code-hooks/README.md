@@ -324,7 +324,9 @@ Run the verification or claim in its own Bash call and check the result, or
 enable pipefail before the pipeline and join dependent commands with `&&`.
 The guard tracks literal foreground `set -o pipefail` and `set +o pipefail`
 in execution order. It also supports forms such as `set -euo pipefail`.
-Other `set` invocations can invalidate the option state the guard established.
+Other `set` invocations and `shopt` (which can change `set -o` options) invalidate
+the option state the guard established. Re-establish it with a literal foreground
+`set -o pipefail` before the dependent pipeline.
 
 The shared tokenizer distinguishes actual pipelines from quoted text.
 Compound commands, background jobs, redirections, backslash-newline
