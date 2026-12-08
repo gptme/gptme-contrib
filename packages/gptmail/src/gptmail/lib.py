@@ -1106,7 +1106,8 @@ class AgentEmail:
         """
         _, at, domain = self.own_email.rpartition("@")
         domain = domain.strip().lower()
-        if not at or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", domain):
+        label = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+        if not at or not re.fullmatch(rf"{label}(?:\.{label})*", domain):
             domain = "localhost"
         return f"<{uuid.uuid4()}@{domain}>"
 

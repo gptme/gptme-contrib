@@ -190,6 +190,9 @@ def test_composed_message_id_is_rfc5322_valid_with_sender_domain(email_agent):
     assert f"Message-ID: {message_id}" in draft.read_text()
 
 
-def test_message_id_domain_falls_back_without_leaking_hostname(email_agent):
-    email_agent.own_email = "not-an-address"
+@pytest.mark.parametrize(
+    "own_email", ["not-an-address", "bot@example..com", "bot@-bad.com", "bot@"]
+)
+def test_message_id_domain_falls_back_without_leaking_hostname(email_agent, own_email):
+    email_agent.own_email = own_email
     assert email_agent._generate_message_id().endswith("@localhost>")
