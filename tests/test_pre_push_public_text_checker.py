@@ -270,17 +270,48 @@ def test_remote_url_forms_resolve_to_owner_repo(tmp_path: Path, url: str, slug: 
     assert (tmp_path / "check.log").read_text().strip() == f"--repo {slug}"
 
 
-def test_non_github_remote_skips_checker(tmp_path: Path):
+@pytest.mark.parametrize(
+    "url",
+    [
+        "git@gitlab.com:Some/Repo.git",
+        "https://git.internal.example/vendor/mirror.github.com/repo.git",
+        "ssh://git@git.internal.example/vendor/git@github.com:Some/Repo.git",
+        "https://github.com.evil.example/Some/Repo.git",
+        "https://github.com@evil.example/Some/Repo.git",
+        "git@git.internal.example:vendor/git@github.com:Some/Repo.git",
+        "/tmp/mirror.github.com:Some/Repo.git",
+    ],
+)
+def test_non_github_remote_skips_checker(tmp_path: Path, url: str):
     repo = _repo(tmp_path)
     sha = _commit(repo, "x\n", "fix: BADWORD in message")
-    result = _push(tmp_path, repo, sha, url="git@gitlab.com:Some/Repo.git")
+    result = _push(tmp_path, repo, sha, url=url)
     assert result.returncode == 0, result.stderr
     assert not (tmp_path / "check.log").exists()
 
 
-def test_color_and_external_diff_config_do_not_hide_added_lines(tmp_path: Path):
+def test_color_config_does_not_hide_added_lines(tmp_path: Path):
     repo = _repo(tmp_path)
     _git(repo, "config", "color.ui", "always")
-    _git(repo, "config", "diff.external", "/bin/true")
     sha = _commit(repo, "BADWORD\n", "fix: clean message")
     assert _push(tmp_path, repo, sha).returncode == 1
+
+
+def test_textconv_cannot_hide_raw_added_lines(tmp_path: Path):
+    repo = _repo(tmp_path)
+    converter = tmp_path / "textconv.sh"
+    marker = tmp_path / "textconv-ran"
+    converter.write_text(f'#!/bin/sh\ntouch "{marker}"\nprintf "clean\\n"\n')
+    converter.chmod(0o755)
+    _git(repo, "config", "diff.hidden.textconv", str(converter))
+    (repo / ".gitattributes").write_text("f.txt diff=hidden\n")
+    _git(repo, "add", ".gitattributes")
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    # Prove this driver really runs under git log's default and hides the text.
+    converted = _git(repo, "log", "-1", "--format=", "-p", "--", "f.txt")
+    assert marker.exists() and "BADWORD" not in converted
+    marker.unlink()
+    result = _push(tmp_path, repo, sha)
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+    assert not marker.exists()
