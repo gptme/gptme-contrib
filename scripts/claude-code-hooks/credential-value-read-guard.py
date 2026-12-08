@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook: deny Bash reads that print credential values.
+
+Tool output goes straight into the conversation and to its provider, so a
+printed key is exposed even when nothing else reads it. This hook tokenizes the
+command (see ``shell_tokens.py``) and denies a *known printing reader*
+(``cat``, ``head``, ``sed``, ``awk``, ``grep``, ``rg``, ...) that reaches a
+credential file: ``.env``, ``.env.<name>`` (not ``.example``/``.sample``/
+``.template``/``.dist``) or ``config.local.toml``.
+
+The boundary is explicit and fails closed:
+
+* A reader reaches a file by naming it, by a glob that expands to it, or by a
+  recursive ``grep -r`` / ``rg --hidden`` walk over a directory that contains
+  it. Reach is decided from the filesystem, never from what the search pattern
+  matches. (A pattern-based check drops lines of a multiline quoted value that
+  have no ``=``, so ``grep -rn SECOND_SECRET .`` leaked the second line.)
+* Only value-free output is allowed: ``grep``/``rg`` with ``-l``, ``-c`` or
+  ``-q`` (file names, counts, exit status) using a short whitelist of other
+  flags. Listing names with ``grep -o '^[A-Z_]+='`` is **not** supported: a
+  continuation line of a multiline value can look like ``NAME=`` and print
+  value text. ``source .env`` / ``. .env`` / ``test -f .env`` / ``wc`` are not
+  readers and stay allowed.
+* Wrappers that run nested text (``bash -c``, ``eval``, ``env``, ``xargs``,
+  ``find -exec``, ``ssh``, ``python -c`` ...) are denied when any argument
+  mentions a credential file; the guard does not interpret nested programs.
+* Syntax outside the tokenizer model (heredocs, redirections, command
+  substitution, backslash-newline, subshells, background ``&``, unbalanced
+  quotes) is denied when the command text mentions a credential file. Commands
+  that do not mention one are out of scope. A heredoc commit message that
+  mentions ``.env`` is therefore a documented false positive.
+* A recursive walk over an unresolvable directory (``cd "$DIR" && grep -r``)
+  or one too large to check is denied rather than assumed safe.
+
+Override for a deliberate, scoped read: prefix ``AGENT_ALLOW_CREDENTIAL_READ=1``
+(or ``BOB_ALLOW_CREDENTIAL_READ=1``) to that command.
+
+Not covered (this is a mistake guard, not a sandbox): xtrace (``bash -x``),
+``env``/``systemctl`` dumps, unit-file reads, and any program not listed above
+(``curl -d @.env``, ``uv run``, ``make``). Deny reasons are generic and never
+echo the command.
+
+Wire it in ``~/.claude/settings.json``::
+
+    {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+      "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/credential-value-read-guard.py"}]}]}}
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import glob
+import json
+import os
+import re
+import sys
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+# Sibling import that works for direct invocation and for importlib loading.
+_HOOK_DIR = str(Path(__file__).resolve().parent)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
+
+from shell_tokens import Fragment, Word, split_commands  # noqa: E402
+
+_CRED_NAME_RE = re.compile(
+    r"^(?:\.env(?:\.(?!(?:.*\.)?(?:example|sample|template|dist)$)[\w.\-]+)?"
+    r"|config\.local\.toml)$"
+)
+# Substring screen for text the tokenizer cannot parse; deliberately loose.
+_CRED_MENTION_RE = re.compile(r"\.env(?:\.[\w.\-]*)?(?![\w\-])|config\.local\.toml")
+_OVERRIDE_RE = re.compile(r"^(?:AGENT|BOB)_ALLOW_CREDENTIAL_READ=1$")
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+_READERS = {
+    "cat", "tac", "head", "tail", "less", "more", "most", "sed", "awk", "gawk",
+    "mawk", "nawk", "grep", "egrep", "fgrep", "rg", "ag", "ack", "bat", "batcat",
+    "nl", "cut", "sort", "uniq", "paste", "strings", "xxd", "od", "hexdump",
+    "base64", "fold", "fmt", "column", "diff", "cmp", "comm", "join", "pr", "rev",
+    "jq", "yq", "dd", "tee",
+}  # fmt: skip
+_GREPS = {"grep", "egrep", "fgrep", "rg"}
+_WRAPPERS = {
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "exec", "command",
+    "builtin", "env", "sudo", "doas", "nohup", "time", "timeout", "nice",
+    "ionice", "xargs", "find", "watch", "script", "stdbuf", "setsid", "ssh",
+    "perl", "ruby", "node", "php", "uv", "uvx", "npx", "for", "case", "select",
+}  # fmt: skip
+# Compound-command keywords that prefix a simple command (``{ cat .env; }``).
+_KEYWORDS = {"{", "!", "then", "do", "else", "elif", "if", "while", "until"}
+_INTERPRETER_RE = re.compile(r"^(?:python|pypy)[\d.]*$")
+
+# grep/rg flags that cannot print file content when -l/-c/-q is present.
+_NAMES_SHORT = {"grep": set("lcqnHhisIFEPwxrR"), "rg": set("lcqnHhisIFPwx")}
+_NAMES_LONG = {
+    "files-with-matches", "count", "quiet", "silent", "line-number",
+    "no-filename", "with-filename", "ignore-case", "extended-regexp",
+    "fixed-strings", "perl-regexp", "no-messages", "recursive",
+    "dereference-recursive", "hidden",
+}  # fmt: skip
+_NAMES_ONLY = {"l", "c", "q", "files-with-matches", "count", "quiet", "silent"}
+# Value-taking short options; their argument is never a path operand.
+_VALUE_SHORT = {"grep": set("efmABCdD"), "rg": set("efmABCgtTjMEr")}
+_WALK_SKIP = {".git", "node_modules", ".venv", "__pycache__", ".mypy_cache"}
+_WALK_MAX_ENTRIES = 100_000
+_WALK_MAX_SECONDS = 2.0
+
+READ_REASON = (
+    "Blocked: this command would print credential file contents (.env or "
+    "config.local.toml) into the conversation. Use grep -c/-l/-q for "
+    "presence checks, `source .env` to load values, or prefix "
+    "AGENT_ALLOW_CREDENTIAL_READ=1 for a deliberate read."
+)
+WRAPPER_REASON = (
+    "Blocked: a credential file is passed to a wrapper or interpreter this "
+    "guard does not interpret. Run the read directly, or prefix "
+    "AGENT_ALLOW_CREDENTIAL_READ=1 if it provably prints no values."
+)
+UNSUPPORTED_REASON = (
+    "Blocked: the command mentions a credential file and uses shell syntax "
+    "this guard cannot check (heredoc, redirection, substitution, "
+    "continuation, grouping, background job or unbalanced quote). Rewrite it "
+    "as simple commands, or prefix AGENT_ALLOW_CREDENTIAL_READ=1."
+)
+UNRESOLVED_REASON = (
+    "Blocked: a recursive search could reach a credential file and the "
+    "directory is unresolvable or too large to check. Name the directory "
+    "literally, exclude the credential files, or prefix "
+    "AGENT_ALLOW_CREDENTIAL_READ=1."
+)
+
+
+class _Unresolved(Exception):
+    """Reach could not be decided; the caller denies."""
+
+
+def _basename(word: Word) -> str:
+    return os.path.basename(word.value)
+
+
+def _is_cred_path(path: str) -> bool:
+    return bool(_CRED_NAME_RE.match(os.path.basename(path)))
+
+
+def _mentions(word: Word) -> bool:
+    return bool(_CRED_MENTION_RE.search(word.value))
+
+
+def _resolve(value: str, cwd: str | None) -> str:
+    value = os.path.expanduser(value)
+    if os.path.isabs(value):
+        return value
+    if cwd is None:
+        raise _Unresolved
+    return os.path.join(cwd, value)
+
+
+class _Search:
+    """Parsed operands and flags of one grep/rg command."""
+
+    def __init__(self, tool: str, args: list[Word]) -> None:
+        self.tool = tool
+        self.operands: list[Word] = []
+        self.recursive = tool == "rg"
+        self.hidden = tool != "rg"
+        self.excludes: list[str] = []
+        self.exclude_dirs: list[str] = []
+        self.names_only = False
+        self.clean = True  # every flag is in the value-free whitelist
+        has_pattern_flag = False
+        unrestricted = 0
+        i = 0
+        while i < len(args):
+            arg = args[i].value
+            if arg == "--":
+                self.operands.extend(args[i + 1 :])
+                break
+            if arg.startswith("--") and len(arg) > 2:
+                name, eq, val = arg[2:].partition("=")
+                if name in ("exclude", "exclude-dir") and eq:
+                    (self.excludes if name == "exclude" else self.exclude_dirs).append(
+                        val
+                    )
+                elif name == "glob" and tool == "rg":
+                    if not eq:
+                        i += 1
+                        val = args[i].value if i < len(args) else ""
+                    if val.startswith("!"):
+                        self.excludes.append(val[1:])
+                    self.clean = False
+                elif name in ("recursive", "dereference-recursive"):
+                    self.recursive = True
+                elif name == "directories" and val == "recurse":
+                    self.recursive = True
+                elif name == "hidden":
+                    self.hidden = True
+                elif name == "unrestricted":
+                    unrestricted += 1
+                elif name in ("regexp", "file"):
+                    has_pattern_flag = True
+                    self.clean = False
+                    i += 0 if eq else 1
+                elif name not in _NAMES_LONG:
+                    self.clean = False
+                if name in _NAMES_ONLY:
+                    self.names_only = True
+                i += 1
+                continue
+            if arg.startswith("-") and len(arg) > 1:
+                j = 1
+                while j < len(arg):
+                    ch = arg[j]
+                    if ch in _VALUE_SHORT[tool]:
+                        has_pattern_flag = has_pattern_flag or ch in "ef"
+                        self.clean = False
+                        if ch == "d" and tool == "grep":
+                            val = arg[j + 1 :] or (
+                                args[i + 1].value if i + 1 < len(args) else ""
+                            )
+                            self.recursive = self.recursive or val == "recurse"
+                        if ch == "g" and tool == "rg":
+                            val = arg[j + 1 :] or (
+                                args[i + 1].value if i + 1 < len(args) else ""
+                            )
+                            if val.startswith("!"):
+                                self.excludes.append(val[1:])
+                        if j + 1 >= len(arg):
+                            i += 1  # value is the next argument
+                        break
+                    if ch in "rR" and tool == "grep":
+                        self.recursive = True
+                    if ch == "." and tool == "rg":
+                        self.hidden = True
+                    if ch == "u":
+                        unrestricted += 1
+                    if ch in _NAMES_ONLY:
+                        self.names_only = True
+                    if ch not in _NAMES_SHORT[tool]:
+                        self.clean = False
+                    j += 1
+                i += 1
+                continue
+            self.operands.append(args[i])
+            i += 1
+        if unrestricted >= 2:
+            self.hidden = True
+        if not has_pattern_flag and self.operands:
+            self.operands.pop(0)  # the pattern
+        self.value_free = self.names_only and self.clean
+
+    def excluded(self, name: str) -> bool:
+        return any(fnmatch.fnmatch(name, pat) for pat in self.excludes)
+
+
+def _walk_reaches(root: str, search: _Search) -> bool:
+    """Bounded walk: does *root* contain a non-excluded credential file?"""
+    deadline = time.monotonic() + _WALK_MAX_SECONDS
+    seen = 0
+    for _dir, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in _WALK_SKIP
+            and not any(fnmatch.fnmatch(d, p) for p in search.exclude_dirs)
+            and (search.hidden or not d.startswith("."))
+        ]
+        seen += len(files) + len(dirs)
+        if seen > _WALK_MAX_ENTRIES or time.monotonic() > deadline:
+            raise _Unresolved
+        for name in files:
+            if _CRED_NAME_RE.match(name) and not search.excluded(name):
+                # rg skips hidden files unless asked; grep -r does not.
+                if search.hidden or not name.startswith("."):
+                    return True
+    return False
+
+
+def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> bool:
+    value = word.value
+    if word.expands:
+        # An unresolvable path that spells a credential name is refused;
+        # other expansions are out of scope (the guard cannot know them).
+        return _mentions(word)
+    literal = _is_cred_path(value) and not (search and search.excluded(_basename(word)))
+    if literal:
+        return True
+    paths = [value]
+    if word.globs or value.startswith("~"):
+        paths = glob.glob(_resolve(value, cwd))
+    for path in paths:
+        if _is_cred_path(path) and not (
+            search and search.excluded(os.path.basename(path))
+        ):
+            return True
+        if search is not None and search.recursive:
+            full = _resolve(path, cwd)
+            if os.path.isdir(full) and _walk_reaches(full, search):
+                return True
+    return False
+
+
+def _segment_reaches(name: str, args: list[Word], cwd: str | None) -> tuple[bool, bool]:
+    """Return ``(reaches_credential_file, value_free_output)`` for a reader."""
+    if name in _GREPS:
+        search = _Search(name, args)
+        operands = search.operands
+        if not operands and search.recursive:
+            operands = [_dot_word()]
+        reached = any(_operand_reaches(w, cwd, search) for w in operands)
+        return reached, search.value_free
+    operands = [w for w in args if not w.value.startswith("-")]
+    return any(_operand_reaches(w, cwd, None) for w in operands), False
+
+
+def _dot_word() -> Word:
+    return Word((Fragment("unquoted", "."),))
+
+
+def _segment_reason(words: tuple[Word, ...], cwd: str | None) -> str | None:
+    while words and words[0].value in _KEYWORDS and len(words[0].fragments) == 1:
+        words = words[1:]
+    lead = 0
+    while lead < len(words) and _ASSIGNMENT_RE.match(words[lead].value):
+        if _OVERRIDE_RE.match(words[lead].value):
+            return None
+        lead += 1
+    if lead == len(words):
+        return None
+    head, args = words[lead], list(words[lead + 1 :])
+    name = _basename(head)
+    mentioned = any(_mentions(w) for w in args)
+    if head.dynamic:
+        return WRAPPER_REASON if mentioned or lead else None
+    if name in _READERS:
+        try:
+            reached, value_free = _segment_reaches(name, args, cwd)
+        except _Unresolved:
+            return UNRESOLVED_REASON
+        return READ_REASON if reached and not value_free else None
+    if (name in _WRAPPERS or _INTERPRETER_RE.match(name)) and mentioned:
+        return WRAPPER_REASON
+    return None
+
+
+def _next_cwd(words: tuple[Word, ...], cwd: str | None) -> str | None:
+    """Track ``cd`` so relative walks resolve; None means unknown."""
+    if not words or words[0].value not in ("cd", "pushd"):
+        return cwd
+    target = words[1] if len(words) > 1 else None
+    if target is None or target.dynamic and not target.value.startswith("~"):
+        return None
+    try:
+        return os.path.normpath(_resolve(target.value, cwd))
+    except _Unresolved:
+        return None
+
+
+def evaluate(command: str, cwd: str | None = None) -> str | None:
+    """Return a generic deny reason for *command*, or None to allow it."""
+    try:
+        commands = split_commands(command)
+    except Exception:
+        # Unsupported syntax, or a tokenizer fault. Fail closed only where a
+        # credential file could be involved; other commands are out of scope.
+        return UNSUPPORTED_REASON if _CRED_MENTION_RE.search(command) else None
+    here: str | None = cwd or os.getcwd()
+    try:
+        for words in commands:
+            reason = _segment_reason(words, here)
+            if reason is not None:
+                return reason
+            here = _next_cwd(words, here)
+    except Exception:
+        return UNRESOLVED_REASON if _CRED_MENTION_RE.search(command) else None
+    return None
+
+
+def check(payload: Any) -> dict[str, Any] | None:
+    """Evaluate one Claude Code PreToolUse payload; return a deny JSON or None."""
+    if not isinstance(payload, Mapping) or payload.get("tool_name") != "Bash":
+        return None
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, Mapping):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str):
+        return None
+    cwd = payload.get("cwd")
+    reason = evaluate(command, cwd if isinstance(cwd, str) else None)
+    if reason is None:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def main() -> int:
+    try:
+        payload = json.load(sys.stdin)
+        result = check(payload)
+        if result is not None:
+            json.dump(result, sys.stdout)
+    except Exception:
+        # A broken hook envelope must never make the Bash tool unusable.
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

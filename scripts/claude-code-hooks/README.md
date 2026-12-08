@@ -398,3 +398,77 @@ must point at the guard file, and `shell_tokens.py` must sit beside it:
 `check(payload)` returns the Claude Code deny JSON or `None`, and
 `evaluate(command)` returns the reason or `None`, so other runtimes can reuse
 the matcher.
+
+## `credential-value-read-guard.py` — Deny reads that print credential values
+
+A PreToolUse hook for the Bash tool, ported from the closed #2909 on the same
+`shell_tokens.py` boundary as the gh guard. Tool output goes to the model and
+its provider, so `cat .env` exposes every key in it. The hook denies a known
+printing reader (`cat`, `head`, `tail`, `less`, `sed`, `awk`, `grep`, `rg`,
+`cut`, `bat`, `jq`, ...) that **reaches** a credential file: `.env`,
+`.env.<name>` (not `.example`/`.sample`/`.template`/`.dist`, not `.envrc`) or
+`config.local.toml`.
+
+Reach is decided from the filesystem, never from the search pattern:
+
+- naming the file, including path spellings such as `/bin/cat`, `c"a"t`,
+  `~/.config/gptme/config.local.toml`;
+- a glob that expands to it (`cat .e*`), resolved against the payload `cwd`;
+- `grep -r`/`-R`/`--recursive`/`-d recurse` (and `rg --hidden`, `-uu`, `-.`)
+  over a directory that contains one. The walk is bounded, skips `.git`,
+  `node_modules`, `.venv`, and honors `--exclude=`, `--exclude-dir=` and
+  `rg -g '!GLOB'`. A walk that is too large, or starts from an unresolvable
+  `cd "$DIR"`, is denied rather than assumed safe.
+
+This closes the #2909 multiline bypass: `grep -rn SECOND_SECRET .` over a
+`.env` whose quoted value spans lines was allowed because the old
+pattern-vs-`NAME=value` check dropped lines without `=`.
+
+Allowed (value-free or not a reader): `grep`/`rg` with `-l`, `-c` or `-q`
+using only a short whitelist of other flags, `wc`, `test -f .env`, `ls`,
+`source .env`, `. .env`, `.env.example`, and any command that does not reach a
+credential file.
+
+Refused, by design:
+
+- **Name listings** such as `grep -oE '^[A-Z_]+=' .env`. A continuation line of
+  a multiline value can look like `NAME=` and print value text, so a name
+  pattern cannot prove the output value-free. Use `grep -c`/`-l`/`-q`.
+- **Pipelines**: each pipeline stage is judged alone, so `cat .env | grep -c X`
+  is denied at `cat`; write `grep -c X .env`.
+- **Wrappers** that run nested text (`bash -c`, `eval`, `env`, `sudo`, `xargs`,
+  `find -exec`, `ssh`, `python -c`, `for`, ...) when any argument mentions a
+  credential file, and **dynamic command names** such as `$READER .env`.
+- **Unsupported syntax** (heredoc, redirection, substitution, backslash-newline,
+  grouping, background `&`, unbalanced quotes) when the command text mentions a
+  credential file. Commands that do not mention one are out of scope. A heredoc
+  commit message that mentions `.env` is therefore a documented false positive.
+
+Override for a deliberate scoped read: prefix `AGENT_ALLOW_CREDENTIAL_READ=1`
+(or `BOB_ALLOW_CREDENTIAL_READ=1`). It does not rescue unsupported syntax.
+
+Not covered (mistake guard, not a sandbox): xtrace (`bash -x`), `env` /
+`systemctl show` dumps and unit-file reads (the original port's other
+shapes, left for separate follow-ups), exfiltration via programs not listed
+(`curl -d @.env`, `uv run`, `make`), and values that only an expansion can
+name (`cat "$F"`). Reasons are generic and never echo the command; malformed
+hook JSON or a non-Bash payload is a no-op.
+
+Register it like the gh guard (`shell_tokens.py` must sit beside it):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/credential-value-read-guard.py"
+      }]
+    }]
+  }
+}
+```
+
+`check(payload)` returns the deny JSON or `None`; `evaluate(command, cwd)`
+returns the reason or `None`.

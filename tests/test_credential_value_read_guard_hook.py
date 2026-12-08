@@ -1,0 +1,358 @@
+"""Tests for the credential value-read guard (Claude Code PreToolUse hook).
+
+The guard denies known printing readers that reach a credential file, and
+commands it cannot tokenize when they mention one. It is a mistake guard, not a
+sandbox: these tests pin the supported and refused boundary.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_HOOK_DIR = Path(__file__).parent.parent / "scripts" / "claude-code-hooks"
+_GUARD_PATH = _HOOK_DIR / "credential-value-read-guard.py"
+
+if str(_HOOK_DIR) not in sys.path:
+    sys.path.insert(0, str(_HOOK_DIR))
+
+
+def _load_guard() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "credential_value_read_guard", _GUARD_PATH
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load_guard()
+
+
+@pytest.fixture()
+def tree(tmp_path: Path) -> Path:
+    """A workspace with a multiline-valued .env, config, and plain sources."""
+    (tmp_path / ".env").write_text(
+        'FIRST=1\nPRIVATE_KEY="-----BEGIN\nSECOND_SECRET\n-----END"\n'
+    )
+    (tmp_path / ".env.example").write_text("FIRST=\n")
+    (tmp_path / ".envrc").write_text("use flake\n")
+    (tmp_path / "app.py").write_text("print('hi')\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "config.local.toml").write_text("key = 'v'\n")
+    (tmp_path / "clean").mkdir()
+    (tmp_path / "clean" / "a.txt").write_text("x\n")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / ".env").write_text("ignored=1\n")
+    return tmp_path
+
+
+def _decision(command: str, cwd: Path | str | None = None) -> str | None:
+    payload: dict[str, Any] = {"tool_name": "Bash", "tool_input": {"command": command}}
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    result = guard.check(payload)
+    if result is None:
+        return None
+    output = result["hookSpecificOutput"]
+    assert output["hookEventName"] == "PreToolUse"
+    return str(output["permissionDecision"])
+
+
+def _denied(command: str, cwd: Path | None = None) -> bool:
+    return _decision(command, cwd) == "deny"
+
+
+# --- Denied: value-printing reads of named files -------------------------
+
+NAMED_READS = [
+    "cat .env",
+    "cat ./.env.local",
+    "/bin/cat .env",
+    'c"a"t .env',
+    r"\cat .env",
+    "head -5 .env",
+    "tail -n 3 .env",
+    "sed -n 1,20p ~/.config/gptme/config.local.toml",
+    "awk -F= '{print $2}' .env",
+    "grep KEY .env",
+    "grep -n KEY .env.staging",
+    "rg KEY .env",
+    "cd /tmp && tail .env | cut -d= -f2",
+    "less /home/agent/workspace/.env",
+    "bat config.local.toml",
+    'cat "$HOME/.env"',
+    # The 'names only' form leaks continuation lines of multiline values.
+    "grep -oE '^[A-Z_]+=' .env",
+    "grep -o '^SECOND_SECRET' .env",
+    # A pipeline stage that reads the file is judged on its own.
+    "cat .env | grep -oE '^[A-Z_]+='",
+    "rg -L KEY .env",
+    "grep -e KEY .env",
+    "grep -A2 -c KEY .env",
+    "grep -c --context=3 KEY .env",
+]
+
+
+@pytest.mark.parametrize("command", NAMED_READS)
+def test_denies_named_value_reads(command: str) -> None:
+    assert _denied(command)
+
+
+# --- Denied: recursive and glob reach without naming the file ------------
+
+
+def test_multiline_continuation_recursive_grep_is_denied(tree: Path) -> None:
+    # The #2909 bypass: the pattern only matches a line without '='.
+    assert _denied("grep -rn SECOND_SECRET .", tree)
+    assert _denied("grep -R SECOND_SECRET", tree)
+    assert _denied("grep -rn SECOND_SECRET " + str(tree), tree)
+    assert _denied("grep --recursive SECOND_SECRET .", tree)
+    assert _denied("grep -d recurse SECOND_SECRET .", tree)
+
+
+def test_recursion_reaches_nested_credential_file(tree: Path) -> None:
+    assert _denied("grep -rn key sub", tree)
+    assert _denied("cd sub && grep -r key .", tree)
+
+
+def test_glob_reaches_credential_file(tree: Path) -> None:
+    assert _denied("cat .e*", tree)
+    assert _denied("cat .env*", tree)
+    assert _denied("grep SECOND .env?", tree) is False  # no match, no file read
+    assert _denied("cat ./.[e]nv", tree)
+
+
+def test_rg_reaches_hidden_credential_files_only_when_hidden(tree: Path) -> None:
+    assert _denied("rg --hidden SECOND .", tree)
+    assert _denied("rg -uu SECOND .", tree)
+    assert _denied("rg -. SECOND .", tree)
+    # Default rg skips hidden files, so .env is not reached; sub/config.local.toml is.
+    assert not _denied("rg SECOND app.py", tree)
+    assert not _denied("rg SECOND clean", tree)
+    assert _denied("rg key sub", tree)
+
+
+def test_unresolvable_or_oversized_walk_fails_closed(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _denied('cd "$WORK" && grep -rn foo .', tree)
+    monkeypatch.setattr(guard, "_WALK_MAX_ENTRIES", 0)
+    assert _denied("grep -rn foo clean", tree)
+
+
+# --- Allowed: value-free output, loading, and out-of-scope -----------------
+
+ALLOWED_NAMED = [
+    "grep -c KEY .env",
+    "grep -l SUPABASE_URL .env",
+    "grep -q '^OPENROUTER_API_KEY=' .env && echo set",
+    "grep -cn KEY .env.local",
+    "rg -l KEY .env",
+    "rg -q KEY .env",
+    "wc -l .env",
+    "source .env && ./run.sh",
+    "set -a; . .env; set +a; ./run.sh",
+    "test -f .env && echo present",
+    "ls -la .env",
+    "cat .env.example",
+    "cat .env.staging.example | head -20",
+    "cat .env.local.template",
+    "grep foo .envrc",
+    "cat .venv/pyvenv.cfg",
+    "git commit -m 'document .env loading'",
+    "echo .env",
+    "AGENT_ALLOW_CREDENTIAL_READ=1 grep -n '^#' .env",
+    "BOB_ALLOW_CREDENTIAL_READ=1 cat .env",
+    "FOO=1 AGENT_ALLOW_CREDENTIAL_READ=1 cat .env",
+]
+
+
+@pytest.mark.parametrize("command", ALLOWED_NAMED)
+def test_allows_value_free_loading_and_unrelated(command: str) -> None:
+    assert not _denied(command)
+
+
+def test_allows_recursive_search_that_reaches_no_credential_file(tree: Path) -> None:
+    assert not _denied("grep -rn foo clean", tree)
+    assert not _denied("cd clean && grep -rn foo .", tree)
+    assert not _denied("grep -rn foo app.py", tree)
+
+
+def test_recursive_search_honors_excludes(tree: Path) -> None:
+    assert not _denied("grep -rn --exclude='.env*' --exclude-dir=sub foo .", tree)
+    assert _denied("grep -rn --exclude=.env foo .", tree)  # sub/config.local.toml
+    assert not _denied(
+        "grep -rn --exclude='.env*' --exclude=config.local.toml foo .", tree
+    )
+    assert not _denied("rg --hidden -g '!.env*' -g '!config.local.toml' foo .", tree)
+
+
+def test_does_not_walk_git_directory(tree: Path) -> None:
+    # Only .git/.env exists under this root; the walk skips .git.
+    (tree / "only").mkdir()
+    (tree / "only" / ".git").mkdir()
+    (tree / "only" / ".git" / ".env").write_text("x=1\n")
+    assert not _denied("grep -rn foo only", tree)
+
+
+# --- Wrappers: nested programs are not interpreted --------------------------
+
+WRAPPED = [
+    "bash -c 'cat .env'",
+    'sh -c "cat .env"',
+    "eval 'cat .env'",
+    "env cat .env",
+    "FOO=1 env cat .env",
+    "sudo cat .env",
+    "xargs cat .env",
+    "find . -name .env -exec cat {} +",
+    "ssh host 'cat .env'",
+    "python3 -c \"print(open('.env').read())\"",
+    "python3.12 -c \"print(open('.env').read())\"",
+    "perl -ne print .env",
+    "$READER .env",
+    "~/bin/cat .env",
+]
+
+
+@pytest.mark.parametrize("command", WRAPPED)
+def test_denies_wrapped_credential_reads(command: str) -> None:
+    assert _denied(command)
+
+
+def test_wrapper_without_credential_mention_is_out_of_scope() -> None:
+    assert not _denied("bash -c 'echo hi'")
+    assert not _denied("env FOO=1 ./run.sh")
+    assert not _denied("python3 script.py")
+    assert not _denied("find . -name '*.py'")
+
+
+# --- Unsupported syntax: refused only when a credential file is mentioned ---
+
+UNSUPPORTED_WITH_CRED = [
+    "cat .env > /tmp/out",
+    "cat < .env",
+    "cat \\\n.env",
+    "grep KEY $(echo .env)",
+    "cat `echo .env`",
+    "echo $(cat .env)",
+    "(cat .env)",
+    "cat .env &",
+    "if true; then cat .env; fi",
+    'for f in .env; do cat "$f"; done',
+    "{ cat .env; }",
+    "cat .env <<EOF\nx\nEOF",
+    "cat '.env",
+    "x=$'\\x41' cat .env",
+    "cat ${DIR}/.env",
+    "cat .env 'unbalanced",
+]
+
+
+@pytest.mark.parametrize("command", UNSUPPORTED_WITH_CRED)
+def test_unsupported_syntax_mentioning_credentials_is_refused(command: str) -> None:
+    assert _denied(command)
+
+
+def test_unsupported_syntax_without_credential_is_out_of_scope() -> None:
+    assert not _denied("git commit -F - <<EOF\nmessage\nEOF")
+    assert not _denied("echo $(date)")
+    assert not _denied("cat file.txt > out.txt")
+    assert not _denied("sleep 1 &")
+    assert not _denied("cat .envrc > out.txt")
+
+
+def test_override_does_not_rescue_unsupported_syntax() -> None:
+    assert _denied("AGENT_ALLOW_CREDENTIAL_READ=1 cat .env > /tmp/out")
+
+
+# --- Reasons never echo the command ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .env # TOPSECRET-marker",
+        "cat .env > TOPSECRET-marker",
+        "cat .env 'TOPSECRET-marker",
+    ],
+)
+def test_reasons_do_not_echo_command(command: str) -> None:
+    result = guard.check({"tool_name": "Bash", "tool_input": {"command": command}})
+    assert result is not None
+    reason = result["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "TOPSECRET" not in reason
+
+
+# --- Envelope handling ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        [],
+        None,
+        {"tool_name": "Read", "tool_input": {"command": "cat .env"}},
+        {"tool_name": "Bash"},
+        {"tool_name": "Bash", "tool_input": {}},
+        {"tool_name": "Bash", "tool_input": {"command": 3}},
+    ],
+)
+def test_ignores_other_payloads(payload: Any) -> None:
+    assert guard.check(payload) is None
+
+
+# --- Hook replay: in-process main() and a real subprocess -------------------
+
+
+def _payload(command: str) -> str:
+    return json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+
+
+def test_main_in_process_denies_and_allows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_payload("cat .env")))
+    assert guard.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_payload("grep -c KEY .env")))
+    assert guard.main() == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_main_survives_garbage_stdin(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO("not json"))
+    assert guard.main() == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_subprocess_replay_matches_in_process() -> None:
+    def run(command: str) -> str:
+        proc = subprocess.run(
+            [sys.executable, str(_GUARD_PATH)],
+            input=_payload(command),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        return proc.stdout
+
+    denied = json.loads(run("cat .env"))
+    assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert run("grep -q KEY .env") == ""
+    assert run("echo hello") == ""
