@@ -90,6 +90,13 @@ guard = _load_guard()
         'tmux -S "$TMUX" kill-server',
         "tmux -L default kill-server 2>/dev/null",
         "tmux -S /tmp/tmux-1000/default kill-server 2>/dev/null",
+        # Quoted $TMUX in the fallback path (delta review on #2958).
+        'tmux -S "$TMUX" kill-server 2>/dev/null',
+        'tmux -S "${TMUX%%,*}" kill-server',
+        # Follow-ups.
+        "time -p tmux kill-server",
+        "sudo --user erb tmux kill-server",
+        "pkill -f /usr/bin/tmux",
     ],
 )
 def test_denied(command: str) -> None:
@@ -121,6 +128,8 @@ def test_denied(command: str) -> None:
         "echo 'tmux kill-server' > notes.txt",
         'git commit -m "guard tmux kill-server" 2>&1 | tail -1',
         'git commit -m "pkill tmux is now denied" 2>&1',
+        'git commit -m "pkill tmux is $bad" 2>&1',
+        'pkill -f "tmux -L gf" 2>/dev/null',
         'echo "don\'t run tmux kill-server" 2>/dev/null',
         "timeout 5 tmux -L scratch kill-server",
         "timeout 5 tmux ls",
@@ -173,3 +182,15 @@ def test_own_tmux_socket_counts_as_default() -> None:
     assert guard.detect("tmux -S /tmp/tmux-1000/main kill-server", own) is not None
     assert guard.detect("tmux -S /tmp/tmux-1000/main kill-server", None) is None
     assert guard.detect("tmux -S /tmp/other/sock kill-server", own) is None
+
+
+def test_own_tmux_socket_in_fallback_path() -> None:
+    own = "/tmp/tmux-1000/main,123,0"
+    cmd = "tmux -S /tmp/tmux-1000/main kill-server 2>/dev/null"
+    assert guard.detect(cmd, own) is not None
+    assert guard.detect(cmd, None) is None
+    assert guard.detect("tmux -S /tmp/other/sock kill-server 2>/dev/null", own) is None
+
+
+def test_non_dict_tool_input_is_ignored() -> None:
+    assert guard.check({"tool_name": "Bash", "tool_input": "tmux"}) is None

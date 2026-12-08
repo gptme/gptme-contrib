@@ -60,7 +60,7 @@ import shell_tokens  # noqa: E402
 _TMUX_ARG_OPTS = frozenset("cfLST")
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _KILL_SERVER_PREFIX = "kill-ser"  # shortest unambiguous prefix of kill-server
-_TMUX_PATTERN_RE = re.compile(r"^\^?tmux(?![\w-])")
+_TMUX_PATTERN_RE = re.compile(r"^\^?(?:\S*/)?tmux(?![\w-])")
 _SOCKET_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z0-9]*[LS]")
 
 REASON = (
@@ -76,7 +76,31 @@ REASON = (
 # name -> (options that take a separate argument, positionals before the command).
 _WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
     "env": (frozenset({"-u", "--unset", "-C", "--chdir"}), 0),
-    "sudo": (frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}), 0),
+    "sudo": (
+        frozenset(
+            {
+                "-u",
+                "-g",
+                "-h",
+                "-p",
+                "-C",
+                "-D",
+                "-R",
+                "-T",
+                "-U",
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--chdir",
+                "--role",
+                "--command-timeout",
+                "--other-user",
+            }
+        ),
+        0,
+    ),
     "doas": (frozenset({"-u", "-C"}), 0),
     "timeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
     "nice": (frozenset({"-n", "--adjustment"}), 0),
@@ -116,9 +140,7 @@ _WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
     "builtin": (frozenset(), 0),
 }
 # Shell keywords that may precede a command in the same simple command.
-_KEYWORDS = frozenset(
-    {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
-)
+_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{"})
 
 
 def _strip_wrappers(argv: Sequence[str]) -> list[str]:
@@ -234,7 +256,7 @@ _FALLBACK_DEFAULT_SOCKET_RE = re.compile(
     r"|(?:^|\s)-[A-Za-z0-9]*S\s*(?:\S*/default\b|\$\{?TMUX\b|default\b)"
 )
 _HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-_DATA_CHARS_RE = re.compile(r"[\s;&|<>()`$]")
+_DATA_CHARS_RE = re.compile(r"[\s;&|<>()`]")
 
 
 def _strip_heredoc_bodies(command: str) -> str:
@@ -292,7 +314,7 @@ def _flatten_quotes(command: str) -> str | None:
     return "".join(out)
 
 
-def _detect_fallback(command: str) -> bool:
+def _detect_fallback(command: str, tmux_env: str | None = None) -> bool:
     """Regex scan for commands the tokenizer cannot model.
 
     Heredoc bodies and quoted text without command substitution are data, so
@@ -306,9 +328,14 @@ def _detect_fallback(command: str) -> bool:
         mid = m.group("mid")
         if not _SOCKET_FLAG_RE.search(mid) or _FALLBACK_DEFAULT_SOCKET_RE.search(mid):
             return True
+        own = (tmux_env or "").split(",", 1)[0]
+        if own and re.search(
+            r"(?:^|\s)-[A-Za-z0-9]*S\s*" + re.escape(own) + r"(?:\s|$)", mid
+        ):
+            return True
     for m in _FALLBACK_PKILL_RE.finditer(text):
         rest = m.group("rest")
-        hit = re.search(r"(?:^|\s)\^?tmux(?![\w-])", rest)
+        hit = re.search(r"(?:^|\s)\^?(?:\S*/)?tmux(?![\w-])", rest)
         if hit and not _SOCKET_FLAG_RE.search(rest[hit.end() :]):
             return True
     return False
@@ -325,7 +352,7 @@ def detect(command: str, tmux_env: str | None = None) -> str | None:
     try:
         commands = shell_tokens.split_commands(command)
     except shell_tokens.Unsupported:
-        return REASON if _detect_fallback(command) else None
+        return REASON if _detect_fallback(command, tmux_env) else None
     for words in commands:
         if _detect_argv([w.value for w in words], tmux_env):
             return REASON
@@ -335,7 +362,10 @@ def detect(command: str, tmux_env: str | None = None) -> str | None:
 def check(payload: dict[str, Any]) -> dict[str, Any] | None:
     if payload.get("tool_name") != "Bash":
         return None
-    command = (payload.get("tool_input") or {}).get("command")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
     if not isinstance(command, str):
         return None
     reason = detect(command, os.environ.get("TMUX"))
