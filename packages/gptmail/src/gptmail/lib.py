@@ -321,10 +321,12 @@ def _header_mentions_agent(values: list[str], own_emails: tuple[str, ...]) -> bo
     """True if any address in ``values`` is one of the agent's own addresses."""
     if not values or not own_emails:
         return False
-    addrs = {addr.lower() for _, addr in getaddresses(values) if addr}
+    # ASCII-only fold, as for the sender allowlist: `str.lower()` maps e.g.
+    # U+212A KELVIN SIGN onto `k`, so a different mailbox would match.
+    addrs = {_ascii_lower(addr) for _, addr in getaddresses(values) if addr}
     if addrs:
         return bool(addrs.intersection(own_emails))
-    blob = " ".join(values).lower()
+    blob = _ascii_lower(" ".join(values))
     return any(own in blob for own in own_emails)
 
 

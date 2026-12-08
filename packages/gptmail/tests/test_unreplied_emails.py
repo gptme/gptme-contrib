@@ -853,3 +853,10 @@ def test_sender_allowlist_uses_the_real_address_not_the_display_name(
     assert bool(senders) is expected
     if expected:
         assert senders == ["friend@example.com"]
+
+
+def test_inbound_recipient_role_does_not_fold_non_ascii_onto_own_address() -> None:
+    """U+212A KELVIN SIGN lowercases to ASCII `k`; that is a different mailbox."""
+    own = ("bob@kmail.com",)
+    assert inbound_recipient_role({"To": "Bob <bob@\u212amail.com>"}, own) is None
+    assert inbound_recipient_role({"To": "Bob <Bob@KMAIL.com>"}, own) == "to"
