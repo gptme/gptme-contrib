@@ -188,15 +188,19 @@ def _could_be_relevant(command: str) -> bool:
     normalized = re.sub(r"[;\n]\s*(?=[})])", "", normalized)
     depth = 0
     flattened: list[str] = []
-    for char in normalized:
-        if char in "{(":
-            depth += 1
-            flattened.append(" ")
-        elif char in "})":
-            depth = max(0, depth - 1)
-            flattened.append(" ")
-        else:
-            flattened.append("|" if depth and char in ";\n" else char)
+    for part in re.split(r"(&&|\|\|)", normalized):
+        if part in {"&&", "||"}:
+            flattened.append(" | " if depth else part)
+            continue
+        for char in part:
+            if char in "{(":
+                depth += 1
+                flattened.append(" ")
+            elif char in "})":
+                depth = max(0, depth - 1)
+                flattened.append(" ")
+            else:
+                flattened.append("|" if depth and char in ";\n" else char)
     normalized = "".join(flattened)
     for claim in _CLAIM_MARKER.finditer(normalized):
         pipe = _PIPE_MARKER.search(normalized, claim.end())
@@ -298,6 +302,9 @@ def _stage_argv(stage: Command) -> list[str]:
                 if words[i] == "--":
                     i += 1
                     break
+                if base == "command" and re.fullmatch(r"-[pVv]*[Vv][pVv]*", words[i]):
+                    # -v/-V only look up names; they do not run the operand.
+                    return []
                 if words[i] in value_opts:
                     i += 2
                 elif words[i].startswith("-") or _ASSIGN_RE.match(words[i]):

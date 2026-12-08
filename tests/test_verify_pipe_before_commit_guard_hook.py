@@ -189,6 +189,9 @@ def test_unrelated_script_names_are_not_verification(script: str) -> None:
         "(git push; echo done) | pytest",
         "{ { git push; echo nested; }; echo done; } | pytest",
         "{ git push; echo done; } | cat | pytest",
+        "{ git push && echo done; } | pytest",
+        "{ git push || echo failed; } | pytest",
+        "(git push && echo done) | pytest",
         "(git push) | pytest",
         "pytest | if true; then git push; fi",
     ],
@@ -266,6 +269,13 @@ def test_wrapper_option_values_preserve_command_classification(wrapper: str) -> 
         guard.evaluate(f"set -o pipefail; {wrapper} pytest | tail && git commit")
         is None
     )
+
+
+@pytest.mark.parametrize("flags", ["-v", "-V", "-pv", "-p -V"])
+def test_command_lookup_does_not_execute_verification(flags: str) -> None:
+    assert guard.evaluate(f"command {flags} pytest | cat && git push") is None
+    assert guard.evaluate(f"pytest | command {flags} git push") is None
+    assert guard.evaluate("command -p pytest | cat && git push") == guard.MASKED_REASON
 
 
 @pytest.mark.parametrize("flags", ["-Eeuo", "-euxo", "-E -eu -o", "-x -Euo"])
