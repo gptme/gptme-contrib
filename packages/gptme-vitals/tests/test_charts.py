@@ -215,6 +215,21 @@ def test_line_chart_clips_a_series_longer_than_its_labels() -> None:
     assert d is not None and d.group(1).count("L") == 1
 
 
+@pytest.mark.parametrize("trailing_value", [1e9, -1e9])
+def test_unlabelled_line_values_do_not_change_rendering(trailing_value: float) -> None:
+    labels = ["a", "b", "c"]
+    visible_series = [("long", [1, 2, None]), ("short", [4])]
+    longer_series = [("long", [1, 2, None, trailing_value]), ("short", [4])]
+    assert c.line_chart("t", labels, longer_series, baseline=3) == c.line_chart(
+        "t", labels, visible_series, baseline=3
+    )
+
+
+def test_line_endpoint_annotation_uses_last_drawn_value() -> None:
+    html = c.line_chart("t", ["a", "b", "c"], [("s", [2, 3, float("inf")])])
+    assert re.findall(r'<text class="viz-val"[^>]*>([^<]*)</text>', html) == ["3"]
+
+
 def test_sparkline_breaks_at_missing_values() -> None:
     one_run = c.sparkline([1, 2, 3])
     two_runs = c.sparkline([1, 2, None, 4, 5])

@@ -477,7 +477,7 @@ def line_chart(
     baseline_label: str = "",
 ) -> str:
     """Trend over time; 1-4 series; crosshair tooltip lists every series."""
-    series = list(series)[:MAX_SERIES]
+    series = [(name, vs[: len(labels)]) for name, vs in list(series)[:MAX_SERIES]]
     W, H, L, R, T, B = 880, height, 48, 16, 12, height - 24
     values = [
         float(v)
@@ -515,7 +515,7 @@ def line_chart(
         cur: list[tuple[float, float]] = []
         runs = []
         for i, v in enumerate(vs):
-            if i >= len(xs) or v is None or not math.isfinite(float(v)):
+            if v is None or not math.isfinite(float(v)):
                 if cur:
                     runs.append(cur)
                 cur = []
@@ -541,7 +541,10 @@ def line_chart(
                 f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="4" fill="{_color(si)}" '
                 'stroke="var(--viz-surface)" stroke-width="2"/>'
             )
-            last = next((v for v in reversed(vs) if v is not None), None)
+            last = next(
+                (v for v in reversed(vs) if v is not None and math.isfinite(float(v))),
+                None,
+            )
             if len(series) <= 3:
                 seg.append(
                     f'<text class="viz-val" x="{lx + 7:.1f}" y="{ly + 4:.1f}">{escape(fmt_num(last, unit))}</text>'
