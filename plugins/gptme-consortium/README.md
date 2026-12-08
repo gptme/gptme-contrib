@@ -41,11 +41,11 @@ result = query_consortium(
     question="For a 3-person team expecting 100K users in 2 years: "
              "modular monolith or microservices?",
     models=[
-        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-sonnet-5-5",
         "openai/gpt-5.1",
         "gemini/gemini-3-pro-preview",
     ],
-    arbiter="anthropic/claude-sonnet-4-5",
+    arbiter="anthropic/claude-sonnet-5-5",
 )
 print(result.consensus)
 print(f"confidence={result.confidence:.2f} agreement={result.agreement_score:.2f}")
@@ -60,7 +60,7 @@ for model, answer in result.responses.items():
 | Argument | Default | Notes |
 |----------|---------|-------|
 | `models` | `anthropic/claude-opus-4-5`, `openai/gpt-5.1`, `gemini/gemini-3-pro-preview`, `xai/grok-4`, `openrouter/perplexity/sonar-pro` | Any gptme model ID |
-| `arbiter` | `anthropic/claude-sonnet-4-5` | Model that writes the synthesis |
+| `arbiter` | `anthropic/claude-sonnet-5-5` | Model that writes the synthesis |
 | `confidence_threshold` | `0.8` | Passed to the synthesis step; currently informational — it does not reject low-confidence results |
 | `query_delay` | `0.5` | Seconds between model queries (rate-limit friendliness) |
 

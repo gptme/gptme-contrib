@@ -17,7 +17,7 @@ class TestConsortiumIntegration:
         """Test with actual frontier models on simple question."""
         result = query_consortium(
             question="What is 2+2?",
-            models=["anthropic/claude-sonnet-4-5", "openai/gpt-5.1"],
+            models=["anthropic/claude-sonnet-5-5", "openai/gpt-5.1"],
         )
 
         assert isinstance(result, ConsortiumResult)
@@ -31,7 +31,7 @@ class TestConsortiumIntegration:
         result = query_consortium(
             question="Why is the sky blue? Explain briefly.",
             models=[
-                "anthropic/claude-sonnet-4-5",
+                "anthropic/claude-sonnet-5-5",
                 "openai/gpt-5.1",
                 "google/gemini-3-pro",
             ],
@@ -47,7 +47,7 @@ class TestConsortiumIntegration:
         """Test that consensus improves with iterations."""
         result = query_consortium(
             question="Compare microservices vs monolith for small team",
-            models=["anthropic/claude-sonnet-4-5", "openai/gpt-5.1"],
+            models=["anthropic/claude-sonnet-5-5", "openai/gpt-5.1"],
             confidence_threshold=0.8,
             max_iterations=3,
         )
@@ -64,12 +64,12 @@ class TestConsortiumIntegration:
         """Test arbiter properly synthesizes responses."""
         result = query_consortium(
             question="What are three benefits of exercise?",
-            models=["anthropic/claude-sonnet-4-5", "openai/gpt-5.1"],
-            arbiter="anthropic/claude-sonnet-4-5",
+            models=["anthropic/claude-sonnet-5-5", "openai/gpt-5.1"],
+            arbiter="anthropic/claude-sonnet-5-5",
         )
 
         assert isinstance(result, ConsortiumResult)
-        assert result.arbiter_model == "anthropic/claude-sonnet-4-5"
+        assert result.arbiter_model == "anthropic/claude-sonnet-5-5"
         assert result.consensus
         assert result.synthesis_reasoning
         # Consensus should mention exercise benefits
@@ -84,7 +84,7 @@ class TestConsortiumIntegration:
         result = query_consortium(
             question="Name one programming language.",
             models=[
-                "anthropic/claude-sonnet-4-5",
+                "anthropic/claude-sonnet-5-5",
                 "openai/gpt-5.1",
                 "google/gemini-3-pro",
             ],

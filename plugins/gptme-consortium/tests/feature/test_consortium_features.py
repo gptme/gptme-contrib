@@ -88,7 +88,7 @@ class TestArbiterFunctionality:
 
         result = query_consortium(question="Test")
 
-        assert result.arbiter_model == "anthropic/claude-sonnet-4-5"
+        assert result.arbiter_model == "anthropic/claude-sonnet-5-5"
 
     @patch("gptme_consortium.tools.consortium._query_single_model")
     @patch("gptme_consortium.tools.consortium._synthesize_consensus")
