@@ -113,6 +113,8 @@ guard = _load_guard()
         "tmux -S /tmp/x/sock -S /tmp/tmux-1000/default kill-server",
         # Unquoted heredoc bodies run their command substitutions.
         "cat <<EOF\n$(tmux kill-server)\nEOF",
+        # Quotes are literal in a heredoc body, so this substitution still runs.
+        "cat <<EOF\n'$(tmux kill-server)'\nEOF",
         "cat <<EOF\nx `tmux kill-server` y\nEOF",
         "cat <<-EOF\n\t$(tmux kill-server)\n\tEOF\necho done",
         # Whole-body rule (third review round): nested and multi-line
@@ -195,6 +197,8 @@ def test_denied(command: str) -> None:
         "tmux -L default-x kill-server 2>/dev/null",
         # Quoted heredoc: substitutions are literal text.
         "cat <<'EOF'\n$(tmux kill-server)\nEOF",
+        # A here-string is not a heredoc header.
+        "cat <<< 'tmux kill-server' 2>/dev/null",
         # Unquoted heredoc prose without a substitution is data.
         "cat >> notes.md <<EOF\nnever run tmux kill-server\nEOF",
         "ssh host <<'EOF'\nnever run tmux kill-server here\nEOF",
