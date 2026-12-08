@@ -869,6 +869,51 @@ def test_guard_force_via_agent_neutral_flag(tmp_path: Path, monkeypatch) -> None
     assert [row["type"] for row in rows] == ["adopt", "would_deny", "force"]
 
 
+@pytest.mark.parametrize("via_fork_remote", [False, True])
+def test_push_guard_does_not_alias_unrelated_upstream(
+    tmp_path: Path, via_fork_remote: bool
+) -> None:
+    """An upstream convenience remote is not necessarily a fork parent."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if via_fork_remote:
+        subprocess.run(
+            ["git", "remote", "add", "fork", "git@github.com:agent/workspace.git"],
+            check=True,
+        )
+    db_path = tmp_path / "coord.db"
+    unrelated_key = "pr-branch:library/tools#feat"
+    with CoordinationDB(db_path) as db:
+        assert WorkClaimManager(db).claim("other-agent", unrelated_key)
+
+    assert (
+        run_push_guard(
+            ["refs/heads/feat abc123 refs/heads/feat def456"],
+            worktree_root=tmp_path / "wt",
+            brain_root=tmp_path / "brain",
+            remote_url="git@github.com:agent/workspace.git",
+            origin_url="git@github.com:agent/workspace.git"
+            if not via_fork_remote
+            else "git@github.com:library/tools.git",
+            upstream_url="git@github.com:library/tools.git"
+            if not via_fork_remote
+            else "",
+            session_id="sess-1",
+            agent_id="agent-b",
+            deny=True,
+            db_path=db_path,
+        )
+        == 0
+    )
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.get(unrelated_key).claimer == "other-agent"
+        assert work.get("pr-branch:agent/workspace#feat").claimer == "agent-b"
+
+
 def test_push_guard_aliases_fork_destination_to_upstream_slug(tmp_path: Path) -> None:
     """A fork push collides with a claim held under the upstream repo slug.
 
@@ -1023,6 +1068,58 @@ def test_push_guard_does_not_alias_unrelated_origin(
         if upstream_url:
             upstream = work.get("pr-branch:base/backend#feat")
             assert upstream and upstream.claimer == "agent-b"
+
+
+@pytest.mark.parametrize("origin_claimed", [False, True])
+def test_push_guard_unrelated_upstream_preserves_fork_origin_alias(
+    tmp_path: Path, origin_claimed: bool
+) -> None:
+    """An unrelated upstream must not suppress the genuine fork/origin alias."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for remote, slug in (
+        ("origin", "ActivityWatch/aw-server"),
+        ("fork", "TimeToBuildBob/aw-server"),
+        ("upstream", "library/tools"),
+    ):
+        subprocess.run(
+            ["git", "remote", "add", remote, f"git@github.com:{slug}.git"],
+            check=True,
+        )
+    db_path = tmp_path / "coord.db"
+    origin_key = "pr-branch:activitywatch/aw-server#feat"
+    fork_key = "pr-branch:timetobuildbob/aw-server#feat"
+    unrelated_key = "pr-branch:library/tools#feat"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("other-agent", unrelated_key)
+        if origin_claimed:
+            assert work.claim("holder-agent", origin_key)
+
+    rc = run_push_guard(
+        ["refs/heads/feat abc123 refs/heads/feat def456"],
+        worktree_root=tmp_path / "wt",
+        brain_root=tmp_path / "brain",
+        remote_url="git@github.com:TimeToBuildBob/aw-server.git",
+        session_id="sess-1",
+        agent_id="agent-b",
+        deny=True,
+        db_path=db_path,
+    )
+    assert rc == (1 if origin_claimed else 0)
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.get(unrelated_key).claimer == "other-agent"
+        assert work.get(origin_key).claimer == (
+            "holder-agent" if origin_claimed else "agent-b"
+        )
+        if origin_claimed:
+            assert work.get(fork_key) is None  # denial rolls back the fork claim
+        else:
+            assert work.get(fork_key).claimer == "agent-b"
 
 
 def test_push_guard_aliases_origin_when_no_upstream_remote(tmp_path: Path) -> None:

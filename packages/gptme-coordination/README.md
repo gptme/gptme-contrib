@@ -208,6 +208,12 @@ default, and log to `state/coordination/worktree-guard.jsonl`; set
 `AGENT_WORKTREE_PUSH_GUARD_DENY=1` to block pushes over a live sibling's branch
 claim. No hook scripts are shipped — call these from your own git hooks.
 
+Fork aliases use the `upstream` remote, or `origin` when pushing to the configured
+`fork` remote. Both require the destination and base to have the same repository
+name: an unrelated convenience remote must not create cross-project claims.
+This check is offline; renamed forks keep their destination claim without an
+inferred base alias.
+
 Each push claims its branch keys and fork aliases in one SQLite write
 transaction. A denial rolls back the entire batch, preserving prior completed
 results and live grants exactly; warn mode commits the successful claims.
