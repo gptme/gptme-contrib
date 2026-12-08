@@ -266,31 +266,47 @@ _FALLBACK_DEFAULT_SOCKET_RE = re.compile(
     r"(?:\S*/default(?![\w.-])|\$\{?TMUX\b|default(?![\w.-]))"
 )
 _HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-# Command substitutions, which bash runs inside an unquoted heredoc body.
-_SUBSTITUTION_RE = re.compile(r"\$\([^)]*\)|`[^`]*`")
+# A header line that runs a shell (``bash <<EOF``, ``cat <<EOF | sh``) executes
+# the body. ``ssh`` does not match: the shell name must start a word.
+_SHELL_WORD_RE = re.compile(
+    r"(?:^|[\s|;&(])(?:\S*/)?(?:bash|sh|zsh|dash|ksh|fish)(?=\s|$|[|;&)])"
+)
 _DATA_CHARS_RE = re.compile(r"[\s;&|<>()`]")
 
 
 def _strip_heredoc_bodies(command: str) -> str:
-    """Drop heredoc bodies: their text is stdin data, not a command.
+    """Drop heredoc bodies that cannot run anything; keep the rest whole.
 
-    A quoted delimiter (``<<'EOF'``) makes the body literal, so it is dropped.
-    An unquoted one still runs ``$(...)`` and backticks in the body, so those
-    substitutions are kept (one per line) and the prose around them dropped.
+    A body is dropped only when its header line does not feed a shell and
+    either the delimiter is quoted (``<<'EOF'``: the body is literal) or the
+    unquoted body has no ``$(`` or backtick. Otherwise the whole body stays in
+    the scan, so nested or multi-line substitutions are seen. An unterminated
+    heredoc keeps its body (fail closed).
     """
     out: list[str] = []
-    pending: list[tuple[str, bool, bool]] = []
+    # (delimiter, strip_tabs, quoted, header feeds a shell)
+    pending: list[tuple[str, bool, bool, bool]] = []
+    body: list[str] = []
     for line in command.split("\n"):
         if pending:
-            delim, strip_tabs, quoted = pending[0]
-            if (line.lstrip("\t") if strip_tabs else line) == delim:
-                pending.pop(0)
-            elif not quoted:
-                out.extend(_SUBSTITUTION_RE.findall(line))
+            delim, strip_tabs, quoted, feeds_shell = pending[0]
+            if (line.lstrip("\t") if strip_tabs else line) != delim:
+                body.append(line)
+                continue
+            text = "\n".join(body)
+            substitutes = not quoted and ("$(" in text or "`" in text)
+            if feeds_shell or substitutes:
+                out.extend(body)
+            body = []
+            pending.pop(0)
             continue
         out.append(line)
+        feeds_shell = bool(_SHELL_WORD_RE.search(line))
         for m in _HEREDOC_START_RE.finditer(line):
-            pending.append((m.group(3), m.group(1) == "-", bool(m.group(2))))
+            pending.append(
+                (m.group(3), m.group(1) == "-", bool(m.group(2)), feeds_shell)
+            )
+    out.extend(body)  # unterminated heredoc
     return "\n".join(out)
 
 

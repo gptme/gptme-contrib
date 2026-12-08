@@ -105,6 +105,16 @@ guard = _load_guard()
         "cat <<EOF\n$(tmux kill-server)\nEOF",
         "cat <<EOF\nx `tmux kill-server` y\nEOF",
         "cat <<-EOF\n\t$(tmux kill-server)\n\tEOF\necho done",
+        # Whole-body rule (third review round): nested and multi-line
+        # substitutions, and bodies run by a shell.
+        "cat <<EOF\n$(echo $(echo) && tmux kill-server)\nEOF",
+        "cat <<EOF\n$(\ntmux kill-server\n)\nEOF",
+        "cat <<EOF\n`\ntmux kill-server\n`\nEOF",
+        "bash <<EOF\ntmux kill-server\nEOF",
+        "bash <<'EOF'\ntmux kill-server\nEOF",
+        "cat <<'EOF' | sh\ntmux kill-server\nEOF",
+        "/bin/sh -s <<EOF\necho hi\ntmux kill-server\nEOF",
+        "cat <<'EOF'\nunterminated\ntmux kill-server",
     ],
 )
 def test_denied(command: str) -> None:
@@ -150,6 +160,8 @@ def test_denied(command: str) -> None:
         "cat <<'EOF'\n$(tmux kill-server)\nEOF",
         # Unquoted heredoc prose without a substitution is data.
         "cat >> notes.md <<EOF\nnever run tmux kill-server\nEOF",
+        "ssh host <<'EOF'\nnever run tmux kill-server here\nEOF",
+        "cat > f.md <<'EOF'\n$(tmux kill-server) is dangerous\nEOF\nbash f.sh",
     ],
 )
 def test_allowed(command: str) -> None:
