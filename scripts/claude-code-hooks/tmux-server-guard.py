@@ -156,9 +156,37 @@ _FALLBACK_TMUX_RE = re.compile(
 _FALLBACK_PKILL_RE = re.compile(r"\b(?:pkill|killall)\b(?P<rest>[^;&|\n]*)")
 
 
+_HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_SINGLE_QUOTED_RE = re.compile(r"'[^']*'")
+# Double-quoted text with no command substitution inside is data, not a command.
+_INERT_DOUBLE_QUOTED_RE = re.compile(r'"(?:[^"\\`$]|\\.|\$(?!\())*"')
+
+
+def _strip_heredoc_bodies(command: str) -> str:
+    """Drop heredoc bodies: their text is stdin data, never run as a command."""
+    out: list[str] = []
+    pending: list[tuple[str, bool]] = []
+    for line in command.split("\n"):
+        if pending:
+            delim, strip_tabs = pending[0]
+            if (line.lstrip("\t") if strip_tabs else line) == delim:
+                pending.pop(0)
+            continue
+        out.append(line)
+        for m in _HEREDOC_START_RE.finditer(line):
+            pending.append((m.group(3), m.group(1) == "-"))
+    return "\n".join(out)
+
+
 def _detect_fallback(command: str) -> bool:
-    """Regex scan for commands the tokenizer cannot model."""
-    for m in _FALLBACK_TMUX_RE.finditer(command):
+    """Regex scan for commands the tokenizer cannot model.
+
+    Heredoc bodies and quoted text without command substitution are data, so
+    prose that mentions the dangerous command (journals, commit messages) passes.
+    """
+    command = _strip_heredoc_bodies(command)
+    unquoted = _INERT_DOUBLE_QUOTED_RE.sub('""', _SINGLE_QUOTED_RE.sub("''", command))
+    for m in _FALLBACK_TMUX_RE.finditer(unquoted):
         if not _SOCKET_FLAG_RE.search(m.group("mid")):
             return True
     for m in _FALLBACK_PKILL_RE.finditer(command):

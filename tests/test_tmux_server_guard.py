@@ -54,6 +54,9 @@ guard = _load_guard()
         "killall tmux",
         "pkill -f 'tmux: server'",
         "pkill tmux 2>/dev/null",
+        "pkill -f 'tmux' 2>/dev/null",
+        'out="$(tmux kill-server)" 2>/dev/null',
+        "cat > f <<'EOF'\nharmless\nEOF\ntmux kill-server",
     ],
 )
 def test_denied(command: str) -> None:
@@ -79,6 +82,11 @@ def test_denied(command: str) -> None:
         "pkill -f 'tmux -L gf-fixture'",
         "pkill -f tmuxinator-helper",
         "ls ~/.tmux/resurrect",
+        # Prose about the guard in heredocs, quotes and commit messages.
+        "cat >> journal.md <<'EOF'\n- denies `tmux kill-server` without -L/-S\nEOF\necho ok",
+        "cat > f <<-EOF\n\ttmux kill-server\n\tEOF\nls 2>/dev/null",
+        "echo 'tmux kill-server' > notes.txt",
+        'git commit -m "guard tmux kill-server" 2>&1 | tail -1',
     ],
 )
 def test_allowed(command: str) -> None:
