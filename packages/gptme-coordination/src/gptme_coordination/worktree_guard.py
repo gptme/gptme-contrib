@@ -591,7 +591,10 @@ def run_push_guard(
     #     ``fork`` the fork — there is no ``upstream`` remote.
     # Prefer the explicit ``upstream`` relationship. Without it, only alias
     # ``origin`` for a push to the configured ``fork`` remote, not an arbitrary
-    # destination (offline; remote names declare the relationship).
+    # destination. Remote names alone are not a fork relationship: a checkout
+    # can have an unrelated ``upstream`` convenience remote. Keep this offline
+    # and require matching repository names for either layout. Renamed forks
+    # retain their destination claim but do not infer a base alias.
     def _remote_slugs(remote: str, *, push: bool = False) -> list[str]:
         import subprocess
 
@@ -625,7 +628,13 @@ def run_push_guard(
             if origin_url is None
             else origin_slug(origin_url or "")
         )
-    alias_slugs = [base_slug] if base_slug and base_slug != slug else []
+    alias_slugs = (
+        [base_slug]
+        if base_slug
+        and base_slug != slug
+        and base_slug.rsplit("/", 1)[-1] == slug.rsplit("/", 1)[-1]
+        else []
+    )
 
     should_deny = deny if deny is not None else _env_flag(*_PUSH_GUARD_DENY_ENV)
     try:

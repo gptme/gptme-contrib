@@ -869,6 +869,51 @@ def test_guard_force_via_agent_neutral_flag(tmp_path: Path, monkeypatch) -> None
     assert [row["type"] for row in rows] == ["adopt", "would_deny", "force"]
 
 
+@pytest.mark.parametrize("via_fork_remote", [False, True])
+def test_push_guard_does_not_alias_unrelated_upstream(
+    tmp_path: Path, via_fork_remote: bool
+) -> None:
+    """An upstream convenience remote is not necessarily a fork parent."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if via_fork_remote:
+        subprocess.run(
+            ["git", "remote", "add", "fork", "git@github.com:agent/workspace.git"],
+            check=True,
+        )
+    db_path = tmp_path / "coord.db"
+    unrelated_key = "pr-branch:library/tools#feat"
+    with CoordinationDB(db_path) as db:
+        assert WorkClaimManager(db).claim("other-agent", unrelated_key)
+
+    assert (
+        run_push_guard(
+            ["refs/heads/feat abc123 refs/heads/feat def456"],
+            worktree_root=tmp_path / "wt",
+            brain_root=tmp_path / "brain",
+            remote_url="git@github.com:agent/workspace.git",
+            origin_url="git@github.com:agent/workspace.git"
+            if not via_fork_remote
+            else "git@github.com:library/tools.git",
+            upstream_url="git@github.com:library/tools.git"
+            if not via_fork_remote
+            else "",
+            session_id="sess-1",
+            agent_id="agent-b",
+            deny=True,
+            db_path=db_path,
+        )
+        == 0
+    )
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.get(unrelated_key).claimer == "other-agent"
+        assert work.get("pr-branch:agent/workspace#feat").claimer == "agent-b"
+
+
 def test_push_guard_aliases_fork_destination_to_upstream_slug(tmp_path: Path) -> None:
     """A fork push collides with a claim held under the upstream repo slug.
 
