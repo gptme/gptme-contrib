@@ -473,3 +473,58 @@ def test_fractional_timestamp_precision_is_portable(fraction):
 
     stamp = _timestamp("2026-12-08T09:00:00." + fraction + "Z")
     assert stamp.microsecond == int((fraction + "000000")[:6])
+
+
+@pytest.mark.parametrize("thread", [[], [{**MESSAGE, "id": "ancestor"}]])
+def test_thread_must_include_requested_message(api, thread):
+    t, _, _, replies, _ = api
+    reply(replies, {**MESSAGE, "thread": thread})
+    with pytest.raises(PlatformMailError, match="invalid_response"):
+        t.read("m1", include_thread=True)
+
+
+@pytest.mark.parametrize(
+    "timestamps, expected",
+    [
+        ({"sent_at": "2026-12-08T10:00:00Z"}, "2026-12-08T10:00:00+00:00"),
+        ({"created_at": "2026-12-08T08:00:00Z"}, "2026-12-08T08:00:00+00:00"),
+        ({"received_at": MESSAGE["received_at"]}, "2026-12-08T09:00:00+00:00"),
+        (
+            {"sent_at": None, "created_at": "2026-12-08T08:00:00Z"},
+            "2026-12-08T08:00:00+00:00",
+        ),
+        (
+            {
+                "sent_at": "2026-12-08T10:00:00Z",
+                "created_at": "2026-12-08T08:00:00Z",
+                "received_at": MESSAGE["received_at"],
+            },
+            "2026-12-08T10:00:00+00:00",
+        ),
+    ],
+)
+def test_sent_listing_uses_outbound_timestamps(api, timestamps, expected):
+    t, _, calls, replies, _ = api
+    item = {"id": "out1", "subject": "Sent", **timestamps}
+    reply(replies, {"items": [item], "next_cursor": None})
+    rows = t.list_inbox("sent")
+    assert rows[0][:2] == ("out1", "Sent")
+    assert rows[0][2].isoformat() == expected
+    assert parse_qs(urlsplit(calls[0][1]).query)["folder"] == ["sent"]
+
+
+@pytest.mark.parametrize(
+    "timestamps",
+    [
+        {},
+        {"sent_at": None, "created_at": None, "received_at": None},
+        {"sent_at": "invalid", "created_at": "2026-12-08T08:00:00Z"},
+    ],
+)
+def test_sent_listing_rejects_missing_or_malformed_timestamp(api, timestamps):
+    t, _, _, replies, _ = api
+    reply(
+        replies, {"items": [{"id": "out1", "subject": "Sent", **timestamps}], "next_cursor": None}
+    )
+    with pytest.raises(PlatformMailError, match="invalid_response"):
+        t.list_inbox("sent")

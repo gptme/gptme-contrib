@@ -627,7 +627,11 @@ and UTF-8 plain text/Markdown, with no caller From/mailbox or attachments. A
 returned ID means **durably queued, not delivered**; `status(id)` reads state and
 `conversation_id_for(id)` reads the mailbox-authorized conversation. Reads render
 only normalized plain-text fields; HTML fields are ignored. Content remains
-untrusted input to any consuming agent.
+untrusted input to any consuming agent. Thread reads require the returned thread
+to include the requested message; empty or ancestor-only threads are rejected.
+`list_inbox("sent")` uses the first non-null timestamp from `sent_at`, `created_at`,
+then `received_at` (for older responses). Inbox/archive rows require `received_at`.
+A missing or malformed selected timestamp is an error, not a fabricated date.
 
 Each send invocation generates a unique idempotency key and preserves its exact
 payload/key through at most four HTTP attempts. To reconcile ambiguous failures

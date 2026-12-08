@@ -301,11 +301,23 @@ class PlatformMailTransport:
                 if not isinstance(items, list) or len(items) > 100:
                     raise ValueError
                 for item in items:
+                    if folder == "sent":
+                        # Queued outbound mail may not have been sent/received yet.
+                        stamp = next(
+                            (
+                                item[field]
+                                for field in ("sent_at", "created_at", "received_at")
+                                if field in item and item[field] is not None
+                            ),
+                            None,
+                        )
+                    else:
+                        stamp = item["received_at"]
                     rows.append(
                         (
                             _identifier(item["id"]),
                             _subject(item["subject"]),
-                            _timestamp(item["received_at"]),
+                            _timestamp(stamp),
                         )
                     )
                 if cursor is not None:
@@ -342,6 +354,8 @@ class PlatformMailTransport:
                     self._validate_message(message)
                     if message["conversation_id"] != result["conversation_id"]:
                         raise ValueError
+                if not any(message["id"] == mid for message in thread):
+                    raise ValueError
         except (KeyError, ValueError, TypeError):
             raise PlatformMailError("invalid_response", 200) from None
         return result
