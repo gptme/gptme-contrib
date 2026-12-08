@@ -791,19 +791,22 @@ def test_backlog_refusal_still_sends_quarantine_notices(tmp_path, env):
     assert recorder.sent == []
 
 
-def _fail(workspace, agent_email, to, subject, body):
-    raise ValueError("blocked")
-
-
 def test_failed_quarantine_notice_is_not_masked_by_backlog_refusal(tmp_path, env):
     """gptme/gptme-contrib#2972: delivery failures outrank the backlog exit."""
     env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
     _write(tmp_path, "canary.md", "alerts@canary.example", to="agent+canary@example.org")
     _backlog(tmp_path, 3)
-    code = mod.forward_untrusted(
-        tmp_path, max_age_days=None, limit=2, send=_fail, echo=lambda line: None
-    )
+    lines: list[str] = []
+    subjects: list[str] = []
+
+    def fail(workspace, agent_email, to, subject, body):
+        subjects.append(subject)
+        raise ValueError("blocked")
+
+    code = mod.forward_untrusted(tmp_path, max_age_days=None, limit=2, send=fail, echo=lines.append)
     assert code == 1
+    assert any("--baseline" in line for line in lines)
+    assert subjects == ["[QUARANTINED] message held for manual inspection"]
 
 
 def _ledger_failures(workspace: Path, message_id: str, kind: str | None) -> None:

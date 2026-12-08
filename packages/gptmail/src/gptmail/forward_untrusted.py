@@ -39,9 +39,11 @@ guards cover that:
   too and cannot resurface after a later checkout touches it. Run it once
   before enabling a timer on a freshly cloned inbox.
 - With no ordinary-forward history in the ledger, a run that would forward
-  more than ``limit`` messages forwards none of them, exits 2 and points at
+  more than ``limit`` messages forwards none of them and points at
   ``--baseline``: that count is a backlog, not new mail. Quarantine notices
-  are still sent; their ledger rows do not count as forward history.
+  are still sent; their ledger rows do not count as forward history. The run
+  exits 2 unless a delivery fails or a quarantine notice is given up, which
+  takes precedence and exits 1.
 
 A quarantine notice that fails is recorded too. After ``MAX_DELIVERY_ATTEMPTS``
 failures it is given up (``status=quarantine-notice-failed``), so a send that
