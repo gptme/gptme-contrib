@@ -182,36 +182,40 @@ def _could_be_relevant(command: str) -> bool:
     # This is a conservative marker screen after a tokenizer refusal. It makes
     # no claims about command boundaries or shell state.
     normalized = command.replace("\\\n", "").translate(_UNQUOTE).rstrip()
-    claim = _CLAIM_MARKER.search(normalized)
-    if claim is not None:
+    for claim in _CLAIM_MARKER.finditer(normalized):
         pipe = _PIPE_MARKER.search(normalized, claim.end())
         if pipe is not None:
             following = _LIST_MARKER.search(normalized, pipe.end())
             if following is not None and following.end() < len(normalized):
                 return True
-    verify = _VERIFY_MARKER.search(normalized)
-    marker = verify if verify is not None else claim
-    if marker is not None:
-        # Publication can also precede verification in a concurrent pipeline.
-        # Trim unsupported redirects when classifying the stage before a pipe;
-        # keep command classification so `grep git push` is still just data.
-        for prior_pipe in _PIPE_MARKER.finditer(normalized, 0, marker.start()):
-            if _LIST_MARKER.search(
-                normalized[prior_pipe.end() : marker.start()].lstrip("&")
+    return any(
+        _publication_near_marker(normalized, marker)
+        for pattern in (_VERIFY_MARKER, _CLAIM_MARKER)
+        for marker in pattern.finditer(normalized)
+    )
+
+
+def _publication_near_marker(normalized: str, marker: re.Match[str]) -> bool:
+    # Publication can also precede verification in a concurrent pipeline.
+    # Trim unsupported redirects when classifying the stage before a pipe;
+    # keep command classification so `grep git push` is still just data.
+    for prior_pipe in _PIPE_MARKER.finditer(normalized, 0, marker.start()):
+        if _LIST_MARKER.search(
+            normalized[prior_pipe.end() : marker.start()].lstrip("&")
+        ):
+            continue
+        prefix = _LIST_MARKER.split(normalized[: prior_pipe.start()])[-1]
+        prefix = re.split(r"\d*[<>]", prefix, maxsplit=1)[0]
+        try:
+            if any(
+                _is_gated(*_command_kind(stage))
+                for pipeline in _pipelines(prefix)
+                for stage in pipeline.stages
             ):
-                continue
-            prefix = _LIST_MARKER.split(normalized[: prior_pipe.start()])[-1]
-            prefix = re.split(r"\d*[<>]", prefix, maxsplit=1)[0]
-            try:
-                if any(
-                    _is_gated(*_command_kind(stage))
-                    for pipeline in _pipelines(prefix)
-                    for stage in pipeline.stages
-                ):
-                    return True
-            except Unsupported:
-                pass
-    pipe = _PIPE_MARKER.search(normalized, marker.end()) if marker is not None else None
+                return True
+        except Unsupported:
+            pass
+    pipe = _PIPE_MARKER.search(normalized, marker.end())
     if pipe is None:
         return False
     # Include the rest of the pipeline, not only later list commands: a

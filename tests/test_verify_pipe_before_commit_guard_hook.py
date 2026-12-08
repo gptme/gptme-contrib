@@ -172,6 +172,9 @@ def test_package_runner_option_values(runner: str, subcommand: str) -> None:
         "git push | pytest 2>&1",
         "set -o pipefail; git commit |& pytest",
         "gh pr create 2>&1 | coordination work-claim owner artifact:demo",
+        "pytest --version; git push 2>&1 | pytest",
+        "coordination work-claim owner artifact:first; gh pr create 2>&1 | "
+        "coordination work-claim owner artifact:second",
     ],
 )
 def test_refuses_unsupported_same_pipeline_publication(command: str) -> None:
