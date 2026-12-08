@@ -814,12 +814,26 @@ fi
 # Bypass for a false positive: SKIP_PUBLIC_TEXT_CHECK=1.
 _text_checker="$(git config --global --get pre-push.publicTextChecker 2>/dev/null || true)"
 _text_repo=""
-case "${2:-}" in
-    *github.com*)
-        _text_repo="$(printf '%s' "${2:-}" |
-            sed -E 's#^.*github\.com[:/]+##; s#/+$##; s#\.git$##')"
+# Parse the authority before matching: a GitHub-looking path on another forge
+# must not opt that remote into the checker. Preserve the path's original case.
+_text_remote="${2:-}"
+case "$_text_remote" in
+    *://*)
+        _text_authority="${_text_remote#*://}"
+        _text_authority="${_text_authority%%/*}"
+        _text_host="${_text_authority##*@}"
+        _text_path="${_text_remote#*://*/}"
+        ;;
+    *)
+        _text_authority="${_text_remote%%:*}"
+        _text_host="${_text_authority#*@}"
+        _text_path="${_text_remote#*:}"
         ;;
 esac
+_text_host="$(printf '%s' "$_text_host" | tr '[:upper:]' '[:lower:]')"
+if [[ "$_text_host" =~ ^(github\.com|ssh\.github\.com)(:[0-9]+)?$ ]]; then
+    _text_repo="$(printf '%s' "$_text_path" | sed -E 's#^/+##; s#/+$##; s#\.git$##')"
+fi
 if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
     [ "${SKIP_PUBLIC_TEXT_CHECK:-}" != "1" ]; then
     for _line in "${STDIN_LINES[@]}"; do
@@ -846,9 +860,13 @@ if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
         _push_text="$(
             git log --max-count=500 --format=%B "${_t_range[@]}" 2>/dev/null || true
             {
-                git log --max-count=500 --format= -p --diff-merges=remerge \
-                    "${_t_range[@]}" 2>/dev/null ||
-                    git log --max-count=500 --format= -p "${_t_range[@]}" 2>/dev/null
+                # Scan raw added lines without color or executing repository-
+                # selected diff/textconv commands. Binary document contents
+                # requiring textconv are intentionally outside this scan.
+                git log --max-count=500 --format= -p --no-color --no-ext-diff \
+                    --no-textconv --diff-merges=remerge "${_t_range[@]}" 2>/dev/null ||
+                    git log --max-count=500 --format= -p --no-color --no-ext-diff \
+                        --no-textconv "${_t_range[@]}" 2>/dev/null
             } | grep '^+' || true
         )"
         [ -n "$_push_text" ] || continue
