@@ -674,6 +674,8 @@ COMMIT_MESSAGE_HEREDOCS = [
     "git commit -m \"$(cat <<'EOF'\nfix: stop using rg and head [bug]\nEOF\n)\"",
     "gh pr create --body \"$(cat <<'EOF'\nrg and ag, grep * too\nEOF\n)\"",
     "git commit -F - <<'EOF'\nuse ack and head [bug]\nEOF",
+    "echo 'x;y' && git commit -F - <<'EOF'\nhead [bug]\nEOF",
+    "echo 'x\ny' ; gh pr create --body-file - <<'EOF'\nhead [bug]\nEOF",
 ]
 
 
@@ -683,6 +685,37 @@ def test_message_heredoc_mentioning_readers_is_allowed(
 ) -> None:
     monkeypatch.chdir(tree)
     assert not _denied(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > script.py <<'EOF'\nitems = [1, 2]\nEOF",
+        "cat <<'EOF' > README.md\nRun it? Yes.\nEOF",
+        "tee config.yaml <<'EOF'\nlist: [a, b]\nEOF",
+        "cat <<'EOF'\nUse $(ls -A) to list files.\nEOF",
+        "(cat VERSION)\nif [ -f x ]; then echo yes; fi",
+    ],
+)
+def test_reader_arguments_do_not_include_later_lines(command: str, tree: Path) -> None:
+    assert not _denied(command, tree)
+
+
+@pytest.mark.parametrize("argument", ["'x;gh y'", "'x\ngit commit -F -'", r"x\;gh\ y"])
+def test_quoted_separators_do_not_disguise_heredoc_consumer(
+    argument: str, aliased: Path
+) -> None:
+    command = f"bash -s {argument} <<'EOF'\ngrep -r KEY .\nEOF"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
 
 
 HEREDOC_STILL_RISKY = [

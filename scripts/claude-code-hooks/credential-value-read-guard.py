@@ -546,7 +546,7 @@ _WORD_END = r"(?=[\s;&|)`}<>]|$)"
 _RISKY_READER_RE = re.compile(
     r"(?:^|[\s;&|(`{])(?:[^\s;&|()`{}]*/)?"
     rf"(?P<name>{_READER_ALT}){_WORD_END}"
-    r"(?=(?P<rest>[^;&|]*))"
+    r"(?=(?P<rest>[^;&|\n]*))"
 )
 _RECURSIVE_FLAG_RE = re.compile(
     r"(?:^|\s)(?:-[A-Za-z]*[rR][A-Za-z]*|--(?:dereference-)?recursive"
@@ -595,6 +595,30 @@ def _heredoc_is_message_text(prefix: str) -> bool:
     return before.count('"') % 2 == 0 and before.count("'") % 2 == 0
 
 
+def _heredoc_command_prefix(prefix: str) -> str:
+    """Keep quoted/escaped separators inside the consumer's arguments.
+
+    This only locates a candidate for the narrow message-text whitelist; it
+    does not interpret nested shell programs or expand their arguments.
+    """
+    quote = ""
+    escaped = False
+    start = 0
+    for index, char in enumerate(prefix):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in ";&|\n":
+            start = index + 1
+    return prefix[start:]
+
+
 def _drop_printed_heredocs(command: str) -> str:
     """Remove bodies of heredocs that only feed message text to git commit or gh.
 
@@ -619,8 +643,7 @@ def _drop_printed_heredocs(command: str) -> str:
         # Join only the prefix: a continued `bash -s` changes who consumes the
         # body. Keep the original body/terminator boundaries intact below.
         prefix = _CONTINUATION_RE.sub(r"\1", command[: match.start()])
-        seg_start = max(prefix.rfind(c) for c in ";&|\n") + 1
-        if not _heredoc_is_message_text(prefix[seg_start:]):
+        if not _heredoc_is_message_text(_heredoc_command_prefix(prefix)):
             continue
         header_end = line_end + 1
         offset = header_end
@@ -660,7 +683,14 @@ def _text_reader_risk(text: str, cwd: str | None = None) -> bool:
             return True
         if name in _GREPS and _RECURSIVE_FLAG_RE.search(rest):
             return True
-        if re.search(r"[*?\[]", rest) or _LISTED_OPERAND_RE.search(rest):
+        if re.search(r"[*?\[]", rest):
+            return True
+        # Only the listing-substitution screen needs to cross a newline:
+        # `cat $(\nls -A\n)` passes generated paths to cat. Ordinary argument
+        # checks must not inherit glob/flag text from a later line or heredoc.
+        listing_rest = re.split(r"[;&|]", text[match.end() :], maxsplit=1)[0]
+        listing = _LISTED_OPERAND_RE.search(listing_rest)
+        if listing and listing.start() < len(rest):
             return True
         # Unsupported syntax cannot use the tokenized operand checker, but
         # literal aliases must not disappear merely inside $(cat settings).
