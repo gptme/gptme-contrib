@@ -92,6 +92,7 @@ from gptme_review.core import (
     summary_disclaims_coverage,
     suppression_entry,
 )
+from gptme_review.demotions import demoted_thread_identities
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -104,6 +105,7 @@ from gptme_review.lockfile_diff import (
     condense_lockfile_section,
     is_lockfile,
 )
+from gptme_review.policy import carried_non_blocking_findings
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -470,7 +472,10 @@ def build_marker_state(
             # fingerprint override.
             fp = str(kept_identity or suppression_entry(f)["fp"])
             severity = normalize_severity(f.get("severity"))
-        posted_entries.append({"fp": fp, "severity": severity})
+        entry: dict[str, object] = {"fp": fp, "severity": severity}
+        if f.get("non_blocking") and severity == "P2":
+            entry["non_blocking"] = True
+        posted_entries.append(entry)
     state: dict = {
         "sha": head_sha,
         "score": score,
@@ -508,6 +513,7 @@ def build_marker_state(
                 "severity": normalize_severity(f.get("severity")),
                 "class": normalize_finding_class(f.get("class")),
                 "source": str(f.get("aspect") or "model"),
+                **({"non_blocking": True} if f.get("non_blocking") else {}),
             }
             for f in all_advisories
         ]
@@ -644,6 +650,7 @@ def provisional_marker_state(
         "auto_resolved": (
             list(auto_resolved) if isinstance(auto_resolved, list) else []
         ),
+        "non_blocking_findings": final.get("non_blocking_findings") or [],
     }
     served = previous.get("served_through")
     if isinstance(served, str) and served:
@@ -914,6 +921,29 @@ def publish_review(
     if host is None:
         host = _bound_host()
     head_sha = full_sha[:12]
+    # A same-head re-review can omit a previously demoted finding. Preserve
+    # that decision separately from the fresh findings; omission must not
+    # turn a round-capped thread back into a blocker on unchanged lines.
+    final_state = dict(final_state)
+    advisories = final_state.get("advisories")
+    if isinstance(advisories, list) and any(
+        isinstance(entry, dict) and entry.get("non_blocking") is True
+        for entry in advisories
+    ):
+        aliases = demoted_thread_identities(
+            final_state,
+            _io.fetch_review_threads(repo, number),
+            reviewer_login=_io.REVIEWER_IDENTITY.login,
+            marker_namespace=_io.MARKER_NAMESPACE,
+        )
+        prior_demotions = final_state.get("non_blocking_findings")
+        final_state["non_blocking_findings"] = [
+            *(prior_demotions if isinstance(prior_demotions, list) else []),
+            *aliases,
+        ]
+    demotions = carried_non_blocking_findings(previous_state, final_state, full_sha)
+    if demotions or "non_blocking_findings" in final_state:
+        final_state["non_blocking_findings"] = demotions
     prior_publication_id = previous_state.get("publication_id")
     prior_publishing_sha = str(previous_state.get("publishing_sha") or "")
     # A receipt proves only the payload from that publication, not a fresh

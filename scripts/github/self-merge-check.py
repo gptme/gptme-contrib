@@ -167,10 +167,14 @@ if TYPE_CHECKING:
     # heavy gptme_review/__init__. mypy resolves annotations from the package.
     from gptme_review import merge_policy  # noqa: F401
     from gptme_review.check_runs import latest_checks  # noqa: F401
-    from gptme_review.policy import blocking_shortfall  # noqa: F401
+    from gptme_review.policy import (  # noqa: F401
+        blocking_shortfall,
+        non_blocking_finding_fps,
+    )
     from gptme_review.release_notes_exemption import verbatim_release_notes
 else:
     blocking_shortfall = _load_review_module("policy").blocking_shortfall
+    non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
     verbatim_release_notes = _load_review_module(
@@ -191,9 +195,13 @@ AI_REVIEW_CLEAN_SCORE = 5
 # check and be read as "a very bad review we can still tolerate", when it is
 # in fact a marker the rubric cannot have produced.
 AI_REVIEW_MIN_SCORE = 1
-# Only P0/P1 participate in the disposition recall guard. Lower severities do
-# not block self-merge, and the gate must never guess them into existence.
-AI_REVIEW_BLOCKING_SEVERITIES = frozenset({"P0", "P1"})
+# Severities that participate in the disposition recall guard. Operator decision
+# 2026-12-07 (`clean-is-no-literal-5of5`, the P2 half): an undisposed finding of
+# any severity at head blocks self-merge. Findings the reviewer marks
+# `non_blocking` (round cap, round-2+ test-file demotion) and late-pass advisory
+# findings stay exempt: they have no thread to dispose. The gate must never guess
+# a severity into existence.
+AI_REVIEW_BLOCKING_SEVERITIES = frozenset({"P0", "P1", "P2"})
 # GitHub labels that record an operator hold. An exact case-insensitive match
 # on any of these makes the PR permanently ineligible until the label is removed.
 _HOLD_LABELS = frozenset({"do-not-merge", "hold", "on-hold"})
@@ -1338,6 +1346,7 @@ def _ai_review_disposition_shortfall(
     score: int | None = None,
     expected_author: str | None = None,
     head_sha: str = "",
+    marker_current: bool = False,
 ) -> str | None:
     """Why the AI-review path should not satisfy the gate, or None if it may.
 
@@ -1355,8 +1364,9 @@ def _ai_review_disposition_shortfall(
       the thread outdated, i.e. the flagged lines changed after it was posted.
       Retirement alone only means a later pass omitted the finding, which is
       not evidence of a fix (ErikBjare/bob#1810, gptme/gptme-cloud#1430);
-    - **surviving P2s do not block** — they regenerate on unchanged code, so
-      gating on them is the treadmill failure mode on file;
+    - **open P2s block too** — the self-merge gate requires a disposition,
+      except for current-head reviewer demotions (round cap or test-file
+      advisory); a demotion never exempts a P0/P1 thread;
     - **an unreadable severity is not a P2** — a thread carrying our finding
       marker whose ``**P0**``/``**P1**``/``**P2**`` text does not parse blocks
       and must be disposed like a P0/P1. Defaulting it to P2 would be a
@@ -1419,8 +1429,11 @@ def _ai_review_disposition_shortfall(
     # NOT `... or []`: that reads a present-but-empty list as an absent key and
     # silently drops to the weaker score-only guard. Presence is the signal.
     current_findings = (marker or {}).get("findings")
+    non_blocking_fps = non_blocking_finding_fps(
+        marker or {}, review_current=marker_current
+    )
     _, threads = review_data
-    disposed: dict[str, int] = {"P0": 0, "P1": 0}
+    disposed: dict[str, int] = {sev: 0 for sev in AI_REVIEW_BLOCKING_SEVERITIES}
     disposed_fps: set[tuple[str, str]] = set()
     policy_rows: list[dict[str, object]] = []
     for thread in threads:
@@ -1455,7 +1468,7 @@ def _ai_review_disposition_shortfall(
         # cleared the same way a P0/P1 is: resolved, with a reply.
         severity = m.group(1) if m else None
         if severity is not None and severity not in AI_REVIEW_BLOCKING_SEVERITIES:
-            continue  # surviving P2s never block
+            continue  # below P2: never blocks
         fp = _ai_review_fp_from_body(body)
         if severity is not None and fp and fp in advisory_fps:
             # Advisory, not a merge blocker: only a late pass raised it and
@@ -1492,6 +1505,9 @@ def _ai_review_disposition_shortfall(
             {
                 "fp": fp or "",
                 "severity": severity,
+                "non_blocking": bool(
+                    severity == "P2" and fp and fp in non_blocking_fps
+                ),
                 "isResolved": bool(thread.get("isResolved")),
                 "replied": replied,
                 "superseded": superseded,
@@ -1501,20 +1517,19 @@ def _ai_review_disposition_shortfall(
                 "disposition": None,
             }
         )
-        if fp and fp in auto_resolved:
-            # Never counted as a disposition for the recall guard below: a
-            # retired thread is the reviewer's bookkeeping, not this head's
-            # P0/P1. Whether it still blocks was decided by `superseded` above.
+        if (
+            fp
+            and fp in auto_resolved
+            and not (
+                thread.get("isResolved") and _ai_review_thread_disposed_fp(thread, fp)
+            )
+        ):
+            # Retirement alone is bookkeeping, not a disposition. A later
+            # explicit stamped disposition can settle a republished hold.
             continue
-        # Counted only here — after the thread proved disposed — and only for a
-        # severity we could actually read. Two exclusions, both fail-closed:
-        #   * `auto_resolved` is the reviewer's own record that this finding
-        #     stopped reproducing and it retired the thread as bookkeeping, so
-        #     by construction it is not a finding on this head and must not
-        #     stand in for a real disposition;
-        #   * an unreadable severity could be anything, so crediting it against
-        #     a P0 the score reports would be guessing in the merge direction.
-        if severity in disposed and not (fp and fp in auto_resolved):
+        # Only explicit disposition can credit a retired thread (above).
+        # An unreadable severity cannot satisfy a severity-specific recall.
+        if severity in disposed:
             disposed[severity] += 1
             if fp:
                 # Keyed by (fp, severity), not fp alone. A fingerprint outlives
@@ -1527,7 +1542,7 @@ def _ai_review_disposition_shortfall(
                 # guard is the only thing left checking.
                 disposed_fps.add((fp, severity))
 
-    shortfalls = blocking_shortfall(policy_rows)
+    shortfalls = blocking_shortfall(policy_rows, block_p2=True)
     if shortfalls:
         return str(shortfalls[0]["reason"])
 
@@ -1554,6 +1569,10 @@ def _ai_review_disposition_shortfall(
                 continue
             if severity not in AI_REVIEW_BLOCKING_SEVERITIES:
                 continue
+            if severity == "P2" and item.get("non_blocking") and fp in non_blocking_fps:
+                # Reviewer demotion: the finding may be unanchored, or its
+                # earlier inline thread may survive. Neither needs disposal.
+                continue
             out.append((fp, severity))
         return out, malformed
 
@@ -1579,12 +1598,12 @@ def _ai_review_disposition_shortfall(
             if (fp, severity) not in disposed_fps and fp not in advisory_fps
         ]
         if missing:
-            counts: dict[str, int] = {"P0": 0, "P1": 0}
+            counts: dict[str, int] = {sev: 0 for sev in AI_REVIEW_BLOCKING_SEVERITIES}
             for _, severity in missing:
                 counts[severity] += 1
             parts = [
                 f"{counts[severity]} {severity}"
-                for severity in ("P0", "P1")
+                for severity in ("P0", "P1", "P2")
                 if counts[severity]
             ]
             return "current marker findings lack disposed threads for: " + ", ".join(
@@ -1593,10 +1612,15 @@ def _ai_review_disposition_shortfall(
         # The list must also account for the score. `confidence_score` is
         # arithmetic over the same findings, so a score claiming a P0 with no
         # P0 entry published is a self-contradictory marker, not a clean head.
-        claimed = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1)}.get(score or 0)
+        claimed = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1), 4: ("P2", 1)}.get(
+            score or 0
+        )
         if claimed:
             need_severity, need_count = claimed
             published = sum(1 for _, sev in blocking_findings if sev == need_severity)
+            if need_severity == "P2":
+                # Explicit reviewer demotions legitimately still score 4/5.
+                published += len(non_blocking_fps)
             if published < need_count:
                 return (
                     f"marker scores {score}/5 but publishes {published} "
@@ -1606,7 +1630,7 @@ def _ai_review_disposition_shortfall(
 
     # Legacy fallback for markers that predate the `findings` key: bind the
     # recall guard to what the score claims by severity/count only.
-    required = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1)}.get(score or 0)
+    required = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1), 4: ("P2", 1)}.get(score or 0)
     if required:
         need_severity, need_count = required
         have = disposed[need_severity]
@@ -2025,6 +2049,7 @@ def fetch_ai_review_status(
             score=raw_score if type(raw_score) is int else None,
             expected_author=expected_author,
             head_sha=head_sha,
+            marker_current=marker_current,
         )
         if disposition:
             return {
@@ -2103,6 +2128,7 @@ def fetch_ai_review_status(
         score=score,
         expected_author=expected_author,
         head_sha=head_sha,
+        marker_current=marker_current,
     )
     if disposition:
         return {
