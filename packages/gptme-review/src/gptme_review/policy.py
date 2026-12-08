@@ -22,9 +22,10 @@ def blocking_shortfall(
     """Return every finding that remains blocking under the shared policy.
 
     Producers normalize transport-specific GitHub payloads into rows. This
-    function owns the policy: readable P2+ findings never block; unreadable
-    severity fails closed; and P0/P1 findings block until explicitly disposed,
-    superseded by the latest review, or both replied to and resolved.
+    function owns the policy: unreadable severity fails closed, and a blocking
+    finding stays blocking until explicitly disposed, superseded by the latest
+    review, or both replied to and resolved. ``block_p2`` selects whether
+    readable P2+ findings are among the blocking ones.
 
     ``superseded`` means the latest review omitted the finding AND its flagged
     lines changed. A row the reviewer retired on unchanged lines carries
@@ -37,7 +38,8 @@ def blocking_shortfall(
     any severity blocks. Rows the reviewer marked ``non_blocking`` (round
     cap, round-2+ test-file demotion) stay exempt, unless a retired thread
     was reopened to restore its hold. The default retains the historical
-    P0/P1-only predicate for callers explicitly using that narrower policy.
+    P0/P1-only predicate, which skips readable P2+ rows, for callers
+    explicitly using that narrower policy.
     """
     shortfalls: list[Shortfall] = []
     for row in rows:

@@ -3059,11 +3059,11 @@ def apply_round_cap(
     """Downgrade P2+ findings to informational once the round cap is reached.
 
     The hard round cap stops endless re-review cycles: after ``max_rounds``
-    rounds on one PR, P2+ findings no longer *block* the merge. That is a
-    merge-gating fact, and the self-merge gate already owns it
-    (``AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1}``, contrib#1405) — so the
-    reviewer must NOT suppress the findings, only stop escalating them. A P2
-    that no longer blocks is still worth reading.
+    rounds on one PR, P2+ findings no longer *block* the merge. An ordinary P2
+    does block until disposed (``blocking_shortfall(..., block_p2=True)``), so
+    the exemption comes from the ``non_blocking`` flag set here. The reviewer
+    must NOT suppress the findings, only stop escalating them: a P2 that no
+    longer blocks is still worth reading.
 
     Mutates ``findings`` in place: each P2+ finding gets ``non_blocking=True``
     so it is reported as an informational note rather than dropped into the

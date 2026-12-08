@@ -556,9 +556,9 @@ def merge_verdict(score: int | None, findings: Sequence[Mapping[str, object]]) -
     verdict headline is different: it is allowed to say "safe to merge"
     exactly when that is true of the current gate (``score == 5``, zero
     findings), and it says "needs a look" rather than "safe" for a P2-only
-    head (``score == 4``) even though ``AI_REVIEW_BLOCKING_SEVERITIES``
-    already lets a 4/5 merge — Erik's own wording for that tier, and the
-    conservative read: a P2 the gate ignores can still be worth a look.
+    head (``score == 4``) — Erik's own wording for that tier. The gate requires
+    each such P2 to be disposed unless the reviewer demoted it to
+    ``non_blocking``, and a demoted P2 can still be worth a look.
 
     Wording only. The self-merge gate reads the ``<!-- bob-ai-review -->``
     JSON marker, never this line, and ``score``'s own meaning is unchanged.
@@ -5060,7 +5060,8 @@ def repo_family(repo: str) -> tuple[str, str, frozenset[str]] | None:
 
 
 #: T2c-i: duplication and wrong-repo placement across the gptme ecosystem.
-#: Inform-only — placement is a design opinion, not a blocker.
+#: Reported as P2: placement is a design opinion. These are ordinary P2s, so
+#: the merge gate still requires each one to be disposed.
 _CROSS_REPO_PLACEMENT_INSTRUCTION = (
     "Focus ONLY on cross-repo placement and code duplication in the gptme ecosystem. "
     "The placement rules for this family: "
@@ -5076,7 +5077,7 @@ _CROSS_REPO_PLACEMENT_INSTRUCTION = (
     "rather than a brain repo; "
     "(3) logic that reimplements part of gptme core's public API instead of calling it. "
     "If you find a likely duplicate, cite the sibling path and symbol. "
-    "Report findings as P2 — placement is a design opinion and must never block merge. "
+    "Report findings as P2 — placement is a design opinion, not a correctness defect. "
     "Do NOT report correctness, security, or test-coverage findings — "
     "those are covered by dedicated parallel passes."
 )
