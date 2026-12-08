@@ -145,6 +145,8 @@ def test_backgrounded_pipefail_is_not_parent_state() -> None:
         "pytest -q | tail -1; git commit -m sample",
         "pytest -q | tail -1 || git push",
         "pytest -q | tail -1\ngit push",
+        "set -o pipefail; pytest | cat && echo ok; git push",
+        "set -o pipefail; pytest | cat && echo ok || git push",
         "pytest 2>&1 | tail -5 && git commit -m sample",
         "make test | tail && git-safe-commit --scope-only f.py",
         "npm --prefix web run test:unit | cat && git push",
@@ -247,6 +249,8 @@ def test_pipefail_state_across_foreground_commands(
         "cd pkg && set -o pipefail && pytest | tail && git push",
         "set -o pipefail; coordination work-claim owner a | cat && echo go",
         "set +o pipefail && set -o pipefail && pytest | cat && git push",
+        "set -o pipefail; pytest | cat && echo ok && git push",
+        "set -o pipefail; pytest | cat && git push; echo done",
     ],
 )
 def test_proven_pipefail_allows(command: str) -> None:
@@ -293,6 +297,37 @@ def test_indirect_option_changes_invalidate_pipefail(change: str) -> None:
         UNSUPPORTED if change.startswith("eval") else MASKED
     )
     assert _pipefail(command) == [False, True, False, False]
+
+
+@pytest.mark.parametrize("separator", [";", "\n", "||"])
+@pytest.mark.parametrize("middle", ["", "true && "])
+@pytest.mark.parametrize("claim", [False, True])
+def test_pipefail_requires_success_chain_to_later_action(
+    separator: str, middle: str, claim: bool
+) -> None:
+    producer = "coordination work-claim owner a" if claim else "pytest"
+    action = "echo edit" if claim else "git push"
+    command = f"set -o pipefail; {producer} | cat {separator} {middle}{action}"
+    assert guard.evaluate(command) == MASKED
+
+
+@pytest.mark.parametrize(
+    "producer",
+    [
+        "grep -q PASSED report.txt",
+        "grep -Eq PASSED report.txt",
+        "egrep --quiet PASSED report.txt",
+        "fgrep --silent PASSED report.txt",
+        "rg -q PASSED report.txt",
+        "sort -c CODEOWNERS",
+        "sort -C CODEOWNERS",
+        "sort --check=quiet CODEOWNERS",
+        "git rev-parse --verify HEAD",
+        "git rev-parse --ver HEAD",
+    ],
+)
+def test_explicit_check_modes_are_not_benign(producer: str) -> None:
+    assert guard.evaluate(f"{producer} | cat && git push") == MASKED
 
 
 # --- Allowed -----------------------------------------------------------------
@@ -342,6 +377,9 @@ def test_allows(command: str) -> None:
         "sh -c 'pytest | tail && git push'",
         "eval 'pytest | tail' && git push",
         "pytest | tail && bash -c 'git push'",
+        "grep -rn eval src | head -5 && git commit -m x",
+        "pip list | grep bash; git push",
+        "ls | grep sh && git push",
         "trap 'set +o pipefail' DEBUG; set -o pipefail; pytest | cat && git push",
         "set -o pipefail; time set +o pipefail; pytest | cat && git push",
     ],

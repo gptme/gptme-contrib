@@ -26,7 +26,8 @@ a small fail-closed grammar over ``shell_tokens.split_pipelines``:
   ``&&``/``||`` list, or the rest of a pure ``&&`` chain otherwise. Any other
   ``set``/``shopt``/``source`` touching shell options removes the proof.
 
-Denied when pipefail is not proven:
+Denied unless pipefail is proven AND every separator from the pipeline to
+its later protected action is ``&&``:
 
 * a pipeline with a non-benign non-final stage, followed later in the command
   by a gated stage (``&&``, ``||``, ``;`` or newline alike);
@@ -38,8 +39,10 @@ Always denied: a gated stage in the same pipeline as a non-benign stage
 When the command could involve a publication or claim, anything outside the
 grammar is refused instead of interpreted: tokenizer refusals (background
 ``&``, grouping, subshells, substitutions, heredocs, continuations) when the
-text contains a pipe; shell keywords (``if``, ``for``, ``{``, ``!``); and a
-nested shell or ``eval`` whose argument contains a pipe. Deny reasons are
+text contains a pipe; shell keywords (``if``, ``for``, ``{``, ``!``); and
+any word whose basename is a shell name, ``eval`` or ``trap`` in a relevant
+piped command (including data arguments). This deliberately conservative
+refusal does not attempt to distinguish wrappers from data. Deny reasons are
 generic and never echo the command.
 
 This is a mistake guard, not a sandbox. It does not inspect scripts, make
@@ -74,7 +77,7 @@ SetEffect = Literal["on", "off"] | None
 _BENIGN_PRODUCERS = frozenset(
     {
         "echo", "printf", "cat", "head", "tail", "wc", "sort", "uniq", "cut",
-        "tr", "grep", "egrep", "fgrep", "rg", "jq", "ls", "column", "nl", "tee",
+        "tr", "grep", "egrep", "fgrep", "rg", "ls", "column", "nl", "tee",
         "true", "yes",
     },
 )  # fmt: skip
@@ -119,7 +122,8 @@ MASKED_REASON = (
     "later commit, push or pr create/merge in this command (a pipeline exits "
     "with its last stage's status). Run the check in its own Bash call and read "
     "the result, redirect it to a file instead of piping it, or start the "
-    "command with `set -o pipefail;`."
+    "command with `set -o pipefail;` AND connect the check to every later "
+    "publication or action with only `&&` (not `;`, newline or `||`)."
 )
 UNSUPPORTED_REASON = (
     "Blocked: this command combines a pipe with a commit, push, pr create/merge "
@@ -163,8 +167,25 @@ def _is_benign(stage: Stage) -> bool:
     head = stage[0]
     if head.dynamic or "/" in head.value or _is_assignment(head):
         return False
-    if head.value == "jq":
-        return False  # filters can explicitly verify conditions via -e or error()
+    # Quiet/search and ordering-check modes use exit status as their output.
+    if head.value in {"grep", "egrep", "fgrep", "rg", "sort"}:
+        short = "cC" if head.value == "sort" else "q"
+        long = ("--check",) if head.value == "sort" else ("--quiet", "--silent")
+        if any(
+            word.dynamic
+            or (
+                word.value.startswith("--")
+                and word.value != "--"
+                and any(flag.startswith(word.value.split("=", 1)[0]) for flag in long)
+            )
+            or (
+                word.value.startswith("-")
+                and not word.value.startswith("--")
+                and any(flag in word.value[1:] for flag in short)
+            )
+            for word in stage[1:]
+        ):
+            return False
     if head.value in _BENIGN_PRODUCERS:
         return True
     # Diff can be a verification rather than just an output producer.
@@ -175,7 +196,13 @@ def _is_benign(stage: Stage) -> bool:
             and word.value != "--"
             and any(
                 flag.startswith(word.value.split("=", 1)[0])
-                for flag in ("--check", "--exit-code", "--quiet", "--no-index")
+                for flag in (
+                    "--check",
+                    "--exit-code",
+                    "--quiet",
+                    "--no-index",
+                    "--verify",
+                )
             )
         )
         for word in stage[2:]
@@ -214,7 +241,7 @@ def _is_claim(stage: Stage) -> bool:
 
 
 def _outside_grammar(stage: Stage) -> bool:
-    """Shell keywords, or nested program text that hides its own pipeline."""
+    """Refuse keywords and possible shell/trap invocations, including data words."""
     lead = _head_index(stage)
     if lead < len(stage) and stage[lead].value in _KEYWORDS:
         return True
@@ -328,10 +355,16 @@ def evaluate(command: str) -> str | None:
             )
         ):
             return MASKED_REASON
-        if pipefail[idx]:
-            continue
         producers = pipeline.stages[:-1]
-        later = [stage for p in pipelines[idx + 1 :] for stage in p.stages]
+        # Pipefail propagates failure, but only a pure && path makes the later
+        # action depend on that status. Once a list boundary/|| is crossed,
+        # conservatively treat all later stages as independent of this check.
+        success_chain = pipefail[idx]
+        later: list[Stage] = []
+        for following in range(idx + 1, len(pipelines)):
+            success_chain = success_chain and pipelines[following - 1].separator == "&&"
+            if not success_chain:
+                later.extend(pipelines[following].stages)
         if later and any(_is_claim(stage) for stage in producers):
             return MASKED_REASON
         if any(not _is_benign(stage) for stage in producers) and any(

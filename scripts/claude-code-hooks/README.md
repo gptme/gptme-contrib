@@ -548,11 +548,17 @@ grammar over `shell_tokens.split_pipelines(..., redirects=True)`:
 
 - **Benign producers.** A non-final stage is benign only when its executable is
   a bare allowlisted name: `echo`, `printf`, `cat`, `head`, `tail`, `wc`,
-  `sort`, `uniq`, `cut`, `tr`, `grep`/`egrep`/`fgrep`, `rg`, `jq`, `ls`,
+  `sort`, `uniq`, `cut`, `tr`, `grep`/`egrep`/`fgrep`, `rg`, `ls`,
   `column`, `nl`, `tee`, `true`, `yes`, or `git` directly followed by `status`,
   `diff`, `log`, `show`, `rev-parse`, `branch`, `ls-files`, `describe`,
   `shortlog` or `blame`. Anything else, including a path, an assignment
   prefix, a wrapper or `git -C dir status`, counts as a possible check.
+  Explicit check modes are not benign: grep/rg quiet modes, `sort -c`/`-C`/
+  `--check`, and Git verification flags (`--check`, `--exit-code`, `--quiet`,
+  `--no-index`, `--verify`, including prefixes). Dynamic arguments on those
+  commands also forfeit the exemption. `jq` is always a possible check because
+  its program may use `-e` or `error()`. Ordinary search output remains benign;
+  the guard does not infer a verification intent from every no-match status.
 - **Publications.** A stage containing `git-safe-commit`/`git-safe-push-master`,
   a `git` (or dynamic `$VAR`) word plus `commit`/`push`, or `gh` plus
   `pr create`/`pr merge`. Words match anywhere in the stage, so `env git push`
@@ -571,13 +577,19 @@ grammar over `shell_tokens.split_pipelines(..., redirects=True)`:
   closed descriptor can fail before the builtin runs. `PIPESTATUS` checks
   are not modelled; use pipefail or a separate call.
 
-Denied (unless pipefail is proven):
+Denied unless pipefail is proven **and every separator from the pipeline to
+its later protected action is `&&`**:
 
 - a pipeline with a non-benign non-final stage, followed anywhere later in the
   command by a publication (`&&`, `||`, `;` and newline alike);
 - a pipeline with a work claim (`work-claim`, `claim-github-issue.py`,
   `claim-cascade-task.py`, `seed-idea-backlog.py --claim`) in a non-final
   stage, followed by any command.
+
+`set -o pipefail; pytest | tail && git push` is allowed, but
+`set -o pipefail; pytest | tail; git push` and
+`set -o pipefail; pytest | tail || git push` are denied. Pipefail propagates
+failure; it cannot make a semicolon depend on success or invert `||`.
 
 Always denied: a publication in the same pipeline as a non-benign stage
 (`pytest | git commit -F -`, `git push | pytest`). Pipefail cannot order
@@ -594,8 +606,13 @@ markers such as `commit`, `push`, `gh ... pr`, `work-claim`):
   here-strings, `|&`, process substitution, `>|`, backslash-newline;
 - shell keywords as a command head (`if`, `for`, `while`, `{`, `!`, `[[`, ...),
   so `if true; then git push; fi | pytest` is refused, not flattened;
-- a nested shell or `eval` whose argument contains a pipe
-  (`bash -c 'pytest | tail' && git push`).
+- any word whose basename is `sh`, `bash`, `zsh`, `dash`, `ksh`, `eval` or
+  `trap` anywhere in a relevant piped command, not just executable positions.
+  Both `bash -c 'pytest | tail' && git push` and
+  `pytest | tail && bash -c 'git push'` are refused. This deliberately also
+  refuses data arguments such as `grep -rn eval src | head && git push` or
+  `pip list | grep bash; git push`. Split these commands into separate calls;
+  the guard does not try to parse wrappers or nested publication text.
 
 Pipe-free commands are out of scope, including keyword forms such as
 `if git diff --cached --quiet; then echo none; else git commit -m x; fi`.
