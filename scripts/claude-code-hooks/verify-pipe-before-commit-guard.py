@@ -170,7 +170,14 @@ def _is_benign(stage: Stage) -> bool:
     # Diff can be a verification rather than just an output producer.
     if head.value == "git" and any(
         word.dynamic
-        or word.value in {"--check", "--exit-code", "--quiet", "--no-index"}
+        or (
+            word.value.startswith("--")
+            and word.value != "--"
+            and any(
+                flag.startswith(word.value.split("=", 1)[0])
+                for flag in ("--check", "--exit-code", "--quiet", "--no-index")
+            )
+        )
         for word in stage[2:]
     ):
         return False

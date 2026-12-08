@@ -138,6 +138,7 @@ def test_backgrounded_pipefail_is_not_parent_state() -> None:
         "pytest -q | tail -1 && git commit -m sample",
         "git diff --check | cat && git commit -m x",
         "git diff --exit-code | cat && git push",
+        "git diff --exit-c | cat && git push",
         "git diff --quiet | cat && git push",
         "git diff --no-index expected actual | cat && git push",
         "jq -e '.success == true' result.json | cat && git push",
