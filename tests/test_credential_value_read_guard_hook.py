@@ -718,6 +718,36 @@ def test_quoted_separators_do_not_disguise_heredoc_consumer(
     assert _denied(command, aliased)
 
 
+def test_comment_quotes_do_not_disguise_heredoc_consumer(aliased: Path) -> None:
+    command = "# \"\nbash -s 'x\";gh y\"\nz' <<'EOF'\ngrep -r KEY .\nEOF"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
+@pytest.mark.parametrize("operand", ["'my settings'", '"my settings"'])
+def test_unparseable_quoted_alias_with_spaces(aliased: Path, operand: str) -> None:
+    (aliased / "my settings").symlink_to(".env")
+    command = f"echo $(cat {operand})"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
 HEREDOC_STILL_RISKY = [
     "bash <<'EOF'\nrg KEY\nEOF",
     "bash -s \\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF",

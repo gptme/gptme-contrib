@@ -601,6 +601,10 @@ def _heredoc_command_prefix(prefix: str) -> str:
     This only locates a candidate for the narrow message-text whitelist; it
     does not interpret nested shell programs or expand their arguments.
     """
+    # Comments are outside this whitelist's small quoting model. Keep the
+    # body for screening rather than letting comment quotes change consumers.
+    if "#" in prefix:
+        return prefix
     quote = ""
     escaped = False
     start = 0
@@ -669,9 +673,30 @@ def _unparseable_reader_risk(command: str, cwd: str | None = None) -> bool:
     # Heredocs are dropped before joining lines: joining first could erase a
     # terminator Bash honors and hide the commands after it.
     return any(
-        _text_reader_risk(text.translate(_QUOTE_CHARS), cwd)
+        _quoted_alias_risk(text, cwd)
+        or _text_reader_risk(text.translate(_QUOTE_CHARS), cwd)
         for text in _with_continuations_joined(_drop_printed_heredocs(command))
     )
+
+
+def _quoted_alias_risk(text: str, cwd: str | None) -> bool:
+    """Keep whole quoted paths as additional candidates before quote removal.
+
+    This is a conservative refusal screen: a quoted alias anywhere alongside
+    a known reader is enough, even if it is not that reader's operand.
+    """
+    if not _RISKY_READER_RE.search(text.translate(_QUOTE_CHARS)):
+        return False
+    for match in re.finditer(r"'([^'\n]*)'|\"([^\"\n]*)\"", text):
+        path = match.group(1) if match.group(1) is not None else match.group(2)
+        if not path or (cwd is None and not os.path.isabs(os.path.expanduser(path))):
+            continue
+        try:
+            if _links_to_cred(_resolve(path, cwd)):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _text_reader_risk(text: str, cwd: str | None = None) -> bool:
