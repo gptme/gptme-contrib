@@ -483,12 +483,17 @@ _CACHE_PRICING_PROVIDER: dict[tuple[str, str], str] = {
     ("codex", "gpt-5.6-sol"): "openai",
     ("codex", "gpt-5.6-terra"): "openai",
     ("codex", "gpt-5.6-luna"): "openai",
+    ("codex", "gpt-6-astra"): "openai",
+    ("codex", "gpt-6.1-sol"): "openai",
+    ("codex", "gpt-6.2-sol"): "openai",
     ("copilot-cli", "gpt-5.4"): "openai",
     ("gptme", "gpt-5.4"): "openai",
     ("gptme", "gpt-5.5"): "openai",
     ("gptme", "gpt-5.6-sol"): "openai",
     ("gptme", "gpt-5.6-terra"): "openai",
     ("gptme", "gpt-5.6-luna"): "openai",
+    ("gptme", "gpt-6.1-sol"): "openai",
+    ("gptme", "gpt-6.2-sol"): "openai",
     # Other models use explicit config rates or the regular-input fallback.
 }
 
