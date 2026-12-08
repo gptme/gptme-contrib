@@ -31,24 +31,17 @@ _guard_get_submodule_filter() {
     fi
 }
 
-# _guard_staged_deletions: NUL-separated staged deletions to check.
-# A scoped commit (git-safe-commit --scope-only) commits from a private index
-# while hooks still read the shared one. When the wrapper exports its scope
-# (GIT_SAFE_COMMIT_SCOPED_FILES set, even empty), check only the deletions it
-# declares in GIT_SAFE_COMMIT_SCOPED_DELETIONS (newline-separated), so another
-# session's staged deletions in the shared index do not block an unrelated
-# scoped commit. An empty declaration means the commit deletes nothing.
-_guard_staged_deletions() {
-    local repo_root="$1" path
-    if [ -n "${GIT_SAFE_COMMIT_SCOPED_FILES+x}" ]; then
-        while IFS= read -r path; do
-            [ -n "$path" ] && printf '%s\0' "$path"
-        done <<< "${GIT_SAFE_COMMIT_SCOPED_DELETIONS:-}"
-        return 0
+# Recovery must target the index we inspected. Scoped wrappers supply a private
+# GIT_INDEX_FILE; editing the shared index would disturb other sessions instead.
+_guard_staged_recovery() {
+    if [ -n "${GIT_INDEX_FILE:-}" ]; then
+        printf '  Inspect: GIT_INDEX_FILE=%q git diff --cached --name-only --diff-filter=D -M\n' "$GIT_INDEX_FILE" >&2
+        echo "  Correct the scoped paths/working files and retry the scoped wrapper." >&2
+        echo "  Do not unstage paths in the shared index; this check used a private index." >&2
+    else
+        echo "  Inspect: git diff --cached --name-only --diff-filter=D -M" >&2
+        echo "  Restore index entries: git restore --staged -- <paths>" >&2
     fi
-    # -z preserves literal paths (including quotes, backslashes and newlines).
-    # -M excludes pure renames even when diff.renames is disabled in user config.
-    git -C "$repo_root" diff --cached --name-only --diff-filter=D -M -z
 }
 
 # guard_mass_delete_staged: Check staged deletions (for pre-commit hook).
@@ -82,7 +75,10 @@ guard_mass_delete_staged() {
         printf -v file '%q' "$file"
         deleted_files="${deleted_files}${file}
 "
-    done < <(_guard_staged_deletions "$repo_root")
+    # Always inspect the actual index (honors GIT_INDEX_FILE for scoped commits).
+    # Scope declarations are not authoritative and cannot represent newlines.
+    # -z keeps literal filenames; -M excludes renames even if diff.renames=false.
+    done < <(git -C "$repo_root" diff --cached --name-only --diff-filter=D -M -z)
 
     if [ "$phantom_count" -gt "$phantom_threshold" ] && [ "${ALLOW_UNTRACK:-0}" != "1" ]; then
         echo "" >&2
@@ -91,8 +87,7 @@ guard_mass_delete_staged() {
         echo "============================================================" >&2
         echo "" >&2
         echo "  $phantom_count files are staged as deleted but still exist on disk." >&2
-        echo "  Inspect: git diff --cached --name-only --diff-filter=D" >&2
-        echo "  Restore index entries: git restore --staged -- <paths>" >&2
+        _guard_staged_recovery
         echo "  If this is an intentional untrack: ALLOW_UNTRACK=1 git commit ..." >&2
         echo "============================================================" >&2
         exit 1
@@ -126,7 +121,7 @@ guard_mass_delete_staged() {
         fi
         echo "" >&2
         echo "  To recover:" >&2
-        echo "    git restore --staged -- <paths>  # unstage only affected paths" >&2
+        _guard_staged_recovery
         echo "" >&2
         echo "  If intentional untracks: ALLOW_UNTRACK=1 git commit ..." >&2
         echo "  If intentional deletions: ALLOW_MASS_DELETE=1 git commit ..." >&2
