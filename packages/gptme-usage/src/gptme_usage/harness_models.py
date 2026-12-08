@@ -643,11 +643,18 @@ SUBSCRIPTION_BACKED_MODELS: set[tuple[str, str]] = {
     ("claude-code", "fable-5-1"),
     ("claude-code", "fable-5-2"),
     ("grok-build", "grok-build"),
+    # The grok CLI runs on the SuperGrok subscription whichever model it picks.
+    ("grok-build", "grok-4.5"),
+    ("grok-build", "grok-4.6"),
     ("codex", "gpt-5.4"),
     ("codex", "gpt-5.5"),
     ("codex", "gpt-5.6-sol"),
     ("codex", "gpt-5.6-terra"),
     ("codex", "gpt-5.6-luna"),
+    # GPT-6 family: same ChatGPT subscription pool as gpt-5.x.
+    ("codex", "gpt-6-astra"),
+    ("codex", "gpt-6.1-sol"),
+    ("codex", "gpt-6.2-sol"),
     # copilot-cli: both full model name (for pricing-table lookups from existing
     # session records, where model="claude-sonnet-4.6") and short alias (to match
     # HARNESS_TIERS canonical keys after the 2026-08-01 naming alignment). Once
@@ -663,6 +670,8 @@ SUBSCRIPTION_BACKED_MODELS: set[tuple[str, str]] = {
     ("gptme", "gpt-5.6-sol"),
     ("gptme", "gpt-5.6-terra"),
     ("gptme", "gpt-5.6-luna"),
+    ("gptme", "gpt-6.1-sol"),
+    ("gptme", "gpt-6.2-sol"),
 }
 
 # Tier ordering for scoring
