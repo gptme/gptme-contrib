@@ -98,7 +98,11 @@ _KEYWORDS = frozenset(
     },
 )  # fmt: skip
 _NESTED_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "eval"})
-_OPTION_STATE_COMMANDS = frozenset({"shopt", "source", "."})
+# These can invoke a builtin in the parent shell. Do not retain a proof across
+# indirection, even when the wrapped command looks harmless.
+_OPTION_STATE_COMMANDS = frozenset(
+    {"shopt", "source", ".", "command", "builtin", "eval"}
+)
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 # Conservative text screen for commands that could publish or claim. Quote and
@@ -212,7 +216,7 @@ def _set_effect(pipeline: Pipeline) -> SetEffect | Literal["unknown"]:
     if lead == len(stage):
         return None
     head = stage[lead]
-    if _basename(head) in _OPTION_STATE_COMMANDS:
+    if head.dynamic or _basename(head) in _OPTION_STATE_COMMANDS:
         return "unknown"
     if head.value != "set":
         return None
@@ -281,7 +285,7 @@ def evaluate(command: str) -> str | None:
         return UNSUPPORTED_REASON if _has_pipe(command) else None
 
     stages = [stage for pipeline in pipelines for stage in pipeline.stages]
-    if any(_outside_grammar(stage) for stage in stages):
+    if _has_pipe(command) and any(_outside_grammar(stage) for stage in stages):
         return UNSUPPORTED_REASON
 
     pipefail = _pipefail_before(pipelines)

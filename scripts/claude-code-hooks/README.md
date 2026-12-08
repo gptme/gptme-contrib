@@ -564,8 +564,10 @@ grammar over `shell_tokens.split_pipelines(..., redirects=True)`:
   or the rest of a pure `&&` chain (`cd pkg && set -o pipefail && ...`). A
   conditional set followed by `;` or `||`, a set inside a pipeline, `set +o
   pipefail`, an unparsed cluster (`set -oe pipefail`), `shopt` and
-  `source`/`.` all remove the proof. `PIPESTATUS` checks are not modelled; use
-  pipefail or a separate call.
+  `source`/`.` all remove the proof. So do `command`, `builtin`, `eval` and
+  dynamic command names: they may invoke an option-changing builtin in the
+  parent shell, so even harmless uses conservatively invalidate the proof.
+  `PIPESTATUS` checks are not modelled; use pipefail or a separate call.
 
 Denied (unless pipefail is proven):
 
@@ -590,6 +592,9 @@ markers such as `commit`, `push`, `gh ... pr`, `work-claim`):
   so `if true; then git push; fi | pytest` is refused, not flattened;
 - a nested shell or `eval` whose argument contains a pipe
   (`bash -c 'pytest | tail' && git push`).
+
+Pipe-free commands are out of scope, including keyword forms such as
+`if git diff --cached --quiet; then echo none; else git commit -m x; fi`.
 
 Plain redirections are understood and ignored: `2>&1`, `> log`, `>> log`,
 `< in`, `&> log`, `>&2`. So `pytest > log 2>&1 && git commit` and

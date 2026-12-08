@@ -257,6 +257,23 @@ def test_unproven_pipefail_still_denies(command: str) -> None:
     assert guard.evaluate(command) == MASKED
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "command set +o pipefail",
+        "builtin set +o pipefail",
+        "command builtin set +o pipefail",
+        "eval set +o pipefail",
+        'eval "$X"',
+        '"$RUNNER" +o pipefail',
+    ],
+)
+def test_indirect_option_changes_invalidate_pipefail(change: str) -> None:
+    command = f"set -o pipefail; {change}; pytest | tail && git commit -m x"
+    assert guard.evaluate(command) == MASKED
+    assert _pipefail(command) == [False, True, False, False]
+
+
 # --- Allowed -----------------------------------------------------------------
 
 
@@ -315,7 +332,9 @@ def test_refuses_relevant_unsupported_syntax(command: str) -> None:
         'git commit -m "$(cat msg)"',
         "(cd repo && git push)",
         "git push &",
-        "for f in a b; do echo $f | head; done",
+        "if git diff --cached --quiet; then echo none; else git commit -m x; fi",
+        "for r in a b; do git -C $r push; done",
+        "{ git add f; git commit -m x; }",
     ],
 )
 def test_unsupported_syntax_without_a_masking_pipe_is_out_of_scope(
