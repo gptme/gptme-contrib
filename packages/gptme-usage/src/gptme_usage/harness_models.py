@@ -705,11 +705,15 @@ def estimate_tokens_from_duration(
         if (config is not None and config.tps_table)
         else TOKENS_PER_SECOND
     )
-    key = pricing_key_for_model(harness, model, config)
-    tps = tps_table.get(key)
-    if tps is None and harness == "claude-code":
-        # A versioned price row may exist without a versioned TPS row.
-        tps = tps_table.get((harness, _cc_family(resolve_cc_version(model))))
+    if harness == "claude-code":
+        # Throughput rows are independent of prices: prefer the configured
+        # explicit version, then fall back to its family.
+        resolved = resolve_cc_version(model)
+        tps = tps_table.get((harness, resolved))
+        if tps is None:
+            tps = tps_table.get((harness, _cc_family(resolved)))
+    else:
+        tps = tps_table.get(pricing_key_for_model(harness, model, config))
     if tps is None:
         tps = tps_table.get((harness, model))
     if tps is None:
