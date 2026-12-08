@@ -231,12 +231,16 @@ def _set_effect(pipeline: Pipeline) -> SetEffect | Literal["unknown"]:
         if arg in ("--", "-"):
             break
         if len(arg) > 1 and arg[0] in "-+" and arg[1:].isalpha():
+            # Bash rejects an unknown flag before processing later options.
+            if not set(arg[1:]) <= set("abefhkmnoptuvxBCEHPT"):
+                return "unknown"
             if "o" in arg[1:]:
                 if not arg.endswith("o") or i + 1 >= len(args):
                     return "unknown"
                 i += 1
-                if args[i] == "pipefail":
-                    effect = "on" if arg[0] == "-" else "off"
+                if args[i] != "pipefail":
+                    return "unknown"  # do not guess whether another option is valid
+                effect = "on" if arg[0] == "-" else "off"
         else:
             break  # the first non-option word starts the positional parameters
         i += 1
