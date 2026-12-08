@@ -453,3 +453,23 @@ def test_malformed_message(api, data):
     reply(replies, data)
     with pytest.raises(PlatformMailError, match="invalid_response"):
         t.read("m1")
+
+
+@pytest.mark.parametrize("subject", ["foo\tbar", "bad\x01subject\r\nline"])
+def test_inbound_subject_controls_do_not_poison_inbox(api, subject):
+    t, _, _, replies, _ = api
+    reply(replies, {"items": [{**MESSAGE, "subject": subject}], "next_cursor": None})
+    inbox = t.list_inbox()
+    assert len(inbox) == 1
+    assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in inbox[0][1])
+    reply(replies, {**MESSAGE, "subject": subject})
+    rendered = t.read("m1")
+    assert "\t" not in rendered and "\x01" not in rendered and "\r" not in rendered
+
+
+@pytest.mark.parametrize("fraction", ["1", "12", "123", "1234", "123456", "123456789"])
+def test_fractional_timestamp_precision_is_portable(fraction):
+    from gptmail.transport.platform import _timestamp
+
+    stamp = _timestamp("2026-12-08T09:00:00." + fraction + "Z")
+    assert stamp.microsecond == int((fraction + "000000")[:6])

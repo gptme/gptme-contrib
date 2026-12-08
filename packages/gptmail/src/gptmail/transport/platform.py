@@ -44,11 +44,22 @@ def _identifier(value: Any) -> str:
     return text
 
 
+def _subject(value: Any) -> str:
+    # Inbound subjects are sender-controlled display text, not request headers.
+    # Normalize controls rather than letting one message poison the whole inbox.
+    if not isinstance(value, str):
+        raise ValueError("invalid subject")
+    return "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in value)
+
+
 def _timestamp(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value
     ):
         raise ValueError("invalid timestamp")
+    # Python 3.10 accepts only three/six fractional digits; normalize RFC3339
+    # precision to microseconds before parsing, consistently across runtimes.
+    value = re.sub(r"\.(\d+)", lambda match: "." + (match[1] + "000000")[:6], value)
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
@@ -293,7 +304,7 @@ class PlatformMailTransport:
                     rows.append(
                         (
                             _identifier(item["id"]),
-                            _text(item["subject"]),
+                            _subject(item["subject"]),
                             _timestamp(item["received_at"]),
                         )
                     )
@@ -341,7 +352,7 @@ class PlatformMailTransport:
             raise ValueError
         _identifier(message["id"])
         _identifier(message["conversation_id"])
-        _text(message["subject"])
+        message["subject"] = _subject(message["subject"])
         _text(message["state"], empty=False)
         if not isinstance(message["content"], str):
             raise ValueError
