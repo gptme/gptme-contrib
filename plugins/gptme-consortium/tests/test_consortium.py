@@ -49,9 +49,18 @@ class TestQueryConsortium:
             assert 0.6 < result.confidence < 0.9  # Reasonable range
             assert result.synthesis_reasoning == "Test reasoning"
             assert len(result.models_used) == 5  # Default models (5 frontier models)
-            assert result.arbiter_model == "anthropic/claude-sonnet-4-5"
+            assert result.arbiter_model == "anthropic/claude-sonnet-5-5"
             assert hasattr(result, "agreement_score")
             assert 0.0 <= result.agreement_score <= 1.0
+
+    def test_default_arbiter_is_sent_to_gptme(self):
+        """The default arbiter must reach gptme as a model that is still served."""
+        with patch("gptme.llm.reply") as mock_reply:
+            mock_reply.return_value.content = '{"consensus": "ok", "confidence": 1}'
+
+            query_consortium(question="Test question", models=["openai/gpt-5.1"])
+
+        assert mock_reply.call_args_list[-1].args[1] == "anthropic/claude-sonnet-5-5"
 
     def test_query_consortium_custom_models(self):
         """Test consortium query with custom model list."""
