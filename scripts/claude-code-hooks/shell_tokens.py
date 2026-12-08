@@ -1,7 +1,8 @@
 """Bounded shell tokenizer for command-level hook guards.
 
 Splits a command line into simple commands (sequences joined by ``;``,
-newline, ``&&``, ``||``, ``|``) made of words. A word keeps its quoting
+newline, ``&&``, ``||``, ``|``) made of words, with optional operator
+tokens for callers that need the sequence structure. A word keeps its quoting
 structure as typed fragments, so a guard can tell a literal ``'$(x)'`` from a
 live ``"$(x)"`` that a shell would run:
 
@@ -30,6 +31,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 FragmentKind = Literal["single", "double", "unquoted", "escaped"]
+Operator = Literal["\n", ";", "&&", "||", "|"]
 
 # Globs and brace lists that bash expands in unquoted text. ``{owner}`` alone is
 # not a brace expansion, so braces only count with a comma or ``..`` inside.
@@ -79,24 +81,37 @@ class Word:
         return self.expands or self.globs or tilde
 
 
-def split_commands(command: str) -> list[tuple[Word, ...]]:
+Command = tuple[Word, ...]
+Token = Command | Operator
+
+
+def tokenize(command: str) -> list[Token]:
+    """Return simple commands and unquoted operators in source order.
+
+    Operator tokens are preserved even next to another operator or a newline.
+    Callers interpreting control flow must validate those sequences.
+    """
+    return _Scanner(command).run()
+
+
+def split_commands(command: str) -> list[Command]:
     """Split *command* into simple commands of words.
 
     Raises :class:`Unsupported` for syntax outside the model. Empty commands
     (for example from ``;;`` or a trailing separator) are dropped.
     """
-    return _Scanner(command).run()
+    return [token for token in tokenize(command) if isinstance(token, tuple)]
 
 
 class _Scanner:
     def __init__(self, text: str) -> None:
         self.text = text
         self.pos = 0
-        self.commands: list[tuple[Word, ...]] = []
+        self.tokens: list[Token] = []
         self.words: list[Word] = []
         self.frags: list[Fragment] | None = None  # word in progress, if any
 
-    def run(self) -> list[tuple[Word, ...]]:
+    def run(self) -> list[Token]:
         text = self.text
         while self.pos < len(text):
             char = text[self.pos]
@@ -104,17 +119,16 @@ class _Scanner:
             if char in " \t":
                 self._end_word()
                 self.pos += 1
-            elif char == "\n" or char == ";":
-                self._end_command()
-                self.pos += 1
+            elif char == "\n":
+                self._operator("\n")
+            elif char == ";":
+                self._operator(";")
             elif char == "|":
-                self._end_command()
-                self.pos += 2 if nxt == "|" else 1
+                self._operator("||" if nxt == "|" else "|")
             elif char == "&":
                 if nxt != "&":
                     raise Unsupported("background jobs are not supported")
-                self._end_command()
-                self.pos += 2
+                self._operator("&&")
             elif char == "#" and self.frags is None:
                 end = text.find("\n", self.pos)
                 self.pos = len(text) if end == -1 else end
@@ -136,7 +150,12 @@ class _Scanner:
                 self._add("unquoted", char)
                 self.pos += 1
         self._end_command()
-        return self.commands
+        return self.tokens
+
+    def _operator(self, operator: Operator) -> None:
+        self._end_command()
+        self.tokens.append(operator)
+        self.pos += len(operator)
 
     def _add(self, kind: FragmentKind, text: str, expands: bool = False) -> None:
         if self.frags is None:
@@ -155,7 +174,7 @@ class _Scanner:
     def _end_command(self) -> None:
         self._end_word()
         if self.words:
-            self.commands.append(tuple(self.words))
+            self.tokens.append(tuple(self.words))
             self.words = []
 
     def _single_quoted(self) -> None:

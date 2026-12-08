@@ -1,0 +1,207 @@
+"""Contract tests for the verification-pipeline PreToolUse hook."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_HOOK_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "scripts"
+    / "claude-code-hooks"
+    / "verify-pipe-before-commit-guard.py"
+)
+_SPEC = importlib.util.spec_from_file_location("verify_pipe_before_commit", _HOOK_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+guard = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(guard)
+
+from shell_tokens import Unsupported, split_commands, tokenize  # noqa: E402
+
+
+def _bash(command: str) -> dict[str, Any]:
+    return {"tool_name": "Bash", "tool_input": {"command": command}}
+
+
+def test_tokenizer_preserves_unquoted_operators() -> None:
+    command = "printf '%s' 'a|b' |\n cat && echo yes || echo no; echo done"
+    tokens = tokenize(command)
+    assert [token for token in tokens if isinstance(token, str)] == [
+        "|",
+        "\n",
+        "&&",
+        "||",
+        ";",
+    ]
+    assert [token for token in tokens if isinstance(token, tuple)] == split_commands(
+        command
+    )
+    assert split_commands(command)[0][2].value == "a|b"
+    assert [len(pipeline.stages) for pipeline in guard._pipelines(command)] == [
+        2,
+        1,
+        1,
+        1,
+    ]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "printf '%s' hi &",
+        "(printf '%s' hi)",
+        "printf '%s' hello > log.txt",
+        "printf '%s' line" + "\\\n" + "break",
+    ],
+)
+def test_tokenizer_reports_unsupported_grammar(command: str) -> None:
+    with pytest.raises(Unsupported):
+        tokenize(command)
+
+
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        ("set -o pipefail; printf x | cat", [False, True]),
+        ("set -euo pipefail &&\n printf x | cat", [False, True]),
+        ("set -e -o pipefail; printf x | cat", [False, True]),
+        ("set -o pipefail; set +o pipefail; printf x | cat", [False, True, False]),
+        ("printf '%s' 'set -o pipefail'; cat", [False, False]),
+        ("set -o pipefail | cat; cat", [False, False]),
+        ("true && set -o pipefail; cat", [False, False, False]),
+        ("true && set -o pipefail && cat", [False, False, True]),
+        ("true || set -o pipefail; cat", [False, False, False]),
+        ("set -o pipefail; true && set +o pipefail; cat", [False, True, True, False]),
+    ],
+)
+def test_pipefail_state_across_foreground_commands(
+    commands: str, expected: list[bool]
+) -> None:
+    pipelines = guard._pipelines(commands)
+    invocations = [
+        [guard._command_kind(stage) for stage in pipeline.stages]
+        for pipeline in pipelines
+    ]
+    assert list(guard._pipefail_before(pipelines, invocations)) == expected
+
+
+@pytest.mark.parametrize(("separator", "allowed"), [("&&", True), (";", False)])
+def test_pipefail_must_gate_the_later_action(
+    monkeypatch: pytest.MonkeyPatch, separator: str, allowed: bool
+) -> None:
+    monkeypatch.setattr(guard, "_VERIFY_WORDS", {"printf"})
+    monkeypatch.setattr(guard, "_GATED_WORDS", {"echo"})
+    reason = guard.evaluate(f"set -o pipefail; printf x | cat {separator} echo ok")
+    assert reason == (None if allowed else guard.MASKED_REASON)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest -q | tail -1 && git commit -m sample",
+        "timeout 60 uv run --no-sync python3 -m pytest | tail && git -C repo commit",
+        "r'uf'f check | cat && gh -R owner/repo pr create",
+        "p\\ytest | cat && git push",
+        "make test-fast | cat; git-safe-commit --scope-only file",
+        "pnpm run lint | cat && git-safe-push-master",
+        "coordination work-claim test-owner artifact:demo | cat && echo continue",
+        "python3 scripts/claim-cascade-task.py test-owner demo | cat && echo continue",
+    ],
+)
+def test_denies_masked_pipeline(command: str) -> None:
+    assert guard.evaluate(command) == guard.MASKED_REASON
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest -q 2>&1 | tail -1 && git commit -m sample",
+        "pytest -q |& tail -1 && git push",
+        "r'uf'f check | tail -1 && git commit -m sample > log.txt",
+    ],
+)
+def test_refuses_relevant_unsupported_syntax(command: str) -> None:
+    assert guard.evaluate(command) == guard.UNSUPPORTED_REASON
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "set -o pipefail; pytest | cat && git commit",
+        "set -euo pipefail &&\n pytest |\n cat &&\n git push",
+        "set -o pipefail; coordination work-claim test-owner artifact:demo | cat && echo ok",
+        "pytest > test.log 2>&1 && git commit",
+        "pytest | cat",
+        "pytest | cat 2>&1",
+        "pytest 2>&1 | grep 'git push'",
+        "coordination work-claim test-owner artifact:demo | cat",
+        "coordination work-claim test-owner artifact:demo |& cat",
+        "echo data | coordination work-claim test-owner artifact:demo && echo ok",
+        "printf '%s' 'pytest | cat && git push'; git status",
+        "grep pytest docs.txt | cat && git status",
+        "(printf '%s' hello) | cat && git status",
+        "printf '%s' notes > notes.txt && git commit",
+    ],
+)
+def test_allows_protected_or_out_of_scope_commands(command: str) -> None:
+    assert guard.evaluate(command) is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [None, [], {}, {"tool_name": "Read"}, {"tool_name": "Bash", "tool_input": []}],
+)
+def test_ignores_invalid_envelopes(payload: Any) -> None:
+    assert guard.check(payload) is None
+
+
+def test_main_as_imported_callable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    command = "pytest -q | tail -1 && git commit -m private-message"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_bash(command))))
+
+    assert guard.main() == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": guard.MASKED_REASON,
+        }
+    }
+    assert "private-message" not in captured.out
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    ("stdin", "denied"),
+    [
+        (json.dumps(_bash("pytest | cat && git commit")), True),
+        (json.dumps(_bash("set -o pipefail; pytest | cat && git commit")), False),
+        ("not JSON", False),
+    ],
+)
+def test_main_as_script(stdin: str, denied: bool, tmp_path: Path) -> None:
+    process = subprocess.run(
+        [sys.executable, str(_HOOK_PATH)],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=tmp_path,
+        timeout=10,
+    )
+    if denied:
+        decision = json.loads(process.stdout)["hookSpecificOutput"]
+        assert decision["permissionDecision"] == "deny"
+    else:
+        assert process.stdout == ""
+    assert process.stderr == ""

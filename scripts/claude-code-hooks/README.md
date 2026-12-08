@@ -312,6 +312,50 @@ unmarked repos are unaffected apart from the broad-staging and stash-stack rules
 The matcher, `detect(command, cwd)`, is a pure function, so other runtimes can
 reuse it. Lesson: `lessons/workflow/shared-checkout-git-safety.md`.
 
+## `verify-pipe-before-commit-guard.py` — Keep verification and claim failures visible
+
+This Bash PreToolUse hook checks whether a pipeline can mask a verification
+failure before a later commit, push, PR creation or PR merge. It also checks
+whether a pipeline can mask a denied work claim before later commands. It
+recognizes the workspace's usual test, lint, type-check, claim and publication
+commands, including common wrappers such as `uv run` and `timeout`.
+
+Run the verification or claim in its own Bash call and check the result, or
+enable pipefail before the pipeline and join dependent commands with `&&`.
+The guard tracks literal foreground `set -o pipefail` and `set +o pipefail`
+in execution order. It also supports forms such as `set -euo pipefail`.
+Other `set` invocations can invalidate the option state the guard established.
+
+The shared tokenizer distinguishes actual pipelines from quoted text.
+Compound commands, background jobs, redirections, backslash-newline
+continuations and substitutions are outside the supported syntax. On a
+tokenizer refusal, the hook uses command and pipe markers to screen for a
+verification or claim pipeline before a later action. Such an input can be
+denied when the markers appear in data. Ordinary pipelines with no dependent
+action and unrelated Bash commands pass. Nested programs, aliases, and
+dynamically constructed command names are outside this mistake guard's scope.
+
+Register it in your Claude Code settings with `shell_tokens.py` beside the
+guard script.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/verify-pipe-before-commit-guard.py"
+      }]
+    }]
+  }
+}
+```
+
+`evaluate(command)` returns a generic reason or `None`. `check(payload)`
+adds the Claude Code deny envelope. Both inspect text only, and the script
+exits 0 with empty output for invalid JSON or a non-Bash payload.
+
 ## `gh-body-quoting-guard.py` — Deny gh text that shell quoting would expand
 
 A PreToolUse hook for the Bash tool. A gh text argument is built by the shell,
