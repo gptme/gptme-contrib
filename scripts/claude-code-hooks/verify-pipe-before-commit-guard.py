@@ -183,10 +183,21 @@ def _could_be_relevant(command: str) -> bool:
     # no claims about command boundaries or shell state.
     normalized = command.replace("\\\n", "").translate(_UNQUOTE).rstrip()
     # Flatten grouping only for this conservative marker screen, never for
-    # pipefail proof. Remove a group's closing separator as well so publication
-    # before the pipe remains visible in `{ git push; } | pytest`.
+    # pipefail proof. Keep all commands inside a group in the same screened
+    # pipeline, so `{ git push; echo done; } | pytest` retains the push.
     normalized = re.sub(r"[;\n]\s*(?=[})])", "", normalized)
-    normalized = normalized.translate(str.maketrans("{}()", "    "))
+    depth = 0
+    flattened: list[str] = []
+    for char in normalized:
+        if char in "{(":
+            depth += 1
+            flattened.append(" ")
+        elif char in "})":
+            depth = max(0, depth - 1)
+            flattened.append(" ")
+        else:
+            flattened.append("|" if depth and char in ";\n" else char)
+    normalized = "".join(flattened)
     for claim in _CLAIM_MARKER.finditer(normalized):
         pipe = _PIPE_MARKER.search(normalized, claim.end())
         if pipe is not None:
