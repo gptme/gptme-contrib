@@ -540,7 +540,7 @@ _HARMLESS_REDIRECT_RE = re.compile(
     r"|(?<![^\s;&|])\d*>&\d+(?![^\s;&|])"
 )
 _READER_ALT = "(?:" + "|".join(sorted(_READERS)) + ")"
-_WORD_END = r"(?=[\s;&|)`}]|$)"
+_WORD_END = r"(?=[\s;&|)`}<>]|$)"
 # `rest` is a lookahead so one reader's arguments cannot swallow the next
 # (`cat x $(rg KEY)`).
 _RISKY_READER_RE = re.compile(
@@ -665,7 +665,7 @@ def _text_reader_risk(text: str, cwd: str | None = None) -> bool:
         # Unsupported syntax cannot use the tokenized operand checker, but
         # literal aliases must not disappear merely inside $(cat settings).
         # This is only an additional refusal screen, not a nested shell parser.
-        for path in re.split(r"[\s()`<>{}]+", rest):
+        for path in re.split(r"[\s()`<>{}=]+", rest):
             if not path or (
                 cwd is None and not os.path.isabs(os.path.expanduser(path))
             ):

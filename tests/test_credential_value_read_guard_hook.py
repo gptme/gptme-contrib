@@ -957,6 +957,9 @@ def test_symlink_alias_unread_or_value_free_is_allowed(
     "command",
     [
         'echo "$(cat work/settings)"',
+        'echo "$(dd if=work/settings)"',
+        "cat<work/settings",
+        "cat 0<work/again",
         "(head work/again)",
         "cat work/settings > out.txt",
     ],
