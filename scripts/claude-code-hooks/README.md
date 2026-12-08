@@ -420,7 +420,9 @@ Reach is decided from the filesystem, never from the search pattern:
   `node_modules`, `.venv`, and honors `--exclude=`, `--exclude-dir=` and
   `rg -g '!GLOB'`. Both `--directories=recurse` and `--directories recurse`
   are recognized. A walk that is too large, has a missing root, or starts from
-  an unresolvable directory is denied rather than assumed safe. Any `cd`,
+  an unresolvable directory is denied rather than assumed safe. Variable roots
+  such as `grep -r KEY "$WORK"` are refused too: the guard cannot walk the
+  runtime expansion. Name the root literally. Any `cd`,
   `pushd` or `popd` invalidates the tracked directory: the tokenizer drops
   separators, so it cannot tell whether a change ran, succeeded, or was in a
   pipeline child. Prefixes such as `if`, `{`, `command` and `builtin` do not
@@ -467,8 +469,13 @@ Refused, by design:
   is denied at `cat`; write `grep -c X .env`.
 - **Wrappers** that run nested text (`bash -c`, `eval`, `env`, `sudo`, `xargs`,
   `find -exec`, `ssh`, `python -c`, `for`, ...) when an argument or leading
-  environment assignment mentions a
-  credential file, and **dynamic command names** such as `$READER .env`.
+  environment assignment mentions a credential file **or an argument names a
+  known reader**. For example, `command grep -r KEY .` and `nice cat .e*`
+  are refused rather than skipping reach analysis. This deliberately also
+  refuses harmless wrapped reads (`env cat app.py`) and reader names used as
+  data (`python3 script.py cat`); run readers directly instead of relying on
+  a partial wrapper-option interpreter. **Dynamic command names** such as
+  `$READER .env` are refused when they mention a credential file.
 - **Unsupported syntax** (heredoc, redirection, substitution, backslash-newline,
   grouping, background `&`, unbalanced quotes) when the command text mentions a
   credential file. Commands that do not mention one are out of scope. A heredoc

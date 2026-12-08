@@ -432,6 +432,68 @@ def test_glob_in_grep_pattern_position_can_add_file_operands(tree: Path) -> None
     assert _denied("grep .env*", root)
 
 
+@pytest.mark.parametrize("root", ["$WORK", '"$WORK"', "$PWD", '"$HOME"'])
+def test_variable_recursive_root_fails_closed(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, root: str
+) -> None:
+    for variable in ("WORK", "HOME"):
+        monkeypatch.setenv(variable, str(tree))
+    command = f"grep -rn SECOND_SECRET {root}"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "command grep -rn SECOND_SECRET .",
+        "command -p grep -rn SECOND_SECRET .",
+        "time grep -rn SECOND_SECRET .",
+        "env grep -r SECOND_SECRET .",
+        "env FOO=1 grep -r SECOND_SECRET .",
+        "nice cat .e*",
+        "nohup grep -rn SECOND_SECRET .",
+        "timeout 2 grep -rn SECOND_SECRET .",
+    ],
+)
+def test_wrapper_cannot_hide_reader_reach(tree: Path, command: str) -> None:
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "builtin cat .e*",
+        "command env nice grep -rn SECOND_SECRET .",
+        "sudo grep -rn SECOND_SECRET .",
+        "env cat app.py",
+        "python3 script.py cat",
+        'rg key "$WORK"',
+    ],
+)
+def test_conservative_wrapper_and_recursive_root_boundary(
+    tree: Path, command: str
+) -> None:
+    # No sudo/builtin execution: these pin the deliberate refusal boundary,
+    # including harmless reader names supplied as wrapper data.
+    assert _denied(command, tree)
+
+
 # --- Allowed: value-free output, loading, and out-of-scope -----------------
 
 ALLOWED_NAMED = [

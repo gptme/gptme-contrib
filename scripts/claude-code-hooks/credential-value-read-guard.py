@@ -23,8 +23,10 @@ The boundary is explicit and fails closed:
   readers and stay allowed.
 * Wrappers that run nested text (``bash -c``, ``eval``, ``env``, ``xargs``,
   ``find -exec``, ``ssh``, ``python -c`` ...) are denied when any argument
-  or leading environment assignment mentions a credential file; the guard
-  does not interpret nested programs.
+  or leading environment assignment mentions a credential file, or an argument
+  names a known reader. Reader wrappers are refused even for harmless reads:
+  run the reader directly so reach analysis can check it. The guard does not
+  interpret nested programs or wrapper options.
 * Syntax outside the tokenizer model (heredocs, redirections, command
   substitution, backslash-newline, subshells, background ``&``, unbalanced
   quotes) is denied when the command text mentions a credential file. Commands
@@ -338,8 +340,12 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
         # do not share Python fnmatch semantics. Refuse rather than miss files.
         raise _Unresolved
     if word.expands:
-        # An unresolvable path that spells a credential name is refused;
-        # other expansions are out of scope (the guard cannot know them).
+        # An expanded recursive root cannot be walked from its source text.
+        # Do not let an unknown directory become evidence of no credential.
+        if search is not None and search.recursive:
+            raise _Unresolved
+        # Nonrecursive expanded paths remain outside the modeled boundary
+        # unless they explicitly spell a credential name.
         return _mentions(word)
     literal = _is_cred_path(value) and not (search and search.excluded(_basename(word)))
     if literal:
@@ -424,8 +430,12 @@ def _segment_reason(
         except _Unresolved:
             return UNRESOLVED_REASON
         return READ_REASON if reached and not value_free else None
-    if (name in _WRAPPERS or _INTERPRETER_RE.match(name)) and mentioned:
-        return WRAPPER_REASON
+    if name in _WRAPPERS or _INTERPRETER_RE.match(name):
+        # Do not partially parse each wrapper's option/assignment grammar.
+        # A known reader anywhere in its argv must run directly instead;
+        # otherwise a prefix would bypass recursive and glob reach checks.
+        if mentioned or any(_basename(w) in _READERS for w in args):
+            return WRAPPER_REASON
     return None
 
 
