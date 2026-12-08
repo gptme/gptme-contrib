@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Multi-model consensus plugin for gptme"
 requires-python = ">=3.10"
 dependencies = [
-    "gptme>=0.27.0",
+    "gptme>=0.35.1",
 ]
 
 [project.optional-dependencies]
