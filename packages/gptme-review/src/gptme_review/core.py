@@ -428,7 +428,7 @@ def confidence_score(
     # ``informational`` is intentionally not an abstention condition. These
     # findings are still rendered in full, outside the changed-file verdict.
     # Round-cap downgraded findings: informational but still P2s on the head.
-    # The gate only blocks P0/P1, so a 4/5 is gate-acceptable here and avoids
+    # The gate exempts explicit demotions, so a 4/5 is acceptable here and avoids
     # the deadlock that returning None causes (null → "abstained" → refused).
     blocking = [f for f in findings if not f.get("non_blocking")]
     if findings and not blocking:
@@ -598,7 +598,7 @@ def disposition_verdict(rows: Sequence[FindingRow]) -> str:
     gate therefore apply the same reply-or-resolution, severity, disposition,
     and supersession policy.
     """
-    shortfalls = blocking_shortfall(rows)
+    shortfalls = blocking_shortfall(rows, block_p2=True)
     if shortfalls:
         counts: dict[str, int] = {}
         for shortfall in shortfalls:
@@ -606,17 +606,12 @@ def disposition_verdict(rows: Sequence[FindingRow]) -> str:
             counts[sev] = counts.get(sev, 0) + 1
         if counts.get("P0"):
             return f"Not safe to merge — {counts['P0']} P0 open"
-        return f"Not safe to merge — {counts.get('P1', 0)} P1 open"
+        severity = min(counts, key=lambda sev: int(sev[1:]) if sev[1:].isdigit() else 1)
+        return f"Not safe to merge — {counts[severity]} {severity} open"
 
-    disposed = [
-        r
-        for r in rows
-        if str(r.get("severity") or "") in ("P0", "P1")
-        and r.get("disposition")
-        and not r.get("superseded")
-    ]
+    disposed = [r for r in rows if r.get("disposition") and not r.get("superseded")]
     if not disposed:
-        return "Safe to merge — no P0/P1 findings on latest review"
+        return "Safe to merge — no undisposed blocking findings on latest review"
 
     parts: list[str] = []
     for r in disposed:
@@ -5485,7 +5480,7 @@ class ReviewResult:
     """
 
     blocking: bool
-    """True when at least one P0/P1 finding is not non_blocking (merge gate).
+    """True when a finding of any severity still requires disposition.
 
     This is an engine-level assessment, not publication/merge authorization:
     adapters still apply exact-head coverage, soundness and disposition policy.
@@ -5646,7 +5641,7 @@ def finalize_review(
             if out_of_scope_policy == "informational"
             else 0,
         ),
-        shortfalls=[dict(row) for row in blocking_shortfall(posted)],
+        shortfalls=[dict(row) for row in blocking_shortfall(posted, block_p2=True)],
     )
 
 
@@ -5765,7 +5760,7 @@ def review(
         )
 
     findings, summary_only = partition_posting_findings(review_findings)
-    shortfalls = blocking_shortfall(findings)
+    shortfalls = blocking_shortfall(findings, block_p2=True)
     raw_output = usage.get("raw_output")
     answered_passes = usage.get("consensus_passes")
     _cs = usage.get("change_summary")

@@ -542,11 +542,13 @@ def test_pending_request_compares_instants_across_offsets() -> None:
     assert found is not None and found["id"] == 3
 
 
-def test_p2_only_marker_is_non_blocking() -> None:
-    marker = {
+def test_p2_only_marker_requires_disposition() -> None:
+    marker: dict = {
         "findings": [{"fp": "a", "severity": "P2"}],
         "dispositions": {},
     }
+    assert marker_findings_non_blocking(marker) is False
+    marker["dispositions"] = {"a": {"reason": "accepted tradeoff"}}
     assert marker_findings_non_blocking(marker) is True
     assert had_findings({"score": 4}) is True
     assert had_findings({"score": 5, "history": [{"findings": 0}]}) is False
@@ -557,6 +559,8 @@ def test_self_merge_preflight_requires_answered_consensus() -> None:
         "findings": [{"fp": "a", "severity": "P2"}],
         "consensus": {"requested": 2, "answered": 2, "min_agreement": 2},
     }
+    assert self_merge_eligible_from_marker(marker) is False
+    marker["dispositions"] = {"a": {"reason": "fixed"}}
     assert self_merge_eligible_from_marker(marker) is True
     assert (
         self_merge_eligible_from_marker({"findings": [{"fp": "a", "severity": "P2"}]})
@@ -851,7 +855,12 @@ def test_clean_same_head_review_only_upgrades_when_policy_allows(
     assert _numbers(found) == expected
 
 
-def test_non_blocking_findings_still_allow_same_head_upgrade() -> None:
+@pytest.mark.parametrize(
+    "disposed,demoted", [(False, False), (True, False), (False, True)]
+)
+def test_only_disposed_or_demoted_p2_allows_same_head_upgrade(
+    disposed, demoted
+) -> None:
     config = SweepConfig(
         identity=IDENTITY, authors=None, consensus_upgrade_repos=frozenset()
     )
@@ -864,15 +873,19 @@ def test_non_blocking_findings_still_allow_same_head_upgrade() -> None:
                     extra={
                         "engine": "llm",
                         "score": 4,
-                        "findings": [{"fp": "x", "severity": "P2"}],
+                        "findings": [
+                            {"fp": "x", "severity": "P2", "non_blocking": demoted}
+                        ],
+                        "dispositions": {"x": {"reason": "fixed"}} if disposed else {},
                     },
                 )
             ]
         },
     )
     found = select_candidates("o/r", config, host, NOW, dry_run=True)
-    assert _numbers(found) == [1]
-    assert found is not None and found[0]["same_head_upgrade"] is True
+    assert _numbers(found) == ([1] if disposed or demoted else [])
+    if disposed or demoted:
+        assert found is not None and found[0]["same_head_upgrade"] is True
 
 
 def test_duplicate_overlap_beyond_first_file_page_is_detected(
@@ -1142,8 +1155,10 @@ def test_naive_host_timestamps_use_utc_without_aborting_selection(
 
 
 @pytest.mark.parametrize("review_only", [False, True])
-def test_upgrade_repo_p2_review_waits_until_review_is_last_blocker(
+@pytest.mark.parametrize("disposed", [False, True])
+def test_upgrade_repo_p2_review_waits_for_disposition_and_review_only_blocker(
     review_only: bool,
+    disposed: bool,
 ) -> None:
     host = FakeHost(
         [_pr(1, "abc123def456")],
@@ -1155,6 +1170,7 @@ def test_upgrade_repo_p2_review_waits_until_review_is_last_blocker(
                         "engine": "llm",
                         "score": 4,
                         "findings": [{"fp": "x", "severity": "P2"}],
+                        "dispositions": {"x": {"reason": "fixed"}} if disposed else {},
                     },
                 )
             ]
@@ -1162,8 +1178,8 @@ def test_upgrade_repo_p2_review_waits_until_review_is_last_blocker(
         review_only=review_only,
     )
     found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
-    assert _numbers(found) == ([1] if review_only else [])
-    if review_only:
+    assert _numbers(found) == ([1] if disposed and review_only else [])
+    if disposed and review_only:
         assert found is not None and found[0]["consensus_upgrade"] is True
 
 
@@ -1343,11 +1359,15 @@ def test_explicit_request_selects_carried_review() -> None:
     assert found is not None and found[0]["requested_by"] == "maintainer"
 
 
-def test_carried_findings_upgrade_is_not_a_fix_iteration() -> None:
+@pytest.mark.parametrize("disposed", [False, True])
+def test_carried_findings_upgrade_requires_disposition_and_is_not_a_fix_iteration(
+    disposed,
+) -> None:
     host = _carried_review_host(
         {
             "score": 4,
             "findings": [{"fp": "x", "severity": "P2"}],
+            "dispositions": {"x": {"reason": "fixed"}} if disposed else {},
             "consensus": {},
         }
     )
@@ -1361,7 +1381,11 @@ def test_carried_findings_upgrade_is_not_a_fix_iteration() -> None:
         NOW,
         dry_run=False,
     )
-    assert _numbers(found) == [1]
+    assert _numbers(found) == ([1] if disposed else [])
+    if not disposed:
+        assert found == []
+        assert host.reactions == []
+        return
     assert found is not None and found[0]["same_head_upgrade"] is True
     assert found[0]["is_fix_iteration"] is False
     assert "recall_boost" not in found[0]

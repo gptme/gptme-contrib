@@ -42,7 +42,7 @@ def test_scope_policy_preserves_characterized_local_and_sweep_verdicts(policy, s
 
 
 @pytest.mark.parametrize(
-    "severity,score,blocking", [("P0", 1, True), ("P1", 3, True), ("P2", 4, False)]
+    "severity,score,blocking", [("P0", 1, True), ("P1", 3, True), ("P2", 4, True)]
 )
 def test_in_scope_verdicts_and_advisories(severity, score, blocking):
     bug = finding(severity=severity)

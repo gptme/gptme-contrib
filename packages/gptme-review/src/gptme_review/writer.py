@@ -105,7 +105,7 @@ from gptme_review.lockfile_diff import (
     condense_lockfile_section,
     is_lockfile,
 )
-from gptme_review.policy import carried_non_blocking_findings
+from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -2379,6 +2379,7 @@ def build_disposition_rows(
     *,
     auto_resolved: Collection[str] = (),
     expected_author: str | None = None,
+    non_blocking_findings: Sequence[Mapping[str, object]] = (),
 ) -> list[dict]:
     """One row per our own finding thread, current head or not.
 
@@ -2408,6 +2409,15 @@ def build_disposition_rows(
         }
         if current_findings is not None
         else None
+    )
+    # These are projections of one review marker, not merge authorization.
+    # Hosts must pass demotions from that same marker, never an older review.
+    non_blocking_fps = non_blocking_finding_fps(
+        {
+            "findings": current_findings,
+            "non_blocking_findings": list(non_blocking_findings),
+        },
+        review_current=True,
     )
     rows: list[dict] = []
     for t in threads:
@@ -2440,8 +2450,9 @@ def build_disposition_rows(
             "superseded": superseded,
             "retired_unchanged": bool(fp in auto_resolved and not outdated),
             "disposition": disp,
+            "non_blocking": fp in non_blocking_fps,
         }
-        shortfalls = blocking_shortfall([row])
+        shortfalls = blocking_shortfall([row], block_p2=True)
         row["blocking"] = bool(shortfalls)
         row["shortfall"] = shortfalls[0]["reason"] if shortfalls else None
         rows.append(row)
@@ -2471,8 +2482,9 @@ def build_disposition_rows(
             "superseded": False,
             "disposition": dispositions.get(fp),
             "unanchored": True,
+            "non_blocking": fp in non_blocking_fps,
         }
-        shortfalls = blocking_shortfall([row])
+        shortfalls = blocking_shortfall([row], block_p2=True)
         row["blocking"] = bool(shortfalls)
         row["shortfall"] = (
             f"{row['severity']} finding has no inline thread (not disposed)"

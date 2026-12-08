@@ -46,3 +46,34 @@ def test_retirement_supersedes_only_when_the_flagged_lines_changed(
     assert rows[0]["blocking"] is (not superseded)
     if not superseded:
         assert "retired by the reviewer on unchanged lines" in rows[0]["shortfall"]
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("fresh_finding", [False, True])
+def test_p2_demotion_on_retired_thread_does_not_hide_reopened_hold(
+    alice_io, resolved, fresh_finding
+):
+    w = writer.bind_io(alice_io)
+    fp = "cf0fa961d63c"
+    thread = _disposition_thread(w, fp, outdated=False)
+    thread["body"] = thread["body"].replace("**P1**", "**P2**")
+    thread["isResolved"] = resolved
+    demotion = {"fp": fp, "severity": "P2", "non_blocking": True}
+    rows = w.build_disposition_rows(
+        [thread],
+        {},
+        [{"fp": fp, "severity": "P2"}] if fresh_finding else [],
+        auto_resolved={fp},
+        non_blocking_findings=[demotion],
+    )
+    assert rows[0]["blocking"] is (fresh_finding or not resolved)
+
+
+def test_p2_reply_and_resolution_clear_without_a_stamp(alice_io):
+    w = writer.bind_io(alice_io)
+    thread = _disposition_thread(w, "cf0fa961d63c", outdated=False)
+    thread["body"] = thread["body"].replace("**P1**", "**P2**")
+    rows = w.build_disposition_rows([thread], {})
+    assert rows[0]["blocking"]
+    thread["replyCount"] = 1
+    assert not w.build_disposition_rows([thread], {})[0]["blocking"]

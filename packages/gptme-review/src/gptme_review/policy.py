@@ -31,12 +31,13 @@ def blocking_shortfall(
     ``retired_unchanged`` instead, which only sharpens the refusal reason:
     omission by a later pass is not a disposition (ErikBjare/bob#1810).
 
-    ``block_p2=True`` is the self-merge gate's rule (operator decision
-    2026-12-07, the P2 half of ``clean-is-no-literal-5of5``): an undisposed
-    finding of any severity blocks. Rows the reviewer marked ``non_blocking``
-    (round cap, round-2+ test-file demotion) stay exempt, unless a retired
-    thread was reopened to restore its hold. The reviewer's own verdict and the sweep keep the
-    P0/P1-only rule until they are aligned separately.
+    Production consumers (self-merge, reviewer verdict/finalization, writer
+    rows and sweep) pass ``block_p2=True`` (operator decision 2026-12-07,
+    the P2 half of ``clean-is-no-literal-5of5``): an undisposed finding of
+    any severity blocks. Rows the reviewer marked ``non_blocking`` (round
+    cap, round-2+ test-file demotion) stay exempt, unless a retired thread
+    was reopened to restore its hold. The default retains the historical
+    P0/P1-only predicate for callers explicitly using that narrower policy.
     """
     shortfalls: list[Shortfall] = []
     for row in rows:

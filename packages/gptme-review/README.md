@@ -145,6 +145,21 @@ is skipped for that pass, not admitted as never reviewed. Marker parsing and
 do not consume each other's markers. Duplicate-PR tagging, consensus-upgrade
 eligibility, and trusted-request opt-in live here.
 
+Reviewer finalization, disposition rows/verdicts, and sweep preflight use the
+same all-severity disposition rule as self-merge: an ordinary P2 is not clean
+until disposed. Confidence scores are unchanged (P2-only is still 4/5).
+Explicit `non_blocking: true` P2 demotions remain exempt; P0/P1 never inherit
+that exemption. An unchanged head with an undisposed P2 is not selected merely
+to upgrade its review evidence. Disposed or explicitly demoted findings can
+still receive an evidence upgrade under the existing policy; a changed head
+or explicit review request remains independently eligible.
+
+`writer.build_disposition_rows` accepts `non_blocking_findings` from the same
+marker being projected, so an omitted demoted thread does not regain a hold
+just because the current finding list is empty. A fresh ordinary finding or
+reopened retired thread overrides that demotion. Hosts must not supply a
+historical marker's demotions as evidence for another review.
+
 Hosts may optionally implement
 `review_carries_to_head(repo, base_ref, marker_sha, head_sha) -> bool`. Selection
 uses this predicate only for finished review markers and a nonempty PR
