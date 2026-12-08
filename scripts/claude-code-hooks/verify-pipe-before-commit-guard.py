@@ -93,7 +93,7 @@ _CLAIM_SCRIPTS = frozenset({"claim-cascade-task.py", "claim-github-issue.py"})
 _KEYWORDS = frozenset(
     {
         "if", "then", "elif", "else", "fi", "while", "until", "do", "done",
-        "for", "case", "esac", "select", "function", "coproc", "{", "}", "!",
+        "for", "case", "esac", "select", "function", "coproc", "{", "}", "!", "time",
         "[[", "]]",
     },
 )  # fmt: skip
@@ -165,6 +165,12 @@ def _is_benign(stage: Stage) -> bool:
         return False
     if head.value in _BENIGN_PRODUCERS:
         return True
+    # Diff can be a verification rather than just an output producer.
+    if head.value == "git" and any(
+        word.dynamic or word.value in {"--check", "--exit-code", "--quiet"}
+        for word in stage[2:]
+    ):
+        return False
     # ``git <read-only subcommand>`` with no global options before it.
     return (
         head.value == "git"
@@ -262,9 +268,10 @@ def _pipefail_before(pipelines: Sequence[Pipeline]) -> list[bool]:
         pure_and = True  # every operator before the current member is &&
         cleared = False  # pipefail may have been turned off in this list
         for k in range(i, j + 1):
-            result.append(not cleared and (base or (conditional and pure_and)))
+            result.append((not cleared and base) or (conditional and pure_and))
             effect = _set_effect(pipelines[k])
             if effect in ("off", "unknown"):
+                conditional = False
                 cleared = True
                 proven_after_list = False
             elif effect == "on":

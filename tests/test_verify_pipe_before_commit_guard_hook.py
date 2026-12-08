@@ -136,6 +136,9 @@ def test_backgrounded_pipefail_is_not_parent_state() -> None:
     "command",
     [
         "pytest -q | tail -1 && git commit -m sample",
+        "git diff --check | cat && git commit -m x",
+        "git diff --exit-code | cat && git push",
+        "git diff --quiet | cat && git push",
         "pytest -q | tail -1; git commit -m sample",
         "pytest -q | tail -1 || git push",
         "pytest -q | tail -1\ngit push",
@@ -239,6 +242,7 @@ def test_pipefail_state_across_foreground_commands(
         "set -euo pipefail\npytest 2>&1 | tail && git push",
         "cd pkg && set -o pipefail && pytest | tail && git push",
         "set -o pipefail; coordination work-claim owner a | cat && echo go",
+        "set +o pipefail && set -o pipefail && pytest | cat && git push",
     ],
 )
 def test_proven_pipefail_allows(command: str) -> None:
@@ -328,6 +332,7 @@ def test_allows(command: str) -> None:
         "bash -c 'pytest | tail' && git push",
         "sh -c 'pytest | tail && git push'",
         "eval 'pytest | tail' && git push",
+        "set -o pipefail; time set +o pipefail; pytest | cat && git push",
     ],
 )
 def test_refuses_relevant_unsupported_syntax(command: str) -> None:
