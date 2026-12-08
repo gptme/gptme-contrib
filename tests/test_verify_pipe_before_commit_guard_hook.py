@@ -160,6 +160,52 @@ def test_package_runner_option_values(runner: str, subcommand: str) -> None:
     assert guard.evaluate("set -o pipefail; " + command) is None
 
 
+@pytest.mark.parametrize("runner", ["npm", "pnpm", "yarn"])
+@pytest.mark.parametrize(
+    "script", ["test:unit", "test:ci", "lint:fix", "check:types", "typecheck:strict"]
+)
+def test_namespaced_verification_scripts(runner: str, script: str) -> None:
+    command = f"{runner} run {script} | cat && git push"
+    assert guard.evaluate(command) == guard.MASKED_REASON
+    assert guard.evaluate("set -o pipefail; " + command) is None
+    assert guard.evaluate(f"{runner} run {script} | git push") == guard.MASKED_REASON
+
+
+@pytest.mark.parametrize("script", ["testing", "linting", "contest:unit", "build:test"])
+def test_unrelated_script_names_are_not_verification(script: str) -> None:
+    assert guard.evaluate(f"npm run {script} | cat && git push") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest | { git push; }",
+        "pytest | { env -u SAMPLE git push; }",
+        "pytest | { { git push; }; }",
+        "pytest | (git push)",
+        "pytest | { git push 2>&1; }",
+        "{ git push; } | pytest",
+        "(git push) | pytest",
+        "pytest | if true; then git push; fi",
+    ],
+)
+@pytest.mark.parametrize("prefix", ["", "set -o pipefail; "])
+def test_grouped_publication_is_unsupported(command: str, prefix: str) -> None:
+    assert guard.evaluate(prefix + command) == guard.UNSUPPORTED_REASON
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest | { grep 'git push'; }",
+        "{ grep 'git push'; } | pytest",
+        "pytest | (grep 'git push')",
+    ],
+)
+def test_grouped_data_is_not_publication(command: str) -> None:
+    assert guard.evaluate(command) is None
+
+
 @pytest.mark.parametrize(
     "command",
     [

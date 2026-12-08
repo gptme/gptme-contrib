@@ -182,6 +182,11 @@ def _could_be_relevant(command: str) -> bool:
     # This is a conservative marker screen after a tokenizer refusal. It makes
     # no claims about command boundaries or shell state.
     normalized = command.replace("\\\n", "").translate(_UNQUOTE).rstrip()
+    # Flatten grouping only for this conservative marker screen, never for
+    # pipefail proof. Remove a group's closing separator as well so publication
+    # before the pipe remains visible in `{ git push; } | pytest`.
+    normalized = re.sub(r"[;\n]\s*(?=[})])", "", normalized)
+    normalized = normalized.translate(str.maketrans("{}()", "    "))
     for claim in _CLAIM_MARKER.finditer(normalized):
         pipe = _PIPE_MARKER.search(normalized, claim.end())
         if pipe is not None:
@@ -338,7 +343,7 @@ def _is_verification(base: str, args: list[str]) -> bool:
         sub = next(positional, None)
         if sub == "run":
             sub = next(positional, None)
-        return sub in _PKG_SUBCMDS
+        return sub is not None and sub.split(":", 1)[0] in _PKG_SUBCMDS
     sub = _subcommand(args)
     if base == "cargo":
         return sub in _CARGO_SUBCMDS

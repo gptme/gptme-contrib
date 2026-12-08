@@ -318,7 +318,9 @@ This Bash PreToolUse hook checks whether a pipeline can mask a verification
 failure before a later commit, push, PR creation or PR merge. It also checks
 whether a pipeline can mask a denied work claim before later commands. It
 recognizes the workspace's usual test, lint, type-check, claim and publication
-commands, including common wrappers such as `uv run` and `timeout`.
+commands, including common wrappers such as `uv run` and `timeout`. Package
+scripts include colon-namespaced forms such as `npm run test:unit` and
+`pnpm run lint:check`; unrelated names such as `build:test` are not verification.
 
 Run the verification or claim in its own Bash call and check the result, or
 enable pipefail before the pipeline and join dependent commands with `&&`.
@@ -329,9 +331,12 @@ the option state the guard established. Re-establish it with a literal foregroun
 `set -o pipefail` before the dependent pipeline.
 
 The shared tokenizer distinguishes actual pipelines from quoted text.
-Compound commands, background jobs, redirections, backslash-newline
-continuations and substitutions are outside the supported syntax. On a
-tokenizer refusal, the hook uses command and pipe markers to screen for a
+Compound commands, shell-state-changing commands (`source`, `.`, `eval`, `trap`,
+`alias`, `enable`), background jobs, redirections, backslash-newline
+continuations and substitutions are outside the supported syntax. In particular,
+activating a venv with `source` in the same call prevents pipefail proof; use
+`uv run`, the venv's executable directly, or a separate verification call.
+On a tokenizer refusal, the hook uses command and pipe markers to screen for a
 verification or claim pipeline before a later action. Such an input can be
 denied when the markers appear in data. Ordinary pipelines with no dependent
 action and unrelated Bash commands pass. Nested programs, aliases, and
