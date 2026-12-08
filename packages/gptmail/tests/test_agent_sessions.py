@@ -1181,3 +1181,19 @@ def test_same_pid_reregister_refuses_malformed_stored_allowlist(workspace: Path)
     r = _register_cli("--pid", str(pid))
     assert r.exit_code == 1
     assert json.loads(path.read_text())["allowed_senders"] == []
+
+
+def test_sessions_lists_non_string_allowed_senders(workspace: Path) -> None:
+    """gptme/gptme-contrib#2972: a hand-edited registration must not crash the list."""
+    reg = CliRunner().invoke(
+        agent,
+        ["session", "register", "worker_2", "--pid", str(os.getpid()), "--host", "h"],
+    )
+    assert reg.exit_code == 0, reg.output
+    reg_file = workspace / "messages" / "sessions" / "worker_2.json"
+    record = json.loads(reg_file.read_text(encoding="utf-8"))
+    record["allowed_senders"] = ["peer1", 2, None]
+    reg_file.write_text(json.dumps(record), encoding="utf-8")
+    listed = CliRunner().invoke(agent, ["sessions"])
+    assert listed.exit_code == 0, listed.output
+    assert "allowed=peer1,2,None" in listed.output

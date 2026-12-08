@@ -726,7 +726,9 @@ def attach_session_commands(
             pid_display = pid if pid is not None else "none"
             cwd = str(row.get("cwd") or "")
             allowed = row.get("allowed_senders")
-            allowed_part = f" allowed={','.join(allowed)}" if allowed else ""
+            if isinstance(allowed, list):  # registrations are hand-editable JSON
+                allowed = ",".join(str(sender) for sender in allowed)
+            allowed_part = f" allowed={allowed}" if allowed else ""
             click.echo(
                 f"  {session_name}  {agent_name}@{host}  "
                 f"harness={harness} pid={pid_display} cwd={cwd}{allowed_part}"

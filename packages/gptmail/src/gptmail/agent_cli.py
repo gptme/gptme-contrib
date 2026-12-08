@@ -62,6 +62,7 @@ from gptmail.transport.agent import (
     Deliver,
     local_delivery_time,
     meta_of,
+    split_frontmatter,
     stamp_frontmatter_flags,
     write_inbox_metadata,
 )
@@ -1736,9 +1737,11 @@ def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | Non
     is checked against the fetched file, not the peer-supplied listing row.
     """
     try:
-        meta = meta_of(path)
-    except ValueError:  # UnicodeDecodeError: undecodable bytes refuse this file only
+        meta = split_frontmatter(path.read_text())[0]
+    except UnicodeDecodeError:  # undecodable bytes refuse this file only
         return "not valid UTF-8 text"
+    except OSError:
+        meta = None
     if meta is None:
         return "no parseable frontmatter"
     sender = str(meta.get("from") or "").strip().lower()
