@@ -542,6 +542,19 @@ def test_discover_cc_sessions(tmp_path: Path) -> None:
     assert "session3" in names
 
 
+def test_discover_cc_sessions_unbounded_date_range(tmp_path: Path) -> None:
+    """An all-history scan must not underflow while computing the mtime cutoff."""
+    project = tmp_path / "project"
+    project.mkdir()
+    earliest = _make_cc_session(project, "earliest", "0001-01-01T00:00:00Z")
+    recent = _make_cc_session(project, "recent", "2026-03-05T12:00:00Z")
+
+    assert discover_cc_sessions(date.min, date.max, cc_dir=tmp_path, min_size=0, extra_dirs=[]) == [
+        earliest,
+        recent,
+    ]
+
+
 def test_discover_cc_sessions_multi_project(tmp_path: Path) -> None:
     """Test scanning across multiple CC project directories."""
     proj_a = tmp_path / "-home-bob-proj-a"
@@ -1818,3 +1831,26 @@ def test_discover_cc_sessions_dangling_symlink_hides_nothing_else(tmp_path: Path
     )
 
     assert found == [sibling, later]
+
+
+def test_discover_cc_sessions_skips_files_last_written_before_range(tmp_path: Path) -> None:
+    """A transcript last written before the range cannot start in it, so it is not opened."""
+    import os
+
+    project = tmp_path / "-home-bob-bob"
+    project.mkdir()
+    fresh = _make_cc_session(project, "fresh", "2026-03-05T10:00:00Z")
+    fresh_mtime = datetime(2026, 3, 5, 10, tzinfo=timezone.utc).timestamp()
+    os.utime(fresh, (fresh_mtime, fresh_mtime))
+    stale = _make_cc_session(project, "stale", "2026-03-05T11:00:00Z")
+    # Content claims an in-range start, but the file was last written well before
+    # the range: the prefilter trusts mtime (start <= mtime) and skips it.
+    old = datetime(2026, 2, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(stale, (old, old))
+    # One day of clock-skew slack: last written the day before the range still counts.
+    skew = _make_cc_session(project, "skew", "2026-03-05T00:30:00Z")
+    edge = datetime(2026, 3, 4, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(skew, (edge, edge))
+
+    result = discover_cc_sessions(date(2026, 3, 5), date(2026, 3, 5), cc_dir=tmp_path, min_size=0)
+    assert sorted(p.stem for p in result) == ["fresh", "skew"]

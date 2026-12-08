@@ -17,7 +17,7 @@ import logging
 import os
 import re
 from collections.abc import Sequence
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -634,10 +634,21 @@ def discover_cc_sessions(
     Files smaller than *min_size* bytes are skipped — these are typically
     stub sessions that never received an assistant response.
 
+    Date filtering assumes transcript mtimes are no earlier than their embedded
+    start timestamps (with one day of slack). Archive/import tools must preserve
+    those mtimes or update them to the import time, not backdate them; otherwise
+    an in-range transcript can be skipped without reading its contents.
+
     Returns sorted list of session JSONL file paths.
     """
     sessions_with_dates: list[tuple[date, Path]] = []
     seen: set[str] = set()
+    # For normally written transcripts (or archives preserving their mtimes),
+    # mtime is no earlier than the start. Files last written before the range (with a day
+    # of slack for clock skew) cannot start in it; skipping them avoids opening
+    # every historical transcript (~110k files on a long-lived host).
+    cutoff_date = start - timedelta(days=1) if start > date.min else date.min
+    min_mtime = datetime.combine(cutoff_date, time.min, tzinfo=timezone.utc).timestamp()
     for root in _cc_roots(cc_dir, extra_dirs):
         if not root.exists():
             logger.debug("CC projects directory does not exist: %s", root)
@@ -663,10 +674,13 @@ def discover_cc_sessions(
                     continue
                 # Skip stub sessions (metadata-only, no assistant response)
                 try:
-                    if min_size > 0 and jsonl_file.stat().st_size < min_size:
-                        continue
+                    st = jsonl_file.stat()
                 except OSError as e:
                     logger.debug("Failed to stat CC session %s: %s", jsonl_file, e)
+                    continue
+                if min_size > 0 and st.st_size < min_size:
+                    continue
+                if st.st_mtime < min_mtime:
                     continue
                 session_date = _quick_date_from_jsonl(jsonl_file)
                 if session_date is None or not start <= session_date <= end:
