@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import pytest
@@ -355,3 +356,37 @@ async def test_retry_classified_async_callable_objects() -> None:
     result = await svc()
     assert result == "ok"
     assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+async def test_retry_classified_partial_async_callable_objects() -> None:
+    """retry_classified must unwrap functools.partial around async callable objects."""
+    calls = {"n": 0}
+
+    class AsyncService:
+        async def __call__(self, value: int, suffix: str = "") -> str:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise ConnectionError("transient")
+            return f"{value}{suffix}"
+
+    bound = functools.partial(functools.partial(AsyncService(), 42), suffix="!")
+    svc = retry_classified(sleep=lambda _: None)(bound)
+    result = await svc()
+    assert result == "42!"
+    assert calls["n"] == 3
+
+
+def test_retry_classified_keeps_class_factory_partials_sync() -> None:
+    """Calling a class only constructs it, even if its instances are async callables."""
+
+    class Client:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def __call__(self) -> str:
+            return self.url
+
+    client = retry_classified()(functools.partial(Client, "u"))()
+    assert isinstance(client, Client)
+    assert client.url == "u"

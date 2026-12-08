@@ -1,5 +1,7 @@
 """Tests for gptme-backoff retry decorators."""
 
+import functools
+
 import pytest
 import tenacity
 from gptme_backoff import retry_api_call, retry_async, retry_file_op, retry_sync
@@ -314,6 +316,64 @@ async def test_retry_file_op_retries_async_callable_objects():
     result = await reader()
     assert result == "data"
     assert call_count[0] == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_api_call_retries_partial_async_callable_objects():
+    """retry_api_call must unwrap functools.partial around async callable objects."""
+    call_count = [0]
+
+    class AsyncFetcher:
+        async def __call__(self, value: int, suffix: str = "") -> str:
+            call_count[0] += 1
+            if call_count[0] < 3:
+                raise OSError("transient")
+            return f"{value}{suffix}"
+
+    bound = functools.partial(functools.partial(AsyncFetcher(), 42), suffix="!")
+    fetcher = retry_api_call(max_attempts=5, min_wait=0, max_wait=0)(bound)
+    result = await fetcher()
+    assert result == "42!"
+    assert call_count[0] == 3
+
+
+@pytest.mark.asyncio
+async def test_retry_file_op_retries_partial_async_callable_objects():
+    """retry_file_op must unwrap functools.partial around async callable objects."""
+    call_count = [0]
+
+    class AsyncReader:
+        async def __call__(self, value: str) -> str:
+            call_count[0] += 1
+            if call_count[0] < 2:
+                raise OSError("busy")
+            return value
+
+    reader = retry_file_op(max_attempts=3, min_wait=0, max_wait=0)(
+        functools.partial(AsyncReader(), value="data")
+    )
+    result = await reader()
+    assert result == "data"
+    assert call_count[0] == 2
+
+
+@pytest.mark.parametrize("preset", [retry_api_call, retry_file_op])
+def test_presets_keep_class_factory_partials_sync(preset):
+    """Calling a class only constructs it, even if its instances are async callables."""
+
+    class Client:
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def __call__(self) -> str:
+            return self.url
+
+    factory = preset(max_attempts=2, min_wait=0, max_wait=0)(
+        functools.partial(Client, "u")
+    )
+    client = factory()
+    assert isinstance(client, Client)
+    assert client.url == "u"
 
 
 # ---- Wait-curve contract (gptme/gptme-contrib#2586) ----
