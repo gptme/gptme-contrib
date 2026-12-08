@@ -29,8 +29,8 @@ kill-server`` or ``tmux -S /tmp/x/sock kill-server``; all other tmux commands.
 The command is tokenized with the sibling ``shell_tokens`` module. When it
 uses syntax outside that model (redirections, ``$(...)``, subshells), a
 regex fallback looks for the same two shapes, so a ``2>/dev/null`` does not
-open a hole; heredoc bodies and quoted text without command substitution
-are treated as data. It guards against mistakes, not a determined bypass:
+open a hole; heredoc bodies, ``#`` comments and quoted text without command
+substitution are treated as data. It guards against mistakes, not a determined bypass:
 tmux behind ``bash -c``/``sh -c``/``eval``, ``kill $(pgrep tmux)`` or
 ``tmux display -p '#{pid}' | xargs kill`` is out of scope.
 
@@ -60,8 +60,6 @@ import shell_tokens  # noqa: E402
 _TMUX_ARG_OPTS = frozenset("cfLST")
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _KILL_SERVER_PREFIX = "kill-ser"  # shortest unambiguous prefix of kill-server
-_TMUX_PATTERN_RE = re.compile(r"^\^?(?:\S*/)?tmux(?![\w-])")
-_SOCKET_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z0-9]*[LS]")
 
 REASON = (
     "Blocked: this would kill the user's real tmux server (and every agent session in it). "
@@ -283,90 +281,127 @@ def _pgrep_feeds_kill(commands: Sequence[Sequence[str]], tmux_env: str | None) -
     return pgrep and any(Path(h[0]).name == "kill" for h in heads)
 
 
-# ``\;`` is tmux's own command separator, not a shell one, so it may sit
-# between ``tmux`` and ``kill-server``. The gap stops at ``$(`` and backticks,
-# so an outer call's -L/-S can't vouch for a kill nested inside it.
-_FALLBACK_TMUX_RE = re.compile(
-    r"\btmux\b(?P<mid>(?:\\;|(?!\$\()[^;&|\n`])*?)\bkill-ser(?:v(?:e(?:r)?)?)?\b"
-)
+# Fallback segments end at a shell separator; ``\\;`` is tmux's own command
+# separator, not a shell one, so it may sit between ``tmux`` and ``kill-server``.
+# They also end at ``$(`` and backticks, so an outer call's -L/-S can't vouch
+# for a kill nested inside it.
+_FALLBACK_SEGMENT_RE = re.compile(r"(?:\\;|(?!\$\()[^;&|\n`])+")
+_FALLBACK_TMUX_RE = re.compile(r"\btmux\b")
+_FALLBACK_KILL_SERVER_RE = re.compile(r"\bkill-ser(?:v(?:e(?:r)?)?)?\b")
 _FALLBACK_PKILL_RE = re.compile(
     r"\b(?P<cmd>pkill|killall|pgrep)\b(?P<rest>[^;&|\n)`]*)"
 )
-# ``default`` must end the socket name: ``default-x`` is another server.
-_FALLBACK_DEFAULT_SOCKET_RE = re.compile(
-    r"(?:^|\s)-[A-Za-z0-9]*L\s*[\"']?default(?![\w.-])"
-    r"|(?:^|\s)-[A-Za-z0-9]*S\s*[\"']?"
-    r"(?:\S*/default(?![\w.-])|\$\{?TMUX\b|default(?![\w.-]))"
-)
-_HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HEREDOC_OP_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 # A header line that runs a shell (``bash <<EOF``, ``cat <<EOF | sh``) executes
-# the body. ``ssh`` does not match: the shell name must start a word.
+# the body. ``ssh`` does not match: the shell name must start a word. The path
+# prefix stops at separators so the scan stays linear.
 _SHELL_WORD_RE = re.compile(
-    r"(?:^|[\s|;&(])(?:\S*/)?(?:bash|sh|zsh|dash|ksh|fish)(?=\s|$|[|;&)])"
+    r"(?:^|[\s|;&(\"'])(?:[^\s|;&()<>\"']*/)?"
+    r"(?:bash|sh|zsh|dash|ksh|fish)(?=[\s|;&)<>\"']|$)"
 )
 _DATA_CHARS_RE = re.compile(r"[\s;&|<>()`]")
+# After these a ``#`` starts a comment. ``<``/``>`` are left out on purpose:
+# missing a comment only makes the scan stricter.
+_WORD_BREAK_CHARS = frozenset(" \t\n;&|(")
 
 
-def _strip_heredoc_bodies(command: str) -> str:
-    """Drop heredoc bodies that cannot run anything; keep the rest whole.
+def _header_feeds_shell(header: str) -> bool:
+    """True if a heredoc header line hands its body to a shell.
+
+    A header ending in ``|`` pipes the body into whatever follows the
+    terminator line (``cat <<EOF |`` ... ``EOF`` / ``sh``), so it counts too.
+    """
+    return bool(_SHELL_WORD_RE.search(header)) or header.rstrip().endswith("|")
+
+
+def _take_heredoc_bodies(
+    command: str,
+    i: int,
+    pending: Sequence[tuple[str, bool, bool]],
+    feeds_shell: bool,
+    out: list[str],
+) -> int:
+    """Consume the bodies of *pending* heredocs starting at *i*; return the new index.
 
     A body is dropped only when its header line does not feed a shell and
     either the delimiter is quoted (``<<'EOF'``: the body is literal) or the
-    unquoted body has no ``$(`` or backtick. Otherwise the whole body stays in
-    the scan, so nested or multi-line substitutions are seen. An unterminated
+    unquoted body has no ``$(`` or backtick. Otherwise the whole body is kept
+    verbatim, so nested or multi-line substitutions are seen. An unterminated
     heredoc keeps its body (fail closed).
     """
-    out: list[str] = []
-    # (delimiter, strip_tabs, quoted, header feeds a shell)
-    pending: list[tuple[str, bool, bool, bool]] = []
-    body: list[str] = []
-    for line in command.split("\n"):
-        if pending:
-            delim, strip_tabs, quoted, feeds_shell = pending[0]
-            if (line.lstrip("\t") if strip_tabs else line) != delim:
-                body.append(line)
-                continue
-            text = "\n".join(body)
-            substitutes = not quoted and ("$(" in text or "`" in text)
-            if feeds_shell or substitutes:
-                out.extend(body)
-            body = []
-            pending.pop(0)
-            continue
-        out.append(line)
-        feeds_shell = bool(_SHELL_WORD_RE.search(line))
-        for m in _HEREDOC_START_RE.finditer(line):
-            pending.append(
-                (m.group(3), m.group(1) == "-", bool(m.group(2)), feeds_shell)
-            )
-    out.extend(body)  # unterminated heredoc
-    return "\n".join(out)
+    n = len(command)
+    for delim, strip_tabs, quoted in pending:
+        body: list[str] = []
+        terminated = False
+        while i < n:
+            end = command.find("\n", i)
+            if end < 0:
+                end = n
+            line = command[i:end]
+            i = end + 1
+            if (line.lstrip("\t") if strip_tabs else line) == delim:
+                terminated = True
+                break
+            body.append(line)
+        text = "\n".join(body)
+        substitutes = not quoted and ("$(" in text or "`" in text)
+        if body and (not terminated or feeds_shell or substitutes):
+            out.append(text + "\n")
+        if not terminated:
+            return n
+    return min(i, n)
 
 
-def _flatten_quotes(command: str) -> str | None:
-    """Turn quoted data into single opaque words, in one left-to-right scan.
+def _neutralize_data(command: str, quotes: bool = True) -> str | None:
+    """Blank out the parts of *command* that are data, in one left-to-right scan.
 
-    Single-quoted text, and double-quoted text without command substitution,
-    is data: its spaces and shell operators become ``_``, so ``-m "pkill tmux"``
-    reads as one word and matches nothing. Double-quoted text that runs a
-    command substitution keeps its content. Backslash escapes outside quotes
-    are kept (``\\;`` stays tmux's separator). Returns None when a quote is
-    unbalanced, so the caller scans the raw text instead (fail closed).
+    * Single-quoted text, and double-quoted text without command substitution,
+      becomes one opaque word: spaces and shell operators turn into ``_``, so
+      ``-m "pkill tmux"`` matches nothing. Double-quoted text that runs a
+      command substitution keeps its content.
+    * ``#`` at the start of a word, outside quotes, starts a comment that runs
+      to the end of the line; it is dropped.
+    * Heredoc bodies that cannot run anything are dropped (see
+      :func:`_take_heredoc_bodies`). Only a ``<<`` outside quotes and comments
+      starts a heredoc, so a commit message that mentions ``bash <<EOF`` is
+      just text.
+
+    Backslash escapes outside quotes are kept (``\\;`` stays tmux's separator).
+    Returns None when a quote is unbalanced, since the pairing of the other
+    quotes cannot be trusted then. With ``quotes=False`` quote characters are
+    ordinary text and no comment is dropped, only heredoc bodies (fail closed).
     """
     out: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []  # (delimiter, strip_tabs, quoted)
+    line_start = 0  # index into *out* where the current logical line begins
+    word_start = True
     i, n = 0, len(command)
     while i < n:
         ch = command[i]
+        if ch == "\n":
+            out.append(ch)
+            i += 1
+            if pending:
+                feeds_shell = _header_feeds_shell("".join(out[line_start:]))
+                i = _take_heredoc_bodies(command, i, pending, feeds_shell, out)
+                pending = []
+            line_start = len(out)
+            word_start = True
+            continue
         if ch == "\\" and i + 1 < n:
             out.append(command[i : i + 2])
             i += 2
-        elif ch == "'":
+            word_start = False
+            continue
+        if ch == "'" and quotes:
             end = command.find("'", i + 1)
             if end < 0:
                 return None
             out.append(_DATA_CHARS_RE.sub("_", command[i + 1 : end]))
             i = end + 1
-        elif ch == '"':
+            word_start = False
+            continue
+        if ch == '"' and quotes:
             j = i + 1
             while j < n and command[j] != '"':
                 j += 2 if command[j] == "\\" else 1
@@ -376,37 +411,84 @@ def _flatten_quotes(command: str) -> str | None:
             active = "$(" in body or "`" in body
             out.append(body if active else _DATA_CHARS_RE.sub("_", body))
             i = j + 1
-        else:
-            out.append(ch)
-            i += 1
+            word_start = False
+            continue
+        if ch == "#" and word_start and quotes:
+            end = command.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if command.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            word_start = False
+            continue
+        m = _HEREDOC_OP_RE.match(command, i) if ch == "<" else None
+        if m:
+            pending.append((m.group(3), m.group(1) == "-", bool(m.group(2))))
+            out.append(m.group(0))
+            i = m.end()
+            word_start = False
+            continue
+        out.append(ch)
+        i += 1
+        word_start = ch in _WORD_BREAK_CHARS
     return "".join(out)
+
+
+def _fallback_socket_is_default(mid: str, tmux_env: str | None) -> bool:
+    """*mid* is the text between ``tmux`` and ``kill-server``.
+
+    True unless it names another server. Like the tokenized path, ``-S`` beats
+    ``-L`` whatever their order and a repeated flag's last value wins.
+    """
+    sockets: dict[str, str] = {}
+    words = mid.split()
+    i = 0
+    while i < len(words):
+        word = words[i].lstrip("\"'")
+        i += 1
+        if not word.startswith("-") or word in ("-", "--"):
+            continue
+        for j, ch in enumerate(word[1:], start=1):
+            if ch in _TMUX_ARG_OPTS:
+                if j == len(word) - 1:
+                    value = words[i] if i < len(words) else ""
+                    i += 1
+                else:
+                    value = word[j + 1 :]
+                if ch in "LS":
+                    sockets[ch] = value.strip("\"'")
+                break
+            if not ch.isalnum():
+                break
+    flag = "S" if "S" in sockets else "L" if "L" in sockets else None
+    return flag is None or _socket_is_default(flag, sockets[flag], tmux_env)
 
 
 def _detect_fallback(command: str, tmux_env: str | None = None) -> bool:
     """Regex scan for commands the tokenizer cannot model.
 
-    Heredoc bodies and quoted text without command substitution are data, so
-    prose that mentions the dangerous command (journals, commit messages) passes.
+    Heredoc bodies, comments and quoted text without command substitution are
+    data, so prose that mentions the dangerous command (journals, commit
+    messages) passes. Every search resumes where the last one stopped, so the
+    scan is linear in the command length.
     """
-    stripped = _strip_heredoc_bodies(command)
-    text = _flatten_quotes(stripped)
+    text = _neutralize_data(command)
     if text is None:
-        text = stripped
-    for m in _FALLBACK_TMUX_RE.finditer(text):
-        mid = m.group("mid")
-        if not _SOCKET_FLAG_RE.search(mid) or _FALLBACK_DEFAULT_SOCKET_RE.search(mid):
-            return True
-        own = (tmux_env or "").split(",", 1)[0]
-        if own and (
-            re.search(r"(?:^|\s)-[A-Za-z0-9]*S\s*" + re.escape(own) + r"(?:\s|$)", mid)
-            or re.search(
-                r"(?:^|\s)-[A-Za-z0-9]*L\s*"
-                + re.escape(os.path.basename(own))
-                + r"(?:\s|$)",
-                mid,
-            )
-        ):
-            return True
+        text = _neutralize_data(command, quotes=False) or command
+    for seg in _FALLBACK_SEGMENT_RE.finditer(text):
+        segment = seg.group(0)
+        pos = 0
+        while True:
+            t = _FALLBACK_TMUX_RE.search(segment, pos)
+            if t is None:
+                break
+            k = _FALLBACK_KILL_SERVER_RE.search(segment, t.end())
+            if k is None:
+                break
+            if _fallback_socket_is_default(segment[t.end() : k.start()], tmux_env):
+                return True
+            pos = k.end()
     has_kill = re.search(r"(?:^|[\s|;&(`])kill(?:\s|$)", text) is not None
     for m in _FALLBACK_PKILL_RE.finditer(text):
         if m.group("cmd") == "pgrep" and not has_kill:

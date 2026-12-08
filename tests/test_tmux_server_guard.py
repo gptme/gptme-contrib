@@ -11,6 +11,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,33 @@ guard = _load_guard()
         "cat <<'EOF' | sh\ntmux kill-server\nEOF",
         "/bin/sh -s <<EOF\necho hi\ntmux kill-server\nEOF",
         "cat <<'EOF'\nunterminated\ntmux kill-server",
+        # Follow-ups from #2960: shell headers without a space, quoted, or
+        # piping on to the line after the terminator.
+        "bash<<EOF\ntmux kill-server\nEOF",
+        "bash<<'EOF'\ntmux kill-server\nEOF",
+        '"bash" <<EOF\ntmux kill-server\nEOF',
+        "'sh'<<EOF\ntmux kill-server\nEOF",
+        "cat <<'EOF' |\ntmux kill-server\nEOF\nsh",
+        "cat <<'EOF' | # to a shell\ntmux kill-server\nEOF\nsh",
+        "cat <<'EOF' \\\n| sh\ntmux kill-server\nEOF",
+        # A comment ends at the newline; '#' inside a word starts no comment.
+        "ls 2>/dev/null # note\ntmux kill-server",
+        "echo a#b; tmux kill-server 2>/dev/null",
+        "echo ${#x} 2>/dev/null; tmux kill-server",
+        "echo '#'; tmux kill-server 2>/dev/null",
+        "echo don't # x\ntmux kill-server 2>/dev/null",
+        # A quoted '<<' starts no heredoc, so the next lines are commands.
+        'git commit -m "bash <<EOF" 2>&1\ntmux kill-server\nEOF',
+        # Fallback socket precedence: -S beats -L, the last -S wins.
+        "tmux -S /tmp/x/sock -L scratch -S /tmp/tmux-1000/default kill-server 2>/dev/null",
+        "tmux -L scratch -S /tmp/tmux-1000/default kill-server 2>/dev/null",
+        # -f takes the next character as its file, so no -L here.
+        "tmux -fL scratch kill-server 2>/dev/null",
+        "tmux 2>/dev/null kill-server",
+        # A socket flag of an earlier command does not carry past a separator.
+        "tmux -L x ls; tmux kill-server 2>/dev/null",
+        "tmux -L x ls && tmux kill-server 2>/dev/null",
+        "tmux -L x ls\ntmux kill-server 2>/dev/null",
     ],
 )
 def test_denied(command: str) -> None:
@@ -171,6 +199,19 @@ def test_denied(command: str) -> None:
         "cat >> notes.md <<EOF\nnever run tmux kill-server\nEOF",
         "ssh host <<'EOF'\nnever run tmux kill-server here\nEOF",
         "cat > f.md <<'EOF'\n$(tmux kill-server) is dangerous\nEOF\nbash f.sh",
+        # False denies from #2960: comments, -S over -L in the fallback, and
+        # heredoc-like text inside quotes.
+        "ls 2>/dev/null # … tmux kill-server",
+        "echo hi 2>&1 # pkill tmux",
+        "tmux -L default -S /tmp/x/sock kill-server && echo $(date)",
+        "tmux -S /tmp/x/sock -L default kill-server 2>/dev/null",
+        'git commit -m "docs: mention bash <<EOF\nnever run tmux kill-server\nhere" 2>&1 | tail -1',
+        "git commit -m 'a <<EOF\ntmux kill-server' 2>&1",
+        # A quoted '<<EOF' used to swallow the real heredoc header below it,
+        # so its literal body was scanned as commands.
+        'git commit -m "guard: parse <<EOF" 2>&1\n'
+        "cat > notes.md <<'EOF'\n`tmux kill-server` is denied now\nEOF",
+        "cat <<'EOF' | tee x\ntmux kill-server prose\nEOF",
     ],
 )
 def test_allowed(command: str) -> None:
@@ -237,6 +278,25 @@ def test_own_tmux_socket_in_fallback_path() -> None:
     assert guard.detect(cmd, own) is not None
     assert guard.detect(cmd, None) is None
     assert guard.detect("tmux -S /tmp/other/sock kill-server 2>/dev/null", own) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "tmux " * 10000,
+        "tmux -L x " * 5000,
+        "|" * 50000,
+        "x <<EOF " + "|" * 50000 + "\nEOF",
+        "'" + "tmux " * 10000,
+        "<<A\n" * 12000,
+    ],
+)
+def test_fallback_is_linear(command: str) -> None:
+    # These took seconds with the old quadratic regexes (about 7 s for the
+    # first); a linear scan finishes them in milliseconds.
+    start = time.perf_counter()
+    guard._detect_fallback(command)
+    assert time.perf_counter() - start < 1.0
 
 
 def test_non_dict_tool_input_is_ignored() -> None:
