@@ -39,7 +39,7 @@ guard_mass_delete_staged() {
     local deleted_files
     # -M: a pure rename (git mv) is status R, not D, so a large rename batch
     # does not count as a mass deletion.
-    deleted_files=$(git -C "$repo_root" diff --cached --name-only --diff-filter=D -M)
+    deleted_files=$(git -C "$repo_root" -c core.quotePath=false diff --cached --name-only --diff-filter=D -M)
 
     # Filter out submodule paths
     local submodule_filter

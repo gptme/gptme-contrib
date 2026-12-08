@@ -161,6 +161,19 @@ done
 echo "Test 11: 40 phantom + 20 real deletions pass threshold=50"
 assert_pass "only real deletions count toward MASS_DELETE_THRESHOLD" guard_mass_delete_staged
 
+# Test 12: Non-ASCII phantom paths are still recognised (core.quotePath)
+setup_repo
+for i in $(seq 1 10); do
+    echo "x" > "café$i.md"
+done
+git add . && git commit -q -m "non-ascii names"
+for i in $(seq 1 10); do
+    git rm -q --cached "café$i.md"
+done
+echo "Test 12: Non-ASCII phantom deletions are classified as phantoms"
+PHANTOM_DELETE_THRESHOLD=5 ALLOW_MASS_DELETE=1 assert_fail "quoted paths do not escape the phantom check" guard_mass_delete_staged
+MASS_DELETE_THRESHOLD=5 ALLOW_UNTRACK=1 assert_pass "non-ASCII untrack is not counted as real deletion" guard_mass_delete_staged
+
 echo ""
 echo "=== Results ==="
 echo "  Passed: $PASS"
