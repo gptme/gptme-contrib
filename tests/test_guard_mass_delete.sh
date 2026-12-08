@@ -116,6 +116,51 @@ COMMIT=$(git rev-parse HEAD)
 echo "Test 7: Commit deleting 60 files blocked"
 assert_fail "commit with 60 deletions" guard_mass_delete_commit "$COMMIT"
 
+# Test 8: Commit that only renames 60 files passes (diff-tree -M)
+setup_repo
+mkdir moved
+for i in $(seq 1 60); do
+    git mv "file$i.txt" "moved/file$i.txt"
+done
+git commit -q -m "move 60 files"
+COMMIT=$(git rev-parse HEAD)
+echo "Test 8: Commit renaming 60 files passes"
+assert_pass "rename-only commit is not a mass deletion" guard_mass_delete_commit "$COMMIT"
+
+echo ""
+echo "=== rename and phantom tests (staged) ==="
+
+# Test 9: Staged rename batch passes (diff -M)
+setup_repo
+mkdir moved
+for i in $(seq 1 60); do
+    git mv "file$i.txt" "moved/file$i.txt"
+done
+echo "Test 9: Staged rename of 60 files passes"
+assert_pass "staged git mv batch is not a mass deletion" guard_mass_delete_staged
+
+# Test 10: Phantom deletions (in index, still on disk) are blocked
+setup_repo
+for i in $(seq 1 10); do
+    git rm -q --cached "file$i.txt"
+done
+echo "Test 10: Phantom deletions above PHANTOM_DELETE_THRESHOLD blocked"
+PHANTOM_DELETE_THRESHOLD=5 assert_fail "10 phantom deletions above threshold=5" guard_mass_delete_staged
+PHANTOM_DELETE_THRESHOLD=5 ALLOW_MASS_DELETE=1 assert_fail "ALLOW_MASS_DELETE does not bypass the phantom check" guard_mass_delete_staged
+PHANTOM_DELETE_THRESHOLD=5 ALLOW_UNTRACK=1 assert_pass "ALLOW_UNTRACK=1 allows an intentional untrack" guard_mass_delete_staged
+assert_pass "10 phantom deletions under default threshold=100" guard_mass_delete_staged
+
+# Test 11: Phantoms do not count toward the real-deletion threshold
+setup_repo
+for i in $(seq 1 40); do
+    git rm -q --cached "file$i.txt"
+done
+for i in $(seq 41 60); do
+    git rm -q "file$i.txt"
+done
+echo "Test 11: 40 phantom + 20 real deletions pass threshold=50"
+assert_pass "only real deletions count toward MASS_DELETE_THRESHOLD" guard_mass_delete_staged
+
 echo ""
 echo "=== Results ==="
 echo "  Passed: $PASS"
