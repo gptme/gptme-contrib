@@ -167,7 +167,8 @@ def _is_benign(stage: Stage) -> bool:
         return True
     # Diff can be a verification rather than just an output producer.
     if head.value == "git" and any(
-        word.dynamic or word.value in {"--check", "--exit-code", "--quiet"}
+        word.dynamic
+        or word.value in {"--check", "--exit-code", "--quiet", "--no-index"}
         for word in stage[2:]
     ):
         return False
@@ -216,7 +217,10 @@ def _outside_grammar(stage: Stage) -> bool:
 def _set_effect(pipeline: Pipeline) -> SetEffect | Literal["unknown"]:
     """How a pipeline changes the parent shell's ``pipefail`` option."""
     if len(pipeline.stages) != 1:
-        return None  # pipeline stages run in subshells
+        # lastpipe can run the final stage in the parent. Never grant a proof
+        # from a pipeline, and invalidate it if that stage could change options.
+        last = Pipeline((pipeline.stages[-1],), "", pipeline.has_redirections)
+        return "unknown" if _set_effect(last) is not None else None
     stage = pipeline.stages[0]
     lead = _head_index(stage)
     if lead == len(stage):
