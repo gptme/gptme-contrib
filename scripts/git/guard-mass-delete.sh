@@ -8,8 +8,11 @@
 #   guard_mass_delete_staged        # For pre-commit: checks staged deletions
 #   guard_mass_delete_commit <sha>  # For pre-push: checks a specific commit
 #
-# Bypass: ALLOW_MASS_DELETE=1 git commit ...
-# Thresholds: MASS_DELETE_THRESHOLD (default 50)
+# Bypass: ALLOW_MASS_DELETE=1 git commit ... (mass-deletion limit)
+#         ALLOW_UNTRACK=1 git commit ... (explicit staged untracks)
+# Thresholds: MASS_DELETE_THRESHOLD (default 50), PHANTOM_DELETE_THRESHOLD (100)
+# Pre-push checks commit trees, not local files: intentional large untrack
+# commits still require ALLOW_MASS_DELETE=1 git push ... after inspection.
 #
 # Why this exists: An agent accidentally staged 11,632 file deletions (1.3M lines)
 # due to a prek stash/restore bug that corrupted the working tree. The inline
@@ -31,27 +34,56 @@ _guard_get_submodule_filter() {
 # guard_mass_delete_staged: Check staged deletions (for pre-commit hook).
 # Returns 0 on pass, exits 1 on block.
 guard_mass_delete_staged() {
-    # Allow explicit bypass
-    if [ "${ALLOW_MASS_DELETE:-0}" = "1" ]; then
-        return 0
-    fi
-
     local threshold="${MASS_DELETE_THRESHOLD:-50}"
+    local phantom_threshold="${PHANTOM_DELETE_THRESHOLD:-100}"
     local repo_root
     repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
 
-    local deleted_files
-    deleted_files=$(git diff --cached --name-only --diff-filter=D)
-
-    # Filter out submodule paths
     local submodule_filter
     submodule_filter=$(_guard_get_submodule_filter "$repo_root")
-    if [ -n "$submodule_filter" ]; then
-        deleted_files=$(echo "$deleted_files" | grep -Ev "$submodule_filter" || true)
+
+    # Phantom deletions: staged as deleted but still on disk. A large set of
+    # these is index corruption (e.g. an interrupted stash/restore), not an
+    # intentional delete. An intentional large untrack (git rm --cached)
+    # looks the same; opt in with ALLOW_UNTRACK=1.
+    # Unless untracking is explicitly approved, phantoms also count toward the
+    # ordinary deletion limit: they remove tracked files from the commit tree.
+    local phantom_count=0 deleted_count=0 deleted_files="" file
+    # -z preserves literal paths (including quotes, backslashes and newlines).
+    # -M excludes pure renames even when diff.renames is disabled in user config.
+    while IFS= read -r -d '' file; do
+        if [ -n "$submodule_filter" ] && [[ "$file" =~ $submodule_filter ]]; then
+            continue
+        fi
+        if [ -e "$repo_root/$file" ] || [ -L "$repo_root/$file" ]; then
+            phantom_count=$((phantom_count + 1))
+            [ "${ALLOW_UNTRACK:-0}" = "1" ] && continue
+        fi
+        deleted_count=$((deleted_count + 1))
+        # Render only the diagnostic list as quoted, newline-separated paths.
+        printf -v file '%q' "$file"
+        deleted_files="${deleted_files}${file}
+"
+    done < <(git -C "$repo_root" diff --cached --name-only --diff-filter=D -M -z)
+
+    if [ "$phantom_count" -gt "$phantom_threshold" ] && [ "${ALLOW_UNTRACK:-0}" != "1" ]; then
+        echo "" >&2
+        echo "============================================================" >&2
+        echo "  GIT INDEX CORRUPTION SUSPECTED ($phantom_count phantom deletions)" >&2
+        echo "============================================================" >&2
+        echo "" >&2
+        echo "  $phantom_count files are staged as deleted but still exist on disk." >&2
+        echo "  Inspect: git diff --cached --name-only --diff-filter=D" >&2
+        echo "  Restore index entries: git restore --staged -- <paths>" >&2
+        echo "  If this is an intentional untrack: ALLOW_UNTRACK=1 git commit ..." >&2
+        echo "============================================================" >&2
+        exit 1
     fi
 
-    local deleted_count=0
-    [ -n "$deleted_files" ] && deleted_count=$(echo "$deleted_files" | wc -l | tr -d ' ')
+    # Explicit mass-deletion bypass does not bypass the phantom-specific limit.
+    if [ "${ALLOW_MASS_DELETE:-0}" = "1" ]; then
+        return 0
+    fi
 
     if [ "$deleted_count" -gt "$threshold" ]; then
         local total_tracked
@@ -76,10 +108,10 @@ guard_mass_delete_staged() {
         fi
         echo "" >&2
         echo "  To recover:" >&2
-        echo "    git reset HEAD              # unstage everything" >&2
-        echo "    git checkout -- .           # restore working tree" >&2
+        echo "    git restore --staged -- <paths>  # unstage only affected paths" >&2
         echo "" >&2
-        echo "  If intentional: ALLOW_MASS_DELETE=1 git commit ..." >&2
+        echo "  If intentional untracks: ALLOW_UNTRACK=1 git commit ..." >&2
+        echo "  If intentional deletions: ALLOW_MASS_DELETE=1 git commit ..." >&2
         echo "============================================================" >&2
         exit 1
     fi
@@ -102,7 +134,9 @@ guard_mass_delete_commit() {
     repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
 
     local deleted_files
-    deleted_files=$(git diff-tree --no-commit-id -r --name-only --diff-filter=D "$commit" 2>/dev/null)
+    # -M: diff-tree is plumbing and does not detect renames by default, so a
+    # pure-rename commit would otherwise count every old path as deleted.
+    deleted_files=$(git diff-tree --no-commit-id -r --name-only --diff-filter=D -M "$commit" 2>/dev/null)
 
     # Filter out submodule paths
     local submodule_filter
