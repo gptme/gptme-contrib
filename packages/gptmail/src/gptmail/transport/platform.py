@@ -54,7 +54,8 @@ def _subject(value: Any) -> str:
 
 def _timestamp(value: Any) -> datetime:
     if not isinstance(value, str) or not re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+        value,
     ):
         raise ValueError("invalid timestamp")
     # Python 3.10 accepts only three/six fractional digits; normalize RFC3339

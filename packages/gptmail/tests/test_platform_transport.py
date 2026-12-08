@@ -528,3 +528,19 @@ def test_sent_listing_rejects_missing_or_malformed_timestamp(api, timestamps):
     )
     with pytest.raises(PlatformMailError, match="invalid_response"):
         t.list_inbox("sent")
+
+
+@pytest.mark.parametrize("offset", ["+00:60", "-00:60", "+01:99", "+24:00"])
+def test_malformed_timezone_offset_rejected(api, offset):
+    t, _, _, replies, _ = api
+    reply(replies, {**MESSAGE, "received_at": "2026-12-08T09:00:00" + offset})
+    with pytest.raises(PlatformMailError, match="invalid_response"):
+        t.read("m1")
+
+
+@pytest.mark.parametrize("offset, seconds", [("+05:30", 19800), ("-03:30", -12600)])
+def test_valid_timezone_offset_preserved(api, offset, seconds):
+    t, _, _, replies, _ = api
+    item = {**MESSAGE, "received_at": "2026-12-08T09:00:00" + offset}
+    reply(replies, {"items": [item], "next_cursor": None})
+    assert t.list_inbox()[0][2].utcoffset().total_seconds() == seconds
