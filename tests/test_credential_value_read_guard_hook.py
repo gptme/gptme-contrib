@@ -648,7 +648,7 @@ def test_harmless_redirect_suffix_is_stripped_not_refused(
 COMMIT_MESSAGE_HEREDOCS = [
     "git commit -m \"$(cat <<'EOF'\nfix: stop using rg and head [bug]\nEOF\n)\"",
     "gh pr create --body \"$(cat <<'EOF'\nrg and ag, grep * too\nEOF\n)\"",
-    "git commit -F - <<EOF\nuse ack and head [bug]\nEOF",
+    "git commit -F - <<'EOF'\nuse ack and head [bug]\nEOF",
 ]
 
 
@@ -665,6 +665,12 @@ HEREDOC_STILL_RISKY = [
     "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" && rg KEY .",
     "cat <<'EOF'\nmsg\nEOF\ngrep -r KEY .",
     "cat <<'EOF'\nrg KEY\n",
+    "cat <<EOF\n$(rg KEY)\nEOF",
+    "git commit -F - <<EOF\n$(grep -r KEY .)\nEOF",
+    "cat <<EOF\n`cat .e*`\nEOF",
+    "cat <<'EOF' | sh\ngrep -r KEY .\nEOF",
+    "bash <(cat <<'EOF'\nrg KEY .\nEOF\n)",
+    "$(cat <<'EOF'\nrg KEY .\nEOF\n)",
 ]
 
 

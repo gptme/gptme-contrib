@@ -36,8 +36,9 @@ The boundary is explicit and fails closed:
   Redirections to ``/dev/null`` and fd duplication (``2>&1``) are stripped
   first. For other unparseable text, a recursive ``grep``, any ``rg``/``ag``/
   ``ack``, or a reader with a glob operand is denied even without a credential
-  name, since it can reach one unnamed. Bodies of heredocs fed to ``cat``,
-  ``git commit`` or ``gh`` are message text and are not scanned this way.
+  name, since it can reach one unnamed. Bodies of quoted-delimiter heredocs fed
+  to ``git commit`` or ``gh`` (directly or through ``"$(cat <<'EOF'``) are
+  message text and are not scanned this way.
 * Reader operands with brace expansion or Bash-specific bracket patterns
   (``[^...]``, POSIX character classes) are refused rather than approximated
   with Python glob. Mixed quoted glob metacharacters and active globs are
@@ -490,25 +491,55 @@ def _strip_harmless_redirects(command: str) -> str:
 
 
 _HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-_HEREDOC_PRINTER_RE = re.compile(r"\s*(?:cat|git\s+commit|gh)(?=\s)")
+# Rest of the header line after the delimiter: only closers and whitespace, so
+# nothing pipes, redirects or chains the body into another command.
+_HEREDOC_HEADER_REST_RE = re.compile(r"[)\"\s]*")
+# `git commit -F - <<'EOF'` / `gh ... --body-file - <<'EOF'`: the outer command
+# is the printer and takes the body as text. No substitution or redirection
+# may sit between the command and the heredoc.
+_HEREDOC_DIRECT_RE = re.compile(r"\s*(?:git\s+commit|gh)\s[^()`<>]*")
+# `git commit -m "$(cat <<'EOF'`: cat inside a double-quoted substitution that
+# is an argument to git commit or gh (not process substitution, not command
+# position).
+_HEREDOC_CAT_ARG_RE = re.compile(r"\s*(?:git\s+commit|gh)\s[^()`<>]*?\"\$\(\s*cat\s+")
+
+
+def _heredoc_is_message_text(prefix: str) -> bool:
+    """True when *prefix* (the text before ``<<``) feeds the body as plain text."""
+    if _HEREDOC_DIRECT_RE.fullmatch(prefix):
+        return True
+    match = _HEREDOC_CAT_ARG_RE.fullmatch(prefix)
+    if not match:
+        return False
+    # An odd quote count before the `"$(` means it is quoted or escaped away,
+    # so the heredoc is not what it appears to be.
+    before = prefix[: match.group(0).rindex('"$(')]
+    return before.count('"') % 2 == 0 and before.count("'") % 2 == 0
 
 
 def _drop_printed_heredocs(command: str) -> str:
-    """Remove bodies of heredocs that only feed text to cat, git commit or gh.
+    """Remove bodies of heredocs that only feed message text to git commit or gh.
 
     A commit or PR message may mention rg or ``head [bug]``; that text is data,
-    not a command. Bodies fed to any other consumer (``bash <<EOF``) are kept,
-    since they can run. An unterminated heredoc is kept too.
+    not a command. A body is dropped only when the delimiter is quoted (an
+    unquoted body still runs ``$(...)`` and backticks), nothing but closers
+    follows the delimiter on its line, and the outer command is ``git commit``
+    or ``gh`` (directly, or via ``"$(cat <<'EOF'`` as an argument). Any other
+    consumer (``bash <<EOF``, ``cat <<EOF | sh``, ``bash <(...)``, a bare
+    ``$(cat ...)``) keeps its body since it can run. An unterminated heredoc
+    is kept too.
     """
     out, pos = [], 0
     for match in _HEREDOC_RE.finditer(command):
-        if match.start() < pos:
-            continue
-        seg_start = max(command.rfind(c, 0, match.start()) for c in ";&|\n(`") + 1
-        if not _HEREDOC_PRINTER_RE.match(command[seg_start : match.start()]):
+        if match.start() < pos or not match.group(2):
             continue
         line_end = command.find("\n", match.end())
         if line_end < 0:
+            continue
+        if not _HEREDOC_HEADER_REST_RE.fullmatch(command[match.end() : line_end]):
+            continue
+        seg_start = max(command.rfind(c, 0, match.start()) for c in ";&|\n") + 1
+        if not _heredoc_is_message_text(command[seg_start : match.start()]):
             continue
         header_end = line_end + 1
         offset = header_end
