@@ -634,12 +634,17 @@ def discover_cc_sessions(
     Files smaller than *min_size* bytes are skipped — these are typically
     stub sessions that never received an assistant response.
 
+    Date filtering assumes transcript mtimes are no earlier than their embedded
+    start timestamps (with one day of slack). Archive/import tools must preserve
+    those mtimes or update them to the import time, not backdate them; otherwise
+    an in-range transcript can be skipped without reading its contents.
+
     Returns sorted list of session JSONL file paths.
     """
     sessions_with_dates: list[tuple[date, Path]] = []
     seen: set[str] = set()
-    # A transcript is written from its first line on, so its mtime is never
-    # earlier than its start. Files last written before the range (with a day
+    # For normally written transcripts (or archives preserving their mtimes),
+    # mtime is no earlier than the start. Files last written before the range (with a day
     # of slack for clock skew) cannot start in it; skipping them avoids opening
     # every historical transcript (~110k files on a long-lived host).
     cutoff_date = start - timedelta(days=1) if start > date.min else date.min

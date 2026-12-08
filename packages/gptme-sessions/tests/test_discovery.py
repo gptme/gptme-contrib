@@ -1839,7 +1839,9 @@ def test_discover_cc_sessions_skips_files_last_written_before_range(tmp_path: Pa
 
     project = tmp_path / "-home-bob-bob"
     project.mkdir()
-    _make_cc_session(project, "fresh", "2026-03-05T10:00:00Z")
+    fresh = _make_cc_session(project, "fresh", "2026-03-05T10:00:00Z")
+    fresh_mtime = datetime(2026, 3, 5, 10, tzinfo=timezone.utc).timestamp()
+    os.utime(fresh, (fresh_mtime, fresh_mtime))
     stale = _make_cc_session(project, "stale", "2026-03-05T11:00:00Z")
     # Content claims an in-range start, but the file was last written well before
     # the range: the prefilter trusts mtime (start <= mtime) and skips it.
