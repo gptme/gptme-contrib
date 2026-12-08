@@ -194,7 +194,20 @@ def test_unmarked_repo_is_not_guarded():
 
 @pytest.mark.parametrize(
     "command",
-    ["git add -A", "git add .", "git add --all", "git add -u", "git commit -am wip"],
+    [
+        "git add -A",
+        "git add .",
+        "git add --all",
+        "git add -u",
+        "git commit -am wip",
+        # `git stage` is a built-in synonym for `git add`.
+        "git stage -A",
+        "git stage .",
+        # A whole-tree pathspec commits every modified tracked file, like -a.
+        "git commit -m x .",
+        "git commit -m x -- .",
+        "git commit -m x :/",
+    ],
 )
 def test_broad_staging_is_denied_in_any_repo(command):
     reason = detect(command, cwd=OTHER, broad_staging=True)
@@ -203,6 +216,10 @@ def test_broad_staging_is_denied_in_any_repo(command):
     assert detect("git reset --hard", cwd=OTHER, broad_staging=True) is None
     assert detect("git add src/a.py", cwd=OTHER, broad_staging=True) is None
     assert detect("git commit -m x -- src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert detect("git stage src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert (
+        detect('git commit -m "fix ." src/a.py', cwd=OTHER, broad_staging=True) is None
+    )
 
 
 def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():
@@ -348,7 +365,13 @@ def test_deny_message_does_not_advertise_the_opt_out():
 
 
 @pytest.mark.parametrize(
-    "command", ["git add -n .", "git add --dry-run -A", "git commit --dry-run -a"]
+    "command",
+    [
+        "git add -n .",
+        "git add --dry-run -A",
+        "git commit --dry-run -a",
+        "git commit --dry-run -m x .",
+    ],
 )
 def test_dry_run_add_is_allowed(command):
     assert detect(command, cwd=OTHER, broad_staging=True) is None

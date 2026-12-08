@@ -274,7 +274,7 @@ A PreToolUse hook for the Bash tool. In a checkout marked with
 it denies whole-tree operations (stash writes, `reset --hard`, a `reset`
 without paths, `--autostash`, forced `clean`, `checkout`/`restore` of `.`,
 forced `checkout`/`switch`). In any repo it denies broad staging
-(`add -A`/`-u`/`.`, `commit -a`), except in a repo with no commits yet (the
+(`add`/`stage` with `-A`/`-u`/`.`, `commit -a`, `commit .`), except in a repo with no commits yet (the
 initial import) or one that opted out with
 `git config safety.allowBroadStaging true`. In any repo with linked worktrees it denies writes to the shared stash stack
 (`stash list|show|create` and `stash apply <sha>` stay allowed).
