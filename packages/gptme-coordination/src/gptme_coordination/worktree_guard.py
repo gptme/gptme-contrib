@@ -621,7 +621,13 @@ def run_push_guard(
         if upstream_url is None
         else origin_slug(upstream_url or "")
     )
-    base_slug = upstream_slug
+    # Reject unrelated upstreams before selection so they cannot suppress the
+    # genuine fork/origin fallback in a worktree-create checkout.
+    base_slug = (
+        upstream_slug
+        if upstream_slug and upstream_slug.rsplit("/", 1)[-1] == slug.rsplit("/", 1)[-1]
+        else None
+    )
     if not base_slug and slug in _remote_slugs("fork", push=True):
         base_slug = (
             next(iter(_remote_slugs("origin")), None)
