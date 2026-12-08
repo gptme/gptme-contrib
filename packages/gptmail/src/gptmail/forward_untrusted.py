@@ -358,10 +358,16 @@ def load_forwarded_ids(ledger: Path) -> set[str]:
     return {row["message_id"] for row in _ledger_rows(ledger) if row.get("status") != FAILED_STATUS}
 
 
-def load_failure_counts(ledger: Path) -> Counter[str]:
-    """Failed delivery attempts per message-id."""
+def load_failure_counts(ledger: Path, kind: str | None = None) -> Counter[str]:
+    """Failed delivery attempts of one *kind* per message-id.
+
+    Ordinary forwards (no kind) and quarantine notices are separate deliveries:
+    attempts at one must not exhaust the other's retries.
+    """
     return Counter(
-        row["message_id"] for row in _ledger_rows(ledger) if row.get("status") == FAILED_STATUS
+        row["message_id"]
+        for row in _ledger_rows(ledger)
+        if row.get("status") == FAILED_STATUS and row.get("kind") == kind
     )
 
 
@@ -518,6 +524,7 @@ def _forward_untrusted(
     )
     already_forwarded = load_forwarded_ids(ledger)
     failure_counts = load_failure_counts(ledger)
+    quarantine_failure_counts = load_failure_counts(ledger, QUARANTINE_KIND)
 
     candidates: list[Item] = []
     quarantined: list[Item] = []
@@ -650,7 +657,7 @@ def _forward_untrusted(
         echo(f"  {date.isoformat()}  ref={ref}")
         if dry_run:
             continue
-        attempts = failure_counts[message_id]
+        attempts = quarantine_failure_counts[message_id]
         if attempts >= MAX_DELIVERY_ATTEMPTS:
             # The notice is already header-only, so there is nothing safer to
             # fall back to. Give up once, and count it as a failed run.
@@ -693,7 +700,7 @@ def _forward_untrusted(
                     "failed_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
-            failure_counts[message_id] += 1
+            quarantine_failure_counts[message_id] += 1
             continue
         record_forward(
             ledger,
@@ -818,6 +825,8 @@ def _forward_untrusted(
             f"sent {quarantine_notices} quarantine notice(s), "
             f"{failure_notices} failure notice(s), {failures} failed delivery(s)."
         )
-    if backlog_refused:
-        return 2
-    return 1 if failures else 0
+    # A failed delivery outranks the backlog refusal: a given-up quarantine
+    # notice is reported once, while the refusal repeats until --baseline.
+    if failures:
+        return 1
+    return 2 if backlog_refused else 0

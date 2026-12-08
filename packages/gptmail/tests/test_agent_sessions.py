@@ -19,7 +19,7 @@ from click.testing import CliRunner, Result
 
 from gptmail import agent_cli, agent_sessions
 from gptmail.agent_cli import agent
-from gptmail.transport.agent import AgentTransport
+from gptmail.transport.agent import SESSION_ID_ENV_VARS, AgentTransport
 
 pytestmark = pytest.mark.usefixtures("clean_agent_scanner")
 
@@ -32,6 +32,9 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (messages / "outbox").mkdir(parents=True)
     monkeypatch.setenv("AGENT_NAME", "worker-agent")
     monkeypatch.delenv("GPTMAIL_SESSION_PID", raising=False)
+    # A harness may export any of these; the earliest wins over a test's own.
+    for var in SESSION_ID_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(agent_cli, "_repo_root", lambda: tmp_path)
     return tmp_path
 
