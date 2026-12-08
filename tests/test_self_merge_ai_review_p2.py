@@ -232,22 +232,120 @@ def test_carried_demotion_exempts_omitted_retired_thread(gh_comments: Any) -> No
     assert status["accepted"] is True, status["detail"]
 
 
-def test_stale_marker_demotion_cannot_exempt_unanchored_p2() -> None:
+@pytest.mark.parametrize(
+    "marker_sha,equivalent_diff,accepted",
+    [
+        # Exact head: the demotion is current, so the unanchored P2 is exempt.
+        ("b" * 12, True, True),
+        # Older sha whose diff against base is validated equivalent: carried.
+        ("a" * 12, True, True),
+        # Older sha with a genuinely different diff: the demotion is stale and
+        # must not exempt the unanchored P2.
+        ("a" * 12, False, False),
+    ],
+    ids=["exact-head", "equivalent-diff", "stale-diff"],
+)
+def test_marker_demotion_exempts_unanchored_p2_only_when_review_is_current(
+    gh_comments: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    marker_sha: str,
+    equivalent_diff: bool,
+    accepted: bool,
+) -> None:
+    """Drive the real ``fetch_ai_review_status`` currency path (not a default
+    ``marker_current=False``): exact head, validated equivalent diff, stale diff."""
     marker = _marker(
-        score=5,
-        findings=[
-            {"fp": "abcdef123456", "severity": "P2", "non_blocking": True},
-        ],
+        score=4,
+        findings=[{"fp": "abcdef123456", "severity": "P2", "non_blocking": True}],
     )
-    marker["sha"] = "abcdef123456"
-    reason = smc._ai_review_disposition_shortfall(
-        ([], []),
-        marker=marker,
-        score=5,
+    marker["sha"] = marker_sha
+    gh_comments([_comment(marker)])
+    monkeypatch.setattr(
+        smc,
+        "_pr_diff_patch_id",
+        lambda repo, base, sha: "same" if equivalent_diff else f"diff-{sha[:12]}",
+    )
+    status = smc.fetch_ai_review_status(
+        "gptme/gptme-contrib",
+        2937,
+        head_sha="b" * 40,
+        base_ref="master",
         expected_author="TimeToBuildBob",
-        head_sha=_marker()["sha"],
+        review_data=([], []),
     )
-    assert reason and "1 P2" in reason
+    assert status["accepted"] is accepted, status["detail"]
+    if not accepted:
+        assert "1 P2" in (status["detail"] or "")
+
+
+def _capped_p2_retained_as_p1() -> tuple[dict[str, Any], str]:
+    """Producer path for gptme-contrib#2937: round-capped fresh P2 reconciled
+    to a live P1 thread, then the real scoring and marker writer."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="bob-ai-review"))
+    finding = {"file": "src/main.py", "line": 12, "severity": "P2", "body": "bug"}
+    fp = core.finding_fingerprint(finding)
+    assert w.apply_round_cap([finding], review_round_count=6) == 1
+    assert finding["non_blocking"] is True
+    kept = {0: {"fp": fp, "severity": "P1"}}
+    w.apply_kept_identities([finding], kept)
+    marker = w.build_marker_state(
+        head_sha=_marker()["sha"],
+        score=core.confidence_score([finding]),
+        engine="test",
+        findings=[finding],
+        kept=kept,
+        consensus=_marker()["consensus"],
+    )
+    return marker, fp
+
+
+def test_capped_p2_retained_as_p1_keeps_score_and_marker_consistent() -> None:
+    marker, fp = _capped_p2_retained_as_p1()
+    assert marker["score"] == 3  # one blocking P1, not the non-blocking 4
+    assert marker["findings"] == [{"fp": fp, "severity": "P1"}]
+
+
+def test_capped_p2_retained_as_p1_fully_disposed_head_is_accepted(
+    gh_comments: Any,
+) -> None:
+    """A disposed P1 must not need another review (the reported deadlock)."""
+    marker, fp = _capped_p2_retained_as_p1()
+    thread = _finding_thread("P1", resolved=True, total=2, fp=fp)
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is True, status["detail"]
+
+
+@pytest.mark.parametrize(
+    "resolved,total",
+    [(False, 1), (False, 2), (True, 1)],
+    ids=["open", "replied-unresolved", "resolved-unreplied"],
+)
+def test_capped_p2_retained_as_p1_undisposed_still_blocks(
+    gh_comments: Any, resolved: bool, total: int
+) -> None:
+    marker, fp = _capped_p2_retained_as_p1()
+    thread = _finding_thread("P1", resolved=resolved, total=total, fp=fp)
+    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
+    assert status["accepted"] is False
+
+
+def test_capped_p2_retained_as_p1_without_thread_still_blocks(
+    gh_comments: Any,
+) -> None:
+    marker, _ = _capped_p2_retained_as_p1()
+    status = _status(gh_comments, [_comment(marker)], review_data=([], []))
+    assert status["accepted"] is False
+    assert "1 P1" in (status["detail"] or "")
+
+
+def test_retained_identity_keeps_demotion_when_severity_stays_p2() -> None:
+    """Only a raise above P2 clears the P2-only demotion."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="bob-ai-review"))
+    finding = {"file": "src/main.py", "line": 12, "severity": "P2", "body": "bug"}
+    w.apply_round_cap([finding], review_round_count=6)
+    w.apply_kept_identities([finding], {0: {"fp": "abcdef123456", "severity": "P2"}})
+    assert finding["non_blocking"] is True
+    assert finding["non_blocking_reason"] == "round_cap"
 
 
 @pytest.mark.parametrize("with_thread", [False, True])
@@ -283,9 +381,9 @@ def test_writer_demotion_uses_validated_review_currency(
     monkeypatch.setattr(
         smc,
         "_pr_diff_patch_id",
-        lambda repo, base, sha: "same"
-        if equivalent_diff or sha == marker["sha"]
-        else "changed",
+        lambda repo, base, sha: (
+            "same" if equivalent_diff or sha == marker["sha"] else "changed"
+        ),
     )
     status = smc.fetch_ai_review_status(
         "gptme/gptme-contrib",

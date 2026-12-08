@@ -2000,9 +2000,13 @@ def fetch_ai_review_status(
 
     The AI-review acceptance is **disposition-based, not score-based**: instead
     of demanding a literal 5/5 (a per-round sample that passes or fails the
-    same commit depending on which pass the gate reads), it requires that no
-    P0/P1 finding is open and every P0/P1 finding is disposed against real
-    thread state, while surviving P2s do not block. See
+    same commit depending on which pass the gate reads), it requires that every
+    P0/P1/P2 finding published for the head is disposed against real thread
+    state (operator decision 2026-12-07). Only findings the reviewer marked
+    ``non_blocking`` (round cap, round-2+ test files) and late-pass advisories
+    are exempt from that disposition requirement. The reviewer's *verdict*
+    (``Confidence N/5``: 4 means "P2s only") is distinct from this gate's
+    disposition *policy*. See
     ``_ai_review_disposition_shortfall`` for the exact predicate and the
     measured evidence behind it. ``review_data`` (the ``(reviews, threads)``
     tuple) supplies the thread state; pass it to avoid a duplicate GraphQL
@@ -2111,10 +2115,11 @@ def fetch_ai_review_status(
             "refusal": "stale",
         }
 
-    # Disposition, not score. A score of 4 (surviving P2s) or even 3 (a P1 that
-    # was argued down and closed) is acceptable when the finding threads prove
-    # it: no open P0/P1, and every P0/P1 finding addressed (replied) AND
-    # disposed (resolved) against real thread state. The only scores that still
+    # Disposition, not score. A score of 4 (P2-only verdict) or even 3 (a P1
+    # that was argued down and closed) is acceptable when the finding threads
+    # prove it: every published P0/P1/P2 finding is addressed (replied) AND
+    # disposed (resolved) against real thread state, except reviewer-demoted
+    # ``non_blocking`` P2s. A score of 4 does not itself exempt anything. The only scores that still
     # categorically fail here are abstain (above), corruption (>5, above), and
     # a marker whose thread state we cannot read (fail-closed below).
     if review_data is _UNSET:

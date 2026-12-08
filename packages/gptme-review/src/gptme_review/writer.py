@@ -2236,13 +2236,26 @@ def apply_kept_identities(
     that same severity — otherwise the score claims a P1 that ``findings``
     never publishes, and the self-merge gate refuses the contradictory marker.
 
+    A P2-only demotion (``non_blocking``: round cap, round-2+ test files) does
+    not survive being raised to P0/P1. ``apply_round_cap`` never demotes P0/P1,
+    and ``build_marker_state`` only serializes the flag on P2 entries, so a
+    P1 that kept it would be scored 4/5 (non-blocking) while the marker
+    published a plain P1 — the gate then refuses ``marker scores 4/5 but
+    publishes 0 P2 finding(s)`` on a fully disposed head. Clearing the flag
+    keeps score, verdict and marker on one severity, and the retained P1
+    thread still has to be disposed (it is a real P1 by identity).
+
     Mutated in place: ``render`` identifies inline-posted findings by object
     id (``anchored``), so replacing the dicts would silently reclassify them.
     """
     for index, finding in enumerate(findings):
         identity = kept.get(index)
         if isinstance(identity, Mapping) and identity.get("severity"):
+            severity = normalize_severity(identity["severity"])
             finding["severity"] = str(identity["severity"])
+            if severity != "P2" and finding.get("non_blocking"):
+                finding.pop("non_blocking", None)
+                finding.pop("non_blocking_reason", None)
 
 
 _RESOLVE_MUTATION = (
@@ -3453,8 +3466,10 @@ def render(
         # as a P1". That was true of a score-based gate and stopped being true
         # the same day it was written — contrib#1405 (`f440b61d`, 2026-08-11)
         # made the self-merge gate disposition-based, with
-        # AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1} and "surviving P2s never
-        # block". A 4/5 is now an acceptable head. Telling an author their P2
+        # AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1}. (Since 2026-12-07 the gate
+        # also demands disposition of P2s, except reviewer-demoted
+        # ``non_blocking`` ones — that is gate policy, separate from this
+        # verdict line, which only states what was found.) Telling an author their P2
         # is merge-blocking manufactures the fix round + CI run + re-review
         # that P2 exists to avoid, which is the whole cost the test-coverage
         # rule in `build_review_prompt` is calibrated against.

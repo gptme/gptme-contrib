@@ -396,8 +396,9 @@ def confidence_score(
 
     3. Every surviving finding is ``non_blocking`` (round-cap downgraded to
        informational). The merge gate is disposition-based
-       (``AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1}`` since contrib#1405), so P2s
-       already never block. Emit ``4`` — the honest score for "P2 findings only"
+       (contrib#1405; since 2026-12-07 it also requires disposition of P2s, but
+       exempts reviewer-demoted ``non_blocking`` ones), so a round-capped P2 does
+       not need a disposition. Emit ``4`` — the honest score for "P2 findings only"
        — rather than ``None``: ``None`` reads as "no verdict" and deadlocks the
        gate exactly as hiding the findings did (the #1168 shape).
 
