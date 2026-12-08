@@ -14,7 +14,12 @@ every pane in it (every agent session included). This happened on 2026-12-08.
 Denied:
 
 * ``tmux ... kill-server`` without ``-L`` or ``-S`` (abbreviations included:
-  tmux accepts unambiguous prefixes such as ``kill-ser``).
+  tmux accepts unambiguous prefixes such as ``kill-ser``), also behind
+  wrappers (``timeout``, ``nice``, ``setsid``, ``stdbuf``, ``time``, ``watch``,
+  ``xargs``, ``sudo``/``doas``, ``env``, ``command``, ``exec``, ...) and shell
+  keywords (``then``, ``do``, ``!``).
+* ``-L default``, or ``-S`` naming a ``.../default`` socket, ``$TMUX`` or the
+  session's own ``$TMUX`` socket path: those still reach the user's server.
 * ``pkill``/``killall`` with a ``tmux`` pattern that does not name a socket
   (``pkill tmux``, ``pkill -f tmux``, ``killall tmux``).
 
@@ -24,9 +29,10 @@ kill-server`` or ``tmux -S /tmp/x/sock kill-server``; all other tmux commands.
 The command is tokenized with the sibling ``shell_tokens`` module. When it
 uses syntax outside that model (redirections, ``$(...)``, subshells), a
 regex fallback looks for the same two shapes, so a ``2>/dev/null`` does not
-open a hole. It guards against mistakes, not a determined bypass: tmux behind
-``bash -c``, ``xargs`` or ``kill $(pgrep ...)`` is only caught when the
-fallback sees it.
+open a hole; heredoc bodies and quoted text without command substitution
+are treated as data. It guards against mistakes, not a determined bypass:
+tmux behind ``bash -c``/``sh -c``/``eval``, ``kill $(pgrep tmux)`` or
+``tmux display -p '#{pid}' | xargs kill`` is out of scope.
 
 The matcher, :func:`detect`, is a pure function of the command text, so other
 runtimes (e.g. a gptme tool-confirm plugin) can reuse it.
@@ -40,6 +46,7 @@ Wire it in ``~/.claude/settings.json``::
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -51,8 +58,6 @@ import shell_tokens  # noqa: E402
 # tmux global options that take an argument: [-c shell-command] [-f file]
 # [-L socket-name] [-S socket-path] [-T features].
 _TMUX_ARG_OPTS = frozenset("cfLST")
-# Wrappers that run the next word as the command.
-_WRAPPERS = frozenset({"command", "exec", "nohup", "builtin"})
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _KILL_SERVER_PREFIX = "kill-ser"  # shortest unambiguous prefix of kill-server
 _TMUX_PATTERN_RE = re.compile(r"^\^?tmux(?![\w-])")
@@ -60,41 +65,106 @@ _SOCKET_FLAG_RE = re.compile(r"(?:^|\s)-[A-Za-z0-9]*[LS]")
 
 REASON = (
     "Blocked: this would kill the user's real tmux server (and every agent session in it). "
-    "When $TMUX is set, tmux uses that socket over TMUX_TMPDIR, so only -L/-S select another server. "
+    "When $TMUX is set, tmux uses that socket over TMUX_TMPDIR, so only -L/-S select another server "
+    "(and -L default, or -S .../default or $TMUX, still reach the user's own server). "
     "Name the scratch server explicitly: `env -u TMUX tmux -L <name> kill-server` or "
     "`env -u TMUX tmux -S <path> kill-server`, and kill helper processes by PID. "
     "If the user really wants their main server killed, ask them to do it."
 )
 
+# Programs that run their remaining arguments as a command:
+# name -> (options that take a separate argument, positionals before the command).
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "env": (frozenset({"-u", "--unset", "-C", "--chdir"}), 0),
+    "sudo": (frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}), 0),
+    "doas": (frozenset({"-u", "-C"}), 0),
+    "timeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "ionice": (frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}), 0),
+    "setsid": (frozenset(), 0),
+    "stdbuf": (frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}), 0),
+    "time": (frozenset({"-f", "-o", "--format", "--output"}), 0),
+    "watch": (frozenset({"-n", "--interval", "-q", "--equexit"}), 0),
+    "xargs": (
+        frozenset(
+            {
+                "-I",
+                "-n",
+                "-P",
+                "-L",
+                "-s",
+                "-d",
+                "-a",
+                "-E",
+                "--max-args",
+                "--max-procs",
+                "--max-lines",
+                "--max-chars",
+                "--delimiter",
+                "--arg-file",
+                "--eof",
+            }
+        ),
+        0,
+    ),
+    "flock": (frozenset({"-w", "--timeout", "-E", "--conflict-exit-code"}), 1),
+    "chronic": (frozenset(), 0),
+    "unbuffer": (frozenset(), 0),
+    "command": (frozenset(), 0),
+    "exec": (frozenset({"-a"}), 0),
+    "nohup": (frozenset(), 0),
+    "builtin": (frozenset(), 0),
+}
+# Shell keywords that may precede a command in the same simple command.
+_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}
+)
+
 
 def _strip_wrappers(argv: Sequence[str]) -> list[str]:
-    """Drop leading assignments and env/sudo/command-style wrappers."""
+    """Drop leading assignments, shell keywords and command-running wrappers."""
     args = list(argv)
     while args:
-        head = Path(args[0]).name
-        if _ASSIGNMENT_RE.match(args[0]):
+        word = args[0]
+        head = Path(word).name
+        if _ASSIGNMENT_RE.match(word) or word in _KEYWORDS:
             args.pop(0)
-        elif head == "env":
-            args.pop(0)
-            while args and (args[0].startswith("-") or _ASSIGNMENT_RE.match(args[0])):
-                opt = args.pop(0)
-                if opt in ("-u", "--unset", "-C", "--chdir") and args:
-                    args.pop(0)
-        elif head == "sudo":
-            args.pop(0)
-            while args and args[0].startswith("-"):
-                opt = args.pop(0)
-                if opt in ("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T") and args:
-                    args.pop(0)
-        elif head in _WRAPPERS:
-            args.pop(0)
-        else:
+            continue
+        if head not in _WRAPPERS:
             break
+        with_arg, positionals = _WRAPPERS[head]
+        args.pop(0)
+        while args and args[0].startswith("-") and args[0] != "-":
+            opt = args.pop(0)
+            if opt == "--":
+                break
+            if opt in with_arg and args:
+                args.pop(0)
+        if head == "env":
+            while args and _ASSIGNMENT_RE.match(args[0]):
+                args.pop(0)
+        for _ in range(positionals):
+            if args:
+                args.pop(0)
     return args
 
 
-def _tmux_kills_default_server(args: Sequence[str]) -> bool:
-    """*args* starts after ``tmux``. True for kill-server without -L/-S."""
+def _socket_is_default(flag: str, value: str, tmux_env: str | None) -> bool:
+    """True if ``-L value`` / ``-S value`` still selects the user's own server."""
+    if flag == "L":
+        return value == "default"
+    if "$TMUX" in value or "${TMUX" in value:
+        return True
+    if value == "default" or value.endswith("/default"):
+        return True
+    own = (tmux_env or "").split(",", 1)[0]
+    return bool(own) and value == own
+
+
+def _tmux_kills_default_server(
+    args: Sequence[str], tmux_env: str | None = None
+) -> bool:
+    """*args* starts after ``tmux``. True for kill-server on the default server."""
     named_socket = False
     i = 0
     while i < len(args):
@@ -105,11 +175,14 @@ def _tmux_kills_default_server(args: Sequence[str]) -> bool:
         if not tok.startswith("-") or tok == "-":
             break
         for j, ch in enumerate(tok[1:], start=1):
-            if ch in "LS":
-                named_socket = True
             if ch in _TMUX_ARG_OPTS:
                 if j == len(tok) - 1:
                     i += 1  # argument is the next word
+                    value = args[i] if i < len(args) else ""
+                else:
+                    value = tok[j + 1 :]
+                if ch in "LS":
+                    named_socket = not _socket_is_default(ch, value, tmux_env)
                 break
         i += 1
     # The rest is one or more tmux commands separated by ";" words (typed as \;).
@@ -138,28 +211,30 @@ def _pkill_targets_tmux(args: Sequence[str]) -> bool:
     )
 
 
-def _detect_argv(argv: Sequence[str]) -> bool:
+def _detect_argv(argv: Sequence[str], tmux_env: str | None = None) -> bool:
     args = _strip_wrappers(argv)
     if not args:
         return False
     head = Path(args[0]).name
     if head == "tmux":
-        return _tmux_kills_default_server(args[1:])
+        return _tmux_kills_default_server(args[1:], tmux_env)
     if head in ("pkill", "killall"):
         return _pkill_targets_tmux(args[1:])
     return False
 
 
+# ``\;`` is tmux's own command separator, not a shell one, so it may sit
+# between ``tmux`` and ``kill-server``.
 _FALLBACK_TMUX_RE = re.compile(
-    r"\btmux\b(?P<mid>[^;&|\n]*?)\bkill-ser(?:v(?:e(?:r)?)?)?\b"
+    r"\btmux\b(?P<mid>(?:\\;|[^;&|\n])*?)\bkill-ser(?:v(?:e(?:r)?)?)?\b"
 )
 _FALLBACK_PKILL_RE = re.compile(r"\b(?:pkill|killall)\b(?P<rest>[^;&|\n]*)")
-
-
+_FALLBACK_DEFAULT_SOCKET_RE = re.compile(
+    r"(?:^|\s)-[A-Za-z0-9]*L\s*default\b"
+    r"|(?:^|\s)-[A-Za-z0-9]*S\s*(?:\S*/default\b|\$\{?TMUX\b|default\b)"
+)
 _HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-_SINGLE_QUOTED_RE = re.compile(r"'[^']*'")
-# Double-quoted text with no command substitution inside is data, not a command.
-_INERT_DOUBLE_QUOTED_RE = re.compile(r'"(?:[^"\\`$]|\\.|\$(?!\())*"')
+_DATA_CHARS_RE = re.compile(r"[\s;&|<>()`$]")
 
 
 def _strip_heredoc_bodies(command: str) -> str:
@@ -178,28 +253,73 @@ def _strip_heredoc_bodies(command: str) -> str:
     return "\n".join(out)
 
 
+def _flatten_quotes(command: str) -> str | None:
+    """Turn quoted data into single opaque words, in one left-to-right scan.
+
+    Single-quoted text, and double-quoted text without command substitution,
+    is data: its spaces and shell operators become ``_``, so ``-m "pkill tmux"``
+    reads as one word and matches nothing. Double-quoted text that runs a
+    command substitution keeps its content. Backslash escapes outside quotes
+    are kept (``\\;`` stays tmux's separator). Returns None when a quote is
+    unbalanced, so the caller scans the raw text instead (fail closed).
+    """
+    out: list[str] = []
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(command[i : i + 2])
+            i += 2
+        elif ch == "'":
+            end = command.find("'", i + 1)
+            if end < 0:
+                return None
+            out.append(_DATA_CHARS_RE.sub("_", command[i + 1 : end]))
+            i = end + 1
+        elif ch == '"':
+            j = i + 1
+            while j < n and command[j] != '"':
+                j += 2 if command[j] == "\\" else 1
+            if j >= n:
+                return None
+            body = command[i + 1 : j]
+            active = "$(" in body or "`" in body
+            out.append(body if active else _DATA_CHARS_RE.sub("_", body))
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _detect_fallback(command: str) -> bool:
     """Regex scan for commands the tokenizer cannot model.
 
     Heredoc bodies and quoted text without command substitution are data, so
     prose that mentions the dangerous command (journals, commit messages) passes.
     """
-    command = _strip_heredoc_bodies(command)
-    unquoted = _INERT_DOUBLE_QUOTED_RE.sub('""', _SINGLE_QUOTED_RE.sub("''", command))
-    for m in _FALLBACK_TMUX_RE.finditer(unquoted):
-        if not _SOCKET_FLAG_RE.search(m.group("mid")):
+    stripped = _strip_heredoc_bodies(command)
+    text = _flatten_quotes(stripped)
+    if text is None:
+        text = stripped
+    for m in _FALLBACK_TMUX_RE.finditer(text):
+        mid = m.group("mid")
+        if not _SOCKET_FLAG_RE.search(mid) or _FALLBACK_DEFAULT_SOCKET_RE.search(mid):
             return True
-    for m in _FALLBACK_PKILL_RE.finditer(command):
+    for m in _FALLBACK_PKILL_RE.finditer(text):
         rest = m.group("rest")
-        if re.search(
-            r"""(?:^|\s)["']?\^?tmux(?![\w-])""", rest
-        ) and not _SOCKET_FLAG_RE.search(rest.split("tmux", 1)[1]):
+        hit = re.search(r"(?:^|\s)\^?tmux(?![\w-])", rest)
+        if hit and not _SOCKET_FLAG_RE.search(rest[hit.end() :]):
             return True
     return False
 
 
-def detect(command: str) -> str | None:
-    """Return a deny reason if *command* would kill the default tmux server."""
+def detect(command: str, tmux_env: str | None = None) -> str | None:
+    """Return a deny reason if *command* would kill the default tmux server.
+
+    *tmux_env* is the session's ``$TMUX`` value, if any; ``-S`` pointing at
+    that socket counts as the default server.
+    """
     if "tmux" not in command:
         return None
     try:
@@ -207,7 +327,7 @@ def detect(command: str) -> str | None:
     except shell_tokens.Unsupported:
         return REASON if _detect_fallback(command) else None
     for words in commands:
-        if _detect_argv([w.value for w in words]):
+        if _detect_argv([w.value for w in words], tmux_env):
             return REASON
     return None
 
@@ -218,7 +338,7 @@ def check(payload: dict[str, Any]) -> dict[str, Any] | None:
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str):
         return None
-    reason = detect(command)
+    reason = detect(command, os.environ.get("TMUX"))
     if reason is None:
         return None
     return {

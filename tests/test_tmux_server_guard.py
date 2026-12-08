@@ -57,6 +57,39 @@ guard = _load_guard()
         "pkill -f 'tmux' 2>/dev/null",
         'out="$(tmux kill-server)" 2>/dev/null',
         "cat > f <<'EOF'\nharmless\nEOF\ntmux kill-server",
+        # Wrappers and keywords (review P1 on #2958).
+        "timeout 5 tmux kill-server",
+        "TMUX_TMPDIR=/tmp/x timeout 5 tmux kill-server",
+        "timeout -s KILL -k 2 5 tmux kill-server",
+        "timeout --signal=TERM 5s tmux kill-server",
+        "nice -n 10 tmux kill-server",
+        "nice -10 tmux kill-server",
+        "setsid tmux kill-server",
+        "setsid -f tmux kill-server",
+        "stdbuf -o0 tmux kill-server",
+        "stdbuf -o 0 tmux kill-server",
+        "time tmux kill-server",
+        "watch -n 1 tmux kill-server",
+        "doas -u erb tmux kill-server",
+        "echo | xargs -I{} tmux kill-server",
+        "echo | xargs -n 1 tmux kill-server",
+        "command -p tmux kill-server",
+        "if true; then tmux kill-server; fi",
+        "while false; do tmux kill-server; done",
+        "! tmux kill-server",
+        "{ tmux kill-server; }",
+        "env -i PATH=/usr/bin timeout 5 nice tmux kill-server",
+        # tmux's own \; separator in the fallback path (review P1 on #2958).
+        "tmux ls \\; kill-server 2>/dev/null",
+        # Unbalanced quotes fail closed.
+        "echo don't; tmux kill-server -t 'x' 2>/dev/null",
+        # Sockets that still reach the user's own server.
+        "tmux -L default kill-server",
+        "tmux -Ldefault kill-server",
+        "tmux -S /tmp/tmux-1000/default kill-server",
+        'tmux -S "$TMUX" kill-server',
+        "tmux -L default kill-server 2>/dev/null",
+        "tmux -S /tmp/tmux-1000/default kill-server 2>/dev/null",
     ],
 )
 def test_denied(command: str) -> None:
@@ -87,6 +120,12 @@ def test_denied(command: str) -> None:
         "cat > f <<-EOF\n\ttmux kill-server\n\tEOF\nls 2>/dev/null",
         "echo 'tmux kill-server' > notes.txt",
         'git commit -m "guard tmux kill-server" 2>&1 | tail -1',
+        'git commit -m "pkill tmux is now denied" 2>&1',
+        'echo "don\'t run tmux kill-server" 2>/dev/null',
+        "timeout 5 tmux -L scratch kill-server",
+        "timeout 5 tmux ls",
+        "nice tmux -S /tmp/scratch/sock kill-server",
+        "tmux -L defaults kill-server",
     ],
 )
 def test_allowed(command: str) -> None:
@@ -127,3 +166,10 @@ def test_main_subprocess() -> None:
         check=True,
     )
     assert proc.stdout == ""
+
+
+def test_own_tmux_socket_counts_as_default() -> None:
+    own = "/tmp/tmux-1000/main,123,0"
+    assert guard.detect("tmux -S /tmp/tmux-1000/main kill-server", own) is not None
+    assert guard.detect("tmux -S /tmp/tmux-1000/main kill-server", None) is None
+    assert guard.detect("tmux -S /tmp/other/sock kill-server", own) is None
