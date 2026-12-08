@@ -49,6 +49,8 @@ _DEFAULT_SLEEP = time.sleep
 
 def _is_coroutine_callable(fn: Any) -> bool:
     """Return True if *fn* is async — either an async def or a callable object with async __call__."""
+    while isinstance(fn, functools.partial):
+        fn = fn.func
     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
         getattr(fn, "__call__", None)
     )

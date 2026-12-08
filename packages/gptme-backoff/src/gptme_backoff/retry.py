@@ -13,6 +13,7 @@ __all__ = [
     "retry_sync",
 ]
 
+import functools
 import inspect
 from typing import Any, Callable, TypeVar
 
@@ -26,6 +27,8 @@ T = TypeVar("T")
 
 def _is_coroutine_callable(fn: Any) -> bool:
     """Return True if *fn* is async — either an async def or a callable object with async __call__."""
+    while isinstance(fn, functools.partial):
+        fn = fn.func
     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
         getattr(fn, "__call__", None)
     )
@@ -162,6 +165,13 @@ def retry_async(
     )
 
     def wrapper(fn: F) -> F:
+        if isinstance(fn, functools.partial) and _is_coroutine_callable(fn):
+
+            @functools.wraps(fn)
+            async def _call(*args: Any, **kwargs: Any) -> Any:
+                return await fn(*args, **kwargs)
+
+            return dec.wraps(_call)  # type: ignore[return-value]
         return dec.wraps(fn)
 
     return wrapper
