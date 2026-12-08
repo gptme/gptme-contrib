@@ -19,7 +19,8 @@ a small fail-closed grammar over ``shell_tokens.split_pipelines``:
 * **Publications.** A stage is *gated* when its words include
   ``git-safe-commit``/``git-safe-push-master``, a ``git`` (or dynamic) word with
   ``commit``/``push``, or ``gh`` with ``pr create``/``pr merge``. Words are
-  matched anywhere in the stage, so wrappers need no table.
+  matched anywhere in the stage, so wrappers need no table. Any dynamic
+  argument with a ``git`` word is conservatively a possible subcommand too.
 * **Pipefail.** Only a single-stage foreground ``set`` that literally enables
   ``pipefail`` (``set -o pipefail``, ``set -euo pipefail``) counts, and only for
   commands that can run only after it ran: later commands when it starts its
@@ -113,7 +114,8 @@ _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _RELEVANT_RE = re.compile(
     r"(?<![\w.\-])(?:commit|push|work-claim|git-safe-commit|git-safe-push-master"
     r"|claim-cascade-task\.py|claim-github-issue\.py|seed-idea-backlog\.py)(?![\w\-])"
-    r"|(?<![\w.\-])gh(?![\w.\-]).*(?<![\w.\-])pr(?![\w.\-])",
+    r"|(?<![\w.\-])gh(?![\w.\-]).*(?<![\w.\-])pr(?![\w.\-])"
+    r"|(?<![\w.\-])git(?![\w.\-]).*\$",
     re.DOTALL,
 )
 
@@ -202,6 +204,7 @@ def _is_benign(stage: Stage) -> bool:
                     "--quiet",
                     "--no-index",
                     "--verify",
+                    "--error-unmatch",
                 )
             )
         )
@@ -223,7 +226,9 @@ def _is_gated(stage: Stage) -> bool:
     if bases & _GATED_SCRIPTS:
         return True
     gitlike = "git" in bases or any(word.dynamic for word in stage)
-    if gitlike and values & _GIT_GATED:
+    if gitlike and (
+        values & _GIT_GATED or ("git" in bases and any(word.dynamic for word in stage))
+    ):
         return True
     return "gh" in bases and "pr" in values and bool(values & _GH_PR_GATED)
 

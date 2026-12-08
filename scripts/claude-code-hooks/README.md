@@ -555,14 +555,16 @@ grammar over `shell_tokens.split_pipelines(..., redirects=True)`:
   prefix, a wrapper or `git -C dir status`, counts as a possible check.
   Explicit check modes are not benign: grep/rg quiet modes, `sort -c`/`-C`/
   `--check`, and Git verification flags (`--check`, `--exit-code`, `--quiet`,
-  `--no-index`, `--verify`, including prefixes). Dynamic arguments on those
+  `--no-index`, `--verify`, `--error-unmatch`, including prefixes). Dynamic arguments on those
   commands also forfeit the exemption. `jq` is always a possible check because
   its program may use `-e` or `error()`. Ordinary search output remains benign;
   the guard does not infer a verification intent from every no-match status.
 - **Publications.** A stage containing `git-safe-commit`/`git-safe-push-master`,
   a `git` (or dynamic `$VAR`) word plus `commit`/`push`, or `gh` plus
   `pr create`/`pr merge`. Words match anywhere in the stage, so `env git push`
-  and `timeout 60 git push` need no wrapper table.
+  and `timeout 60 git push` need no wrapper table. A `git` word with any dynamic
+  argument also counts conservatively: that argument could be the subcommand
+  (`git "$action"`). Harmless dynamic Git arguments incur false positives.
 - **Pipefail.** Only a single-stage foreground `set` that literally enables it
   (`set -o pipefail`, `set -euo pipefail`, `set -e -o pipefail`) counts, and
   only for commands that can run only after it: everything after it when it
