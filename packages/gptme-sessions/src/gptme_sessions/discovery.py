@@ -17,7 +17,7 @@ import logging
 import os
 import re
 from collections.abc import Sequence
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -638,6 +638,13 @@ def discover_cc_sessions(
     """
     sessions_with_dates: list[tuple[date, Path]] = []
     seen: set[str] = set()
+    # A transcript is written from its first line on, so its mtime is never
+    # earlier than its start. Files last written before the range (with a day
+    # of slack for clock skew) cannot start in it; skipping them avoids opening
+    # every historical transcript (~110k files on a long-lived host).
+    min_mtime = datetime.combine(
+        start - timedelta(days=1), time.min, tzinfo=timezone.utc
+    ).timestamp()
     for root in _cc_roots(cc_dir, extra_dirs):
         if not root.exists():
             logger.debug("CC projects directory does not exist: %s", root)
@@ -663,10 +670,13 @@ def discover_cc_sessions(
                     continue
                 # Skip stub sessions (metadata-only, no assistant response)
                 try:
-                    if min_size > 0 and jsonl_file.stat().st_size < min_size:
-                        continue
+                    st = jsonl_file.stat()
                 except OSError as e:
                     logger.debug("Failed to stat CC session %s: %s", jsonl_file, e)
+                    continue
+                if min_size > 0 and st.st_size < min_size:
+                    continue
+                if st.st_mtime < min_mtime:
                     continue
                 session_date = _quick_date_from_jsonl(jsonl_file)
                 if session_date is None or not start <= session_date <= end:

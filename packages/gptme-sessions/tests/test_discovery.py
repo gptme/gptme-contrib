@@ -1818,3 +1818,24 @@ def test_discover_cc_sessions_dangling_symlink_hides_nothing_else(tmp_path: Path
     )
 
     assert found == [sibling, later]
+
+
+def test_discover_cc_sessions_skips_files_last_written_before_range(tmp_path: Path) -> None:
+    """A transcript last written before the range cannot start in it, so it is not opened."""
+    import os
+
+    project = tmp_path / "-home-bob-bob"
+    project.mkdir()
+    _make_cc_session(project, "fresh", "2026-03-05T10:00:00Z")
+    stale = _make_cc_session(project, "stale", "2026-03-05T11:00:00Z")
+    # Content claims an in-range start, but the file was last written well before
+    # the range: the prefilter trusts mtime (start <= mtime) and skips it.
+    old = datetime(2026, 2, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(stale, (old, old))
+    # One day of clock-skew slack: last written the day before the range still counts.
+    skew = _make_cc_session(project, "skew", "2026-03-05T00:30:00Z")
+    edge = datetime(2026, 3, 4, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(skew, (edge, edge))
+
+    result = discover_cc_sessions(date(2026, 3, 5), date(2026, 3, 5), cc_dir=tmp_path, min_size=0)
+    assert sorted(p.stem for p in result) == ["fresh", "skew"]
