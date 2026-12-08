@@ -99,6 +99,15 @@ guard = _load_guard()
         "pkill -f /usr/bin/tmux",
         # -S beats -L whatever the order (second review round on #2958).
         "tmux -S /tmp/tmux-1000/default -L scratch kill-server",
+        # Fourth review round: nested kill under an outer -L, and broad pkill patterns.
+        'tmux -L scratch display-message "$(tmux kill-server)"',
+        "tmux -L scratch display-message `tmux kill-server`",
+        "pkill -f '.*tmux.*'",
+        "pkill -f '.*tmux.*' 2>/dev/null",
+        "pkill -SIGTERM tmux 2>/dev/null",
+        "pkill -f 'tmux -L default'",
+        "pgrep -f tmux | xargs kill",
+        "kill $(pgrep tmux)",
         "tmux -L scratch -S /tmp/tmux-1000/default kill-server",
         "tmux -S /tmp/x/sock -S /tmp/tmux-1000/default kill-server",
         # Unquoted heredoc bodies run their command substitutions.
@@ -209,6 +218,17 @@ def test_own_tmux_socket_counts_as_default() -> None:
     assert guard.detect("tmux -S /tmp/tmux-1000/main kill-server", own) is not None
     assert guard.detect("tmux -S /tmp/tmux-1000/main kill-server", None) is None
     assert guard.detect("tmux -S /tmp/other/sock kill-server", own) is None
+
+
+def test_own_socket_by_label() -> None:
+    own = "/tmp/tmux-1000/main,123,0"
+    assert guard.detect("tmux -L main kill-server", own) is not None
+    assert guard.detect("tmux -L main kill-server 2>/dev/null", own) is not None
+    assert guard.detect("tmux -L main kill-server", None) is None
+    assert guard.detect("tmux -L other kill-server", own) is None
+    assert guard.detect("tmux -S /tmp/tmux-1000//main kill-server", own) is not None
+    assert guard.detect("pkill -f 'tmux -L main'", own) is not None
+    assert guard.detect("pgrep -f tmux", own) is None  # listing only, no kill
 
 
 def test_own_tmux_socket_in_fallback_path() -> None:

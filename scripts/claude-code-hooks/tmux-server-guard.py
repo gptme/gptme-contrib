@@ -172,15 +172,19 @@ def _strip_wrappers(argv: Sequence[str]) -> list[str]:
 
 
 def _socket_is_default(flag: str, value: str, tmux_env: str | None) -> bool:
-    """True if ``-L value`` / ``-S value`` still selects the user's own server."""
+    """True if ``-L value`` / ``-S value`` still selects the user's own server.
+
+    The user's server is ``default`` and, inside tmux, the socket in ``$TMUX``:
+    ``-L <its basename>`` and ``-S <its path>`` both reach it.
+    """
+    own = (tmux_env or "").split(",", 1)[0]
     if flag == "L":
-        return value == "default"
+        return value == "default" or (bool(own) and value == os.path.basename(own))
     if "$TMUX" in value or "${TMUX" in value:
         return True
     if value == "default" or value.endswith("/default"):
         return True
-    own = (tmux_env or "").split(",", 1)[0]
-    return bool(own) and value == own
+    return bool(own) and os.path.normpath(value) == os.path.normpath(own)
 
 
 def _tmux_kills_default_server(
@@ -231,13 +235,29 @@ def _tmux_kills_default_server(
     return False
 
 
-def _pkill_targets_tmux(args: Sequence[str]) -> bool:
-    """*args* starts after ``pkill``/``killall``."""
+def _pattern_targets_tmux(pattern: str, tmux_env: str | None = None) -> bool:
+    """True if a pkill/pgrep pattern can match the user's tmux server.
+
+    Any pattern mentioning tmux counts (``.*tmux.*`` too), unless it names a
+    socket other than the user's own (``tmux -L gf-fixture``).
+    """
+    # "tmux" anywhere (``.*tmux.*``, ``/usr/bin/tmux``), but not as the start of
+    # another name (``tmuxinator``).
+    hit = re.search(r"tmux(?![\w-])", pattern)
+    if not hit:
+        return False
+    # Only flags after "tmux" belong to it (``pkill -SIGTERM tmux`` names no socket).
+    after = pattern[hit.start() :]
+    named = re.search(r"(?:^|\s)-[A-Za-z0-9]*([LS])\s*(\S+)", after)
+    if not named:
+        return True
+    return _socket_is_default(named.group(1), named.group(2), tmux_env)
+
+
+def _pkill_targets_tmux(args: Sequence[str], tmux_env: str | None = None) -> bool:
+    """*args* starts after ``pkill``/``killall``/``pgrep``."""
     return any(
-        not a.startswith("-")
-        and _TMUX_PATTERN_RE.match(a)
-        and not _SOCKET_FLAG_RE.search(a)
-        for a in args
+        not a.startswith("-") and _pattern_targets_tmux(a, tmux_env) for a in args
     )
 
 
@@ -249,16 +269,29 @@ def _detect_argv(argv: Sequence[str], tmux_env: str | None = None) -> bool:
     if head == "tmux":
         return _tmux_kills_default_server(args[1:], tmux_env)
     if head in ("pkill", "killall"):
-        return _pkill_targets_tmux(args[1:])
+        return _pkill_targets_tmux(args[1:], tmux_env)
     return False
 
 
+def _pgrep_feeds_kill(commands: Sequence[Sequence[str]], tmux_env: str | None) -> bool:
+    """``pgrep <tmux pattern> | xargs kill``: a pgrep for tmux next to a kill."""
+    heads = [(_strip_wrappers(c) or [""]) for c in commands]
+    pgrep = any(
+        Path(h[0]).name == "pgrep" and _pkill_targets_tmux(h[1:], tmux_env)
+        for h in heads
+    )
+    return pgrep and any(Path(h[0]).name == "kill" for h in heads)
+
+
 # ``\;`` is tmux's own command separator, not a shell one, so it may sit
-# between ``tmux`` and ``kill-server``.
+# between ``tmux`` and ``kill-server``. The gap stops at ``$(`` and backticks,
+# so an outer call's -L/-S can't vouch for a kill nested inside it.
 _FALLBACK_TMUX_RE = re.compile(
-    r"\btmux\b(?P<mid>(?:\\;|[^;&|\n])*?)\bkill-ser(?:v(?:e(?:r)?)?)?\b"
+    r"\btmux\b(?P<mid>(?:\\;|(?!\$\()[^;&|\n`])*?)\bkill-ser(?:v(?:e(?:r)?)?)?\b"
 )
-_FALLBACK_PKILL_RE = re.compile(r"\b(?:pkill|killall)\b(?P<rest>[^;&|\n]*)")
+_FALLBACK_PKILL_RE = re.compile(
+    r"\b(?P<cmd>pkill|killall|pgrep)\b(?P<rest>[^;&|\n)`]*)"
+)
 # ``default`` must end the socket name: ``default-x`` is another server.
 _FALLBACK_DEFAULT_SOCKET_RE = re.compile(
     r"(?:^|\s)-[A-Za-z0-9]*L\s*[\"']?default(?![\w.-])"
@@ -364,14 +397,23 @@ def _detect_fallback(command: str, tmux_env: str | None = None) -> bool:
         if not _SOCKET_FLAG_RE.search(mid) or _FALLBACK_DEFAULT_SOCKET_RE.search(mid):
             return True
         own = (tmux_env or "").split(",", 1)[0]
-        if own and re.search(
-            r"(?:^|\s)-[A-Za-z0-9]*S\s*" + re.escape(own) + r"(?:\s|$)", mid
+        if own and (
+            re.search(r"(?:^|\s)-[A-Za-z0-9]*S\s*" + re.escape(own) + r"(?:\s|$)", mid)
+            or re.search(
+                r"(?:^|\s)-[A-Za-z0-9]*L\s*"
+                + re.escape(os.path.basename(own))
+                + r"(?:\s|$)",
+                mid,
+            )
         ):
             return True
+    has_kill = re.search(r"(?:^|[\s|;&(`])kill(?:\s|$)", text) is not None
     for m in _FALLBACK_PKILL_RE.finditer(text):
-        rest = m.group("rest")
-        hit = re.search(r"(?:^|\s)\^?(?:\S*/)?tmux(?![\w-])", rest)
-        if hit and not _SOCKET_FLAG_RE.search(rest[hit.end() :]):
+        if m.group("cmd") == "pgrep" and not has_kill:
+            continue
+        # Quoted patterns were flattened (spaces became _): undo that here.
+        rest = m.group("rest").replace("_", " ")
+        if _pattern_targets_tmux(rest, tmux_env):
             return True
     return False
 
@@ -388,9 +430,11 @@ def detect(command: str, tmux_env: str | None = None) -> str | None:
         commands = shell_tokens.split_commands(command)
     except shell_tokens.Unsupported:
         return REASON if _detect_fallback(command, tmux_env) else None
-    for words in commands:
-        if _detect_argv([w.value for w in words], tmux_env):
-            return REASON
+    argvs = [[w.value for w in words] for words in commands]
+    if any(_detect_argv(argv, tmux_env) for argv in argvs):
+        return REASON
+    if _pgrep_feeds_kill(argvs, tmux_env):
+        return REASON
     return None
 
 
