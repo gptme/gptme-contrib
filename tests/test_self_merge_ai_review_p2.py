@@ -324,9 +324,16 @@ def test_capped_p2_retained_as_p1_undisposed_still_blocks(
     gh_comments: Any, resolved: bool, total: int
 ) -> None:
     marker, fp = _capped_p2_retained_as_p1()
+    assert marker["score"] == 3
     thread = _finding_thread("P1", resolved=resolved, total=total, fp=fp)
     status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
     assert status["accepted"] is False
+    expected_reason = (
+        "P1 finding resolved without a reply (not disposed)"
+        if resolved
+        else "P1 finding is not resolved"
+    )
+    assert expected_reason in (status["detail"] or "")
 
 
 def test_capped_p2_retained_as_p1_without_thread_still_blocks(
