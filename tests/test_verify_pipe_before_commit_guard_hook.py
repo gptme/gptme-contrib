@@ -164,6 +164,8 @@ def test_package_runner_option_values(runner: str, subcommand: str) -> None:
     "command",
     [
         "pytest 2>&1 | git push",
+        "pytest | git push >push.log",
+        "pytest | cat | git push 2>&1",
         "set -o pipefail; pytest |& git commit",
         "coordination work-claim owner artifact:demo 2>&1 | git push",
         "git push 2>&1 | pytest",
@@ -252,6 +254,14 @@ def test_shopt_cannot_preserve_proven_pipefail(shopt: str) -> None:
             f"set -o pipefail; {shopt}; set -o pipefail; pytest | cat && git commit"
         )
         is None
+    )
+
+
+@pytest.mark.parametrize("options", ["-C tests", "--directory tests", "-f test.mk"])
+def test_make_option_values_are_not_verification_targets(options: str) -> None:
+    assert guard.evaluate(f"make {options} clean | cat && git push") is None
+    assert (
+        guard.evaluate(f"make {options} test | cat && git push") == guard.MASKED_REASON
     )
 
 

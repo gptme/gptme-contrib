@@ -35,6 +35,24 @@ _VERIFY_WORDS = {
     "eslint",
 }
 _MAKE_TARGET_RE = re.compile(r"^(?:test\S*|typecheck|lint\S*|check|master-health|ci)$")
+_MAKE_VALUE_OPTS = frozenset(
+    {
+        "-C",
+        "--directory",
+        "-f",
+        "--file",
+        "--makefile",
+        "-I",
+        "--include-dir",
+        "-o",
+        "--old-file",
+        "--assume-old",
+        "-W",
+        "--what-if",
+        "--new-file",
+        "--assume-new",
+    }
+)
 _PKG_SUBCMDS = {"test", "lint", "typecheck", "check"}
 _PKG_VALUE_OPTS = {
     "npm": frozenset({"--prefix", "-w", "--workspace", "--userconfig", "--cache"}),
@@ -209,7 +227,20 @@ def _could_be_relevant(command: str) -> bool:
         ):
             return True
     except Unsupported:
-        pass
+        # Inspect command prefixes independently when one stage has a redirect.
+        # A redirect on any stage must not hide a concurrent publication stage.
+        for part in _LIST_MARKER.split(suffix):
+            for stage_prefix in _PIPE_MARKER.split(part):
+                stage_prefix = re.split(r"\d*[<>]", stage_prefix, maxsplit=1)[0]
+                try:
+                    if any(
+                        _is_gated(*_command_kind(stage))
+                        for pipeline in _pipelines(stage_prefix)
+                        for stage in pipeline.stages
+                    ):
+                        return True
+                except Unsupported:
+                    continue
     following = _LIST_MARKER.search(normalized, pipe.end())
     if following is None:
         return False
@@ -294,7 +325,10 @@ def _is_verification(base: str, args: list[str]) -> bool:
     if base in _VERIFY_WORDS:
         return True
     if base == "make":
-        return any("=" not in arg and _MAKE_TARGET_RE.fullmatch(arg) for arg in args)
+        return any(
+            "=" not in arg and _MAKE_TARGET_RE.fullmatch(arg)
+            for arg in _positionals(args, _MAKE_VALUE_OPTS)
+        )
     if base in _PKG_VALUE_OPTS:
         positional = _positionals(args, _PKG_VALUE_OPTS[base])
         sub = next(positional, None)
