@@ -986,6 +986,8 @@ def _append_unvisited_subagents(
     agent_map: dict[str, tuple[dict, Path]],
     parent_depth: int,
     visited: set[str],
+    *,
+    depth_offset: int = 0,
 ) -> None:
     """Keep mapped descendants whose parent's spawn records were unreadable.
 
@@ -994,13 +996,32 @@ def _append_unvisited_subagents(
     preserving their metadata depth. Shallower nodes get the first chance to
     claim their own descendants, independent of filename order.
     """
-    for tool_id, (meta, child_path) in sorted(
-        agent_map.items(), key=lambda entry: int(entry[1][0].get("spawnDepth") or 1)
-    ):
+
+    def metadata_depth(entry: tuple[str, tuple[dict, Path]]) -> int:
+        try:
+            return int(entry[1][0].get("spawnDepth") or 1)
+        except (TypeError, ValueError):
+            return 1
+
+    def offset_depths(node: SubagentNode) -> None:
+        node.spawn_depth += depth_offset
+        for child in node.children:
+            offset_depths(child)
+
+    for tool_id, (meta, child_path) in sorted(agent_map.items(), key=metadata_depth):
         if str(child_path.resolve()) in visited:
             continue
-        node = _try_make_subagent_node(child_path, meta, tool_id, parent_depth, agent_map, visited)
+        node = _try_make_subagent_node(
+            child_path,
+            meta,
+            tool_id,
+            parent_depth,
+            agent_map,
+            visited,
+            depth_override=metadata_depth((tool_id, (meta, child_path))),
+        )
         if node is not None:
+            offset_depths(node)
             nodes.append(node)
 
 
@@ -1108,8 +1129,8 @@ def read_session_tree(
                 )
                 if wf_node is not None:
                     children.append(wf_node)
-            _append_unvisited_subagents(children, tm_agent_map, depth, visited)
             _relevel_depths(children, depth + 1)
+            _append_unvisited_subagents(children, tm_agent_map, depth, visited, depth_offset=depth)
             # Support nested teams if a teammate itself led a sub-team (cycle-safe via visited).
             visited.add(str(tm_path.resolve()))
             _attach_teammates(

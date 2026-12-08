@@ -1378,7 +1378,7 @@ def test_nested_subteam_parity_between_read_session_tree_and_extract_from_path(
     assert via_tree["subagents_depth_max"] == via_extract["subagents_depth_max"] == 2
 
 
-@pytest.mark.parametrize("child_kind", ["mapped", "workflow"])
+@pytest.mark.parametrize("child_kind", ["mapped", "workflow", "nested-mapped"])
 def test_unreadable_teammate_keeps_discovered_children(tmp_path, monkeypatch, child_kind):
     """A teammate disappearing after discovery must not discard its child files."""
     import gptme_sessions.session_tree as mod
@@ -1396,9 +1396,11 @@ def test_unreadable_teammate_keeps_discovered_children(tmp_path, monkeypatch, ch
     if child_kind == "workflow":
         child = sub / "workflows" / "wf" / "agent-child.jsonl"
     _write_jsonl(child, [_cc_assistant("2026-01-01T00:00:02Z", session_id="child", text="done")])
-    if child_kind == "mapped":
+    if child_kind != "workflow":
         child.with_suffix(".meta.json").write_text(
-            json.dumps({"toolUseId": "nested", "spawnDepth": 1})
+            json.dumps(
+                {"toolUseId": "nested", "spawnDepth": 2 if child_kind == "nested-mapped" else 1}
+            )
         )
 
     original_parse = mod.parse_trajectory
@@ -1418,4 +1420,4 @@ def test_unreadable_teammate_keeps_discovered_children(tmp_path, monkeypatch, ch
     tree = mod.read_session_tree(lead)
     assert len(tree.subagents) == 1
     assert tree.subagents[0].trajectory_path == str(child)
-    assert tree.subagents[0].spawn_depth == 2
+    assert tree.subagents[0].spawn_depth == (3 if child_kind == "nested-mapped" else 2)

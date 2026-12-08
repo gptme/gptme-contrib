@@ -1528,7 +1528,8 @@ def test_cc_undecodable_subagent_does_not_abort_tree(tmp_path, corrupt_name) -> 
 
 
 @pytest.mark.parametrize("corrupt_name", ["agent-aaa", "agent-zzz"])
-def test_cc_undecodable_parent_keeps_mapped_descendants(tmp_path, corrupt_name) -> None:
+@pytest.mark.parametrize("bad_depth", [1, "unknown"])
+def test_cc_undecodable_parent_keeps_mapped_descendants(tmp_path, corrupt_name, bad_depth) -> None:
     """Unreadable spawn records must not hide independently discoverable children."""
     from gptme_sessions.subagent_summary import summarize_session_tree
 
@@ -1539,7 +1540,7 @@ def test_cc_undecodable_parent_keeps_mapped_descendants(tmp_path, corrupt_name) 
     sub = tmp_path / "sess" / "subagents"
     sub.mkdir(parents=True)
     (sub / f"{corrupt_name}.jsonl").write_bytes(b'{"type":"user","message":"\xe2\x82')
-    _write_jsonl(sub / f"{corrupt_name}.meta.json", [_meta("bad", "Explore", 1, "bad")])
+    _write_jsonl(sub / f"{corrupt_name}.meta.json", [_meta("bad", "Explore", bad_depth, "bad")])
     _write_jsonl(
         sub / "agent-grandchild.jsonl",
         [_cc_assistant("2026-01-01T00:00:03Z", text="healthy descendant")],
