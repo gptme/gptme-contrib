@@ -163,6 +163,8 @@ def _is_benign(stage: Stage) -> bool:
     head = stage[0]
     if head.dynamic or "/" in head.value or _is_assignment(head):
         return False
+    if head.value == "jq":
+        return False  # filters can explicitly verify conditions via -e or error()
     if head.value in _BENIGN_PRODUCERS:
         return True
     # Diff can be a verification rather than just an output producer.
@@ -209,8 +211,8 @@ def _outside_grammar(stage: Stage) -> bool:
     lead = _head_index(stage)
     if lead < len(stage) and stage[lead].value in _KEYWORDS:
         return True
-    if any(_basename(word) in _NESTED_SHELLS for word in stage):
-        return any("|" in word.value for word in stage)
+    if any(_basename(word) in _NESTED_SHELLS | {"trap"} for word in stage):
+        return True  # nested publication text and persistent traps are not modelled
     return False
 
 

@@ -140,6 +140,7 @@ def test_backgrounded_pipefail_is_not_parent_state() -> None:
         "git diff --exit-code | cat && git push",
         "git diff --quiet | cat && git push",
         "git diff --no-index expected actual | cat && git push",
+        "jq -e '.success == true' result.json | cat && git push",
         "pytest -q | tail -1; git commit -m sample",
         "pytest -q | tail -1 || git push",
         "pytest -q | tail -1\ngit push",
@@ -287,7 +288,9 @@ def test_unproven_pipefail_still_denies(command: str) -> None:
 )
 def test_indirect_option_changes_invalidate_pipefail(change: str) -> None:
     command = f"set -o pipefail; {change}; pytest | tail && git commit -m x"
-    assert guard.evaluate(command) == MASKED
+    assert guard.evaluate(command) == (
+        UNSUPPORTED if change.startswith("eval") else MASKED
+    )
     assert _pipefail(command) == [False, True, False, False]
 
 
@@ -337,6 +340,8 @@ def test_allows(command: str) -> None:
         "bash -c 'pytest | tail' && git push",
         "sh -c 'pytest | tail && git push'",
         "eval 'pytest | tail' && git push",
+        "pytest | tail && bash -c 'git push'",
+        "trap 'set +o pipefail' DEBUG; set -o pipefail; pytest | cat && git push",
         "set -o pipefail; time set +o pipefail; pytest | cat && git push",
     ],
 )
