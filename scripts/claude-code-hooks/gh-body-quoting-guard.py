@@ -79,6 +79,24 @@ _TEXT_SHORT = frozenset({"-b", "-t", "-n"})
 _API_FIELD_LONG = frozenset({"--field", "--raw-field"})
 _API_FIELD_SHORT = frozenset({"-f", "-F"})
 _API_TEXT_KEYS = frozenset({"body", "title", "message"})
+# Long options that take the next word as a value across gh subcommands. The
+# value is data, so a literal like `--add-label '--body'` is not a text flag.
+# Short spellings are left out: their meaning varies by subcommand.
+_VALUE_LONG = frozenset(
+    {
+        "--template", "--json", "--jq", "--repo", "--body-file", "--description",
+        "--label", "--add-label", "--remove-label", "--assignee", "--add-assignee",
+        "--remove-assignee", "--reviewer", "--add-reviewer", "--remove-reviewer",
+        "--milestone", "--project", "--add-project", "--remove-project", "--base",
+        "--head", "--state", "--search", "--limit", "--author", "--app",
+        "--mention", "--target", "--homepage", "--add-topic", "--remove-topic",
+        "--visibility", "--default-branch", "--notes-file", "--notes-start-tag",
+        "--discussion-category", "--reason", "--duplicate-of", "--subject",
+        "--match-head-commit", "--author-email", "--branch", "--commit",
+        "--workflow", "--event", "--status", "--user", "--hostname", "--method",
+        "--header", "--input", "--preview", "--cache",
+    }
+)  # fmt: skip
 
 # Programs and shell keywords that run their arguments as a command.
 _TRANSPARENT = frozenset(
@@ -167,10 +185,10 @@ def _gh_reason(words: tuple[Word, ...]) -> str | None:
         # These options consume data, which must not be reinterpreted as a
         # text flag (for example --template '--body'). Active expansion has
         # already been rejected across every word above.
-        if arg in {
-            "--template", "--json", "--jq", "-q", "--repo", "-R", "--body-file",
-            "--description",
-        }:  # fmt: skip
+        if arg in _VALUE_LONG:
+            i += 2
+            continue
+        if arg in ("-q", "-R"):
             i += 2
             continue
         # Short flags and --comment have subcommand-specific meanings.
