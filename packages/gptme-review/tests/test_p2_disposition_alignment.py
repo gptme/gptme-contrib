@@ -52,6 +52,7 @@ def test_review_result_p2_blocks_without_changing_score(monkeypatch):
     monkeypatch.setattr(core, "fanout_llm_review", lambda **kw: ([finding], {}))
     monkeypatch.setattr(core, "repo_is_sensitive", lambda repo: False)
     monkeypatch.setattr(core, "select_aspects", lambda *args, **kwargs: ["general"])
+    monkeypatch.setattr(core, "DEFAULT_MODEL", "openrouter/test-model")
     target = core.ReviewTarget(
         repo="o/r",
         number=1,
