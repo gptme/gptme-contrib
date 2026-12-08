@@ -213,6 +213,69 @@ echo "Test 13: Special-character phantom paths stay literal"
 PHANTOM_DELETE_THRESHOLD=2 ALLOW_MASS_DELETE=1 assert_fail "special paths do not bypass phantom refusal" guard_mass_delete_staged
 MASS_DELETE_THRESHOLD=2 ALLOW_UNTRACK=1 assert_pass "special-character untracks are recognised" guard_mass_delete_staged
 
+# Test 14: stale scope declarations must never bypass the selected index
+setup_repo
+for i in $(seq 1 60); do
+    git rm -q "file$i.txt"
+done
+echo "Test 14: Scope declarations cannot hide real staged deletions"
+GIT_SAFE_COMMIT_SCOPED_FILES="" GIT_SAFE_COMMIT_SCOPED_DELETIONS="" \
+    assert_fail "empty stale scope does not bypass 60 deletions" guard_mass_delete_staged
+GIT_SAFE_COMMIT_SCOPED_FILES="file99.txt" \
+    assert_fail "unset deletion declaration does not bypass the guard" guard_mass_delete_staged
+GIT_SAFE_COMMIT_SCOPED_FILES="file1.txt" GIT_SAFE_COMMIT_SCOPED_DELETIONS="file1.txt" \
+    assert_fail "incomplete declaration cannot hide other deletions" guard_mass_delete_staged
+
+# Test 15: the private index is the source of truth, not declarations
+index="$TMPDIR/private index"
+GIT_INDEX_FILE="$index" git read-tree HEAD
+shared_before=$(git write-tree)
+echo "Test 15: Scoped commits inspect their actual private index"
+GIT_INDEX_FILE="$index" assert_pass "empty private index ignores 60 shared deletions" guard_mass_delete_staged
+GIT_INDEX_FILE="$index" git update-index --force-remove file1.txt
+GIT_INDEX_FILE="$index" assert_pass "one private deletion passes" guard_mass_delete_staged
+for i in $(seq 2 60); do
+    GIT_INDEX_FILE="$index" git update-index --force-remove "file$i.txt"
+done
+GIT_INDEX_FILE="$index" GIT_SAFE_COMMIT_SCOPED_FILES="" GIT_SAFE_COMMIT_SCOPED_DELETIONS="" \
+    assert_fail "60 actual private deletions are blocked despite empty declarations" guard_mass_delete_staged
+# shellcheck disable=SC1090
+(source "$GUARD_SCRIPT"; GIT_INDEX_FILE="$index" guard_mass_delete_staged) 2> "$TMPDIR/diagnostic" || true
+if grep -Fq 'GIT_INDEX_FILE=' "$TMPDIR/diagnostic" && \
+    ! grep -Fq 'git restore --staged' "$TMPDIR/diagnostic"; then
+    PASS=$((PASS + 1)); echo "  ✓ private-index recovery does not unstage shared paths"
+else
+    FAIL=$((FAIL + 1)); echo "  ✗ private-index recovery targets the wrong index"
+fi
+if [ "$(git write-tree)" = "$shared_before" ]; then
+    PASS=$((PASS + 1)); echo "  ✓ shared index is unchanged"
+else
+    FAIL=$((FAIL + 1)); echo "  ✗ shared index changed"
+fi
+
+# Test 16: private-index phantom paths retain literal newlines
+setup_repo
+name=$'line\nname'
+printf 'special path\n' > "$name"
+git add . && git commit -q -m "newline path"
+GIT_INDEX_FILE="$index" git read-tree HEAD
+GIT_INDEX_FILE="$index" git update-index --force-remove "$name"
+echo "Test 16: Private-index phantom detection preserves newlines"
+GIT_INDEX_FILE="$index" GIT_SAFE_COMMIT_SCOPED_FILES="$name" GIT_SAFE_COMMIT_SCOPED_DELETIONS="$name" \
+    PHANTOM_DELETE_THRESHOLD=0 ALLOW_MASS_DELETE=1 \
+    assert_fail "newline phantom cannot escape the phantom limit" guard_mass_delete_staged
+GIT_INDEX_FILE="$index" GIT_SAFE_COMMIT_SCOPED_FILES="$name" GIT_SAFE_COMMIT_SCOPED_DELETIONS="$name" \
+    MASS_DELETE_THRESHOLD=0 ALLOW_UNTRACK=1 \
+    assert_pass "approved newline untrack is not counted as real deletions" guard_mass_delete_staged
+# shellcheck disable=SC1090
+(source "$GUARD_SCRIPT"; GIT_INDEX_FILE="$index" PHANTOM_DELETE_THRESHOLD=0 guard_mass_delete_staged) 2> "$TMPDIR/diagnostic" || true
+if grep -Fq 'GIT_INDEX_FILE=' "$TMPDIR/diagnostic" && \
+    ! grep -Fq 'git restore --staged' "$TMPDIR/diagnostic"; then
+    PASS=$((PASS + 1)); echo "  ✓ phantom recovery does not unstage shared paths"
+else
+    FAIL=$((FAIL + 1)); echo "  ✗ phantom recovery targets the wrong index"
+fi
+
 echo ""
 echo "=== Results ==="
 echo "  Passed: $PASS"
