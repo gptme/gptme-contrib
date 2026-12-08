@@ -414,9 +414,11 @@ def marker_findings_non_blocking(marker: Mapping[str, object]) -> bool:
                 "replied": False,
                 "superseded": False,
                 "disposition": _disposition(finding.get("fp")),
+                "non_blocking": finding.get("non_blocking") is True,
             }
             for finding in findings
-        ]
+        ],
+        block_p2=True,
     )
 
 
