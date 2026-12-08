@@ -437,9 +437,11 @@ Reach is decided from the filesystem, never from the search pattern:
   `~/.config/gptme/config.local.toml`, and paths embedded after `=` in reader
   options/assignments (`dd if=.env`, `diff --from-file=.env /dev/null`);
 - a glob that expands to it (`cat .e*`), resolved against the payload `cwd`;
-- a symlink whose chain passes through a credential name (`cat settings` where
-  `settings -> .env`), whether named, globbed, or met by `grep -R` / `rg -L`.
-  `--exclude` and hidden-file rules apply to the link's own name;
+- an existing symlink whose chain passes through a credential name (`cat settings`
+  where `settings -> .env`), whether named, globbed, or met by `grep -R` / `rg -L`.
+  During a walk, exclusions and hidden-file rules apply to the link's own name.
+  For explicitly named files (including shell-expanded globs), grep honors
+  `--exclude` but rg ignores `-g '!GLOB'`, so those rg reads are still denied;
 - `grep -r`/`-R`/`--recursive`/`-d recurse` (and `rg --hidden`, `-uu`, `-.`)
   over a directory that contains one. The walk is bounded, skips `.git`,
   `node_modules`, `.venv`, and honors `--exclude=`, `--exclude-dir=` and
@@ -524,8 +526,10 @@ Not covered (mistake guard, not a sandbox): xtrace (`bash -x`), `env` /
 shapes, left for separate follow-ups), exfiltration via programs not listed
 (`curl -d @.env`, `uv run`, `make`), values that only an expansion can name
 (`F=.env; cat $F`; variables are deliberately not tracked), hard links and
-copies, and relative symlink aliases once the cwd is unknown (after `cd`). Reasons are generic and never echo the command; malformed
-hook JSON or a non-Bash payload is a no-op.
+copies, symlinks created or retargeted earlier in the same command
+(`ln -s .env s && cat s`; reach inspects the filesystem before execution), and
+relative symlink aliases once the cwd is unknown (after `cd`). Reasons are generic
+and never echo the command; malformed hook JSON or a non-Bash payload is a no-op.
 
 Register it like the gh guard (`shell_tokens.py` must sit beside it):
 

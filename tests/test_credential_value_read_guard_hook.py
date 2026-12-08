@@ -543,6 +543,31 @@ def test_recursive_search_honors_excludes(tree: Path) -> None:
     assert not _denied("rg --hidden -g '!.env*' -g '!config.local.toml' foo .", tree)
 
 
+@pytest.mark.parametrize("operand", [".env", ".e*", "work/settings"])
+@pytest.mark.parametrize("option", ["-g", "--glob", "--glob="])
+def test_rg_explicit_operands_ignore_negative_globs(
+    aliased: Path, operand: str, option: str
+) -> None:
+    pattern = "!settings" if operand == "work/settings" else "!.env"
+    separator = "" if option.endswith("=") else " "
+    command = f"rg {option}{separator}'{pattern}' KEY {operand}"
+    if shutil.which("rg"):
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", command],
+            cwd=aliased,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
+def test_grep_explicit_operands_honor_exclusions(aliased: Path) -> None:
+    assert not _denied("grep --exclude=.env KEY .env", aliased)
+    assert not _denied("grep --exclude=settings KEY work/settings", aliased)
+
+
 def test_does_not_walk_git_directory(tree: Path) -> None:
     # Only .git/.env exists under this root; the walk skips .git.
     (tree / "only").mkdir()
@@ -662,6 +687,9 @@ def test_message_heredoc_mentioning_readers_is_allowed(
 
 HEREDOC_STILL_RISKY = [
     "bash <<'EOF'\nrg KEY\nEOF",
+    "bash -s \\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF",
+    "bash -s \\\ngh x --body-file - <<'EOF'\nrg --hidden KEY .\nEOF",
+    "bash -s \\\n\\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF",
     "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" && rg KEY .",
     "cat <<'EOF'\nmsg\nEOF\ngrep -r KEY .",
     "cat <<'EOF'\nrg KEY\n",
@@ -682,6 +710,24 @@ def test_heredoc_stripping_keeps_runnable_text(
 ) -> None:
     monkeypatch.chdir(tree)
     assert _denied(command)
+
+
+def test_continued_shell_prefix_runs_heredoc_instead_of_committing(
+    aliased: Path,
+) -> None:
+    if not shutil.which("rg"):
+        pytest.skip("ripgrep not installed")
+    command = "bash -s \\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
 
 
 def test_override_does_not_rescue_unsupported_syntax() -> None:
@@ -905,6 +951,24 @@ def test_symlink_alias_unread_or_value_free_is_allowed(
     aliased: Path, command: str
 ) -> None:
     assert not _denied(command, aliased)
+
+
+def test_same_command_symlink_creation_is_outside_snapshot_boundary(
+    aliased: Path,
+) -> None:
+    command = "ln -s .env s && cat s"
+    # The hook does not simulate mutations or their execution outcomes.
+    assert not _denied(command, aliased)
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied("cat s", aliased)
 
 
 def test_absolute_alias_is_denied_after_cd(aliased: Path) -> None:

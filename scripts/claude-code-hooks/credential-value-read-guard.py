@@ -13,8 +13,8 @@ The boundary is explicit and fails closed:
 * A reader reaches a file by naming it, by a glob that expands to it, or by a
   recursive ``grep -r`` / ``rg --hidden`` walk over a directory that contains
   it. Reach is decided from the filesystem, never from what the search pattern
-  matches. A symlink whose chain passes through a credential name counts as
-  that file (named, globbed, or met by a link-following walk). (A
+  matches. An existing symlink whose chain passes through a credential name
+  counts as that file (named, globbed, or met by a link-following walk). (A
   pattern-based check drops lines of a multiline quoted value that have no
   ``=``, so ``grep -rn SECOND_SECRET .`` leaked the second line.)
 * Only value-free output is allowed: ``grep``/``rg`` with ``-l``, ``-c`` or
@@ -64,9 +64,9 @@ Override for a deliberate, scoped read: prefix ``AGENT_ALLOW_CREDENTIAL_READ=1``
 Not covered (this is a mistake guard, not a sandbox): xtrace (``bash -x``),
 ``env``/``systemctl`` dumps, unit-file reads, and any program not listed above
 (``curl -d @.env``, ``uv run``, ``make``), paths held in variables
-(``F=.env; cat $F``), hard links or copies, and relative symlink aliases once
-the cwd is unknown. Deny reasons are generic and never
-echo the command.
+(``F=.env; cat $F``), hard links or copies, symlinks created or retargeted within
+this command (the filesystem is inspected before execution), and relative symlink
+aliases once the cwd is unknown. Deny reasons are generic and never echo the command.
 
 Wire it in ``~/.claude/settings.json``::
 
@@ -393,7 +393,10 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
         # Nonrecursive expanded paths remain outside the modeled boundary
         # unless they explicitly spell a credential name.
         return _mentions(word)
-    literal = _is_cred_path(value) and not (search and search.excluded(_basename(word)))
+    # rg always opens explicitly supplied files, including shell-expanded globs;
+    # its negative globs only filter descendants discovered by a directory walk.
+    excluded = search.excluded if search and search.tool != "rg" else None
+    literal = _is_cred_path(value) and not (excluded and excluded(_basename(word)))
     if literal:
         return True
     paths = [value]
@@ -405,7 +408,7 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
             cwd is not None or os.path.isabs(os.path.expanduser(path))
         ) and _links_to_cred(_resolve(path, cwd))
         if (alias or _is_cred_path(path)) and not (
-            search and search.excluded(os.path.basename(path))
+            excluded and excluded(os.path.basename(path))
         ):
             return True
         if search is not None and search.recursive:
@@ -613,8 +616,11 @@ def _drop_printed_heredocs(command: str) -> str:
             continue
         if not _HEREDOC_HEADER_REST_RE.fullmatch(command[match.end() : line_end]):
             continue
-        seg_start = max(command.rfind(c, 0, match.start()) for c in ";&|\n") + 1
-        if not _heredoc_is_message_text(command[seg_start : match.start()]):
+        # Join only the prefix: a continued `bash -s` changes who consumes the
+        # body. Keep the original body/terminator boundaries intact below.
+        prefix = _CONTINUATION_RE.sub(r"\1", command[: match.start()])
+        seg_start = max(prefix.rfind(c) for c in ";&|\n") + 1
+        if not _heredoc_is_message_text(prefix[seg_start:]):
             continue
         header_end = line_end + 1
         offset = header_end
