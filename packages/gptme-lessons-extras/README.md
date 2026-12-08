@@ -323,7 +323,7 @@ root and reports "Lessons directory not found" outside a git repository). Use `-
 |--------|--------------|
 | `python3 -m gptme_lessons_extras.generate` | LLM lesson pipeline: `workflow` (analyze → generate → judge a conversation), `generate`, `evolve` (multi-variant, Pareto selection), `judge`, `deduplicate`. Drafts go to `knowledge/meta/lessons-draft/` |
 | `python3 -m gptme_lessons_extras.analytics` | Which lessons are referenced in gptme conversation logs; writes `knowledge/meta/lesson-usage-report.md` |
-| `python3 -m gptme_lessons_extras.effectiveness_tracker` | Incremental, resumable correlation of lesson inclusion with session outcomes (`--report`, `--limit`, `--full`, `--reset`, `--logs-dir`, `--state-file`) |
+
 | `python3 -m gptme_lessons_extras.discovery` | `recommend` lessons for context keywords, find `similar` lessons, list `duplicates` |
 | `gptme_lessons_extras.similarity` / `utils.similarity` | Keyword/content similarity and recency scoring (library) |
 | `analyze-lesson-usage.py`, `improve-lesson-keywords.py`, `detect-lesson-patterns.py`, `generate-review-prompts.py`, `create-pr.py` | Standalone maintenance scripts — run by path from `src/gptme_lessons_extras/` |
@@ -334,26 +334,11 @@ For staleness analysis, use `similarity.calculate_recency_scores(lessons_dir, us
 The standalone `check-staleness.py` report script was removed; its fixed analytics/report
 paths and threshold rules are no longer maintained.
 
-### Effectiveness tracker state upgrades
-
-Incremental tracking now records exact processed log names rather than a name
-watermark. A legacy state with a watermark but no processed-name list is kept
-unchanged and analysis asks for an explicit `--full` rebuild. Back up that state
-and restore archived logs before rebuilding if their statistics must be retained:
-`--full` replaces totals using only available logs. A missing logs directory or
-a previously counted log directory aborts a rebuild without overwriting state,
-as does a missing conversation file for a log this tracker already counted
-(its statistics would be lost). Rebuilds read all selected logs before
-resetting or checkpointing totals; a read failure leaves the previous state
-intact. Log directories with no `conversation.jsonl` yet (a log started but not
-written, or an aborted session) are skipped and retried on a later run rather
-than failing the tracker. For a legacy state that is also true below the old
-watermark: the previous tracker recorded such directories as zero-lesson logs,
-so one stray directory cannot block the one-time migration.
-A limited rebuild (`--full --limit N`)
-or one interrupted after a checkpoint can be resumed with an ordinary incremental
-run (omit `--full`); processed names prevent skipped or double-counted logs.
-`last_processed` remains the last visited name, not a completeness watermark.
+The unused `effectiveness_tracker` module was removed. It counted lesson inclusions
+but never populated its success/failure outcome fields. Use `analytics` for usage
+reports and `lesson-loo` for observational outcome associations. Existing
+`~/.local/share/gptme/lesson_stats.json` files are left untouched; neither tool
+imports that legacy state.
 
 ## Notes
 
