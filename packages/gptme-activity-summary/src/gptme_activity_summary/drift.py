@@ -189,7 +189,9 @@ def detect_drift(
         # a new id and closes the old horizon, preserving the original statement.
         if intent.declared_on > days[-1].end_date or intent.through < days[-1].end_date:
             continue
-        eligible = [d for d in days if intent.declared_on <= d.start_date <= intent.through]
+        # Days *after* declaration only: the declaration day is usually partial,
+        # and its hours before the statement must not be scored against it.
+        eligible = [d for d in days if intent.declared_on < d.start_date <= intent.through]
         problem = _coverage_problem(eligible, today)
         if problem:
             report.abstentions.append(f"{intent.id}: {problem}")

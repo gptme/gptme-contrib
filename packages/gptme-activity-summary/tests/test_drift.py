@@ -241,7 +241,7 @@ def test_coverage_before_declaration_cannot_hide_a_later_shortfall():
     days[0].available = False
     days[0].hostname = None
     days[0].time_basis = "agent-session"
-    recent = intent(declared_on=date(2026, 12, 4))
+    recent = intent(declared_on=date(2026, 12, 3))
     report = detect_drift([recent], days, today=TODAY)
     assert report.status == "findings"
     assert len(report.findings[0].evidence) == 3
@@ -265,3 +265,14 @@ def test_hierarchical_intent_cannot_judge_flat_agent_categories():
     report = detect_drift([intent()], days, today=TODAY)
     assert report.status == "abstained"
     assert "single-component" in report.abstentions[0]
+
+
+def test_declaration_day_is_not_one_of_the_three_days():
+    """README: three complete days *after* declaration; the declaration day is partial."""
+    days = timeline([0, 0, 0])  # 2026-12-04 .. 2026-12-06
+    declared_first_day = intent(declared_on=days[0].start_date)
+    assert detect_drift([declared_first_day], days, today=TODAY).status == "abstained"
+    declared_day_before = intent(declared_on=days[0].start_date - timedelta(days=1))
+    report = detect_drift([declared_day_before], days, today=TODAY)
+    assert report.status == "findings"
+    assert [e.day for e in report.findings[0].evidence] == [d.start_date for d in days]
