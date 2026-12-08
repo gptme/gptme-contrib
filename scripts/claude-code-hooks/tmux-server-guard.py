@@ -186,8 +186,12 @@ def _socket_is_default(flag: str, value: str, tmux_env: str | None) -> bool:
 def _tmux_kills_default_server(
     args: Sequence[str], tmux_env: str | None = None
 ) -> bool:
-    """*args* starts after ``tmux``. True for kill-server on the default server."""
-    named_socket = False
+    """*args* starts after ``tmux``. True for kill-server on the default server.
+
+    tmux gives ``-S`` precedence over ``-L`` whatever their order, and a
+    repeated flag's last value wins, so both are recorded and judged after parsing.
+    """
+    sockets: dict[str, str] = {}
     i = 0
     while i < len(args):
         tok = args[i]
@@ -204,9 +208,13 @@ def _tmux_kills_default_server(
                 else:
                     value = tok[j + 1 :]
                 if ch in "LS":
-                    named_socket = not _socket_is_default(ch, value, tmux_env)
+                    sockets[ch] = value
                 break
         i += 1
+    flag = "S" if "S" in sockets else "L" if "L" in sockets else None
+    named_socket = flag is not None and not _socket_is_default(
+        flag, sockets[flag], tmux_env
+    )
     # The rest is one or more tmux commands separated by ";" words (typed as \;).
     expect_command = True
     for tok in args[i:]:
@@ -251,27 +259,38 @@ _FALLBACK_TMUX_RE = re.compile(
     r"\btmux\b(?P<mid>(?:\\;|[^;&|\n])*?)\bkill-ser(?:v(?:e(?:r)?)?)?\b"
 )
 _FALLBACK_PKILL_RE = re.compile(r"\b(?:pkill|killall)\b(?P<rest>[^;&|\n]*)")
+# ``default`` must end the socket name: ``default-x`` is another server.
 _FALLBACK_DEFAULT_SOCKET_RE = re.compile(
-    r"(?:^|\s)-[A-Za-z0-9]*L\s*default\b"
-    r"|(?:^|\s)-[A-Za-z0-9]*S\s*(?:\S*/default\b|\$\{?TMUX\b|default\b)"
+    r"(?:^|\s)-[A-Za-z0-9]*L\s*[\"']?default(?![\w.-])"
+    r"|(?:^|\s)-[A-Za-z0-9]*S\s*[\"']?"
+    r"(?:\S*/default(?![\w.-])|\$\{?TMUX\b|default(?![\w.-]))"
 )
 _HEREDOC_START_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+# Command substitutions, which bash runs inside an unquoted heredoc body.
+_SUBSTITUTION_RE = re.compile(r"\$\([^)]*\)|`[^`]*`")
 _DATA_CHARS_RE = re.compile(r"[\s;&|<>()`]")
 
 
 def _strip_heredoc_bodies(command: str) -> str:
-    """Drop heredoc bodies: their text is stdin data, never run as a command."""
+    """Drop heredoc bodies: their text is stdin data, not a command.
+
+    A quoted delimiter (``<<'EOF'``) makes the body literal, so it is dropped.
+    An unquoted one still runs ``$(...)`` and backticks in the body, so those
+    substitutions are kept (one per line) and the prose around them dropped.
+    """
     out: list[str] = []
-    pending: list[tuple[str, bool]] = []
+    pending: list[tuple[str, bool, bool]] = []
     for line in command.split("\n"):
         if pending:
-            delim, strip_tabs = pending[0]
+            delim, strip_tabs, quoted = pending[0]
             if (line.lstrip("\t") if strip_tabs else line) == delim:
                 pending.pop(0)
+            elif not quoted:
+                out.extend(_SUBSTITUTION_RE.findall(line))
             continue
         out.append(line)
         for m in _HEREDOC_START_RE.finditer(line):
-            pending.append((m.group(3), m.group(1) == "-"))
+            pending.append((m.group(3), m.group(1) == "-", bool(m.group(2))))
     return "\n".join(out)
 
 

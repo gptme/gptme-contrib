@@ -97,6 +97,14 @@ guard = _load_guard()
         "time -p tmux kill-server",
         "sudo --user erb tmux kill-server",
         "pkill -f /usr/bin/tmux",
+        # -S beats -L whatever the order (second review round on #2958).
+        "tmux -S /tmp/tmux-1000/default -L scratch kill-server",
+        "tmux -L scratch -S /tmp/tmux-1000/default kill-server",
+        "tmux -S /tmp/x/sock -S /tmp/tmux-1000/default kill-server",
+        # Unquoted heredoc bodies run their command substitutions.
+        "cat <<EOF\n$(tmux kill-server)\nEOF",
+        "cat <<EOF\nx `tmux kill-server` y\nEOF",
+        "cat <<-EOF\n\t$(tmux kill-server)\n\tEOF\necho done",
     ],
 )
 def test_denied(command: str) -> None:
@@ -135,6 +143,13 @@ def test_denied(command: str) -> None:
         "timeout 5 tmux ls",
         "nice tmux -S /tmp/scratch/sock kill-server",
         "tmux -L defaults kill-server",
+        "tmux -L default -S /tmp/x/sock kill-server",
+        "tmux -S /tmp/tmux-1000/default-x kill-server 2>/dev/null",
+        "tmux -L default-x kill-server 2>/dev/null",
+        # Quoted heredoc: substitutions are literal text.
+        "cat <<'EOF'\n$(tmux kill-server)\nEOF",
+        # Unquoted heredoc prose without a substitution is data.
+        "cat >> notes.md <<EOF\nnever run tmux kill-server\nEOF",
     ],
 )
 def test_allowed(command: str) -> None:
