@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
 import pytest
-from gptme_review import writer
+from gptme_review import core, writer
 from gptme_review.sweep import sweep_identity
 
 
@@ -67,6 +69,21 @@ def test_p2_demotion_on_retired_thread_does_not_hide_reopened_hold(
         non_blocking_findings=[demotion],
     )
     assert rows[0]["blocking"] is (fresh_finding or not resolved)
+
+
+@pytest.mark.parametrize("sequence", [list, tuple])
+@pytest.mark.parametrize("mapping", [dict, MappingProxyType])
+@pytest.mark.parametrize("non_blocking", [False, True])
+def test_p2_demotion_accepts_sequences_of_mappings(sequence, mapping, non_blocking):
+    finding = mapping({"fp": "finding", "severity": "P2", "non_blocking": non_blocking})
+    demotion = mapping({"fp": "finding", "severity": "P2", "non_blocking": True})
+    rows = writer.build_disposition_rows(
+        [], {}, sequence([finding]), non_blocking_findings=sequence([demotion])
+    )
+    assert rows[0]["blocking"] is (not non_blocking)
+    assert core.disposition_verdict(rows).startswith(
+        "Safe" if non_blocking else "Not safe"
+    )
 
 
 def test_p2_reply_and_resolution_clear_without_a_stamp(alice_io):

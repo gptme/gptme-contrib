@@ -2414,8 +2414,10 @@ def build_disposition_rows(
     # Hosts must pass demotions from that same marker, never an older review.
     non_blocking_fps = non_blocking_finding_fps(
         {
-            "findings": current_findings,
-            "non_blocking_findings": list(non_blocking_findings),
+            "findings": [
+                dict(f) for f in current_findings or () if isinstance(f, Mapping)
+            ],
+            "non_blocking_findings": [dict(f) for f in non_blocking_findings],
         },
         review_current=True,
     )
