@@ -493,7 +493,7 @@ def _strip_harmless_redirects(command: str) -> str:
 _HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 # Rest of the header line after the delimiter: only closers and whitespace, so
 # nothing pipes, redirects or chains the body into another command.
-_HEREDOC_HEADER_REST_RE = re.compile(r"[)\"\s]*")
+_HEREDOC_HEADER_REST_RE = re.compile(r'\s*(?:\)\s*"?\s*)?')
 # `git commit -F - <<'EOF'` / `gh ... --body-file - <<'EOF'`: the outer command
 # is the printer and takes the body as text. No substitution or redirection
 # may sit between the command and the heredoc.

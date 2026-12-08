@@ -671,6 +671,8 @@ HEREDOC_STILL_RISKY = [
     "cat <<'EOF' | sh\ngrep -r KEY .\nEOF",
     "bash <(cat <<'EOF'\nrg KEY .\nEOF\n)",
     "$(cat <<'EOF'\nrg KEY .\nEOF\n)",
+    "gh x -F - <<'EOF' \"\n\"; rg KEY .\nEOF",
+    "git commit -F - <<'EOF' \"\n\"; grep -r KEY .\nEOF",
 ]
 
 
