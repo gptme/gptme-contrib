@@ -891,13 +891,13 @@ def test_only_disposed_or_demoted_p2_allows_same_head_upgrade(
 @pytest.mark.parametrize("severity", ["P0", "P1", "P2"])
 def test_hand_resolved_finding_does_not_select_same_head_upgrade(
     severity: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only a stamped disposition settles a finding for the sweep (#2961).
+    """Unstamped, non-demoted findings stay outstanding (#2961).
 
-    A replied-and-resolved thread passes the self-merge gate's thread rule, but
-    it never writes ``marker.dispositions``. Thread state copied onto the marker
-    finding, a disposition entry with no reason, and a bare inline reply all
-    stay outstanding, so an unchanged head is not selected for an upgrade.
+    Pin the marker predicate and the real host's issue-comment boundary, not a
+    simulated review-thread lifecycle: the sweep never fetches inline replies
+    or resolution state. Even thread flags copied onto a marker do not settle it.
     """
     finding = {"fp": "x", "severity": severity, "isResolved": True, "replied": True}
     unsettled: list[dict[str, dict[str, str]]] = [{}, {"x": {}}, {"x": {"reason": ""}}]
@@ -905,37 +905,39 @@ def test_hand_resolved_finding_does_not_select_same_head_upgrade(
         marker = {"findings": [finding], "dispositions": dispositions}
         assert marker_findings_non_blocking(marker) is False
 
-    bare_reply = {
-        "id": 2,
-        "in_reply_to_id": 99,
-        "body": "Fixed in abc123, resolving.",
-        "created_at": "2026-08-07T21:10:00+00:00",
-        "user": {"login": "reviewer-bot"},
-        "author_association": "MEMBER",
-    }
+    calls: list[list[str]] = []
+
+    def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # Inline replies live at pulls/1/comments and resolution in GraphQL.
+        # Neither is an input to this marker-only policy. Any such fetch fails.
+        assert args == [
+            "gh",
+            "api",
+            "repos/o/r/issues/1/comments",
+            "--paginate",
+            "--slurp",
+        ]
+        calls.append(args)
+        comment = _marker_comment(
+            "abc123",
+            extra={
+                "engine": "llm",
+                "score": 4,
+                "findings": [finding],
+                "dispositions": {},
+            },
+        )
+        return subprocess.CompletedProcess(args, 0, json.dumps([[comment]]), "")
+
+    monkeypatch.setattr("gptme_review.sweep.subprocess.run", run)
     for upgrade_repos in (frozenset(), frozenset({"o/r"})):
         config = SweepConfig(
             identity=IDENTITY, authors=None, consensus_upgrade_repos=upgrade_repos
         )
-        host = FakeHost(
-            [_pr(1, "abc123def456")],
-            {
-                1: [
-                    _marker_comment(
-                        "abc123",
-                        extra={
-                            "engine": "llm",
-                            "score": 4,
-                            "findings": [finding],
-                            "dispositions": {},
-                        },
-                    ),
-                    bare_reply,
-                ]
-            },
-            review_only=True,
-        )
+        host = FakeHost([_pr(1, "abc123def456")], review_only=True)
+        monkeypatch.setattr(host, "pr_comments", GhCliHost().pr_comments)
         assert _numbers(select_candidates("o/r", config, host, NOW, dry_run=True)) == []
+    assert len(calls) == 2
 
     # The same finding, once stamped, is settled.
     marker = {"findings": [finding], "dispositions": {"x": {"reason": "fixed"}}}

@@ -154,10 +154,10 @@ to upgrade its review evidence. Disposed or explicitly demoted findings can
 still receive an evidence upgrade under the existing policy; a changed head
 or explicit review request remains independently eligible.
 
-"Disposed" here means stamped. The sweep reads only the marker's `dispositions`
-map, and only a stamped disposition reply writes an entry there. A finding
-thread that someone replied to and resolved by hand still passes the self-merge
-gate's thread rule, but the sweep does not count it as settled, so an unchanged
+"Disposed" here means stamped. For non-demoted findings, the sweep reads the
+marker's `dispositions` map, and only a stamped disposition reply writes an entry
+there. A non-demoted finding thread replied to and resolved by hand still passes
+the self-merge gate's thread rule, but the sweep does not count it as settled, so an unchanged
 head is not picked for a same-head evidence upgrade. To make it count, stamp it
 with `ai-review-dispose.py` (`--resolve-only` reuses the reviewer account's
 existing reply), or ask for a review explicitly (gptme/gptme-contrib#2961).

@@ -391,9 +391,10 @@ def pending_review_request(
 def marker_findings_non_blocking(marker: Mapping[str, object]) -> bool:
     """Whether every finding in the marker is settled, read from the marker alone.
 
-    Only a ``dispositions`` entry with a ``reason`` settles a finding here. That
-    entry is written only from a stamped disposition reply
-    (``<ns>-disposition {...}``). A thread that someone replied to and resolved
+    A finding is settled by a ``dispositions`` entry with a ``reason``, or by an
+    explicit ``non_blocking: true`` P2 demotion. P0/P1 never inherit the demotion
+    exemption. A disposition entry is written only from a stamped reply
+    (``<ns>-disposition {...}``). A non-demoted thread replied to and resolved
     by hand, with no stamp, does satisfy the self-merge gate's live thread rule.
     This predicate still counts it as outstanding, so an unchanged head is not
     picked for a same-head evidence upgrade (gptme/gptme-contrib#2961). That is
