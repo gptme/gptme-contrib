@@ -596,6 +596,52 @@ limiting, file locks, the `ConversationTracker`, OAuth/token helpers, retry and
 structured logging) live in
 [`gptmail.communication_utils`](src/gptmail/communication_utils/README.md).
 
+### Experimental platform mail (Python only)
+
+`PlatformMailTransport` is an **opt-in client for a proposed API**, unavailable
+until the cloud mail routes, mail-purpose authorization, mailbox persistence,
+worker and projected token-file lifecycle land. No deployed authentication,
+renewal, receipt or delivery guarantee is implied. Existing pod LLM keys and
+their envFrom/restart renewal are not mail credentials. Installation does not
+enable this transport, and there is no CLI or automatic transport selection.
+
+```python
+from gptmail.transport import PlatformMailTransport
+
+# Operator-provisioned origin and mail-purpose token file; examples only.
+with PlatformMailTransport("https://platform.example", "/run/secrets/mail-token") as mail:
+    inbox = mail.list_inbox()
+    if inbox:
+        text = mail.read(inbox[0][0])
+    info = mail.mailbox()
+```
+
+The origin must be HTTPS with no path, query, fragment or credentials. TLS
+verification stays enabled; redirects and environment proxies/netrc are disabled.
+The bounded token file is re-opened on every request/retry (including one retry
+on 401), allowing a future operator-managed atomic file rotation without
+reconstructing the client. The client does not mint, renew or extend tokens.
+
+`send(to, subject, content, reply_to=None, references=None)` accepts one recipient
+and UTF-8 plain text/Markdown, with no caller From/mailbox or attachments. A
+returned ID means **durably queued, not delivered**; `status(id)` reads state and
+`conversation_id_for(id)` reads the mailbox-authorized conversation. Reads render
+only normalized plain-text fields; HTML fields are ignored. Content remains
+untrusted input to any consuming agent.
+
+Each send invocation generates a unique idempotency key and preserves its exact
+payload/key through at most four HTTP attempts. To reconcile ambiguous failures
+across invocations, persist an explicit `idempotency_key="..."` together with the
+exact payload; reusing a key with changed content is a server-side conflict.
+Never blindly send again with a fresh key after an uncertain result. Retries are
+limited to connection/timeouts, 429/502/503/504 and one 401 refresh, with bounded
+jitter/Retry-After delays. Stable `PlatformMailError.code`/`.status` diagnostics
+exclude response bodies and credentials. Sends are capped at 1 MiB encoded JSON;
+responses at 2 MiB, inboxes at 100 pages/10,000 items. Truncation, cursor loops,
+malformed data and HTTP errors raise rather than silently returning partial or
+empty success. Recipient authorization and secret/delivery policy remain server
+responsibilities, not guarantees of this experimental client.
+
 ## Development
 
 ```bash
