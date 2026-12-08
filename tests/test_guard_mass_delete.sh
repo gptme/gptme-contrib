@@ -150,7 +150,7 @@ PHANTOM_DELETE_THRESHOLD=5 ALLOW_MASS_DELETE=1 assert_fail "ALLOW_MASS_DELETE do
 PHANTOM_DELETE_THRESHOLD=5 ALLOW_UNTRACK=1 assert_pass "ALLOW_UNTRACK=1 allows an intentional untrack" guard_mass_delete_staged
 assert_pass "10 phantom deletions under default threshold=100" guard_mass_delete_staged
 
-# Test 11: Phantoms do not count toward the real-deletion threshold
+# Test 11: Only explicitly approved untracks leave the deletion count
 setup_repo
 for i in $(seq 1 40); do
     git rm -q --cached "file$i.txt"
@@ -158,8 +158,34 @@ done
 for i in $(seq 41 60); do
     git rm -q "file$i.txt"
 done
-echo "Test 11: 40 phantom + 20 real deletions pass threshold=50"
-assert_pass "only real deletions count toward MASS_DELETE_THRESHOLD" guard_mass_delete_staged
+echo "Test 11: 40 phantom + 20 real deletions require explicit untrack approval"
+assert_fail "unapproved phantoms still count toward MASS_DELETE_THRESHOLD" guard_mass_delete_staged
+ALLOW_UNTRACK=1 assert_pass "approved untracks leave only 20 real deletions" guard_mass_delete_staged
+MASS_DELETE_THRESHOLD=10 ALLOW_UNTRACK=1 assert_fail "untrack approval does not bypass real deletions" guard_mass_delete_staged
+
+# Test 11b: The default phantom threshold must not open a 51-100 deletion gap
+setup_repo
+for i in $(seq 1 99); do
+    git rm -q --cached "file$i.txt"
+done
+echo "Test 11b: 99 phantom deletions blocked by the default mass-deletion limit"
+assert_fail "99 phantoms cannot silently remove tracked files" guard_mass_delete_staged
+ALLOW_UNTRACK=1 assert_pass "99 intentional untracks require approval" guard_mass_delete_staged
+
+# Test 11c: A commit cannot prove an untrack from current local disk state
+setup_repo
+for i in $(seq 101 120); do
+    echo "content $i" > "file$i.txt"
+done
+git add . && git commit -q -m "add 20 more files"
+git rm -q --cached -- '*.txt'
+echo "Test 11c: Large intentional untracks need separate commit and push approvals"
+assert_fail "120 untracks require phantom approval" guard_mass_delete_staged
+ALLOW_UNTRACK=1 assert_pass "120 approved untracks pass staged guard" guard_mass_delete_staged
+git commit -q -m "untrack 120 files"
+COMMIT=$(git rev-parse HEAD)
+ALLOW_UNTRACK=1 assert_fail "pre-push cannot infer intent from local files" guard_mass_delete_commit "$COMMIT"
+ALLOW_MASS_DELETE=1 assert_pass "explicit push approval permits intentional untrack commit" guard_mass_delete_commit "$COMMIT"
 
 # Test 12: Non-ASCII phantom paths are still recognised (core.quotePath)
 setup_repo
@@ -173,6 +199,19 @@ done
 echo "Test 12: Non-ASCII phantom deletions are classified as phantoms"
 PHANTOM_DELETE_THRESHOLD=5 ALLOW_MASS_DELETE=1 assert_fail "quoted paths do not escape the phantom check" guard_mass_delete_staged
 MASS_DELETE_THRESHOLD=5 ALLOW_UNTRACK=1 assert_pass "non-ASCII untrack is not counted as real deletion" guard_mass_delete_staged
+
+# Test 13: quotePath=false still quotes special characters; use literal paths
+setup_repo
+for name in 'quote"name' 'back\slash' $'tab\tname' $'line\nname'; do
+    printf 'special path\n' > "$name"
+done
+git add . && git commit -q -m "special names"
+for name in 'quote"name' 'back\slash' $'tab\tname' $'line\nname'; do
+    git rm -q --cached -- "$name"
+done
+echo "Test 13: Special-character phantom paths stay literal"
+PHANTOM_DELETE_THRESHOLD=2 ALLOW_MASS_DELETE=1 assert_fail "special paths do not bypass phantom refusal" guard_mass_delete_staged
+MASS_DELETE_THRESHOLD=2 ALLOW_UNTRACK=1 assert_pass "special-character untracks are recognised" guard_mass_delete_staged
 
 echo ""
 echo "=== Results ==="
