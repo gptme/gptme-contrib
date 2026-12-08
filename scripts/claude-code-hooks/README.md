@@ -533,3 +533,89 @@ Register it like the gh guard (`shell_tokens.py` must sit beside it):
 
 `check(payload)` returns the deny JSON or `None`; `evaluate(command, cwd)`
 returns the reason or `None`.
+
+## `verify-pipe-before-commit-guard.py` — Deny pipelines that mask a failure before publishing
+
+A PreToolUse hook for the Bash tool. A pipeline exits with its last stage's
+status and the Bash tool runs without `pipefail`, so in
+`pytest -q | tail -1 && git commit -m x` the commit lands even when pytest is
+red. A piped work claim (`coordination work-claim ... | cat && edit`) can hide
+a DENIED claim the same way.
+
+The guard does not maintain a table of verification spellings (`python3 -u -m
+pytest`, `npx`, `uvx`, package runners, wrappers). It uses a small fail-closed
+grammar over `shell_tokens.split_pipelines(..., redirects=True)`:
+
+- **Benign producers.** A non-final stage is benign only when its executable is
+  a bare allowlisted name: `echo`, `printf`, `cat`, `head`, `tail`, `wc`,
+  `sort`, `uniq`, `cut`, `tr`, `grep`/`egrep`/`fgrep`, `rg`, `jq`, `ls`,
+  `column`, `nl`, `tee`, `true`, `yes`, or `git` directly followed by `status`,
+  `diff`, `log`, `show`, `rev-parse`, `branch`, `ls-files`, `describe`,
+  `shortlog` or `blame`. Anything else, including a path, an assignment
+  prefix, a wrapper or `git -C dir status`, counts as a possible check.
+- **Publications.** A stage containing `git-safe-commit`/`git-safe-push-master`,
+  a `git` (or dynamic `$VAR`) word plus `commit`/`push`, or `gh` plus
+  `pr create`/`pr merge`. Words match anywhere in the stage, so `env git push`
+  and `timeout 60 git push` need no wrapper table.
+- **Pipefail.** Only a single-stage foreground `set` that literally enables it
+  (`set -o pipefail`, `set -euo pipefail`, `set -e -o pipefail`) counts, and
+  only for commands that can run only after it: everything after it when it
+  starts an `&&`/`||` list (`set -o pipefail; ...`, `set -o pipefail && ...`),
+  or the rest of a pure `&&` chain (`cd pkg && set -o pipefail && ...`). A
+  conditional set followed by `;` or `||`, a set inside a pipeline, `set +o
+  pipefail`, an unparsed cluster (`set -oe pipefail`), `shopt` and
+  `source`/`.` all remove the proof. `PIPESTATUS` checks are not modelled; use
+  pipefail or a separate call.
+
+Denied (unless pipefail is proven):
+
+- a pipeline with a non-benign non-final stage, followed anywhere later in the
+  command by a publication (`&&`, `||`, `;` and newline alike);
+- a pipeline with a work claim (`work-claim`, `claim-github-issue.py`,
+  `claim-cascade-task.py`, `seed-idea-backlog.py --claim`) in a non-final
+  stage, followed by any command.
+
+Always denied: a publication in the same pipeline as a non-benign stage
+(`pytest | git commit -F -`, `git push | pytest`). Pipefail cannot order
+concurrent stages. `printf msg | git commit -F -` stays allowed.
+
+Refused as unsupported when the text could publish or claim (quote-stripped
+markers such as `commit`, `push`, `gh ... pr`, `work-claim`):
+
+- tokenizer refusals when the command contains a pipe: background `&`
+  (`set -o pipefail & pytest | tail && git commit` does not set parent state),
+  grouping and subshells, `$(...)`/backticks/`${...}`, heredocs and
+  here-strings, `|&`, process substitution, `>|`, backslash-newline;
+- shell keywords as a command head (`if`, `for`, `while`, `{`, `!`, `[[`, ...),
+  so `if true; then git push; fi | pytest` is refused, not flattened;
+- a nested shell or `eval` whose argument contains a pipe
+  (`bash -c 'pytest | tail' && git push`).
+
+Plain redirections are understood and ignored: `2>&1`, `> log`, `>> log`,
+`< in`, `&> log`, `>&2`. So `pytest > log 2>&1 && git commit` and
+`coordination work-claim o a 2>&1; git status | head; echo done` are allowed.
+
+Known limits (mistake guard, not a sandbox): scripts, make targets and aliases
+that publish internally are not inspected; unsupported syntax that mentions a
+publication in prose and contains a pipe anywhere (for example a heredoc commit
+message with a `|`) is refused (false positive). Reasons are generic and never
+echo the command; malformed hook JSON or a non-Bash payload is a no-op.
+
+Register it like the gh guard (`shell_tokens.py` must sit beside it):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "command": "python3 /path/to/gptme-contrib/scripts/claude-code-hooks/verify-pipe-before-commit-guard.py"
+      }]
+    }]
+  }
+}
+```
+
+`check(payload)` returns the deny JSON or `None`; `evaluate(command)` returns
+the reason or `None`.

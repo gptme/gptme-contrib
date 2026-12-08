@@ -21,6 +21,15 @@ unbalanced quotes, grouping and subshells, background ``&``, and redirections
 or heredocs. This is not a full shell parser and does not interpret nested
 programs (``bash -c``, ``eval``); callers decide what an unsupported result
 means.
+
+:func:`split_pipelines` exposes the same scan with its list structure: each
+:class:`Pipeline` holds its ``|`` stages and the operator that follows it
+(``&&``, ``||``, ``;``, newline, or ``""`` at the end). With
+``redirects=True`` it also accepts plain file-descriptor redirections
+(``>``, ``>>``, ``<``, ``N>``, ``N>&M``, ``&>``, ``&>>``) at the start of a
+word, consumes their target, and omits them from the stage words. Heredocs,
+here-strings, ``>|``, ``|&`` and process substitution stay unsupported, and a
+missing operand (``a |``, ``&& b``) is refused rather than dropped.
 """
 
 from __future__ import annotations
@@ -79,24 +88,54 @@ class Word:
         return self.expands or self.globs or tilde
 
 
+Operator = Literal["|", "&&", "||", ";", "\n", ""]
+_BINARY_OPS = frozenset({"|", "&&", "||"})
+
+
+@dataclass(frozen=True)
+class Pipeline:
+    """Simple commands joined by ``|`` and the list operator that follows them."""
+
+    stages: tuple[tuple[Word, ...], ...]
+    separator: Operator
+
+
 def split_commands(command: str) -> list[tuple[Word, ...]]:
     """Split *command* into simple commands of words.
 
     Raises :class:`Unsupported` for syntax outside the model. Empty commands
     (for example from ``;;`` or a trailing separator) are dropped.
     """
-    return _Scanner(command).run()
+    return [words for words, _ in _Scanner(command).run()]
+
+
+def split_pipelines(command: str, *, redirects: bool = False) -> list[Pipeline]:
+    """Split *command* into pipelines, keeping the list operators between them.
+
+    ``redirects=True`` accepts plain file-descriptor redirections (see the
+    module docstring); they are consumed and not reported as words.
+    """
+    pipelines: list[Pipeline] = []
+    stages: list[tuple[Word, ...]] = []
+    for words, op in _Scanner(command, redirects=redirects).run():
+        stages.append(words)
+        if op != "|":
+            pipelines.append(Pipeline(tuple(stages), op))
+            stages = []
+    return pipelines
 
 
 class _Scanner:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, redirects: bool = False) -> None:
         self.text = text
         self.pos = 0
-        self.commands: list[tuple[Word, ...]] = []
+        self.redirects = redirects
+        self.commands: list[tuple[tuple[Word, ...], Operator]] = []
         self.words: list[Word] = []
         self.frags: list[Fragment] | None = None  # word in progress, if any
+        self.redirect_target = False  # next word is a redirection target
 
-    def run(self) -> list[tuple[Word, ...]]:
+    def run(self) -> list[tuple[tuple[Word, ...], Operator]]:
         text = self.text
         while self.pos < len(text):
             char = text[self.pos]
@@ -105,19 +144,27 @@ class _Scanner:
                 self._end_word()
                 self.pos += 1
             elif char == "\n" or char == ";":
-                self._end_command()
+                self._end_command("\n" if char == "\n" else ";")
                 self.pos += 1
             elif char == "|":
-                self._end_command()
+                if nxt == "&":
+                    raise Unsupported("|& pipelines are not supported")
+                self._end_command("||" if nxt == "|" else "|")
                 self.pos += 2 if nxt == "|" else 1
             elif char == "&":
+                if self.redirects and nxt == ">" and self.frags is None:
+                    self._redirect(self.pos + 1, fd_prefix=True)
+                    continue
                 if nxt != "&":
                     raise Unsupported("background jobs are not supported")
-                self._end_command()
+                self._end_command("&&")
                 self.pos += 2
             elif char == "#" and self.frags is None:
                 end = text.find("\n", self.pos)
                 self.pos = len(text) if end == -1 else end
+            elif char in "<>" and self.redirects and self._fd_prefix_ok():
+                self.frags = None  # drop a leading fd number such as ``2``
+                self._redirect(self.pos, fd_prefix=False)
             elif char in "()<>":
                 raise Unsupported(
                     "grouping, subshells and redirections are not supported"
@@ -135,8 +182,36 @@ class _Scanner:
             else:
                 self._add("unquoted", char)
                 self.pos += 1
-        self._end_command()
+        self._end_command("")
         return self.commands
+
+    def _fd_prefix_ok(self) -> bool:
+        # A redirection must start a word, optionally after a literal fd number
+        # (``2>``). ``foo>bar`` and ``{fd}>x`` are refused, not reinterpreted.
+        if self.frags is None:
+            return True
+        return all(f.kind == "unquoted" and f.text.isdigit() for f in self.frags)
+
+    def _redirect(self, start: int, *, fd_prefix: bool) -> None:
+        """Consume a redirection operator starting at *start* (``<`` or ``>``)."""
+        if self.redirect_target:
+            raise Unsupported("redirection without a target")
+        text = self.text
+        op = text[start]
+        j = start + 1
+        nxt = text[j] if j < len(text) else ""
+        if op == "<" and nxt == "<":
+            raise Unsupported("heredocs and here-strings are not supported")
+        if nxt == "(" or (op == ">" and nxt == "|") or (op == "<" and nxt == ">"):
+            raise Unsupported("process substitution and >| are not supported")
+        if op == ">" and nxt == ">":
+            j += 1
+        elif nxt == "&" and not fd_prefix:
+            j += 1  # ``N>&M`` / ``N<&M`` duplication; target is the next word
+        if j < len(text) and text[j] in "<>&(|":
+            raise Unsupported("unsupported redirection form")
+        self.redirect_target = True
+        self.pos = j
 
     def _add(self, kind: FragmentKind, text: str, expands: bool = False) -> None:
         if self.frags is None:
@@ -149,14 +224,26 @@ class _Scanner:
 
     def _end_word(self) -> None:
         if self.frags is not None:
-            self.words.append(Word(tuple(self.frags)))
+            if self.redirect_target:
+                self.redirect_target = False  # target consumed, not a word
+            else:
+                self.words.append(Word(tuple(self.frags)))
             self.frags = None
 
-    def _end_command(self) -> None:
+    def _end_command(self, op: Operator) -> None:
         self._end_word()
+        if self.redirect_target:
+            raise Unsupported("redirection without a target")
+        pending = self.commands[-1][1] if self.commands else None
         if self.words:
-            self.commands.append(tuple(self.words))
+            self.commands.append((tuple(self.words), op))
             self.words = []
+        elif pending in _BINARY_OPS:
+            # ``a |`` + newline continues the list; anything else lacks an operand.
+            if op != "\n":
+                raise Unsupported("operator without a command")
+        elif op in _BINARY_OPS:
+            raise Unsupported("operator without a command")
 
     def _single_quoted(self) -> None:
         close = self.text.find("'", self.pos + 1)
