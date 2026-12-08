@@ -1127,6 +1127,7 @@ def waterfall(
         else _y_axis_range(vmin, vmax, ticks, T, B, L, W - R, unit)
     ]
     base = 0.0
+    complete = True
 
     def y(v: float) -> float:
         return B - (B - T) * ((v - vmin) / axis_span)
@@ -1136,6 +1137,7 @@ def waterfall(
         cx = L + slot * (i + 0.5)
         xs.append(cx)
         if v is None:
+            complete = False
             out.append(
                 f'<rect x="{cx - bw / 2:.1f}" y="{T}" width="{bw:.1f}" height="{max(y(base) - T, 1.0):.1f}" rx="4" '
                 f'fill="none" stroke="var(--viz-ink2)" stroke-dasharray="4 3" data-tip="{_tip(name, "unknown")}" tabindex="0"/>'
@@ -1147,9 +1149,10 @@ def waterfall(
         y_top, y_bot = y(max(base, base + v)), y(min(base, base + v))
         sign = "+" if i and v > 0 else ""
         label_y = y_top - 4 if v >= 0 else y_bot + 12
+        running_label = "running" if complete else "known subtotal"
         out.append(
             f'<path d="{_bar_path(cx - bw / 2, y_top, bw, max(y_bot - y_top, 1), up=v >= 0)}" fill="var(--s1)" '
-            f'data-tip="{_tip(name, sign + fmt_num(v, unit), f"running {fmt_num(base + v, unit)}")}" tabindex="0"/>'
+            f'data-tip="{_tip(name, sign + fmt_num(v, unit), f"{running_label} {fmt_num(base + v, unit)}")}" tabindex="0"/>'
             f'<text class="viz-val" x="{cx:.1f}" y="{label_y:.1f}" text-anchor="middle">{escape(sign + fmt_num(v, unit))}</text>'
         )
         if i + 1 < len(steps):

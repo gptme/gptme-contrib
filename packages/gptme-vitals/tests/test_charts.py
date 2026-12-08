@@ -120,6 +120,9 @@ def test_waterfall_table_marks_running_subtotals_after_unknown_step() -> None:
     assert "<tr><td>a</td><td>$100</td><td>$100</td></tr>" in html
     assert "<tr><td>b</td><td>—</td><td>Known: $100</td></tr>" in html
     assert "<tr><td>c</td><td>-$30</td><td>Known: $70</td></tr>" in html
+    assert "running $100" in html
+    assert "known subtotal $70" in html
+    assert "running $70" not in html
 
 
 def test_waterfall_all_unknown_steps_do_not_claim_a_zero_total() -> None:
