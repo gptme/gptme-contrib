@@ -8,6 +8,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "dotfiles" / ".config" / "git" / "hooks" / "pre-push"
 ZERO = "0" * 40
@@ -53,7 +55,13 @@ def _checker(tmp_path: Path) -> Path:
 
 
 def _push(
-    tmp_path: Path, repo: Path, sha: str, *, configure: bool = True, **extra: str
+    tmp_path: Path,
+    repo: Path,
+    sha: str,
+    *,
+    configure: bool = True,
+    url: str = URL,
+    **extra: str,
 ) -> subprocess.CompletedProcess[str]:
     gitconfig = tmp_path / "gitconfig"
     gitconfig.write_text("")
@@ -81,7 +89,7 @@ def _push(
             check=True,
         )
     return subprocess.run(
-        [str(HOOK), "origin", URL],
+        [str(HOOK), "origin", url],
         cwd=repo,
         env=env,
         input=f"refs/heads/feature {sha} refs/heads/feature {ZERO}\n",
@@ -240,3 +248,39 @@ def test_non_github_url_is_not_checked(tmp_path: Path):
     )
     assert result.returncode == 0, result.stderr
     assert not (tmp_path / "check.log").exists()
+
+
+@pytest.mark.parametrize(
+    ("url", "slug"),
+    [
+        ("git@github.com:Some/Repo.git", "Some/Repo"),
+        ("https://github.com/Some/Repo.git", "Some/Repo"),
+        ("https://GitHub.com/Some/Repo", "Some/Repo"),
+        ("ssh://git@ssh.github.com:443/Some/Repo.git", "Some/Repo"),
+        ("ssh://git@github.com:22/Some/Repo.git", "Some/Repo"),
+        ("git@GITHUB.COM:Some/Repo.git", "Some/Repo"),
+        ("https://user:tok@github.com/Some/Repo/", "Some/Repo"),
+    ],
+)
+def test_remote_url_forms_resolve_to_owner_repo(tmp_path: Path, url: str, slug: str):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD in message")
+    result = _push(tmp_path, repo, sha, url=url)
+    assert result.returncode == 1, result.stderr
+    assert (tmp_path / "check.log").read_text().strip() == f"--repo {slug}"
+
+
+def test_non_github_remote_skips_checker(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD in message")
+    result = _push(tmp_path, repo, sha, url="git@gitlab.com:Some/Repo.git")
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "check.log").exists()
+
+
+def test_color_and_external_diff_config_do_not_hide_added_lines(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _git(repo, "config", "color.ui", "always")
+    _git(repo, "config", "diff.external", "/bin/true")
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    assert _push(tmp_path, repo, sha).returncode == 1

@@ -814,10 +814,17 @@ fi
 # Bypass for a false positive: SKIP_PUBLIC_TEXT_CHECK=1.
 _text_checker="$(git config --global --get pre-push.publicTextChecker 2>/dev/null || true)"
 _text_repo=""
-case "${2:-}" in
-    *github.com*)
+# Host names are case-insensitive, and URL remotes may carry a user and a port
+# (`ssh://git@ssh.github.com:443/Owner/Repo.git`): strip the whole authority
+# for URLs, everything up to the first `:` for scp-style remotes.
+case "$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')" in
+    *://github.com[:/]* | *://*[@.]github.com[:/]*)
         _text_repo="$(printf '%s' "${2:-}" |
-            sed -E 's#^.*github\.com[:/]+##; s#/+$##; s#\.git$##')"
+            sed -E 's#^[^:]+://[^/]*/+##; s#/+$##; s#\.git$##')"
+        ;;
+    github.com:* | *[@.]github.com:*)
+        _text_repo="$(printf '%s' "${2:-}" |
+            sed -E 's#^[^:]*:/*##; s#/+$##; s#\.git$##')"
         ;;
 esac
 if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
@@ -846,9 +853,12 @@ if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
         _push_text="$(
             git log --max-count=500 --format=%B "${_t_range[@]}" 2>/dev/null || true
             {
-                git log --max-count=500 --format= -p --diff-merges=remerge \
-                    "${_t_range[@]}" 2>/dev/null ||
-                    git log --max-count=500 --format= -p "${_t_range[@]}" 2>/dev/null
+                # Plain patch text: color, external diff drivers and
+                # textconv would otherwise hide added lines from `^+`.
+                git log --max-count=500 --format= -p --no-color --no-ext-diff \
+                    --no-textconv --diff-merges=remerge "${_t_range[@]}" 2>/dev/null ||
+                    git log --max-count=500 --format= -p --no-color --no-ext-diff \
+                        --no-textconv "${_t_range[@]}" 2>/dev/null
             } | grep '^+' || true
         )"
         [ -n "$_push_text" ] || continue
