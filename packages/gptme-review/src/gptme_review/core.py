@@ -5083,7 +5083,7 @@ _CROSS_REPO_PLACEMENT_INSTRUCTION = (
 )
 
 #: T2c-ii: REST contract consistency across the ActivityWatch component system.
-#: Inform-only to start; arguable gate later once yield is measured.
+#: Reported as P1: a contract break blocks merge until disposed.
 _CROSS_REPO_CONTRACT_INSTRUCTION = (
     "Focus ONLY on REST API and data-contract consistency across the ActivityWatch "
     "component system. "
