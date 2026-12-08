@@ -36,6 +36,11 @@ _VERIFY_WORDS = {
 }
 _MAKE_TARGET_RE = re.compile(r"^(?:test\S*|typecheck|lint\S*|check|master-health|ci)$")
 _PKG_SUBCMDS = {"test", "lint", "typecheck", "check"}
+_PKG_VALUE_OPTS = {
+    "npm": frozenset({"--prefix", "-w", "--workspace", "--userconfig", "--cache"}),
+    "pnpm": frozenset({"-C", "--dir", "--filter", "--filter-prod"}),
+    "yarn": frozenset({"--cwd", "--cache-folder", "--modules-folder"}),
+}
 _CARGO_SUBCMDS = {"test", "clippy", "check", "build"}
 
 # Commands that must not run after an unchecked verification.
@@ -167,9 +172,24 @@ def _could_be_relevant(command: str) -> bool:
             if following is not None and following.end() < len(normalized):
                 return True
     verify = _VERIFY_MARKER.search(normalized)
-    pipe = _PIPE_MARKER.search(normalized, verify.end()) if verify is not None else None
+    marker = verify if verify is not None else claim
+    pipe = _PIPE_MARKER.search(normalized, marker.end()) if marker is not None else None
     if pipe is None:
         return False
+    # Include the rest of the pipeline, not only later list commands: a
+    # publication stage runs concurrently even when pipefail is enabled.
+    suffix = normalized[pipe.end() :].lstrip("&")
+    try:
+        # Even after conservative quote normalization, command classification
+        # distinguishes `grep git push` from a publication command.
+        if any(
+            _is_gated(*_command_kind(stage))
+            for pipeline in _pipelines(suffix)
+            for stage in pipeline.stages
+        ):
+            return True
+    except Unsupported:
+        pass
     following = _LIST_MARKER.search(normalized, pipe.end())
     if following is None:
         return False
@@ -255,12 +275,13 @@ def _is_verification(base: str, args: list[str]) -> bool:
         return True
     if base == "make":
         return any("=" not in arg and _MAKE_TARGET_RE.fullmatch(arg) for arg in args)
-    sub = _subcommand(args)
-    if base in {"npm", "pnpm", "yarn"}:
+    if base in _PKG_VALUE_OPTS:
+        positional = _positionals(args, _PKG_VALUE_OPTS[base])
+        sub = next(positional, None)
         if sub == "run":
-            rest = args[args.index("run") + 1 :]
-            sub = rest[0] if rest else None
+            sub = next(positional, None)
         return sub in _PKG_SUBCMDS
+    sub = _subcommand(args)
     if base == "cargo":
         return sub in _CARGO_SUBCMDS
     return base == "go" and sub in {"test", "vet"}

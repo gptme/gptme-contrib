@@ -144,6 +144,35 @@ def test_git_repository_options_preserve_gated_subcommand(options: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "runner",
+    [
+        "npm --prefix frontend",
+        "npm --prefix run",
+        "npm -w frontend",
+        "pnpm -C frontend",
+        "yarn --cwd frontend",
+    ],
+)
+@pytest.mark.parametrize("subcommand", ["test", "run test"])
+def test_package_runner_option_values(runner: str, subcommand: str) -> None:
+    command = f"{runner} {subcommand} | cat && git push"
+    assert guard.evaluate(command) == guard.MASKED_REASON
+    assert guard.evaluate("set -o pipefail; " + command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest 2>&1 | git push",
+        "set -o pipefail; pytest |& git commit",
+        "coordination work-claim owner artifact:demo 2>&1 | git push",
+    ],
+)
+def test_refuses_unsupported_same_pipeline_publication(command: str) -> None:
+    assert guard.evaluate(command) == guard.UNSUPPORTED_REASON
+
+
+@pytest.mark.parametrize(
     "wrapper",
     [
         "time -p",
