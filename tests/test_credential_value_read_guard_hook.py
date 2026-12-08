@@ -953,6 +953,28 @@ def test_symlink_alias_unread_or_value_free_is_allowed(
     assert not _denied(command, aliased)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "$(cat work/settings)"',
+        "(head work/again)",
+        "cat work/settings > out.txt",
+    ],
+)
+def test_unparseable_existing_alias_read_is_denied(aliased: Path, command: str) -> None:
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    printed = (aliased / "out.txt").read_text() if ">" in command else proc.stdout
+    assert "KEY=v" in printed
+    assert _denied(command, aliased)
+
+
 def test_same_command_symlink_creation_is_outside_snapshot_boundary(
     aliased: Path,
 ) -> None:
@@ -1002,6 +1024,8 @@ UNPARSEABLE_REACH = [
     "(grep -nd recurse KEY .)",
     "(grep KEY . -d recurse)",
     "cat $(ls -A)",
+    "cat $(\nls -A\n)",
+    "head $(\nfind . -type f\n)",
     "cat `ls -A`",
     "grep K $(find . -type f)",
     "head $(git ls-files)",
@@ -1015,6 +1039,21 @@ UNPARSEABLE_REACH = [
     # A continuation must not erase the heredoc terminator Bash honors.
     "git commit -F - <<'EOF'\ntext \\\nEOF\nrg KEY .\nEOF\n",
 ]
+
+
+def test_multiline_listing_substitution_reaches_synthetic_credentials(
+    aliased: Path,
+) -> None:
+    command = "cat $(\nls -A\n)"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
 
 
 @pytest.mark.parametrize("command", UNPARSEABLE_REACH)

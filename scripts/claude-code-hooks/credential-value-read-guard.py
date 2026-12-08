@@ -546,7 +546,7 @@ _WORD_END = r"(?=[\s;&|)`}]|$)"
 _RISKY_READER_RE = re.compile(
     r"(?:^|[\s;&|(`{])(?:[^\s;&|()`{}]*/)?"
     rf"(?P<name>{_READER_ALT}){_WORD_END}"
-    r"(?=(?P<rest>[^;&|\n]*))"
+    r"(?=(?P<rest>[^;&|]*))"
 )
 _RECURSIVE_FLAG_RE = re.compile(
     r"(?:^|\s)(?:-[A-Za-z]*[rR][A-Za-z]*|--(?:dereference-)?recursive"
@@ -634,7 +634,7 @@ def _drop_printed_heredocs(command: str) -> str:
     return "".join(out)
 
 
-def _unparseable_reader_risk(command: str) -> bool:
+def _unparseable_reader_risk(command: str, cwd: str | None = None) -> bool:
     """Heuristic for unparseable text: a reader that can reach .env unnamed.
 
     Used only after the tokenizer gave up. Blocks a reader that recurses
@@ -646,12 +646,12 @@ def _unparseable_reader_risk(command: str) -> bool:
     # Heredocs are dropped before joining lines: joining first could erase a
     # terminator Bash honors and hide the commands after it.
     return any(
-        _text_reader_risk(text.translate(_QUOTE_CHARS))
+        _text_reader_risk(text.translate(_QUOTE_CHARS), cwd)
         for text in _with_continuations_joined(_drop_printed_heredocs(command))
     )
 
 
-def _text_reader_risk(text: str) -> bool:
+def _text_reader_risk(text: str, cwd: str | None = None) -> bool:
     if _INDIRECT_READER_RE.search(text):
         return True
     for match in _RISKY_READER_RE.finditer(text):
@@ -662,11 +662,31 @@ def _text_reader_risk(text: str) -> bool:
             return True
         if re.search(r"[*?\[]", rest) or _LISTED_OPERAND_RE.search(rest):
             return True
+        # Unsupported syntax cannot use the tokenized operand checker, but
+        # literal aliases must not disappear merely inside $(cat settings).
+        # This is only an additional refusal screen, not a nested shell parser.
+        for path in re.split(r"[\s()`<>{}]+", rest):
+            if not path or (
+                cwd is None and not os.path.isabs(os.path.expanduser(path))
+            ):
+                continue
+            try:
+                if _links_to_cred(_resolve(path, cwd)):
+                    return True
+            except OSError:
+                return True
     return False
 
 
 def evaluate(command: str, cwd: str | None = None) -> str | None:
     """Return a generic deny reason for *command*, or None to allow it."""
+    here: str | None = cwd
+    if not here:
+        try:
+            here = os.getcwd()
+        except OSError:
+            # Deleted cwd: relative walks cannot establish safe reach.
+            here = None
     stripped = _strip_harmless_redirects(command)
     try:
         commands = split_commands(stripped)
@@ -674,17 +694,11 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
         # Unsupported syntax, or a tokenizer fault. Fail closed where a
         # credential file could be involved, or where a reader could reach one
         # without being named; other commands are out of scope.
-        if _raw_mentions(command) or _unparseable_reader_risk(stripped):
+        if re.search(r"\b(?:cd|pushd|popd)\b", command):
+            here = None
+        if _raw_mentions(command) or _unparseable_reader_risk(stripped, here):
             return UNSUPPORTED_REASON
         return None
-    here: str | None = cwd
-    if not here:
-        try:
-            here = os.getcwd()
-        except OSError:
-            # Deleted cwd. Treat it as unknown, so reads that depend on it are
-            # refused instead of the hook crashing and allowing the command.
-            here = None
     reader_env = set()
     if "POSIXLY_CORRECT" in os.environ:
         reader_env.add("POSIXLY_CORRECT")
