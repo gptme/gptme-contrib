@@ -149,6 +149,89 @@ def test_unresolvable_or_oversized_walk_fails_closed(
     assert _denied("grep -rn foo clean", tree)
 
 
+@pytest.mark.parametrize("option", ["--directories recurse", "--directories=recurse"])
+def test_long_directories_option_reaches_multiline_value(
+    tree: Path, option: str
+) -> None:
+    assert _denied(f"grep {option} SECOND_SECRET .", tree)
+
+
+@pytest.mark.parametrize(
+    "prefix", ["cd -P sub", "cd -L sub", "cd -- sub", "pushd -- sub"]
+)
+def test_directory_change_options(tree: Path, prefix: str) -> None:
+    assert _denied(f"{prefix} && grep -r key .", tree)
+
+
+@pytest.mark.parametrize("prefix", ["cd -", "pushd +1", "popd", "cd missing"])
+def test_unknown_directory_changes_fail_closed(tree: Path, prefix: str) -> None:
+    assert _denied(f"{prefix}; grep -r key .", tree / "clean")
+
+
+@pytest.mark.parametrize("command", ["grep -r key missing", "rg key missing"])
+def test_missing_recursive_root_fails_closed(tree: Path, command: str) -> None:
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "dd if=.env",
+        "diff --from-file=.env /dev/null",
+        "diff --to-file=.env /dev/null",
+        "dd if=sub/config.local.toml",
+    ],
+)
+def test_reader_option_and_assignment_paths(tree: Path, command: str) -> None:
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -R key links",
+        "grep --dereference-recursive key links",
+        "rg --hidden --follow key links",
+        "rg --hidden -L key links",
+    ],
+)
+def test_following_recursive_search_refuses_symlink_directories(
+    tree: Path, command: str
+) -> None:
+    (tree / "links").mkdir()
+    (tree / "links" / "shared").symlink_to(tree / "sub", target_is_directory=True)
+    assert _denied(command, tree)
+    assert not _denied("grep -r key links", tree)
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        ("grep --directories recurse SECOND_SECRET .", "SECOND_SECRET"),
+        ("cd -P sub && grep -r key .", "key = 'v'"),
+        ("dd if=.env", "SECOND_SECRET"),
+        ("diff --from-file=.env /dev/null", "SECOND_SECRET"),
+        ("grep -R key links", "key = 'v'"),
+    ],
+)
+def test_review_repros_with_real_readers(
+    tree: Path, command: str, expected: str
+) -> None:
+    # Only synthetic fixtures reach these readers. Capture stdout: never replay
+    # credential reads against the developer's workspace.
+    (tree / "links").mkdir()
+    (tree / "links" / "shared").symlink_to(tree / "sub", target_is_directory=True)
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert expected in proc.stdout
+    assert _denied(command, tree)
+
+
 # --- Allowed: value-free output, loading, and out-of-scope -----------------
 
 ALLOWED_NAMED = [

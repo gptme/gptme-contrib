@@ -412,13 +412,19 @@ printing reader (`cat`, `head`, `tail`, `less`, `sed`, `awk`, `grep`, `rg`,
 Reach is decided from the filesystem, never from the search pattern:
 
 - naming the file, including path spellings such as `/bin/cat`, `c"a"t`,
-  `~/.config/gptme/config.local.toml`;
+  `~/.config/gptme/config.local.toml`, and paths embedded after `=` in reader
+  options/assignments (`dd if=.env`, `diff --from-file=.env /dev/null`);
 - a glob that expands to it (`cat .e*`), resolved against the payload `cwd`;
 - `grep -r`/`-R`/`--recursive`/`-d recurse` (and `rg --hidden`, `-uu`, `-.`)
   over a directory that contains one. The walk is bounded, skips `.git`,
   `node_modules`, `.venv`, and honors `--exclude=`, `--exclude-dir=` and
-  `rg -g '!GLOB'`. A walk that is too large, or starts from an unresolvable
-  `cd "$DIR"`, is denied rather than assumed safe.
+  `rg -g '!GLOB'`. Both `--directories=recurse` and `--directories recurse`
+  are recognized. A walk that is too large, has a missing root, or starts from
+  an unresolvable `cd "$DIR"` is denied rather than assumed safe. `cd -L`,
+  `cd -P` and `cd --` are tracked; directory-stack operations and `cd -`
+  invalidate the tracked directory. Searches that follow links (`grep -R`,
+  `--dereference-recursive`, `rg -L`/`--follow`) are refused on encountering
+  a symlinked directory rather than attempting an unbounded/cyclic walk.
 
 This closes the #2909 multiline bypass: `grep -rn SECOND_SECRET .` over a
 `.env` whose quoted value spans lines was allowed because the old

@@ -166,6 +166,7 @@ class _Search:
         self.operands: list[Word] = []
         self.recursive = tool == "rg"
         self.hidden = tool != "rg"
+        self.follow_links = False
         self.excludes: list[str] = []
         self.exclude_dirs: list[str] = []
         self.names_only = False
@@ -193,8 +194,16 @@ class _Search:
                     self.clean = False
                 elif name in ("recursive", "dereference-recursive"):
                     self.recursive = True
-                elif name == "directories" and val == "recurse":
-                    self.recursive = True
+                    self.follow_links |= name == "dereference-recursive"
+                elif name == "follow" and tool == "rg":
+                    self.follow_links = True
+                    self.clean = False
+                elif name == "directories":
+                    if not eq:
+                        i += 1
+                        val = args[i].value if i < len(args) else ""
+                    self.recursive = val == "recurse"
+                    self.clean = False
                 elif name == "hidden":
                     self.hidden = True
                 elif name == "unrestricted":
@@ -232,6 +241,9 @@ class _Search:
                         break
                     if ch in "rR" and tool == "grep":
                         self.recursive = True
+                        self.follow_links |= ch == "R"
+                    if ch == "L" and tool == "rg":
+                        self.follow_links = True
                     if ch == "." and tool == "rg":
                         self.hidden = True
                     if ch == "u":
@@ -267,6 +279,12 @@ def _walk_reaches(root: str, search: _Search) -> bool:
             and not any(fnmatch.fnmatch(d, p) for p in search.exclude_dirs)
             and (search.hidden or not d.startswith("."))
         ]
+        # Do not follow links: a bounded walk cannot safely mirror cycles or
+        # tool-specific dereferencing. Refuse rather than overlook a subtree.
+        if search.follow_links and any(
+            os.path.islink(os.path.join(_dir, d)) for d in dirs
+        ):
+            raise _Unresolved
         seen += len(files) + len(dirs)
         if seen > _WALK_MAX_ENTRIES or time.monotonic() > deadline:
             raise _Unresolved
@@ -297,6 +315,8 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
             return True
         if search is not None and search.recursive:
             full = _resolve(path, cwd)
+            if not os.path.exists(full):
+                raise _Unresolved
             if os.path.isdir(full) and _walk_reaches(full, search):
                 return True
     return False
@@ -311,8 +331,25 @@ def _segment_reaches(name: str, args: list[Word], cwd: str | None) -> tuple[bool
             operands = [_dot_word()]
         reached = any(_operand_reaches(w, cwd, search) for w in operands)
         return reached, search.value_free
+    # Readers also take paths inside options/assignments (dd if=PATH,
+    # diff --from-file=PATH). Preserve quoting when checking that suffix.
     operands = [w for w in args if not w.value.startswith("-")]
+    operands.extend(_after_equals(w) for w in args if "=" in w.value)
     return any(_operand_reaches(w, cwd, None) for w in operands), False
+
+
+def _after_equals(word: Word) -> Word:
+    remaining = word.value.index("=") + 1
+    fragments: list[Fragment] = []
+    for fragment in word.fragments:
+        if remaining >= len(fragment.text):
+            remaining -= len(fragment.text)
+        else:
+            fragments.append(
+                Fragment(fragment.kind, fragment.text[remaining:], fragment.expands)
+            )
+            remaining = 0
+    return Word(tuple(fragments))
 
 
 def _dot_word() -> Word:
@@ -347,13 +384,28 @@ def _segment_reason(words: tuple[Word, ...], cwd: str | None) -> str | None:
 
 def _next_cwd(words: tuple[Word, ...], cwd: str | None) -> str | None:
     """Track ``cd`` so relative walks resolve; None means unknown."""
-    if not words or words[0].value not in ("cd", "pushd"):
+    if not words or words[0].value not in ("cd", "pushd", "popd"):
         return cwd
-    target = words[1] if len(words) > 1 else None
-    if target is None or target.dynamic and not target.value.startswith("~"):
+    if words[0].value == "popd":
+        return None  # the shell's directory stack is unavailable
+    args = list(words[1:])
+    physical = False
+    while args and args[0].value in ("-L", "-P", "--"):
+        option = args.pop(0).value
+        if option == "--":
+            break
+        physical = option == "-P"
+    if len(args) != 1:
+        return None
+    target = args[0]
+    if target.value.startswith(("-", "+")) or (
+        target.dynamic and not target.value.startswith("~")
+    ):
         return None
     try:
-        return os.path.normpath(_resolve(target.value, cwd))
+        path = _resolve(target.value, cwd)
+        path = os.path.realpath(path) if physical else os.path.normpath(path)
+        return path if os.path.isdir(path) else None
     except _Unresolved:
         return None
 
