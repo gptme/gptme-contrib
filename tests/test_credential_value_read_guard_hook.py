@@ -618,6 +618,32 @@ def test_unsupported_syntax_without_credential_is_out_of_scope() -> None:
     assert not _denied("cat .envrc > out.txt")
 
 
+REDIRECT_SUFFIX_BYPASSES = [
+    "grep -rn SECOND_SECRET . 2>/dev/null",
+    "grep -rn KEY . 2>&1 | head",
+    "cat .e* 2>/dev/null",
+    "(grep -r X .)",
+    'echo "$(cat .e*)"',
+]
+
+
+@pytest.mark.parametrize("command", REDIRECT_SUFFIX_BYPASSES)
+def test_unparseable_reader_that_can_reach_credentials_is_refused(
+    command: str, tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tree)
+    assert _denied(command)
+
+
+def test_harmless_redirect_suffix_is_stripped_not_refused(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tree)
+    assert not _denied("grep -n print app.py 2>/dev/null")
+    assert not _denied("grep -rn print clean 2>&1 | head")
+    assert _denied("cat .env 2>/dev/null")
+
+
 def test_override_does_not_rescue_unsupported_syntax() -> None:
     assert _denied("AGENT_ALLOW_CREDENTIAL_READ=1 cat .env > /tmp/out")
 

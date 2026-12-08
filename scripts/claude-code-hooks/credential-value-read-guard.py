@@ -33,6 +33,10 @@ The boundary is explicit and fails closed:
   that do not mention one are out of scope. A heredoc commit message that
   mentions ``.env`` is therefore a documented false positive. This relevance
   screen conservatively removes quote/escape characters first.
+  Redirections to ``/dev/null`` and fd duplication (``2>&1``) are stripped
+  first. For other unparseable text, a recursive ``grep``, any ``rg``/``ag``/
+  ``ack``, or a reader with a glob operand is denied even without a credential
+  name, since it can reach one unnamed.
 * Reader operands with brace expansion or Bash-specific bracket patterns
   (``[^...]``, POSIX character classes) are refused rather than approximated
   with Python glob. Mixed quoted glob metacharacters and active globs are
@@ -462,14 +466,59 @@ def _raw_mentions(command: str) -> bool:
     return bool(_CRED_MENTION_RE.search(normalized))
 
 
+# Redirections that cannot change what a reader opens or prints: discards to
+# /dev/null and fd duplication (`2>&1`). Stripped before tokenizing so the
+# suffix agents add most often (`2>/dev/null`, `2>&1 | head`) does not push a
+# recursive search into the unsupported-syntax path. Must stand alone as a word.
+_HARMLESS_REDIRECT_RE = re.compile(
+    r"(?<![^\s;&|])(?:&>>?|\d*>>?)\s*/dev/null(?![^\s;&|])"
+    r"|(?<![^\s;&|])\d*>&\d+(?![^\s;&|])"
+)
+_RISKY_READER_RE = re.compile(
+    r"(?:^|[\s;&|(`{])(?P<name>" + "|".join(sorted(_READERS)) + r")(?=[\s;&|)`}]|$)"
+    r"(?P<rest>[^;&|\n]*)"
+)
+_RECURSIVE_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:-[A-Za-z]*[rR][A-Za-z]*|--(?:dereference-)?recursive"
+    r"|--directories=recurse|-d\s*recurse)(?=\s|$)"
+)
+
+
+def _strip_harmless_redirects(command: str) -> str:
+    return _HARMLESS_REDIRECT_RE.sub(" ", command)
+
+
+def _unparseable_reader_risk(command: str) -> bool:
+    """Heuristic for unparseable text: a reader that can reach .env unnamed.
+
+    Used only after the tokenizer gave up. Blocks a reader that recurses
+    (grep -r, any rg/ag/ack, which walk trees) or takes a glob operand, since
+    those reach credential files without the text ever naming one. False
+    positives are acceptable; the override prefix covers deliberate reads.
+    """
+    text = command.translate(str.maketrans("", "", "'\"\\"))
+    for match in _RISKY_READER_RE.finditer(text):
+        name, rest = match.group("name"), match.group("rest")
+        if name in {"rg", "ag", "ack"}:
+            return True
+        if name in _GREPS and _RECURSIVE_FLAG_RE.search(rest):
+            return True
+        if re.search(r"[*?\[]", rest):
+            return True
+    return False
+
+
 def evaluate(command: str, cwd: str | None = None) -> str | None:
     """Return a generic deny reason for *command*, or None to allow it."""
     try:
-        commands = split_commands(command)
+        commands = split_commands(_strip_harmless_redirects(command))
     except Exception:
-        # Unsupported syntax, or a tokenizer fault. Fail closed only where a
-        # credential file could be involved; other commands are out of scope.
-        return UNSUPPORTED_REASON if _raw_mentions(command) else None
+        # Unsupported syntax, or a tokenizer fault. Fail closed where a
+        # credential file could be involved, or where a reader could reach one
+        # without being named; other commands are out of scope.
+        if _raw_mentions(command) or _unparseable_reader_risk(command):
+            return UNSUPPORTED_REASON
+        return None
     here: str | None = cwd or os.getcwd()
     reader_env = set()
     if "POSIXLY_CORRECT" in os.environ:
