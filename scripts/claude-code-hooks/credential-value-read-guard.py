@@ -36,7 +36,8 @@ The boundary is explicit and fails closed:
   Redirections to ``/dev/null`` and fd duplication (``2>&1``) are stripped
   first. For other unparseable text, a recursive ``grep``, any ``rg``/``ag``/
   ``ack``, or a reader with a glob operand is denied even without a credential
-  name, since it can reach one unnamed.
+  name, since it can reach one unnamed. Bodies of heredocs fed to ``cat``,
+  ``git commit`` or ``gh`` are message text and are not scanned this way.
 * Reader operands with brace expansion or Bash-specific bracket patterns
   (``[^...]``, POSIX character classes) are refused rather than approximated
   with Python glob. Mixed quoted glob metacharacters and active globs are
@@ -488,6 +489,39 @@ def _strip_harmless_redirects(command: str) -> str:
     return _HARMLESS_REDIRECT_RE.sub(" ", command)
 
 
+_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HEREDOC_PRINTER_RE = re.compile(r"\s*(?:cat|git\s+commit|gh)(?=\s)")
+
+
+def _drop_printed_heredocs(command: str) -> str:
+    """Remove bodies of heredocs that only feed text to cat, git commit or gh.
+
+    A commit or PR message may mention rg or ``head [bug]``; that text is data,
+    not a command. Bodies fed to any other consumer (``bash <<EOF``) are kept,
+    since they can run. An unterminated heredoc is kept too.
+    """
+    out, pos = [], 0
+    for match in _HEREDOC_RE.finditer(command):
+        if match.start() < pos:
+            continue
+        seg_start = max(command.rfind(c, 0, match.start()) for c in ";&|\n(`") + 1
+        if not _HEREDOC_PRINTER_RE.match(command[seg_start : match.start()]):
+            continue
+        line_end = command.find("\n", match.end())
+        if line_end < 0:
+            continue
+        header_end = line_end + 1
+        offset = header_end
+        for line in command[header_end:].split("\n"):
+            if (line.lstrip("\t") if match.group(1) else line) == match.group(3):
+                out.append(command[pos:header_end])
+                pos = offset
+                break
+            offset += len(line) + 1
+    out.append(command[pos:])
+    return "".join(out)
+
+
 def _unparseable_reader_risk(command: str) -> bool:
     """Heuristic for unparseable text: a reader that can reach .env unnamed.
 
@@ -496,7 +530,7 @@ def _unparseable_reader_risk(command: str) -> bool:
     those reach credential files without the text ever naming one. False
     positives are acceptable; the override prefix covers deliberate reads.
     """
-    text = command.translate(str.maketrans("", "", "'\"\\"))
+    text = _drop_printed_heredocs(command).translate(str.maketrans("", "", "'\"\\"))
     for match in _RISKY_READER_RE.finditer(text):
         name, rest = match.group("name"), match.group("rest")
         if name in {"rg", "ag", "ack"}:
@@ -510,13 +544,14 @@ def _unparseable_reader_risk(command: str) -> bool:
 
 def evaluate(command: str, cwd: str | None = None) -> str | None:
     """Return a generic deny reason for *command*, or None to allow it."""
+    stripped = _strip_harmless_redirects(command)
     try:
-        commands = split_commands(_strip_harmless_redirects(command))
+        commands = split_commands(stripped)
     except Exception:
         # Unsupported syntax, or a tokenizer fault. Fail closed where a
         # credential file could be involved, or where a reader could reach one
         # without being named; other commands are out of scope.
-        if _raw_mentions(command) or _unparseable_reader_risk(command):
+        if _raw_mentions(command) or _unparseable_reader_risk(stripped):
             return UNSUPPORTED_REASON
         return None
     here: str | None = cwd or os.getcwd()

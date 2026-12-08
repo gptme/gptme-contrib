@@ -624,6 +624,7 @@ REDIRECT_SUFFIX_BYPASSES = [
     "cat .e* 2>/dev/null",
     "(grep -r X .)",
     'echo "$(cat .e*)"',
+    'echo "$(grep KEY 2>&1 -r .)"',
 ]
 
 
@@ -642,6 +643,37 @@ def test_harmless_redirect_suffix_is_stripped_not_refused(
     assert not _denied("grep -n print app.py 2>/dev/null")
     assert not _denied("grep -rn print clean 2>&1 | head")
     assert _denied("cat .env 2>/dev/null")
+
+
+COMMIT_MESSAGE_HEREDOCS = [
+    "git commit -m \"$(cat <<'EOF'\nfix: stop using rg and head [bug]\nEOF\n)\"",
+    "gh pr create --body \"$(cat <<'EOF'\nrg and ag, grep * too\nEOF\n)\"",
+    "git commit -F - <<EOF\nuse ack and head [bug]\nEOF",
+]
+
+
+@pytest.mark.parametrize("command", COMMIT_MESSAGE_HEREDOCS)
+def test_message_heredoc_mentioning_readers_is_allowed(
+    command: str, tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tree)
+    assert not _denied(command)
+
+
+HEREDOC_STILL_RISKY = [
+    "bash <<'EOF'\nrg KEY\nEOF",
+    "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" && rg KEY .",
+    "cat <<'EOF'\nmsg\nEOF\ngrep -r KEY .",
+    "cat <<'EOF'\nrg KEY\n",
+]
+
+
+@pytest.mark.parametrize("command", HEREDOC_STILL_RISKY)
+def test_heredoc_stripping_keeps_runnable_text(
+    command: str, tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tree)
+    assert _denied(command)
 
 
 def test_override_does_not_rescue_unsupported_syntax() -> None:
