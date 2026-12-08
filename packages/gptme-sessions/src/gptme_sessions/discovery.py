@@ -642,9 +642,8 @@ def discover_cc_sessions(
     # earlier than its start. Files last written before the range (with a day
     # of slack for clock skew) cannot start in it; skipping them avoids opening
     # every historical transcript (~110k files on a long-lived host).
-    min_mtime = datetime.combine(
-        start - timedelta(days=1), time.min, tzinfo=timezone.utc
-    ).timestamp()
+    cutoff_date = start - timedelta(days=1) if start > date.min else date.min
+    min_mtime = datetime.combine(cutoff_date, time.min, tzinfo=timezone.utc).timestamp()
     for root in _cc_roots(cc_dir, extra_dirs):
         if not root.exists():
             logger.debug("CC projects directory does not exist: %s", root)
