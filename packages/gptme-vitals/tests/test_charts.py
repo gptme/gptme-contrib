@@ -94,9 +94,30 @@ def test_ranked_bars_folds_tail_into_other() -> None:
     assert "Other (16)" in html
 
 
-def test_waterfall_unknown_step_marks_total_as_lower_bound() -> None:
+def test_waterfall_unknown_step_labels_known_subtotal_without_a_bound() -> None:
     html = c.waterfall("t", [("a", 10), ("b", None)])
-    assert "≥ 10" in html and "unknown" in html
+    assert "Known: 10" in html and "unknown" in html
+    assert "Total (known part)" in html
+    assert "≥" not in html
+
+
+@pytest.mark.parametrize("gross", [100, -100, 0])
+def test_waterfall_unknown_signed_step_cannot_claim_a_lower_bound(gross) -> None:
+    partial = c.waterfall("Net revenue", [("gross", gross), ("refund", None)], unit="$")
+    complete = c.waterfall(
+        "Net revenue", [("gross", gross), ("refund", -200)], unit="$"
+    )
+    assert f"Known: {c.fmt_num(gross, '$')}" in partial
+    assert "≥" not in partial
+    assert c.fmt_num(gross - 200, "$") in complete
+    assert "Known:" not in complete
+    assert "known part" not in complete
+
+
+def test_waterfall_all_unknown_steps_do_not_claim_a_zero_total() -> None:
+    html = c.waterfall("t", [("a", None), ("b", None)])
+    assert "Known: 0" in html
+    assert "≥" not in html
 
 
 def test_axis_ticks_are_round() -> None:

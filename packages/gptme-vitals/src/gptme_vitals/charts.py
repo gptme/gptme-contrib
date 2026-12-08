@@ -1100,7 +1100,8 @@ def waterfall(
 ) -> str:
     """A total built step by step: floating increments, then the total column.
     A step whose value is None is drawn as an unknown (hatched outline) and
-    stops the running total from claiming to be complete."""
+    stops the running total from claiming to be complete. Unknown signed steps
+    leave a known subtotal, not a lower bound on the final total."""
     W, H, L, R, T, B = 880, 200, 48, 8, 16, 176
     running = 0.0
     known = True
@@ -1165,7 +1166,7 @@ def waterfall(
     out.append(
         f'<path d="{_bar_path(cx - bw / 2, tot_top, bw, max(tot_bot - tot_top, 1), up=running >= 0)}" fill="var(--viz-ink2)" '
         f'data-tip="{_tip(label, fmt_num(running, unit))}" tabindex="0"/>'
-        f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{escape(("≥ " if not known else "") + fmt_num(running, unit))}</text>'
+        f'<text class="viz-val" x="{cx:.1f}" y="{tot_label_y:.1f}" text-anchor="middle">{escape(("Known: " if not known else "") + fmt_num(running, unit))}</text>'
     )
     out.append(
         _x_labels([n for n, _ in steps] + [total_label], xs, H - 6, max_labels=20)
