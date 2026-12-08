@@ -42,7 +42,7 @@ _CARGO_SUBCMDS = {"test", "clippy", "check", "build"}
 _GATED_WORDS = {"git-safe-commit", "git-safe-push-master"}
 _GIT_GATED_SUBCMDS = {"commit", "push"}
 _GH_PR_GATED = {"create", "merge"}
-_GIT_VALUE_OPTS = frozenset({"-C", "-c"})
+_GIT_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree"})
 _GH_VALUE_OPTS = frozenset({"-R", "--repo"})
 
 _PASSTHROUGH = {"env", "nice", "command", "exec", "nohup", "stdbuf", "ionice"}
@@ -191,8 +191,13 @@ def _stage_argv(stage: Command) -> list[str]:
     i = 0
     while i < len(words):
         word = words[i]
-        if _ASSIGN_RE.match(word) or word == "time":
+        if _ASSIGN_RE.match(word):
             i += 1
+            continue
+        if word == "time":
+            i += 1
+            if words[i : i + 1] == ["-p"]:
+                i += 1
             continue
         base = _basename(word)
         if base in _PASSTHROUGH or base == "builtin":
@@ -354,6 +359,17 @@ def evaluate(command: str) -> str | None:
         if next_pipeline == len(pipelines) or pipelines[next_pipeline].before != "&&":
             chain_end = i
         commands = invocations[i]
+        # Pipeline stages run concurrently; pipefail cannot make a publication
+        # stage wait for the verification or claim in that same pipeline.
+        if (
+            len(commands) > 1
+            and any(_is_gated(base, args) for base, args in commands)
+            and any(
+                _is_verification(base, args) or _is_claim(base, args)
+                for base, args in commands
+            )
+        ):
+            return MASKED_REASON
         for base, args in commands[:-1]:
             if _is_claim(base, args) and next_pipeline < len(pipelines):
                 if not pipefail[i] or chain_end < len(pipelines) - 1:

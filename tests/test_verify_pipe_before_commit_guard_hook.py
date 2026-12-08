@@ -119,9 +119,34 @@ def test_denies_masked_pipeline(command: str) -> None:
     assert guard.evaluate(command) == guard.MASKED_REASON
 
 
+@pytest.mark.parametrize("prefix", ["", "set -o pipefail; "])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest | cat | git commit -m sample",
+        "git push | pytest",
+        "coordination work-claim owner artifact:demo | git commit",
+    ],
+)
+def test_publication_inside_pipeline_cannot_depend_on_verification(
+    prefix: str, command: str
+) -> None:
+    assert guard.evaluate(prefix + command) == guard.MASKED_REASON
+
+
+@pytest.mark.parametrize(
+    "options", ["--git-dir .git", "--work-tree .", "--git-dir=.git"]
+)
+def test_git_repository_options_preserve_gated_subcommand(options: str) -> None:
+    assert (
+        guard.evaluate(f"pytest | cat && git {options} commit") == guard.MASKED_REASON
+    )
+
+
 @pytest.mark.parametrize(
     "wrapper",
     [
+        "time -p",
         "nice -n 10",
         "nice --adjustment 10",
         "env -u SAMPLE",
