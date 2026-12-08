@@ -215,6 +215,9 @@ def _pipefail(command: str) -> list[bool]:
         ("true || set -o pipefail; cat", [False, False, False]),
         ("set -o pipefail; true && set +o pipefail; cat", [False, True, True, False]),
         ("set -oe pipefail; cat", [False, False]),
+        # Option parsing stops at the first positional word.
+        ("set -e x -o pipefail; cat", [False, False]),
+        ("set -- -o pipefail; cat", [False, False]),
         ("set -o $OPT; cat", [False, False]),
         ("set -o pipefail; source env.sh; cat", [False, True, False]),
         ("set -o pipefail; shopt -u -o pipefail; cat", [False, True, False]),
@@ -247,6 +250,7 @@ def test_proven_pipefail_allows(command: str) -> None:
         "set -o pipefail | cat; pytest | tail && git push",
         "set -o pipefail; set +o pipefail; pytest | tail && git push",
         "cd pkg && set -o pipefail; pytest | tail && git push",
+        "set -e x -o pipefail; pytest | tail && git push",
     ],
 )
 def test_unproven_pipefail_still_denies(command: str) -> None:

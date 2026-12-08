@@ -232,8 +232,8 @@ def _set_effect(pipeline: Pipeline) -> SetEffect | Literal["unknown"]:
                 i += 1
                 if args[i] == "pipefail":
                     effect = "on" if arg[0] == "-" else "off"
-        elif "pipefail" in arg:
-            return "unknown"
+        else:
+            break  # the first non-option word starts the positional parameters
         i += 1
     return effect
 
