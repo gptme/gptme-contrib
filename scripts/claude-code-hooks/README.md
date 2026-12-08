@@ -446,8 +446,13 @@ Refused, by design:
   pattern cannot prove the output value-free. Use `grep -c`/`-l`/`-q`.
 - **Brace expansion and Bash-specific bracket patterns** (`[^...]`, POSIX
   character classes, equivalence/collating symbols) in reader operands are
-  refused rather than approximated with Python glob. Use explicit paths.
-  Function definitions mentioning a credential file are also refused.
+  refused rather than approximated with Python glob. Mixing quoted glob
+  metacharacters with an active glob (`cat '[work]'/.e*`) is also refused;
+  flattening quotes would change which directory is searched. Use explicit
+  paths. Function definitions mentioning a credential file are also refused.
+- **Positive rg globs** (`-g '.env'`, `--glob=.env`) are refused: they can
+  include hidden files even without `--hidden`. Negative exclusion globs stay
+  supported.
 - **Unknown grep/rg long options**, including GNU grep abbreviations such as
   `--recur` and `--dir=recurse`, are refused. Use supported full spellings.
 - **Reader environment settings**: grep/egrep/fgrep with `POSIXLY_CORRECT`, and
@@ -467,6 +472,8 @@ Refused, by design:
   grouping, background `&`, unbalanced quotes) when the command text mentions a
   credential file. Commands that do not mention one are out of scope. A heredoc
   commit message that mentions `.env` is therefore a documented false positive.
+  The relevance screen removes quote/escape characters conservatively so
+  split literal spellings such as `.e"nv"` cannot hide that mention.
 
 Override for a deliberate scoped read: prefix `AGENT_ALLOW_CREDENTIAL_READ=1`
 (or `BOB_ALLOW_CREDENTIAL_READ=1`). It does not rescue unsupported syntax.

@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -345,15 +346,16 @@ def test_rg_config_environment_is_refused(
     else:
         monkeypatch.delenv("RIPGREP_CONFIG_PATH", raising=False)
         command = f"RIPGREP_CONFIG_PATH={config} " + command
-    proc = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-c", command],
-        cwd=tree,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert "SECOND_SECRET" in proc.stdout
     assert _denied(command, tree)
+    if shutil.which("rg"):
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", command],
+            cwd=tree,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert "SECOND_SECRET" in proc.stdout
 
 
 @pytest.mark.parametrize(
@@ -367,6 +369,43 @@ def test_reader_environment_set_in_prior_segment_is_refused(
     tree: Path, command: str
 ) -> None:
     assert _denied(command, tree)
+
+
+@pytest.mark.parametrize("command", ['cat .e"nv" 1>&2', r"cat .e\nv > out"])
+def test_unsupported_syntax_screen_accounts_for_literal_quoting(command: str) -> None:
+    assert _denied(command)
+
+
+def test_quoted_glob_metacharacters_in_path_do_not_hide_read(tree: Path) -> None:
+    (tree / "[work]").mkdir()
+    (tree / "[work]" / ".env").write_text("SECOND_SECRET\n")
+    command = "cat '[work]'/.e*"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "SECOND_SECRET" in proc.stdout
+    assert _denied(command, tree)
+
+
+@pytest.mark.parametrize("option", ["-g '.env'", "--glob=.env", "--glob .env"])
+def test_rg_positive_glob_can_reach_hidden_credentials(tree: Path, option: str) -> None:
+    (tree / "hidden-only").mkdir()
+    (tree / "hidden-only" / ".env").write_text("SECOND_SECRET\n")
+    command = f"rg {option} SECOND_SECRET hidden-only"
+    assert _denied(command, tree)
+    if shutil.which("rg"):
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", command],
+            cwd=tree,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert "SECOND_SECRET" in proc.stdout
 
 
 # --- Allowed: value-free output, loading, and out-of-scope -----------------

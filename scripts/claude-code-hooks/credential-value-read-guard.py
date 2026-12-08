@@ -29,10 +29,14 @@ The boundary is explicit and fails closed:
   substitution, backslash-newline, subshells, background ``&``, unbalanced
   quotes) is denied when the command text mentions a credential file. Commands
   that do not mention one are out of scope. A heredoc commit message that
-  mentions ``.env`` is therefore a documented false positive.
+  mentions ``.env`` is therefore a documented false positive. This relevance
+  screen conservatively removes quote/escape characters first.
 * Reader operands with brace expansion or Bash-specific bracket patterns
   (``[^...]``, POSIX character classes) are refused rather than approximated
-  with Python glob. Function definitions mentioning credentials are refused.
+  with Python glob. Mixed quoted glob metacharacters and active globs are
+  refused too. Function definitions mentioning credentials are refused.
+* Positive rg globs are refused: they can include hidden files even without
+  ``--hidden``. Negative exclusion globs remain supported.
 * Unknown grep/rg long options (including abbreviations) are refused; use
   full supported spellings. ``POSIXLY_CORRECT`` for grep and a nonempty
   ``RIPGREP_CONFIG_PATH`` for rg are refused, including inherited settings
@@ -200,8 +204,10 @@ class _Search:
                     if not eq:
                         i += 1
                         val = args[i].value if i < len(args) else ""
-                    if val.startswith("!"):
-                        self.excludes.append(val[1:])
+                    if not val.startswith("!"):
+                        # Positive globs can explicitly include hidden files.
+                        raise _Unresolved
+                    self.excludes.append(val[1:])
                     self.clean = False
                 elif name in ("recursive", "dereference-recursive"):
                     self.recursive = True
@@ -247,8 +253,9 @@ class _Search:
                             val = arg[j + 1 :] or (
                                 args[i + 1].value if i + 1 < len(args) else ""
                             )
-                            if val.startswith("!"):
-                                self.excludes.append(val[1:])
+                            if not val.startswith("!"):
+                                raise _Unresolved
+                            self.excludes.append(val[1:])
                         if j + 1 >= len(arg):
                             i += 1  # value is the next argument
                         break
@@ -314,6 +321,13 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
     # Python glob does not implement Bash brace expansion. Refuse it instead
     # of interpreting an empty glob result as proof that no file is reached.
     if any(f.kind == "unquoted" and "{" in f.text for f in word.fragments):
+        raise _Unresolved
+    if word.globs and any(
+        f.kind != "unquoted" and any(ch in f.text for ch in "*?[]")
+        for f in word.fragments
+    ):
+        # Flattening would reactivate quoted metacharacters in directory names.
+        # Refuse mixed literal/pattern metacharacters rather than mis-glob them.
         raise _Unresolved
     if word.globs and any(mark in value for mark in ("[^", "[:", "[=", "[.")):
         # Bash negation, character classes, equivalence and collating symbols
@@ -426,6 +440,14 @@ def _next_cwd(words: tuple[Word, ...], cwd: str | None) -> str | None:
     return cwd
 
 
+def _raw_mentions(command: str) -> bool:
+    # Relevance screen only, not a shell parser: remove quote/escape characters
+    # conservatively so `.e"nv"` and `.e\\nv` do not hide a literal filename
+    # when unsupported syntax prevents tokenization. False positives are safe.
+    normalized = command.translate(str.maketrans("", "", "'\"\\"))
+    return bool(_CRED_MENTION_RE.search(normalized))
+
+
 def evaluate(command: str, cwd: str | None = None) -> str | None:
     """Return a generic deny reason for *command*, or None to allow it."""
     try:
@@ -433,7 +455,7 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
     except Exception:
         # Unsupported syntax, or a tokenizer fault. Fail closed only where a
         # credential file could be involved; other commands are out of scope.
-        return UNSUPPORTED_REASON if _CRED_MENTION_RE.search(command) else None
+        return UNSUPPORTED_REASON if _raw_mentions(command) else None
     here: str | None = cwd or os.getcwd()
     reader_env = set()
     if "POSIXLY_CORRECT" in os.environ:
@@ -453,7 +475,7 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
                 return reason
             here = _next_cwd(words, here)
     except Exception:
-        return UNRESOLVED_REASON if _CRED_MENTION_RE.search(command) else None
+        return UNRESOLVED_REASON if _raw_mentions(command) else None
     return None
 
 
