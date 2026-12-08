@@ -519,3 +519,15 @@ def test_agy_backfill_fields_are_ones_agy_emits(tmp_path: Path) -> None:
     fields = _usage_backfill_fields("agy")
     assert fields == ()  # Missing optional counters do not trigger endless backfill.
     assert set(fields) <= set(usage)
+
+
+def test_cli_signals_shows_unknown_duration_without_two_timestamps(tmp_path: Path) -> None:
+    """A single-step log has no measurable duration: say so, don't print ``Nones``."""
+    path = tmp_path / "brain" / UUID / ".system_generated" / "logs" / "transcript.jsonl"
+    _write_jsonl(path, _native_events(truncated=True)[:1])
+    assert extract_from_path(path)["session_duration_s"] is None
+
+    out = CliRunner().invoke(cli, ["signals", str(path)])
+    assert out.exit_code == 0, (out.output, out.exception)
+    assert "Duration: unknown" in out.output
+    assert "Nones" not in out.output

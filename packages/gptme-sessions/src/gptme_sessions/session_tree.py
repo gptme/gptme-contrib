@@ -921,6 +921,37 @@ def _make_subagent_node(
     )
 
 
+def _try_make_subagent_node(
+    child_path: Path,
+    meta: dict,
+    tool_use_id: str | None,
+    parent_depth: int,
+    agent_map: dict[str, tuple[dict, Path]],
+    visited: set[str],
+    *,
+    depth_override: int | None = None,
+) -> SubagentNode | None:
+    """Like :func:`_make_subagent_node`, but skip an unreadable child.
+
+    A child JSONL that is still being appended can end in a partial UTF-8
+    sequence, and ``parse_trajectory`` re-raises that for non-agy formats.
+    One unreadable child must not abort the whole tree, matching the per-child
+    skip in ``extract_from_path``.
+    """
+    try:
+        return _make_subagent_node(
+            child_path,
+            meta,
+            tool_use_id,
+            parent_depth,
+            agent_map,
+            visited,
+            depth_override=depth_override,
+        )
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def _build_subagent_nodes(
     records: list[dict],
     agent_map: dict[str, tuple[dict, Path]],
@@ -942,9 +973,11 @@ def _build_subagent_nodes(
         meta, child_path = entry
         if str(child_path.resolve()) in visited:
             continue
-        nodes.append(
-            _make_subagent_node(child_path, meta, tool_use_id, parent_depth, agent_map, visited)
+        node = _try_make_subagent_node(
+            child_path, meta, tool_use_id, parent_depth, agent_map, visited
         )
+        if node is not None:
+            nodes.append(node)
     return nodes
 
 
@@ -985,16 +1018,20 @@ def read_session_tree(
     for child_path in workflow_files:
         if str(child_path.resolve()) in visited:
             continue
-        tree.subagents.append(_make_subagent_node(child_path, {}, None, 0, agent_map, visited))
+        node = _try_make_subagent_node(child_path, {}, None, 0, agent_map, visited)
+        if node is not None:
+            tree.subagents.append(node)
 
     # Native gptme sibling subagents
     native_nodes: dict[Path, SubagentNode] = {}
     for child_path, meta, depth in _native_subagents(parent_jsonl):
         if str(child_path.resolve()) in visited:
             continue
-        node = _make_subagent_node(
+        node = _try_make_subagent_node(
             child_path, meta, None, depth - 1, {}, visited, depth_override=depth
         )
+        if node is None:
+            continue
         node.session_id = str(meta["session_id"])
         native_nodes[child_path.parent.resolve()] = node
         parent_node = native_nodes.get(Path(meta["parent_logdir"]).resolve())
@@ -1019,7 +1056,7 @@ def read_session_tree(
             if str(tm_path.resolve()) in visited:
                 continue
             tm_agent_map, tm_workflows = _collect_local_subagents(tm_path)
-            node = _make_subagent_node(
+            node = _try_make_subagent_node(
                 tm_path,
                 tm_meta,
                 tm_meta.get("toolUseId"),
@@ -1028,21 +1065,23 @@ def read_session_tree(
                 visited,
                 depth_override=depth,
             )
+            if node is None:
+                continue
             # Re-level any nested subagents of the teammate relative to the lead.
             for wf_path in tm_workflows:
                 if str(wf_path.resolve()) in visited:
                     continue
-                node.children.append(
-                    _make_subagent_node(
-                        wf_path,
-                        {},
-                        None,
-                        depth,
-                        tm_agent_map,
-                        visited,
-                        depth_override=depth + 1,
-                    )
+                wf_node = _try_make_subagent_node(
+                    wf_path,
+                    {},
+                    None,
+                    depth,
+                    tm_agent_map,
+                    visited,
+                    depth_override=depth + 1,
                 )
+                if wf_node is not None:
+                    node.children.append(wf_node)
             _relevel_depths(node.children, depth + 1)
             # Support nested teams if a teammate itself led a sub-team (cycle-safe via visited).
             _attach_teammates(tm_path, node.records, node.children, depth + 1)
@@ -1059,9 +1098,11 @@ def read_session_tree(
     ):
         if str(child_path.resolve()) in visited:
             continue
-        node = _make_subagent_node(
+        node = _try_make_subagent_node(
             child_path, meta, None, depth - 1, {}, visited, depth_override=depth
         )
+        if node is None:
+            continue
         node.session_id = child_id
         agy_nodes[child_path.resolve()] = node
         parent_node = agy_nodes.get(direct_parent_resolved)
@@ -1077,11 +1118,10 @@ def read_session_tree(
     ):
         if str(child_path.resolve()) in visited:
             continue
-        try:
-            node = _make_subagent_node(
-                child_path, meta, None, depth - 1, {}, visited, depth_override=depth
-            )
-        except (OSError, UnicodeDecodeError):
+        node = _try_make_subagent_node(
+            child_path, meta, None, depth - 1, {}, visited, depth_override=depth
+        )
+        if node is None:
             continue
         node.session_id = thread_id
         codex_nodes[thread_id] = node

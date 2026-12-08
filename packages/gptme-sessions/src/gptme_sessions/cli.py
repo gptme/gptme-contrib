@@ -2438,7 +2438,9 @@ def signals(
     click.echo(f"File writes: {write_str}")
     click.echo(f"Errors: {result['error_count']}")
     click.echo(f"Retries: {result['retry_count']}")
-    click.echo(f"Duration: {result['session_duration_s']}s")
+    duration_s = result.get("session_duration_s")
+    # None means the trajectory carries too few timestamps to measure (agy, grok).
+    click.echo(f"Duration: {duration_s}s" if duration_s is not None else "Duration: unknown")
     click.echo(f"Productive: {result['productive']}")
     click.echo(f"Grade: {result['grade']:.4f}")
     if result.get("usage"):
