@@ -42,9 +42,11 @@ association, not on its own line, or the reviewer is down).
 
 The reviewer reports; it does not merge. The self-merge gate
 ([`scripts/github/self-merge-check.py`](../scripts/github/self-merge-check.py))
-treats surviving **P0/P1** findings as blocking until each thread is disposed
-(fixed, or replied to and resolved). P2s never block on their own. Resolving a
-thread with no reply is not a disposition.
+treats surviving **P0, P1 and P2** findings as blocking until each thread is
+disposed (fixed, or replied to and resolved). The exceptions are P2s the reviewer
+itself demoted to non-blocking (round cap, test-file findings after round one)
+and late-pass advisory findings. Resolving a thread with no reply is not a
+disposition.
 
 ## Shared finalization API
 
