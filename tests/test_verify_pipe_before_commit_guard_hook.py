@@ -260,6 +260,8 @@ def test_proven_pipefail_allows(command: str) -> None:
         "set -o pipefail < /nonexistent/guard-input; pytest | tail && git push",
         "set -o pipefail > /nonexistent/guard-output; pytest | tail && git push",
         "2>&9 set -o pipefail; pytest | tail && git push",
+        "set -o pipefail -1; pytest | tail && git push",
+        "set -o pipefail --invalid; pytest | tail && git push",
         "set -z -o pipefail; pytest | tail && git push",
         "set -zo pipefail; pytest | tail && git push",
         "set -o not-a-bash-option -o pipefail; pytest | tail && git push",

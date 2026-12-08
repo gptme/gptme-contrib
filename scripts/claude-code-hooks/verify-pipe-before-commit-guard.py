@@ -248,6 +248,8 @@ def _set_effect(pipeline: Pipeline) -> SetEffect | Literal["unknown"]:
                     return "unknown"  # do not guess whether another option is valid
                 effect = "on" if arg[0] == "-" else "off"
         else:
+            if arg.startswith(("-", "+")):
+                return "unknown"  # invalid option, not a positional parameter
             break  # the first non-option word starts the positional parameters
         i += 1
     return effect
