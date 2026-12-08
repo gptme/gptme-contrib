@@ -1,8 +1,8 @@
 # gptme-lessons-extras
 
 Tooling for maintaining a gptme **lessons** library: a lesson/skill format validator, plus
-LLM-assisted lesson generation, usage analytics, similarity/duplicate detection and
-effectiveness tracking from conversation logs.
+LLM-assisted lesson generation, usage analytics from conversation logs,
+similarity/duplicate detection and observational lesson outcome associations.
 
 **Status:** internal toolbox, experimental. `lesson-select` is the opt-in shared selector CLI;
 `lesson-loo` measures observational outcome associations. Other modules run with `python3 -m` or by path. The validator is the most actively maintained part; the
@@ -323,7 +323,6 @@ root and reports "Lessons directory not found" outside a git repository). Use `-
 |--------|--------------|
 | `python3 -m gptme_lessons_extras.generate` | LLM lesson pipeline: `workflow` (analyze → generate → judge a conversation), `generate`, `evolve` (multi-variant, Pareto selection), `judge`, `deduplicate`. Drafts go to `knowledge/meta/lessons-draft/` |
 | `python3 -m gptme_lessons_extras.analytics` | Which lessons are referenced in gptme conversation logs; writes `knowledge/meta/lesson-usage-report.md` |
-
 | `python3 -m gptme_lessons_extras.discovery` | `recommend` lessons for context keywords, find `similar` lessons, list `duplicates` |
 | `gptme_lessons_extras.similarity` / `utils.similarity` | Keyword/content similarity and recency scoring (library) |
 | `analyze-lesson-usage.py`, `improve-lesson-keywords.py`, `detect-lesson-patterns.py`, `generate-review-prompts.py`, `create-pr.py` | Standalone maintenance scripts — run by path from `src/gptme_lessons_extras/` |
