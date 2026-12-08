@@ -13,8 +13,10 @@ The boundary is explicit and fails closed:
 * A reader reaches a file by naming it, by a glob that expands to it, or by a
   recursive ``grep -r`` / ``rg --hidden`` walk over a directory that contains
   it. Reach is decided from the filesystem, never from what the search pattern
-  matches. (A pattern-based check drops lines of a multiline quoted value that
-  have no ``=``, so ``grep -rn SECOND_SECRET .`` leaked the second line.)
+  matches. A symlink whose chain passes through a credential name counts as
+  that file (named, globbed, or met by a link-following walk). (A
+  pattern-based check drops lines of a multiline quoted value that have no
+  ``=``, so ``grep -rn SECOND_SECRET .`` leaked the second line.)
 * Only value-free output is allowed: ``grep``/``rg`` with ``-l``, ``-c`` or
   ``-q`` (file names, counts, exit status) using a short whitelist of other
   flags. Listing names with ``grep -o '^[A-Z_]+='`` is **not** supported: a
@@ -35,14 +37,16 @@ The boundary is explicit and fails closed:
   screen conservatively removes quote/escape characters first.
   Redirections to ``/dev/null`` and fd duplication (``2>&1``) are stripped
   first. For other unparseable text, a recursive ``grep``, any ``rg``/``ag``/
-  ``ack``, or a reader with a glob operand is denied even without a credential
+  ``ack``, a reader with a glob or file-listing ``$(ls ...)`` operand, or a
+  reader run by ``xargs`` / ``find -exec`` is denied even without a credential
   name, since it can reach one unnamed. Bodies of quoted-delimiter heredocs fed
   to ``git commit`` or ``gh`` (directly or through ``"$(cat <<'EOF'``) are
   message text and are not scanned this way.
 * Reader operands with brace expansion or Bash-specific bracket patterns
   (``[^...]``, POSIX character classes) are refused rather than approximated
-  with Python glob. Mixed quoted glob metacharacters and active globs are
-  refused too. Function definitions mentioning credentials are refused.
+  with Python glob; so are exclusion patterns using them, or a backslash in a
+  bracket set. Mixed quoted glob metacharacters and active globs are refused
+  too. Function definitions mentioning credentials are refused.
 * Positive rg globs are refused: they can include hidden files even without
   ``--hidden``. Negative exclusion globs remain supported.
 * Unknown grep/rg long options (including abbreviations) are refused; use
@@ -59,7 +63,9 @@ Override for a deliberate, scoped read: prefix ``AGENT_ALLOW_CREDENTIAL_READ=1``
 
 Not covered (this is a mistake guard, not a sandbox): xtrace (``bash -x``),
 ``env``/``systemctl`` dumps, unit-file reads, and any program not listed above
-(``curl -d @.env``, ``uv run``, ``make``). Deny reasons are generic and never
+(``curl -d @.env``, ``uv run``, ``make``), paths held in variables
+(``F=.env; cat $F``), hard links or copies, and relative symlink aliases once
+the cwd is unknown. Deny reasons are generic and never
 echo the command.
 
 Wire it in ``~/.claude/settings.json``::
@@ -167,6 +173,23 @@ def _is_cred_path(path: str) -> bool:
     return bool(_CRED_NAME_RE.match(os.path.basename(path)))
 
 
+def _links_to_cred(path: str) -> bool:
+    """True if *path* is a symlink whose chain passes through a credential name.
+
+    Each hop is checked, not only the final target: ``.env`` is often itself a
+    link to a file with an unremarkable name.
+    """
+    if os.path.isdir(path):  # e.g. a virtualenv called .env
+        return False
+    for _ in range(40):  # the kernel gives up on longer chains too
+        if not os.path.islink(path):
+            break
+        path = os.path.join(os.path.dirname(path), os.readlink(path))
+        if _is_cred_path(path):
+            return True
+    return False
+
+
 def _mentions(word: Word) -> bool:
     return bool(_CRED_MENTION_RE.search(word.value))
 
@@ -178,6 +201,11 @@ def _resolve(value: str, cwd: str | None) -> str:
     if cwd is None:
         raise _Unresolved
     return os.path.join(cwd, value)
+
+
+def _bash_only_bracket(pattern: str) -> bool:
+    """Negation, class, equivalence or collating syntax fnmatch does not share."""
+    return any(mark in pattern for mark in ("[^", "[:", "[=", "[."))
 
 
 class _Search:
@@ -293,6 +321,13 @@ class _Search:
             if self.operands[0].globs:
                 raise _Unresolved
             self.operands.pop(0)  # the pattern
+        # An exclusion may only be honored if fnmatch agrees with grep/rg.
+        # `[^e]` negates there but is a literal set here, so `.[^e]nv` would
+        # look like it excludes .env while the tool still reads it. A backslash
+        # inside a set differs the same way (`[\-z]` is not a range there).
+        for pat in (*self.excludes, *self.exclude_dirs):
+            if _bash_only_bracket(pat) or ("[" in pat and "\\" in pat):
+                raise _Unresolved
         self.value_free = self.names_only and self.clean
 
     def excluded(self, name: str) -> bool:
@@ -321,7 +356,12 @@ def _walk_reaches(root: str, search: _Search) -> bool:
         if seen > _WALK_MAX_ENTRIES or time.monotonic() > deadline:
             raise _Unresolved
         for name in files:
-            if _CRED_NAME_RE.match(name) and not search.excluded(name):
+            # grep -R / rg -L also open file links; --exclude and hidden-file
+            # rules apply to the link's name, not the target's.
+            is_cred = _CRED_NAME_RE.match(name) or (
+                search.follow_links and _links_to_cred(os.path.join(_dir, name))
+            )
+            if is_cred and not search.excluded(name):
                 # rg skips hidden files unless asked; grep -r does not.
                 if search.hidden or not name.startswith("."):
                     return True
@@ -341,7 +381,7 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
         # Flattening would reactivate quoted metacharacters in directory names.
         # Refuse mixed literal/pattern metacharacters rather than mis-glob them.
         raise _Unresolved
-    if word.globs and any(mark in value for mark in ("[^", "[:", "[=", "[.")):
+    if word.globs and _bash_only_bracket(value):
         # Bash negation, character classes, equivalence and collating symbols
         # do not share Python fnmatch semantics. Refuse rather than miss files.
         raise _Unresolved
@@ -360,7 +400,11 @@ def _operand_reaches(word: Word, cwd: str | None, search: _Search | None) -> boo
     if word.globs or value.startswith("~"):
         paths = glob.glob(_resolve(value, cwd))
     for path in paths:
-        if _is_cred_path(path) and not (
+        # A relative name cannot be checked for links once cwd is unknown.
+        alias = (
+            cwd is not None or os.path.isabs(os.path.expanduser(path))
+        ) and _links_to_cred(_resolve(path, cwd))
+        if (alias or _is_cred_path(path)) and not (
             search and search.excluded(os.path.basename(path))
         ):
             return True
@@ -464,8 +508,24 @@ def _raw_mentions(command: str) -> bool:
     # Relevance screen only, not a shell parser: remove quote/escape characters
     # conservatively so `.e"nv"` and `.e\\nv` do not hide a literal filename
     # when unsupported syntax prevents tokenization. False positives are safe.
-    normalized = command.translate(str.maketrans("", "", "'\"\\"))
-    return bool(_CRED_MENTION_RE.search(normalized))
+    return any(
+        _CRED_MENTION_RE.search(text.translate(_QUOTE_CHARS))
+        for text in _with_continuations_joined(command)
+    )
+
+
+_QUOTE_CHARS = str.maketrans("", "", "'\"\\")
+# Backslash-newline, but not an escaped backslash at the end of a line.
+_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
+
+
+def _with_continuations_joined(text: str) -> tuple[str, str]:
+    """Both readings of *text*, for screens that may only add denials.
+
+    Bash joins continuation lines, but not inside comments or quoted heredoc
+    bodies, so replacing the original could hide a command on the next line.
+    """
+    return text, _CONTINUATION_RE.sub(r"\1", text)
 
 
 # Redirections that cannot change what a reader opens or prints: discards to
@@ -476,13 +536,28 @@ _HARMLESS_REDIRECT_RE = re.compile(
     r"(?<![^\s;&|])(?:&>>?|\d*>>?)\s*/dev/null(?![^\s;&|])"
     r"|(?<![^\s;&|])\d*>&\d+(?![^\s;&|])"
 )
+_READER_ALT = "(?:" + "|".join(sorted(_READERS)) + ")"
+_WORD_END = r"(?=[\s;&|)`}]|$)"
+# `rest` is a lookahead so one reader's arguments cannot swallow the next
+# (`cat x $(rg KEY)`).
 _RISKY_READER_RE = re.compile(
-    r"(?:^|[\s;&|(`{])(?P<name>" + "|".join(sorted(_READERS)) + r")(?=[\s;&|)`}]|$)"
-    r"(?P<rest>[^;&|\n]*)"
+    r"(?:^|[\s;&|(`{])(?:[^\s;&|()`{}]*/)?"
+    rf"(?P<name>{_READER_ALT}){_WORD_END}"
+    r"(?=(?P<rest>[^;&|\n]*))"
 )
 _RECURSIVE_FLAG_RE = re.compile(
     r"(?:^|\s)(?:-[A-Za-z]*[rR][A-Za-z]*|--(?:dereference-)?recursive"
-    r"|--directories=recurse|-d\s*recurse)(?=\s|$)"
+    r"|(?:--directories(?:=|\s+)|-[A-Za-z]*d\s*)recurse)(?=[\s)`}]|$)"
+)
+# A substitution that lists files hands the reader names the text never spells.
+_LISTED_OPERAND_RE = re.compile(
+    r"(?:\$\(|`)\s*(?:[^\s;&|()`]*/)?(?:ls|find|fd|git\s+ls-files)(?![\w\-])"
+)
+# A reader run by xargs or find -exec gets its operands at run time.
+_INDIRECT_READER_RE = re.compile(
+    r"(?<![\w.\-])(?:xargs(?![\w\-])[^;&|\n]*?[\s/]"
+    r"|find(?![\w\-])[^;&|\n]*?\s-(?:exec|ok)(?:dir)?\s+(?:[^\s;&|]*/)?)"
+    rf"{_READER_ALT}{_WORD_END}"
 )
 
 
@@ -557,18 +632,29 @@ def _unparseable_reader_risk(command: str) -> bool:
     """Heuristic for unparseable text: a reader that can reach .env unnamed.
 
     Used only after the tokenizer gave up. Blocks a reader that recurses
-    (grep -r, any rg/ag/ack, which walk trees) or takes a glob operand, since
-    those reach credential files without the text ever naming one. False
-    positives are acceptable; the override prefix covers deliberate reads.
+    (grep -r, any rg/ag/ack, which walk trees), takes a glob or a file-listing
+    substitution as operand, or is run by xargs / find -exec, since those reach
+    credential files without the text ever naming one. False positives are
+    acceptable; rewriting as simple commands avoids them.
     """
-    text = _drop_printed_heredocs(command).translate(str.maketrans("", "", "'\"\\"))
+    # Heredocs are dropped before joining lines: joining first could erase a
+    # terminator Bash honors and hide the commands after it.
+    return any(
+        _text_reader_risk(text.translate(_QUOTE_CHARS))
+        for text in _with_continuations_joined(_drop_printed_heredocs(command))
+    )
+
+
+def _text_reader_risk(text: str) -> bool:
+    if _INDIRECT_READER_RE.search(text):
+        return True
     for match in _RISKY_READER_RE.finditer(text):
         name, rest = match.group("name"), match.group("rest")
         if name in {"rg", "ag", "ack"}:
             return True
         if name in _GREPS and _RECURSIVE_FLAG_RE.search(rest):
             return True
-        if re.search(r"[*?\[]", rest):
+        if re.search(r"[*?\[]", rest) or _LISTED_OPERAND_RE.search(rest):
             return True
     return False
 
@@ -585,7 +671,14 @@ def evaluate(command: str, cwd: str | None = None) -> str | None:
         if _raw_mentions(command) or _unparseable_reader_risk(stripped):
             return UNSUPPORTED_REASON
         return None
-    here: str | None = cwd or os.getcwd()
+    here: str | None = cwd
+    if not here:
+        try:
+            here = os.getcwd()
+        except OSError:
+            # Deleted cwd. Treat it as unknown, so reads that depend on it are
+            # refused instead of the hook crashing and allowing the command.
+            here = None
     reader_env = set()
     if "POSIXLY_CORRECT" in os.environ:
         reader_env.add("POSIXLY_CORRECT")

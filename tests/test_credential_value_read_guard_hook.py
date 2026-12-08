@@ -769,3 +769,204 @@ def test_subprocess_replay_matches_in_process() -> None:
     assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert run("grep -q KEY .env") == ""
     assert run("echo hello") == ""
+
+
+# --- #2949: exclusion syntax, unknown cwd, symlink aliases ----------------
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--exclude='.[^e]nv'",
+        "--exclude='.[[:digit:]]nv'",
+        r"--exclude='.[\-z]nv'",
+    ],
+)
+def test_exclusion_fnmatch_would_misread_is_refused(tree: Path, option: str) -> None:
+    # Everything else reachable is excluded, so only the odd pattern decides.
+    assert _denied(
+        f"grep -r {option} --exclude='*.toml' --exclude='.env?*' SECOND_SECRET .", tree
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -r --exclude-dir='[^s]ub' --exclude=.env SECOND_SECRET .",
+        "rg --hidden -g '!.[^e]nv' -g '!*.toml' -g '!.env?*' SECOND_SECRET",
+        "rg --hidden --glob='!.[^e]nv' -g '!*.toml' -g '!.env?*' SECOND_SECRET",
+        "grep -c --exclude='[^a]' SECOND_SECRET .env",
+    ],
+)
+def test_other_exclusion_options_are_refused(tree: Path, command: str) -> None:
+    assert _denied(command, tree)
+
+
+def test_plain_exclusions_are_still_honored(tree: Path) -> None:
+    assert not _denied(
+        "grep -r --exclude='.[!x]nv' --exclude='.env.*' --exclude='*.toml' key .", tree
+    )
+
+
+def _no_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gone() -> str:
+        raise FileNotFoundError("cwd deleted")
+
+    monkeypatch.setattr(guard.os, "getcwd", gone)
+
+
+@pytest.mark.parametrize(
+    "command", ["grep -r KEY .", "rg KEY", "cat .e*", "cat .env", "grep -rn KEY"]
+)
+def test_unavailable_cwd_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    _no_cwd(monkeypatch)
+    assert _denied(command)
+
+
+@pytest.mark.parametrize("command", ["ls", "cat notes.txt", "git status"])
+def test_unavailable_cwd_leaves_unrelated_commands_alone(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    _no_cwd(monkeypatch)
+    assert not _denied(command)
+
+
+def test_hook_process_in_deleted_cwd_denies(tmp_path: Path) -> None:
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "grep -r KEY ."}}
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'cd "$1" && rmdir "$1" && exec "$2" "$3"',
+            "_",
+            str(gone),
+            sys.executable,
+            str(_GUARD_PATH),
+        ],
+        input=payload,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == (
+        "deny"
+    )
+
+
+@pytest.fixture()
+def aliased(tmp_path: Path) -> Path:
+    """Links to a .env that is itself a link to an unremarkably named file."""
+    (tmp_path / "values").write_text("KEY=v\n")
+    (tmp_path / ".env").symlink_to("values")
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "settings").symlink_to("../.env")
+    (tmp_path / "work" / "again").symlink_to(tmp_path / "work" / "settings")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat work/settings",
+        "cat work/again",
+        "cat work/sett*",
+        "grep KEY work/settings",
+        "dd if=work/settings",
+        "grep -R KEY work",
+        "rg -L KEY work",
+        "grep -R --exclude=values KEY work",
+    ],
+)
+def test_symlink_alias_of_credential_file_is_denied(
+    aliased: Path, command: str
+) -> None:
+    assert _denied(command, aliased)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # grep -r and rg without -L do not open links met during the walk.
+        "grep -r KEY work",
+        "rg KEY work",
+        # Exclusions apply to the link's own name.
+        "grep -R --exclude=settings --exclude=again KEY work",
+        "grep -c KEY work/settings",
+        "wc -l work/settings",
+    ],
+)
+def test_symlink_alias_unread_or_value_free_is_allowed(
+    aliased: Path, command: str
+) -> None:
+    assert not _denied(command, aliased)
+
+
+def test_absolute_alias_is_denied_after_cd(aliased: Path) -> None:
+    assert _denied(f"cd /tmp && cat {aliased}/work/settings", aliased)
+
+
+def test_link_to_directory_named_like_credential_file_is_walked(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").mkdir()  # a virtualenv, not a values file
+    (tmp_path / "venv").symlink_to(".env")
+    assert not _denied("grep -r KEY venv", tmp_path)
+
+
+def test_ordinary_symlink_and_link_loop_are_allowed(tmp_path: Path) -> None:
+    (tmp_path / "a").write_text("x\n")
+    (tmp_path / "link").symlink_to("a")
+    (tmp_path / "loop").symlink_to("loop")
+    assert not _denied("cat link loop", tmp_path)
+
+
+# --- #2949: forms the unparseable path used to allow ----------------------
+
+UNPARSEABLE_REACH = [
+    "(/usr/bin/grep -r KEY .)",
+    "(grep \\\n -r KEY .)",
+    "(gr\\\nep -r KEY .)",
+    "cat .en\\\nv",
+    "# note\\\nrg KEY > out",
+    "(grep --directories recurse KEY .)",
+    "(grep -nd recurse KEY .)",
+    "(grep KEY . -d recurse)",
+    "cat $(ls -A)",
+    "cat `ls -A`",
+    "grep K $(find . -type f)",
+    "head $(git ls-files)",
+    'echo "$(find . -type f -exec cat {} +)"',
+    'echo "$(find . -type f -exec /bin/cat {} \\;)"',
+    'echo "$(find . -type f | xargs cat)"',
+    'echo "$(find . -type f -print0 | xargs -0 -n 1 head)"',
+    "cat VERSION $(rg KEY .)",
+    # An escaped backslash does not continue the line.
+    "echo a\\\\\nrg KEY > out",
+    # A continuation must not erase the heredoc terminator Bash honors.
+    "git commit -F - <<'EOF'\ntext \\\nEOF\nrg KEY .\nEOF\n",
+]
+
+
+@pytest.mark.parametrize("command", UNPARSEABLE_REACH)
+def test_unparseable_unnamed_reach_is_denied(command: str) -> None:
+    assert _denied(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "$(cat VERSION)"',
+        'grep -n "$(git rev-parse HEAD)" notes.txt',
+        'echo "$(find . -name x | xargs wc -l)"',
+        'echo "$(find . -type f -exec wc -l {} +)"',
+        "ls $(find . -type d)",
+    ],
+)
+def test_unparseable_without_reader_reach_is_allowed(command: str) -> None:
+    assert not _denied(command)
