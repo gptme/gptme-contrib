@@ -728,6 +728,8 @@ class SubscriptionManager:
         for sub in self.capacity_aware_fallback_order(now=current_time):
             if sub == active:
                 continue
+            if self.slot_credential_is_stale(sub, now=current_time)[0]:
+                continue
             pressure = self._pressure_from_observation(
                 observations.get(sub, {}), current_time
             )
