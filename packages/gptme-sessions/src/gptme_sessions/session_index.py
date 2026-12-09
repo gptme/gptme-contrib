@@ -22,7 +22,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -311,6 +311,15 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
 }
 
 
+def source_fingerprint(source: Path) -> tuple[int, int]:
+    """Return the live indexed fingerprint, including native log companions.
+
+    Call only after authorizing the source path; companion detection may inspect
+    the source. Filesystem errors propagate to the caller.
+    """
+    return _source_fingerprint(source)
+
+
 def _source_fingerprint(source: Path) -> tuple[int, int]:
     """Size and mtime that change whenever the indexed content can change.
 
@@ -569,6 +578,56 @@ class IndexSearch:
     results: list[SearchResult] = field(default_factory=list)
     partial: bool = False  # no turn matched every term; ranked by any-term match
     updated_at: str | None = None
+    source_fingerprints: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+
+# The caller owns authorization (logs root, harness, symlinks, test exclusions).
+# Values bind that allowlist to the indexed source generation. None preserves
+# the CLI's unscoped snapshot behavior; an empty mapping permits no sources.
+SourceScope = Mapping[Path, tuple[int, int]]
+
+
+def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
+    """Use a temp relation, not one SQL parameter per allowed transcript."""
+    conn.execute(
+        "CREATE TEMP TABLE allowed_sources (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER)"
+    )
+    rows = []
+    for source, expected in sources.items():
+        source = Path(source)
+        canonical = source.resolve()
+        if source != canonical:
+            raise SessionIndexError("source scope requires exact canonical absolute paths")
+        if len(expected) != 2 or any(type(value) is not int or value < 0 for value in expected):
+            raise SessionIndexError("invalid source fingerprint")
+        try:
+            if _source_fingerprint(source) != expected:
+                continue
+        except OSError:
+            continue
+        rows.append((str(source), *expected))
+    conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?)", rows)
+
+
+def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]:
+    row = conn.execute(
+        "SELECT f.size, f.mtime_ns FROM files f JOIN allowed_sources a"
+        " ON a.path = f.path AND a.size = f.size AND a.mtime_ns = f.mtime_ns"
+        " WHERE f.path = ? AND f.error IS NULL",
+        (source,),
+    ).fetchone()
+    if row is None:
+        raise SessionIndexError("stale indexed source; rebuild the index and search again")
+    expected = (row[0], row[1])
+    try:
+        if Path(source).resolve() != Path(source):
+            raise SessionIndexError("stale source path changed; search again")
+        current = _source_fingerprint(Path(source))
+    except OSError as exc:
+        raise SessionIndexError("stale indexed source; search again") from exc
+    if current != expected:
+        raise SessionIndexError("stale indexed source; search again")
+    return expected
 
 
 def _ranked_turns(
@@ -579,6 +638,8 @@ def _ranked_turns(
     role: str | None,
     file_path: str | None,
     max_results: int,
+    scoped: bool = False,
+    exclude_roles: tuple[str, ...] = (),
 ) -> list[tuple[Any, ...]]:
     """The best turns of the best sessions, ranked by each session's best turn.
 
@@ -587,6 +648,15 @@ def _ranked_turns(
     """
     where = ["turns_fts MATCH ?"]
     params: list[Any] = [match]
+    if scoped:
+        where.append(
+            "EXISTS (SELECT 1 FROM allowed_sources a JOIN files f ON f.path = a.path"
+            " AND f.size = a.size AND f.mtime_ns = a.mtime_ns"
+            " WHERE a.path = s.path AND f.error IS NULL)"
+        )
+    if exclude_roles:
+        where.append("t.role NOT IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(exclude_roles))
     if harness:
         where.append("s.harness = ?")
         params.append(harness)
@@ -600,9 +670,10 @@ def _ranked_turns(
     if file_path:
         touched = (
             " AND EXISTS (SELECT 1 FROM turn_rows f WHERE f.session_key = r.key"
-            " AND instr(lower(f.text), lower(?)))"
+            " AND instr(lower(f.text), lower(?))"
+            " AND f.role NOT IN (SELECT value FROM json_each(?)))"
         )
-        params.append(file_path)
+        params.extend((file_path, json.dumps(exclude_roles)))
     sql = f"""
         WITH m AS MATERIALIZED (
             SELECT s.key AS key, s.path AS path, t.id AS id, t.seq AS seq, t.role AS role,
@@ -635,11 +706,16 @@ def _snippet(conn: sqlite3.Connection, match: str, turn_id: int) -> str:
     return text if len(text) <= SNIPPET_CHARS else text[:SNIPPET_CHARS] + "…"
 
 
-def _summary(conn: sqlite3.Connection, session_key: int) -> str | None:
+def _summary(
+    conn: sqlite3.Connection,
+    session_key: int,
+    exclude_roles: tuple[str, ...] = (),
+) -> str | None:
     rows = conn.execute(
         "SELECT role, substr(text, 1, 2000) FROM turn_rows WHERE session_key = ?"
-        " AND role IN ('user', 'assistant') AND tool_name IS NULL ORDER BY seq LIMIT 10",
-        (session_key,),
+        " AND role IN ('user', 'assistant') AND tool_name IS NULL"
+        " AND role NOT IN (SELECT value FROM json_each(?)) ORDER BY seq LIMIT 10",
+        (session_key, json.dumps(exclude_roles)),
     )
     return _extract_summary([NormalizedMessage(role=r, content=t) for r, t in rows])
 
@@ -653,11 +729,18 @@ def search_index(
     max_results: int = 10,
     role: str | None = None,
     file_path: str | None = None,
+    sources: SourceScope | None = None,
+    exclude_roles: tuple[str, ...] = (),
 ) -> IndexSearch:
     """Ranked full-text search, best sessions first.
 
     Every term must occur in the same turn; when nothing does, falls back to
-    any-term matching and says so through ``partial``.
+    any-term matching and says so through ``partial``. ``sources`` is an optional
+    canonical-path allowlist with expected (size, mtime_ns) fingerprints; only
+    unchanged indexed sources participate, before ranking/LIMIT. Scoped results
+    always cite exact source paths and include their snapshot fingerprints.
+    The caller owns root/harness authorization; metadata checks are best-effort
+    mutation detection, not an atomic snapshot of source files and SQLite.
     """
     terms = query_terms(query)
     with closing(open_reader(path)) as conn:
@@ -665,13 +748,35 @@ def search_index(
         # replaces sessions (SQLite may reuse their integer keys).
         conn.execute("BEGIN")
         out = IndexSearch(updated_at=updated_at(conn))
+        if sources is not None:
+            _prepare_scope(conn, sources)
         if not terms:
             return out
         match = " ".join(terms)
-        rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
+        rows = _ranked_turns(
+            conn,
+            match,
+            harness,
+            days,
+            role,
+            file_path,
+            max_results,
+            sources is not None,
+            exclude_roles,
+        )
         if not rows and len(terms) > 1:
             match = " OR ".join(terms)
-            rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
+            rows = _ranked_turns(
+                conn,
+                match,
+                harness,
+                days,
+                role,
+                file_path,
+                max_results,
+                sources is not None,
+                exclude_roles,
+            )
             out.partial = bool(rows)
         grouped: dict[int, SearchResult] = {}
         for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id in rows:
@@ -689,10 +794,10 @@ def search_index(
                     path=p,
                     hit_count=hits,
                     started_at=started,
-                    summary=_summary(conn, key),
+                    summary=_summary(conn, key, exclude_roles),
                 )
             # Copies of a session share its id; only the path tells them apart.
-            cited = session_id if same_id == 1 else p
+            cited = session_id if sources is None and same_id == 1 else p
             result.snippets.append(
                 Snippet(
                     role=turn_role,
@@ -701,6 +806,10 @@ def search_index(
                 )
             )
         out.results = list(grouped.values())
+        if sources is not None:
+            out.source_fingerprints = {
+                result.path: _scope_fingerprint(conn, result.path) for result in out.results
+            }
         return out
 
 
@@ -760,24 +869,50 @@ def read_turns(
     offset: int = 0,
     find: str | None = None,
     path: Path | None = None,
+    sources: SourceScope | None = None,
+    exclude_roles: tuple[str, ...] = (),
 ) -> tuple[str, int, list[Turn]]:
     """Verbatim turns around ``seq``: (session_id, session turn count, turns).
 
     ``offset`` skips characters in the turn at ``around``, to page through one
     that is longer than ``max_chars``; ``find`` picks the offset so that the
-    first case-insensitive occurrence of a string is shown.
+    first case-insensitive occurrence of a string is shown. With ``sources``,
+    only exact canonical source paths are resolved, fingerprints are checked in
+    the same SQLite snapshot as turns and against the live source before/after
+    fetching, and stale receipts fail instead of silently changing coordinates.
+    ``exclude_roles`` omits roles without renumbering seq; an excluded center
+    turn is refused. Unscoped CLI reads retain their cached-snapshot behavior.
     """
     session_ref, cited = parse_citation(ref)
+    if sources is not None and Path(ref) in sources:
+        session_ref, cited = ref, None
     with closing(open_reader(path)) as conn:
         conn.execute("BEGIN")
-        try:
-            key, session_id, total = _resolve_session(conn, session_ref)
-        except SessionIndexError:
-            # A session id may itself end in ":<digits>".
-            if cited is None:
-                raise
-            key, session_id, total = _resolve_session(conn, ref)
-            cited = None
+        if sources is not None:
+            # Scoped callers must cite the exact source, never an id/prefix that
+            # could resolve to a different root after another copy is indexed.
+            if Path(session_ref) not in sources:
+                raise SessionIndexError(
+                    "citation is outside the source scope; use an exact source path"
+                )
+            _prepare_scope(conn, {Path(session_ref): sources[Path(session_ref)]})
+            _scope_fingerprint(conn, session_ref)
+            row = conn.execute(
+                "SELECT key, session_id, turn_count FROM sessions WHERE path = ?",
+                (session_ref,),
+            ).fetchone()
+            if row is None:
+                raise SessionIndexError("no indexed session in source scope")
+            key, session_id, total = row
+        else:
+            try:
+                key, session_id, total = _resolve_session(conn, session_ref)
+            except SessionIndexError:
+                # A session id may itself end in ":<digits>".
+                if cited is None:
+                    raise
+                key, session_id, total = _resolve_session(conn, ref)
+                cited = None
         center = around if around is not None else cited
         if center is None:
             center = 0
@@ -785,6 +920,13 @@ def read_turns(
             raise SessionIndexError(
                 f"{session_id} has turns 0..{total - 1}; there is no turn {center}"
             )
+        if exclude_roles:
+            row = conn.execute(
+                "SELECT role FROM turn_rows WHERE session_key = ? AND seq = ?",
+                (key, center),
+            ).fetchone()
+            if row is not None and row[0] in exclude_roles:
+                raise SessionIndexError("cited turn has an excluded role")
         if find:
             # lower() maps only ASCII in SQLite, so positions match the stored text.
             hit = conn.execute(
@@ -800,12 +942,25 @@ def read_turns(
             " THEN session_id ELSE path END FROM sessions WHERE key = ?",
             (session_id, key),
         ).fetchone()[0]
+        if sources is not None:
+            citation_ref = session_ref
         rows = conn.execute(
             "SELECT seq, ts, role, tool_name, is_error,"
             " substr(text, CASE WHEN seq = ? THEN ? ELSE 1 END, ?), length(text)"
-            " FROM turn_rows WHERE session_key = ? AND seq BETWEEN ? AND ? ORDER BY seq",
-            (center, offset + 1, max_chars, key, center - window, center + window),
+            " FROM turn_rows WHERE session_key = ? AND seq BETWEEN ? AND ?"
+            " AND role NOT IN (SELECT value FROM json_each(?)) ORDER BY seq",
+            (
+                center,
+                offset + 1,
+                max_chars,
+                key,
+                center - window,
+                center + window,
+                json.dumps(exclude_roles),
+            ),
         ).fetchall()
+        if sources is not None:
+            _scope_fingerprint(conn, session_ref)
     turns = [
         Turn(
             f"{citation_ref}:{seq}",
