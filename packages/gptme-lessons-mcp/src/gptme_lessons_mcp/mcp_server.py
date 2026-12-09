@@ -53,6 +53,63 @@ def _load_index():
     return LessonIndex()
 
 
+def _posix_path(p: str | Path) -> str:
+    """Normalize a path to POSIX form without resolving it."""
+    return str(p).replace("\\", "/")
+
+
+def _path_query_forms(query: str) -> tuple[str, ...]:
+    """Query plus a `.md` variant when the caller omitted the extension.
+
+    `commit.md` stays `commit.md`. `git-workflow` also tries `git-workflow.md`,
+    but never a looser substring such as `pre-commit.md`.
+    """
+    q = _posix_path(query).strip()
+    if q.startswith("./"):
+        q = q[2:]
+    q = q.rstrip("/")
+    if not q:
+        return ()
+    forms = [q]
+    name = q.rsplit("/", 1)[-1]
+    if "." not in name:
+        forms.append(f"{q}.md")
+    return tuple(forms)
+
+
+def _is_exact_lesson_path(lesson_path: Path, query: str, lesson_dirs: list) -> bool:
+    """True if query is this lesson's absolute path or path relative to a lessons dir."""
+    full = _posix_path(lesson_path)
+    for q in _path_query_forms(query):
+        if full == q:
+            return True
+        if q.startswith("/"):
+            try:
+                resolved = _posix_path(Path(lesson_path).resolve())
+                if resolved == _posix_path(Path(q).resolve()):
+                    return True
+            except OSError:
+                pass
+        for d in lesson_dirs:
+            root = _posix_path(d).rstrip("/")
+            if full == f"{root}/{q}":
+                return True
+    return False
+
+
+def _is_boundary_path_suffix(lesson_path: Path, query: str) -> bool:
+    """True if query is a `/`-delimited suffix of the lesson path.
+
+    `commit.md` matches `tools/commit.md` and not `tools/pre-commit.md`.
+    `tools/x.md` matches `.../tools/x.md` and not `.../devtools/x.md`.
+    """
+    full = _posix_path(lesson_path)
+    for q in _path_query_forms(query):
+        if full == q or full.endswith("/" + q):
+            return True
+    return False
+
+
 def _lesson_to_dict(lesson, include_body: bool = True, max_body: int = 2000) -> dict:
     """Serialize a Lesson to a plain dict for MCP return."""
     result = {
@@ -152,7 +209,8 @@ def get_lesson(path: str) -> dict:
     """Get the full content of a lesson by its relative path or title substring.
 
     Prefer using the `path` value returned by `match_lessons` or `list_lessons`.
-    If an exact path is not found, falls back to substring match on lesson title.
+    Matching order: exact absolute path or path relative to a lessons directory,
+    then a `/`-boundary path suffix, then a title substring.
 
     Args:
         path: Relative file path (e.g. "tools/git-safe-commit.md") or title
@@ -166,13 +224,16 @@ def get_lesson(path: str) -> dict:
         return {"error": "No lesson found for an empty path"}
 
     index = _load_index()
+    lesson_dirs = list(getattr(index, "lesson_dirs", None) or _extra_lesson_dirs or [])
 
-    # Try exact path match (substring of full path)
     for lesson in index.lessons:
-        if path in str(lesson.path):
+        if _is_exact_lesson_path(lesson.path, path, lesson_dirs):
             return _lesson_to_dict(lesson, max_body=10000)
 
-    # Fallback: title substring
+    for lesson in index.lessons:
+        if _is_boundary_path_suffix(lesson.path, path):
+            return _lesson_to_dict(lesson, max_body=10000)
+
     path_lower = path.lower()
     for lesson in index.lessons:
         if path_lower in lesson.title.lower():

@@ -5,11 +5,24 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from gptme_lessons_mcp.mcp_server import get_lesson, list_categories, list_lessons, match_lessons
+from gptme_lessons_mcp.mcp_server import (
+    _is_boundary_path_suffix,
+    _is_exact_lesson_path,
+    get_lesson,
+    list_categories,
+    list_lessons,
+    match_lessons,
+)
+
+FAKE_LESSONS_DIR = Path("/tmp/fake/lessons")
 
 
 def _make_mock_lesson(
-    title="Test Lesson", category="tools", keywords=None, body="# Test\n\nContent."
+    title="Test Lesson",
+    category="tools",
+    keywords=None,
+    body="# Test\n\nContent.",
+    path: Path | None = None,
 ):
     """Create a mock Lesson object."""
     lesson = MagicMock()
@@ -17,7 +30,7 @@ def _make_mock_lesson(
     lesson.category = category
     lesson.description = "A test lesson."
     lesson.body = body
-    lesson.path = Path(f"/tmp/fake/lessons/{category}/{title.lower().replace(' ', '-')}.md")
+    lesson.path = path or FAKE_LESSONS_DIR / category / f"{title.lower().replace(' ', '-')}.md"
     lesson.metadata.keywords = keywords or ["test", "example"]
     lesson.metadata.status = "active"
     lesson.metadata.name = None
@@ -35,6 +48,7 @@ def mock_index():
     with patch("gptme_lessons_mcp.mcp_server._load_index") as mock_load:
         idx = MagicMock()
         idx.lessons = lessons
+        idx.lesson_dirs = [FAKE_LESSONS_DIR]
         mock_load.return_value = idx
         yield mock_load, lessons
 
@@ -101,10 +115,11 @@ def test_list_lessons_no_body(mock_index):
 
 
 def test_get_lesson_by_path(mock_index):
-    """get_lesson finds a lesson by path substring."""
+    """get_lesson finds a lesson by filename or relative path."""
     results = get_lesson("git-workflow")
     assert results.get("title") == "Git Workflow"
     assert "body" in results
+    assert get_lesson("tools/git-workflow.md").get("title") == "Git Workflow"
 
 
 def test_get_lesson_by_title(mock_index):
@@ -124,6 +139,98 @@ def test_get_lesson_empty_path(mock_index):
     results = get_lesson("")
     assert "error" in results
     assert results.get("title") is None
+
+
+def test_get_lesson_prefers_exact_filename_over_substring(mock_index):
+    """get_lesson('commit.md') returns commit.md, not pre-commit.md (#2994)."""
+    _, lessons = mock_index
+    lessons[:] = [
+        _make_mock_lesson(
+            "Pre-commit hooks",
+            "tools",
+            path=FAKE_LESSONS_DIR / "tools" / "pre-commit.md",
+        ),
+        _make_mock_lesson(
+            "Commit messages",
+            "tools",
+            path=FAKE_LESSONS_DIR / "tools" / "commit.md",
+        ),
+    ]
+    results = get_lesson("commit.md")
+    assert results.get("title") == "Commit messages"
+    assert "error" not in results
+
+
+def test_get_lesson_relative_path_does_not_match_devtools(mock_index):
+    """get_lesson('tools/x.md') does not resolve to devtools/x.md (#2994)."""
+    _, lessons = mock_index
+    lessons[:] = [
+        _make_mock_lesson(
+            "Devtools X",
+            "devtools",
+            path=FAKE_LESSONS_DIR / "devtools" / "x.md",
+        ),
+        _make_mock_lesson("Tools X", "tools", path=FAKE_LESSONS_DIR / "tools" / "x.md"),
+    ]
+    results = get_lesson("tools/x.md")
+    assert results.get("title") == "Tools X"
+
+
+def test_get_lesson_title_not_confused_by_dir_name(mock_index):
+    """A title query is not captured by a lessons-root whose path contains it (#2994)."""
+    _, lessons = mock_index
+    lessons[:] = [
+        _make_mock_lesson(
+            "Unrelated",
+            "other",
+            path=Path("/home/user/workflow-lessons/other/unrelated.md"),
+        ),
+        _make_mock_lesson(
+            "Workflow checklist",
+            "workflow",
+            path=Path("/home/user/other-lessons/workflow-checklist.md"),
+        ),
+    ]
+    results = get_lesson("workflow")
+    assert results.get("title") == "Workflow checklist"
+
+
+def test_get_lesson_prefers_relative_to_lessons_dir(mock_index):
+    """A filename query prefers a lesson sitting directly in the lessons dir."""
+    _, lessons = mock_index
+    lessons[:] = [
+        _make_mock_lesson(
+            "Nested commit",
+            "tools",
+            path=FAKE_LESSONS_DIR / "tools" / "commit.md",
+        ),
+        _make_mock_lesson("Root commit", "tools", path=FAKE_LESSONS_DIR / "commit.md"),
+    ]
+    results = get_lesson("commit.md")
+    assert results.get("title") == "Root commit"
+
+
+def test_get_lesson_by_absolute_path(mock_index):
+    """get_lesson accepts the absolute path returned by list_lessons."""
+    _, lessons = mock_index
+    target = lessons[1]
+    results = get_lesson(str(target.path))
+    assert results.get("title") == target.title
+
+
+def test_boundary_suffix_helpers():
+    """Path helpers match on `/` boundaries, not raw substrings."""
+    commit = FAKE_LESSONS_DIR / "tools" / "commit.md"
+    pre_commit = FAKE_LESSONS_DIR / "tools" / "pre-commit.md"
+    devtools = FAKE_LESSONS_DIR / "devtools" / "x.md"
+    tools = FAKE_LESSONS_DIR / "tools" / "x.md"
+
+    assert _is_boundary_path_suffix(commit, "commit.md")
+    assert not _is_boundary_path_suffix(pre_commit, "commit.md")
+    assert _is_boundary_path_suffix(tools, "tools/x.md")
+    assert not _is_boundary_path_suffix(devtools, "tools/x.md")
+    assert _is_exact_lesson_path(commit, "tools/commit.md", [FAKE_LESSONS_DIR])
+    assert not _is_exact_lesson_path(pre_commit, "commit.md", [FAKE_LESSONS_DIR])
 
 
 def test_list_categories(mock_index):
