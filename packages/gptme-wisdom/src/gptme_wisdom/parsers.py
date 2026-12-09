@@ -36,8 +36,9 @@ _BOOK_NOISE_RE = re.compile(
 )
 # Markdown ATX headers: capture level + text. CommonMark allows up to three
 # leading spaces; four or more is an indented code block, where a leading "#"
-# is a comment, not a heading.
-_BOOK_HEADER_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*$")
+# is a comment, not a heading. A closing "#" run is only stripped when
+# whitespace precedes it, so "C#" and "F#" keep their "#".
+_BOOK_HEADER_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+)?\s*$")
 # Numbered section headers like "2.1.3 Foo" (chapter-style "1 Foo" excluded —
 # too easily confused with ordinary numbered prose).
 _BOOK_NUMBERED_RE = re.compile(r"^(\d+(?:\.\d+)+)\s+\S.*$")
