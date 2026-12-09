@@ -208,6 +208,29 @@ def test_image_placeholder_never_replaces_real_output(output, image_first):
     assert messages[0].tool_result == messages[0].content == output
 
 
+def test_image_completion_replaces_progress_error_without_replacing_text():
+    messages = _normalize_grok(
+        [
+            {
+                "type": "tool_call_update",
+                "toolCallId": "img-1",
+                "status": "in_progress",
+                "rawOutput": {"output": "retrying", "exit_code": 1},
+            },
+            {
+                "type": "tool_call_update",
+                "toolCallId": "img-1",
+                "status": "completed",
+                "content": [{"content": {"type": "image", "mimeType": "image/png"}}],
+                "rawOutput": {"exit_code": 0},
+            },
+        ]
+    )
+    assert len(messages) == 1
+    assert messages[0].tool_result == "retrying"
+    assert not messages[0].is_error
+
+
 def test_image_read_result_keeps_a_placeholder():
     # read_file on a PNG: the update carries an image block, no text, and an
     # ImageContent rawOutput with no FileContent text to fall back on.

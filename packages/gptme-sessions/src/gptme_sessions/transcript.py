@@ -1040,7 +1040,7 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                 results[call_id] = previous
         else:
             if placeholder and previous.content and call_id not in placeholder_results:
-                previous.is_error |= is_error
+                previous.is_error = is_error if authoritative else (previous.is_error or is_error)
                 return
             if authoritative or (text and not placeholder and call_id in placeholder_results):
                 previous.content = text
