@@ -269,6 +269,20 @@ def open_reader(path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]:
+    """``{source path: (size, mtime_ns)}`` of every source indexed without error.
+
+    Compare with :func:`source_fingerprint` to tell which sources the index
+    snapshot covers, which changed since the last build, and which are missing.
+    Raises :class:`IndexMissing` if the index is unusable.
+    """
+    with closing(open_reader(path)) as conn:
+        return {
+            row[0]: (row[1], row[2])
+            for row in conn.execute("SELECT path, size, mtime_ns FROM files WHERE error IS NULL")
+        }
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
