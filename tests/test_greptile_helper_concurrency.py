@@ -117,23 +117,32 @@ def _wait_for_post(tmp_path: Path, *, timeout: float = 20.0) -> None:
 def test_overlapping_triggers_are_serialized_by_flock(tmp_path: Path):
     """A second trigger started while the first is mid-post must not post.
 
-    The first helper is held inside its POST (GH_POST_DELAY) after taking the
+    The first helper is held inside its POST (GH_POST_RELEASE) after taking the
     lock but before writing the local timestamp, so the timestamp guard cannot
     help: only the flock can stop the second helper.
     """
     fixture = _rereview_needed_fixture(8801)
-    first = _spawn_helper(tmp_path, fixture, extra_env={"GH_POST_DELAY": "3"})
+    release = tmp_path / "release-post"
+    first = _spawn_helper(
+        tmp_path, fixture, extra_env={"GH_POST_RELEASE": str(release)}
+    )
+    procs = [first]
     try:
         _wait_for_post(tmp_path)
         second = _spawn_helper(tmp_path, fixture)
+        procs.append(second)
         second_out, second_err = second.communicate(timeout=20)
-        # The loser returns while the winner is still inside its POST.
-        assert first.poll() is None, "second helper should not have waited on the lock"
+        # Only this test can release the winner, regardless of runner speed.
+        assert first.poll() is None, "winner should remain blocked inside its POST"
+        release.touch()
         first_out, first_err = first.communicate(timeout=30)
     finally:
-        for proc in (first,):
+        # Release even on assertion/timeout, so no fake gh child is left waiting.
+        release.touch()
+        for proc in procs:
             if proc.poll() is None:
                 proc.kill()
+            proc.communicate(timeout=10)
 
     assert first.returncode == 0, f"stderr: {first_err}"
     assert "Re-triggered successfully" in first_out
