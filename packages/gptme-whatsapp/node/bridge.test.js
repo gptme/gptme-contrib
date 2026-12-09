@@ -255,6 +255,12 @@ test('a gptme that supports JSON output starts normally', () => {
     assert.deepEqual(exits, []);
 });
 
+test('the bridge refuses to start when gptme is not found', () => {
+    const missing = Object.assign(new Error('spawnSync gptme ENOENT'), { code: 'ENOENT' });
+    const { exits } = bridge({}, { spawnSync: () => ({ error: missing }) });
+    assert.deepEqual(exits, [1]);
+});
+
 test('an unreadable gptme --help does not stop the bridge', () => {
     const { exits } = bridge({}, { spawnSync: () => ({ error: new Error('ETIMEDOUT') }) });
     assert.deepEqual(exits, []);
