@@ -606,6 +606,24 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
     *base*) a path that resolves to the repository root or above it."""
     if any(path in _WHOLE_TREE for path in paths):
         return True
+    for path in paths:
+        pattern = path
+        magic: set[str] = set()
+        if path.startswith(":("):
+            signature, sep, pattern = path[2:].partition(")")
+            if not sep:
+                continue
+            magic = set(signature.split(","))
+            # Exclusions narrow the selection; literal '*' is a filename.
+            # Attribute predicates and unknown magic may also narrow it.
+            if magic - {"top", "glob", "icase", "literal"}:
+                continue
+        elif path.startswith(":/"):
+            pattern = path[2:]
+        else:
+            continue
+        if pattern == "" or ("literal" not in magic and pattern in {"*", "**", "**/*"}):
+            return True
     dot_git = (
         _git_dir_marker(base) if base is not None and base != UNKNOWN_DIR else None
     )

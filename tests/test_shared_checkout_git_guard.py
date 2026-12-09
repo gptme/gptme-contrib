@@ -222,6 +222,53 @@ def test_broad_staging_is_denied_in_any_repo(command):
     )
 
 
+@pytest.mark.parametrize("subcommand", ["add", "stage", "commit -m x"])
+@pytest.mark.parametrize(
+    "pathspec", [":(top)", ":(glob)**", ":(top,glob)**", ":(top,icase)*", ":/*"]
+)
+def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
+    command = f"git {subcommand} '{pathspec}'"
+    assert detect(command, cwd=OTHER, broad_staging=True) is not None
+    assert detect(command, cwd=SHARED) is not None
+
+
+@pytest.mark.parametrize(
+    "pathspec",
+    [":(top)src/a.py", ":/src/a.py", ":(glob)src/**", ":(literal)*", ":(exclude)*"],
+)
+def test_scoped_magic_pathspecs_stay_allowed(pathspec):
+    for subcommand in ("add", "stage", "commit -m x"):
+        assert (
+            detect(f"git {subcommand} '{pathspec}'", cwd=OTHER, broad_staging=True)
+            is None
+        )
+
+
+@pytest.mark.parametrize("pathspec", [":(top)", ":(glob)**", ":(top,glob)**", ":/*"])
+def test_git_confirms_magic_commit_sweeps_tracked_files(
+    tmp_path, monkeypatch, pathspec
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    names = ("a.txt", "src/b.txt")
+    for name in names:
+        (repo / name).write_text("before\n")
+    _git("add", *names, cwd=repo)
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    _git(*identity, "commit", "-qm", "tracked files", cwd=repo)
+    for name in names:
+        (repo / name).write_text("after\n")
+    _git(*identity, "commit", "-qm", "sweep", pathspec, cwd=repo)
+    for name in names:
+        content = subprocess.check_output(
+            ["git", "show", f"HEAD:{name}"], cwd=repo, text=True
+        )
+        assert content == "after\n"
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is not None
+
+
 def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():
     reason = detect('cd "$X" && git add -A', cwd=OTHER, broad_staging=True)
     assert reason is not None and "cannot tell" in reason
