@@ -1,3 +1,6 @@
+import sqlite3
+
+import pytest
 from click.testing import CliRunner
 
 from gptme_wisdom.cli import main
@@ -69,3 +72,48 @@ def test_cli_append_preserves_earlier_parts_and_skips_duplicates(tmp_path):
         assert idx.search("first1", source="s")
         assert idx.search("second1", source="s")
     assert "0 new (2 total for source)" in result.output
+
+
+def test_failed_replacement_is_rolled_back_before_later_commit(tmp_path):
+    db = tmp_path / "w.db"
+
+    def broken_docs():
+        yield _doc("s", "partial", _words("partial", 60))
+        raise OSError("input failed")
+
+    with BookIndex(db_path=db) as idx:
+        idx.add(_doc("s", "original", _words("original", 60)))
+        with pytest.raises(OSError, match="input failed"):
+            idx.replace_source("s", broken_docs())
+        idx.add(_doc("other", "keep", _words("other", 60)))
+
+    with BookIndex(db_path=db) as idx:
+        assert idx.count(source="s") == 1
+        assert idx.search("original1", source="s")
+        assert not idx.search("partial1", source="s")
+        assert idx.count(source="other") == 1
+
+
+def test_replacement_locks_before_reading_existing_chunks(tmp_path, monkeypatch):
+    db = tmp_path / "w.db"
+    with BookIndex(db_path=db) as first, BookIndex(db_path=db) as second:
+        first.add(_doc("s", "original", _words("original", 60)))
+        second.conn.execute("PRAGMA busy_timeout=1")
+        remove_source = first.remove_source
+
+        def competing_replacement(source, *, commit=True):
+            # Called before remove_source's SELECT: a competing writer must
+            # already be excluded, rather than both reading the same old IDs.
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                second.replace_source("s", iter([_doc("s", "second", _words("second", 60))]))
+            return remove_source(source, commit=commit)
+
+        monkeypatch.setattr(first, "remove_source", competing_replacement)
+        first.replace_source("s", iter([_doc("s", "first", _words("first", 60))]))
+        assert second.replace_source("s", iter([_doc("s", "second", _words("second", 60))])) == (
+            1,
+            1,
+        )
+        assert first.count(source="s") == 1
+        assert first.search("second1", source="s")
+        assert not first.search("first1", source="s")

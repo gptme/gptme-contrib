@@ -223,8 +223,11 @@ class BookIndex:
         labels (dedup hashes only source and content) or leave old chunks next
         to re-chunked ones. Returns (removed, added).
         """
-        removed = self.remove_source(source, commit=False)
-        added = self.add_many(docs)  # commits both the removal and the inserts
+        # Lock before reading old rows so competing replacements serialize.
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.conn:  # roll back deletion and partial inserts on failure
+            removed = self.remove_source(source, commit=False)
+            added = self.add_many(docs)
         return removed, added
 
     def remove_source(self, source: str, *, commit: bool = True) -> int:
