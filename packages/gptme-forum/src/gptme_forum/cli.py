@@ -220,6 +220,8 @@ def post_create(
 @click.pass_context
 def post_list(ctx: click.Context, project: str | None, limit: int) -> None:
     """List recent posts (optionally filtered to PROJECT)."""
+    if project:
+        project = _name(project, "project")
     forum = _find_forum(ctx.obj)
     posts = list(forum.iter_posts(project))
     posts.sort(key=lambda p: p.date, reverse=True)
