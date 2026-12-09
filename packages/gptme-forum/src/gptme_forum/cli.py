@@ -64,11 +64,11 @@ def _edit_body(template: str) -> str:
         f.write(template)
         tmp = f.name
     try:
-        # Split like git does, so "code --wait" or "emacsclient -t" work.
-        argv = shlex.split(editor) or ["vi"]
         try:
+            # Split like git does, so "code --wait" or "emacsclient -t" work.
+            argv = shlex.split(editor) or ["vi"]
             rc = subprocess.run([*argv, tmp]).returncode
-        except OSError as e:
+        except (OSError, ValueError) as e:
             raise click.ClickException(
                 f"could not run $EDITOR {editor!r}: {e}"
             ) from None

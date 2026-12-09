@@ -27,3 +27,13 @@ def test_edit_body_missing_editor_is_clean_error(monkeypatch):
     monkeypatch.setenv("EDITOR", "definitely-not-an-editor-2995 --wait")
     with pytest.raises(click.ClickException, match="definitely-not-an-editor-2995"):
         cli._edit_body("# T\n\n")
+
+
+@pytest.mark.parametrize("editor", ['vim "', "it's-editor", "vim\\"])
+def test_edit_body_malformed_editor_is_clean_error(editor, tmp_path, monkeypatch):
+    monkeypatch.setenv("EDITOR", editor)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    with pytest.raises(click.ClickException, match="could not run") as exc:
+        cli._edit_body("# T\n\n")
+    assert repr(editor) in str(exc.value)
+    assert list(tmp_path.iterdir()) == []
