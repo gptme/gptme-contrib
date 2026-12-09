@@ -46,3 +46,26 @@ def test_cli_reingest_does_not_duplicate(tmp_path):
     with BookIndex(db_path=db) as idx:
         parsed = int(result.output.split(": ")[1].split()[0])
         assert idx.count(source="s") == parsed
+
+
+def test_cli_append_preserves_earlier_parts_and_skips_duplicates(tmp_path):
+    db = tmp_path / "w.db"
+    book = tmp_path / "part.md"
+    args = ["--db", str(db), "ingest", "--file", str(book), "--source", "s", "--title", "t"]
+    runner = CliRunner()
+
+    book.write_text("# Part One\n" + _words("first", 100))
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+
+    book.write_text("# Part Two\n" + _words("second", 100))
+    for _ in range(2):
+        result = runner.invoke(main, args + ["--append"])
+        assert result.exit_code == 0, result.output
+        assert "replacing" not in result.output
+
+    with BookIndex(db_path=db) as idx:
+        assert idx.count(source="s") == 2
+        assert idx.search("first1", source="s")
+        assert idx.search("second1", source="s")
+    assert "0 new (2 total for source)" in result.output
