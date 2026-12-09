@@ -65,7 +65,7 @@ def local_path_from_lesson_file(
         or category_path == Path(".")
     ):
         raise ValueError(f"Unsafe lesson category: {category}")
-    return lessons_dir / category_path / lesson_path.name
+    return lessons_dir / category_path / f"{lesson_path.stem}.md"
 
 
 def parse_timestamp(value: object) -> datetime:

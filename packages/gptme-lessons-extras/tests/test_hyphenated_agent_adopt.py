@@ -345,3 +345,16 @@ def test_import_cli_bare_filename_checks_existing_metadata_destination(
     result = runner.invoke(imp.main, [*args, "--adopt"])
     assert result.exit_code == 1, result.output
     assert target.read_text() == before
+
+
+def test_import_downloaded_txt_creates_discoverable_markdown(tmp_path):
+    imp = _load_import()
+    source = tmp_path / "quoting.txt"
+    source.write_text(LESSON)
+    lessons = tmp_path / "lessons"
+    lessons.mkdir()
+    assert imp.adopt_network_lesson(source, lessons)
+    target = lessons / "tools" / "quoting.md"
+    assert target.is_file()
+    assert not (lessons / "tools" / "quoting.txt").exists()
+    assert not imp.review_network_lesson(source, lessons)["compatible"]
