@@ -83,6 +83,17 @@ def test_heading_after_standalone_roman_page_number_survives():
         assert " ".join(d.content for d in next_chapter) == _words("b", 100), page
 
 
+def test_heading_after_unpunctuated_list_item_survives():
+    for marker in ("-", "*", "+", "1.", "2)"):
+        text = (
+            f"# Chapter 1 Start\n{_words('a', 100)}\n{marker} Evaluate the expression\n"
+            f"Chapter 2 Higher order functions\n{_words('b', 100)}\n"
+        )
+        docs = _parse(text)
+        next_chapter = [d for d in docs if d.chapter == "Chapter 2 Higher order functions"]
+        assert " ".join(d.content for d in next_chapter) == _words("b", 100), marker
+
+
 def test_headings_after_labels_and_page_numbers_survive():
     """Review regression: a heading after a page number, a figure label, or
     with one lower-case word or a camel-case name stays a chapter."""

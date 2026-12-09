@@ -70,7 +70,9 @@ _TITLE_MINOR_WORDS = frozenset(
 def _wraps_sentence(line: str) -> bool:
     """True if ``line`` stops mid-sentence: it ends in a lower-case letter or a
     comma/semicolon. Page numbers, figure labels ("see Figure 3.4") and
-    finished sentences do not."""
+    finished sentences do not. List items also end independently of prose."""
+    if re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line):
+        return False
     # Standalone Roman page numbers in book dumps are labels, not prose.
     if re.fullmatch(r"[ivxlcdm]+", line.strip(), re.IGNORECASE):
         return False
