@@ -230,6 +230,7 @@ def test_broad_staging_is_denied_in_any_repo(command):
         ":(top)",
         ":(glob)**",
         ":(glob)**/*",
+        ":(glob)**/**/*",
         ":(top,glob)**",
         ":(top,icase)*",
         ":/*",
@@ -273,6 +274,7 @@ def test_scoped_magic_pathspecs_stay_allowed(pathspec):
         ":(top)",
         ":(glob)**",
         ":(glob)**/*",
+        ":(glob)**/**/*",
         ":(top,glob)**",
         ":/*",
         ":(exclude)missing",
@@ -380,6 +382,11 @@ def test_exclusion_only_pathspecs_are_broad(subcommand, pathspec):
         (["--no-null", "-z"], True),
         (["--null", "--no-short"], True),
         (["--null", "--no-dry-run"], True),
+        (["--short", "--no-sh"], False),
+        (["--porcelain", "--no-porc"], False),
+        (["--long", "--no-lo"], False),
+        (["--dry-run", "--no-dry"], False),
+        (["--null", "--no-nul"], False),
     ],
 )
 def test_commit_null_preview_matches_git(tmp_path, monkeypatch, flags, preview):

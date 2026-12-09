@@ -638,10 +638,17 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
             pattern = path[2:]
         # Ordinary wildcards cross '/', but '**/*' still requires a slash.
         # Only glob magic makes its leading '**/' match zero directories.
-        if pattern == "" or (
-            "literal" not in magic
-            and (pattern in ({"**", "**/*"} if "glob" in magic else {"*", "**"}))
-        ):
+        if "glob" in magic:
+            # Repeated recursive components still allow zero directories.
+            components = pattern.split("/")
+            broad_pattern = pattern == "**" or (
+                len(components) > 1
+                and all(part == "**" for part in components[:-1])
+                and components[-1] in {"*", "**"}
+            )
+        else:
+            broad_pattern = pattern in {"*", "**"}
+        if pattern == "" or ("literal" not in magic and broad_pattern):
             return True
     dot_git = (
         _git_dir_marker(base) if base is not None and base != UNKNOWN_DIR else None
@@ -779,6 +786,21 @@ def _classify(
         status_format = False
         null_terminated = False
         for flag in longs:
+            # Git accepts abbreviated negations. Never retain a preview
+            # exemption when an unrecognized --no-* may have disabled it.
+            if flag.startswith("--no-"):
+                negatives = {
+                    "--no-dry-run",
+                    "--no-short",
+                    "--no-porcelain",
+                    "--no-long",
+                    "--no-null",
+                }
+                matches = [option for option in negatives if option.startswith(flag)]
+                if len(matches) == 1:
+                    flag = matches[0]
+                elif flag not in negatives:
+                    dry_run = status_format = null_terminated = False
             if flag in {"--dry-run", "--no-dry-run"}:
                 dry_run = flag == "--dry-run"
             elif flag in {"--short", "--porcelain", "--long"}:
