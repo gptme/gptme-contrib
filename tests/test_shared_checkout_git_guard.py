@@ -239,7 +239,6 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         ":/src/a.py",
         ":(glob)src/**",
         ":(literal)*",
-        ":(exclude)*",
         ":/.",
         ":(top).",
     ],
@@ -252,7 +251,9 @@ def test_scoped_magic_pathspecs_stay_allowed(pathspec):
         )
 
 
-@pytest.mark.parametrize("pathspec", [":(top)", ":(glob)**", ":(top,glob)**", ":/*"])
+@pytest.mark.parametrize(
+    "pathspec", [":(top)", ":(glob)**", ":(top,glob)**", ":/*", ":(exclude)missing"]
+)
 def test_git_confirms_magic_commit_sweeps_tracked_files(
     tmp_path, monkeypatch, pathspec
 ):
@@ -300,6 +301,32 @@ def test_magic_dot_does_not_restore_the_tree(tmp_path, monkeypatch, pathspec):
     assert result.returncode != 0
     assert b"did not match any file(s) known to git" in result.stderr
     assert file.read_text() == "after\n"
+
+
+@pytest.mark.parametrize("subcommand", ["add", "stage", "commit -m x"])
+@pytest.mark.parametrize("pathspec", [":(exclude)missing", ":!missing", ":^missing"])
+def test_exclusion_only_pathspecs_are_broad(subcommand, pathspec):
+    assert detect(f"git {subcommand} '{pathspec}'", cwd=OTHER, broad_staging=True)
+    assert (
+        detect(f"git {subcommand} src/a.py '{pathspec}'", cwd=OTHER, broad_staging=True)
+        is None
+    )
+
+
+@pytest.mark.parametrize("option", ["short", "porcelain", "long"])
+def test_negated_commit_format_does_not_exempt_broad_staging(option):
+    assert (
+        detect(
+            f"git commit --{option} --no-{option} -am x", cwd=OTHER, broad_staging=True
+        )
+        is not None
+    )
+    assert (
+        detect(
+            f"git commit --no-{option} --{option} -am x", cwd=OTHER, broad_staging=True
+        )
+        is None
+    )
 
 
 def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():

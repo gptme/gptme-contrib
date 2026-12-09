@@ -606,6 +606,18 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
     *base*) a path that resolves to the repository root or above it."""
     if any(path in _WHOLE_TREE for path in paths):
         return True
+
+    # With no positive pathspec, Git starts from the implicit whole tree.
+    def excluded(path: str) -> bool:
+        if path.startswith((":!", ":^", ":/!", ":/^")):
+            return True
+        if path.startswith(":("):
+            signature, sep, _pattern = path[2:].partition(")")
+            return bool(sep) and "exclude" in signature.split(",")
+        return False
+
+    if paths and all(excluded(path) for path in paths):
+        return True
     for path in paths:
         pattern = path
         magic: set[str] = set()
@@ -753,8 +765,18 @@ def _classify(
             ),
             short_attached_value="Su",
         )
-        # `commit -n` is --no-verify; output formats imply --dry-run.
-        if {"--dry-run", "--short", "--porcelain", "--long"} & set(longs):
+        # `commit -n` is --no-verify. Status formats imply a dry run, but
+        # their negations reset the format; honor the last format option.
+        dry_run = False
+        status_format = False
+        for flag in longs:
+            if flag in {"--dry-run", "--no-dry-run"}:
+                dry_run = flag == "--dry-run"
+            elif flag in {"--short", "--porcelain", "--long"}:
+                status_format = True
+            elif flag in {"--no-short", "--no-porcelain", "--no-long"}:
+                status_format = False
+        if dry_run or status_format:
             return None, False
         if "--all" in longs or "a" in shorts:
             return _BROAD_STAGING_COMMIT, False
