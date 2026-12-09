@@ -77,12 +77,28 @@ def _path_query_forms(query: str) -> tuple[str, ...]:
     return tuple(forms)
 
 
+def _matchable_paths(lesson_path: Path) -> tuple[str, ...]:
+    """File path plus the parent directory of a ``SKILL.md`` (skill identity)."""
+    full = _posix_path(lesson_path)
+    if "/" not in full:
+        return (full,)
+    parent, name = full.rsplit("/", 1)
+    if name.lower() == "skill.md" and parent:
+        return (full, parent)
+    return (full,)
+
+
 def _is_exact_lesson_path(lesson_path: Path, query: str, lesson_dirs: list) -> bool:
     """True if query is this lesson's absolute path or path relative to a lessons dir."""
-    full = _posix_path(lesson_path)
+    candidates = _matchable_paths(lesson_path)
     for q in _path_query_forms(query):
-        if full == q:
-            return True
+        for candidate in candidates:
+            if candidate == q:
+                return True
+            for d in lesson_dirs:
+                root = _posix_path(d).rstrip("/")
+                if candidate == f"{root}/{q}":
+                    return True
         if q.startswith("/"):
             try:
                 resolved = _posix_path(Path(lesson_path).resolve())
@@ -90,10 +106,6 @@ def _is_exact_lesson_path(lesson_path: Path, query: str, lesson_dirs: list) -> b
                     return True
             except OSError:
                 pass
-        for d in lesson_dirs:
-            root = _posix_path(d).rstrip("/")
-            if full == f"{root}/{q}":
-                return True
     return False
 
 
@@ -102,11 +114,12 @@ def _is_boundary_path_suffix(lesson_path: Path, query: str) -> bool:
 
     `commit.md` matches `tools/commit.md` and not `tools/pre-commit.md`.
     `tools/x.md` matches `.../tools/x.md` and not `.../devtools/x.md`.
+    A skill at `skills/<name>/SKILL.md` also matches `<name>` and `skills/<name>`.
     """
-    full = _posix_path(lesson_path)
     for q in _path_query_forms(query):
-        if full == q or full.endswith("/" + q):
-            return True
+        for candidate in _matchable_paths(lesson_path):
+            if candidate == q or candidate.endswith("/" + q):
+                return True
     return False
 
 

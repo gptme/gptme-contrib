@@ -218,12 +218,34 @@ def test_get_lesson_by_absolute_path(mock_index):
     assert results.get("title") == target.title
 
 
+def test_get_lesson_skill_by_directory_name(mock_index):
+    """get_lesson('name') finds skills/<name>/SKILL.md on a `/` boundary."""
+    _, lessons = mock_index
+    skill_root = Path("/tmp/fake/skills")
+    lessons[:] = [
+        _make_mock_lesson(
+            "Nearby Skill",
+            "skills",
+            path=skill_root / "pre-my-skill" / "SKILL.md",
+        ),
+        _make_mock_lesson(
+            "My Skill",
+            "skills",
+            path=skill_root / "my-skill" / "SKILL.md",
+        ),
+    ]
+    assert get_lesson("my-skill").get("title") == "My Skill"
+    assert get_lesson("skills/my-skill").get("title") == "My Skill"
+    assert get_lesson("pre-my-skill").get("title") == "Nearby Skill"
+
+
 def test_boundary_suffix_helpers():
     """Path helpers match on `/` boundaries, not raw substrings."""
     commit = FAKE_LESSONS_DIR / "tools" / "commit.md"
     pre_commit = FAKE_LESSONS_DIR / "tools" / "pre-commit.md"
     devtools = FAKE_LESSONS_DIR / "devtools" / "x.md"
     tools = FAKE_LESSONS_DIR / "tools" / "x.md"
+    skill = Path("/tmp/fake/skills/my-skill/SKILL.md")
 
     assert _is_boundary_path_suffix(commit, "commit.md")
     assert not _is_boundary_path_suffix(pre_commit, "commit.md")
@@ -231,6 +253,9 @@ def test_boundary_suffix_helpers():
     assert not _is_boundary_path_suffix(devtools, "tools/x.md")
     assert _is_exact_lesson_path(commit, "tools/commit.md", [FAKE_LESSONS_DIR])
     assert not _is_exact_lesson_path(pre_commit, "commit.md", [FAKE_LESSONS_DIR])
+    assert _is_boundary_path_suffix(skill, "my-skill")
+    assert _is_boundary_path_suffix(skill, "skills/my-skill")
+    assert not _is_boundary_path_suffix(skill, "pre-my-skill")
 
 
 def test_list_categories(mock_index):
