@@ -134,6 +134,21 @@ def _next_closes(lines: list[str], runs: list[tuple[int, str]]) -> list[int | No
     return nearest
 
 
+def _decorative_tilde(lines: list[str], index: int, run: str) -> bool:
+    """A bare tilde run set off by blank lines is a scene break, not an opener.
+
+    Code starts on the line after its fence, so an opening ``~~~`` followed by
+    a blank line, and preceded by one, is far more likely a decorative
+    separator. Two such breaks would otherwise pair up and hide every heading
+    between them. It can still close a real tilde fence.
+    """
+    if run[0] != "~" or not _fence_closes(lines[index], run):
+        return False
+    before = lines[index - 1] if index > 0 else ""
+    after = lines[index + 1] if index + 1 < len(lines) else ""
+    return not before.strip() and not after.strip()
+
+
 def _closed_fences(lines: list[str]) -> dict[int, int]:
     """Map each fence-opening line index to the index of its closing line.
 
@@ -151,7 +166,7 @@ def _closed_fences(lines: list[str]) -> dict[int, int]:
     while pos < len(runs):
         start, run = runs[pos]
         close = next_close[pos]
-        if close is None:
+        if close is None or _decorative_tilde(lines, start, run):
             pos += 1
             continue
         fences[start] = runs[close][0]

@@ -1,7 +1,12 @@
 import random
 import time
 
-from gptme_wisdom.parsers import _closed_fences, _fence_closes, _fence_open
+from gptme_wisdom.parsers import (
+    _closed_fences,
+    _decorative_tilde,
+    _fence_closes,
+    _fence_open,
+)
 
 
 def _reference(lines):
@@ -14,7 +19,7 @@ def _reference(lines):
             (p for p in range(pos + 1, len(runs)) if _fence_closes(lines[runs[p][0]], run)),
             None,
         )
-        if close is None:
+        if close is None or _decorative_tilde(lines, start, run):
             pos += 1
             continue
         fences[start] = runs[close][0]
@@ -35,6 +40,7 @@ def test_pairing_matches_reference_on_random_input():
         "text",
         "    ```",
         "```  ",
+        "",
     ]
     for _ in range(500):
         lines = [rng.choice(pieces) for _ in range(rng.randint(0, 30))]
