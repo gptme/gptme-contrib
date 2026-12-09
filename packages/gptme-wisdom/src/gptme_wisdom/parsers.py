@@ -68,16 +68,17 @@ _TITLE_MINOR_WORDS = frozenset(
 
 
 def _wraps_sentence(line: str) -> bool:
-    """Conservative evidence of a wrap: a connecting word or comma/semicolon.
+    """Conservative evidence of a wrap: a connecting word or comma.
 
     An arbitrary lower-case ending is ambiguous (captions, code, unpunctuated
-    instructions). Prefer retaining a chapter boundary in those cases.
+    instructions). A semicolon can terminate an independent instruction too.
+    Prefer retaining a chapter boundary in those cases.
     Indented code is not prose; list items can wrap just like other prose.
     """
     if line.expandtabs(4).startswith("    "):
         return False
     words = line.split()
-    return bool(words) and (words[-1] in _TITLE_MINOR_WORDS or line.rstrip()[-1:] in (",", ";"))
+    return bool(words) and (words[-1] in _TITLE_MINOR_WORDS or line.rstrip().endswith(","))
 
 
 def _chapter_marker(line: str, *, continues_prose: bool = False) -> str | None:

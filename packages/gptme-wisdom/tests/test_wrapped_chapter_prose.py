@@ -127,7 +127,7 @@ def test_wrapped_chapter_reference_does_not_end_skipped_section():
 
 def test_wrapped_list_chapter_reference_stays_body_or_skipped():
     for marker in ("-", "*", "+", "1.", "2)"):
-        for ending in ("as shown in", "as discussed,", "compare;"):
+        for ending in ("as shown in", "as discussed,"):
             for skipped in ("", "## Exercises\n", "## References\n", "## Bibliography\n"):
                 reference = "Chapter 2. The evaluator applies procedures"
                 item = f"{marker} Rewrite the evaluator {ending}"
@@ -149,6 +149,9 @@ def test_wrapped_list_chapter_reference_stays_body_or_skipped():
 def test_ambiguous_previous_line_does_not_hide_real_chapter():
     for previous in (
         "Discuss the following",
+        "- Add the two arguments;",
+        "3. Add the two arguments;",
+        "Add the two arguments;",
         "    return total",
         "    names = first, second,",
         "\tnames = first, second,",
