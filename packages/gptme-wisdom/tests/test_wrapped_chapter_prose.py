@@ -1,0 +1,55 @@
+"""A "Chapter N ..." line that wraps an unfinished sentence is prose (#2985)."""
+
+from gptme_wisdom import parse_book_text
+
+
+def _words(prefix: str, n: int) -> str:
+    return " ".join(f"{prefix}{i}" for i in range(n))
+
+
+def _parse(text: str):
+    return parse_book_text(text, source="s", title="t", url="")
+
+
+def test_issue_repro_wrapped_sentence_stays_body():
+    text = (
+        "# Chapter 3 Lists\n"
+        + _words("a", 100)
+        + " as shown in\nChapter 2. The evaluator applies procedures\n"
+        + _words("b", 100)
+        + "\n"
+    )
+    docs = _parse(text)
+    assert {d.chapter for d in docs} == {"Chapter 3 Lists"}
+    assert "evaluator applies procedures" in " ".join(d.content for d in docs)
+
+
+def test_other_wrapped_reference_shapes_stay_body():
+    for line in ("Chapter 3 (Lists) showed that", "Chapter 2 I argued that"):
+        text = f"# Chapter 1 Start\n{_words('a', 100)} as\n{line}\n{_words('b', 100)}\n"
+        docs = _parse(text)
+        assert {d.chapter for d in docs} == {"Chapter 1 Start"}, line
+        assert line.split()[-1] in " ".join(d.content for d in docs)
+
+
+def test_headings_still_recognised():
+    # After a finished sentence, a sentence-case heading is still a chapter.
+    after_sentence = f"{_words('a', 100)} done.\nChapter 2. The evaluator in depth\n"
+    # After a blank line, likewise.
+    after_blank = f"{_words('a', 100)} and\n\nChapter 2. The evaluator in depth\n"
+    # Directly after unterminated text, a title-case heading is still a chapter.
+    title_case = f"{_words('a', 100)} and\nChapter 2. The Evaluator and the Environment\n"
+    expected = {
+        after_sentence: "Chapter 2. The evaluator in depth",
+        after_blank: "Chapter 2. The evaluator in depth",
+        title_case: "Chapter 2. The Evaluator and the Environment",
+    }
+    for prefix, chapter in expected.items():
+        docs = _parse("# Chapter 1 Start\n" + prefix + _words("b", 100) + "\n")
+        assert chapter in {d.chapter for d in docs}, prefix[-60:]
+
+
+def test_sentence_end_ignores_closing_quote_and_bracket():
+    for end in ('he said."', "(see below.)"):
+        text = f"# Chapter 1 Start\n{_words('a', 100)} {end}\nChapter 2 The evaluator\n{_words('b', 100)}\n"
+        assert "Chapter 2 The evaluator" in {d.chapter for d in _parse(text)}, end

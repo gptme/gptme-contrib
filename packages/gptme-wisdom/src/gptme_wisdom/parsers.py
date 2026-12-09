@@ -60,7 +60,20 @@ _BOOK_CHAPTER_RE = re.compile(
 _BOOK_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
-def _chapter_marker(line: str) -> str | None:
+# Lower-case words a title-case heading may still contain.
+_TITLE_MINOR_WORDS = frozenset(
+    "a an and as at but by for from in into nor of on or the to vs with".split()
+)
+# Trailing characters that may follow a sentence's final punctuation.
+_SENTENCE_CLOSERS = "\"'\u201d\u2019)]\u00bb*_"
+
+
+def _ends_sentence(line: str) -> bool:
+    """True if ``line`` ends a sentence (or a label) rather than wrapping."""
+    return line.rstrip().rstrip(_SENTENCE_CLOSERS)[-1:] in (".", "!", "?", ":")
+
+
+def _chapter_marker(line: str, *, continues_prose: bool = False) -> str | None:
     """Return ``line`` if it looks like a prose chapter heading, else None.
 
     A number token after "chapter"/"part" is not enough: hard-wrapped prose
@@ -69,6 +82,12 @@ def _chapter_marker(line: str) -> str | None:
     AST" also starts that way. Require the first letter of whatever follows
     the number to be capitalised, i.e. a title rather than a sentence
     continuation.
+
+    A capital is not enough either when the line wraps an unfinished sentence
+    (``continues_prose``): "as shown in / Chapter 2. The evaluator applies
+    procedures" or "Chapter 2 I argued that". There the rest must read as a
+    title-case heading; one lower-case word that is not an article,
+    conjunction or short preposition makes it prose.
     """
     m = _BOOK_CHAPTER_RE.match(line)
     if not m:
@@ -77,6 +96,11 @@ def _chapter_marker(line: str) -> str | None:
     first_alpha = next((c for c in rest if c.isalpha()), "")
     if first_alpha.islower():
         return None
+    if continues_prose:
+        for word in rest.split():
+            letters = "".join(c for c in word if c.isalpha())
+            if letters[:1].islower() and letters.lower() not in _TITLE_MINOR_WORDS:
+                return None
     return line
 
 
@@ -228,6 +252,8 @@ def parse_book_text(
     fences = _closed_fences(lines)
     # Index of the line closing the fenced block we are inside, if any.
     fence_end: int | None = None
+    # Index of the last body-text line, to tell a heading from a wrapped line.
+    last_body: int | None = None
     for i, raw_line in enumerate(lines):
         line = raw_line.strip()
         if not line:
@@ -251,7 +277,10 @@ def parse_book_text(
             if hm:
                 header_text = hm.group(2).strip()
                 is_chapter = len(hm.group(1)) <= 2
-            elif _chapter_marker(line):
+            elif _chapter_marker(
+                line,
+                continues_prose=last_body == i - 1 and not _ends_sentence(lines[i - 1]),
+            ):
                 header_text, is_chapter = line, True
             elif _BOOK_NUMBERED_RE.match(line):
                 header_text, is_chapter = line, False
@@ -267,6 +296,7 @@ def parse_book_text(
             buf_chapter, buf_section = chapter, section
             continue
 
+        last_body = i
         if skipping:
             continue
 
