@@ -186,6 +186,28 @@ def test_image_placeholder_does_not_replace_text(text, raw_output, expected):
     assert messages[0].tool_result == messages[0].content == expected
 
 
+@pytest.mark.parametrize("output", ["ok", "actual output longer than the placeholder"])
+@pytest.mark.parametrize("image_first", [True, False])
+def test_image_placeholder_never_replaces_real_output(output, image_first):
+    updates = [
+        {
+            "type": "tool_call_update",
+            "toolCallId": "img-1",
+            "status": "completed",
+            "content": [{"content": {"type": "image", "mimeType": "image/png"}}],
+        },
+        {
+            "type": "tool_call_update",
+            "toolCallId": "img-1",
+            "status": "in_progress",
+            "rawOutput": {"output": output},
+        },
+    ]
+    messages = _normalize_grok(updates if image_first else list(reversed(updates)))
+    assert len(messages) == 1
+    assert messages[0].tool_result == messages[0].content == output
+
+
 def test_image_read_result_keeps_a_placeholder():
     # read_file on a PNG: the update carries an image block, no text, and an
     # ImageContent rawOutput with no FileContent text to fall back on.
