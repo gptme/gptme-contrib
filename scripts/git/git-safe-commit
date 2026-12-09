@@ -14,12 +14,19 @@
 # Usage: git-safe-commit file1.py file2.py -m "feat: description"
 #        git-safe-commit --all-staged -m "chore: commit intentional staged set"
 #        git-safe-commit --scope-only file1.py file2.py -m "fix: scoped recovery"
+#        git-safe-commit --force-add home/.bin/tool -m "feat: add tool"
 #        GIT_SAFE_COMMIT_AUTO_FORMAT=1 git-safe-commit file.py -m "feat: change"
-#        (same arguments as `git commit`, plus --all-staged and --scope-only)
+#        (same arguments as `git commit`, plus --all-staged, --scope-only
+#        and --force-add/-f)
 #
 # --scope-only commits exactly the named paths from a worktree that other
 # sessions have left dirty. pre-commit checks see only those paths and never
 # stash; commit-msg and the other commit hooks still run.
+#
+# --force-add (-f) stages the named paths with `git add -f`, for a single file
+# under an ignored directory (e.g. a script in an ignored bin/). It takes
+# existing files only: no directories, globs or pathspec magic. A directory
+# whose whole contents belong in git should be unignored in .gitignore instead.
 #
 # See: https://github.com/ErikBjare/bob/issues/465
 
@@ -54,6 +61,7 @@ NO_VERIFY=0
 ALLOW_ALL_STAGED=0
 ALLOW_EMPTY=0
 SCOPE_ONLY=0
+FORCE_ADD=0
 SCOPE_AMEND=0
 SCOPE_EXCLUSION=0
 PATHSPEC_COUNT=0
@@ -486,6 +494,12 @@ for arg in "$@"; do
         continue
     fi
 
+    # git commit has no -f, so the short form is unambiguous.
+    if { [ "$arg" = "--force-add" ] || [ "$arg" = "-f" ]; } && [ "$PARSE_AFTER_DASHDASH" -ne 1 ]; then
+        FORCE_ADD=1
+        continue
+    fi
+
     if [ "$arg" = "--no-verify" ] || [ "$arg" = "-n" ]; then
         NO_VERIFY=1
     fi
@@ -579,6 +593,33 @@ if [ "$SCOPE_ONLY" -eq 1 ]; then
     [ -z "$PATHSPEC_FROM_FILE" ] || scope_refuse "does not support --pathspec-from-file; pass explicit paths"
     [ "$SCOPE_EXCLUSION" -eq 0 ] || scope_refuse "does not support exclusion pathspecs; pass explicit paths"
     [ "$PATHSPEC_COUNT" -gt 0 ] || scope_refuse "requires explicit path arguments"
+fi
+
+# --force-add bypasses .gitignore, so it is limited to explicitly named files.
+# Force-adding a directory would sweep in everything ignored beneath it (build
+# output, secrets, caches); a directory that belongs in git gets unignored.
+if [ "$FORCE_ADD" -eq 1 ]; then
+    force_refuse() {
+        echo "error: --force-add $1" >&2
+        exit 1
+    }
+    [ "$ALLOW_ALL_STAGED" -eq 0 ] || force_refuse "cannot be combined with --all-staged"
+    [ -z "$PATHSPEC_FROM_FILE" ] || force_refuse "does not support --pathspec-from-file; pass explicit file paths"
+    [ "$SCOPE_EXCLUSION" -eq 0 ] || force_refuse "does not support exclusion pathspecs; pass explicit file paths"
+    [ "$PATHSPEC_COUNT" -gt 0 ] || force_refuse "requires explicit file paths"
+    for force_path in "${PATHSPECS[@]}"; do
+        case "$force_path" in
+            :*) force_refuse "takes literal file paths, not pathspec magic: $force_path" ;;
+            *'*'*|*'?'*|*'['*) force_refuse "takes literal file paths, not globs: $force_path" ;;
+        esac
+        if [ -d "$force_path" ] && [ ! -L "$force_path" ]; then
+            force_refuse "refuses directory '$force_path': force-adding it would stage everything ignored beneath it. If the whole directory belongs in git, unignore it in .gitignore instead; otherwise name the files."
+        fi
+        if [ ! -f "$force_path" ] && [ ! -L "$force_path" ]; then
+            force_refuse "needs an existing file: $force_path"
+        fi
+    done
+    unset force_path
 fi
 
 # Validate --pathspec-from-file after the full parse so --pathspec-file-nul
@@ -853,9 +894,11 @@ check_clean_worktree_for_hooks() {
 auto_format_python_pathspecs() {
     [ "${GIT_SAFE_COMMIT_AUTO_FORMAT:-0}" = "1" ] || return 0
     [ "$NO_VERIFY" -ne 1 ] || return 0
-    local -a python_files=()
+    local -a python_files=() ls_files_flags=(--cached --others)
     local f repo_root path
     repo_root="$(git rev-parse --show-toplevel)" || return 1
+    # --force-add names ignored files on purpose; --exclude-standard would drop them.
+    [ "$FORCE_ADD" -eq 1 ] || ls_files_flags+=(--exclude-standard)
     for f in "${PATHSPECS[@]}"; do
         case "$f" in
             *.py)
@@ -864,7 +907,7 @@ auto_format_python_pathspecs() {
                 # whose file selection runs at the repository root.
                 while IFS= read -r -d '' path; do
                     python_files+=("$path")
-                done < <(git ls-files --cached --others --exclude-standard --full-name -z -- "$f")
+                done < <(git ls-files "${ls_files_flags[@]}" --full-name -z -- "$f")
                 ;;
         esac
     done
@@ -1187,7 +1230,9 @@ stage_explicit_pathspecs() {
     done
     if auto_format_python_pathspecs; then
         if [ "${#add_paths[@]}" -gt 0 ]; then
-            git add -- "${add_paths[@]}" "${exclude_gitlink_args[@]}" || git_add_exit=$?
+            local -a add_flags=()
+            [ "$FORCE_ADD" -eq 1 ] && add_flags=(-f)
+            git add "${add_flags[@]}" -- "${add_paths[@]}" "${exclude_gitlink_args[@]}" || git_add_exit=$?
         fi
     else
         git_add_exit=$?

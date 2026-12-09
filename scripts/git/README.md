@@ -38,6 +38,15 @@ paths instead of waiting for the other sessions:
 
 Paths are committed whole: check that nobody else is editing the same file.
 
+## Committing a file under an ignored directory
+
+`git-safe-commit --force-add <files> -m "..."` (or `-f`) stages the named files
+with `git add -f`, for the odd tracked file inside an ignored directory, such as
+a script in an ignored `bin/`. It works with `--scope-only`. It takes existing
+files only and refuses directories, globs, pathspec magic, `--all-staged` and
+`--pathspec-from-file`: force-adding a directory would stage everything ignored
+beneath it. If a whole directory belongs in git, unignore it in `.gitignore`.
+
 ## Safe-push publication and local materialization
 
 `git-safe-push-master` derives the remote/trunk, fetches, and publishes a linear
