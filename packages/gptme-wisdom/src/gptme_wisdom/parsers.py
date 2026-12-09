@@ -285,9 +285,11 @@ def parse_book_text(
 
         if fence_end is None and i in fences:
             fence_end = fences[i]
+            prev_body = False
             continue
         if i == fence_end:
             fence_end = None
+            prev_body = False
             continue
 
         header_text: str | None = None

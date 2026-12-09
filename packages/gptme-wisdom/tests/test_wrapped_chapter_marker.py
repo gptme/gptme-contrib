@@ -56,6 +56,16 @@ def test_heading_after_blank_line_is_not_duplicated_into_body():
     assert "Chapter 2" not in _all_content(docs)
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize("code", ["", "value = 1\n"])
+def test_heading_after_code_fence_is_not_duplicated(fence, code):
+    text = f"Chapter 1 Intro\n{BODY}\n{fence}python\n{code}{fence}\n" f"Chapter 2 Next\n{BODY}\n"
+    docs = _parse(text)
+    assert [d.chapter for d in docs] == ["Chapter 1 Intro", "Chapter 2 Next"]
+    assert "Chapter 2 Next" not in _all_content(docs)
+    assert docs[1].content == BODY
+
+
 def test_heading_after_finished_sentence_is_not_duplicated():
     text = f"Chapter 1 Intro\n{BODY}.\nChapter 2 Next\n{BODY}\n"
     docs = _parse(text)
