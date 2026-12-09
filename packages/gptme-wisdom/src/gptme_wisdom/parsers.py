@@ -72,14 +72,9 @@ def _wraps_sentence(line: str) -> bool:
 
     An arbitrary lower-case ending is ambiguous (captions, code, unpunctuated
     instructions). Prefer retaining a chapter boundary in those cases.
-    Indented code, list items and page labels end independently of prose.
+    Indented code is not prose; list items can wrap just like other prose.
     """
     if line.expandtabs(4).startswith("    "):
-        return False
-    if re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line):
-        return False
-    # Standalone Roman page numbers in book dumps are labels, not prose.
-    if re.fullmatch(r"[ivxlcdm]+", line.strip(), re.IGNORECASE):
         return False
     words = line.split()
     return bool(words) and (words[-1] in _TITLE_MINOR_WORDS or line.rstrip()[-1:] in (",", ";"))
@@ -268,7 +263,7 @@ def parse_book_text(
     # Index of the line closing the fenced block we are inside, if any.
     fence_end: int | None = None
     # Include skipped body text: a wrapped reference must not end skipping.
-    # _wraps_sentence excludes independent list items and page labels.
+    # Only explicit connecting endings supply continuation context.
     last_body: int | None = None
     for i, raw_line in enumerate(lines):
         line = raw_line.strip()

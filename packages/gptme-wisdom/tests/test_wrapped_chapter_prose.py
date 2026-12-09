@@ -125,6 +125,27 @@ def test_wrapped_chapter_reference_does_not_end_skipped_section():
         ], heading
 
 
+def test_wrapped_list_chapter_reference_stays_body_or_skipped():
+    for marker in ("-", "*", "+", "1.", "2)"):
+        for ending in ("as shown in", "as discussed,", "compare;"):
+            for skipped in ("", "## Exercises\n", "## References\n", "## Bibliography\n"):
+                reference = "Chapter 2. The evaluator applies procedures"
+                item = f"{marker} Rewrite the evaluator {ending}"
+                text = (
+                    f"# Chapter 1 Start\n{_words('a', 100)}\n{skipped}{item}\n"
+                    f"{reference}\n{_words('excluded', 100)}\n\n"
+                    f"Chapter 4 Higher order functions\n{_words('b', 100)}\n"
+                )
+                docs = _parse(text)
+                first_content = _words("a", 100)
+                if not skipped:
+                    first_content += f" {item} {reference} {_words('excluded', 100)}"
+                assert [(d.chapter, d.content) for d in docs] == [
+                    ("Chapter 1 Start", first_content),
+                    ("Chapter 4 Higher order functions", _words("b", 100)),
+                ], (marker, ending, skipped)
+
+
 def test_ambiguous_previous_line_does_not_hide_real_chapter():
     for previous in (
         "Discuss the following",
