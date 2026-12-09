@@ -72,7 +72,7 @@ def _path_query_forms(query: str) -> tuple[str, ...]:
         return ()
     forms = [q]
     name = q.rsplit("/", 1)[-1]
-    if "." not in name:
+    if not name.lower().endswith(".md"):
         forms.append(f"{q}.md")
     return tuple(forms)
 

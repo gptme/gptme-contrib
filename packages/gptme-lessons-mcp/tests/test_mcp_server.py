@@ -122,6 +122,30 @@ def test_get_lesson_by_path(mock_index):
     assert get_lesson("tools/git-workflow.md").get("title") == "Git Workflow"
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "python-3.12-migration",
+        "tools/python-3.12-migration",
+        str(FAKE_LESSONS_DIR / "tools" / "python-3.12-migration"),
+    ],
+)
+def test_get_lesson_dotted_name_without_md(mock_index, query):
+    """Dots inside a lesson slug do not replace the omitted Markdown extension."""
+    _, lessons = mock_index
+    lessons[:] = [
+        _make_mock_lesson(
+            "Unrelated neighbor",
+            path=FAKE_LESSONS_DIR / "tools" / "pre-python-3.12-migration.md",
+        ),
+        _make_mock_lesson(
+            "Version upgrade guide",
+            path=FAKE_LESSONS_DIR / "tools" / "python-3.12-migration.md",
+        ),
+    ]
+    assert get_lesson(query).get("title") == "Version upgrade guide"
+
+
 def test_get_lesson_by_title(mock_index):
     """get_lesson falls back to title substring match."""
     results = get_lesson("Error Handling")
