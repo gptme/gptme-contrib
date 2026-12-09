@@ -159,8 +159,14 @@ def test_reindex_during_read_keeps_one_database_snapshot(tmp_path: Path, monkeyp
         result = check(conn, path)
         calls += 1
         if calls == 1:
-            # Replace rows and reuse integer keys, without changing the source.
-            build_index(paths=[], path=index)
+            # Actually replace indexed content in another WAL transaction while
+            # leaving source metadata alone. A no-op build_index(paths=[]) only
+            # updates metadata and cannot detect a missing read snapshot.
+            import sqlite3
+
+            with sqlite3.connect(index) as writer:
+                writer.execute("UPDATE turn_rows SET text = 'replacement' WHERE seq = 0")
+                writer.execute("UPDATE files SET size = size + 1")
         return result
 
     monkeypatch.setattr(session_index, "_scope_fingerprint", check_then_replace)
@@ -239,3 +245,52 @@ def test_source_replaced_by_symlink_during_read_is_stale(tmp_path: Path, monkeyp
     monkeypatch.setattr(session_index, "_scope_fingerprint", check_then_symlink)
     with pytest.raises(SessionIndexError, match="stale"):
         read_turns(f"{source}:0", path=index, sources=scope)
+
+
+def test_public_fingerprint_includes_native_companion(tmp_path: Path) -> None:
+    from gptme_sessions import session_index
+
+    source = tmp_path / "brain" / "session" / ".system_generated" / "logs" / "transcript.jsonl"
+    source.parent.mkdir(parents=True)
+    event = {
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-06T10:00:00Z",
+        "content": "remainder",
+    }
+    source.write_text(json.dumps(event) + "\n")
+    source.with_name("transcript_full.jsonl").write_text(json.dumps(event) + "\n")
+    index = tmp_path / "index.db"
+    build_index(paths=[source], path=index)
+    expected = session_index.source_fingerprint(source)
+    assert expected != fingerprint(source)
+    result = search_index("remainder", path=index, sources={source: expected})
+    assert result.source_fingerprints == {str(source): expected}
+    citation = result.results[0].snippets[0].citation
+    assert read_turns(citation, path=index, sources={source: expected})[2]
+    full = source.with_name("transcript_full.jsonl")
+    full.write_text(full.read_text() + "\n")
+    assert session_index.source_fingerprint(source) != expected
+    assert search_index("remainder", path=index, sources={source: expected}).results == []
+    with pytest.raises(SessionIndexError, match="stale"):
+        read_turns(citation, path=index, sources={source: expected})
+
+
+def test_scoped_read_only_inspects_cited_source(tmp_path: Path, monkeypatch) -> None:
+    from gptme_sessions import session_index
+
+    source = transcript(tmp_path, "session", [("user", "needle")])
+    unrelated = transcript(tmp_path, "unrelated", [("user", "other")])
+    index = tmp_path / "index.db"
+    build_index(paths=[source, unrelated], path=index)
+    scope = {s: fingerprint(s) for s in (source, unrelated)}
+    check = session_index._source_fingerprint
+
+    def check_only_cited(path):
+        assert path == source, "citation read inspected an unrelated source"
+        return check(path)
+
+    monkeypatch.setattr(session_index, "_source_fingerprint", check_only_cited)
+    assert read_turns(f"{source}:0", path=index, sources=scope)[2][0].text == "needle"

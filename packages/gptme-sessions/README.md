@@ -198,7 +198,11 @@ Subagent transcripts that discovery does not list are not indexed.
 
 `session_index.search_index` and `read_turns` accept optional `sources` and
 `exclude_roles` keyword arguments. `sources` maps **canonical absolute `Path`s**
-to the expected indexed `(size, mtime_ns)` fingerprints. `None` keeps the CLI's
+to the expected indexed `(size, mtime_ns)` fingerprints. Use the public
+`session_index.source_fingerprint(path)` helper after authorizing a source:
+it includes full-log companions for native agy logs, unlike `path.stat()`.
+Companion detection may inspect the source, so this is not an authorization
+helper. `None` keeps the CLI's
 unrestricted cached-snapshot behavior; `{}` authorizes no sources. The caller
 must enforce its own logs root, harness, symlink and test-session policy before
 building this allowlist. It is not safe to filter just the top search results.
@@ -215,7 +219,11 @@ Scoped reads accept only exact allowed source paths, not IDs, record aliases or
 prefixes. Search/read lookups and indexed fingerprints use one SQLite read
 snapshot. Live size/mtime and canonical-path checks detect source changes before
 and after fetching; stale reads raise `SessionIndexError` rather than silently
-reading another generation. These are best-effort local mutation checks, not a
+reading another generation. Citation reads inspect only the cited allowed source,
+not every other source in the supplied mapping. A source changing during scoped
+search aborts that query with `SessionIndexError`; retry with a refreshed scope,
+or use the caller's explicit native fallback, rather than treating it as zero
+hits or returning an incomplete ranking. These are best-effort local mutation checks, not a
 cryptographic or atomic filesystem/database snapshot guarantee. Rebuild and search
 again after a stale receipt. Excluded roles are omitted without renumbering seq;
 a citation centered on an excluded turn is refused. Character offsets still page

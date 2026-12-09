@@ -311,6 +311,15 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
 }
 
 
+def source_fingerprint(source: Path) -> tuple[int, int]:
+    """Return the live indexed fingerprint, including native log companions.
+
+    Call only after authorizing the source path; companion detection may inspect
+    the source. Filesystem errors propagate to the caller.
+    """
+    return _source_fingerprint(source)
+
+
 def _source_fingerprint(source: Path) -> tuple[int, int]:
     """Size and mtime that change whenever the indexed content can change.
 
@@ -886,7 +895,7 @@ def read_turns(
                 raise SessionIndexError(
                     "citation is outside the source scope; use an exact source path"
                 )
-            _prepare_scope(conn, sources)
+            _prepare_scope(conn, {Path(session_ref): sources[Path(session_ref)]})
             _scope_fingerprint(conn, session_ref)
             row = conn.execute(
                 "SELECT key, session_id, turn_count FROM sessions WHERE path = ?",
