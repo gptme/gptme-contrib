@@ -75,6 +75,11 @@ if "body" in fields and endpoint.endswith(f"/issues/{pr_number}/comments"):
     if fixture.get("trigger_api_error"):
         raise SystemExit(1)  # Simulate API failure (e.g. rate-limit or network error)
     Path(os.environ["GH_LOG"]).write_text(json.dumps({"body": fields["body"]}))
+    # Optional delay AFTER the call is logged, so a concurrent-run test can hold
+    # one helper inside its post (lock held, timestamp file not yet written).
+    if os.environ.get("GH_POST_DELAY"):
+        import time
+        time.sleep(float(os.environ["GH_POST_DELAY"]))
     raise SystemExit(0)
 
 # REST head read (greptile-helper's _current_head_sha): `.head.sha` on the PR
