@@ -13,6 +13,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from gptme_lessons_extras.network_schema import local_path_from_lesson_id
+except ImportError:  # Allow running from package directory
+    from network_schema import (  # type: ignore[import-not-found, no-redef]
+        local_path_from_lesson_id,
+    )
+
 
 def list_network_lessons(network_dir: Path, agent: str) -> list[dict[str, Any]]:
     """
@@ -135,16 +142,12 @@ def compare_with_local(
         result["reason"] = "Missing lesson_id"
         return result
 
-    # Construct expected local path from lesson_id
-    # Format: agent-category-slug
-    parts = network_id.split("-", 2)
-    if len(parts) < 3:
+    # Nested categories are percent-encoded in the id (tools%2Fshell).
+    local_path = local_path_from_lesson_id(network_id, lessons_dir)
+    if local_path is None:
         result["recommendation"] = "skip"
         result["reason"] = "Invalid lesson_id format"
         return result
-
-    _, category, slug = parts
-    local_path = lessons_dir / category / f"{slug}.md"
 
     if local_path.exists():
         result["exists_locally"] = True

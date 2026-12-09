@@ -16,7 +16,10 @@ from pathlib import Path
 import click
 import yaml
 
-from gptme_lessons_extras.network_schema import validate_network_metadata
+from gptme_lessons_extras.network_schema import (
+    local_path_from_lesson_id,
+    validate_network_metadata,
+)
 
 
 def parse_network_lesson(content: str) -> tuple[dict | None, str]:
@@ -97,16 +100,10 @@ def check_compatibility(
         return (False, f"Incompatible schema version: {schema_version}")
 
     # Check if lesson already exists locally
-    # Extract category and slug from lesson_id: "{agent}-{category}-{slug}"
-    parts = lesson_id.split("-", 2)
-    if len(parts) >= 3:
-        category = parts[1]
-        slug = parts[2]
-
-        # Check if lesson file exists
-        potential_path = local_lessons_dir / category / f"{slug}.md"
-        if potential_path.exists():
-            return (False, f"Lesson already exists locally: {potential_path}")
+    # Nested categories are percent-encoded in the id (tools%2Fshell).
+    potential_path = local_path_from_lesson_id(lesson_id, local_lessons_dir)
+    if potential_path is not None and potential_path.exists():
+        return (False, f"Lesson already exists locally: {potential_path}")
 
     return (True, "Compatible")
 
@@ -202,17 +199,13 @@ def adopt_network_lesson(
             print(f"Error: {reason}")
             return False
 
-        # Determine local path
+        # Determine local path. Nested categories are percent-encoded
+        # (tools%2Fshell); decode so the write lands in tools/shell/.
         lesson_id = network_metadata["lesson_id"]
-        parts = lesson_id.split("-", 2)
-        if len(parts) < 3:
+        local_path = local_path_from_lesson_id(lesson_id, local_lessons_dir)
+        if local_path is None:
             print(f"Error: Invalid lesson_id format: {lesson_id}")
             return False
-
-        category = parts[1]
-        slug = parts[2]
-
-        local_path = local_lessons_dir / category / f"{slug}.md"
         # lesson_id comes from untrusted network frontmatter: keep the write
         # inside the lessons dir.
         if not local_path.resolve().is_relative_to(local_lessons_dir.resolve()):

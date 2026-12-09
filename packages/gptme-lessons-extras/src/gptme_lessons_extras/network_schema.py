@@ -25,6 +25,49 @@ def parse_timestamp(value: object) -> datetime:
     raise TypeError(f"expected ISO 8601 timestamp, got {type(value).__name__}")
 
 
+def encode_lesson_category(category: str) -> str:
+    """Percent-encode category separators and literal percent signs.
+
+    Nested ``tools/shell`` becomes ``tools%2Fshell`` so it cannot collide
+    with a single-level ``tools-shell`` or ``tools%2Fshell`` directory.
+    ``%`` is encoded first so a literal ``%2F`` in a directory name stays
+    distinct from a nested separator.
+    """
+    return category.replace("%", "%25").replace("/", "%2F")
+
+
+def decode_lesson_category(category: str) -> str:
+    """Inverse of :func:`encode_lesson_category`.
+
+    ``%2F`` is decoded before ``%25`` so a literal ``%2F`` category
+    (``%252F`` in the id) does not become a path separator. Lowercase
+    ``%2f`` is accepted because untrusted network ids may use either case.
+    """
+    return category.replace("%2F", "/").replace("%2f", "/").replace("%25", "%")
+
+
+def split_lesson_id(lesson_id: str) -> tuple[str, str, str] | None:
+    """Split ``{agent}-{category}-{slug}`` and decode the category.
+
+    Nested categories are percent-encoded in the id (``tools%2Fshell``).
+    Returns None if the id does not have three dash-separated parts.
+    """
+    parts = lesson_id.split("-", 2)
+    if len(parts) < 3:
+        return None
+    agent, category, slug = parts
+    return agent, decode_lesson_category(category), slug
+
+
+def local_path_from_lesson_id(lesson_id: str, lessons_dir: Path) -> Path | None:
+    """Local lesson path implied by a network lesson_id, or None if malformed."""
+    parsed = split_lesson_id(lesson_id)
+    if parsed is None:
+        return None
+    _, category, slug = parsed
+    return lessons_dir / category / f"{slug}.md"
+
+
 @dataclass
 class NetworkMetadata:
     """Network metadata for shared lessons across agent network.

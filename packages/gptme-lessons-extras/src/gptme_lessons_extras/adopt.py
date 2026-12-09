@@ -20,6 +20,13 @@ from pathlib import Path
 from typing import Any, TextIO
 from uuid import uuid4
 
+try:
+    from gptme_lessons_extras.network_schema import local_path_from_lesson_id
+except ImportError:  # Allow running from package directory
+    from network_schema import (  # type: ignore[import-not-found, no-redef]
+        local_path_from_lesson_id,
+    )
+
 # Import from existing modules
 try:
     from lessons import review as review_module
@@ -101,13 +108,11 @@ def adopt_lesson(
             return False, f"Source file not found: {lesson_file}"
 
         # Determine local path from lesson_id
-        # Format: agent-category-slug
-        parts = lesson_id.split("-", 2)
-        if len(parts) < 3:
+        # Format: agent-category-slug. Nested categories are percent-encoded
+        # (tools%2Fshell); decode so the write lands in tools/shell/.
+        local_path = local_path_from_lesson_id(lesson_id, lessons_dir)
+        if local_path is None:
             return False, f"Invalid lesson_id format: {lesson_id}"
-
-        _, category, slug = parts
-        local_path = lessons_dir / category / f"{slug}.md"
         # lesson_id comes from untrusted network frontmatter: keep the write
         # inside lessons_dir.
         if not local_path.resolve().is_relative_to(lessons_dir.resolve()):
