@@ -71,6 +71,9 @@ def _wraps_sentence(line: str) -> bool:
     """True if ``line`` stops mid-sentence: it ends in a lower-case letter or a
     comma/semicolon. Page numbers, figure labels ("see Figure 3.4") and
     finished sentences do not."""
+    # Standalone Roman page numbers in book dumps are labels, not prose.
+    if re.fullmatch(r"[ivxlcdm]+", line.strip(), re.IGNORECASE):
+        return False
     last = line.rstrip()[-1:]
     return last.islower() or last in (",", ";")
 

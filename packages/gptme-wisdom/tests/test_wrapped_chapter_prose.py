@@ -72,6 +72,17 @@ def test_chapter_after_skipped_body_is_not_sentence_continuation():
         assert "reverses a list" not in " ".join(d.content for d in docs), heading
 
 
+def test_heading_after_standalone_roman_page_number_survives():
+    for page in ("iv", "xii", "xxix"):
+        text = (
+            f"# Chapter 1 Start\n{_words('a', 100)}\n{page}\n"
+            f"Chapter 4 Higher order functions\n{_words('b', 100)}\n"
+        )
+        docs = _parse(text)
+        next_chapter = [d for d in docs if d.chapter == "Chapter 4 Higher order functions"]
+        assert " ".join(d.content for d in next_chapter) == _words("b", 100), page
+
+
 def test_headings_after_labels_and_page_numbers_survive():
     """Review regression: a heading after a page number, a figure label, or
     with one lower-case word or a camel-case name stays a chapter."""
