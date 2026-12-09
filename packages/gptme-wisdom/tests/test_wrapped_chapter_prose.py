@@ -106,3 +106,20 @@ def test_headings_after_labels_and_page_numbers_survive():
     for prev, heading in cases.items():
         text = f"# Chapter 1 Start\n{_words('a', 100)} {prev}\n{heading}\n{_words('b', 100)}\n"
         assert heading in {d.chapter for d in _parse(text)}, (prev, heading)
+
+
+def test_wrapped_chapter_reference_does_not_end_skipped_section():
+    for heading in ("Exercises", "References", "Bibliography"):
+        text = (
+            f"# Chapter 1 Start\n{_words('a', 100)}\n"
+            f"## {heading}\nRewrite the evaluator as shown in\n"
+            "Chapter 2. The evaluator applies procedures\n"
+            f"{_words('excluded', 100)}\n"
+            "3. Write a function that reverses a list\n"
+            f"Chapter 4 Higher order functions\n{_words('b', 100)}\n"
+        )
+        docs = _parse(text)
+        assert [(d.chapter, d.content) for d in docs] == [
+            ("Chapter 1 Start", _words("a", 100)),
+            ("Chapter 4 Higher order functions", _words("b", 100)),
+        ], heading

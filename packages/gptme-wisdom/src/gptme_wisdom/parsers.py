@@ -262,7 +262,8 @@ def parse_book_text(
     fences = _closed_fences(lines)
     # Index of the line closing the fenced block we are inside, if any.
     fence_end: int | None = None
-    # Index of the last body-text line, to tell a heading from a wrapped line.
+    # Include skipped body text: a wrapped reference must not end skipping.
+    # _wraps_sentence excludes independent list items and page labels.
     last_body: int | None = None
     for i, raw_line in enumerate(lines):
         line = raw_line.strip()
@@ -306,9 +307,9 @@ def parse_book_text(
             buf_chapter, buf_section = chapter, section
             continue
 
+        last_body = i
         if skipping:
             continue
-        last_body = i
 
         if not buf:
             buf_chapter, buf_section = chapter, section
