@@ -135,9 +135,8 @@ def _export_lesson(
             )
             return "skipped"
 
-        # Escape category separators (and literal percent signs), so tools/shell
-        # cannot collide with tools-shell or tools%2Fshell. Nothing else is
-        # encoded, so other single-level category ids stay unchanged.
+        # Escape separators, ID delimiters and literal percent signs, so nested,
+        # dashed and percent-named categories remain distinct after ID splitting.
         id_path = lesson_path
         if relative_path.parent != Path("."):
             category = encode_lesson_category(relative_path.parent.as_posix())

@@ -26,24 +26,30 @@ def parse_timestamp(value: object) -> datetime:
 
 
 def encode_lesson_category(category: str) -> str:
-    """Percent-encode category separators and literal percent signs.
+    """Percent-encode category separators, ID delimiters and literal percents.
 
     Nested ``tools/shell`` becomes ``tools%2Fshell`` so it cannot collide
     with a single-level ``tools-shell`` or ``tools%2Fshell`` directory.
     ``%`` is encoded first so a literal ``%2F`` in a directory name stays
     distinct from a nested separator.
     """
-    return category.replace("%", "%25").replace("/", "%2F")
+    return category.replace("%", "%25").replace("/", "%2F").replace("-", "%2D")
 
 
 def decode_lesson_category(category: str) -> str:
     """Inverse of :func:`encode_lesson_category`.
 
-    ``%2F`` is decoded before ``%25`` so a literal ``%2F`` category
-    (``%252F`` in the id) does not become a path separator. Lowercase
-    ``%2f`` is accepted because untrusted network ids may use either case.
+    Separators (``%2F``) and dashes (``%2D``) are decoded before ``%25``
+    so literal escapes in directory names are not decoded twice. Lowercase
+    hex is accepted because untrusted network ids may use either case.
     """
-    return category.replace("%2F", "/").replace("%2f", "/").replace("%25", "%")
+    return (
+        category.replace("%2F", "/")
+        .replace("%2f", "/")
+        .replace("%2D", "-")
+        .replace("%2d", "-")
+        .replace("%25", "%")
+    )
 
 
 def split_lesson_id(lesson_id: str) -> tuple[str, str, str] | None:

@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 from gptme_lessons_extras import adopt, review
 from gptme_lessons_extras.adopt import adopt_lesson
@@ -154,6 +155,41 @@ def test_nested_export_is_discovered_and_adopted_by_cli(tmp_path: Path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert (local / "tools" / "shell" / "quoting.md").is_file()
+
+
+@pytest.mark.parametrize(
+    "category", ["tools-shell", "tools/shell-scripts", "tools%2Dshell"]
+)
+def test_export_dashed_category_round_trip_does_not_overwrite_unrelated(
+    tmp_path: Path, category: str
+):
+    src = tmp_path / "alice-lessons"
+    source = src / category / "quoting.md"
+    source.parent.mkdir(parents=True)
+    source.write_text(LESSON)
+    network = tmp_path / "network"
+    export_all_lessons(src, network / "alice", agent_origin="alice", force=True)
+    [meta] = review.list_network_lessons(network, "bob")
+    lesson_id = meta["network"]["lesson_id"]
+    assert split_lesson_id(lesson_id) == ("alice", category, "quoting")
+
+    local = tmp_path / "bob" / "lessons"
+    unrelated = local / "tools" / "shell-quoting.md"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("Unrelated local lesson")
+    ok, msg = adopt_lesson(meta, network, local, force=True)
+    assert ok, msg
+    assert (local / category / "quoting.md").is_file()
+    assert unrelated.read_text() == "Unrelated local lesson"
+    assert compare_with_local(meta, local)["exists_locally"]
+    compatible, reason = _import_mod().check_compatibility(meta["network"], local)
+    assert not compatible
+    assert str(local / category / "quoting.md") in reason
+
+    imported = tmp_path / "imported" / "lessons"
+    imported.mkdir(parents=True)
+    assert _import_mod().adopt_network_lesson(network / meta["_file"], imported)
+    assert (imported / category / "quoting.md").is_file()
 
 
 def test_adopt_keeps_literal_percent_2f_category_apart(tmp_path: Path):
