@@ -97,6 +97,23 @@ class LessonStats:
     contexts: List[str]
 
 
+def _normalize_keywords(raw: Any) -> List[str]:
+    """Coerce frontmatter keywords to a list of non-empty strings.
+
+    A scalar string is one keyword. Iterating a str as a sequence would
+    split it into characters (#2993). Non-list YAML values (int, bool,
+    dict, None) yield no keywords, matching gptme's lesson parser and
+    similarity.extract_keywords.
+    """
+    if isinstance(raw, str):
+        items: List[Any] = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+    return [k for k in items if isinstance(k, str) and k.strip()]
+
+
 def find_lesson_files(lessons_dir: Path) -> Dict[str, Tuple[str, str, List[str]]]:
     """Find all lesson files and extract their titles, categories, and keywords.
 
@@ -119,7 +136,7 @@ def find_lesson_files(lessons_dir: Path) -> Dict[str, Tuple[str, str, List[str]]
 
         # Get category from directory name (default)
         category = lesson_file.parent.name
-        keywords = []
+        keywords: List[str] = []
 
         # Parse file with frontmatter support
         try:
@@ -128,8 +145,9 @@ def find_lesson_files(lessons_dir: Path) -> Dict[str, Tuple[str, str, List[str]]
 
                 # Extract keywords from frontmatter if present
                 metadata = cast(dict[str, Any], post.metadata)
-                if "match" in metadata and "keywords" in metadata["match"]:
-                    keywords = metadata["match"]["keywords"]
+                match_meta = metadata.get("match")
+                if isinstance(match_meta, dict) and "keywords" in match_meta:
+                    keywords = _normalize_keywords(match_meta["keywords"])
 
                 # Extract title from first heading in content
                 match = re.search(r"^# (.+)$", post.content, re.MULTILINE)
