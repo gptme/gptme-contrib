@@ -90,7 +90,9 @@ def test_node_path_used_for_execstart_and_path():
 
 
 def test_node_path_pointing_at_binary():
-    service = generate_systemd_service("a", "/w", ["1"], node_path="/opt/node22/bin/node")
+    service = generate_systemd_service(
+        "a", "/w", ["1"], node_path="/opt/node22/bin/node"
+    )
     assert _exec_start(service)[0] == "/opt/node22/bin/node"
     assert 'Environment="PATH=/opt/node22/bin:' in service
 
@@ -102,6 +104,25 @@ def test_default_node_uses_absolute_which(monkeypatch):
     service = generate_systemd_service("a", "/w", ["1"])
     assert _exec_start(service)[0] == "/home/u/.nvm/bin/node"
     assert 'Environment="PATH=/home/u/.nvm/bin:' in service
+
+
+def test_default_node_survives_temporary_path_removal(tmp_path, monkeypatch):
+    node_dir = tmp_path / "node-versions" / "v22" / "bin"
+    node_dir.mkdir(parents=True)
+    node = node_dir / "node"
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    shell_bin = tmp_path / "fnm_multishells" / "session" / "bin"
+    shell_bin.parent.mkdir(parents=True)
+    shell_bin.symlink_to(node_dir, target_is_directory=True)
+    monkeypatch.setenv("PATH", str(shell_bin))
+
+    service = generate_systemd_service("a", "/w", ["1"])
+    shell_bin.unlink()
+
+    assert _exec_start(service)[0] == str(node)
+    assert f'Environment="PATH={node_dir}:' in service
+    assert node.is_file()
 
 
 def test_default_node_falls_back_when_missing(monkeypatch):

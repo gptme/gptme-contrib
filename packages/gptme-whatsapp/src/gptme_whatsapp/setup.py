@@ -85,7 +85,8 @@ def _resolve_node(node_path: str) -> tuple[str, str]:
         return str(path / "node"), str(path)
     found = shutil.which("node")
     if found:
-        return found, str(Path(found).parent)
+        path = Path(found).resolve()
+        return str(path), str(path.parent)
     return "/usr/bin/node", "/usr/bin"
 
 
