@@ -10,9 +10,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SAFE_COMMIT = REPO_ROOT / "scripts" / "git" / "git-safe-commit"
 
 
+def clean_env(**extra: str) -> dict[str, str]:
+    """The caller's env minus GIT_* (GIT_DIR, GIT_INDEX_FILE, GIT_SAFE_COMMIT_*).
+
+    A hook or wrapper running this suite would otherwise point every git call
+    at its own repository or change the script's behaviour.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(extra)
+    return env
+
+
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
-        ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        ["git", *args],
+        cwd=repo,
+        env=clean_env(),
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout
 
 
@@ -22,6 +38,7 @@ def repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     subprocess.run(
         ["git", "init", "-q", "-b", "test-branch", "--template=", str(repo)],
+        env=clean_env(),
         check=True,
     )
     git(repo, "config", "user.email", "test@test.com")
@@ -40,11 +57,13 @@ def repo(tmp_path: Path) -> Path:
     return repo
 
 
-def safe_commit(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def safe_commit(
+    cwd: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(SAFE_COMMIT), *args],
         cwd=cwd,
-        env=os.environ.copy(),
+        env=env or clean_env(),
         capture_output=True,
         text=True,
     )
@@ -96,6 +115,36 @@ def test_force_add_from_subdirectory(repo):
     result = safe_commit(repo / "bin", "-f", "tool", "-m", "add tool")
     assert result.returncode == 0, result.stderr
     assert committed(repo) == ["bin/tool"]
+
+
+FAKE_RUFF_FORMAT = """#!/bin/sh
+[ "$1 $2 $3" = "run ruff-format --files" ] || exit 90
+shift 3
+changed=0
+for f in "$@"; do
+    if ! grep -q '# formatted' "$f"; then
+        printf '# formatted\\n' >> "$f"
+        changed=1
+    fi
+done
+exit "$changed"
+"""
+
+
+def test_auto_format_includes_force_added_python_file(repo, tmp_path):
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    (fake_bin / "prek").write_text(FAKE_RUFF_FORMAT)
+    (fake_bin / "prek").chmod(0o755)
+    (repo / "bin" / "tool.py").write_text("x = 1\n")
+    env = clean_env(
+        GIT_SAFE_COMMIT_AUTO_FORMAT="1",
+        PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+    )
+    result = safe_commit(repo, "-f", "bin/tool.py", "-m", "add tool", env=env)
+    assert result.returncode == 0, result.stderr
+    assert committed(repo) == ["bin/tool.py"]
+    assert git(repo, "show", "HEAD:bin/tool.py") == "x = 1\n# formatted\n"
 
 
 def test_dash_f_as_message_is_not_the_flag(repo):

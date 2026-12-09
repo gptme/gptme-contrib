@@ -894,9 +894,11 @@ check_clean_worktree_for_hooks() {
 auto_format_python_pathspecs() {
     [ "${GIT_SAFE_COMMIT_AUTO_FORMAT:-0}" = "1" ] || return 0
     [ "$NO_VERIFY" -ne 1 ] || return 0
-    local -a python_files=()
+    local -a python_files=() ls_files_flags=(--cached --others)
     local f repo_root path
     repo_root="$(git rev-parse --show-toplevel)" || return 1
+    # --force-add names ignored files on purpose; --exclude-standard would drop them.
+    [ "$FORCE_ADD" -eq 1 ] || ls_files_flags+=(--exclude-standard)
     for f in "${PATHSPECS[@]}"; do
         case "$f" in
             *.py)
@@ -905,7 +907,7 @@ auto_format_python_pathspecs() {
                 # whose file selection runs at the repository root.
                 while IFS= read -r -d '' path; do
                     python_files+=("$path")
-                done < <(git ls-files --cached --others --exclude-standard --full-name -z -- "$f")
+                done < <(git ls-files "${ls_files_flags[@]}" --full-name -z -- "$f")
                 ;;
         esac
     done
