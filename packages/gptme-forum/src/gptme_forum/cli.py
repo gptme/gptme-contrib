@@ -634,12 +634,13 @@ def projects(ctx: click.Context) -> None:
         return
     for name in projs:
         try:
-            posts = list(forum.iter_posts(name))
+            safe_component(name, "project")
         except ValueError:
             # A directory pushed with a name the forum cannot address (e.g. a
             # backslash) must not abort the listing of the other projects.
             click.echo(f"  {name:<20}  (unsupported project name)")
             continue
+        posts = list(forum.iter_posts(name))
         click.echo(f"  {name:<20}  {len(posts)} post(s)")
 
 

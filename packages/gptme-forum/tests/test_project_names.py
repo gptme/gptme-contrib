@@ -56,3 +56,16 @@ def test_projects_listing_survives_an_unaddressable_directory(tmp_path: Path):
     assert r.exit_code == 0, r.output
     assert "gptme" in r.output and "1 post(s)" in r.output
     assert "unsupported project name" in r.output
+
+
+def test_projects_listing_does_not_mislabel_post_parse_errors(tmp_path: Path):
+    forum = Forum(tmp_path / "forum")
+    project = forum.projects_dir / "gptme"
+    project.mkdir(parents=True)
+    (project / "bad-date.md").write_text(
+        "---\nauthor: x\ndate: 2026-13-01\ntitle: invalid date\n---\n\nbody\n"
+    )
+    r = CliRunner().invoke(cli, ["--forum-dir", str(tmp_path), "projects"])
+    assert r.exit_code != 0
+    assert isinstance(r.exception, ValueError)
+    assert "unsupported project name" not in r.output
