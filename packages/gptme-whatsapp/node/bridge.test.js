@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
     readFileSync, mkdtempSync, writeFileSync, existsSync,
 } from 'node:fs';
@@ -259,6 +259,25 @@ test('the bridge refuses to start when gptme is not found', () => {
     const missing = Object.assign(new Error('spawnSync gptme ENOENT'), { code: 'ENOENT' });
     const { exits } = bridge({}, { spawnSync: () => ({ error: missing }) });
     assert.deepEqual(exits, [1]);
+});
+
+test('a workspace-relative wrapper works for both the probe and message runs', {
+    skip: process.platform === 'win32', timeout: 10_000,
+}, async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'whatsapp-relative-wrapper-'));
+    writeFileSync(join(workspace, 'gptme-wrapper'), `#!/bin/sh
+if [ "$1" = "--help" ]; then
+    echo '--output-format [text|json]'
+else
+    echo '{"type":"message","role":"assistant","content":"wrapper reply"}'
+fi
+`, { mode: 0o755 });
+    const { context, exits } = bridge(
+        { AGENT_WORKSPACE: workspace, GPTME_CMD: './gptme-wrapper' },
+        { spawn, spawnSync },
+    );
+    assert.deepEqual(exits, []);
+    assert.equal(await context.callGptme('123', 'hi'), 'wrapper reply');
 });
 
 test('an unreadable gptme --help does not stop the bridge', () => {

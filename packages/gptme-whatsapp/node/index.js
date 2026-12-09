@@ -159,7 +159,7 @@ async function handleMessage(msg) {
  */
 function gptmeSupportsJsonOutput() {
     try {
-        const probe = spawnSync(GPTME_CMD, ['--help'], { encoding: 'utf8', timeout: 10_000 });
+        const probe = spawnSync(GPTME_CMD, ['--help'], { cwd: WORKSPACE, encoding: 'utf8', timeout: 10_000 });
         if (probe.error) return probe.error.code === 'ENOENT' ? 'missing' : 'unknown';
         const help = `${probe.stdout ?? ''}${probe.stderr ?? ''}`;
         if (help.includes('--output-format')) return 'yes';
