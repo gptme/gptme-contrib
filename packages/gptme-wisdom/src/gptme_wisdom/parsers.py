@@ -185,6 +185,13 @@ def parse_book_text(
     target_words = max(1, round(target_tokens * _WORDS_PER_TOKEN))
     overlap_words = max(0, round(overlap_tokens * _WORDS_PER_TOKEN))
     min_words = max(1, round(min_chunk_tokens * _WORDS_PER_TOKEN))
+    if overlap_words >= target_words:
+        # The carried overlap would already fill a chunk, so every new word
+        # would emit another near-identical chunk.
+        raise ValueError(
+            f"overlap_tokens ({overlap_tokens}) must be smaller than "
+            f"target_tokens ({target_tokens})"
+        )
 
     docs: list[BookDocument] = []
     buf: list[str] = []

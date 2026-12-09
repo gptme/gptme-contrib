@@ -147,16 +147,19 @@ def ingest(
         sys.exit(1)
 
     text = Path(file).read_text(encoding="utf-8", errors="replace")
-    docs = parse_book_text(
-        text,
-        source=source,
-        title=effective_title,
-        url=effective_url,
-        license=effective_license,
-        target_tokens=target_tokens,
-        overlap_tokens=overlap_tokens,
-        min_chunk_tokens=min_chunk_tokens,
-    )
+    try:
+        docs = parse_book_text(
+            text,
+            source=source,
+            title=effective_title,
+            url=effective_url,
+            license=effective_license,
+            target_tokens=target_tokens,
+            overlap_tokens=overlap_tokens,
+            min_chunk_tokens=min_chunk_tokens,
+        )
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--overlap-tokens") from e
     if not docs:
         click.echo("warning: no chunks produced (empty file or too short?)", err=True)
         sys.exit(1)
