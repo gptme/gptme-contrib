@@ -239,6 +239,11 @@ def get_lesson(path: str) -> dict:
     index = _load_index()
     lesson_dirs = list(getattr(index, "lesson_dirs", None) or _extra_lesson_dirs or [])
 
+    # Preserve the literal path identity before accepting normalized aliases.
+    for lesson in index.lessons:
+        if str(lesson.path) == path:
+            return _lesson_to_dict(lesson, max_body=10000)
+
     for lesson in index.lessons:
         if _is_exact_lesson_path(lesson.path, path, lesson_dirs):
             return _lesson_to_dict(lesson, max_body=10000)

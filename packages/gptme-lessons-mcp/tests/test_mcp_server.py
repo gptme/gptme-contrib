@@ -242,6 +242,17 @@ def test_get_lesson_by_absolute_path(mock_index):
     assert results.get("title") == target.title
 
 
+def test_get_lesson_literal_path_precedes_separator_normalization(mock_index):
+    """The literal path returned by list_lessons round-trips even with backslashes."""
+    _, lessons = mock_index
+    lessons[:] = [
+        _make_mock_lesson("Nested file", path=FAKE_LESSONS_DIR / "tools" / "git.md"),
+        _make_mock_lesson("Literal backslash", path=FAKE_LESSONS_DIR / r"tools\git.md"),
+    ]
+    for listed in list_lessons():
+        assert get_lesson(listed["path"])["title"] == listed["title"]
+
+
 def test_get_lesson_skill_by_directory_name(mock_index):
     """get_lesson('name') finds skills/<name>/SKILL.md on a `/` boundary."""
     _, lessons = mock_index
