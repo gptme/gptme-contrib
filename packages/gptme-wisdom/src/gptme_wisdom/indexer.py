@@ -129,6 +129,8 @@ class BookIndex:
                 self.conn.commit()
             return True
         except sqlite3.IntegrityError:
+            if commit:
+                self.conn.commit()
             return False
 
     def add_many(self, docs: Iterator[BookDocument]) -> int:

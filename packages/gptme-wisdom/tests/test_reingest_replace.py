@@ -117,3 +117,12 @@ def test_replacement_locks_before_reading_existing_chunks(tmp_path, monkeypatch)
         assert first.count(source="s") == 1
         assert first.search("second1", source="s")
         assert not first.search("first1", source="s")
+
+
+def test_replace_source_after_duplicate_add(tmp_path):
+    with BookIndex(db_path=tmp_path / "w.db") as idx:
+        original = _doc("s", "old", _words("original", 60))
+        assert idx.add(original)
+        assert not idx.add(original)
+        assert idx.replace_source("s", iter([_doc("s", "new", original.content)])) == (1, 1)
+        assert [hit["chapter"] for hit in idx.search("original1", source="s")] == ["new"]
