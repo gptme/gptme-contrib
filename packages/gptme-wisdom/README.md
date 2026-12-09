@@ -56,13 +56,18 @@ gptme-wisdom list
 gptme-wisdom remove thinkpython
 ```
 
-Input can be any plain-text or Markdown dump of a book.
+Input can be any plain-text or Markdown dump of a book. Re-running `ingest`
+for a source replaces its existing chunks, so a re-ingest after an upgrade picks
+up new chapter/section labels and chunking without duplicates. **This replaces the
+previous additive behaviour.** For books split across files, pass `--append` on
+subsequent parts to preserve earlier chunks (identical content is still skipped).
+Use a full book dump without `--append` when refreshing labels or chunking.
 
 ## Commands
 
 | Command | Key options |
 |---|---|
-| `ingest` | `--file PATH`, `--source SLUG` (required); `--title`, `--url`, `--license` (override curated metadata); `--target-tokens` (1000), `--overlap-tokens` (100), `--min-chunk-tokens` (50) |
+| `ingest` | `--file PATH`, `--source SLUG` (required); `--append` (keep existing source chunks instead of replacing); `--title`, `--url`, `--license` (override curated metadata); `--target-tokens` (1000), `--overlap-tokens` (100), `--min-chunk-tokens` (50) |
 | `search [QUERY]` | `--source SLUG`, `--limit` (5), `--json`, `--snippet-chars` (280), `--context` (emit a gptme context block), `--prompt-env` (read the query from `GPTME_PROMPT_INITIAL`) |
 | `list` | `--json` |
 | `remove SOURCE` | `--yes` (skip confirmation) |
