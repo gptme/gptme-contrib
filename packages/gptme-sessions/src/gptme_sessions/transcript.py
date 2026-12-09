@@ -986,10 +986,11 @@ def _grok_output(raw: dict) -> tuple[str, bool]:
             # Variant payloads such as TodosUpdated carry a summary next to
             # structured state. Only use a single direct string field; descending
             # into state or choosing among several strings would invent output.
+            # ImageContent strings are image metadata, not prompt text.
             candidates = [
                 value
                 for key, variant in raw.items()
-                if key != "Result" and isinstance(variant, dict)
+                if key not in ("Result", "ImageContent") and isinstance(variant, dict)
                 for value in variant.values()
                 if isinstance(value, str)
             ]
@@ -1012,6 +1013,7 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
     background_calls: set[str] = set()
     background_pending: set[str] = set()
     finalized: set[str] = set()
+    placeholder_results: set[str] = set()
     delta_type: str | None = None
 
     def put_result(
@@ -1021,6 +1023,7 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
         is_error: bool,
         authoritative: bool,
         final: bool = False,
+        placeholder: bool = False,
     ) -> None:
         previous = results.get(call_id) if call_id else None
         if previous is None:
@@ -1036,7 +1039,10 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
             if call_id:
                 results[call_id] = previous
         else:
-            if authoritative:
+            if placeholder and previous.content and call_id not in placeholder_results:
+                previous.is_error = is_error if authoritative else (previous.is_error or is_error)
+                return
+            if authoritative or (text and not placeholder and call_id in placeholder_results):
                 previous.content = text
                 previous.tool_result = text
             elif call_id not in finalized and len(text) > len(previous.content):
@@ -1047,6 +1053,11 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
             # An authoritative snapshot supersedes every prior flag; a
             # non-authoritative progress snapshot may only add an error.
             previous.is_error = is_error if authoritative else (previous.is_error or is_error)
+        if call_id:
+            if placeholder:
+                placeholder_results.add(call_id)
+            elif text:
+                placeholder_results.discard(call_id)
         if final and call_id:
             finalized.add(call_id)
 
@@ -1106,11 +1117,17 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                 raw = {}
             output, is_error = _grok_output(raw)
             parts = []
+            images = []
             for block in record.get("content") or []:
                 inner = block.get("content") if isinstance(block, dict) else None
                 if isinstance(inner, dict) and inner.get("text"):
                     parts.append(str(inner["text"]))
+                elif isinstance(inner, dict) and inner.get("type") == "image":
+                    # Keep image-only reads nonempty without hiding real text.
+                    images.append(f"[image: {inner.get('mimeType') or 'unknown type'}]")
             text = "\n".join(parts) or output
+            placeholder = not text and bool(images)
+            text = text or "\n".join(images)
             if raw.get("type") == "BackgroundTaskStarted":
                 task_id = raw.get("task_id")
                 if task_id and call_id:
@@ -1141,7 +1158,8 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                     # the result. Grok also emits empty ``completed`` envelopes
                     # (e.g. Monitor calls) whose real output arrives afterwards
                     # as ``in_progress``; those must stay enrichable.
-                    is_final and bool(text),
+                    is_final and bool(text) and not placeholder,
+                    placeholder=placeholder,
                 )
                 if first_background_output:
                     background_pending.discard(call_id)
