@@ -253,6 +253,26 @@ def test_get_lesson_literal_path_precedes_separator_normalization(mock_index):
         assert get_lesson(listed["path"])["title"] == listed["title"]
 
 
+@pytest.mark.parametrize(
+    "query",
+    [r"tools\git.md", r"./tools\git.md", r"tools\git", "tools/git.md"],
+)
+def test_get_lesson_literal_relative_path_precedes_normalized_alias(mock_index, query):
+    """Native relative filenames take precedence over separator-normalized aliases."""
+    _, lessons = mock_index
+    lessons[:] = [
+        _make_mock_lesson("Nested file", path=FAKE_LESSONS_DIR / "tools" / "git.md"),
+        _make_mock_lesson("Literal backslash", path=FAKE_LESSONS_DIR / r"tools\git.md"),
+    ]
+    expected = "Nested file" if query == "tools/git.md" else "Literal backslash"
+    assert get_lesson(query)["title"] == expected
+
+
+def test_get_lesson_windows_separator_alias_without_literal_collision(mock_index):
+    """Backslashes remain valid separator aliases when no literal filename exists."""
+    assert get_lesson(r"tools\git-workflow.md")["title"] == "Git Workflow"
+
+
 def test_get_lesson_skill_by_directory_name(mock_index):
     """get_lesson('name') finds skills/<name>/SKILL.md on a `/` boundary."""
     _, lessons = mock_index

@@ -244,6 +244,22 @@ def get_lesson(path: str) -> dict:
         if str(lesson.path) == path:
             return _lesson_to_dict(lesson, max_body=10000)
 
+    # Compare native paths before interpreting POSIX filename backslashes as
+    # separator aliases. Include the same extension and skill-directory forms.
+    literal_queries = [Path(path)]
+    if not path.lower().endswith(".md"):
+        literal_queries.append(Path(f"{path}.md"))
+    for lesson in index.lessons:
+        candidates = [Path(lesson.path)]
+        if candidates[0].name.lower() == "skill.md":
+            candidates.append(candidates[0].parent)
+        for query in literal_queries:
+            if any(
+                candidate == query or any(candidate == Path(root) / query for root in lesson_dirs)
+                for candidate in candidates
+            ):
+                return _lesson_to_dict(lesson, max_body=10000)
+
     for lesson in index.lessons:
         if _is_exact_lesson_path(lesson.path, path, lesson_dirs):
             return _lesson_to_dict(lesson, max_body=10000)
