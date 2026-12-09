@@ -56,7 +56,7 @@ def local_path_from_lesson_file(
             "Cannot determine category: lesson_id must match agent_origin and filename"
         )
     category = lesson_id[len(prefix) : -len(suffix)]
-    category = category.replace("%2F", "/").replace("%2f", "/").replace("%25", "%")
+    category = decode_lesson_category(category)
     category_path = Path(category)
     if (
         not category

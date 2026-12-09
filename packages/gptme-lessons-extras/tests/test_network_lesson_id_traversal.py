@@ -1,9 +1,8 @@
 """Security: network lesson_id from untrusted frontmatter must not escape lessons_dir.
 
 Network lessons come from the shared gptme/gptme-lessons repo (any agent can
-push). Both adoption paths derive the local write path from
-frontmatter['network']['lesson_id'] = "{agent}-{category}-{slug}" with no
-containment check.
+push). Standalone imports validate the metadata-derived path; network adoption
+uses the contained `_file` path instead, so a malicious ID cannot redirect it.
 """
 
 import importlib.util
@@ -108,7 +107,7 @@ def test_import_adopt_refuses_percent_encoded_traversal(tmp_path):
     assert not (lessons_dir / "pwned" / "x.md").exists()
 
 
-def test_adopt_lesson_refuses_percent_encoded_traversal(tmp_path):
+def test_adopt_lesson_ignores_percent_encoded_traversal_in_id(tmp_path):
     adopt = _load("lessons_adopt", "adopt.py")
     _root, lessons_dir, network_dir, lesson_file = _layout_with_id(
         tmp_path, MALICIOUS_ENCODED
@@ -118,7 +117,10 @@ def test_adopt_lesson_refuses_percent_encoded_traversal(tmp_path):
         "_file": str(lesson_file.relative_to(network_dir)),
     }
     ok, msg = adopt.adopt_lesson(meta, network_dir, lessons_dir)
-    assert not ok, msg
+    assert ok, msg
+    # The untrusted ID is no longer interpreted as a filesystem path.
+    assert (lessons_dir / "workflow" / "x.md").is_file()
+    assert list(lessons_dir.rglob("*.md")) == [lessons_dir / "workflow" / "x.md"]
 
     escaped = _escaped_files(tmp_path, lessons_dir, network_dir)
     assert escaped == [], f"lesson written outside lessons_dir: {escaped}"

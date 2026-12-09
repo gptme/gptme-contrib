@@ -182,7 +182,9 @@ def test_export_dashed_category_round_trip_does_not_overwrite_unrelated(
     assert (local / category / "quoting.md").is_file()
     assert unrelated.read_text() == "Unrelated local lesson"
     assert compare_with_local(meta, local)["exists_locally"]
-    compatible, reason = _import_mod().check_compatibility(meta["network"], local)
+    compatible, reason = _import_mod().check_compatibility(
+        meta["network"], local, network / meta["_file"]
+    )
     assert not compatible
     assert str(local / category / "quoting.md") in reason
 
@@ -220,8 +222,13 @@ def test_import_already_exists_finds_decoded_nested_path(tmp_path: Path):
     existing.write_text(LESSON)
 
     compatible, reason = imp.check_compatibility(
-        {"lesson_id": "alice-tools%2Fshell-quoting", "schema_version": "1.0"},
+        {
+            "lesson_id": "alice-tools%2Fshell-quoting",
+            "agent_origin": "alice",
+            "schema_version": "1.0",
+        },
         local,
+        tmp_path / "quoting.md",
     )
     assert not compatible
     assert str(existing) in reason
@@ -247,7 +254,10 @@ def test_review_compare_finds_decoded_nested_path(tmp_path: Path):
     existing.write_text(LESSON)
 
     result = compare_with_local(
-        {"network": {"lesson_id": "alice-tools%2Fshell-quoting"}},
+        {
+            "network": {"lesson_id": "alice-tools%2Fshell-quoting"},
+            "_file": "alice/tools/shell/quoting.md",
+        },
         local,
     )
     assert result["exists_locally"]
