@@ -69,11 +69,31 @@ def _env_line(key: str, value: str) -> str:
     return f'Environment="{key}={escaped}"'
 
 
+def _resolve_node(node_path: str) -> tuple[str, str]:
+    """Return ``(node_binary, bin_dir)`` for the unit's ``ExecStart``/``PATH``.
+
+    ``node_path`` is the directory containing ``node`` (the ``--node-path``
+    value). A path to the ``node`` binary itself is accepted too. Without it,
+    fall back to the absolute ``node`` found on ``PATH`` at setup time, so the
+    unit runs the same interpreter ``check_node`` accepted; ``/usr/bin/node`` is
+    only the last resort when node is not installed yet.
+    """
+    if node_path:
+        path = Path(node_path)
+        if path.name == "node" and not path.is_dir():
+            return str(path), str(path.parent)
+        return str(path / "node"), str(path)
+    found = shutil.which("node")
+    if found:
+        return found, str(Path(found).parent)
+    return "/usr/bin/node", "/usr/bin"
+
+
 def generate_systemd_service(
     agent_name: str,
     workspace: str,
     allowed_contacts: list[str],
-    node_path: str = "/usr/local/bin/node",
+    node_path: str = "",
     backend: str = "gptme",
     claude_path: str = "",
     gptme_cmd: str = "",
@@ -93,7 +113,8 @@ def generate_systemd_service(
     ]
     if gptme_cmd:
         env_lines.append(_env_line("GPTME_CMD", gptme_cmd))
-    path_parts = [node_path]
+    node_bin, node_bin_dir = _resolve_node(node_path)
+    path_parts = [node_bin_dir]
     if claude_path:
         path_parts.append(claude_path)
     path_parts.extend(
@@ -113,7 +134,7 @@ After=network.target
 Type=simple
 WorkingDirectory={working_directory}
 {chr(10).join(env_lines)}
-ExecStart=/usr/bin/node {_systemd_quote(NODE_DIR / "index.js")}
+ExecStart={_systemd_quote(node_bin)} {_systemd_quote(NODE_DIR / "index.js")}
 Restart=on-failure
 RestartSec=10
 
@@ -141,7 +162,11 @@ def install():
 @click.option("--agent", required=True, help="Agent name (e.g. sven)")
 @click.option("--workspace", required=True, help="Agent workspace path")
 @click.option("--contacts", multiple=True, help="Allowed phone numbers")
-@click.option("--node-path", default="/usr/local/bin", help="Node.js bin path")
+@click.option(
+    "--node-path",
+    default="",
+    help="Directory containing node (default: node found on PATH)",
+)
 @click.option(
     "--backend",
     default="gptme",

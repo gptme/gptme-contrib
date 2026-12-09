@@ -74,3 +74,55 @@ def test_claude_code_backend_does_not_require_gptme(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "GPTME_CMD" not in result.output
+
+
+def _exec_start(service: str) -> list[str]:
+    import shlex
+
+    line = next(ln for ln in service.splitlines() if ln.startswith("ExecStart="))
+    return shlex.split(line.removeprefix("ExecStart="))
+
+
+def test_node_path_used_for_execstart_and_path():
+    service = generate_systemd_service("a", "/w", ["1"], node_path="/opt/node22/bin")
+    assert _exec_start(service)[0] == "/opt/node22/bin/node"
+    assert 'Environment="PATH=/opt/node22/bin:' in service
+
+
+def test_node_path_pointing_at_binary():
+    service = generate_systemd_service("a", "/w", ["1"], node_path="/opt/node22/bin/node")
+    assert _exec_start(service)[0] == "/opt/node22/bin/node"
+    assert 'Environment="PATH=/opt/node22/bin:' in service
+
+
+def test_default_node_uses_absolute_which(monkeypatch):
+    monkeypatch.setattr(
+        "gptme_whatsapp.setup.shutil.which", lambda name: "/home/u/.nvm/bin/node"
+    )
+    service = generate_systemd_service("a", "/w", ["1"])
+    assert _exec_start(service)[0] == "/home/u/.nvm/bin/node"
+    assert 'Environment="PATH=/home/u/.nvm/bin:' in service
+
+
+def test_default_node_falls_back_when_missing(monkeypatch):
+    monkeypatch.setattr("gptme_whatsapp.setup.shutil.which", lambda name: None)
+    service = generate_systemd_service("a", "/w", ["1"])
+    assert _exec_start(service)[0] == "/usr/bin/node"
+
+
+def test_cli_node_path_flows_to_execstart(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+    from gptme_whatsapp.setup import main
+
+    gptme = tmp_path / "gptme"
+    gptme.write_text("#!/bin/sh\n")
+    gptme.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    result = CliRunner().invoke(
+        main,
+        ["service", "--agent", "a", "--workspace", "/w", "--node-path", "/opt/n/bin"],
+    )
+    assert result.exit_code == 0, result.output
+    assert _exec_start(result.output)[0] == "/opt/n/bin/node"
+    assert f'Environment="GPTME_CMD={gptme}"' in result.output
