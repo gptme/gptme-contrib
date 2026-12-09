@@ -46,7 +46,10 @@ import yaml
 from gptme_agent_utils.frontmatter import split_frontmatter
 
 # Regex to find @mentions inline in body text
-_MENTION_RE = re.compile(r"@(\w+)")
+# A mention starts at "@" not preceded by a word character (so "foo@bob.com"
+# is an email, not a mention) and may contain inner hyphens ("@gptme-bob");
+# a trailing hyphen or other punctuation is not part of the name.
+_MENTION_RE = re.compile(r"(?<!\w)@(\w+(?:-\w+)*)")
 
 
 def find_mentions(text: str) -> list[str]:
