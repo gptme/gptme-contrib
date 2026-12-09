@@ -194,6 +194,34 @@ Subagent transcripts that discovery does not list are not indexed.
 - **`sql`**: one statement on a read-only connection whose authorizer denies writes, `ATTACH` and
   state-changing pragmas, with a time limit and row/value caps. `turns_fts.rowid = turns.id`.
 
+### Scoped index API for tool integrations
+
+`session_index.search_index` and `read_turns` accept optional `sources` and
+`exclude_roles` keyword arguments. `sources` maps **canonical absolute `Path`s**
+to the expected indexed `(size, mtime_ns)` fingerprints. `None` keeps the CLI's
+unrestricted cached-snapshot behavior; `{}` authorizes no sources. The caller
+must enforce its own logs root, harness, symlink and test-session policy before
+building this allowlist. It is not safe to filter just the top search results.
+
+Scoped search applies the source/fingerprint and role predicates **before ranked
+session selection and LIMIT**, including partial-match fallback. A temporary
+SQLite relation supports large allowlists without one SQL placeholder per path.
+Scoped snippets always cite `<exact_source_path>:<normalized_seq>`, even for a
+currently unique session ID. `IndexSearch.source_fingerprints` carries the indexed
+fingerprint for each returned source. This does not convert normalized seq into
+an original-message offset.
+
+Scoped reads accept only exact allowed source paths, not IDs, record aliases or
+prefixes. Search/read lookups and indexed fingerprints use one SQLite read
+snapshot. Live size/mtime and canonical-path checks detect source changes before
+and after fetching; stale reads raise `SessionIndexError` rather than silently
+reading another generation. These are best-effort local mutation checks, not a
+cryptographic or atomic filesystem/database snapshot guarantee. Rebuild and search
+again after a stale receipt. Excluded roles are omitted without renumbering seq;
+a citation centered on an excluded turn is refused. Character offsets still page
+the stored rendered turn. No core chats adapter or automatic reindex is installed
+by this backend API.
+
 ### Threads
 
 ```bash
