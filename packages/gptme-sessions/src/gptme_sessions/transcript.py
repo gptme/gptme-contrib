@@ -986,10 +986,11 @@ def _grok_output(raw: dict) -> tuple[str, bool]:
             # Variant payloads such as TodosUpdated carry a summary next to
             # structured state. Only use a single direct string field; descending
             # into state or choosing among several strings would invent output.
+            # ImageContent strings are image metadata, not prompt text.
             candidates = [
                 value
                 for key, variant in raw.items()
-                if key != "Result" and isinstance(variant, dict)
+                if key not in ("Result", "ImageContent") and isinstance(variant, dict)
                 for value in variant.values()
                 if isinstance(value, str)
             ]
@@ -1106,15 +1107,15 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                 raw = {}
             output, is_error = _grok_output(raw)
             parts = []
+            images = []
             for block in record.get("content") or []:
                 inner = block.get("content") if isinstance(block, dict) else None
                 if isinstance(inner, dict) and inner.get("text"):
                     parts.append(str(inner["text"]))
                 elif isinstance(inner, dict) and inner.get("type") == "image":
-                    # read_file on an image returns an image block and no text;
-                    # keep a placeholder so the result is not reported as empty.
-                    parts.append(f"[image: {inner.get('mimeType') or 'unknown type'}]")
-            text = "\n".join(parts) or output
+                    # Keep image-only reads nonempty without hiding real text.
+                    images.append(f"[image: {inner.get('mimeType') or 'unknown type'}]")
+            text = "\n".join(parts) or output or "\n".join(images)
             if raw.get("type") == "BackgroundTaskStarted":
                 task_id = raw.get("task_id")
                 if task_id and call_id:

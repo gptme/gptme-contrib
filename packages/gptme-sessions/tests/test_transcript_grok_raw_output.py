@@ -28,6 +28,7 @@ def test_todo_write_fixture_preserves_summary_and_call_pairing():
     "raw, expected",
     [
         ({"OtherVariant": {"message": "saved", "count": 1}}, "saved"),
+        ({"type": "ReadFile", "ImageContent": {"absolute_path": "/tmp/shot.png"}}, ""),
         ({"OtherVariant": {"message": "saved", "detail": "more"}}, ""),
         ({"OtherVariant": {"message": "saved", "detail": ""}}, ""),
         (
@@ -153,6 +154,36 @@ def test_content_takes_precedence_over_variant_summary_and_preserves_error():
     )
     assert messages[0].tool_result == "explicit content"
     assert messages[0].is_error
+
+
+@pytest.mark.parametrize(
+    "text, raw_output, expected",
+    [
+        (
+            None,
+            "Screenshot saved to /tmp/a.png (1280x720)",
+            "Screenshot saved to /tmp/a.png (1280x720)",
+        ),
+        ("explicit content", "raw fallback", "explicit content"),
+        ("explicit content", "", "explicit content"),
+    ],
+)
+def test_image_placeholder_does_not_replace_text(text, raw_output, expected):
+    content = [{"type": "content", "content": {"type": "image", "mimeType": "image/png"}}]
+    if text is not None:
+        content.append({"type": "content", "content": {"text": text}})
+    messages = _normalize_grok(
+        [
+            {
+                "type": "tool_call_update",
+                "toolCallId": "img-1",
+                "status": "completed",
+                "content": content,
+                "rawOutput": {"output": raw_output},
+            }
+        ]
+    )
+    assert messages[0].tool_result == messages[0].content == expected
 
 
 def test_image_read_result_keeps_a_placeholder():
