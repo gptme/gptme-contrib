@@ -162,13 +162,10 @@ def ingest(
         sys.exit(1)
 
     with BookIndex(db_path=db) as idx:
-        added = idx.add_many(iter(docs))
-        total = idx.count(source=source)
+        removed, added = idx.replace_source(source, iter(docs))
 
-    click.echo(
-        f"ingested {source}: {len(docs)} chunks parsed, {added} new "
-        f"({total} total for source) → {db}"
-    )
+    replaced = f", replacing {removed} existing" if removed else ""
+    click.echo(f"ingested {source}: {len(docs)} chunks parsed, {added} stored{replaced} → {db}")
 
 
 def _context_command(db: Path, *, limit: int, source: str | None) -> str:

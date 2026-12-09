@@ -56,7 +56,9 @@ gptme-wisdom list
 gptme-wisdom remove thinkpython
 ```
 
-Input can be any plain-text or Markdown dump of a book.
+Input can be any plain-text or Markdown dump of a book. Re-running `ingest`
+for a source replaces its existing chunks, so a re-ingest after an upgrade picks
+up new chapter/section labels and chunking without duplicates.
 
 ## Commands
 

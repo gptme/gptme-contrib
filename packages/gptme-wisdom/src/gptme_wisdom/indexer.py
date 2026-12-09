@@ -216,7 +216,18 @@ class BookIndex:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def remove_source(self, source: str) -> int:
+    def replace_source(self, source: str, docs: Iterator[BookDocument]) -> tuple[int, int]:
+        """Replace all chunks for ``source`` with ``docs`` in one transaction.
+
+        Re-ingesting after a parser change must not keep stale chapter/section
+        labels (dedup hashes only source and content) or leave old chunks next
+        to re-chunked ones. Returns (removed, added).
+        """
+        removed = self.remove_source(source, commit=False)
+        added = self.add_many(docs)  # commits both the removal and the inserts
+        return removed, added
+
+    def remove_source(self, source: str, *, commit: bool = True) -> int:
         """Remove all chunks for a source slug. Returns count removed."""
         rows = self.conn.execute(
             "SELECT id, title, chapter, section, content FROM books WHERE source = ?",
@@ -234,5 +245,6 @@ class BookIndex:
         ids = [r["id"] for r in rows]
         placeholders = ",".join("?" * len(ids))
         self.conn.execute(f"DELETE FROM books WHERE id IN ({placeholders})", ids)
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return len(rows)
