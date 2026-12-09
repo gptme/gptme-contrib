@@ -389,6 +389,29 @@ def pending_review_request(
 
 
 def marker_findings_non_blocking(marker: Mapping[str, object]) -> bool:
+    """Whether every finding in the marker is settled, read from the marker alone.
+
+    A finding is settled by a ``dispositions`` entry with a ``reason``, or by an
+    explicit ``non_blocking: true`` P2 demotion. P0/P1 never inherit the demotion
+    exemption. A disposition entry is written only from a stamped reply
+    (``<ns>-disposition {...}``). A non-demoted thread replied to and resolved
+    by hand, with no stamp, does satisfy the self-merge gate's live thread rule.
+    This predicate still counts it as outstanding, so an unchanged head is not
+    picked for a same-head evidence upgrade (gptme/gptme-contrib#2961). That is
+    deliberate:
+
+    * a bare reply has no reason: "will fix later" and "false positive" look the
+      same, and ``dispositions`` is read downstream as an explicit settlement;
+    * a same-head upgrade is a second paid pass on unchanged code, so only
+      evidence someone recorded on purpose should select a PR for one;
+    * the sweep reads issue comments only; it does not fetch review threads for
+      every open PR on every pass.
+
+    To make a hand-resolved finding count, stamp it with ``ai-review-dispose.py``
+    (it accepts a resolved thread; ``--resolve-only`` stamps the reviewer
+    account's existing reply instead of posting a new one), or ask for a review
+    explicitly. A changed head or a trusted review request is selected either way.
+    """
     findings = marker.get("findings")
     if not isinstance(findings, list):
         return False
