@@ -10,6 +10,41 @@ from datetime import date, datetime
 from pathlib import Path
 
 
+def local_path_from_network_file(
+    network_file: str | Path,
+    lessons_dir: Path,
+) -> Path:
+    """Map a network-relative lesson file to a local lessons path.
+
+    Network layout is ``{agent}/{category...}/{slug}.md``. The local path is
+    ``{lessons_dir}/{category...}/{slug}.md``. Agent names and categories may
+    contain hyphens, so callers must not split ``lesson_id`` on ``-``.
+
+    Raises:
+        ValueError: if ``network_file`` is absolute or has fewer than three
+            components (agent, category, filename).
+    """
+    rel = Path(network_file)
+    if rel.is_absolute():
+        raise ValueError(f"Network file path must be relative: {network_file}")
+    parts = rel.parts
+    if len(parts) < 3:
+        raise ValueError(
+            f"Network file path must be agent/category/file.md, got: {network_file}"
+        )
+    return lessons_dir.joinpath(*parts[1:])
+
+
+def local_path_from_lesson_file(lesson_path: Path, lessons_dir: Path) -> Path:
+    """Map an on-disk lesson file to a local lessons path.
+
+    Import walks a source tree that may omit the agent directory (export
+    layout is ``{category}/{slug}.md``). The parent directory is the
+    category, which may itself be hyphenated.
+    """
+    return lessons_dir / lesson_path.parent.name / lesson_path.name
+
+
 def parse_timestamp(value: object) -> datetime:
     """Parse a network timestamp.
 
