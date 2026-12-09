@@ -66,7 +66,8 @@ def test_heading_after_code_fence_is_not_duplicated(fence, code):
     assert docs[1].content == BODY
 
 
-def test_heading_after_finished_sentence_is_not_duplicated():
-    text = f"Chapter 1 Intro\n{BODY}.\nChapter 2 Next\n{BODY}\n"
+@pytest.mark.parametrize("ending", [".", '."', ".'", ".”", ".’", ".»", ".)”"])
+def test_heading_after_finished_sentence_is_not_duplicated(ending):
+    text = f"Chapter 1 Intro\n{BODY}{ending}\nChapter 2 Next\n{BODY}\n"
     docs = _parse(text)
     assert "Chapter 2" not in _all_content(docs)

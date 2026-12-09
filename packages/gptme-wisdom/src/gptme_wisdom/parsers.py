@@ -80,7 +80,7 @@ def _chapter_marker(line: str) -> str | None:
     return line
 
 
-_SENTENCE_END_RE = re.compile(r"[.!?:][\"')\]*_]*$")
+_SENTENCE_END_RE = re.compile(r"[.!?:][\"'”’»)\]*_]*$")
 
 
 def _continues_unfinished_line(prev_line: str | None) -> bool:
