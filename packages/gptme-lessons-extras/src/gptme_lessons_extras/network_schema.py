@@ -60,6 +60,7 @@ def local_path_from_lesson_file(
     category_path = Path(category)
     if (
         not category
+        or "\u0000" in category
         or category_path.is_absolute()
         or ".." in category_path.parts
         or category_path == Path(".")

@@ -358,3 +358,18 @@ def test_import_downloaded_txt_creates_discoverable_markdown(tmp_path):
     assert target.is_file()
     assert not (lessons / "tools" / "quoting.txt").exists()
     assert not imp.review_network_lesson(source, lessons)["compatible"]
+
+
+def test_import_review_rejects_nul_category_without_aborting(tmp_path):
+    imp = _load_import()
+    source = tmp_path / "quoting.md"
+    # YAML's quoted escape decodes to a NUL in the metadata string.
+    source.write_text(
+        LESSON.replace("my-agent-tools-quoting", '"my-agent-tools\\0-quoting"')
+    )
+    lessons = tmp_path / "lessons"
+    lessons.mkdir()
+    result = imp.review_network_lesson(source, lessons)
+    assert not result["compatible"]
+    assert not imp.adopt_network_lesson(source, lessons, force=True)
+    assert list(lessons.rglob("*.md")) == []
