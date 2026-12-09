@@ -129,6 +129,8 @@ def test_ambiguous_previous_line_does_not_hide_real_chapter():
     for previous in (
         "Discuss the following",
         "    return total",
+        "    names = first, second,",
+        "\tnames = first, second,",
         "https://example.org/sicp",
         "Figure 3.1: The evaluator loop",
     ):

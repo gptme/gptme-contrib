@@ -72,8 +72,10 @@ def _wraps_sentence(line: str) -> bool:
 
     An arbitrary lower-case ending is ambiguous (captions, code, unpunctuated
     instructions). Prefer retaining a chapter boundary in those cases.
-    List items and standalone page labels also end independently of prose.
+    Indented code, list items and page labels end independently of prose.
     """
+    if line.expandtabs(4).startswith("    "):
+        return False
     if re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line):
         return False
     # Standalone Roman page numbers in book dumps are labels, not prose.
