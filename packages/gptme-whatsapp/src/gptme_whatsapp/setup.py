@@ -79,7 +79,7 @@ def _resolve_node(node_path: str) -> tuple[str, str]:
     only the last resort when node is not installed yet.
     """
     if node_path:
-        path = Path(node_path)
+        path = Path(node_path).absolute()
         if path.name == "node" and not path.is_dir():
             return str(path), str(path.parent)
         return str(path / "node"), str(path)

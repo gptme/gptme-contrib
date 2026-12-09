@@ -100,6 +100,16 @@ def test_node_path_pointing_at_binary():
     assert 'Environment="PATH=/opt/node22/bin:' in service
 
 
+@pytest.mark.parametrize("node_path", ["node-bin", "node-bin/node"])
+def test_relative_node_path_is_absolute(tmp_path, monkeypatch, node_path):
+    monkeypatch.chdir(tmp_path)
+
+    service = generate_systemd_service("a", "/w", ["1"], node_path=node_path)
+
+    assert _exec_start(service)[0] == str(tmp_path / "node-bin" / "node")
+    assert f'Environment="PATH={tmp_path / "node-bin"}:' in service
+
+
 def test_default_node_uses_absolute_which(monkeypatch):
     monkeypatch.setattr(
         "gptme_whatsapp.setup.shutil.which", lambda name: "/home/u/.nvm/bin/node"
