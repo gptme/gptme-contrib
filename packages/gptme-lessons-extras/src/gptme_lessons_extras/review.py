@@ -49,7 +49,7 @@ def list_network_lessons(network_dir: Path, agent: str) -> list[dict[str, Any]]:
                 continue
 
             # Find all lesson files
-            for lesson_file in category_dir.glob("*.md"):
+            for lesson_file in category_dir.rglob("*.md"):
                 try:
                     # Parse lesson to extract metadata
                     with open(lesson_file) as f:
@@ -69,7 +69,9 @@ def list_network_lessons(network_dir: Path, agent: str) -> list[dict[str, Any]]:
                                 lesson_file.relative_to(network_dir)
                             )
                             metadata["_agent"] = agent_dir.name
-                            metadata["_category"] = category_dir.name
+                            metadata["_category"] = lesson_file.parent.relative_to(
+                                agent_dir
+                            ).as_posix()
 
                             lessons.append(metadata)
                 except Exception as e:

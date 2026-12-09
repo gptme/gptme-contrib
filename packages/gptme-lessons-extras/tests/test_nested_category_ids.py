@@ -6,9 +6,12 @@ directory and missed an existing `tools/shell/quoting.md`.
 """
 
 import importlib
+import subprocess
+import sys
 from pathlib import Path
 
 import yaml
+from gptme_lessons_extras import adopt, review
 from gptme_lessons_extras.adopt import adopt_lesson
 from gptme_lessons_extras.export import export_all_lessons
 from gptme_lessons_extras.network_schema import (
@@ -113,6 +116,44 @@ def test_adopt_round_trip_writes_nested_category(tmp_path: Path):
     assert adopted.is_file()
     assert not (local / "tools%2Fshell").exists()
     assert str(adopted) in msg
+
+
+def test_nested_export_is_discovered_and_adopted_by_cli(tmp_path: Path):
+    src = tmp_path / "alice-lessons"
+    lesson = src / "tools" / "shell" / "quoting.md"
+    lesson.parent.mkdir(parents=True)
+    lesson.write_text(LESSON)
+    network = tmp_path / "network"
+    export_all_lessons(src, network / "alice", agent_origin="alice", force=True)
+
+    candidates = review.list_network_lessons(network, "bob")
+    assert len(candidates) == 1
+    assert candidates[0]["_category"] == "tools/shell"
+    assert candidates[0]["_file"] == "alice/tools/shell/quoting.md"
+    assert review.list_network_lessons(network, "alice") == []
+
+    local = tmp_path / "bob" / "lessons"
+    local.mkdir(parents=True)
+    recommendations = review.recommend_lessons(candidates, local)
+    assert len(recommendations) == 1
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(Path(adopt.__file__)),
+            "--agent",
+            "bob",
+            "--network-dir",
+            str(network),
+            "--lessons-dir",
+            str(local),
+            "adopt",
+            "alice-tools%2Fshell-quoting",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (local / "tools" / "shell" / "quoting.md").is_file()
 
 
 def test_adopt_keeps_literal_percent_2f_category_apart(tmp_path: Path):
