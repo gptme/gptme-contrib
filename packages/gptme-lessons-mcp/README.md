@@ -65,7 +65,7 @@ Or in any client that uses an `mcpServers` JSON config:
 |------|---------|
 | `match_lessons(context, top_k=5)` | Lessons whose keywords match `context` (e.g. a task description or error output), best first, with `score`, `matched_by` and body (truncated to 2000 chars). `top_k` is clamped to 1–20 |
 | `list_lessons(category=None, search=None)` | Lesson metadata (`path`, `title`, `category`, `description`, `keywords`, `status`), filtered by category and/or a case-insensitive text search |
-| `get_lesson(path)` | One lesson with its body (up to 10,000 chars); `path` matches a substring of the lesson path, falling back to a title substring |
+| `get_lesson(path)` | One lesson with its body (up to 10,000 chars); `path` matches an exact absolute/relative path, then a `/`-boundary suffix, then a title substring |
 | `list_categories()` | Sorted list of lesson categories |
 
 ## Options and lesson discovery
