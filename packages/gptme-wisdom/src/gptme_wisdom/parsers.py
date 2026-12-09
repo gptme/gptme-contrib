@@ -68,16 +68,19 @@ _TITLE_MINOR_WORDS = frozenset(
 
 
 def _wraps_sentence(line: str) -> bool:
-    """True if ``line`` stops mid-sentence: it ends in a lower-case letter or a
-    comma/semicolon. Page numbers, figure labels ("see Figure 3.4") and
-    finished sentences do not. List items also end independently of prose."""
+    """Conservative evidence of a wrap: a connecting word or comma/semicolon.
+
+    An arbitrary lower-case ending is ambiguous (captions, code, unpunctuated
+    instructions). Prefer retaining a chapter boundary in those cases.
+    List items and standalone page labels also end independently of prose.
+    """
     if re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line):
         return False
     # Standalone Roman page numbers in book dumps are labels, not prose.
     if re.fullmatch(r"[ivxlcdm]+", line.strip(), re.IGNORECASE):
         return False
-    last = line.rstrip()[-1:]
-    return last.islower() or last in (",", ";")
+    words = line.split()
+    return bool(words) and (words[-1] in _TITLE_MINOR_WORDS or line.rstrip()[-1:] in (",", ";"))
 
 
 def _chapter_marker(line: str, *, continues_prose: bool = False) -> str | None:

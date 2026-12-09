@@ -123,3 +123,23 @@ def test_wrapped_chapter_reference_does_not_end_skipped_section():
             ("Chapter 1 Start", _words("a", 100)),
             ("Chapter 4 Higher order functions", _words("b", 100)),
         ], heading
+
+
+def test_ambiguous_previous_line_does_not_hide_real_chapter():
+    for previous in (
+        "Discuss the following",
+        "    return total",
+        "https://example.org/sicp",
+        "Figure 3.1: The evaluator loop",
+    ):
+        for skipped in ("", "## Exercises\n", "## References\n", "## Bibliography\n"):
+            text = (
+                f"# Chapter 1 Start\n{_words('a', 100)}\n{skipped}{previous}\n"
+                f"Chapter 4 Higher order functions\n{_words('b', 100)}\n"
+            )
+            docs = _parse(text)
+            next_chapter = [d for d in docs if d.chapter == "Chapter 4 Higher order functions"]
+            assert " ".join(d.content for d in next_chapter) == _words("b", 100), (
+                previous,
+                skipped,
+            )
