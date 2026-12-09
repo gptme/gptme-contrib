@@ -158,9 +158,10 @@ or explicit review request remains independently eligible.
 marker's `dispositions` map, and only a stamped disposition reply writes an entry
 there. A non-demoted finding thread replied to and resolved by hand still passes
 the self-merge gate's thread rule, but the sweep does not count it as settled, so an unchanged
-head is not picked for a same-head evidence upgrade. To make it count, stamp it
-with `ai-review-dispose.py` (`--resolve-only` reuses the reviewer account's
-existing reply), or ask for a review explicitly (gptme/gptme-contrib#2961).
+head is not picked for a same-head evidence upgrade. To make it count, have the
+host stamp a disposition reply into the marker, or ask for a review explicitly
+(gptme/gptme-contrib#2961). This package ships no stamping command; Bob's
+deployment uses its own `ai-review-dispose.py`, which is not in this repo.
 
 `writer.build_disposition_rows` accepts `non_blocking_findings` from the same
 marker being projected, so an omitted demoted thread does not regain a hold

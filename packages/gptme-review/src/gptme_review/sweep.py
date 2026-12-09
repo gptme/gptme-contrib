@@ -407,10 +407,11 @@ def marker_findings_non_blocking(marker: Mapping[str, object]) -> bool:
     * the sweep reads issue comments only; it does not fetch review threads for
       every open PR on every pass.
 
-    To make a hand-resolved finding count, stamp it with ``ai-review-dispose.py``
-    (it accepts a resolved thread; ``--resolve-only`` stamps the reviewer
-    account's existing reply instead of posting a new one), or ask for a review
-    explicitly. A changed head or a trusted review request is selected either way.
+    To make a hand-resolved finding count, have the host stamp a disposition
+    reply into the marker, or ask for a review explicitly. This package ships no
+    stamping command (Bob's deployment uses its own ``ai-review-dispose.py``,
+    which is not in this repo). A changed head or a trusted review request is
+    selected either way.
     """
     findings = marker.get("findings")
     if not isinstance(findings, list):
