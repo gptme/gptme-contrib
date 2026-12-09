@@ -51,8 +51,25 @@ def test_headings_still_recognised():
 
 def test_sentence_end_ignores_closing_quote_and_bracket():
     for end in ('he said."', "(see below.)"):
-        text = f"# Chapter 1 Start\n{_words('a', 100)} {end}\nChapter 2 The evaluator\n{_words('b', 100)}\n"
-        assert "Chapter 2 The evaluator" in {d.chapter for d in _parse(text)}, end
+        text = f"# Chapter 1 Start\n{_words('a', 100)} {end}\nChapter 2 The evaluator in depth\n{_words('b', 100)}\n"
+        assert "Chapter 2 The evaluator in depth" in {d.chapter for d in _parse(text)}, end
+
+
+def test_chapter_after_skipped_body_is_not_sentence_continuation():
+    for heading in ("Exercises", "References", "Bibliography"):
+        text = (
+            f"# Chapter 1 Start\n{_words('a', 100)}\n"
+            f"## {heading}\n3. Write a function that reverses a list\n"
+            f"Chapter 4 Higher order functions\n{_words('b', 100)}\n"
+        )
+        docs = _parse(text)
+        assert {d.chapter for d in docs} == {
+            "Chapter 1 Start",
+            "Chapter 4 Higher order functions",
+        }, heading
+        next_chapter = [d for d in docs if d.chapter == "Chapter 4 Higher order functions"]
+        assert " ".join(d.content for d in next_chapter) == _words("b", 100), heading
+        assert "reverses a list" not in " ".join(d.content for d in docs), heading
 
 
 def test_headings_after_labels_and_page_numbers_survive():

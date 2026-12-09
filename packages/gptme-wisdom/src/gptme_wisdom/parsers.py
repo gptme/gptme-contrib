@@ -301,9 +301,9 @@ def parse_book_text(
             buf_chapter, buf_section = chapter, section
             continue
 
-        last_body = i
         if skipping:
             continue
+        last_body = i
 
         if not buf:
             buf_chapter, buf_section = chapter, section
