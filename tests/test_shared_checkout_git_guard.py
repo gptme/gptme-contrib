@@ -194,7 +194,20 @@ def test_unmarked_repo_is_not_guarded():
 
 @pytest.mark.parametrize(
     "command",
-    ["git add -A", "git add .", "git add --all", "git add -u", "git commit -am wip"],
+    [
+        "git add -A",
+        "git add .",
+        "git add --all",
+        "git add -u",
+        "git commit -am wip",
+        # `git stage` is a built-in synonym for `git add`.
+        "git stage -A",
+        "git stage .",
+        # A whole-tree pathspec commits every modified tracked file, like -a.
+        "git commit -m x .",
+        "git commit -m x -- .",
+        "git commit -m x :/",
+    ],
 )
 def test_broad_staging_is_denied_in_any_repo(command):
     reason = detect(command, cwd=OTHER, broad_staging=True)
@@ -203,6 +216,210 @@ def test_broad_staging_is_denied_in_any_repo(command):
     assert detect("git reset --hard", cwd=OTHER, broad_staging=True) is None
     assert detect("git add src/a.py", cwd=OTHER, broad_staging=True) is None
     assert detect("git commit -m x -- src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert detect("git stage src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert (
+        detect('git commit -m "fix ." src/a.py', cwd=OTHER, broad_staging=True) is None
+    )
+
+
+@pytest.mark.parametrize("subcommand", ["add", "stage", "commit -m x"])
+@pytest.mark.parametrize(
+    "pathspec",
+    [
+        "**",
+        ":(top)",
+        ":(glob)**",
+        ":(glob)**/*",
+        ":(glob)**/**/*",
+        ":(top,glob)**",
+        ":(top,icase)*",
+        ":/*",
+    ],
+)
+def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
+    command = f"git {subcommand} '{pathspec}'"
+    assert detect(command, cwd=OTHER, broad_staging=True) is not None
+    assert detect(command, cwd=SHARED) is not None
+
+
+@pytest.mark.parametrize(
+    "pathspec",
+    [
+        ":(top)src/a.py",
+        ":/src/a.py",
+        ":(glob)src/**",
+        ":(literal)*",
+        ":/.",
+        ":(top).",
+        "**/*",
+        ":(top)**/*",
+        ":/**/*",
+        "src/**",
+        ":(glob)*",
+        ":(top,glob)*",
+    ],
+)
+def test_scoped_magic_pathspecs_stay_allowed(pathspec):
+    for subcommand in ("add", "stage", "commit -m x"):
+        assert (
+            detect(f"git {subcommand} '{pathspec}'", cwd=OTHER, broad_staging=True)
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    "pathspec",
+    [
+        "**",
+        ":(top)",
+        ":(glob)**",
+        ":(glob)**/*",
+        ":(glob)**/**/*",
+        ":(top,glob)**",
+        ":/*",
+        ":(exclude)missing",
+    ],
+)
+def test_git_confirms_magic_commit_sweeps_tracked_files(
+    tmp_path, monkeypatch, pathspec
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    names = ("a.txt", "src/b.txt")
+    for name in names:
+        (repo / name).write_text("before\n")
+    _git("add", *names, cwd=repo)
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    _git(*identity, "commit", "-qm", "tracked files", cwd=repo)
+    for name in names:
+        (repo / name).write_text("after\n")
+    _git(*identity, "commit", "-qm", "sweep", pathspec, cwd=repo)
+    for name in names:
+        content = subprocess.check_output(
+            ["git", "show", f"HEAD:{name}"], cwd=repo, text=True
+        )
+        assert content == "after\n"
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is not None
+
+
+@pytest.mark.parametrize("pathspec", [":(glob)*", ":(top,glob)*"])
+def test_glob_single_star_selects_only_root_files(tmp_path, monkeypatch, pathspec):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "a.txt").write_text("root\n")
+    (repo / "src/b.txt").write_text("nested\n")
+    _git("add", "a.txt", "src/b.txt", cwd=repo)
+    selected = subprocess.check_output(
+        ["git", "ls-files", "--", pathspec], cwd=repo, text=True
+    ).splitlines()
+    assert selected == ["a.txt"]
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is None
+
+
+@pytest.mark.parametrize("pathspec", ["**/*", ":(top)**/*", ":/**/*"])
+def test_non_glob_double_star_slash_requires_a_directory(
+    tmp_path, monkeypatch, pathspec
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "a.txt").write_text("root\n")
+    (repo / "src/b.txt").write_text("nested\n")
+    _git("add", "a.txt", "src/b.txt", cwd=repo)
+    selected = subprocess.check_output(
+        ["git", "ls-files", "--", pathspec], cwd=repo, text=True
+    ).splitlines()
+    assert selected == ["src/b.txt"]
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is None
+
+
+@pytest.mark.parametrize("pathspec", [":/.", ":(top)."])
+def test_magic_dot_does_not_restore_the_tree(tmp_path, monkeypatch, pathspec):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    file = repo / "a.txt"
+    file.write_text("before\n")
+    _git("add", "a.txt", cwd=repo)
+    _git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "tracked file",
+        cwd=repo,
+    )
+    file.write_text("after\n")
+    result = subprocess.run(["git", "restore", pathspec], cwd=repo, capture_output=True)
+    assert result.returncode != 0
+    assert file.read_text() == "after\n"
+
+
+@pytest.mark.parametrize("subcommand", ["add", "stage", "commit -m x"])
+@pytest.mark.parametrize("pathspec", [":(exclude)missing", ":!missing", ":^missing"])
+def test_exclusion_only_pathspecs_are_broad(subcommand, pathspec):
+    assert detect(f"git {subcommand} '{pathspec}'", cwd=OTHER, broad_staging=True)
+    assert (
+        detect(f"git {subcommand} src/a.py '{pathspec}'", cwd=OTHER, broad_staging=True)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "flags,preview",
+    [
+        (["-z"], True),
+        (["--null"], True),
+        (["-z", "--no-null"], False),
+        (["--null", "--no-null"], False),
+        (["--no-null", "-z"], True),
+        (["--null", "--no-short"], True),
+        (["--null", "--no-dry-run"], True),
+        (["--short", "--no-sh"], False),
+        (["--porcelain", "--no-porc"], False),
+        (["--long", "--no-lo"], False),
+        (["--dry-run", "--no-dry"], False),
+        (["--null", "--no-nul"], False),
+    ],
+)
+def test_commit_null_preview_matches_git(tmp_path, monkeypatch, flags, preview):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "a.txt").write_text("before\n")
+    _git("add", "a.txt", cwd=repo)
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    _git(*identity, "commit", "-qm", "tracked file", cwd=repo)
+    old_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    (repo / "a.txt").write_text("after\n")
+    _git(*identity, "commit", *flags, "-qm", "update", "--", ".", cwd=repo)
+    new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    assert (old_head == new_head) is preview
+    command = "git commit " + " ".join(flags) + " -m update -- ."
+    assert (guard.detect(command, repo) is None) is preview
+
+
+@pytest.mark.parametrize("option", ["short", "porcelain", "long"])
+def test_negated_commit_format_does_not_exempt_broad_staging(option):
+    assert (
+        detect(
+            f"git commit --{option} --no-{option} -am x", cwd=OTHER, broad_staging=True
+        )
+        is not None
+    )
+    assert (
+        detect(
+            f"git commit --no-{option} --{option} -am x", cwd=OTHER, broad_staging=True
+        )
+        is None
+    )
 
 
 def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():
@@ -348,7 +565,16 @@ def test_deny_message_does_not_advertise_the_opt_out():
 
 
 @pytest.mark.parametrize(
-    "command", ["git add -n .", "git add --dry-run -A", "git commit --dry-run -a"]
+    "command",
+    [
+        "git add -n .",
+        "git add --dry-run -A",
+        "git commit --dry-run -a",
+        "git commit --dry-run -m x .",
+        "git commit --short -- .",
+        "git commit --porcelain -- .",
+        "git commit --long -- .",
+    ],
 )
 def test_dry_run_add_is_allowed(command):
     assert detect(command, cwd=OTHER, broad_staging=True) is None

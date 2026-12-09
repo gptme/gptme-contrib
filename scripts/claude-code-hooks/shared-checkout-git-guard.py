@@ -12,7 +12,8 @@ Three scopes:
   operations (stash writes other than ``create``/``apply <sha>``, ``reset
   --hard``, a ``reset`` without paths, ``--autostash``, forced ``clean``,
   ``checkout``/``restore`` of ``.``, forced ``checkout``/``switch``).
-* **Any repo**: deny broad staging (``add -A``/``-u``/``.``, ``commit -a``).
+* **Any repo**: deny broad staging (``add``/``stage`` with ``-A``/``-u``/``.``,
+  ``commit -a``, ``commit .``).
   It sweeps up whatever else is in the tree (another session's edits,
   generated files, stray secrets), and naming the paths costs nothing. Two
   exceptions: a repo with no commits yet (the initial import), and a repo that
@@ -564,12 +565,14 @@ def _split_args(
     short_with_value: str = "",
     long_with_value: tuple = (),
     short_attached_value: str = "",
+    ordered_short_flags: str = "",
 ) -> tuple[list[str], list[str], str]:
     """``(long flags, positionals incl. after --, short option letters)``.
 
     ``short_with_value`` letters take a value (the rest of the cluster or the
     next token); ``short_attached_value`` letters take an optional value only
-    in the same cluster (``commit -S<key>``, ``-u<mode>``).
+    in the same cluster (``commit -S<key>``, ``-u<mode>``). Letters in
+    ``ordered_short_flags`` also enter the long-flag list in parse order.
     """
     longs: list[str] = []
     positionals: list[str] = []
@@ -594,6 +597,8 @@ def _split_args(
                         i += 1  # the value is the next token
                     break  # the rest of the cluster is the value
                 shorts += letter
+                if letter in ordered_short_flags:
+                    longs.append(f"-{letter}")
         else:
             positionals.append(arg)
         i += 1
@@ -605,6 +610,46 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
     *base*) a path that resolves to the repository root or above it."""
     if any(path in _WHOLE_TREE for path in paths):
         return True
+
+    # With no positive pathspec, Git starts from the implicit whole tree.
+    def excluded(path: str) -> bool:
+        if path.startswith((":!", ":^", ":/!", ":/^")):
+            return True
+        if path.startswith(":("):
+            signature, sep, _pattern = path[2:].partition(")")
+            return bool(sep) and "exclude" in signature.split(",")
+        return False
+
+    if paths and all(excluded(path) for path in paths):
+        return True
+    for path in paths:
+        pattern = path
+        magic: set[str] = set()
+        if path.startswith(":("):
+            signature, sep, pattern = path[2:].partition(")")
+            if not sep:
+                continue
+            magic = set(signature.split(","))
+            # Exclusions narrow the selection; literal '*' is a filename.
+            # Attribute predicates and unknown magic may also narrow it.
+            if magic - {"top", "glob", "icase", "literal"}:
+                continue
+        elif path.startswith(":/"):
+            pattern = path[2:]
+        # Ordinary wildcards cross '/', but '**/*' still requires a slash.
+        # Only glob magic makes its leading '**/' match zero directories.
+        if "glob" in magic:
+            # Repeated recursive components still allow zero directories.
+            components = pattern.split("/")
+            broad_pattern = pattern == "**" or (
+                len(components) > 1
+                and all(part == "**" for part in components[:-1])
+                and components[-1] in {"*", "**"}
+            )
+        else:
+            broad_pattern = pattern in {"*", "**"}
+        if pattern == "" or ("literal" not in magic and broad_pattern):
+            return True
     dot_git = (
         _git_dir_marker(base) if base is not None and base != UNKNOWN_DIR else None
     )
@@ -624,7 +669,12 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
 # shared checkouts.
 _BROAD_STAGING_ADD = "git add -A / -u / . (broad staging)"
 _BROAD_STAGING_COMMIT = "git commit -a (broad staging)"
-_BROAD_STAGING = {_BROAD_STAGING_ADD, _BROAD_STAGING_COMMIT}
+_BROAD_STAGING_COMMIT_PATHS = "git commit . (broad staging)"
+_BROAD_STAGING = {
+    _BROAD_STAGING_ADD,
+    _BROAD_STAGING_COMMIT,
+    _BROAD_STAGING_COMMIT_PATHS,
+}
 
 
 _AUTOSTASH_CONFIG_RE = re.compile(
@@ -696,7 +746,7 @@ def _classify(
             args, "s", ("--source", "--pathspec-from-file")
         )
         return ("git restore ." if _whole_tree(positionals, base) else None), False
-    if sub == "add":
+    if sub in ("add", "stage"):  # `git stage` is a built-in synonym for add
         longs, paths, shorts = _split_args(
             args, "", ("--chmod", "--pathspec-from-file")
         )
@@ -710,7 +760,7 @@ def _classify(
             return _BROAD_STAGING_ADD, False
         return None, False
     if sub == "commit":
-        longs, _paths, shorts = _split_args(
+        longs, paths, shorts = _split_args(
             args,
             "mFcCt",
             (
@@ -728,10 +778,45 @@ def _classify(
                 "--pathspec-from-file",
             ),
             short_attached_value="Su",
+            ordered_short_flags="z",
         )
-        # `commit -n` is --no-verify, so only the long form is a dry run.
-        if ("--all" in longs or "a" in shorts) and "--dry-run" not in longs:
+        # `commit -n` is --no-verify. Status formats imply a dry run, but
+        # their negations reset the format; honor the last format option.
+        dry_run = False
+        status_format = False
+        null_terminated = False
+        for flag in longs:
+            # Git accepts abbreviated negations. Never retain a preview
+            # exemption when an unrecognized --no-* may have disabled it.
+            if flag.startswith("--no-"):
+                negatives = {
+                    "--no-dry-run",
+                    "--no-short",
+                    "--no-porcelain",
+                    "--no-long",
+                    "--no-null",
+                }
+                matches = [option for option in negatives if option.startswith(flag)]
+                if len(matches) == 1:
+                    flag = matches[0]
+                elif flag not in negatives:
+                    dry_run = status_format = null_terminated = False
+            if flag in {"--dry-run", "--no-dry-run"}:
+                dry_run = flag == "--dry-run"
+            elif flag in {"--short", "--porcelain", "--long"}:
+                status_format = True
+            elif flag in {"--no-short", "--no-porcelain", "--no-long"}:
+                status_format = False
+            elif flag in {"-z", "--null", "--no-null"}:
+                null_terminated = flag != "--no-null"
+        if dry_run or status_format or null_terminated:
+            return None, False
+        if "--all" in longs or "a" in shorts:
             return _BROAD_STAGING_COMMIT, False
+        # `commit <pathspec>` commits the working-tree state of every tracked
+        # file it matches, so `.` sweeps the tree just like `-a`.
+        if _whole_tree(paths, base):
+            return _BROAD_STAGING_COMMIT_PATHS, False
         return None, False
     if sub in ("pull", "rebase", "merge"):
         longs, _p, _s = _split_args(args)
@@ -786,7 +871,7 @@ def _unknown_reason(rule: str) -> str:
 
 
 _DESTRUCTIVE_WORDS = re.compile(
-    r"\bgit\b.*\b(stash|reset|clean|checkout|switch|restore|add|commit|pull|rebase|merge)\b",
+    r"\bgit\b.*\b(stash|reset|clean|checkout|switch|restore|add|stage|commit|pull|rebase|merge)\b",
     re.DOTALL,
 )
 
