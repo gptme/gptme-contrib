@@ -182,7 +182,7 @@ def test_export_ids_distinguish_nested_dashed_and_escaped_categories(tmp_path: P
         assert metadata is not None
         ids.append(metadata["network"]["lesson_id"])
     assert len(set(ids)) == 3
-    assert ids[1] == "bob-tools-shell-x"  # Existing single-level slug is stable.
+    assert ids[1] == "bob-tools%2Dshell-x"  # Escape the ID delimiter in categories.
 
 
 def _export_single(lesson: Path, lessons: Path, output: Path) -> str:

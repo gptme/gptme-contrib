@@ -24,6 +24,8 @@ def _load(name: str, filename: str):
 
 
 MALICIOUS_ID = "evil-..-../../pwned"  # category="..", slug="../../pwned"
+# Nested-category encoding (`%2F` → `/`) must not open a new traversal path.
+MALICIOUS_ENCODED = "evil-..%2F..%2F..%2Fpwned-x"  # category="../../../pwned"
 
 LESSON = f"""---
 match:
@@ -82,6 +84,41 @@ def test_adopt_lesson_refuses_traversal(tmp_path):
     [meta] = review.list_network_lessons(network_dir, agent="me")
     assert meta["network"]["lesson_id"] == MALICIOUS_ID
     adopt.adopt_lesson(meta, network_dir, lessons_dir)
+
+    escaped = _escaped_files(tmp_path, lessons_dir, network_dir)
+    assert escaped == [], f"lesson written outside lessons_dir: {escaped}"
+
+
+def _layout_with_id(tmp_path: Path, lesson_id: str):
+    root, lessons_dir, network_dir, lesson_file = _layout(tmp_path)
+    lesson_file.write_text(LESSON.replace(MALICIOUS_ID, lesson_id, 1))
+    return root, lessons_dir, network_dir, lesson_file
+
+
+def test_import_adopt_refuses_percent_encoded_traversal(tmp_path):
+    imp = _load("lessons_import", "import.py")
+    _root, lessons_dir, network_dir, lesson_file = _layout_with_id(
+        tmp_path, MALICIOUS_ENCODED
+    )
+
+    imp.adopt_network_lesson(lesson_file, lessons_dir)
+
+    escaped = _escaped_files(tmp_path, lessons_dir, network_dir)
+    assert escaped == [], f"lesson written outside lessons_dir: {escaped}"
+    assert not (lessons_dir / "pwned" / "x.md").exists()
+
+
+def test_adopt_lesson_refuses_percent_encoded_traversal(tmp_path):
+    adopt = _load("lessons_adopt", "adopt.py")
+    _root, lessons_dir, network_dir, lesson_file = _layout_with_id(
+        tmp_path, MALICIOUS_ENCODED
+    )
+    meta = {
+        "network": {"lesson_id": MALICIOUS_ENCODED, "agent_origin": "evil"},
+        "_file": str(lesson_file.relative_to(network_dir)),
+    }
+    ok, msg = adopt.adopt_lesson(meta, network_dir, lessons_dir)
+    assert not ok, msg
 
     escaped = _escaped_files(tmp_path, lessons_dir, network_dir)
     assert escaped == [], f"lesson written outside lessons_dir: {escaped}"
