@@ -325,8 +325,8 @@ def parse_book_text(
                 emit(keep_overlap=True)
                 section = header_text
             buf_chapter, buf_section = chapter, section
-            prev_body = False
-            if not (keep_marker_words and not skipping):
+            prev_body = keep_marker_words and not skipping
+            if not prev_body:
                 continue
             body_words = line.split()
         else:

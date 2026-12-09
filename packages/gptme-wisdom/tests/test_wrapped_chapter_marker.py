@@ -33,6 +33,17 @@ def test_wrapped_chapter_sentence_keeps_its_words():
     assert "The evaluator applies procedures to arguments." in content
 
 
+def test_consecutive_wrapped_chapter_references_keep_all_words():
+    text = (
+        f"Chapter 1 Intro\n\n{BODY} Compare the examples in\n"
+        "Chapter 2: Evaluation and\n"
+        "Chapter 3: Recursion before proceeding.\n"
+        f"{BODY}\n"
+    )
+    content = _all_content(_parse(text))
+    assert "Chapter 2: Evaluation and Chapter 3: Recursion before proceeding." in content
+
+
 @pytest.mark.parametrize("skipped", ["Exercises", "References", "Bibliography"])
 def test_real_heading_after_list_item_keeps_body_and_ends_skip(skipped):
     text = (
