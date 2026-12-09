@@ -126,3 +126,43 @@ def test_replace_source_after_duplicate_add(tmp_path):
         assert not idx.add(original)
         assert idx.replace_source("s", iter([_doc("s", "new", original.content)])) == (1, 1)
         assert [hit["chapter"] for hit in idx.search("original1", source="s")] == ["new"]
+
+
+@pytest.mark.parametrize("pending", ["add", "duplicate", "failed_batch"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_replace_source_with_pending_batch(tmp_path, pending, fails):
+    db = tmp_path / "w.db"
+
+    def broken_docs(doc):
+        yield doc
+        raise OSError("input failed")
+
+    with BookIndex(db_path=db) as idx:
+        original = _doc("s", "old", _words("original", 60))
+        other = _doc("other", "keep", _words("other", 60))
+        idx.add(original)
+        if pending == "failed_batch":
+            with pytest.raises(OSError, match="input failed"):
+                idx.add_many(broken_docs(other))
+        else:
+            idx.add(other, commit=False)
+            if pending == "duplicate":
+                assert not idx.add(original, commit=False)
+        assert idx.conn.in_transaction
+
+        replacement = _doc("s", "new", _words("replacement", 60))
+        if fails:
+            with pytest.raises(OSError, match="input failed"):
+                idx.replace_source("s", broken_docs(replacement))
+        else:
+            assert idx.replace_source("s", iter([replacement])) == (1, 1)
+        assert not idx.conn.in_transaction
+
+    with BookIndex(db_path=db) as idx:
+        assert idx.count(source="s") == 1
+        assert bool(idx.search("original1", source="s")) == fails
+        assert bool(idx.search("replacement1", source="s")) == (not fails)
+        # Replacement shares the pending transaction: commit it on success,
+        # roll it back with the replacement if the input iterator fails.
+        assert idx.count(source="other") == (0 if fails else 1)
+        assert bool(idx.search("other1", source="other")) == (not fails)

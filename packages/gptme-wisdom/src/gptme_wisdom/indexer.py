@@ -223,10 +223,13 @@ class BookIndex:
 
         Re-ingesting after a parser change must not keep stale chapter/section
         labels (dedup hashes only source and content) or leave old chunks next
-        to re-chunked ones. Returns (removed, added).
+        to re-chunked ones. Returns (removed, added). Pending batch writes on
+        this connection share the replacement's commit or rollback.
         """
         # Lock before reading old rows so competing replacements serialize.
-        self.conn.execute("BEGIN IMMEDIATE")
+        # Pending batch DML already holds the writer lock; reuse its transaction.
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
         with self.conn:  # roll back deletion and partial inserts on failure
             removed = self.remove_source(source, commit=False)
             added = self.add_many(docs)
