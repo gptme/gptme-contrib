@@ -11,8 +11,19 @@ from pathlib import Path
 
 import click
 
-# src/gptme_whatsapp/setup.py -> package root -> node/
-NODE_DIR = Path(__file__).resolve().parents[2] / "node"
+
+def _find_node_dir() -> Path:
+    """Locate the bridge sources.
+
+    An installed wheel bundles ``gptme_whatsapp/node``; a source or editable
+    checkout keeps ``node/`` beside ``src/`` (package root).
+    """
+    here = Path(__file__).resolve()
+    bundled = here.parent / "node"
+    return bundled if bundled.is_dir() else here.parents[2] / "node"
+
+
+NODE_DIR = _find_node_dir()
 
 
 def check_node():
