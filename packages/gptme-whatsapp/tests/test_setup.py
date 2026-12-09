@@ -86,18 +86,20 @@ def _exec_start(service: str) -> list[str]:
     return shlex.split(line.removeprefix("ExecStart="))
 
 
-def test_node_path_used_for_execstart_and_path():
-    service = generate_systemd_service("a", "/w", ["1"], node_path="/opt/node22/bin")
-    assert _exec_start(service)[0] == "/opt/node22/bin/node"
-    assert 'Environment="PATH=/opt/node22/bin:' in service
+def test_node_path_used_for_execstart_and_path(tmp_path):
+    bin_dir = tmp_path / "node22" / "bin"
+    service = generate_systemd_service("a", "/w", ["1"], node_path=str(bin_dir))
+    assert _exec_start(service)[0] == str(bin_dir / "node")
+    assert f'Environment="PATH={bin_dir}:' in service
 
 
-def test_node_path_pointing_at_binary():
+def test_node_path_pointing_at_binary(tmp_path):
+    bin_dir = tmp_path / "node22" / "bin"
     service = generate_systemd_service(
-        "a", "/w", ["1"], node_path="/opt/node22/bin/node"
+        "a", "/w", ["1"], node_path=str(bin_dir / "node")
     )
-    assert _exec_start(service)[0] == "/opt/node22/bin/node"
-    assert 'Environment="PATH=/opt/node22/bin:' in service
+    assert _exec_start(service)[0] == str(bin_dir / "node")
+    assert f'Environment="PATH={bin_dir}:' in service
 
 
 @pytest.mark.parametrize("node_path", ["node-bin", "node-bin/node"])
@@ -110,13 +112,14 @@ def test_relative_node_path_is_absolute(tmp_path, monkeypatch, node_path):
     assert f'Environment="PATH={tmp_path / "node-bin"}:' in service
 
 
-def test_default_node_uses_absolute_which(monkeypatch):
+def test_default_node_uses_absolute_which(tmp_path, monkeypatch):
+    bin_dir = tmp_path / ".nvm" / "bin"
     monkeypatch.setattr(
-        "gptme_whatsapp.setup.shutil.which", lambda name: "/home/u/.nvm/bin/node"
+        "gptme_whatsapp.setup.shutil.which", lambda name: str(bin_dir / "node")
     )
     service = generate_systemd_service("a", "/w", ["1"])
-    assert _exec_start(service)[0] == "/home/u/.nvm/bin/node"
-    assert 'Environment="PATH=/home/u/.nvm/bin:' in service
+    assert _exec_start(service)[0] == str(bin_dir / "node")
+    assert f'Environment="PATH={bin_dir}:' in service
 
 
 @pytest.mark.parametrize("selection", ["default", "directory", "binary"])
@@ -187,10 +190,11 @@ def test_cli_node_path_flows_to_execstart(tmp_path, monkeypatch):
     gptme.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
 
+    bin_dir = tmp_path / "n" / "bin"
     result = CliRunner().invoke(
         main,
-        ["service", "--agent", "a", "--workspace", "/w", "--node-path", "/opt/n/bin"],
+        ["service", "--agent", "a", "--workspace", "/w", "--node-path", str(bin_dir)],
     )
     assert result.exit_code == 0, result.output
-    assert _exec_start(result.output)[0] == "/opt/n/bin/node"
+    assert _exec_start(result.output)[0] == str(bin_dir / "node")
     assert f'Environment="GPTME_CMD={gptme}"' in result.output

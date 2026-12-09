@@ -120,6 +120,17 @@ gptme binary). With the gptme backend, `service` resolves `gptme` from your curr
 `PATH` (or `--gptme-cmd`) and writes it as `GPTME_CMD`. If it can't find it,
 `service` fails. The unit's own `PATH` does not include `~/.local/bin`, and the
 bridge exits at startup if `GPTME_CMD` does not exist.
+
+Node's containing directory is resolved at generation time, for both explicit
+`--node-path` values and automatic discovery. This keeps temporary version-manager
+session directories out of the unit. The final `node` symlink is preserved so
+argv[0]-based launchers such as Snap and Volta still work. Resolving directory
+symlinks pins their current installation: changing a version-manager alias or an
+`opt/node` / `current` directory link does not update the unit. Regenerate the unit
+and run `systemctl --user daemon-reload` and
+`systemctl --user restart myagent-whatsapp.service` after changing Node versions,
+before removing the old installation.
+
 The unit's `WorkingDirectory` is the package's `node/`
 directory, so `.wwebjs_auth/` from your first run there is reused.
 
