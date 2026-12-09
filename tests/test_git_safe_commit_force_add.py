@@ -11,12 +11,15 @@ SAFE_COMMIT = REPO_ROOT / "scripts" / "git" / "git-safe-commit"
 
 
 def clean_env(**extra: str) -> dict[str, str]:
-    """The caller's env minus GIT_* (GIT_DIR, GIT_INDEX_FILE, GIT_SAFE_COMMIT_*).
+    """The caller's env minus GIT_* (GIT_DIR, GIT_INDEX_FILE, GIT_SAFE_COMMIT_*),
+    with global and system git config disabled.
 
     A hook or wrapper running this suite would otherwise point every git call
-    at its own repository or change the script's behaviour.
+    at its own repository or change the script's behaviour, and a developer's
+    ~/.gitconfig (commit.gpgsign, core.excludesFile) would change the fixture.
     """
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     env.update(extra)
     return env
 
