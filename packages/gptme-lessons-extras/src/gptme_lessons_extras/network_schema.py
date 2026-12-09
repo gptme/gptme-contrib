@@ -10,6 +10,65 @@ from datetime import date, datetime
 from pathlib import Path
 
 
+def local_path_from_network_file(
+    network_file: str | Path,
+    lessons_dir: Path,
+) -> Path:
+    """Map a network-relative lesson file to a local lessons path.
+
+    Network layout is ``{agent}/{category...}/{slug}.md``. The local path is
+    ``{lessons_dir}/{category...}/{slug}.md``. Agent names and categories may
+    contain hyphens, so callers must not split ``lesson_id`` on ``-``.
+
+    Raises:
+        ValueError: if ``network_file`` is absolute or has fewer than three
+            components (agent, category, filename).
+    """
+    rel = Path(network_file)
+    if rel.is_absolute():
+        raise ValueError(f"Network file path must be relative: {network_file}")
+    parts = rel.parts
+    if len(parts) < 3:
+        raise ValueError(
+            f"Network file path must be agent/category/file.md, got: {network_file}"
+        )
+    if ".." in parts:
+        raise ValueError(f"Unsafe network file path: {network_file}")
+    return lessons_dir.joinpath(*parts[1:])
+
+
+def local_path_from_lesson_file(
+    lesson_path: Path, lessons_dir: Path, network_metadata: dict
+) -> Path:
+    """Map an import using metadata, independent of its download directory.
+
+    Strip the known agent prefix and filename suffix rather than splitting
+    on dashes: both agent and category may contain them. The filename must
+    retain its exported slug; ambiguous/renamed imports are refused instead
+    of silently inventing a category. Decode only the exporter's escapes.
+    """
+    lesson_id = network_metadata.get("lesson_id", "")
+    agent = network_metadata.get("agent_origin", "")
+    prefix = f"{agent}-"
+    suffix = f"-{lesson_path.stem}"
+    if not agent or not lesson_id.startswith(prefix) or not lesson_id.endswith(suffix):
+        raise ValueError(
+            "Cannot determine category: lesson_id must match agent_origin and filename"
+        )
+    category = lesson_id[len(prefix) : -len(suffix)]
+    category = decode_lesson_category(category)
+    category_path = Path(category)
+    if (
+        not category
+        or "\u0000" in category
+        or category_path.is_absolute()
+        or ".." in category_path.parts
+        or category_path == Path(".")
+    ):
+        raise ValueError(f"Unsafe lesson category: {category}")
+    return lessons_dir / category_path / f"{lesson_path.stem}.md"
+
+
 def parse_timestamp(value: object) -> datetime:
     """Parse a network timestamp.
 

@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from gptme_lessons_extras.network_schema import local_path_from_lesson_id
-except ImportError:  # Allow running from package directory
+    from gptme_lessons_extras.network_schema import local_path_from_network_file
+except ImportError:
     from network_schema import (  # type: ignore[import-not-found, no-redef]
-        local_path_from_lesson_id,
+        local_path_from_network_file,
     )
 
 
@@ -144,11 +144,19 @@ def compare_with_local(
         result["reason"] = "Missing lesson_id"
         return result
 
-    # Nested categories are percent-encoded in the id (tools%2Fshell).
-    local_path = local_path_from_lesson_id(network_id, lessons_dir)
-    if local_path is None:
+    # Local path comes from the network file walk, not lesson_id.
+    # "{agent}-{category}-{slug}" cannot be split on "-" when the agent or
+    # category is hyphenated (gptme-contrib#2992).
+    network_file = network_metadata.get("_file")
+    if not network_file:
         result["recommendation"] = "skip"
-        result["reason"] = "Invalid lesson_id format"
+        result["reason"] = "Missing network file path"
+        return result
+    try:
+        local_path = local_path_from_network_file(network_file, lessons_dir)
+    except ValueError as e:
+        result["recommendation"] = "skip"
+        result["reason"] = str(e)
         return result
 
     if local_path.exists():

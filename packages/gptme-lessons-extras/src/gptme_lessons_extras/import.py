@@ -17,7 +17,7 @@ import click
 import yaml
 
 from gptme_lessons_extras.network_schema import (
-    local_path_from_lesson_id,
+    local_path_from_lesson_file,
     validate_network_metadata,
 )
 
@@ -82,27 +82,32 @@ def validate_network_lesson(
 def check_compatibility(
     network_metadata: dict,
     local_lessons_dir: Path,
+    lesson_path: Path,
 ) -> tuple[bool, str]:
     """Check if network lesson is compatible with local system.
 
     Args:
         network_metadata: Network metadata dictionary
         local_lessons_dir: Local lessons directory
+        lesson_path: Path to the network lesson file (filename identifies the slug)
 
     Returns:
         Tuple of (is_compatible, reason)
     """
-    lesson_id = network_metadata.get("lesson_id", "unknown")
-
     # Check schema version compatibility
     schema_version = network_metadata.get("schema_version", "1.0")
     if schema_version != "1.0":
         return (False, f"Incompatible schema version: {schema_version}")
 
-    # Check if lesson already exists locally
-    # Nested categories are percent-encoded in the id (tools%2Fshell).
-    potential_path = local_path_from_lesson_id(lesson_id, local_lessons_dir)
-    if potential_path is not None and potential_path.exists():
+    try:
+        potential_path = local_path_from_lesson_file(
+            lesson_path, local_lessons_dir, network_metadata
+        )
+    except ValueError as e:
+        return (False, str(e))
+    if not potential_path.resolve().is_relative_to(local_lessons_dir.resolve()):
+        return (False, f"Unsafe lesson path (escapes lessons dir): {lesson_path}")
+    if potential_path.exists():
         return (False, f"Lesson already exists locally: {potential_path}")
 
     return (True, "Compatible")
@@ -147,6 +152,7 @@ def review_network_lesson(
         is_compatible, compat_reason = check_compatibility(
             network_metadata,
             local_lessons_dir,
+            lesson_path,
         )
 
     return {
@@ -193,23 +199,23 @@ def adopt_network_lesson(
 
         # Check compatibility
         network_metadata = frontmatter["network"]
-        is_compatible, reason = check_compatibility(network_metadata, local_lessons_dir)
+        is_compatible, reason = check_compatibility(
+            network_metadata, local_lessons_dir, lesson_path
+        )
 
         if not is_compatible and not force:
             print(f"Error: {reason}")
             return False
 
-        # Determine local path. Nested categories are percent-encoded
-        # (tools%2Fshell); decode so the write lands in tools/shell/.
+        # Known agent prefix and filename suffix disambiguate hyphens in
+        # the category without using an arbitrary download directory.
         lesson_id = network_metadata["lesson_id"]
-        local_path = local_path_from_lesson_id(lesson_id, local_lessons_dir)
-        if local_path is None:
-            print(f"Error: Invalid lesson_id format: {lesson_id}")
-            return False
-        # lesson_id comes from untrusted network frontmatter: keep the write
-        # inside the lessons dir.
+        local_path = local_path_from_lesson_file(
+            lesson_path, local_lessons_dir, network_metadata
+        )
+        # Keep the write inside, including when a category is symlinked.
         if not local_path.resolve().is_relative_to(local_lessons_dir.resolve()):
-            print(f"Error: Unsafe lesson_id (escapes lessons dir): {lesson_id}")
+            print(f"Error: Unsafe lesson path (escapes lessons dir): {lesson_path}")
             return False
 
         # Create category directory if needed
