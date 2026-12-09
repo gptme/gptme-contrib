@@ -80,17 +80,17 @@ def _resolve_node(node_path: str) -> tuple[str, str]:
     """
     if node_path:
         path = Path(node_path).absolute()
-        if path.name == "node" and not path.is_dir():
-            return str(path), str(path.parent)
-        return str(path / "node"), str(path)
-    found = shutil.which("node")
-    if found:
+        if path.name != "node" or path.is_dir():
+            path /= "node"
+    else:
+        found = shutil.which("node")
+        if not found:
+            return "/usr/bin/node", "/usr/bin"
         path = Path(found)
-        # Resolve temporary PATH directories, but preserve argv[0]-based launchers
-        # such as /snap/bin/node -> /usr/bin/snap.
-        bin_dir = path.parent.resolve()
-        return str(bin_dir / path.name), str(bin_dir)
-    return "/usr/bin/node", "/usr/bin"
+    # Resolve temporary PATH directories, but preserve argv[0]-based launchers
+    # such as /snap/bin/node -> /usr/bin/snap.
+    bin_dir = path.parent.resolve()
+    return str(bin_dir / path.name), str(bin_dir)
 
 
 def generate_systemd_service(

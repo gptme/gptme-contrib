@@ -119,7 +119,8 @@ def test_default_node_uses_absolute_which(monkeypatch):
     assert 'Environment="PATH=/home/u/.nvm/bin:' in service
 
 
-def test_default_node_survives_temporary_path_removal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selection", ["default", "directory", "binary"])
+def test_node_survives_temporary_path_removal(tmp_path, monkeypatch, selection):
     node_dir = tmp_path / "node-versions" / "v22" / "bin"
     node_dir.mkdir(parents=True)
     node = node_dir / "node"
@@ -130,7 +131,12 @@ def test_default_node_survives_temporary_path_removal(tmp_path, monkeypatch):
     shell_bin.symlink_to(node_dir, target_is_directory=True)
     monkeypatch.setenv("PATH", str(shell_bin))
 
-    service = generate_systemd_service("a", "/w", ["1"])
+    node_path = {
+        "default": "",
+        "directory": str(shell_bin),
+        "binary": str(shell_bin / "node"),
+    }
+    service = generate_systemd_service("a", "/w", ["1"], node_path=node_path[selection])
     shell_bin.unlink()
 
     assert _exec_start(service)[0] == str(node)
@@ -139,8 +145,9 @@ def test_default_node_survives_temporary_path_removal(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("dispatcher_name", ["snap", "volta-shim"])
-def test_default_node_preserves_dispatcher_symlink(
-    tmp_path, monkeypatch, dispatcher_name
+@pytest.mark.parametrize("selection", ["default", "directory", "binary"])
+def test_node_preserves_dispatcher_symlink(
+    tmp_path, monkeypatch, dispatcher_name, selection
 ):
     dispatcher = tmp_path / dispatcher_name
     dispatcher.write_text(
@@ -153,7 +160,8 @@ def test_default_node_preserves_dispatcher_symlink(
     node.symlink_to(dispatcher)
     monkeypatch.setenv("PATH", str(node_dir))
 
-    service = generate_systemd_service("a", "/w", ["1"])
+    node_path = {"default": "", "directory": str(node_dir), "binary": str(node)}
+    service = generate_systemd_service("a", "/w", ["1"], node_path=node_path[selection])
     result = subprocess.run(
         [_exec_start(service)[0], "--version"], capture_output=True, text=True
     )
