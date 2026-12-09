@@ -62,15 +62,17 @@ _BOOK_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 # Lower-case words a title-case heading may still contain.
 _TITLE_MINOR_WORDS = frozenset(
-    "a an and as at but by for from in into nor of on or the to vs with".split()
+    "a an and as at but by for from in into nor of off on onto or out over per "
+    "the to up upon via vs with".split()
 )
-# Trailing characters that may follow a sentence's final punctuation.
-_SENTENCE_CLOSERS = "\"'\u201d\u2019)]\u00bb*_"
 
 
-def _ends_sentence(line: str) -> bool:
-    """True if ``line`` ends a sentence (or a label) rather than wrapping."""
-    return line.rstrip().rstrip(_SENTENCE_CLOSERS)[-1:] in (".", "!", "?", ":")
+def _wraps_sentence(line: str) -> bool:
+    """True if ``line`` stops mid-sentence: it ends in a lower-case letter or a
+    comma/semicolon. Page numbers, figure labels ("see Figure 3.4") and
+    finished sentences do not."""
+    last = line.rstrip()[-1:]
+    return last.islower() or last in (",", ";")
 
 
 def _chapter_marker(line: str, *, continues_prose: bool = False) -> str | None:
@@ -85,9 +87,9 @@ def _chapter_marker(line: str, *, continues_prose: bool = False) -> str | None:
 
     A capital is not enough either when the line wraps an unfinished sentence
     (``continues_prose``): "as shown in / Chapter 2. The evaluator applies
-    procedures" or "Chapter 2 I argued that". There the rest must read as a
-    title-case heading; one lower-case word that is not an article,
-    conjunction or short preposition makes it prose.
+    procedures" or "Chapter 2 I argued that". There two or more all-lower-case
+    words that are not articles, conjunctions or short prepositions make it
+    prose. One is tolerated, so headings like "Working with git" survive.
     """
     m = _BOOK_CHAPTER_RE.match(line)
     if not m:
@@ -97,10 +99,13 @@ def _chapter_marker(line: str, *, continues_prose: bool = False) -> str | None:
     if first_alpha.islower():
         return None
     if continues_prose:
+        lower = 0
         for word in rest.split():
             letters = "".join(c for c in word if c.isalpha())
-            if letters[:1].islower() and letters.lower() not in _TITLE_MINOR_WORDS:
-                return None
+            if letters.islower() and letters not in _TITLE_MINOR_WORDS:
+                lower += 1
+        if lower >= 2:
+            return None
     return line
 
 
@@ -279,7 +284,7 @@ def parse_book_text(
                 is_chapter = len(hm.group(1)) <= 2
             elif _chapter_marker(
                 line,
-                continues_prose=last_body == i - 1 and not _ends_sentence(lines[i - 1]),
+                continues_prose=last_body == i - 1 and _wraps_sentence(lines[i - 1]),
             ):
                 header_text, is_chapter = line, True
             elif _BOOK_NUMBERED_RE.match(line):

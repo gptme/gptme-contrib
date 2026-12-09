@@ -53,3 +53,17 @@ def test_sentence_end_ignores_closing_quote_and_bracket():
     for end in ('he said."', "(see below.)"):
         text = f"# Chapter 1 Start\n{_words('a', 100)} {end}\nChapter 2 The evaluator\n{_words('b', 100)}\n"
         assert "Chapter 2 The evaluator" in {d.chapter for d in _parse(text)}, end
+
+
+def test_headings_after_labels_and_page_numbers_survive():
+    """Review regression: a heading after a page number, a figure label, or
+    with one lower-case word or a camel-case name stays a chapter."""
+    cases = {
+        "see Figure 3.4": "Chapter 5 Scaling up the Service",
+        "42": "Chapter 3 Working with iOS",
+        "the service went down and": "Chapter 6 Working with git",
+        "and then": "Chapter 7 Deploying via eBPF",
+    }
+    for prev, heading in cases.items():
+        text = f"# Chapter 1 Start\n{_words('a', 100)} {prev}\n{heading}\n{_words('b', 100)}\n"
+        assert heading in {d.chapter for d in _parse(text)}, (prev, heading)
