@@ -76,8 +76,14 @@ def generate_systemd_service(
     node_path: str = "/usr/local/bin/node",
     backend: str = "gptme",
     claude_path: str = "",
+    gptme_cmd: str = "",
 ) -> str:
-    """Generate a systemd service file for the WhatsApp bridge."""
+    """Generate a systemd service file for the WhatsApp bridge.
+
+    The unit's ``PATH`` holds only node and the system directories, so a gptme
+    installed into ``~/.local/bin`` (pipx, ``uv tool``, ``pip --user``) is
+    reachable only through ``GPTME_CMD``.
+    """
     allowed = ",".join(allowed_contacts)
     env_lines = [
         _env_line("GPTME_AGENT", agent_name),
@@ -85,6 +91,8 @@ def generate_systemd_service(
         _env_line("ALLOWED_CONTACTS", allowed),
         _env_line("BACKEND", backend),
     ]
+    if gptme_cmd:
+        env_lines.append(_env_line("GPTME_CMD", gptme_cmd))
     path_parts = [node_path]
     if claude_path:
         path_parts.append(claude_path)
@@ -141,6 +149,11 @@ def install():
     help="Agent backend",
 )
 @click.option("--claude-path", default="", help="Claude Code bin path")
+@click.option(
+    "--gptme-cmd",
+    default="",
+    help="Path to the gptme binary (default: resolved from the current PATH)",
+)
 def service(
     agent: str,
     workspace: str,
@@ -148,8 +161,19 @@ def service(
     node_path: str,
     backend: str,
     claude_path: str,
+    gptme_cmd: str,
 ):
     """Generate systemd service."""
+    if backend == "gptme":
+        resolved = shutil.which(gptme_cmd or "gptme")
+        if not resolved:
+            print(
+                f"Error: {gptme_cmd or 'gptme'} not found. Install gptme or pass "
+                "--gptme-cmd /path/to/gptme.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        gptme_cmd = str(Path(resolved).absolute())
     service_text = generate_systemd_service(
         agent,
         workspace,
@@ -157,6 +181,7 @@ def service(
         node_path,
         backend,
         claude_path,
+        gptme_cmd,
     )
     print(service_text)
 

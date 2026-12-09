@@ -113,8 +113,12 @@ systemctl --user enable --now myagent-whatsapp.service
 
 `service` options: `--agent` and `--workspace` (required), `--contacts`
 (repeatable), `--backend gptme|claude-code`, `--node-path` (directory prepended
-to `PATH`), and `--claude-path` (directory containing `claude`). The generated
-unit's `ExecStart` calls `/usr/bin/node`. If Node lives elsewhere (for example
+to `PATH`), `--claude-path` (directory containing `claude`), and `--gptme-cmd`
+(path to the gptme binary). With the gptme backend, `service` resolves `gptme`
+from your current `PATH` (or `--gptme-cmd`) and writes it as `GPTME_CMD`. If it
+can't find it, `service` fails. The unit's own `PATH` does not include
+`~/.local/bin`, and the bridge exits at startup if `GPTME_CMD` does not exist.
+The generated unit's `ExecStart` calls `/usr/bin/node`. If Node lives elsewhere (for example
 nvm), edit that line. The unit's `WorkingDirectory` is the package's `node/`
 directory, so `.wwebjs_auth/` from your first run there is reused.
 
