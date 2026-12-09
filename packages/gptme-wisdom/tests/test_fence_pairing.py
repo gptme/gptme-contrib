@@ -19,12 +19,22 @@ def _reference(lines):
             (p for p in range(pos + 1, len(runs)) if _fence_closes(lines[runs[p][0]], run)),
             None,
         )
-        if close is None or _decorative_tilde(lines, start, run):
+        if close is None:
+            pos += 1
+            continue
+        if _decorative_tilde(lines, start, run) and _decorative_tilde(
+            lines, runs[close][0], runs[close][1]
+        ):
             pos += 1
             continue
         fences[start] = runs[close][0]
         pos = close + 1
     return fences
+
+
+def test_blank_first_code_line_keeps_its_original_close():
+    lines = ["", "~~~", "", "x = 1", "~~~", "# Chapter 3", "body", "~~~"]
+    assert _closed_fences(lines) == {1: 4}
 
 
 def test_pairing_matches_reference_on_random_input():

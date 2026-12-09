@@ -140,7 +140,8 @@ def _decorative_tilde(lines: list[str], index: int, run: str) -> bool:
     Code starts on the line after its fence, so an opening ``~~~`` followed by
     a blank line, and preceded by one, is far more likely a decorative
     separator. Two such breaks would otherwise pair up and hide every heading
-    between them. It can still close a real tilde fence.
+    between them. Only a pair of these is discarded; a non-decorative close
+    keeps a blank-first-line code block intact.
     """
     if run[0] != "~" or not _fence_closes(lines[index], run):
         return False
@@ -166,7 +167,12 @@ def _closed_fences(lines: list[str]) -> dict[int, int]:
     while pos < len(runs):
         start, run = runs[pos]
         close = next_close[pos]
-        if close is None or _decorative_tilde(lines, start, run):
+        if close is None:
+            pos += 1
+            continue
+        if _decorative_tilde(lines, start, run) and _decorative_tilde(
+            lines, runs[close][0], runs[close][1]
+        ):
             pos += 1
             continue
         fences[start] = runs[close][0]
