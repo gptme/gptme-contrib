@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -63,7 +64,14 @@ def _edit_body(template: str) -> str:
         f.write(template)
         tmp = f.name
     try:
-        rc = subprocess.run([editor, tmp]).returncode
+        # Split like git does, so "code --wait" or "emacsclient -t" work.
+        argv = shlex.split(editor) or ["vi"]
+        try:
+            rc = subprocess.run([*argv, tmp]).returncode
+        except OSError as e:
+            raise click.ClickException(
+                f"could not run $EDITOR {editor!r}: {e}"
+            ) from None
         body = Path(tmp).read_text().strip()
     finally:
         Path(tmp).unlink(missing_ok=True)
