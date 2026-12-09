@@ -20,3 +20,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gptme_whatsapp"]
+
+# Ship the bridge so setup works from site-packages, not only a source checkout.
+[tool.hatch.build.targets.wheel.force-include]
+"node" = "gptme_whatsapp/node"
