@@ -1,0 +1,62 @@
+"""A "Chapter N ..." line directly under an unfinished line keeps its words."""
+
+import pytest
+from gptme_wisdom.parsers import parse_book_text
+
+BODY = " ".join(f"word{i}" for i in range(100))
+
+
+def _parse(text: str):
+    return parse_book_text(
+        text,
+        source="s",
+        title="T",
+        url="u",
+        target_tokens=2000,
+        overlap_tokens=0,
+        min_chunk_tokens=1,
+    )
+
+
+def _all_content(docs) -> str:
+    return " ".join(d.content for d in docs)
+
+
+def test_wrapped_chapter_sentence_keeps_its_words():
+    text = (
+        "Chapter 1 Intro\n\n"
+        f"{BODY} as we saw in\n"
+        "Chapter 2. The evaluator applies procedures to arguments.\n"
+        f"{BODY}\n"
+    )
+    content = _all_content(_parse(text))
+    assert "The evaluator applies procedures to arguments." in content
+
+
+@pytest.mark.parametrize("skipped", ["Exercises", "References", "Bibliography"])
+def test_real_heading_after_list_item_keeps_body_and_ends_skip(skipped):
+    text = (
+        f"# Chapter 3\n\n## {skipped}\n\n"
+        "1. Read the text\n"
+        "3. Look it up\n"
+        "Chapter 4 Higher order functions\n"
+        f"{BODY}\n"
+    )
+    docs = _parse(text)
+    ch4 = [d for d in docs if d.chapter == "Chapter 4 Higher order functions"]
+    assert ch4, [d.chapter for d in docs]
+    assert "word99" in ch4[0].content
+    assert "Read the text" not in _all_content(docs)
+
+
+def test_heading_after_blank_line_is_not_duplicated_into_body():
+    text = f"Chapter 1 Intro\n{BODY}\n\nChapter 2 Next\n{BODY}\n"
+    docs = _parse(text)
+    assert [d.chapter for d in docs] == ["Chapter 1 Intro", "Chapter 2 Next"]
+    assert "Chapter 2" not in _all_content(docs)
+
+
+def test_heading_after_finished_sentence_is_not_duplicated():
+    text = f"Chapter 1 Intro\n{BODY}.\nChapter 2 Next\n{BODY}\n"
+    docs = _parse(text)
+    assert "Chapter 2" not in _all_content(docs)

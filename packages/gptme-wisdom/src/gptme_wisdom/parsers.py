@@ -80,6 +80,23 @@ def _chapter_marker(line: str) -> str | None:
     return line
 
 
+_SENTENCE_END_RE = re.compile(r"[.!?:][\"')\]*_]*$")
+
+
+def _continues_unfinished_line(prev_line: str | None) -> bool:
+    """True if ``prev_line`` is body text that stops mid-sentence.
+
+    Such a line directly above a "Chapter N ..." marker (no blank line
+    between) means the marker may be a hard-wrapped continuation of the
+    sentence, not a heading. Decided by structure only: adjacency plus
+    missing sentence-ending punctuation, no word lists.
+    """
+    if prev_line is None:
+        return False
+    prev = prev_line.strip()
+    return bool(prev) and not _SENTENCE_END_RE.search(prev)
+
+
 def _fence_open(raw_line: str) -> str | None:
     """Return the fence run if ``raw_line`` can open a fenced code block."""
     fm = _BOOK_FENCE_RE.match(raw_line)
@@ -234,6 +251,8 @@ def parse_book_text(
     chapter = ""
     section = ""
     skipping = False
+    # The previous non-blank line was body text (not a heading or fence).
+    prev_body = False
 
     def emit(*, keep_overlap: bool) -> None:
         nonlocal buf, fresh
@@ -273,6 +292,7 @@ def parse_book_text(
 
         header_text: str | None = None
         is_chapter = False
+        keep_marker_words = False
         # Inside a fenced code block nothing is a heading: a column-0
         # "# comment" in a listing is code, not an H1 chapter.
         if fence_end is None:
@@ -284,6 +304,13 @@ def parse_book_text(
                 is_chapter = len(hm.group(1)) <= 2
             elif _chapter_marker(line):
                 header_text, is_chapter = line, True
+                # A marker directly under an unfinished body line may be a
+                # wrapped sentence. Still start the chapter (a real heading
+                # must end an Exercises skip), but keep the marker's words
+                # as body too so none are lost either way.
+                keep_marker_words = prev_body and _continues_unfinished_line(
+                    lines[i - 1] if i else None
+                )
             elif _BOOK_NUMBERED_RE.match(line):
                 header_text, is_chapter = line, False
 
@@ -296,14 +323,19 @@ def parse_book_text(
                 emit(keep_overlap=True)
                 section = header_text
             buf_chapter, buf_section = chapter, section
-            continue
-
-        if skipping:
-            continue
+            prev_body = False
+            if not (keep_marker_words and not skipping):
+                continue
+            body_words = line.split()
+        else:
+            prev_body = True
+            body_words = line.split()
+            if skipping:
+                continue
 
         if not buf:
             buf_chapter, buf_section = chapter, section
-        for word in line.split():
+        for word in body_words:
             buf.append(word)
             fresh += 1
             if len(buf) >= target_words:
