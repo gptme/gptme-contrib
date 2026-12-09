@@ -220,6 +220,8 @@ def post_create(
 @click.pass_context
 def post_list(ctx: click.Context, project: str | None, limit: int) -> None:
     """List recent posts (optionally filtered to PROJECT)."""
+    if project:
+        project = _name(project, "project")
     forum = _find_forum(ctx.obj)
     posts = list(forum.iter_posts(project))
     posts.sort(key=lambda p: p.date, reverse=True)
@@ -631,6 +633,13 @@ def projects(ctx: click.Context) -> None:
         )
         return
     for name in projs:
+        try:
+            safe_component(name, "project")
+        except ValueError:
+            # A directory pushed with a name the forum cannot address (e.g. a
+            # backslash) must not abort the listing of the other projects.
+            click.echo(f"  {name:<20}  (unsupported project name)")
+            continue
         posts = list(forum.iter_posts(name))
         click.echo(f"  {name:<20}  {len(posts)} post(s)")
 

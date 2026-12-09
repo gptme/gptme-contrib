@@ -401,7 +401,7 @@ class Forum:
 
     def iter_posts(self, project: str | None = None) -> Iterator[Post]:
         if project:
-            projects = [project] if (self.projects_dir / project).exists() else []
+            projects = [project] if self.project_dir(project).exists() else []
         else:
             projects = self.list_projects()
         for proj in projects:
