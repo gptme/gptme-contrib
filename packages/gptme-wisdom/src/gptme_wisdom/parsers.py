@@ -115,7 +115,10 @@ def _next_closes(lines: list[str], runs: list[tuple[int, str]]) -> list[int | No
     missing = len(runs)
     for pos in range(len(runs) - 1, -1, -1):
         line_idx, run = runs[pos]
-        tree = trees.setdefault(run[0], [missing] * (size + 1))
+        # Build each character's tree once: ``setdefault`` would allocate and
+        # discard a ``size``-slot list per run when one long fence sets ``size``.
+        if (tree := trees.get(run[0])) is None:
+            tree = trees[run[0]] = [missing] * (size + 1)
         # Lengths >= len(run) are the prefix 1..k when indexed by size - length + 1.
         k, best = size - len(run) + 1, missing
         while k > 0:

@@ -46,3 +46,11 @@ def test_many_unclosed_openers_parse_quickly():
     start = time.perf_counter()
     assert _closed_fences(lines) == {}
     assert time.perf_counter() - start < 2
+
+
+def test_one_long_fence_among_many_short_openers_parses_quickly():
+    # Tree setup must cost O(size) once per fence character, not once per run.
+    lines = ["`" * 1_000_000] + ["```py"] * 20_000
+    start = time.perf_counter()
+    assert _closed_fences(lines) == {}
+    assert time.perf_counter() - start < 2
