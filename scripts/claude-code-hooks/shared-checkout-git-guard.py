@@ -565,12 +565,14 @@ def _split_args(
     short_with_value: str = "",
     long_with_value: tuple = (),
     short_attached_value: str = "",
+    ordered_short_flags: str = "",
 ) -> tuple[list[str], list[str], str]:
     """``(long flags, positionals incl. after --, short option letters)``.
 
     ``short_with_value`` letters take a value (the rest of the cluster or the
     next token); ``short_attached_value`` letters take an optional value only
-    in the same cluster (``commit -S<key>``, ``-u<mode>``).
+    in the same cluster (``commit -S<key>``, ``-u<mode>``). Letters in
+    ``ordered_short_flags`` also enter the long-flag list in parse order.
     """
     longs: list[str] = []
     positionals: list[str] = []
@@ -595,6 +597,8 @@ def _split_args(
                         i += 1  # the value is the next token
                     break  # the rest of the cluster is the value
                 shorts += letter
+                if letter in ordered_short_flags:
+                    longs.append(f"-{letter}")
         else:
             positionals.append(arg)
         i += 1
@@ -636,7 +640,7 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
         # Only glob magic makes its leading '**/' match zero directories.
         if pattern == "" or (
             "literal" not in magic
-            and (pattern in {"*", "**"} or ("glob" in magic and pattern == "**/*"))
+            and (pattern in ({"**", "**/*"} if "glob" in magic else {"*", "**"}))
         ):
             return True
     dot_git = (
@@ -767,11 +771,13 @@ def _classify(
                 "--pathspec-from-file",
             ),
             short_attached_value="Su",
+            ordered_short_flags="z",
         )
         # `commit -n` is --no-verify. Status formats imply a dry run, but
         # their negations reset the format; honor the last format option.
         dry_run = False
         status_format = False
+        null_terminated = False
         for flag in longs:
             if flag in {"--dry-run", "--no-dry-run"}:
                 dry_run = flag == "--dry-run"
@@ -779,7 +785,9 @@ def _classify(
                 status_format = True
             elif flag in {"--no-short", "--no-porcelain", "--no-long"}:
                 status_format = False
-        if dry_run or status_format:
+            elif flag in {"-z", "--null", "--no-null"}:
+                null_terminated = flag != "--no-null"
+        if dry_run or status_format or null_terminated:
             return None, False
         if "--all" in longs or "a" in shorts:
             return _BROAD_STAGING_COMMIT, False

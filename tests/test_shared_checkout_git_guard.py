@@ -254,6 +254,8 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         ":(top)**/*",
         ":/**/*",
         "src/**",
+        ":(glob)*",
+        ":(top,glob)*",
     ],
 )
 def test_scoped_magic_pathspecs_stay_allowed(pathspec):
@@ -298,6 +300,22 @@ def test_git_confirms_magic_commit_sweeps_tracked_files(
         )
         assert content == "after\n"
     assert guard.detect(f"git commit -m x '{pathspec}'", repo) is not None
+
+
+@pytest.mark.parametrize("pathspec", [":(glob)*", ":(top,glob)*"])
+def test_glob_single_star_selects_only_root_files(tmp_path, monkeypatch, pathspec):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "a.txt").write_text("root\n")
+    (repo / "src/b.txt").write_text("nested\n")
+    _git("add", "a.txt", "src/b.txt", cwd=repo)
+    selected = subprocess.check_output(
+        ["git", "ls-files", "--", pathspec], cwd=repo, text=True
+    ).splitlines()
+    assert selected == ["a.txt"]
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is None
 
 
 @pytest.mark.parametrize("pathspec", ["**/*", ":(top)**/*", ":/**/*"])
@@ -350,6 +368,35 @@ def test_exclusion_only_pathspecs_are_broad(subcommand, pathspec):
         detect(f"git {subcommand} src/a.py '{pathspec}'", cwd=OTHER, broad_staging=True)
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "flags,preview",
+    [
+        (["-z"], True),
+        (["--null"], True),
+        (["-z", "--no-null"], False),
+        (["--null", "--no-null"], False),
+        (["--no-null", "-z"], True),
+        (["--null", "--no-short"], True),
+        (["--null", "--no-dry-run"], True),
+    ],
+)
+def test_commit_null_preview_matches_git(tmp_path, monkeypatch, flags, preview):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "a.txt").write_text("before\n")
+    _git("add", "a.txt", cwd=repo)
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    _git(*identity, "commit", "-qm", "tracked file", cwd=repo)
+    old_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    (repo / "a.txt").write_text("after\n")
+    _git(*identity, "commit", *flags, "-qm", "update", "--", ".", cwd=repo)
+    new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    assert (old_head == new_head) is preview
+    command = "git commit " + " ".join(flags) + " -m update -- ."
+    assert (guard.detect(command, repo) is None) is preview
 
 
 @pytest.mark.parametrize("option", ["short", "porcelain", "long"])
