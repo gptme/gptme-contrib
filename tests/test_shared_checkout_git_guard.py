@@ -234,7 +234,15 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
 
 @pytest.mark.parametrize(
     "pathspec",
-    [":(top)src/a.py", ":/src/a.py", ":(glob)src/**", ":(literal)*", ":(exclude)*"],
+    [
+        ":(top)src/a.py",
+        ":/src/a.py",
+        ":(glob)src/**",
+        ":(literal)*",
+        ":(exclude)*",
+        ":/.",
+        ":(top).",
+    ],
 )
 def test_scoped_magic_pathspecs_stay_allowed(pathspec):
     for subcommand in ("add", "stage", "commit -m x"):
@@ -267,6 +275,31 @@ def test_git_confirms_magic_commit_sweeps_tracked_files(
         )
         assert content == "after\n"
     assert guard.detect(f"git commit -m x '{pathspec}'", repo) is not None
+
+
+@pytest.mark.parametrize("pathspec", [":/.", ":(top)."])
+def test_magic_dot_does_not_restore_the_tree(tmp_path, monkeypatch, pathspec):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    file = repo / "a.txt"
+    file.write_text("before\n")
+    _git("add", "a.txt", cwd=repo)
+    _git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "tracked file",
+        cwd=repo,
+    )
+    file.write_text("after\n")
+    result = subprocess.run(["git", "restore", pathspec], cwd=repo, capture_output=True)
+    assert result.returncode != 0
+    assert b"did not match any file(s) known to git" in result.stderr
+    assert file.read_text() == "after\n"
 
 
 def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():
@@ -418,6 +451,9 @@ def test_deny_message_does_not_advertise_the_opt_out():
         "git add --dry-run -A",
         "git commit --dry-run -a",
         "git commit --dry-run -m x .",
+        "git commit --short -- .",
+        "git commit --porcelain -- .",
+        "git commit --long -- .",
     ],
 )
 def test_dry_run_add_is_allowed(command):

@@ -753,8 +753,8 @@ def _classify(
             ),
             short_attached_value="Su",
         )
-        # `commit -n` is --no-verify, so only the long form is a dry run.
-        if "--dry-run" in longs:
+        # `commit -n` is --no-verify; output formats imply --dry-run.
+        if {"--dry-run", "--short", "--porcelain", "--long"} & set(longs):
             return None, False
         if "--all" in longs or "a" in shorts:
             return _BROAD_STAGING_COMMIT, False
