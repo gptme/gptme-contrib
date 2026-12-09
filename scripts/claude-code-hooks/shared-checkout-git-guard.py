@@ -632,9 +632,12 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
                 continue
         elif path.startswith(":/"):
             pattern = path[2:]
-        else:
-            continue
-        if pattern == "" or ("literal" not in magic and pattern in {"*", "**", "**/*"}):
+        # Ordinary wildcards cross '/', but '**/*' still requires a slash.
+        # Only glob magic makes its leading '**/' match zero directories.
+        if pattern == "" or (
+            "literal" not in magic
+            and (pattern in {"*", "**"} or ("glob" in magic and pattern == "**/*"))
+        ):
             return True
     dot_git = (
         _git_dir_marker(base) if base is not None and base != UNKNOWN_DIR else None

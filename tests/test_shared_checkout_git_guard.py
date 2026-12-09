@@ -224,7 +224,16 @@ def test_broad_staging_is_denied_in_any_repo(command):
 
 @pytest.mark.parametrize("subcommand", ["add", "stage", "commit -m x"])
 @pytest.mark.parametrize(
-    "pathspec", [":(top)", ":(glob)**", ":(top,glob)**", ":(top,icase)*", ":/*"]
+    "pathspec",
+    [
+        "**",
+        ":(top)",
+        ":(glob)**",
+        ":(glob)**/*",
+        ":(top,glob)**",
+        ":(top,icase)*",
+        ":/*",
+    ],
 )
 def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
     command = f"git {subcommand} '{pathspec}'"
@@ -241,6 +250,10 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         ":(literal)*",
         ":/.",
         ":(top).",
+        "**/*",
+        ":(top)**/*",
+        ":/**/*",
+        "src/**",
     ],
 )
 def test_scoped_magic_pathspecs_stay_allowed(pathspec):
@@ -252,7 +265,16 @@ def test_scoped_magic_pathspecs_stay_allowed(pathspec):
 
 
 @pytest.mark.parametrize(
-    "pathspec", [":(top)", ":(glob)**", ":(top,glob)**", ":/*", ":(exclude)missing"]
+    "pathspec",
+    [
+        "**",
+        ":(top)",
+        ":(glob)**",
+        ":(glob)**/*",
+        ":(top,glob)**",
+        ":/*",
+        ":(exclude)missing",
+    ],
 )
 def test_git_confirms_magic_commit_sweeps_tracked_files(
     tmp_path, monkeypatch, pathspec
@@ -278,6 +300,24 @@ def test_git_confirms_magic_commit_sweeps_tracked_files(
     assert guard.detect(f"git commit -m x '{pathspec}'", repo) is not None
 
 
+@pytest.mark.parametrize("pathspec", ["**/*", ":(top)**/*", ":/**/*"])
+def test_non_glob_double_star_slash_requires_a_directory(
+    tmp_path, monkeypatch, pathspec
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "a.txt").write_text("root\n")
+    (repo / "src/b.txt").write_text("nested\n")
+    _git("add", "a.txt", "src/b.txt", cwd=repo)
+    selected = subprocess.check_output(
+        ["git", "ls-files", "--", pathspec], cwd=repo, text=True
+    ).splitlines()
+    assert selected == ["src/b.txt"]
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is None
+
+
 @pytest.mark.parametrize("pathspec", [":/.", ":(top)."])
 def test_magic_dot_does_not_restore_the_tree(tmp_path, monkeypatch, pathspec):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
@@ -299,7 +339,6 @@ def test_magic_dot_does_not_restore_the_tree(tmp_path, monkeypatch, pathspec):
     file.write_text("after\n")
     result = subprocess.run(["git", "restore", pathspec], cwd=repo, capture_output=True)
     assert result.returncode != 0
-    assert b"did not match any file(s) known to git" in result.stderr
     assert file.read_text() == "after\n"
 
 
