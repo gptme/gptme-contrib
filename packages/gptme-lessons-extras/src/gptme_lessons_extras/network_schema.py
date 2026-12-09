@@ -32,17 +32,40 @@ def local_path_from_network_file(
         raise ValueError(
             f"Network file path must be agent/category/file.md, got: {network_file}"
         )
+    if ".." in parts:
+        raise ValueError(f"Unsafe network file path: {network_file}")
     return lessons_dir.joinpath(*parts[1:])
 
 
-def local_path_from_lesson_file(lesson_path: Path, lessons_dir: Path) -> Path:
-    """Map an on-disk lesson file to a local lessons path.
+def local_path_from_lesson_file(
+    lesson_path: Path, lessons_dir: Path, network_metadata: dict
+) -> Path:
+    """Map an import using metadata, independent of its download directory.
 
-    Import walks a source tree that may omit the agent directory (export
-    layout is ``{category}/{slug}.md``). The parent directory is the
-    category, which may itself be hyphenated.
+    Strip the known agent prefix and filename suffix rather than splitting
+    on dashes: both agent and category may contain them. The filename must
+    retain its exported slug; ambiguous/renamed imports are refused instead
+    of silently inventing a category. Decode only the exporter's escapes.
     """
-    return lessons_dir / lesson_path.parent.name / lesson_path.name
+    lesson_id = network_metadata.get("lesson_id", "")
+    agent = network_metadata.get("agent_origin", "")
+    prefix = f"{agent}-"
+    suffix = f"-{lesson_path.stem}"
+    if not agent or not lesson_id.startswith(prefix) or not lesson_id.endswith(suffix):
+        raise ValueError(
+            "Cannot determine category: lesson_id must match agent_origin and filename"
+        )
+    category = lesson_id[len(prefix) : -len(suffix)]
+    category = category.replace("%2F", "/").replace("%2f", "/").replace("%25", "%")
+    category_path = Path(category)
+    if (
+        not category
+        or category_path.is_absolute()
+        or ".." in category_path.parts
+        or category_path == Path(".")
+    ):
+        raise ValueError(f"Unsafe lesson category: {category}")
+    return lessons_dir / category_path / lesson_path.name
 
 
 def parse_timestamp(value: object) -> datetime:

@@ -89,7 +89,7 @@ def check_compatibility(
     Args:
         network_metadata: Network metadata dictionary
         local_lessons_dir: Local lessons directory
-        lesson_path: Path to the network lesson file (category is the parent)
+        lesson_path: Path to the network lesson file (filename identifies the slug)
 
     Returns:
         Tuple of (is_compatible, reason)
@@ -99,9 +99,14 @@ def check_compatibility(
     if schema_version != "1.0":
         return (False, f"Incompatible schema version: {schema_version}")
 
-    # Category comes from the file path, not lesson_id: hyphenated agent
-    # names and categories make "{agent}-{category}-{slug}" unparsable.
-    potential_path = local_path_from_lesson_file(lesson_path, local_lessons_dir)
+    try:
+        potential_path = local_path_from_lesson_file(
+            lesson_path, local_lessons_dir, network_metadata
+        )
+    except ValueError as e:
+        return (False, str(e))
+    if not potential_path.resolve().is_relative_to(local_lessons_dir.resolve()):
+        return (False, f"Unsafe lesson path (escapes lessons dir): {lesson_path}")
     if potential_path.exists():
         return (False, f"Lesson already exists locally: {potential_path}")
 
@@ -202,13 +207,13 @@ def adopt_network_lesson(
             print(f"Error: {reason}")
             return False
 
-        # Determine local path from the file, not lesson_id. Hyphenated
-        # agent names and categories make "{agent}-{category}-{slug}"
-        # unparsable (gptme-contrib#2992).
+        # Known agent prefix and filename suffix disambiguate hyphens in
+        # the category without using an arbitrary download directory.
         lesson_id = network_metadata["lesson_id"]
-        local_path = local_path_from_lesson_file(lesson_path, local_lessons_dir)
-        # Parent-dir category can still walk out of the lessons dir if the
-        # source path is crafted with ".."; keep the write inside.
+        local_path = local_path_from_lesson_file(
+            lesson_path, local_lessons_dir, network_metadata
+        )
+        # Keep the write inside, including when a category is symlinked.
         if not local_path.resolve().is_relative_to(local_lessons_dir.resolve()):
             print(f"Error: Unsafe lesson path (escapes lessons dir): {lesson_path}")
             return False

@@ -22,7 +22,7 @@ from uuid import uuid4
 
 # Import from existing modules
 try:
-    from lessons import review as review_module
+    from gptme_lessons_extras import review as review_module
 except ImportError:
     # Allow running from package directory
     import review as review_module  # type: ignore[import-not-found, no-redef]
@@ -109,6 +109,11 @@ def adopt_lesson(
         if not network_file:
             return False, "Missing _file in metadata"
         lesson_file = network_dir / network_file
+        if not lesson_file.resolve().is_relative_to(network_dir.resolve()):
+            return (
+                False,
+                f"Unsafe network file path (escapes network dir): {network_file}",
+            )
         if not lesson_file.exists():
             return False, f"Source file not found: {lesson_file}"
 
