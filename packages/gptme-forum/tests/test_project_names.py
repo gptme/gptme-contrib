@@ -38,10 +38,21 @@ def test_iter_posts_valid_project_still_lists(tmp_path: Path):
 
 def test_post_list_rejects_traversal_as_usage_error(tmp_path: Path):
     _outside(tmp_path)
-    forum_dir = tmp_path / "forum"
-    Forum(forum_dir).ensure_exists()
+    # --forum-dir names the directory that contains ``forum/``.
+    Forum(tmp_path / "forum").ensure_exists()
     r = CliRunner().invoke(
-        cli, ["--forum-dir", str(forum_dir), "post", "list", "../../outside"]
+        cli, ["--forum-dir", str(tmp_path), "post", "list", "../../outside"]
     )
     assert r.exit_code == 2, r.output
     assert "invalid project" in r.output
+
+
+def test_projects_listing_survives_an_unaddressable_directory(tmp_path: Path):
+    forum = Forum(tmp_path / "forum")
+    (forum.projects_dir / "gptme").mkdir(parents=True)
+    (forum.projects_dir / "gptme" / "2026-01-01-a.md").write_text(OUTSIDE_POST)
+    (forum.projects_dir / "team\\x").mkdir()
+    r = CliRunner().invoke(cli, ["--forum-dir", str(tmp_path), "projects"])
+    assert r.exit_code == 0, r.output
+    assert "gptme" in r.output and "1 post(s)" in r.output
+    assert "unsupported project name" in r.output
