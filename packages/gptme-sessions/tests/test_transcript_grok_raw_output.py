@@ -153,3 +153,41 @@ def test_content_takes_precedence_over_variant_summary_and_preserves_error():
     )
     assert messages[0].tool_result == "explicit content"
     assert messages[0].is_error
+
+
+def test_image_read_result_keeps_a_placeholder():
+    # read_file on a PNG: the update carries an image block, no text, and an
+    # ImageContent rawOutput with no FileContent text to fall back on.
+    messages = _normalize_grok(
+        [
+            {
+                "type": "tool_call",
+                "toolCallId": "img-1",
+                "toolName": "read_file",
+                "rawInput": {"target_file": "/tmp/shot.png"},
+            },
+            {
+                "type": "tool_call_update",
+                "toolCallId": "img-1",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {
+                            "type": "image",
+                            "data": "iVBORw0KGgo=",
+                            "mimeType": "image/png",
+                        },
+                    }
+                ],
+                "rawOutput": {
+                    "type": "ReadFile",
+                    "ImageContent": {"absolute_path": "/tmp/shot.png"},
+                },
+            },
+        ]
+    )
+    call, result = messages
+    assert call.tool_call_id == result.tool_call_id == "img-1"
+    assert result.tool_result == result.content == "[image: image/png]"
+    assert not result.is_error

@@ -1110,6 +1110,10 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                 inner = block.get("content") if isinstance(block, dict) else None
                 if isinstance(inner, dict) and inner.get("text"):
                     parts.append(str(inner["text"]))
+                elif isinstance(inner, dict) and inner.get("type") == "image":
+                    # read_file on an image returns an image block and no text;
+                    # keep a placeholder so the result is not reported as empty.
+                    parts.append(f"[image: {inner.get('mimeType') or 'unknown type'}]")
             text = "\n".join(parts) or output
             if raw.get("type") == "BackgroundTaskStarted":
                 task_id = raw.get("task_id")
