@@ -1,5 +1,8 @@
 """Basic tests for gptme-whatsapp setup module."""
 
+import subprocess
+
+import pytest
 from gptme_whatsapp.setup import generate_systemd_service
 
 
@@ -123,6 +126,32 @@ def test_default_node_survives_temporary_path_removal(tmp_path, monkeypatch):
     assert _exec_start(service)[0] == str(node)
     assert f'Environment="PATH={node_dir}:' in service
     assert node.is_file()
+
+
+@pytest.mark.parametrize("dispatcher_name", ["snap", "volta-shim"])
+def test_default_node_preserves_dispatcher_symlink(
+    tmp_path, monkeypatch, dispatcher_name
+):
+    dispatcher = tmp_path / dispatcher_name
+    dispatcher.write_text(
+        '#!/bin/sh\n[ "${0##*/}" = node ] || exit 1\nprintf "v22.0.0\\n"\n'
+    )
+    dispatcher.chmod(0o755)
+    node_dir = tmp_path / "bin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.symlink_to(dispatcher)
+    monkeypatch.setenv("PATH", str(node_dir))
+
+    service = generate_systemd_service("a", "/w", ["1"])
+    result = subprocess.run(
+        [_exec_start(service)[0], "--version"], capture_output=True, text=True
+    )
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "v22.0.0"
+    assert _exec_start(service)[0] == str(node)
+    assert f'Environment="PATH={node_dir}:' in service
 
 
 def test_default_node_falls_back_when_missing(monkeypatch):

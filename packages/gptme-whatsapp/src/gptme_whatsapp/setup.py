@@ -85,8 +85,11 @@ def _resolve_node(node_path: str) -> tuple[str, str]:
         return str(path / "node"), str(path)
     found = shutil.which("node")
     if found:
-        path = Path(found).resolve()
-        return str(path), str(path.parent)
+        path = Path(found)
+        # Resolve temporary PATH directories, but preserve argv[0]-based launchers
+        # such as /snap/bin/node -> /usr/bin/snap.
+        bin_dir = path.parent.resolve()
+        return str(bin_dir / path.name), str(bin_dir)
     return "/usr/bin/node", "/usr/bin"
 
 
