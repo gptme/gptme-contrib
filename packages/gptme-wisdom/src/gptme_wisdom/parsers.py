@@ -102,6 +102,35 @@ def _fence_closes(raw_line: str, run: str) -> bool:
     return close[0] == run[0] and len(close) >= len(run) and not tail.strip(" \t")
 
 
+def _next_closes(lines: list[str], runs: list[tuple[int, str]]) -> list[int | None]:
+    """For each run, the position in ``runs`` of the first later run that closes it.
+
+    One backward pass with a Fenwick tree per fence character, indexed by
+    descending run length, answers "nearest later close at least this long" in
+    O(log n). Scanning forward from every unclosed opener was quadratic.
+    """
+    size = max((len(run) for _, run in runs), default=0)
+    trees: dict[str, list[int]] = {}
+    nearest: list[int | None] = [None] * len(runs)
+    missing = len(runs)
+    for pos in range(len(runs) - 1, -1, -1):
+        line_idx, run = runs[pos]
+        tree = trees.setdefault(run[0], [missing] * (size + 1))
+        # Lengths >= len(run) are the prefix 1..k when indexed by size - length + 1.
+        k, best = size - len(run) + 1, missing
+        while k > 0:
+            best = min(best, tree[k])
+            k -= k & -k
+        nearest[pos] = best if best < missing else None
+        # A run with a blank tail closes any earlier same-char run no longer than it.
+        if _fence_closes(lines[line_idx], run[0]):
+            k = size - len(run) + 1
+            while k <= size:
+                tree[k] = min(tree[k], pos)
+                k += k & -k
+    return nearest
+
+
 def _closed_fences(lines: list[str]) -> dict[int, int]:
     """Map each fence-opening line index to the index of its closing line.
 
@@ -113,14 +142,12 @@ def _closed_fences(lines: list[str]) -> dict[int, int]:
     """
     # Every close is also a valid opener, so only these lines need scanning.
     runs = [(i, run) for i, raw in enumerate(lines) if (run := _fence_open(raw))]
+    next_close = _next_closes(lines, runs)
     fences: dict[int, int] = {}
     pos = 0
     while pos < len(runs):
         start, run = runs[pos]
-        close = next(
-            (p for p in range(pos + 1, len(runs)) if _fence_closes(lines[runs[p][0]], run)),
-            None,
-        )
+        close = next_close[pos]
         if close is None:
             pos += 1
             continue

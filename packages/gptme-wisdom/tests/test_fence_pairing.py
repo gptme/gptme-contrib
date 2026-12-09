@@ -1,0 +1,48 @@
+import random
+import time
+
+from gptme_wisdom.parsers import _closed_fences, _fence_closes, _fence_open
+
+
+def _reference(lines):
+    """The previous quadratic pairing, kept as an oracle."""
+    runs = [(i, run) for i, raw in enumerate(lines) if (run := _fence_open(raw))]
+    fences, pos = {}, 0
+    while pos < len(runs):
+        start, run = runs[pos]
+        close = next(
+            (p for p in range(pos + 1, len(runs)) if _fence_closes(lines[runs[p][0]], run)),
+            None,
+        )
+        if close is None:
+            pos += 1
+            continue
+        fences[start] = runs[close][0]
+        pos = close + 1
+    return fences
+
+
+def test_pairing_matches_reference_on_random_input():
+    rng = random.Random(0)
+    pieces = [
+        "```",
+        "````",
+        "~~~",
+        "~~~~~",
+        "```py",
+        "~~~ x",
+        "``` `x`",
+        "text",
+        "    ```",
+        "```  ",
+    ]
+    for _ in range(500):
+        lines = [rng.choice(pieces) for _ in range(rng.randint(0, 30))]
+        assert _closed_fences(lines) == _reference(lines), lines
+
+
+def test_many_unclosed_openers_parse_quickly():
+    lines = ["```py"] * 20000
+    start = time.perf_counter()
+    assert _closed_fences(lines) == {}
+    assert time.perf_counter() - start < 2
