@@ -654,6 +654,32 @@ def test_paired_decorative_tilde_breaks_do_not_hide_headings():
     assert "ex0" not in contents
 
 
+def test_decorative_pair_does_not_reopen_at_second_break():
+    text = "\n".join(
+        [
+            "",
+            "~~~",
+            "",
+            "# Chapter 2",
+            "Body two.",
+            "```python",
+            "# comment in code",
+            "```",
+            "",
+            "~~~",
+            "",
+            "# Chapter 3",
+            "Body three.",
+            "~~~python",
+            "x = 1",
+            "~~~",
+        ]
+    )
+    docs = parse_book_text(text, source="t", title="T", url="u", min_chunk_tokens=1)
+    assert {d.chapter for d in docs if d.chapter} == {"Chapter 2", "Chapter 3"}
+    assert any("x = 1" in d.content for d in docs if d.chapter == "Chapter 3")
+
+
 @pytest.mark.parametrize("later_break", ["", "~~~"])
 def test_blank_first_code_line_does_not_orphan_tilde_close(later_break):
     text = "\n".join(

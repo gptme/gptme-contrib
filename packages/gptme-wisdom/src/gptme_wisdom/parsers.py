@@ -163,8 +163,12 @@ def _closed_fences(lines: list[str]) -> dict[int, int]:
     runs = [(i, run) for i, raw in enumerate(lines) if (run := _fence_open(raw))]
     next_close = _next_closes(lines, runs)
     fences: dict[int, int] = {}
+    decorative_closes: set[int] = set()
     pos = 0
     while pos < len(runs):
+        if pos in decorative_closes:
+            pos += 1
+            continue
         start, run = runs[pos]
         close = next_close[pos]
         if close is None:
@@ -173,6 +177,9 @@ def _closed_fences(lines: list[str]) -> dict[int, int]:
         if _decorative_tilde(lines, start, run) and _decorative_tilde(
             lines, runs[close][0], runs[close][1]
         ):
+            # Neither separator may reopen later, but still scan intervening
+            # runs so real code fences between scene breaks stay recognised.
+            decorative_closes.add(close)
             pos += 1
             continue
         fences[start] = runs[close][0]

@@ -13,7 +13,11 @@ def _reference(lines):
     """The previous quadratic pairing, kept as an oracle."""
     runs = [(i, run) for i, raw in enumerate(lines) if (run := _fence_open(raw))]
     fences, pos = {}, 0
+    decorative_closes = set()
     while pos < len(runs):
+        if pos in decorative_closes:
+            pos += 1
+            continue
         start, run = runs[pos]
         close = next(
             (p for p in range(pos + 1, len(runs)) if _fence_closes(lines[runs[p][0]], run)),
@@ -25,6 +29,7 @@ def _reference(lines):
         if _decorative_tilde(lines, start, run) and _decorative_tilde(
             lines, runs[close][0], runs[close][1]
         ):
+            decorative_closes.add(close)
             pos += 1
             continue
         fences[start] = runs[close][0]
