@@ -92,6 +92,14 @@ def main() -> None:
     ),
 )
 @click.option(
+    "--task-stores-from-env",
+    is_flag=True,
+    help=(
+        "Explicitly include named stores from GPTODO_TASKS_PATH. "
+        "May include private tasks outside --workspace; check before publishing."
+    ),
+)
+@click.option(
     "--codesize", "include_codesize", is_flag=True, help="Include the code-size section and trend."
 )
 @click.option(
@@ -123,6 +131,7 @@ def generate(
     sessions_days: int,
     base_url: str,
     include_terminal_tasks: bool,
+    task_stores_from_env: bool,
     include_codesize: bool,
     dependent_repos: tuple[Path, ...],
     dependent_counts: Path | None,
@@ -131,6 +140,7 @@ def generate(
     """Generate a static dashboard and JSON data dump for a gptme workspace."""
     from gptme_dashboard.generate import generate as do_generate
     from gptme_dashboard.generate import generate_json
+    from gptme_dashboard.task_stores import TaskStoreConfigError
 
     ws = Path(workspace)
     tmpl = Path(templates) if templates is not None else None
@@ -168,31 +178,36 @@ def generate(
         except (OSError, ValueError) as exc:
             raise click.ClickException(f"Code-size section: {exc}") from exc
 
-    if print_json and output is None:
-        # Stdout-only JSON mode (for piping to jq, CI artifacts, etc.)
-        click.echo(
-            generate_json(
-                ws,
-                include_sessions=sessions,
-                sessions_days=sessions_days,
-                omit_terminal_tasks=omit_terminal,
-                codesize=codesize_data,
+    try:
+        if print_json and output is None:
+            # Stdout-only JSON mode (for piping to jq, CI artifacts, etc.)
+            click.echo(
+                generate_json(
+                    ws,
+                    include_sessions=sessions,
+                    sessions_days=sessions_days,
+                    omit_terminal_tasks=omit_terminal,
+                    codesize=codesize_data,
+                    task_stores_from_env=task_stores_from_env,
+                )
             )
-        )
-        return
+            return
 
-    out = Path(output) if output is not None else ws / "_site"
-    data = do_generate(
-        ws,
-        out,
-        tmpl,
-        include_sessions=sessions,
-        sessions_days=sessions_days,
-        base_url=base_url,
-        omit_terminal_tasks=omit_terminal,
-        codesize=codesize_data,
-    )
-    json_str = generate_json(ws, out, _data=data)
+        out = Path(output) if output is not None else ws / "_site"
+        data = do_generate(
+            ws,
+            out,
+            tmpl,
+            include_sessions=sessions,
+            sessions_days=sessions_days,
+            base_url=base_url,
+            omit_terminal_tasks=omit_terminal,
+            codesize=codesize_data,
+            task_stores_from_env=task_stores_from_env,
+        )
+        json_str = generate_json(ws, out, _data=data)
+    except TaskStoreConfigError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     if print_json:
         sys.stdout.write(json_str + "\n")

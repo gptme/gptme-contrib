@@ -1,0 +1,211 @@
+"""Source provenance and dependency isolation for task overlays."""
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_dashboard.cli import main
+from gptme_dashboard.generate import generate
+from gptme_dashboard.task_stores import build_dependency_maps, resolve_dependency_links
+
+
+def test_ambient_stores_do_not_replace_workspace_tasks(tmp_path, monkeypatch):
+    workspace = tmp_path / "ws"
+    (workspace / "tasks").mkdir(parents=True)
+    (workspace / "tasks/local.md").write_text("---\nstate: active\n---\n# Local\n")
+    other = tmp_path / "private"
+    other.mkdir()
+    (other / "secret.md").write_text("---\nstate: active\n---\n# Private\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"private={other}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    data = generate(workspace, tmp_path / "site")
+    assert [t["id"] for t in data["tasks"]] == ["local"]
+    assert "Private" not in (tmp_path / "site/index.html").read_text()
+
+
+@pytest.mark.parametrize("html", [False, True])
+def test_cli_store_opt_in(tmp_path, monkeypatch, html):
+    import json
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "remote.md").write_text("---\nstate: active\n---\n# Remote\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"other={other}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    args = ["generate", "--workspace", str(workspace), "--task-stores-from-env", "--json"]
+    if html:
+        args += ["--output", str(tmp_path / "site")]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert [t["store"] for t in json.loads(result.stdout)["tasks"]] == ["other"]
+    if html:
+        assert (tmp_path / "site/tasks/other/remote.html").exists()
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_store_source_links_only_for_workspace_files(tmp_path, monkeypatch, external):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    directory = (tmp_path if external else workspace) / "store"
+    directory.mkdir()
+    (directory / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n[Notes](notes.md)\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={directory}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setattr(
+        "gptme_dashboard.generate.detect_github_url", lambda _: "https://github.com/example/work"
+    )
+    output = tmp_path / "site"
+    data = generate(workspace, output, task_stores_from_env=True)
+    task = data["tasks"][0]
+    detail = (output / "tasks/work/deploy.html").read_text()
+    if external:
+        assert task["path"] == ""
+        assert not task.get("gh_url")
+        assert "View on GitHub" not in detail
+        assert "/blob/HEAD/tasks/work/" not in detail
+    else:
+        assert task["path"] == "store/deploy.md"
+        assert task["gh_url"].endswith("/blob/HEAD/store/deploy.md")
+        assert "/blob/HEAD/store/notes.md" in detail
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_missing_local_dependency_never_selects_another_store(reverse):
+    tasks = [
+        {"id": "build", "store": store, "page_url": f"tasks/{store}/build.html"}
+        for store in ("work", "oss")
+    ]
+    if reverse:
+        tasks.reverse()
+    urls, by_store = build_dependency_maps(tasks)
+    task = {"store": "personal", "depends": ["build", "work:build"]}
+    links = resolve_dependency_links(task, "../../", urls, by_store, {"build": "wrong-repo"})
+    assert links == {"build": "", "work:build": "../../tasks/work/build.html"}
+    task["store"] = "oss"
+    assert (
+        resolve_dependency_links(task, "../../", urls, by_store, {})["build"]
+        == "../../tasks/oss/build.html"
+    )
+
+
+def test_single_store_dependency_resolution_still_works():
+    urls, by_store = build_dependency_maps(
+        [{"id": "build", "store": "", "page_url": "tasks/build.html"}]
+    )
+    assert resolve_dependency_links(
+        {"depends": ["build", "archived"]}, "../", urls, by_store, {"archived": "source"}
+    ) == {"build": "../tasks/build.html", "archived": "source"}
+
+
+@pytest.mark.parametrize("git_entry", ["directory", "file"])
+def test_nested_repository_does_not_get_parent_source_links(tmp_path, monkeypatch, git_entry):
+    workspace = tmp_path / "ws"
+    nested = workspace / "vendor/project"
+    directory = nested / "tasks"
+    directory.mkdir(parents=True)
+    if git_entry == "directory":
+        (nested / ".git").mkdir()
+    else:
+        (nested / ".git").write_text("gitdir: ../../.git/modules/project\n")
+    (directory / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n[Notes](notes.md)\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={directory}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setattr(
+        "gptme_dashboard.generate.detect_github_url", lambda _: "https://github.com/example/work"
+    )
+    output = tmp_path / "site"
+    data = generate(workspace, output, task_stores_from_env=True)
+    assert data["tasks"][0]["path"] == ""
+    assert not data["tasks"][0].get("gh_url")
+    assert "/blob/HEAD/vendor/" not in (output / "tasks/work/deploy.html").read_text()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("layout", ["symlink", "submodule"])
+def test_single_store_preserves_logical_source_paths(tmp_path, monkeypatch, fallback, layout):
+    import sys
+
+    from gptme_dashboard.generate import build_page_map, scan_tasks
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tasks = workspace / "tasks"
+    if layout == "symlink":
+        external = tmp_path / "external"
+        external.mkdir()
+        tasks.symlink_to(external, target_is_directory=True)
+    else:
+        tasks.mkdir()
+        (tasks / ".git").write_text("gitdir: ../.git/modules/tasks\n")
+    (tasks / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n[Notes](notes.md)\n")
+    monkeypatch.setattr(
+        "gptme_dashboard.generate.detect_github_url", lambda _: "https://github.com/example/work"
+    )
+    scanned = scan_tasks(workspace)
+    assert scanned[0]["path"] == "tasks/deploy.md"
+    output = tmp_path / "site"
+    data = generate(workspace, output)
+    assert data["tasks"][0]["gh_url"].endswith("/blob/HEAD/tasks/deploy.md")
+    assert build_page_map(data)["tasks/deploy.md"] == "tasks/deploy.html"
+    assert "/blob/HEAD/tasks/notes.md" in (output / "tasks/deploy.html").read_text()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("name", ["my store", "work#1", "index.html"])
+def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fallback, name):
+    import sys
+
+    from gptme_dashboard.generate import scan_tasks
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"{name}={tmp_path / 'missing'}")
+    with pytest.raises(ValueError, match="invalid task store name"):
+        scan_tasks(tmp_path, task_stores_from_env=True)
+
+
+@pytest.mark.parametrize("html", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("config", ["my store={dir}", "malformed", "work={dir}:work={dir}"])
+def test_cli_invalid_store_configuration_is_usage_error(
+    tmp_path, monkeypatch, html, fallback, config
+):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", config.format(dir=tmp_path))
+    args = ["generate", "--workspace", str(tmp_path), "--task-stores-from-env", "--json"]
+    if html:
+        args += ["--output", str(tmp_path / "site")]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert "Error:" in result.output
+    assert "Traceback" not in result.output
+    assert "GPTODO_TASKS_PATH" in result.output or "invalid task store name" in result.output
+
+
+def test_qualified_dependency_cannot_be_shadowed_by_local_colon_id():
+    tasks = [
+        {"id": "work:deploy", "store": "personal", "page_url": "tasks/personal/work:deploy.html"},
+        {"id": "deploy", "store": "work", "page_url": "tasks/work/deploy.html"},
+        {
+            "id": "missing:deploy",
+            "store": "personal",
+            "page_url": "tasks/personal/missing:deploy.html",
+        },
+    ]
+    urls, by_store = build_dependency_maps(tasks)
+    links = resolve_dependency_links(
+        {"store": "personal", "depends": ["work:deploy", "missing:deploy"]},
+        "../../",
+        urls,
+        by_store,
+        {},
+    )
+    assert links == {"work:deploy": "../../tasks/work/deploy.html", "missing:deploy": ""}

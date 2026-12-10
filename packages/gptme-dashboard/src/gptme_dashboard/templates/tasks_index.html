@@ -146,6 +146,10 @@ ul.task-list li:last-child { border-bottom: none; }
     <span class="tc-label">priority</span>
     {% for p in priorities %}<button type="button" class="chip" data-value="{{ p }}" aria-pressed="false">{{ p or "none" }}</button>{% endfor %}
   </div>
+  <div class="tc-row" id="tf-store" role="group" aria-label="Store"{% if not stores %} hidden{% endif %}>
+    <span class="tc-label">store</span>
+    {% for s in stores %}<button type="button" class="chip" data-value="{{ s }}" aria-pressed="false">{{ s }}</button>{% endfor %}
+  </div>
   <div class="tc-row">
     <span class="tc-field"{% if not tag_counts %} hidden{% endif %}>
     <span class="tc-label">tag</span>
@@ -170,9 +174,10 @@ ul.task-list li:last-child { border-bottom: none; }
   <h2>{{ group.state }} <span class="count-badge">(<span class="group-count">{{ group.tasks | length }}</span>)</span></h2>
   <ul class="task-list">
     {% for task in group.tasks %}
-    <li data-state="{{ task.state }}" data-priority="{{ task.priority }}" data-tags='{{ task.tags | tojson }}' data-assignee="{{ task.assigned_to }}" data-created="{{ task.created or '' }}" data-title="{{ task.title }}">
+    <li data-state="{{ task.state }}" data-priority="{{ task.priority }}" data-store="{{ task.store or '' }}" data-tags='{{ task.tags | tojson }}' data-assignee="{{ task.assigned_to }}" data-created="{{ task.created or '' }}" data-title="{{ task.title }}">
       <div class="task-line">
         <a href="{{ root_prefix }}{{ task.page_url }}">{{ task.title }}</a>
+        {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
         <span class="tag state-label">{{ task.state }}</span>
         {% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% endif %}">{{ task.priority }}</span>{% endif %}
         {% for t in task.tags %}<span class="tag tag-category" data-tag="{{ t }}" title="Filter by tag">{{ t }}</span>{% endfor %}
@@ -215,6 +220,7 @@ ul.task-list li:last-child { border-bottom: none; }
   const chipGroups = {
     state: Array.from(document.querySelectorAll('#tf-state .chip')),
     priority: Array.from(document.querySelectorAll('#tf-priority .chip')),
+    store: Array.from(document.querySelectorAll('#tf-store .chip')),
   };
   // Tag selector values and clickable tags are raw HTML attributes, which the HTML
   // parser normalizes (CRLF/CR become LF, NUL becomes U+FFFD). Row tags come from
@@ -228,10 +234,11 @@ ul.task-list li:last-child { border-bottom: none; }
     li, home: li.parentElement, i,
     // 'none' is the URL token for no priority, so a literal `priority: none` is the same.
     state: li.dataset.state, priority: li.dataset.priority === 'none' ? '' : li.dataset.priority,
+    store: li.dataset.store || '',
     tags: li.dataset.tags ? JSON.parse(li.dataset.tags).map(htmlValue) : [],
     assignee: li.dataset.assignee, created: li.dataset.created,
   })).map(r => Object.assign(r, {
-    text: [r.li.dataset.title, ...r.tags, r.assignee, r.state].join(' ').toLowerCase(),
+    text: [r.li.dataset.title, ...r.tags, r.assignee, r.state, r.store].join(' ').toLowerCase(),
   }));
   // Priority sort rank follows the server-rendered chip order: high, medium, low,
   // any other value, then none.
@@ -319,6 +326,7 @@ ul.task-list li:last-child { border-bottom: none; }
     const terms = q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const states = pressed('state');
     const prios = pressed('priority');
+    const stores = pressed('store');
     const tag = tagSel ? tagSel.value : '';
     const assignee = assigneeSel ? assigneeSel.value : '';
     let shown = 0;
@@ -326,6 +334,7 @@ ul.task-list li:last-child { border-bottom: none; }
       const ok = terms.every(t => r.text.includes(t))
         && (!states.size || states.has(r.state))
         && (!prios.size || prios.has(r.priority))
+        && (!stores.size || stores.has(r.store))
         && (!tag || r.tags.includes(tag))
         && (!assignee || r.assignee === assignee);
       r.li.hidden = !ok;
