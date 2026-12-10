@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
+import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import click
 
 from . import session_index
+from .github_refs import ACTION_RANK, parse_ref
 from .search import strip_controls as _safe
 from .session_index import SessionIndexError
 from .store import SessionStore
@@ -228,4 +232,190 @@ def schema_command(as_json: bool) -> None:
     click.echo("For an id prefix use GLOB 'abc*' (indexed), not LIKE 'abc%'.")
 
 
-index_commands = (index_command, read_command, sql_command, schema_command)
+_SINCE_REL_RE = re.compile(r"^(\d+)\s*([smhdw])$", re.IGNORECASE)
+
+
+def _parse_since(value: str | None) -> str | None:
+    if not value:
+        return None
+    m = _SINCE_REL_RE.fullmatch(value.strip())
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2).lower()
+        delta = {
+            "s": timedelta(seconds=amount),
+            "m": timedelta(minutes=amount),
+            "h": timedelta(hours=amount),
+            "d": timedelta(days=amount),
+            "w": timedelta(weeks=amount),
+        }[unit]
+        return (datetime.now(timezone.utc) - delta).isoformat(timespec="seconds")
+    return value.strip()
+
+
+def _gh_head_branch(repo: str, number: int) -> tuple[str, str] | None:
+    """Resolve a PR's head repository and branch (opt-in ``--gh`` only)."""
+    try:
+        proc = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "view",
+                str(number),
+                "--repo",
+                repo,
+                "--json",
+                "headRefName,headRepository,headRepositoryOwner",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+        branch = data.get("headRefName")
+        owner = (data.get("headRepositoryOwner") or {}).get("login")
+        name = (data.get("headRepository") or {}).get("name")
+        if all(isinstance(value, str) and value for value in (branch, owner, name)):
+            return f"{owner}/{name}".lower(), branch
+    except (ValueError, AttributeError):
+        pass
+    return None
+
+
+@click.command("refs")
+@click.argument("ref", required=False)
+@click.option(
+    "--session", "session_id", default=None, help="Show all GitHub refs touched by one session"
+)
+@click.option(
+    "--since", default=None, help="Only include activity since this time (e.g. 2h, 7d, or ISO)"
+)
+@click.option(
+    "--min-action",
+    type=click.Choice(list(ACTION_RANK), case_sensitive=False),
+    default=None,
+    help="Minimum strongest action to include",
+)
+@click.option(
+    "--gh", "use_gh", is_flag=True, help="Query gh for the PR head branch to match pushed rows"
+)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+def refs_command(
+    ref: str | None,
+    session_id: str | None,
+    since: str | None,
+    min_action: str | None,
+    use_gh: bool,
+    as_json: bool,
+) -> None:
+    """Reverse lookup: which sessions touched a GitHub PR/issue, or what one session touched."""
+    if bool(ref) == bool(session_id):
+        raise click.UsageError("Provide either REF (e.g. owner/repo#123) or --session ID.")
+
+    min_act = min_action.lower() if min_action else None
+    since_iso = _parse_since(since)
+
+    if session_id is not None:
+        try:
+            hits = session_index.refs_of(session_id, min_action=min_act, since=since_iso)
+        except SessionIndexError as exc:
+            raise click.ClickException(_safe(str(exc)))
+        if as_json:
+            click.echo(json.dumps([dataclasses.asdict(h) for h in hits], indent=2))
+            return
+        if not hits:
+            click.echo(f"No GitHub refs found for session {session_id}.")
+            return
+        for h in hits:
+            counts = ", ".join(f"{k}={v}" for k, v in h.action_counts.items())
+            cite = (
+                h.first_citation
+                if h.first_citation == h.last_citation
+                else f"{h.first_citation}..{h.last_citation.split(':')[-1]}"
+            )
+            span = ""
+            if h.first_ts:
+                span = f"  {h.first_ts[:16]}"
+                if h.last_ts and h.last_ts[:16] != h.first_ts[:16]:
+                    span += f"..{h.last_ts[:16]}"
+            click.echo(_safe(f"{h.strongest_action:<11} {h.ref}  ({counts})  {cite}{span}"))
+        return
+
+    assert ref is not None
+    parsed = parse_ref(ref)
+    if parsed is None:
+        raise click.ClickException(
+            f"invalid GitHub ref {ref!r} (expected owner/repo#N or a GitHub PR/issue URL)"
+        )
+    head_branch: str | None = None
+    try:
+        res = session_index.refs_for(
+            ref, since=since_iso, min_action=min_act, head_branch=head_branch
+        )
+        if use_gh:
+            head = _gh_head_branch(parsed.repo, parsed.number)
+            if head:
+                head_repo, head_branch = head
+                res = session_index.refs_for(
+                    ref,
+                    since=since_iso,
+                    min_action=min_act,
+                    head_branch=head_branch,
+                    head_repo=head_repo,
+                )
+    except SessionIndexError as exc:
+        raise click.ClickException(_safe(str(exc)))
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "ref": res.ref,
+                    "head_branch": res.head_branch,
+                    "unresolved_count": res.unresolved_count,
+                    "sessions": [dataclasses.asdict(s) for s in res.sessions],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if not res.sessions:
+        click.echo(f"No indexed sessions found for {res.ref}.")
+    else:
+        for s in res.sessions:
+            counts = ", ".join(f"{k}={v}" for k, v in s.action_counts.items())
+            cite = (
+                s.first_citation
+                if s.first_citation == s.last_citation
+                else f"{s.first_citation}..{s.last_citation.split(':')[-1]}"
+            )
+            parts = [f"{s.strongest_action:<11}", s.harness, cite, f"({counts})"]
+            if s.first_ts:
+                span = s.first_ts[:16]
+                if s.last_ts and s.last_ts[:16] != span:
+                    span += f"..{s.last_ts[:16]}"
+                parts.append(span)
+            if s.outcome:
+                parts.append(f"outcome={s.outcome}")
+            if s.cost_usd is not None:
+                parts.append(f"${s.cost_usd:.3f}")
+            click.echo(_safe("  ".join(parts)))
+            if s.resume:
+                click.echo(_safe(f"  resume: {s.resume}"))
+
+    if res.unresolved_count:
+        click.echo(
+            f"\n({res.unresolved_count} unresolved-repo row(s) with #{parsed.number}; "
+            "repo could not be resolved from cwd at index time)",
+            err=True,
+        )
+
+
+index_commands = (index_command, read_command, sql_command, schema_command, refs_command)

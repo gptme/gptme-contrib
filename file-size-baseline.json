@@ -19,7 +19,7 @@
     "packages/gptme-runloops/tests/test_pm_dispatch.py": 3168,
     "packages/gptme-runloops/tests/test_run_item.py": 4979,
     "packages/gptme-sessions/src/gptme_sessions/cli.py": 4348,
-    "packages/gptme-sessions/src/gptme_sessions/signals.py": 4888,
+    "packages/gptme-sessions/src/gptme_sessions/signals.py": 4472,
     "packages/gptme-sessions/tests/test_cli.py": 2762,
     "packages/gptme-sessions/tests/test_post_session.py": 2096,
     "packages/gptme-sessions/tests/test_sessions.py": 9157,

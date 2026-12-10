@@ -1,0 +1,990 @@
+"""Extract GitHub PR/issue references and actions from normalized transcripts.
+
+Single-source extractor over ``NormalizedMessage`` turns so all harnesses share
+one implementation. Only assistant tool calls count; tool output is used solely
+to confirm a paired call (via ``tool_call_id``) or recover the created PR/issue
+number. Refs in user/system turns, tool output, or free-form body/heredoc text
+(except ``Closes/Fixes/Resolves #N`` on bodies this session creates) are ignored.
+"""
+
+from __future__ import annotations
+
+import configparser
+import json
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Iterable
+
+from .shell_parse import (
+    _command_substitutions,
+    _gh_api_args,
+    _gh_api_endpoint,
+    _gh_api_writes,
+    _shell_tokens,
+    _split_shell_segments,
+    _strip_heredoc_bodies,
+    _subshell_spans,
+    command_repo_dir,
+)
+from .signals import _codex_output_metadata, _command_words
+from .transcript import NormalizedMessage, SessionTranscript
+
+# Strongest-first action ranking.
+ACTION_RANK: dict[str, int] = {
+    "created": 12,
+    "merged": 11,
+    "pushed": 10,
+    "closed": 9,
+    "reopened": 8,
+    "reviewed": 7,
+    "commented": 6,
+    "edited": 5,
+    "checked_out": 4,
+    "linked": 3,
+    "ci": 2,
+    "viewed": 1,
+    "referenced": 0,
+}
+
+# Shell tool names across harnesses (Claude Code, Codex, gptme, agy, pi, grok).
+_SHELL_TOOLS = frozenset(
+    {
+        "bash",
+        "shell",
+        "exec_command",
+        "run_command",
+        "run_shell_command",
+        "run_terminal_command",
+        "terminal",
+        "execute_command",
+    }
+)
+
+_FETCH_TOOLS = frozenset({"webfetch", "fetch", "read_url_content", "web_fetch"})
+
+# Canonical GitHub ref patterns.
+_GH_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pull|issues)/(\d+)(?:[/?#][^\s'\"<>]*)?",
+    re.IGNORECASE,
+)
+_GH_SLUG_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+_GH_API_PATH_RE = re.compile(
+    r"^/?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pulls|issues)/(\d+)(?:/(.*))?$",
+    re.IGNORECASE,
+)
+_LINKED_REF_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+"
+    r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)|#(\d+)|"
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+))",
+    re.IGNORECASE,
+)
+_REMOTE_SLUG_RE = re.compile(
+    r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    re.IGNORECASE,
+)
+_CHECKOUT_BRANCH_RE = re.compile(r"Switched to (?:a new )?branch '([^']+)'")
+
+# Flags whose values are free-form text (bodies, titles, commit messages) that
+# must not produce `referenced` rows.
+_BODY_VALUE_FLAGS = frozenset(
+    {"-b", "--body", "-t", "--title", "-m", "--message", "-F", "--body-file", "-f", "--raw-field"}
+)
+_GH_PR_ACTION_MAP: dict[str, str] = {
+    "create": "created",
+    "merge": "merged",
+    "close": "closed",
+    "reopen": "reopened",
+    "review": "reviewed",
+    "comment": "commented",
+    "edit": "edited",
+    "ready": "edited",
+    "checkout": "checked_out",
+    "checks": "ci",
+    "view": "viewed",
+    "diff": "viewed",
+}
+_GH_ISSUE_ACTION_MAP: dict[str, str] = {
+    "create": "created",
+    "close": "closed",
+    "reopen": "reopened",
+    "comment": "commented",
+    "edit": "edited",
+    "view": "viewed",
+}
+# Subcommands whose body can legitimately link/close an issue.
+_LINKING_SUBCOMMANDS = frozenset({"create", "comment", "edit"})
+
+
+@dataclass(frozen=True)
+class ParsedRef:
+    """Canonical GitHub reference parsed from CLI input or command arguments."""
+
+    repo: str  # lowercase owner/repo
+    number: int
+    kind: str  # "pr" | "issue" | "unknown"
+
+    @property
+    def canonical(self) -> str:
+        return f"{self.repo}#{self.number}"
+
+
+@dataclass(frozen=True)
+class RefEvent:
+    """One extracted GitHub reference action from a single assistant tool call."""
+
+    repo: str | None  # lowercase owner/repo; None = unresolved
+    number: int | None  # None on pushed branch rows
+    branch: str | None  # set on pushed rows (and created/checked_out when known)
+    kind: str  # "pr" | "issue" | "unknown"
+    action: str  # key in ACTION_RANK
+    ok: int | None  # 1 confirmed, 0 failed, None unconfirmed
+    seq: int  # turn index in transcript.messages
+    ts: str | None
+    head_repo: str | None = None  # PR branch repository, distinct from its base repo
+
+
+def parse_ref(text: str) -> ParsedRef | None:
+    """Parse ``owner/repo#N`` or a GitHub PR/issue URL into a canonical ``ParsedRef``.
+
+    Accepts ``/pull/N`` and ``/issues/N`` URLs with ``/files``, ``#issuecomment-...``,
+    query strings, trailing slashes, and any case. Returns ``None`` if *text* does
+    not match a valid GitHub ref.
+    """
+    s = text.strip()
+    if not s:
+        return None
+    m = _GH_URL_RE.fullmatch(s)
+    if m:
+        repo = m.group(1).lower()
+        kind = "pr" if m.group(2).lower() == "pull" else "issue"
+        return ParsedRef(repo=repo, number=int(m.group(3)), kind=kind)
+    m = _GH_SLUG_REF_RE.fullmatch(s)
+    if m:
+        return ParsedRef(repo=m.group(1).lower(), number=int(m.group(2)), kind="unknown")
+    return None
+
+
+def _remote_url_to_slug(url: str) -> str | None:
+    m = _REMOTE_SLUG_RE.search(url.strip())
+    return m.group(1).lower() if m else None
+
+
+def _find_git_config(start_dir: Path) -> Path | None:
+    """Locate the git config file for *start_dir* (supports normal repos and worktrees)."""
+    cur = start_dir
+    for _ in range(32):
+        dot_git = cur / ".git"
+        if dot_git.is_dir():
+            cfg = dot_git / "config"
+            return cfg if cfg.is_file() else None
+        if dot_git.is_file():
+            try:
+                line = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return None
+            if line.startswith("gitdir:"):
+                gitdir = Path(line.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (cur / gitdir).resolve()
+                # Linked worktree: commondir points to main .git dir
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    try:
+                        rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                        common = (gitdir / rel).resolve()
+                        cfg = common / "config"
+                        if cfg.is_file():
+                            return cfg
+                    except OSError:
+                        pass
+                cfg = gitdir / "config"
+                return cfg if cfg.is_file() else None
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+    return None
+
+
+def resolve_repo_from_dir(
+    directory: str | None,
+    cache: dict[str, str | None] | None = None,
+    *,
+    preferred_remote: str | None = None,
+) -> str | None:
+    """Resolve lowercase ``owner/repo`` from a local git directory at index time.
+
+    Prefers the remote marked ``gh-resolved = base`` (matching ``gh`` for forks),
+    unless *preferred_remote* is explicitly requested (e.g. ``git push <remote>``).
+    Falls back to ``origin`` if unambiguous. Returns ``None`` if the directory is
+    missing, not a git repo, or ambiguous.
+    """
+    if preferred_remote and (slug := _remote_url_to_slug(preferred_remote)):
+        return slug
+    if not directory:
+        return None
+    cache_key = f"{directory}\0{preferred_remote or ''}"
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    result: str | None = None
+    try:
+        path = Path(directory).expanduser()
+        if path.is_dir():
+            cfg_path = _find_git_config(path)
+            if cfg_path is not None:
+                parser = configparser.ConfigParser(interpolation=None)
+                parser.read(cfg_path, encoding="utf-8")
+                remotes: dict[str, tuple[str | None, str | None]] = {}
+                for section in parser.sections():
+                    if section.startswith('remote "') and section.endswith('"'):
+                        rname = section[8:-1]
+                        url = parser.get(section, "url", fallback=None)
+                        gh_resolved = parser.get(section, "gh-resolved", fallback=None)
+                        slug = _remote_url_to_slug(url) if url else None
+                        remotes[rname] = (slug, gh_resolved)
+
+                if preferred_remote:
+                    result = (
+                        remotes[preferred_remote][0]
+                        if preferred_remote in remotes
+                        else _remote_url_to_slug(preferred_remote)
+                    )
+                else:
+                    # 1. Prefer remote marked gh-resolved = base
+                    base_slugs = [
+                        slug
+                        for slug, gh_res in remotes.values()
+                        if slug and gh_res and gh_res.strip().lower() == "base"
+                    ]
+                    if len(set(base_slugs)) == 1:
+                        result = base_slugs[0]
+                    elif "origin" in remotes and remotes["origin"][0]:
+                        result = remotes["origin"][0]
+                    else:
+                        unique_slugs = {slug for slug, _ in remotes.values() if slug}
+                        if len(unique_slugs) == 1:
+                            result = next(iter(unique_slugs))
+    except Exception:
+        result = None
+
+    if cache is not None:
+        cache[cache_key] = result
+    return result
+
+
+def _shell_command_text(msg: NormalizedMessage) -> str | None:
+    if msg.tool_input and isinstance(msg.tool_input, dict):
+        for key in ("command", "cmd", "CommandLine", "content", "code", "input"):
+            val = msg.tool_input.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    if msg.content and msg.content.strip():
+        return msg.content
+    return None
+
+
+def _extract_linked_refs(text: str, default_repo: str | None) -> list[tuple[str | None, int]]:
+    """Extract ``Closes/Fixes/Resolves #N`` references from a created body."""
+    out: list[tuple[str | None, int]] = []
+    seen: set[tuple[str | None, int]] = set()
+    for m in _LINKED_REF_RE.finditer(text):
+        if m.group(1) and m.group(2):
+            key: tuple[str | None, int] = (m.group(1).lower(), int(m.group(2)))
+        elif m.group(3):
+            key = (default_repo, int(m.group(3)))
+        elif m.group(4) and m.group(5):
+            key = (m.group(4).lower(), int(m.group(5)))
+        else:
+            continue
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str], list[str]]:
+    """Parse common ``gh pr/issue`` flags.
+
+    Returns ``(repo_flag, head_flag, body_texts, positionals)``.
+    """
+    repo_flag: str | None = None
+    head_flag: str | None = None
+    bodies: list[str] = []
+    positionals: list[str] = []
+    # Flags that take a value we should skip as positional.
+    other_value_flags = frozenset(
+        {
+            "-B",
+            "--base",
+            "-a",
+            "--assignee",
+            "-l",
+            "--label",
+            "-r",
+            "--reviewer",
+            "-p",
+            "--project",
+            "-m",
+            "--milestone",
+            "--json",
+            "-q",
+            "--jq",
+            "-t",
+            "--template",
+            "--add-label",
+            "--remove-label",
+            "--add-assignee",
+            "--remove-assignee",
+            "--add-reviewer",
+            "--remove-reviewer",
+            "--state",
+            "--limit",
+            "-L",
+            "--search",
+            "-S",
+            "--author",
+            "-A",
+            "--app",
+            "--match-head-commit",
+        }
+    )
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            positionals.extend(args[i + 1 :])
+            break
+        if tok in ("-R", "--repo") and i + 1 < n:
+            repo_flag = args[i + 1].strip().lower()
+            i += 2
+            continue
+        if tok.startswith("--repo="):
+            repo_flag = tok.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        if tok in ("-H", "--head") and i + 1 < n:
+            head_flag = args[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("--head="):
+            head_flag = tok.split("=", 1)[1].strip()
+            i += 1
+            continue
+        if tok in ("-b", "--body") and i + 1 < n:
+            bodies.append(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--body="):
+            bodies.append(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok in _BODY_VALUE_FLAGS and i + 1 < n:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _BODY_VALUE_FLAGS):
+            i += 1
+            continue
+        if tok in other_value_flags and i + 1 < n:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    return repo_flag, head_flag, bodies, positionals
+
+
+def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
+    """Parse ``git [-C dir] push [opts] [remote] [refspec]`` -> ``(remote, branch)``."""
+    if not tokens or tokens[0].rsplit("/", 1)[-1] != "git":
+        return None
+    # Skip git global options to find subcommand
+    i = 1
+    git_val_opts = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+    while i < len(tokens):
+        t = tokens[i]
+        if t.startswith("-"):
+            i += 2 if t in git_val_opts else 1
+            continue
+        break
+    if i >= len(tokens) or tokens[i] != "push":
+        return None
+
+    push_args = tokens[i + 1 :]
+    if any(t in ("-n", "--dry-run", "--delete", "-d") for t in push_args):
+        return None
+
+    push_val_opts = {"--repo", "-o", "--push-option", "--receive-pack", "--exec"}
+    positionals: list[str] = []
+    j = 0
+    while j < len(push_args):
+        t = push_args[j]
+        if t == "--":
+            positionals.extend(push_args[j + 1 :])
+            break
+        if t.startswith("-"):
+            j += 2 if t in push_val_opts else 1
+            continue
+        positionals.append(t)
+        j += 1
+
+    remote = positionals[0] if len(positionals) >= 1 else None
+    branch: str | None = None
+    if len(positionals) >= 2:
+        refspec = positionals[1].lstrip("+")
+        if ":" in refspec:
+            _, dst = refspec.split(":", 1)
+            branch = dst.removeprefix("refs/heads/") or None
+        else:
+            branch = refspec.removeprefix("refs/heads/") or None
+    if branch in (None, "HEAD"):
+        return None
+    return remote, branch
+
+
+def _extract_non_body_refs(tokens: list[str]) -> list[ParsedRef]:
+    """Find explicit ``owner/repo#N`` or GitHub URLs in CLI tokens outside body flags."""
+    refs: list[ParsedRef] = []
+    seen: set[tuple[str, int]] = set()
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in _BODY_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _BODY_VALUE_FLAGS):
+            i += 1
+            continue
+        for m in _GH_URL_RE.finditer(tok):
+            repo = m.group(1).lower()
+            kind = "pr" if m.group(2).lower() == "pull" else "issue"
+            num = int(m.group(3))
+            if (repo, num) not in seen:
+                seen.add((repo, num))
+                refs.append(ParsedRef(repo=repo, number=num, kind=kind))
+        for m in _GH_SLUG_REF_RE.finditer(tok):
+            repo = m.group(1).lower()
+            num = int(m.group(2))
+            if (repo, num) not in seen:
+                seen.add((repo, num))
+                refs.append(ParsedRef(repo=repo, number=num, kind="unknown"))
+        i += 1
+    return refs
+
+
+def _extract_from_shell(
+    cmd: str,
+    *,
+    cwd: str | None,
+    paired_result: NormalizedMessage | None,
+    seq: int,
+    ts: str | None,
+    repo_cache: dict[str, str | None],
+    last_pushed_branch: dict[str, str],
+    shell_depth: int = 0,
+) -> list[RefEvent]:
+    """Extract RefEvents from one shell tool call."""
+    # Preserve raw heredoc text only for linked-issue extraction on create/comment/edit.
+    stripped = _strip_heredoc_bodies(cmd)
+    # Keep parenthesized shell groups intact so their cwd/branch changes cannot
+    # escape into later commands. Nested groups are handled by recursion.
+    spans = _subshell_spans(stripped)
+    groups = [
+        (a, b)
+        for a, b in spans
+        if not any(x < a < b < y for x, y in spans) and (a == 0 or stripped[a - 1] not in "$<>")
+    ]
+    subshells = {}
+    for a, b in sorted(groups, reverse=True):
+        marker = f"__REFS_SUBSHELL_{a}__"
+        subshells[marker] = stripped[a + 1 : b]
+        stripped = stripped[:a] + marker + stripped[b + 1 :]
+    segments = [s for s in _split_shell_segments(stripped) if s.strip()]
+    if not segments:
+        return []
+
+    # Combined output has no per-command provenance. Do not recover creation
+    # URLs (or checkout branches) from a result shared by multiple commands.
+    if len(segments) > 1 or subshells or _command_substitutions(stripped):
+        paired_result = None
+
+    # A multi-command shell call has only one final exit status, so individual
+    # commands cannot inherit a blanket ok=1 or ok=0.
+    if paired_result is None or len(segments) > 1:
+        call_ok: int | None = None
+    else:
+        call_ok = 0 if paired_result.is_error else 1
+
+    result_text = (
+        (paired_result.tool_result or paired_result.content or "")
+        if paired_result is not None
+        else ""
+    )
+
+    events: list[RefEvent] = []
+    # Track effective cwd across segments (handles `cd /path && gh pr view 12`).
+    cur_cwd = cwd
+
+    for seg in segments:
+        tokens = _shell_tokens(seg)
+        command_words = _command_words(seg, keep_interpreter=True)
+        if not tokens:
+            continue
+        if command_words and command_words[0] in subshells:
+            if shell_depth < 8:
+                events.extend(
+                    _extract_from_shell(
+                        subshells[command_words[0]],
+                        cwd=cur_cwd,
+                        paired_result=None,
+                        seq=seq,
+                        ts=ts,
+                        repo_cache=repo_cache,
+                        last_pushed_branch=last_pushed_branch.copy(),
+                        shell_depth=shell_depth + 1,
+                    )
+                )
+            continue
+
+        # Substitutions execute in a child shell. Neither the outer command's
+        # status/output nor a child's cwd/branch state belongs to the other.
+        if shell_depth < 8:
+            for sub in _command_substitutions(seg):
+                events.extend(
+                    _extract_from_shell(
+                        sub,
+                        cwd=cur_cwd,
+                        paired_result=None,
+                        seq=seq,
+                        ts=ts,
+                        repo_cache=repo_cache,
+                        last_pushed_branch=last_pushed_branch.copy(),
+                        shell_depth=shell_depth + 1,
+                    )
+                )
+
+        # Only an executed cd changes the shell directory for later segments.
+        # In particular, git -C is local to that invocation.
+        if command_words and command_words[0] == "cd":
+            cur_cwd = command_repo_dir(seg, cur_cwd)
+
+        # Descend only into a shell's explicit -c script, never arbitrary arguments.
+        if command_words and command_words[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh", "dash"}:
+            if shell_depth >= 8:
+                continue
+            for i, word in enumerate(command_words[1:], 1):
+                if not word.startswith("-"):
+                    break
+                if not word.startswith("--") and "n" in word:
+                    break  # syntax-only shell invocation
+                if not word.startswith("--") and "c" in word and i + 1 < len(command_words):
+                    events.extend(
+                        _extract_from_shell(
+                            command_words[i + 1],
+                            cwd=cur_cwd,
+                            paired_result=paired_result if len(segments) == 1 else None,
+                            seq=seq,
+                            ts=ts,
+                            repo_cache=repo_cache,
+                            last_pushed_branch=last_pushed_branch,
+                            shell_depth=shell_depth + 1,
+                        )
+                    )
+                    break
+            continue
+
+        seg_emitted_refs: set[tuple[str | None, int | None]] = set()
+
+        # A branch-changing command invalidates earlier implicit-head evidence.
+        if command_words and command_words[0].rsplit("/", 1)[-1] == "git":
+            if any(word in {"switch", "checkout"} for word in command_words[1:]):
+                last_pushed_branch.clear()
+
+        # 1. Check `git push`
+        push_info = _parse_git_push(command_words)
+        if push_info is not None:
+            remote, branch = push_info
+            repo = resolve_repo_from_dir(
+                command_repo_dir(seg, cur_cwd), repo_cache, preferred_remote=remote
+            )
+            events.append(
+                RefEvent(
+                    repo=repo,
+                    number=None,
+                    branch=branch,
+                    kind="pr",
+                    action="pushed",
+                    ok=call_ok,
+                    seq=seq,
+                    ts=ts,
+                )
+            )
+            # A push destination does not prove which branch is checked out.
+            continue
+
+        # 2. Check `gh api`
+        api_args = (
+            _gh_api_args(seg)
+            if command_words and command_words[0].rsplit("/", 1)[-1] == "gh"
+            else None
+        )
+        if api_args is not None:
+            endpoint = _gh_api_endpoint(api_args)
+            if endpoint:
+                m = _GH_API_PATH_RE.match(endpoint)
+                if m:
+                    repo = m.group(1).lower()
+                    kind = "pr" if m.group(2).lower() == "pulls" else "issue"
+                    number = int(m.group(3))
+                    suffix = (m.group(4) or "").lower()
+                    if _gh_api_writes(api_args):
+                        if suffix.startswith("merge"):
+                            action = "merged"
+                        elif suffix.startswith("reviews"):
+                            action = "reviewed"
+                        elif suffix.startswith("comments"):
+                            action = "commented"
+                        else:
+                            action = "edited"
+                    else:
+                        action = "viewed"
+                    events.append(
+                        RefEvent(
+                            repo=repo,
+                            number=number,
+                            branch=None,
+                            kind=kind,
+                            action=action,
+                            ok=call_ok,
+                            seq=seq,
+                            ts=ts,
+                        )
+                    )
+                    seg_emitted_refs.add((repo, number))
+            continue
+
+        # 3. Check `gh pr <subcmd>` / `gh issue <subcmd>`
+        if len(command_words) >= 3 and command_words[0].rsplit("/", 1)[-1] == "gh":
+            group = command_words[1]
+            subcmd = command_words[2]
+            action_map = (
+                _GH_PR_ACTION_MAP
+                if group == "pr"
+                else _GH_ISSUE_ACTION_MAP
+                if group == "issue"
+                else None
+            )
+            if action_map is not None and subcmd in action_map:
+                action = action_map[subcmd]
+                kind = "pr" if group == "pr" else "issue"
+                rest = command_words[3:]
+                repo_flag, head_flag, bodies, positionals = _parse_gh_flags(rest)
+                default_repo = repo_flag or resolve_repo_from_dir(cur_cwd, repo_cache)
+
+                if action == "created":
+                    # Recover created ref from paired result URL. Without a paired
+                    # result URL (e.g. agy has no tool_call_id), omit the creation row.
+                    created_ref: ParsedRef | None = None
+                    if paired_result is not None and not paired_result.is_error:
+                        for m in _GH_URL_RE.finditer(result_text):
+                            url_kind = "pr" if m.group(2).lower() == "pull" else "issue"
+                            if url_kind == kind:
+                                created_ref = ParsedRef(
+                                    repo=m.group(1).lower(),
+                                    number=int(m.group(3)),
+                                    kind=url_kind,
+                                )
+                                break
+                    if created_ref is not None:
+                        head_repo = (
+                            resolve_repo_from_dir(cur_cwd, repo_cache, preferred_remote="origin")
+                            if kind == "pr"
+                            else None
+                        )
+                        # Without --head, historical checkout state is unknown.
+                        # Never infer it from a prior push's destination branch.
+                        branch = head_flag if kind == "pr" else None
+                        if branch and kind == "pr":
+                            if ":" in branch:
+                                owner, branch = branch.split(":", 1)
+                                head_repo = f"{owner}/{created_ref.repo.split('/', 1)[1]}".lower()
+                            else:
+                                head_repo = resolve_repo_from_dir(
+                                    cur_cwd, repo_cache, preferred_remote="origin"
+                                )
+                        events.append(
+                            RefEvent(
+                                repo=created_ref.repo,
+                                number=created_ref.number,
+                                branch=branch,
+                                head_repo=head_repo,
+                                kind=kind,
+                                action="created",
+                                ok=call_ok,
+                                seq=seq,
+                                ts=ts,
+                            )
+                        )
+                        seg_emitted_refs.add((created_ref.repo, created_ref.number))
+                    # Extract `linked` refs from --body (even if create failed or unconfirmed)
+                    for body in bodies:
+                        for lrepo, lnum in _extract_linked_refs(body, default_repo):
+                            events.append(
+                                RefEvent(
+                                    repo=lrepo,
+                                    number=lnum,
+                                    branch=None,
+                                    kind="issue",
+                                    action="linked",
+                                    ok=call_ok,
+                                    seq=seq,
+                                    ts=ts,
+                                )
+                            )
+                    continue
+
+                # Non-create gh pr/issue subcommand: target is first positional (number or URL)
+                target_repo = default_repo
+                target_num: int | None = None
+                if positionals:
+                    first = positionals[0]
+                    parsed = parse_ref(first)
+                    if parsed is not None:
+                        target_repo = parsed.repo
+                        target_num = parsed.number
+                    elif first.lstrip("#").isdigit():
+                        target_num = int(first.lstrip("#"))
+
+                if target_num is not None:
+                    branch = None
+                    if action == "checked_out" and result_text:
+                        bm = _CHECKOUT_BRANCH_RE.search(result_text)
+                        if bm:
+                            branch = bm.group(1)
+                    events.append(
+                        RefEvent(
+                            repo=target_repo,
+                            number=target_num,
+                            branch=branch,
+                            kind=kind,
+                            action=action,
+                            ok=call_ok,
+                            seq=seq,
+                            ts=ts,
+                        )
+                    )
+                    seg_emitted_refs.add((target_repo, target_num))
+
+                if subcmd in _LINKING_SUBCOMMANDS:
+                    for body in bodies:
+                        for lrepo, lnum in _extract_linked_refs(body, target_repo):
+                            if (lrepo, lnum) != (target_repo, target_num):
+                                events.append(
+                                    RefEvent(
+                                        repo=lrepo,
+                                        number=lnum,
+                                        branch=None,
+                                        kind="issue",
+                                        action="linked",
+                                        ok=call_ok,
+                                        seq=seq,
+                                        ts=ts,
+                                    )
+                                )
+                continue
+
+        # 4. Fallback: explicit ref in command line outside body flags -> `referenced`
+        for ref in _extract_non_body_refs(tokens):
+            if (ref.repo, ref.number) not in seg_emitted_refs:
+                events.append(
+                    RefEvent(
+                        repo=ref.repo,
+                        number=ref.number,
+                        branch=None,
+                        kind=ref.kind,
+                        action="referenced",
+                        ok=call_ok,
+                        seq=seq,
+                        ts=ts,
+                    )
+                )
+                seg_emitted_refs.add((ref.repo, ref.number))
+
+    return events
+
+
+def _extract_from_mcp_or_fetch(
+    msg: NormalizedMessage,
+    *,
+    paired_result: NormalizedMessage | None,
+    seq: int,
+) -> list[RefEvent]:
+    """Extract RefEvents from web fetch or GitHub MCP tool calls."""
+    tool = (msg.tool_name or "").lower()
+    inp = msg.tool_input or {}
+    call_ok = None if paired_result is None else (0 if paired_result.is_error else 1)
+
+    if tool in _FETCH_TOOLS:
+        url = inp.get("url") or inp.get("Url") or ""
+        if isinstance(url, str):
+            parsed = parse_ref(url)
+            if parsed is not None:
+                return [
+                    RefEvent(
+                        repo=parsed.repo,
+                        number=parsed.number,
+                        branch=None,
+                        kind=parsed.kind,
+                        action="viewed",
+                        ok=call_ok,
+                        seq=seq,
+                        ts=msg.timestamp,
+                    )
+                ]
+        return []
+
+    if "github" in tool:
+        owner = inp.get("owner")
+        repo_name = inp.get("repo")
+        repo = (
+            f"{owner}/{repo_name}".lower()
+            if isinstance(owner, str) and isinstance(repo_name, str) and owner and repo_name
+            else None
+        )
+        num = inp.get("pull_number") or inp.get("issue_number") or inp.get("number")
+        if isinstance(num, int) or (isinstance(num, str) and num.isdigit()):
+            number = int(num)
+            kind = "pr" if "pull" in tool or "pull_number" in inp else "issue"
+            # Match operation verbs, not object nouns: get_*_reviews and
+            # get_*_comments inspect existing activity, they do not submit it.
+            operation = re.split(r"[._]", tool)
+            if "merge" in operation:
+                action = "merged"
+            elif any(verb in operation for verb in ("create", "submit", "add")):
+                action = (
+                    "reviewed"
+                    if "review" in operation
+                    else "commented"
+                    if "comment" in operation
+                    else "created"
+                )
+            elif any(verb in operation for verb in ("update", "edit")):
+                action = "edited"
+            else:
+                action = "viewed"
+            return [
+                RefEvent(
+                    repo=repo,
+                    number=number,
+                    branch=None,
+                    kind=kind,
+                    action=action,
+                    ok=call_ok,
+                    seq=seq,
+                    ts=msg.timestamp,
+                )
+            ]
+    return []
+
+
+def extract_refs(
+    messages: Iterable[NormalizedMessage],
+    *,
+    default_cwd: str | None = None,
+    repo_cache: dict[str, str | None] | None = None,
+) -> list[RefEvent]:
+    """Extract GitHub ref events from a sequence of ``NormalizedMessage`` turns."""
+    msg_list = list(messages)
+    cache = repo_cache if repo_cache is not None else {}
+
+    # Index tool_result messages strictly by tool_call_id.
+    results_by_id: dict[str, NormalizedMessage] = {}
+    for m in msg_list:
+        if m.role == "tool_result" and m.tool_call_id:
+            results_by_id[m.tool_call_id] = m
+
+    events: list[RefEvent] = []
+    last_pushed_branch: dict[str, str] = {}
+
+    for seq, msg in enumerate(msg_list):
+        if msg.role != "assistant" or not msg.tool_name:
+            continue
+        paired = results_by_id.get(msg.tool_call_id) if msg.tool_call_id else None
+        tool_lower = msg.tool_name.lower()
+        if paired is not None and tool_lower in {"exec", "exec_command"}:
+            _, exit_code = _codex_output_metadata(
+                paired.tool_result or paired.content or "",
+                allow_legacy_exec_command=tool_lower == "exec_command",
+            )
+            if re.search(
+                r"Process running with session ID \d+", paired.tool_result or paired.content or ""
+            ):
+                paired = None  # async acknowledgment is not a completed command
+            elif exit_code is not None:
+                paired = replace(paired, is_error=paired.is_error or exit_code != 0)
+
+        if tool_lower == "exec":
+            raw = (msg.tool_input or {}).get("raw", "")
+            if not isinstance(raw, str):
+                continue
+            invocations = list(re.finditer(r"tools\.exec_command\s*\(\s*", raw))
+            for i, invocation in enumerate(invocations):
+                end = invocations[i + 1].start() if i + 1 < len(invocations) else len(raw)
+                source = raw[invocation.end() : end]
+                # Match JSON string-valued properties, including JS's unquoted
+                # property names, without treating the JavaScript itself as shell.
+                properties = {}
+                for key in ("cmd", "workdir"):
+                    match = re.search(rf'(?:"{key}"|\b{key})\s*:\s*("(?:[^"\\]|\\.)*")', source)
+                    if match:
+                        try:
+                            properties[key] = json.loads(match.group(1))
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                if "cmd" in properties:
+                    events.extend(
+                        _extract_from_shell(
+                            properties["cmd"],
+                            cwd=properties.get("workdir") or msg.cwd or default_cwd,
+                            paired_result=paired if len(invocations) == 1 else None,
+                            seq=seq,
+                            ts=msg.timestamp,
+                            repo_cache=cache,
+                            last_pushed_branch=last_pushed_branch,
+                        )
+                    )
+        elif tool_lower in _SHELL_TOOLS:
+            cmd = _shell_command_text(msg)
+            if cmd:
+                events.extend(
+                    _extract_from_shell(
+                        cmd,
+                        cwd=msg.cwd or default_cwd,
+                        paired_result=paired,
+                        seq=seq,
+                        ts=msg.timestamp,
+                        repo_cache=cache,
+                        last_pushed_branch=last_pushed_branch,
+                    )
+                )
+        else:
+            events.extend(_extract_from_mcp_or_fetch(msg, paired_result=paired, seq=seq))
+
+    return events
+
+
+def extract_transcript_refs(
+    transcript: SessionTranscript,
+    *,
+    repo_cache: dict[str, str | None] | None = None,
+) -> list[RefEvent]:
+    """Convenience wrapper extracting refs from a ``SessionTranscript``."""
+    return extract_refs(
+        transcript.messages,
+        default_cwd=transcript.project,
+        repo_cache=repo_cache,
+    )
