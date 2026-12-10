@@ -49,6 +49,7 @@ from pathlib import Path
 import click
 import yaml
 
+from gptmail.agent_answers import attach_answer_command
 from gptmail.agent_sessions import attach_session_commands
 from gptmail.pull_validation import safe_pull_filename
 from gptmail.communication_utils.state.locks import FileLock
@@ -666,7 +667,9 @@ def _pending_messages(
                 delivered_ok = m.get("delivered") is not False
                 if delivered_ok or not _is_push_reachable(recipient, agents):
                     replied_to.add((recipient.strip().lower(), str(m["in_reply_to"])))
-            my_outbox_ids.add(f.name)
+            my_outbox_ids.add(normalize_message_id(f.name))
+            if m and m.get("message_id"):
+                my_outbox_ids.add(normalize_message_id(m["message_id"]))
 
     pending: list[dict] = []
     if not inbox.exists():
@@ -688,7 +691,7 @@ def _pending_messages(
             continue
         in_reply_to = m.get("in_reply_to")
         thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
-        if any(str(thread_id) in my_outbox_ids for thread_id in thread_ids):
+        if any(normalize_message_id(thread_id) in my_outbox_ids for thread_id in thread_ids):
             continue
         if window > 0:
             age = _age_days(m, now)
@@ -1089,6 +1092,17 @@ def _thread_key(value: object) -> str:
     """
     key = str(value).strip().strip("<>")
     return key[:-3] if key.endswith(".md") else key
+
+
+def normalize_message_id(value: object) -> str:
+    """Correlate generated filename IDs with bare timestamp-microsecond receipts.
+
+    Reuse watch's wrapper/suffix normalization, but keep its full local handles
+    unchanged: watch output must still name a readable inbox file.
+    """
+    key = _thread_key(value) if value else ""
+    generated = re.fullmatch(r"(\d{8}-\d{6}-\d{6})(?:-.+)?", key)
+    return generated.group(1) if generated else key
 
 
 def _parent_keys(meta: dict) -> list[str]:
@@ -2493,6 +2507,7 @@ def watch(
         click.echo("\nWatch stopped.", err=True)
 
 
+attach_answer_command(agent)
 attach_session_commands(
     agent,
     get_messages_dir=lambda: _messages_dir(),
