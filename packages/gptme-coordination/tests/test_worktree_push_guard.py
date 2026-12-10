@@ -1452,6 +1452,62 @@ def test_denied_push_preserves_renewal_crossing_clock_boundary(
     assert after == before
 
 
+def test_allowed_push_classifies_renewal_crossing_clock_boundary_as_renew(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The denied variant above cannot see the classification: a denied push
+    rolls back and never writes its claim events. Allow the push and assert the
+    same-epoch renewal is ledgered as ``push_renew`` even when the guard's clock
+    already sees the prior grant as expired (gptme/gptme-contrib#2898)."""
+    from datetime import datetime, timedelta, timezone
+
+    from gptme_coordination import worktree_guard
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    db_path = tmp_path / "coord.db"
+    key = "pr-branch:org/repo#a"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("agent-b", key, ttl_minutes=60)
+        before = work.get(key)
+        assert before is not None
+
+    class LaterClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(timezone.utc) + timedelta(hours=2)
+
+    monkeypatch.setattr(worktree_guard, "datetime", LaterClock)
+    rc = run_push_guard(
+        ["refs/heads/a 1111111 refs/heads/a 2222222"],
+        deny=False,
+        worktree_root=tmp_path / "wt",
+        brain_root=tmp_path / "brain",
+        remote_url="git@github.com:org/repo.git",
+        upstream_url="",
+        session_id="sess-1",
+        agent_id="agent-b",
+        db_path=db_path,
+    )
+    assert rc == 0
+
+    with CoordinationDB(db_path) as db:
+        after = WorkClaimManager(db).get(key)
+    assert after is not None
+    assert after.claimer == "agent-b"
+    assert after.epoch == before.epoch
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "brain/state/coordination/worktree-guard.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    claim_rows = [r for r in rows if r.get("key") == key]
+    assert [r["type"] for r in claim_rows] == ["push_renew"]
+
+
 def test_push_claim_error_rolls_back_whole_batch(tmp_path: Path, monkeypatch) -> None:
     from gptme_coordination.db import CoordinationDB
     from gptme_coordination.work import WorkClaimManager
