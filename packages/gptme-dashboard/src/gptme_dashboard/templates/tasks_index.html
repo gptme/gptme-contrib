@@ -228,7 +228,7 @@ ul.task-list li:last-child { border-bottom: none; }
   }));
   // Priority sort rank follows the server-rendered chip order: high, medium, low,
   // any other value, then none.
-  const PRIO = {};
+  const PRIO = Object.create(null);
   chipGroups.priority.forEach((c, i) => { PRIO[c.dataset.value] = i; });
   const prioRank = v => PRIO[v] ?? chipGroups.priority.length;
   const SORTS = sortSel ? Array.from(sortSel.options).map(o => o.value) : ['state'];
@@ -281,9 +281,12 @@ ul.task-list li:last-child { border-bottom: none; }
     if (tagSel) tagSel.value = p.get('tag') || '';
     if (assigneeSel) assigneeSel.value = p.get('assignee') || '';
     for (const name of Object.keys(chipGroups)) {
-      const want = new Set((p.get(name) || '').split(',').filter(Boolean).map(v => name === 'priority' && v === 'none' ? '' : v));
+      // Keep old comma-separated links readable. Repeated name[] parameters
+      // represent literal values when a chip itself contains a comma.
+      const values = p.has(name + '[]') ? p.getAll(name + '[]') : (p.get(name) || '').split(',');
+      const want = new Set(values.filter(Boolean).map(v => name === 'priority' && v === 'none' ? '' : v));
       want.forEach(v => ensureChip(name, v));
-      chipGroups[name].forEach(c => c.setAttribute('aria-pressed', String(want.has(c.dataset.value) && p.has(name))));
+      chipGroups[name].forEach(c => c.setAttribute('aria-pressed', String(want.has(c.dataset.value))));
     }
   }
 
@@ -291,8 +294,12 @@ ul.task-list li:last-child { border-bottom: none; }
     const p = new URLSearchParams();
     if (q.value.trim()) p.set('q', q.value.trim());
     for (const name of Object.keys(chipGroups)) {
-      const s = pressed(name);
-      if (s.size) p.set(name, Array.from(s).map(v => v || 'none').join(','));
+      const values = Array.from(pressed(name)).map(v => v || 'none');
+      if (values.some(v => v.includes(','))) {
+        values.forEach(v => p.append(name + '[]', v));
+      } else if (values.length) {
+        p.set(name, values.join(','));
+      }
     }
     if (tagSel && tagSel.value) p.set('tag', tagSel.value);
     if (assigneeSel && assigneeSel.value) p.set('assignee', assigneeSel.value);

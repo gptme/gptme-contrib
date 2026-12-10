@@ -126,6 +126,94 @@ console.log(JSON.stringify(Object.fromEntries(
     assert json.loads(result.stdout) == expected
 
 
+@pytest.mark.parametrize("name", ["state", "priority"])
+@pytest.mark.parametrize(
+    "values", [["urgent,critical"], ["urgent,critical", "high"], ["a%,&[]+雪", "none"]]
+)
+def test_filter_url_round_trips_delimiters(tmp_path: Path, name, values):
+    """The actual URL writer/reader must preserve each selected chip as one value."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the client-side URL functions")
+    workspace = _workspace(tmp_path)
+    tasks = workspace / "tasks"
+    tasks.mkdir()
+    (tasks / "sample.md").write_text("---\nstate: active\n---\n# Sample\n")
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "tasks" / "index.html").read_text()
+    functions = []
+    for function in ("pressed", "readUrl", "writeUrl"):
+        match = re.search(rf"  function {function}\([^)]*\) \{{.*?\n  \}}", html, re.DOTALL)
+        assert match is not None
+        functions.append(match.group())
+    script = """
+const name = NAME, values = VALUES;
+const location = {search: '', pathname: '/tasks/', hash: '#tasks'};
+const history = {replaceState(_state, _title, url) {
+  location.search = new URL(url, 'https://example.test/tasks/').search;
+}};
+const q = {value: ''};
+const sortSel = null, tagSel = null, assigneeSel = null;
+const SORTS = ['state'];
+const chipGroups = {state: [], priority: []};
+function ensureOption() {}
+function ensureChip(name, value) {
+  if (chipGroups[name].some(c => c.dataset.value === value)) return;
+  chipGroups[name].push({
+    dataset: {value},
+    setAttribute(key, value) { this[key] = value; },
+    getAttribute(key) { return this[key]; },
+  });
+}
+FUNCTIONS
+values.forEach(value => ensureChip(name, value));
+chipGroups[name].forEach(c => c.setAttribute('aria-pressed', 'true'));
+writeUrl();
+const saved = location.search;
+chipGroups.state = []; chipGroups.priority = [];
+readUrl();
+console.log(JSON.stringify({saved, selected: Array.from(pressed(name))}));
+"""
+    script = (
+        script.replace("NAME", json.dumps(name))
+        .replace("VALUES", json.dumps(values))
+        .replace("FUNCTIONS", "\n".join(functions))
+    )
+    result = subprocess.run(
+        [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
+    )
+    expected = ["" if name == "priority" and v == "none" else v for v in values]
+    assert json.loads(result.stdout)["selected"] == expected
+
+
+def test_priority_sort_prototype_key(tmp_path: Path):
+    """Arbitrary priority names sort by chip order, including Object prototype keys."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the client-side priority ranker")
+    workspace = _workspace(tmp_path)
+    tasks = workspace / "tasks"
+    tasks.mkdir()
+    (tasks / "sample.md").write_text("---\nstate: active\n---\n# Sample\n")
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "tasks" / "index.html").read_text()
+    ranker = re.search(r"  const PRIO = .*?;\n.*?const prioRank = .*?;", html, re.DOTALL)
+    assert ranker is not None
+    script = """
+const priorities = ['high', '__proto__', 'constructor', 'toString', ''];
+const chipGroups = {priority: priorities.map(value => ({dataset: {value}}))};
+RANKER
+const rows = ['__proto__', 'high', '', 'constructor', 'toString'];
+console.log(JSON.stringify(rows.sort((a, b) => prioRank(a) - prioRank(b))));
+""".replace("RANKER", ranker.group())
+    result = subprocess.run(
+        [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
+    )
+    assert json.loads(result.stdout) == ["high", "__proto__", "constructor", "toString", ""]
+
+
 def test_priority_options_order():
     assert _priority_options(["", "urgent", "low", "high", "critical", "high"]) == [
         "high",
