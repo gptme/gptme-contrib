@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -45,6 +46,30 @@ from gptme_sessions.transcript import NormalizedMessage, _normalize_codex, read_
 )
 def test_parse_ref(raw: str, expected: ParsedRef | None) -> None:
     assert parse_ref(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("harness", "session_name", "expected_command"),
+    [
+        ("claude-code", None, ["claude", "--resume"]),
+        ("codex", None, ["codex", "resume"]),
+        ("gptme", None, ["gptme", "--name"]),
+        ("gptme", "session name's punctuation", ["gptme", "--name"]),
+    ],
+)
+@pytest.mark.parametrize("project", [None, "/home/u/My Project's workspace"])
+def test_resume_hint_quotes_arguments(
+    harness: str, session_name: str | None, expected_command: list[str], project: str | None
+) -> None:
+    from gptme_sessions.session_index import resume_hint
+
+    session_id = "session id's punctuation"
+    hint = resume_hint(harness, session_id, project, session_name)
+    assert hint is not None
+    expected = expected_command + [session_name or session_id]
+    if harness == "claude-code" and project:
+        expected = ["cd", project, "&&"] + expected
+    assert shlex.split(hint) == expected
 
 
 def _init_git_repo(path: Path, remotes: dict[str, tuple[str, str | None]]) -> None:

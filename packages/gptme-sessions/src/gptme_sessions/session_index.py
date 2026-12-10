@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -1153,13 +1154,13 @@ def resume_hint(
     """Human-operated resume command hint for a session, or None if unsupported."""
     h = (harness or "").lower()
     if h == "claude-code":
-        prefix = f"cd {project} && " if project else ""
-        return f"{prefix}claude --resume {session_id}"
+        prefix = f"cd {shlex.quote(project)} && " if project else ""
+        return f"{prefix}claude --resume {shlex.quote(session_id)}"
     if h == "codex":
-        return f"codex resume {session_id}"
+        return f"codex resume {shlex.quote(session_id)}"
     if h == "gptme":
         name = session_name or session_id
-        return f"gptme --name {name}"
+        return f"gptme --name {shlex.quote(name)}"
     return None
 
 
