@@ -136,6 +136,7 @@ header h1 {
   <h1>{{ task.title }}</h1>
   <div class="meta">
     <span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday', 'draft') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span>
+    {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
     {% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% elif task.priority == 'medium' %}tag-medium{% endif %}">{{ task.priority }}</span>{% endif %}
     {% if task.task_type %}<span class="tag">{{ task.task_type }}</span>{% endif %}
     {% for t in task.tags %}<span class="tag tag-category">{{ t }}</span>{% endfor %}

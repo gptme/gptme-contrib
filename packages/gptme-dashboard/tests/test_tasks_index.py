@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from gptme_dashboard.generate import _priority_options, generate
+from gptme_dashboard.generate import _priority_options, generate, task_page_path
 
 
 def _workspace(tmp_path: Path) -> Path:
@@ -302,3 +302,159 @@ console.log(JSON.stringify(out));
         [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
     )
     assert json.loads(result.stdout) == [{"matches": True, "restored": True}] * 8
+
+
+def test_single_store_hides_store_facet_and_keeps_flat_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Single-store mode stays unchanged: no store facet shown, tasks/<id>.html paths."""
+    monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    workspace = _workspace(tmp_path)
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n")
+    output = tmp_path / "site"
+
+    data = generate(workspace, output)
+    assert len(data["tasks"]) == 1
+    assert data["tasks"][0]["store"] == ""
+    assert data["tasks"][0]["page_url"] == "tasks/deploy.html"
+    assert (output / "tasks" / "deploy.html").is_file()
+
+    index_html = (output / "tasks" / "index.html").read_text()
+    assert 'id="tf-store" role="group" aria-label="Store" hidden' in index_html
+    assert 'data-store=""' in index_html
+
+
+def test_multi_store_tasks_index_facet_and_detail_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """GPTODO_TASKS_PATH merges stores into tasks/index.html with a store facet
+    and writes detail pages under tasks/<store>/<id>.html (even on colliding IDs)."""
+    workspace = _workspace(tmp_path)
+    work_dir = tmp_path / "work-tasks"
+    personal_dir = tmp_path / "personal-tasks"
+    work_dir.mkdir()
+    personal_dir.mkdir()
+
+    # Colliding ID "deploy" in both stores, plus cross-store and same-store depends.
+    (work_dir / "deploy.md").write_text("---\nstate: active\npriority: high\n---\n# Work Deploy\n")
+    (personal_dir / "deploy.md").write_text(
+        "---\nstate: todo\ndepends: [work:deploy]\n---\n# Personal Deploy\n"
+    )
+    (personal_dir / "followup.md").write_text(
+        "---\nstate: backlog\ndepends: [deploy]\n---\n# Personal Followup\n"
+    )
+
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={work_dir}:personal={personal_dir}")
+    output = tmp_path / "site"
+
+    data = generate(workspace, output)
+    by_key = {(t["store"], t["id"]): t for t in data["tasks"]}
+    assert set(by_key) == {("work", "deploy"), ("personal", "deploy"), ("personal", "followup")}
+    assert by_key[("work", "deploy")]["page_url"] == "tasks/work/deploy.html"
+    assert by_key[("personal", "deploy")]["page_url"] == "tasks/personal/deploy.html"
+    assert by_key[("personal", "followup")]["page_url"] == "tasks/personal/followup.html"
+
+    # Detail pages exist at tasks/<store>/<id>.html with depth-2 root_prefix="../../".
+    work_html = (output / "tasks" / "work" / "deploy.html").read_text()
+    personal_html = (output / "tasks" / "personal" / "deploy.html").read_text()
+    followup_html = (output / "tasks" / "personal" / "followup.html").read_text()
+    assert 'href="../../index.html"' in work_html
+    assert '<span class="tag tag-source">work</span>' in work_html
+    # Cross-store dependency work:deploy resolves to ../../tasks/work/deploy.html
+    assert 'href="../../tasks/work/deploy.html"' in personal_html
+    # Same-store plain dependency deploy resolves to personal/deploy.html first
+    assert 'href="../../tasks/personal/deploy.html"' in followup_html
+
+    # Merged tasks/index.html has visible store chip group and per-row data-store.
+    index_html = (output / "tasks" / "index.html").read_text()
+    assert 'id="tf-store" role="group" aria-label="Store">' in index_html
+    assert 'data-value="personal"' in index_html
+    assert 'data-value="work"' in index_html
+    assert 'data-store="work"' in index_html
+    assert 'data-store="personal"' in index_html
+    assert 'href="../tasks/work/deploy.html"' in index_html
+    assert 'href="../tasks/personal/deploy.html"' in index_html
+
+
+def test_multi_store_url_filter_and_ensure_chip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """?store= filters rows and uses ensureChip for unknown/archived store names."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the client-side store filter test")
+    workspace = _workspace(tmp_path)
+    work_dir = tmp_path / "work-tasks"
+    work_dir.mkdir()
+    (work_dir / "a.md").write_text("---\nstate: active\n---\n# Alpha\n")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={work_dir}")
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "tasks" / "index.html").read_text()
+
+    functions = []
+    for function in ("pressed", "readUrl", "writeUrl"):
+        match = re.search(rf"  function {function}\([^)]*\) \{{.*?\n  \}}", html, re.DOTALL)
+        assert match is not None
+        functions.append(match.group())
+
+    script = """
+const location = {search: '?store=archived', pathname: '/tasks/', hash: ''};
+const history = {replaceState() {}};
+const q = {value: ''};
+const sortSel = null, tagSel = null, assigneeSel = null;
+const SORTS = ['state'];
+const chipGroups = {state: [], priority: [], store: []};
+function ensureOption() {}
+function ensureChip(name, value) {
+  if (chipGroups[name].some(c => c.dataset.value === value)) return;
+  chipGroups[name].push({
+    dataset: {value},
+    setAttribute(key, value) { this[key] = value; },
+    getAttribute(key) { return this[key]; },
+  });
+}
+FUNCTIONS
+ensureChip('store', 'work');
+readUrl();
+console.log(JSON.stringify({
+  chips: chipGroups.store.map(c => c.dataset.value),
+  pressed: Array.from(pressed('store')),
+}));
+""".replace("FUNCTIONS", "\n".join(functions))
+    result = subprocess.run(
+        [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
+    )
+    parsed = json.loads(result.stdout)
+    assert parsed["chips"] == ["work", "archived"]
+    assert parsed["pressed"] == ["archived"]
+
+
+def test_tasks_dir_takes_precedence_over_tasks_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """GPTODO_TASKS_DIR overrides GPTODO_TASKS_PATH (single-store mode)."""
+    workspace = _workspace(tmp_path)
+    (workspace / "tasks").mkdir()
+    (workspace / "tasks" / "local.md").write_text("---\nstate: active\n---\n# Local\n")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "remote.md").write_text("---\nstate: active\n---\n# Remote\n")
+
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"other={other}")
+    monkeypatch.setenv("GPTODO_TASKS_DIR", str(workspace / "tasks"))
+    output = tmp_path / "site"
+
+    data = generate(workspace, output)
+    assert [t["id"] for t in data["tasks"]] == ["local"]
+    assert data["tasks"][0]["store"] == ""
+    assert data["tasks"][0]["page_url"] == "tasks/local.html"
+
+
+@pytest.mark.parametrize("bad_store", ["../escape", "a/b", "a\\b", ".", ".."])
+def test_task_page_path_rejects_unsafe_store_name(bad_store: str):
+    with pytest.raises(ValueError, match="invalid task store name"):
+        task_page_path("deploy", store=bad_store)
