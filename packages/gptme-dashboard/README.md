@@ -89,9 +89,14 @@ named overlay; the dashboard then keeps its usual workspace-local single-store l
 
 The tasks index offers a store filter (`?store=work`), and detail pages use
 `tasks/<store>/<id>.html`. Store names must use ASCII letters, digits, `_`, `-` or
-`.` (not `.` or `..` alone), so they are safe as both URL and filesystem components.
+`.` (not `.`, `..` or the reserved listing name `index.html`), so they are safe as
+both URL and filesystem components.
 Plain dependencies resolve only in their owning store;
-use `store:id` for cross-store dependencies. External stores have no workspace-repository
+use `store:id` for cross-store dependencies. Named-store dependencies link only to
+emitted task pages; archive source-link fallback remains single-store-only, including
+when a named store points at the workspace tasks directory. This avoids applying the
+workspace's archive map to the wrong store.
+External stores have no workspace-repository
 source URL: their GitHub source link is omitted and body links are left as authored,
 not rewritten into fabricated workspace URLs. Stores inside nested repositories or
 submodules also omit parent-repository source links. Other workspace-local stores retain

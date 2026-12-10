@@ -352,7 +352,7 @@ def task_page_path(task_id: str, store: str = "") -> str:
          task_id='my-task', store='work' -> 'tasks/work/my-task.html'
     """
     if store:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", store) or store in (".", ".."):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", store) or store in (".", "..", "index.html"):
             raise ValueError(f"invalid task store name {store!r}")
         return f"tasks/{store}/{task_id}.html"
     return f"tasks/{task_id}.html"

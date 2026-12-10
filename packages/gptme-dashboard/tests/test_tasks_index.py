@@ -440,7 +440,19 @@ def test_tasks_dir_takes_precedence_over_tasks_path(
 
 
 @pytest.mark.parametrize(
-    "bad_store", ["../escape", "a/b", "a\\b", ".", "..", "work#1", "work?x", "work%2fother", "a b"]
+    "bad_store",
+    [
+        "../escape",
+        "a/b",
+        "a\\b",
+        ".",
+        "..",
+        "work#1",
+        "work?x",
+        "work%2fother",
+        "a b",
+        "index.html",
+    ],
 )
 def test_task_page_path_rejects_unsafe_store_name(bad_store: str):
     with pytest.raises(ValueError, match="invalid task store name"):
