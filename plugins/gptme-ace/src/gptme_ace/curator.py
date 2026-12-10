@@ -21,6 +21,7 @@ Usage:
 # ]
 # ///
 
+import importlib.util
 import json
 import os
 import re
@@ -39,13 +40,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from .generator import _get_default_anthropic_model
 from .storage import InsightStorage, StoredInsight
 
-try:
-    from anthropic import Anthropic
-
-    HAS_ANTHROPIC = True
-except ImportError:
-    Anthropic = None
-    HAS_ANTHROPIC = False
+HAS_ANTHROPIC = importlib.util.find_spec("anthropic") is not None
+# The SDK import costs ~0.8 s, so it is resolved on first use. Tests monkeypatch this.
+Anthropic: Any = None
 
 
 @dataclass
@@ -88,7 +85,14 @@ class CuratorAgent:
                 "anthropic package required for non-dry-run mode. "
                 "Install: pip install anthropic"
             )
-        self.client = None if dry_run else Anthropic(api_key=self.api_key)
+        if dry_run:
+            self.client = None
+        else:
+            factory = Anthropic
+            if factory is None:
+                from anthropic import Anthropic as factory
+
+            self.client = factory(api_key=self.api_key)
         self.model = _get_default_anthropic_model()
         self.storage = InsightStorage()
         self.delta_dir = Path("deltas")
