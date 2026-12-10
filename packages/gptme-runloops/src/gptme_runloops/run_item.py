@@ -81,6 +81,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -148,6 +149,8 @@ from gptme_runloops.worker_records import (
 )
 
 from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
+
+ACK_SHUTDOWN_WAIT_SECONDS = 30.0
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
 # steps (worker.sh:72,379,555 — `grep -qwE "pr_update|merge_ready"`).
@@ -2054,11 +2057,17 @@ def _execute_plan(
     with ExitStack() as stack:
         ack_future = None
         stop_file = None
+        ack_timed_out = False
         if plan.ack_intent and hooks.assigned_issue_ack is not None:
             try:
                 ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
                 stop_file = Path(ack_dir) / "stop"
-                executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                executor = ThreadPoolExecutor(max_workers=1)
+                stack.callback(
+                    lambda: executor.shutdown(
+                        wait=not ack_timed_out, cancel_futures=True
+                    )
+                )
 
                 def stop_waiter():
                     try:
@@ -2102,7 +2111,16 @@ def _execute_plan(
                 except OSError as exc:
                     _log(f"WARN: could not signal assigned-issue ack shutdown: {exc}")
             if ack_future is not None:
-                ack_result_json = ack_future.result()
+                try:
+                    ack_result_json = ack_future.result(
+                        timeout=ACK_SHUTDOWN_WAIT_SECONDS
+                    )
+                except FuturesTimeoutError:
+                    ack_timed_out = True
+                    _log(
+                        "WARN: timed out waiting for assigned-issue ack shutdown "
+                        f"after {ACK_SHUTDOWN_WAIT_SECONDS}s"
+                    )
 
     duration = int(time.time()) - started_epoch
 

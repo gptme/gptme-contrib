@@ -467,3 +467,72 @@ def test_interruption_during_submit_signals_before_join(tmp_path, monkeypatch):
     calls = fake.find("ack-hook")
     assert len(calls) == 2
     assert "--cleanup" in calls[1]["argv"]
+
+
+def test_ack_future_times_out_when_stop_signal_fails(tmp_path, monkeypatch):
+    from gptme_runloops import run_item as run_item_mod
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    fake = FakeRunCmd()
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--await-response" in argv:
+            started.set()
+            release.wait(5.0)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        if argv[0] == "/fake/run.sh":
+            assert started.wait(1.0)
+        return fake(argv, **kwargs)
+
+    original_touch = Path.touch
+
+    def broken_stop_touch(self, *args, **kwargs):
+        if self.name == "stop":
+            raise OSError("read-only filesystem")
+        return original_touch(self, *args, **kwargs)
+
+    monkeypatch.setattr(run_item_mod, "ACK_SHUTDOWN_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(Path, "touch", broken_stop_touch)
+    try:
+        outcome = execute_plan(
+            plan,
+            item,
+            config,
+            make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
+        )
+    finally:
+        release.set()
+
+    assert outcome.exit_code == 0
+    assert outcome.ack_result_json == ""
+
+
+def test_ack_cleanup_uses_bounded_timeout(tmp_path):
+    from gptme_runloops.assigned_issue_ack import (
+        ACK_CLEANUP_TIMEOUT_SECONDS,
+        run_assigned_issue_ack,
+    )
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    assert plan.timeout > ACK_CLEANUP_TIMEOUT_SECONDS
+    config = make_config(tmp_path)
+    observed: list[tuple[str, int | float | None]] = []
+
+    def run_cmd(argv, **kwargs):
+        mode = "--cleanup" if "--cleanup" in argv else "--await-response"
+        observed.append((mode, kwargs.get("timeout")))
+        return subprocess.CompletedProcess(argv, 0, stdout="")
+
+    hooks = make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"])
+    run_assigned_issue_ack(item, plan, config, hooks, stop_file=tmp_path / "stop")
+    run_assigned_issue_ack(item, plan, config, hooks, stop_file=None)
+
+    assert observed == [
+        ("--await-response", plan.timeout + 30),
+        ("--cleanup", ACK_CLEANUP_TIMEOUT_SECONDS),
+    ]

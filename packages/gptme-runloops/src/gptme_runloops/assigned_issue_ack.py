@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+ACK_CLEANUP_TIMEOUT_SECONDS = 30
+
 
 def run_assigned_issue_ack(
     item: RunItem,
@@ -46,13 +48,14 @@ def run_assigned_issue_ack(
     argv = [*hooks.assigned_issue_ack]
     argv.extend(part for pair in options.items() for part in pair)
     argv.append("--cleanup" if stop_file is None else "--await-response")
+    timeout = ACK_CLEANUP_TIMEOUT_SECONDS if stop_file is None else plan.timeout + 30
     try:
         proc = hooks.run_cmd(
             argv,
             capture_output=True,
             text=True,
             cwd=str(config.workspace),
-            timeout=plan.timeout + 30,
+            timeout=timeout,
         )
         result = (proc.stdout or "").strip()
         if proc.returncode:
