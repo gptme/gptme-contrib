@@ -82,3 +82,22 @@ jobs:
           # failing master retroactively for growth helps nobody.
           FILE_SIZE_RATCHET_BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'HEAD^1' || '' }}
         run: pre-commit run --all-files
+
+  # High-severity GitHub Actions findings (template injection, dangerous
+  # triggers, app-token scope, cache poisoning). Each accepted finding carries
+  # an inline `# zizmor: ignore[rule]` with its reason.
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: false
+      - name: zizmor (high severity)
+        run: uvx zizmor@1.33.1 --offline --min-severity high --config .github/zizmor.yml .github

@@ -36,7 +36,7 @@ name: Issue Resolver (opt-in draft PR)
 on:
   issues:
     types: [labeled]
-  issue_comment:
+  issue_comment: # zizmor: ignore[dangerous-triggers] macro only from OWNER/MEMBER/COLLABORATOR (job `if`); checks out the default branch, never PR head code
     types: [created]
   workflow_call:
     inputs:
