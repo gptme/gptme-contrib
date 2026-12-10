@@ -92,10 +92,10 @@ jobs:
           # bursts cannot crowd the baseline out of the response. If the lookup
           # fails, is empty, or finds a non-ancestor, clear BEFORE to run fully;
           # event.before alone would omit changes from replaced runs.
-          if [[ "${{ github.event_name }}" == "push" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
             BEFORE=""
-            covered=$(gh api "repos/${{ github.repository }}/actions/workflows/test-plugins.yml/runs?branch=${{ github.ref_name }}&event=push&status=success&per_page=50" \
-              --jq '[.workflow_runs[] | select(.id < ${{ github.run_id }} and .status == "completed" and .conclusion == "success")][0].head_sha // empty' \
+            covered=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/test-plugins.yml/runs?branch=${GITHUB_REF_NAME}&event=push&status=success&per_page=50" \
+              --jq '[.workflow_runs[] | select(.id < (env.GITHUB_RUN_ID | tonumber) and .status == "completed" and .conclusion == "success")][0].head_sha // empty' \
               2>/dev/null || true)
             if [[ -n "$covered" ]] \
                 && git cat-file -e "${covered}^{commit}" 2>/dev/null \
@@ -113,14 +113,14 @@ jobs:
           # new branch or a force-push past the old head) test everything.
           changed=""
           full=1
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
             full=0
-          elif [[ "${{ github.event_name }}" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
+          elif [[ "$GITHUB_EVENT_NAME" == "merge_group" && -n "$MERGE_GROUP_BASE" ]] \
               && git cat-file -e "${MERGE_GROUP_BASE}^{commit}" 2>/dev/null; then
             changed=$(git diff --name-only "$MERGE_GROUP_BASE" HEAD)
             full=0
-          elif [[ "${{ github.event_name }}" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] \
               && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
             changed=$(git diff --name-only "$BEFORE" HEAD)
             full=0
