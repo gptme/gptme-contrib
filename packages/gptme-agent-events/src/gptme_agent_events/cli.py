@@ -64,6 +64,12 @@ def main() -> None:
 @click.option("--once", is_flag=True, help="Do one pass and exit (with --from-start: replay).")
 @click.option("--active-window", default=600.0, show_default=True, help="Seconds of idleness.")
 @click.option("--interval", default=0.5, show_default=True, help="Poll interval in seconds.")
+@click.option(
+    "--full-scan-interval",
+    default=300.0,
+    show_default=True,
+    help="Seconds between full cold-tree sweeps.",
+)
 def tail(
     agent: str,
     harnesses: tuple[str, ...],
@@ -74,6 +80,7 @@ def tail(
     once: bool,
     active_window: float,
     interval: float,
+    full_scan_interval: float,
 ) -> None:
     """Follow live trajectories on this host and print events as JSON lines."""
     selected = harnesses or HARNESSES
@@ -93,7 +100,14 @@ def tail(
     for repo in repos:
         if git is not None and git.watch(os.path.abspath(os.path.expanduser(repo))) is None:
             raise click.BadParameter(f"not inside a git work tree: {repo}")
-    follower = Follower(sources, agent, active_window=active_window, from_start=from_start, git=git)
+    follower = Follower(
+        sources,
+        agent,
+        active_window=active_window,
+        full_scan_interval=full_scan_interval,
+        from_start=from_start,
+        git=git,
+    )
     try:
         if once:
             for ev in follower.poll():

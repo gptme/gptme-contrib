@@ -548,3 +548,94 @@ def test_deleted_idle_file_drops_its_identity(tmp_path):
     clock.t += 61
     f.poll()
     assert f._cold_identity == {}
+
+
+def test_warm_by_parent_index_stays_in_sync_and_cold_dirs_pruned_from_caches(tmp_path):
+    """Cold directories are not retained in _listed_mtime or _children, and
+    _warm_by_parent mirrors _warm across add, cool-down, and deletion."""
+    clock = Clock()
+    clock.t = NOW
+    root = tmp_path / "projects"
+    warm_dir = root / "warm"
+    cold_dir = root / "cold"
+    warm_dir.mkdir(parents=True)
+    cold_dir.mkdir(parents=True)
+    (warm_dir / "w.jsonl").write_text("")
+    (cold_dir / "c.jsonl").write_text("")
+    touch(warm_dir, clock)
+    os.utime(cold_dir, (NOW - 3 * 86400, NOW - 3 * 86400))
+    os.utime(cold_dir / "c.jsonl", (NOW - 3 * 86400, NOW - 3 * 86400))
+
+    f = make(tmp_path, clock)
+    f.poll()
+    assert warm_dir in f._warm and cold_dir not in f._warm
+    assert f._warm_by_parent[os.fspath(root)] == {os.fspath(warm_dir)}
+    assert cold_dir not in listed_dirs(f)
+    assert cold_dir not in f._children
+    assert (cold_dir / "c.jsonl") in f._cold
+
+    shutil.rmtree(warm_dir)
+    clock.t += 61
+    f.poll()
+    assert warm_dir not in f._warm
+    assert os.fspath(root) not in f._warm_by_parent
+
+
+def test_cli_tail_accepts_full_scan_interval(tmp_path):
+    from click.testing import CliRunner
+    from gptme_agent_events.cli import main
+
+    proj = tmp_path / "projects"
+    proj.mkdir()
+    res = CliRunner().invoke(
+        main,
+        [
+            "tail",
+            "--once",
+            "--no-git",
+            "--harness",
+            "claude-code",
+            "--root",
+            f"claude-code={proj}",
+            "--full-scan-interval",
+            "1800",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+
+
+def test_relative_root_retire_and_resume(tmp_path, monkeypatch):
+    """Relative roots like ``Path('.')`` must normalize consistently across
+    ``_files_by_str``, retirement, and full-sweep resumption."""
+    clock = Clock()
+    clock.t = NOW
+    convo = tmp_path / "2026-12-10-convo"
+    convo.mkdir()
+    log = convo / "conversation.jsonl"
+    log.write_text("")
+    touch(log, clock)
+
+    monkeypatch.chdir(tmp_path)
+    f = Follower(
+        [gptme_source(Path("."))],
+        active_window=600,
+        rescan_interval=5,
+        full_scan_interval=60,
+        clock=clock,
+    )
+    assert f.poll() == []
+    assert len(f._files) == 1
+
+    # Retire the conversation after active_window elapses.
+    clock.t += 601
+    assert f.poll() == []
+    assert not f._files
+    assert not f._files_by_str
+
+    # Append a new assistant message and run a full sweep.
+    clock.t += 61
+    msg = {"role": "assistant", "content": "resumed", "timestamp": _iso(clock.t)}
+    with log.open("a") as fh:
+        fh.write(json.dumps(msg) + "\n")
+    touch(log, clock)
+    assert [e.kind for e in f.poll()] == ["turn_end"]

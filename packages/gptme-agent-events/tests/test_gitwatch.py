@@ -506,3 +506,46 @@ def test_only_exact_github_hosts_authorize_repository_details(
     commit(repo, "origin provenance", "s")
     commits = [e for e in watcher.poll() if e.kind == "commit"]
     assert commits[-1].detail.get("repo") == expected_repo
+
+
+def test_new_worktree_commit_discovered_without_full_scan(repo, tmp_path):
+    """A worktree created after startup must have its HEAD reflog discovered on
+    the next hot poll (rediscover=False), without waiting for a full sweep."""
+    w = GitWatcher()
+    w.watch(str(repo))
+    assert w.poll(rediscover=False) == []
+
+    wt = tmp_path / "wt-new"
+    git("worktree", "add", "-q", "-b", "feat-wt", str(wt), cwd=repo)
+    sha = commit(wt, "worktree commit", "sess-wt")
+
+    events = [e for e in w.poll(rediscover=False) if e.kind == "commit"]
+    assert [(e.session, e.detail["sha"]) for e in events] == [("sess-wt", sha[:12])]
+    # Subsequent full sweep must not re-emit the same commit.
+    assert [e for e in w.poll(rediscover=True) if e.kind == "commit"] == []
+
+
+def test_worktree_polled_before_logs_head_exists_still_reports_commit(repo, tmp_path):
+    """If a poll lands after worktrees/<id> is created but before logs/HEAD
+    exists, the later commit must still be discovered on hot polls."""
+    w = GitWatcher()
+    w.watch(str(repo))
+    assert w.poll(rediscover=False) == []
+
+    # Create a real commit first (so git won't prune the synthetic admin dir),
+    # consume it from the main HEAD reflog, then replay its reflog line into a
+    # newly created worktree admin dir whose logs/HEAD appears after a poll.
+    sha = commit(repo, "wt-backed", "sess-delayed-wt")
+    head_log = (repo / ".git" / "logs" / "HEAD").read_text().splitlines()[-1]
+    assert len([e for e in w.poll(rediscover=False) if e.kind == "commit"]) == 1
+
+    admin = repo / ".git" / "worktrees" / "pending-wt"
+    admin.mkdir(parents=True)
+    assert w.poll(rediscover=False) == []
+
+    logs_dir = admin / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "HEAD").write_text(head_log + "\n")
+
+    events = [e for e in w.poll(rediscover=False) if e.kind == "commit"]
+    assert [(e.session, e.detail["sha"]) for e in events] == [("sess-delayed-wt", sha[:12])]
