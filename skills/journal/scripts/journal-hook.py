@@ -86,9 +86,19 @@ PUSH_ONLY_RE = re.compile(
 NON_PROJECT_WRITE_MARKERS = (
     "/.gemini/antigravity-cli/brain/",
     "/.gemini/antigravity/brain/",
+)
+
+NON_PROJECT_WRITE_PREFIXES = (
     "/tmp/",
     "/private/tmp/",
 )
+
+
+def _is_non_project_write(path: str) -> bool:
+    return path.startswith(NON_PROJECT_WRITE_PREFIXES) or any(
+        marker in path for marker in NON_PROJECT_WRITE_MARKERS
+    )
+
 
 FILE_EDIT_THRESHOLD = 3
 
@@ -523,7 +533,7 @@ def analyze_transcript(
                             )
                             summary.known_journal_path = rel
                             continue
-                        if not any(m in val for m in NON_PROJECT_WRITE_MARKERS):
+                        if not _is_non_project_write(val):
                             summary.file_edits.append((step_idx, val))
                     elif kind == "cmd":
                         if cmd_re.search(val):

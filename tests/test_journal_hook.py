@@ -154,7 +154,10 @@ def test_agy_stop_noop_on_read_only_and_single_edit(
         [
             _agy_user(0),
             _agy_cmd(1, "git status -sb"),
-            _agy_write(2, str(tmp_path / "a.py")),
+            _agy_write(2, "/workspace/proj/a.py"),
+            _agy_write(3, "/tmp/scratch1.py"),
+            _agy_write(4, "/tmp/scratch2.py"),
+            _agy_write(5, "/tmp/scratch3.py"),
         ],
     )
     out, _ = mod.run_hook(
@@ -551,9 +554,9 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
         tmp_path / "t.jsonl",
         [
             _agy_user(0),
-            _agy_write(1, str(tmp_path / "1.py")),
-            _agy_write(2, str(tmp_path / "2.py")),
-            _agy_write(3, str(tmp_path / "3.py")),
+            _agy_write(1, "/workspace/proj/1.py"),
+            _agy_write(2, "/workspace/proj/tmp/2.py"),
+            _agy_write(3, "/workspace/proj/3.py"),
         ],
     )
     payload = {
