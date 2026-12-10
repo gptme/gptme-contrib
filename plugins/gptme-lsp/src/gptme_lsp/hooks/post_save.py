@@ -98,15 +98,15 @@ def register() -> None:
     """Register LSP hooks with gptme."""
     logger.info("LSP plugin: Registering hooks")
 
-    # Register post-save hook for FILE_POST_SAVE (covers save tool)
+    # Register post-save hook for FILE_SAVE_POST (covers save tool)
     register_hook(
         name="lsp.post_save_diagnostics",
-        hook_type=HookType.FILE_POST_SAVE,
+        hook_type=HookType.FILE_SAVE_POST,
         func=post_save_diagnostics_hook,
         priority=0,  # Default priority
     )
 
-    # Note: FILE_POST_PATCH has a different signature, so we'd need a separate
-    # hook function for patch operations if needed. For now, focusing on saves.
+    # Note: FILE_PATCH_POST is not registered, so patch edits get no
+    # auto-diagnostics yet. For now, focusing on saves.
 
     logger.info("LSP plugin: Hooks registered")

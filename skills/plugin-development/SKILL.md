@@ -153,7 +153,7 @@ uv run pytest tests/ -v
 
 ## Adding Hooks
 
-For lifecycle hooks (SESSION_START, TOOL_PRE_EXECUTE, etc.):
+For lifecycle hooks (SESSION_START, TOOL_EXECUTE_PRE, etc.):
 
 ```python
 # src/gptme_my_plugin/hooks/__init__.py
@@ -178,8 +178,8 @@ def register():
 
 **Available Hook Types:**
 - `SESSION_START`, `SESSION_END` - Session lifecycle
-- `TOOL_PRE_EXECUTE`, `TOOL_POST_EXECUTE` - Tool execution
-- `FILE_PRE_SAVE`, `FILE_POST_SAVE` - File operations
+- `TOOL_EXECUTE_PRE`, `TOOL_EXECUTE_POST` - Tool execution
+- `FILE_SAVE_PRE`, `FILE_SAVE_POST` - File operations
 - `GENERATION_PRE`, `GENERATION_POST` - LLM generation
 
 ## Adding Commands
