@@ -12,7 +12,7 @@ from __future__ import annotations
 import configparser
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -25,7 +25,7 @@ from .shell_parse import (
     _strip_heredoc_bodies,
     command_repo_dir,
 )
-from .signals import _command_words
+from .signals import _codex_output_metadata, _command_words
 from .transcript import NormalizedMessage, SessionTranscript
 
 # Strongest-first action ranking.
@@ -483,6 +483,7 @@ def _extract_from_shell(
     ts: str | None,
     repo_cache: dict[str, str | None],
     last_pushed_branch: dict[str, str],
+    shell_depth: int = 0,
 ) -> list[RefEvent]:
     """Extract RefEvents from one shell tool call."""
     # Preserve raw heredoc text only for linked-issue extraction on create/comment/edit.
@@ -516,6 +517,31 @@ def _extract_from_shell(
         tokens = _shell_tokens(seg)
         command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
+            continue
+
+        # Descend only into a shell's explicit -c script, never arbitrary arguments.
+        if command_words and command_words[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh", "dash"}:
+            if shell_depth >= 8:
+                continue
+            for i, word in enumerate(command_words[1:], 1):
+                if not word.startswith("-"):
+                    break
+                if not word.startswith("--") and "n" in word:
+                    break  # syntax-only shell invocation
+                if not word.startswith("--") and "c" in word and i + 1 < len(command_words):
+                    events.extend(
+                        _extract_from_shell(
+                            command_words[i + 1],
+                            cwd=cur_cwd,
+                            paired_result=paired_result if len(segments) == 1 else None,
+                            seq=seq,
+                            ts=ts,
+                            repo_cache=repo_cache,
+                            last_pushed_branch=last_pushed_branch,
+                            shell_depth=shell_depth + 1,
+                        )
+                    )
+                    break
             continue
 
         seg_emitted_refs: set[tuple[str | None, int | None]] = set()
@@ -615,10 +641,16 @@ def _extract_from_shell(
                                 )
                                 break
                     if created_ref is not None:
-                        branch = head_flag or (
-                            last_pushed_branch.get(created_ref.repo) if kind == "pr" else None
+                        head_repo = (
+                            resolve_repo_from_dir(cur_cwd, repo_cache, preferred_remote="origin")
+                            if kind == "pr"
+                            else None
                         )
-                        head_repo = None
+                        branch = head_flag or (
+                            last_pushed_branch.get(head_repo or created_ref.repo)
+                            if kind == "pr"
+                            else None
+                        )
                         if branch and kind == "pr":
                             if ":" in branch:
                                 owner, branch = branch.split(":", 1)
@@ -819,6 +851,13 @@ def extract_refs(
             continue
         paired = results_by_id.get(msg.tool_call_id) if msg.tool_call_id else None
         tool_lower = msg.tool_name.lower()
+        if paired is not None and tool_lower in {"exec", "exec_command"}:
+            _, exit_code = _codex_output_metadata(
+                paired.tool_result or paired.content or "",
+                allow_legacy_exec_command=tool_lower == "exec_command",
+            )
+            if exit_code is not None:
+                paired = replace(paired, is_error=paired.is_error or exit_code != 0)
 
         if tool_lower == "exec":
             raw = (msg.tool_input or {}).get("raw", "")

@@ -791,3 +791,138 @@ def test_refs_gh_uses_head_repository(tmp_path: Path, monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert [s["session_id"] for s in json.loads(result.output)["sessions"]] == ["push"]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "gh pr review 10 -R gptme/gptme --approve",
+        "echo gh pr merge 55 -R gptme/gptme; gh pr review 10 -R gptme/gptme --approve",
+    ],
+)
+def test_refs_shell_interpreter(script: str) -> None:
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_input={"command": "bash -lc " + shlex.quote(script)},
+            )
+        ]
+    )
+    assert [(e.number, e.action) for e in events] == [(10, "reviewed")]
+
+
+def test_codex_failed_merge_status() -> None:
+    records = [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "c",
+                "arguments": json.dumps({"cmd": "gh pr merge 55 -R gptme/gptme"}),
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c",
+                "output": "Process exited with code 1\nOutput:\nmerge failed",
+            },
+        },
+    ]
+    events = extract_refs(_normalize_codex(records))
+    assert [(e.number, e.action, e.ok) for e in events] == [(55, "merged", 0)]
+
+
+def test_fork_implicit_create_after_push(tmp_path: Path) -> None:
+    repo = tmp_path / "fork"
+    _init_git_repo(
+        repo,
+        {
+            "origin": ("git@github.com:TimeToBuildBob/gptme.git", None),
+            "upstream": ("https://github.com/gptme/gptme.git", "base"),
+        },
+    )
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_input={"command": "git push origin feat/fork"},
+                cwd=str(repo),
+            ),
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_call_id="c",
+                tool_input={"command": "gh pr create -R gptme/gptme --title t --body b"},
+                cwd=str(repo),
+            ),
+            NormalizedMessage(
+                role="tool_result",
+                content="https://github.com/gptme/gptme/pull/50",
+                tool_call_id="c",
+            ),
+        ]
+    )
+    created = next(e for e in events if e.action == "created")
+    assert (created.branch, created.head_repo) == ("feat/fork", "timetobuildbob/gptme")
+
+
+def test_checkout_does_not_invent_head_repository(tmp_path: Path) -> None:
+    import sqlite3
+    from gptme_sessions import session_index
+
+    path = tmp_path / "checkout.jsonl"
+    path.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "name": "Bash",
+                                "id": "c",
+                                "input": {"command": "gh pr checkout 50 -R gptme/gptme"},
+                            }
+                        ]
+                    },
+                },
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "c",
+                                "content": "Switched to a new branch 'feat/fork'",
+                            }
+                        ]
+                    },
+                },
+            ]
+        )
+        + "\n"
+    )
+    idx = tmp_path / "index.sqlite"
+    session_index.build_index(path=idx, paths=[path])
+    with sqlite3.connect(idx) as conn:
+        key = conn.execute("SELECT key FROM sessions").fetchone()[0]
+        conn.execute(
+            "INSERT INTO session_refs(session_key,repo,branch,kind,action,seq)"
+            " VALUES (?, 'gptme/gptme','feat/fork','pr','pushed',10)",
+            (key,),
+        )
+    result = session_index.refs_for(
+        "gptme/gptme#50", path=idx, head_repo="timetobuildbob/gptme", head_branch="feat/fork"
+    )
+    assert result.sessions[0].action_counts == {"checked_out": 1}

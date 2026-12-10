@@ -1250,13 +1250,14 @@ def refs_for(
         min_rank = ACTION_RANK[min_action]
 
     with closing(open_reader(path)) as conn:
-        # Discover known head branches for this PR from indexed created/checked_out rows.
+        # Only explicit head provenance may associate a push with this PR.
+        # Checkout output names a local branch, not its remote repository.
         branch_repos: set[tuple[str, str]] = set()
         if head_branch:
             branch_repos.add(((head_repo or parsed.repo).lower(), head_branch))
         for br, repo in conn.execute(
-            "SELECT DISTINCT branch, COALESCE(head_repo, repo) FROM session_refs"
-            " WHERE repo = ? AND number = ? AND branch IS NOT NULL",
+            "SELECT DISTINCT branch, head_repo FROM session_refs"
+            " WHERE repo = ? AND number = ? AND branch IS NOT NULL AND head_repo IS NOT NULL",
             (parsed.repo, parsed.number),
         ):
             if br:
