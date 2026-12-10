@@ -349,8 +349,9 @@ Denied for a gh command:
   tildes anywhere in a word are conservatively refused too, including the
   assignment-shaped API field `body=~`; quote literal tildes.
 - **Unsupported shell syntax**: unbalanced quotes, backslash-newline, grouping
-  `{ ...; }` and subshells `( ... )`, background `&`, redirections and heredocs
-  (`<`, `>`, `<<`), ANSI-C `$'...'` and locale `$"..."` quotes. Normally this
+  `{ ...; }` and subshells `( ... )`, background `&`, unquoted heredocs
+  (`<<EOF`, whose body the shell expands), here-strings (`<<<`), `>|`, `|&`,
+  ANSI-C `$'...'` and locale `$"..."` quotes. Normally this
   refusal requires a standalone `gh` marker. On tokenizer refusal, ANSI-C or
   locale quote markers are denied even without `gh`: their contents can encode
   the executable itself. This conservative false positive avoids maintaining a
@@ -363,6 +364,12 @@ Denied for a gh command:
   `head -n 20 log.txt 2>&1` and `rm -f $(ls *.tmp)` remain allowed.
 - **Wrappers and assignments** in front of gh: `env`, `command`, `timeout`,
   `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `coproc`, `{`).
+  A quoted heredoc that mentions gh is refused the same way unless every stage
+  of its pipeline is `cat`, `tee` or a known gh text consumer (`gh api`, or
+  `gh pr|issue|release create|edit|comment|review`). Other gh subcommands,
+  aliases and extensions are not assumed to be data sinks: `gh cs ssh`, like
+  `bash <<'EOF'`, `cat <<'EOF' | sh`, `ssh host <<'EOF'` and `docker exec -i c sh`,
+  may run the input as a script.
 - **Missing value**: `--body`/`-b`/`--title`/`-t`/`--notes`/`-n` with nothing
   after it, or a `gh api -f`/`-F` body, title or message field with no `=`.
 
@@ -370,7 +377,10 @@ Allowed:
 
 - Single-quoted or escaped text, with `$`, backticks and `$5` inside it:
   `--body 'x `cmd` $5'`, `--body \`x\``, `--body 'it'\''s fine'`.
-- `--body-file FILE` (a literal filename) and `--body-file -`.
+- `--body-file FILE` (a literal filename) and `--body-file -`, including from a
+  quoted-delimiter heredoc (`--body-file - <<'EOF'`): its body is literal data.
+- Plain redirections, which never touch gh's arguments: `2>&1`, `2>/dev/null`,
+  `> /tmp/run.log`, `&> log`, `< input`.
 - Every text-flag form: `--body V`, `--body=V`, `-b V`, `-bV`, `-b=V`, and a
   quoted flag name such as `'--body' 'V'`.
 - `gh api -f body=V`, `-fbody=V`, `-F body=@file`, `--field body=V`.
@@ -393,6 +403,11 @@ Known limits (this is a mistake guard, not a sandbox or an alias evaluator):
   `g$()h pr comment 1 -b "$(cmd)"`) are likewise outside the relevance screen.
   Treating `-b`/`-t`/`-n`/`-f`/`-F` alone as gh evidence would block ordinary
   non-gh commands user-wide; use a literal gh executable for checked calls.
+- File contents and later uses of written files are not tracked. A quoted
+  heredoc written with `cat`/`tee` is data even if a later command runs that
+  file. Write-then-run scripts are outside this mistake guard's boundary;
+  use direct gh calls for checked arguments. Refusing every later interpreter
+  merely because a body file mentions gh would also block unrelated scripts.
 - The hook only reads the command text. It never runs or expands it, so a
   dangerous substitution in a denied command is not executed.
 
