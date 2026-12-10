@@ -7,8 +7,9 @@ by the shell. Text like ``'x '"$(cmd)"`` looks harmless to a regex that only
 sees quote characters, but the shell still runs ``$(cmd)``. This hook tokenizes
 the command (see ``shell_tokens.py``) and denies a gh command when:
 
-* a text or path word contains an active expansion (``$(...)``, backticks,
-  ``$NAME``, ``${...}``), an unquoted glob, or a brace list, in any position;
+* a gh argument word (including a text or path value) contains an active
+  expansion (``$(...)``, backticks, ``$NAME``, ``${...}``), an unquoted glob,
+  or a brace list, in any argument position;
 * the command uses shell syntax the bounded tokenizer does not model
   (unbalanced quotes, grouping, background ``&``, unquoted heredocs,
   here-strings, ANSI-C/locale quotes, backslash-newline). Normally this
@@ -25,8 +26,12 @@ Single-quoted and escaped text stays allowed, including ``'it'\\''s'``, a
 backtick or ``$5`` inside single quotes, and ``--body-file FILE``. Plain
 redirections (``2>&1``, ``> /tmp/run.log``, ``2>/dev/null``) and quoted-delimiter
 heredocs (``--body-file - <<'EOF'``) do not touch gh's arguments and are allowed:
-a quoted heredoc body is literal data the shell never expands. Deny reasons
-are generic and never echo the command, since it may carry sensitive text.
+a quoted heredoc body is literal data the shell never expands. Redirection
+targets are consumed by the tokenizer, not checked as gh arguments: plain
+``$NAME``, glob and tilde expansion there is allowed. Command/process
+substitution and ``${...}`` remain unsupported even in a redirection target.
+Deny reasons are generic and never echo the command, since it may carry
+sensitive text.
 
 This is a mistake guard, not a sandbox or an alias evaluator. It does not
 interpret nested programs (``python -c``, ``make``) or dynamic command names
