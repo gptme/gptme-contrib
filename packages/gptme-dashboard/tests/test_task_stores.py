@@ -1,0 +1,98 @@
+"""Source provenance and dependency isolation for task overlays."""
+
+import pytest
+from click.testing import CliRunner
+
+from gptme_dashboard.cli import main
+from gptme_dashboard.generate import generate
+from gptme_dashboard.task_stores import build_dependency_maps, resolve_dependency_links
+
+
+def test_ambient_stores_do_not_replace_workspace_tasks(tmp_path, monkeypatch):
+    workspace = tmp_path / "ws"
+    (workspace / "tasks").mkdir(parents=True)
+    (workspace / "tasks/local.md").write_text("---\nstate: active\n---\n# Local\n")
+    other = tmp_path / "private"
+    other.mkdir()
+    (other / "secret.md").write_text("---\nstate: active\n---\n# Private\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"private={other}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    data = generate(workspace, tmp_path / "site")
+    assert [t["id"] for t in data["tasks"]] == ["local"]
+    assert "Private" not in (tmp_path / "site/index.html").read_text()
+
+
+@pytest.mark.parametrize("html", [False, True])
+def test_cli_store_opt_in(tmp_path, monkeypatch, html):
+    import json
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "remote.md").write_text("---\nstate: active\n---\n# Remote\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"other={other}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    args = ["generate", "--workspace", str(workspace), "--task-stores-from-env", "--json"]
+    if html:
+        args += ["--output", str(tmp_path / "site")]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert [t["store"] for t in json.loads(result.stdout)["tasks"]] == ["other"]
+    if html:
+        assert (tmp_path / "site/tasks/other/remote.html").exists()
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_store_source_links_only_for_workspace_files(tmp_path, monkeypatch, external):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    directory = (tmp_path if external else workspace) / "store"
+    directory.mkdir()
+    (directory / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n[Notes](notes.md)\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={directory}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setattr(
+        "gptme_dashboard.generate.detect_github_url", lambda _: "https://github.com/example/work"
+    )
+    output = tmp_path / "site"
+    data = generate(workspace, output, task_stores_from_env=True)
+    task = data["tasks"][0]
+    detail = (output / "tasks/work/deploy.html").read_text()
+    if external:
+        assert task["path"] == ""
+        assert not task.get("gh_url")
+        assert "View on GitHub" not in detail
+        assert "/blob/HEAD/tasks/work/" not in detail
+    else:
+        assert task["path"] == "store/deploy.md"
+        assert task["gh_url"].endswith("/blob/HEAD/store/deploy.md")
+        assert "/blob/HEAD/store/notes.md" in detail
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_missing_local_dependency_never_selects_another_store(reverse):
+    tasks = [
+        {"id": "build", "store": store, "page_url": f"tasks/{store}/build.html"}
+        for store in ("work", "oss")
+    ]
+    if reverse:
+        tasks.reverse()
+    urls, by_store = build_dependency_maps(tasks)
+    task = {"store": "personal", "depends": ["build", "work:build"]}
+    links = resolve_dependency_links(task, "../../", urls, by_store, {"build": "wrong-repo"})
+    assert links == {"build": "", "work:build": "../../tasks/work/build.html"}
+    task["store"] = "oss"
+    assert (
+        resolve_dependency_links(task, "../../", urls, by_store, {})["build"]
+        == "../../tasks/oss/build.html"
+    )
+
+
+def test_single_store_dependency_resolution_still_works():
+    urls, by_store = build_dependency_maps(
+        [{"id": "build", "store": "", "page_url": "tasks/build.html"}]
+    )
+    assert resolve_dependency_links(
+        {"depends": ["build", "archived"]}, "../", urls, by_store, {"archived": "source"}
+    ) == {"build": "../tasks/build.html", "archived": "source"}

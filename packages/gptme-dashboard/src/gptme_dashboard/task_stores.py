@@ -45,13 +45,15 @@ def get_task_stores() -> list[tuple[str, Path]] | None:
 
 
 def task_source_path(md_file: Path, workspace: Path, store: str = "") -> str:
-    """Return a workspace-relative path when possible, else a logical tasks path."""
+    """Return a real workspace-relative source, or empty for an external store.
+
+    External files have no source in the workspace repository. Do not fabricate
+    GitHub URLs or rewrite their body links against that repository.
+    """
     try:
         return md_file.resolve().relative_to(workspace.resolve()).as_posix()
     except ValueError:
-        if store:
-            return f"tasks/{store}/{md_file.name}"
-        return f"tasks/{md_file.name}"
+        return ""
 
 
 def build_dependency_maps(
@@ -61,7 +63,8 @@ def build_dependency_maps(
     dependency_urls: dict[str, str] = {}
     dependency_urls_by_store: dict[tuple[str, str], str] = {}
     for task in tasks:
-        dependency_urls.setdefault(task["id"], task["page_url"])
+        if not task.get("store"):
+            dependency_urls[task["id"]] = task["page_url"]
         if task.get("store"):
             dependency_urls[f"{task['store']}:{task['id']}"] = task["page_url"]
             dependency_urls_by_store[(task["store"], task["id"])] = task["page_url"]
@@ -84,5 +87,7 @@ def resolve_dependency_links(
         elif dep in dependency_urls:
             links[dep] = root_prefix + dependency_urls[dep]
         else:
-            links[dep] = dependency_sources.get(dep, "")
+            # Unqualified IDs belong to the owning store. The legacy archive
+            # fallback scans workspace/tasks, not an external named store.
+            links[dep] = "" if task_store else dependency_sources.get(dep, "")
     return links

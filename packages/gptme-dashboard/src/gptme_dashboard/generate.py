@@ -853,11 +853,12 @@ def _task_to_dict(md_file: Path, store: str = "", workspace: Path | None = None)
     }
 
 
-def scan_tasks(workspace: Path) -> list[dict]:
+def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[dict]:
     """Scan task files from the workspace tasks directory or configured task stores.
 
-    When ``GPTODO_TASKS_PATH`` configures named stores (and ``GPTODO_TASKS_DIR``
-    is unset), merges every store, tagging each task with ``store`` and routing
+    Only when ``task_stores_from_env=True`` and ``GPTODO_TASKS_PATH`` configures
+    named stores (and ``GPTODO_TASKS_DIR`` is unset), merges every store,
+    tagging each task with ``store`` and routing
     detail pages to ``tasks/<store>/<id>.html``.  In the single-store case,
     reads ``workspace / "tasks"`` with ``store == ""`` and ``tasks/<id>.html``.
 
@@ -871,7 +872,7 @@ def scan_tasks(workspace: Path) -> list[dict]:
     ``age_label``, ``path``, ``body``, and ``page_url`` keys, sorted by state
     priority then title.
     """
-    stores = _get_task_stores()
+    stores = _get_task_stores() if task_stores_from_env else None
     if stores is not None:
         store_dirs: list[tuple[str, Path]] = [(name, d) for name, d in stores if d.is_dir()]
     else:
@@ -1853,6 +1854,8 @@ def collect_workspace_data(
     include_sessions: bool = False,
     sessions_days: int = 30,
     omit_terminal_tasks: bool = True,
+    *,
+    task_stores_from_env: bool = False,
 ) -> dict:
     """Collect all workspace data into a dict suitable for JSON export or rendering.
 
@@ -1977,10 +1980,11 @@ def collect_workspace_data(
             journal["gh_url"] = github_blob_url(gh_repo_url, journal["path"])
 
     # Scan tasks
-    tasks = scan_tasks(workspace)
+    tasks = scan_tasks(workspace, task_stores_from_env=task_stores_from_env)
     if gh_repo_url:
         for task in tasks:
-            task["gh_url"] = github_blob_url(gh_repo_url, task["path"])
+            if task["path"]:
+                task["gh_url"] = github_blob_url(gh_repo_url, task["path"])
 
     # Filter terminal tasks to bound payload size.
     # done/cancelled tasks are the vast majority in mature workspaces; they are
@@ -2090,6 +2094,7 @@ def generate(
     omit_terminal_tasks: bool = True,
     *,
     codesize: dict | None = None,
+    task_stores_from_env: bool = False,
 ) -> dict:
     """Generate static HTML dashboard from workspace.
 
@@ -2115,6 +2120,7 @@ def generate(
         include_sessions=include_sessions,
         sessions_days=sessions_days,
         omit_terminal_tasks=omit_terminal_tasks,
+        task_stores_from_env=task_stores_from_env,
     )
 
     if codesize is not None:
@@ -2404,6 +2410,7 @@ def generate_json(
     _data: dict | None = None,
     *,
     codesize: dict | None = None,
+    task_stores_from_env: bool = False,
 ) -> str:
     """Generate JSON data dump from workspace.
 
@@ -2420,6 +2427,7 @@ def generate_json(
             include_sessions=include_sessions,
             sessions_days=sessions_days,
             omit_terminal_tasks=omit_terminal_tasks,
+            task_stores_from_env=task_stores_from_env,
         )
     )
     # Exclude large fields (body, all_keywords) from JSON export — they are only

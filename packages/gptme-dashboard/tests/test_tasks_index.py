@@ -351,7 +351,7 @@ def test_multi_store_tasks_index_facet_and_detail_pages(
     monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={work_dir}:personal={personal_dir}")
     output = tmp_path / "site"
 
-    data = generate(workspace, output)
+    data = generate(workspace, output, task_stores_from_env=True)
     by_key = {(t["store"], t["id"]): t for t in data["tasks"]}
     assert set(by_key) == {("work", "deploy"), ("personal", "deploy"), ("personal", "followup")}
     assert by_key[("work", "deploy")]["page_url"] == "tasks/work/deploy.html"
@@ -389,48 +389,33 @@ def test_multi_store_url_filter_and_ensure_chip(tmp_path: Path, monkeypatch: pyt
     work_dir = tmp_path / "work-tasks"
     work_dir.mkdir()
     (work_dir / "a.md").write_text("---\nstate: active\n---\n# Alpha\n")
+    personal_dir = tmp_path / "personal-tasks"
+    personal_dir.mkdir()
+    (personal_dir / "b.md").write_text("---\nstate: active\n---\n# Beta\n")
     monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
-    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={work_dir}")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={work_dir}:personal={personal_dir}")
     output = tmp_path / "site"
-    generate(workspace, output)
+    generate(workspace, output, task_stores_from_env=True)
     html = (output / "tasks" / "index.html").read_text()
 
-    functions = []
-    for function in ("pressed", "readUrl", "writeUrl"):
-        match = re.search(rf"  function {function}\([^)]*\) \{{.*?\n  \}}", html, re.DOTALL)
-        assert match is not None
-        functions.append(match.group())
-
-    script = """
-const location = {search: '?store=archived', pathname: '/tasks/', hash: ''};
-const history = {replaceState() {}};
-const q = {value: ''};
-const sortSel = null, tagSel = null, assigneeSel = null;
-const SORTS = ['state'];
-const chipGroups = {state: [], priority: [], store: []};
-function ensureOption() {}
-function ensureChip(name, value) {
-  if (chipGroups[name].some(c => c.dataset.value === value)) return;
-  chipGroups[name].push({
-    dataset: {value},
-    setAttribute(key, value) { this[key] = value; },
-    getAttribute(key) { return this[key]; },
-  });
-}
-FUNCTIONS
-ensureChip('store', 'work');
-readUrl();
-console.log(JSON.stringify({
-  chips: chipGroups.store.map(c => c.dataset.value),
-  pressed: Array.from(pressed('store')),
-}));
-""".replace("FUNCTIONS", "\n".join(functions))
-    result = subprocess.run(
-        [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
-    )
-    parsed = json.loads(result.stdout)
-    assert parsed["chips"] == ["work", "archived"]
-    assert parsed["pressed"] == ["archived"]
+    harness = Path(__file__).with_name("task_index_dom.js")
+    for query, visible in (("?store=work", ["work"]), ("?store=archived", [])):
+        result = subprocess.run(
+            [node, str(harness)],
+            input=json.dumps({"html": html, "query": query}),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        parsed = json.loads(result.stdout)
+        assert parsed["initial"]["visible"] == visible
+        assert parsed["initial"]["pressed"] == [query.split("=")[1]]
+        assert parsed["initial"]["search"] == query
+        if query == "?store=archived":
+            assert parsed["initial"]["chips"] == ["personal", "work", "archived"]
+            assert parsed["afterClick"]["pressed"] == []
+            assert parsed["afterClick"]["visible"] == ["work", "personal"]
 
 
 def test_tasks_dir_takes_precedence_over_tasks_path(
@@ -448,7 +433,7 @@ def test_tasks_dir_takes_precedence_over_tasks_path(
     monkeypatch.setenv("GPTODO_TASKS_DIR", str(workspace / "tasks"))
     output = tmp_path / "site"
 
-    data = generate(workspace, output)
+    data = generate(workspace, output, task_stores_from_env=True)
     assert [t["id"] for t in data["tasks"]] == ["local"]
     assert data["tasks"][0]["store"] == ""
     assert data["tasks"][0]["page_url"] == "tasks/local.html"

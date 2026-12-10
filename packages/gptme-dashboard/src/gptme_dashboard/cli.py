@@ -92,6 +92,14 @@ def main() -> None:
     ),
 )
 @click.option(
+    "--task-stores-from-env",
+    is_flag=True,
+    help=(
+        "Explicitly include named stores from GPTODO_TASKS_PATH. "
+        "May include private tasks outside --workspace; check before publishing."
+    ),
+)
+@click.option(
     "--codesize", "include_codesize", is_flag=True, help="Include the code-size section and trend."
 )
 @click.option(
@@ -123,6 +131,7 @@ def generate(
     sessions_days: int,
     base_url: str,
     include_terminal_tasks: bool,
+    task_stores_from_env: bool,
     include_codesize: bool,
     dependent_repos: tuple[Path, ...],
     dependent_counts: Path | None,
@@ -177,6 +186,7 @@ def generate(
                 sessions_days=sessions_days,
                 omit_terminal_tasks=omit_terminal,
                 codesize=codesize_data,
+                task_stores_from_env=task_stores_from_env,
             )
         )
         return
@@ -191,6 +201,7 @@ def generate(
         base_url=base_url,
         omit_terminal_tasks=omit_terminal,
         codesize=codesize_data,
+        task_stores_from_env=task_stores_from_env,
     )
     json_str = generate_json(ws, out, _data=data)
 

@@ -68,10 +68,32 @@ python3 -m http.server -d _site 8000
 | `--sessions-days N` | How many days back to scan for sessions (default 30) |
 | `--base-url URL` | Base URL for `sitemap.xml` and Atom `feed.xml`. Auto-derived from the GitHub remote (`https://<owner>.github.io/<repo>/`); pass `-` to suppress both |
 | `--include-terminal-tasks` | Include done/cancelled tasks in the index listing (their detail pages are always generated) |
+| `--task-stores-from-env` | Opt into named stores from `GPTODO_TASKS_PATH` instead of workspace tasks (default off) |
 
 ```bash
 gptme-dashboard generate --workspace . --json | jq '.stats'
 ```
+
+### Multiple task stores
+
+By default, generation reads only `<workspace>/tasks`, regardless of the shell's
+`GPTODO_TASKS_PATH`. To render an overlay, explicitly opt in:
+
+```bash
+GPTODO_TASKS_PATH='work=~/work/tasks:personal=~/notes/tasks' gptme-dashboard generate --workspace . --task-stores-from-env
+```
+
+This includes **all configured stores**, potentially private tasks outside the workspace.
+Check the selected stores before publishing the output. `GPTODO_TASKS_DIR` suppresses the
+named overlay; the dashboard then keeps its usual workspace-local single-store layout.
+
+The tasks index offers a store filter (`?store=work`), and detail pages use
+`tasks/<store>/<id>.html`. Plain dependencies resolve only in their owning store;
+use `store:id` for cross-store dependencies. External stores have no workspace-repository
+source URL: their GitHub source link is omitted and body links are left as authored,
+not rewritten into fabricated workspace URLs. Workspace-local stores retain source links.
+Python callers opt in with `task_stores_from_env=True` on `generate`, `generate_json`,
+`collect_workspace_data` or `scan_tasks`.
 
 ## What it shows
 
