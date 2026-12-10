@@ -44,3 +44,28 @@ If both `JOURNAL_DATE` and `JOURNAL_STARTED` are set, their dates must agree.
 - Do not replace committed lines, including mutable-looking frontmatter.
 - Record a later correction in a new entry on the correction day and link the
   original claim.
+
+## Cross-harness lifecycle hook
+
+`scripts/journal-hook.py` automates journaling across both **Claude Code**
+(`snake_case` hook JSON) and **Antigravity (`agy`)** (`camelCase` protojson)
+from a single script, auto-detecting the harness from stdin:
+
+- `SessionStart`: injects the journal procedure (`--skill-file`, defaulting to
+  this `SKILL.md`).
+- `PreCompact` / `PostCompact` (Claude Code): asks the compaction summary for a
+  `<journal-entry>` block and writes/appends it under
+  `<journal-repo>/<journal-dir>/YYYY-MM-DD/claude-code-<topic>.md` (refusing
+  secret-like tokens).
+- `PreInvocation` (`agy`, `invocationNum == 0`): detects new `CHECKPOINT`
+  compaction steps in `transcript.jsonl` and injects a one-time reminder.
+- `Stop` (both harnesses): inspects the session transcript for unjournaled
+  substantive work (commits, pushes, PR/issue/workflow actions, or ≥3 file
+  edits) and asks the agent to continue once (`"continue"` for `agy`, `"block"`
+  for Claude Code), debounced per step so it never loops.
+
+Configure per-workspace paths with flags or env vars (`--journal-repo` /
+`JOURNAL_HOOK_REPO`, `--skill-file`, `--state-dir`, `--skip-workspace` /
+`JOURNAL_HOOK_SKIP_WORKSPACES`, `--journal-new-cmd`, `--commit-hint`). Subagent
+transcripts and skipped workspaces are ignored; set `JOURNAL_HOOK_DISABLE=1`
+to disable for scripted runs.
