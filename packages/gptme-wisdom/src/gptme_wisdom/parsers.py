@@ -125,7 +125,10 @@ def _reads_as_sentence(marker: str) -> bool:
     a sentence fragment has lowercase ones ("Chapter 2. The evaluator
     applies procedures"). Only words of four or more letters count, so
     short function words in a title ("Chapter 2 Lists and Trees") are
-    not mistaken for prose. No word list: capitalisation alone.
+    not mistaken for prose. No word list: capitalisation alone. This is
+    ambiguous for titles containing longer lowercase prepositions (e.g.
+    "Building Abstractions with Data"); under wrapped-looking layout they
+    stay body text, preserving their words but not a chapter boundary.
     """
     m = _BOOK_CHAPTER_RE.match(marker)
     rest = marker[m.end() :] if m else marker
@@ -359,8 +362,12 @@ def parse_book_text(
             if hm:
                 header_text = hm.group(2).strip()
                 is_chapter = len(hm.group(1)) <= 2
-            elif _chapter_marker(line) and _is_wrapped_continuation(
-                line, lines[i - 1] if i else None, prev_body, wrap_width
+            elif (
+                not skipping
+                and _chapter_marker(line)
+                and _is_wrapped_continuation(
+                    line, lines[i - 1] if i else None, prev_body, wrap_width
+                )
             ):
                 # Prose that merely starts "Chapter N": all words stay body
                 # and the current chapter keeps its label.

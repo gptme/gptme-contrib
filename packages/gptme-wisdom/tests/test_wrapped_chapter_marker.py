@@ -60,6 +60,22 @@ def test_real_heading_after_list_item_keeps_body_and_ends_skip(skipped):
     assert "Read the text" not in _all_content(docs)
 
 
+@pytest.mark.parametrize("skipped", ["Exercises", "References", "Bibliography"])
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "Chapter 2 The evaluator applies procedures",
+        "Chapter 2 Building Abstractions with Data",
+    ],
+)
+def test_heading_after_long_skipped_line_ends_skip(skipped, heading):
+    text = f"# Chapter 1 Intro\n## {skipped}\n{BODY} as shown in\n{heading}\n{BODY}\n"
+    docs = _parse(text)
+    assert [d.chapter for d in docs] == [heading]
+    assert docs[0].content == f"{heading} {BODY}"
+    assert "as shown in" not in _all_content(docs)
+
+
 def test_heading_after_blank_line_is_not_duplicated_into_body():
     text = f"Chapter 1 Intro\n{BODY}\n\nChapter 2 Next\n{BODY}\n"
     docs = _parse(text)
@@ -94,7 +110,7 @@ def _w(prefix: str, n: int) -> str:
         "Chapter 2. The evaluator applies procedures",
         "Chapter 3 (Lists) showed that",
         "Chapter 2 I argued",
-        "Part Two of the solution copies",
+        "Part Two The solution copies the list",
     ],
 )
 def test_wrapped_capitalised_sentence_is_not_a_chapter(marker):
