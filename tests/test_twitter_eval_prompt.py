@@ -1095,3 +1095,77 @@ def test_parse_drops_draft_from_reasoning_closed_without_opener(
 ) -> None:
     result = _parse_review(llm_module, _REVIEW_JSON + "\n</think>\nNo verdict.")
     assert result == llm_module.ReviewResponse.default()
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    ["openai-subscription/gpt-6.1-sol", "grok-subscription/grok-4.6"],
+)
+def test_subscription_model_bypasses_openrouter_and_cc(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+) -> None:
+    """A dry OpenRouter wallet must not take down a subscription-model loop.
+
+    With a distinct Twitter key (direct-OpenRouter branch) and a dummy
+    Anthropic key (``claude -p`` branch) both present, a subscription model
+    still has to reach gptme's reply() with the Twitter token cap.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY_TWITTER", "twitter-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_reply(messages: Any, model: str, **kwargs: Any) -> Any:
+        calls.append((model, kwargs))
+        return llm_module.Message("assistant", "ok")
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subscription model was sent to claude -p")
+
+    monkeypatch.setattr(llm_module, "reply", fake_reply)
+    monkeypatch.setattr(llm_module, "_reply_with_cc_subprocess", forbidden)
+
+    result = llm_module._reply_with_max_tokens([], model_name)
+
+    assert result.content == "ok"
+    assert calls == [
+        (model_name, {"stream": False, "max_tokens": llm_module.TWITTER_MAX_TOKENS})
+    ]
+
+
+def test_openrouter_model_with_scoped_key_keeps_direct_path(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The subscription bypass must not reroute OpenRouter models to reply()."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY_TWITTER", "twitter-key")
+    sent: dict[str, Any] = {}
+
+    class _FakeCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            sent.update(kwargs)
+            msg = types.SimpleNamespace(content="direct")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    class _FakeOpenAI:
+        def __init__(self, api_key: str, base_url: str) -> None:
+            sent["api_key"] = api_key
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setitem(
+        sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI)
+    )
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("OpenRouter model was routed to gptme reply()")
+
+    monkeypatch.setattr(llm_module, "reply", forbidden)
+
+    result = llm_module._reply_with_max_tokens([], "openrouter/deepseek/deepseek-v4.1")
+
+    assert result.content == "direct"
+    assert sent["api_key"] == "twitter-key"
+    assert sent["model"] == "deepseek/deepseek-v4.1"
