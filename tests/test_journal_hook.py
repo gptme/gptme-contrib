@@ -728,3 +728,91 @@ def test_postcompact_dates_entry_from_transcript_start_timestamp(
     text = dated.read_text(encoding="utf-8")
     assert "started: 2026-09-26T" in text
     assert "Late compaction." in text
+
+
+def test_interleaved_sidechain_rows_do_not_suppress_main_session(
+    env: tuple[Any, Any, Path], tmp_path: Path
+) -> None:
+    mod, cfg, repo = env
+    tr = _write_jsonl(
+        tmp_path / "interleaved.jsonl",
+        [
+            _cc_user("implement feature"),
+            _cc_bash("git commit -m 'feat: main work'"),
+            _cc_user("subagent prompt", sidechain=True),
+            _cc_bash("git status", sidechain=True),
+        ],
+    )
+    out, _ = mod.run_hook(
+        cfg,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "cc-interleaved",
+            "transcript_path": tr,
+            "cwd": str(repo),
+            "stop_hook_active": False,
+        },
+    )
+    parsed = json.loads(out)
+    assert parsed["decision"] == "block"
+    assert "git commit" in parsed["reason"]
+
+
+def test_chained_milestone_after_journal_commit_still_triggers_stop(
+    env: tuple[Any, Any, Path], tmp_path: Path
+) -> None:
+    mod, cfg, repo = env
+    tr = _write_jsonl(
+        tmp_path / "chained.jsonl",
+        [
+            _agy_user(0),
+            _agy_cmd(
+                1,
+                "git add journal/2026-12-10/x.md && git commit -m 'journal: x' && gh pr merge 12 --squash",
+            ),
+        ],
+    )
+    out, _ = mod.run_hook(
+        cfg,
+        {
+            "hookEventName": "Stop",
+            "conversationId": "a-chained",
+            "transcriptPath": tr,
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+        },
+    )
+    parsed = json.loads(out)
+    assert parsed["decision"] == "continue"
+    assert "gh pr merge" in parsed["reason"]
+
+
+def test_postcompact_handles_symlinked_journal_dir(tmp_path: Path) -> None:
+    external_journal = tmp_path / "shared-journal"
+    external_journal.mkdir()
+    repo = tmp_path / "agent-repo"
+    repo.mkdir()
+    (repo / "journal").symlink_to(external_journal)
+    mod = _load_hook()
+    cfg = mod.build_config(
+        ["--journal-repo", str(repo), "--state-dir", str(tmp_path / "state")]
+    )
+    mod.run_hook(
+        cfg,
+        {
+            "hook_event_name": "PostCompact",
+            "session_id": "cc-symlink",
+            "trigger": "auto",
+            "cwd": str(repo),
+            "compact_summary": (
+                "<journal-entry>\nfile: new\ntopic: symlink-test\n"
+                "outcome: done\n---\n## What happened\n- Symlink works.\n</journal-entry>"
+            ),
+        },
+    )
+    state = mod.load_state(cfg, "claude-code", "cc-symlink")
+    assert state["journal_path"].startswith("journal/")
+    assert state["journal_path"].endswith("/claude-code-symlink-test.md")
+    assert (repo / state["journal_path"]).is_file()

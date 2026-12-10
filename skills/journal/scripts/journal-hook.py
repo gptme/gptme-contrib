@@ -442,7 +442,6 @@ def _is_journal_file_path(
 @dataclass
 class TranscriptSummary:
     has_user_explicit: bool = False
-    is_sidechain: bool = False
     latest_step: int = -1
     latest_checkpoint_step: int = -1
     last_journal_step: int = -1
@@ -570,12 +569,10 @@ def analyze_transcript(
                     summary.latest_step = step_idx
 
                 if row.get("isSidechain") is True:
-                    summary.is_sidechain = True
+                    continue
 
                 row_type = row.get("type")
-                if row.get("source") == "USER_EXPLICIT" or (
-                    row_type == "user" and row.get("isSidechain") is not True
-                ):
+                if row.get("source") == "USER_EXPLICIT" or row_type == "user":
                     summary.has_user_explicit = True
 
                 if row_type == "CHECKPOINT":
@@ -598,12 +595,22 @@ def analyze_transcript(
                             summary.file_edits.append((step_idx, val))
                     elif kind == "cmd":
                         if _is_journal_only_command(val, journal_dir, cmd_re):
-                            summary.last_journal_step = max(
-                                summary.last_journal_step, step_idx
-                            )
+                            chained_non_git = [
+                                label
+                                for label, pat in MILESTONE_PATTERNS
+                                if label not in ("git commit", "git push")
+                                and pat.search(val)
+                            ]
                             m = path_re.search(val)
                             if m:
                                 summary.known_journal_path = m.group(1)
+                            if chained_non_git:
+                                for label in chained_non_git:
+                                    summary.milestones.append((step_idx, label))
+                                continue
+                            summary.last_journal_step = max(
+                                summary.last_journal_step, step_idx
+                            )
                             continue
                         # A standalone push right after a journal commit finishes journaling.
                         if (
@@ -692,6 +699,12 @@ def handle_session_start(cfg: HookConfig, harness: str) -> tuple[str, int]:
 def handle_pre_compact(
     cfg: HookConfig, harness: str, payload: dict[str, Any]
 ) -> tuple[str, int]:
+    """Emit PreCompact instructions on stdout for Claude Code's compaction summarizer.
+
+    Claude Code passes exit-0 stdout from PreCompact hooks directly as custom
+    instructions to the compaction summary call, which produces the
+    <journal-entry> block parsed by PostCompact.
+    """
     sid = str(payload.get("session_id") or payload.get("conversationId") or "")
     trigger = str(payload.get("trigger") or "")
     log_event(cfg, harness, event="PreCompact", trigger=trigger, session=sid)
@@ -850,7 +863,7 @@ def handle_post_compact(
         target.write_text("\n".join(front) + body + "\n", encoding="utf-8")
         action = "created"
 
-    rel = str(target.relative_to(repo.resolve()))
+    rel = f"{cfg.journal_dir}/{target.relative_to(journal_root).as_posix()}"
     if sid:
         state["journal_path"] = rel
         save_state(cfg, harness, sid, state)
@@ -881,7 +894,7 @@ def handle_pre_invocation(
 
     repo = resolve_journal_repo(cfg, cwd)
     summary = analyze_transcript(transcript_path, repo, cfg.journal_dir)
-    if summary is None or not summary.has_user_explicit or summary.is_sidechain:
+    if summary is None or not summary.has_user_explicit:
         return "{}", 0
     if summary.latest_checkpoint_step < 0:
         return "{}", 0
@@ -964,7 +977,7 @@ def handle_stop(
 
     repo = resolve_journal_repo(cfg, cwd)
     summary = analyze_transcript(transcript_path, repo, cfg.journal_dir)
-    if summary is None or not summary.has_user_explicit or summary.is_sidechain:
+    if summary is None or not summary.has_user_explicit:
         return noop, 0
 
     state = load_state(cfg, harness, sid)
