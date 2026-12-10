@@ -77,6 +77,7 @@ class GitWatcher:
         self._logs: dict[Path, tuple[int, int]] = {}  # reflog -> (offset, inode)
         self._reported: dict[Path, tuple[int, set[str]]] = {}  # epoch + lines at that second
         self._log_lists: dict[Path, list[Path]] = {}  # common -> HEAD/worktree reflogs
+        self._worktrees_mtime: dict[Path, float | None] = {}  # common -> worktrees dir mtime
         self._ref_dirs: dict[Path, dict[Path, float]] = {}  # common -> refs/remotes dirs
 
     # -- registration --------------------------------------------------------
@@ -96,10 +97,16 @@ class GitWatcher:
 
     def watch(self, directory: str) -> Path | None:
         """Start watching the repo containing ``directory``; returns its common dir."""
+        already_known = directory in self._common
         common = self.common_dir(directory)
-        if common is not None and common not in self._repos:
-            url = _git(["--git-dir", str(common), "config", "--get", "remote.origin.url"])
-            self._repos[common] = (github_remote_slug(url or ""), self.clock())
+        if common is not None:
+            if common not in self._repos:
+                url = _git(["--git-dir", str(common), "config", "--get", "remote.origin.url"])
+                self._repos[common] = (github_remote_slug(url or ""), self.clock())
+            elif not already_known:
+                # A newly seen directory inside an already-watched repo may be a
+                # freshly added worktree whose HEAD reflog wasn't in _log_lists yet.
+                self._log_lists.pop(common, None)
         return common
 
     def watches(self, directory: str) -> bool:
@@ -229,8 +236,20 @@ class GitWatcher:
         )
         return (out or "").split(",")[0].strip()
 
+    def _worktrees_changed(self, common: Path) -> bool:
+        """True if ``<common>/worktrees`` appeared, disappeared, or changed mtime."""
+        wt_dir = common / "worktrees"
+        try:
+            mtime: float | None = wt_dir.stat().st_mtime
+        except OSError:
+            mtime = None
+        if common not in self._worktrees_mtime or self._worktrees_mtime[common] != mtime:
+            self._worktrees_mtime[common] = mtime
+            return True
+        return False
+
     def poll(self, rediscover: bool = False) -> list[AgentEvent]:
-        """New commits/pushes. ``rediscover`` re-lists worktree and remote reflogs."""
+        """New commits/pushes. ``rediscover`` prunes removed logs/repos and refreshes reflogs."""
         if rediscover:
             # Drop offsets and replay guards for removed reflogs on the full
             # scan. The hot poll still reads only the changed remote refs.
@@ -242,6 +261,7 @@ class GitWatcher:
                 if not common.is_dir():
                     del self._repos[common]
                     self._log_lists.pop(common, None)
+                    self._worktrees_mtime.pop(common, None)
                     self._ref_dirs.pop(common, None)
             for directory, common in tuple(self._common.items()):
                 if not os.path.isdir(directory) or not common.is_dir():
@@ -249,7 +269,7 @@ class GitWatcher:
 
         events: list[AgentEvent] = []
         for common, (slug, since) in list(self._repos.items()):
-            if rediscover or common not in self._log_lists:
+            if rediscover or common not in self._log_lists or self._worktrees_changed(common):
                 self._log_lists[common] = self._reflogs(common)
             for log in self._log_lists[common] + self._remote_reflogs(common, since):
                 is_remote = "remotes" in log.relative_to(common).parts

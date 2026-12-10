@@ -602,3 +602,40 @@ def test_cli_tail_accepts_full_scan_interval(tmp_path):
         ],
     )
     assert res.exit_code == 0, res.output
+
+
+def test_relative_root_retire_and_resume(tmp_path, monkeypatch):
+    """Relative roots like ``Path('.')`` must normalize consistently across
+    ``_files_by_str``, retirement, and full-sweep resumption."""
+    clock = Clock()
+    clock.t = NOW
+    convo = tmp_path / "2026-12-10-convo"
+    convo.mkdir()
+    log = convo / "conversation.jsonl"
+    log.write_text("")
+    touch(log, clock)
+
+    monkeypatch.chdir(tmp_path)
+    f = Follower(
+        [gptme_source(Path("."))],
+        active_window=600,
+        rescan_interval=5,
+        full_scan_interval=60,
+        clock=clock,
+    )
+    assert f.poll() == []
+    assert len(f._files) == 1
+
+    # Retire the conversation after active_window elapses.
+    clock.t += 601
+    assert f.poll() == []
+    assert not f._files
+    assert not f._files_by_str
+
+    # Append a new assistant message and run a full sweep.
+    clock.t += 61
+    msg = {"role": "assistant", "content": "resumed", "timestamp": _iso(clock.t)}
+    with log.open("a") as fh:
+        fh.write(json.dumps(msg) + "\n")
+    touch(log, clock)
+    assert [e.kind for e in f.poll()] == ["turn_end"]

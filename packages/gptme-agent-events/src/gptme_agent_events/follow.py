@@ -137,8 +137,17 @@ def _build_pattern_trie(patterns: tuple[str, ...]) -> _TrieNode:
     return _build([Path(p).parts for p in patterns])
 
 
+def _join_norm(dir_str: str, name: str) -> str:
+    """Join ``dir_str`` and ``name`` using the same normalized spelling as ``Path``."""
+    if dir_str == ".":
+        return name
+    if dir_str == "/":
+        return f"/{name}"
+    return f"{dir_str}/{name}"
+
+
 class _PathKeyDict(MutableMapping[Path, tuple[int, int]]):
-    """Compact path-keyed dict storing ``str`` keys internally to avoid
+    """Compact path-keyed dict storing normalized ``str`` keys internally to avoid
     retaining tens of thousands of ``Path`` objects for cold trajectories."""
 
     __slots__ = ("_data",)
@@ -147,17 +156,17 @@ class _PathKeyDict(MutableMapping[Path, tuple[int, int]]):
         self._data: dict[str, tuple[int, int]] = {}
 
     def __getitem__(self, key: Path | str) -> tuple[int, int]:
-        return self._data[os.fspath(key)]
+        return self._data[os.path.normpath(os.fspath(key))]
 
     def __setitem__(self, key: Path | str, value: tuple[int, int]) -> None:
-        self._data[os.fspath(key)] = value
+        self._data[os.path.normpath(os.fspath(key))] = value
 
     def __delitem__(self, key: Path | str) -> None:
-        del self._data[os.fspath(key)]
+        del self._data[os.path.normpath(os.fspath(key))]
 
     def __contains__(self, key: object) -> bool:
         if isinstance(key, (str, os.PathLike)):
-            return os.fspath(key) in self._data
+            return os.path.normpath(os.fspath(key)) in self._data
         return False
 
     def __iter__(self) -> Iterator[Path]:
@@ -313,7 +322,8 @@ class Follower:
         # Pre-compiled merged pattern trie per source so sibling patterns share
         # one scandir per directory and literal segments use direct stat().
         self._compiled_sources: list[tuple[str, str, _TrieNode]] = [
-            (src.harness, os.fspath(src.root), _build_pattern_trie(src.patterns)) for src in sources
+            (src.harness, os.path.normpath(os.fspath(src.root)), _build_pattern_trie(src.patterns))
+            for src in sources
         ]
         self._last_scan: float | None = None
         self._last_full: float | None = None
@@ -391,7 +401,7 @@ class Follower:
             if self._full_listed is not None:
                 self._full_listed.add(dir_str)
             for fname in node.file_literals:
-                fpath = f"{dir_str}/{fname}"
+                fpath = _join_norm(dir_str, fname)
                 try:
                     st = os.stat(fpath)
                 except OSError:
@@ -404,7 +414,7 @@ class Follower:
                 known = self._children.get(dir_path) if dir_path is not None else None
                 warm_cutoff = now - self.warm_horizon
                 for dname, child_node in node.dir_literals.items():
-                    sub_str = f"{dir_str}/{dname}"
+                    sub_str = _join_norm(dir_str, dname)
                     try:
                         st = os.stat(sub_str)
                     except OSError:
@@ -460,7 +470,7 @@ class Follower:
                 m is None or m(name) for m in node.file_matchers
             ):
                 if e.is_file():
-                    yield e.path, None, e
+                    yield _join_norm(dir_str, name), None, e
 
         if not node.has_subdirs:
             return
@@ -477,7 +487,7 @@ class Follower:
         del entries
         warm_cutoff = now - self.warm_horizon
         for e, targets in matched_subdirs:
-            sub_str = e.path
+            sub_str = _join_norm(dir_str, e.name)
             sub_mtime: float | None = None
             if full:
                 try:
@@ -530,7 +540,8 @@ class Follower:
             gone_warm = self._warm_str - listed
             if gone_warm:
                 for sub_str in gone_warm:
-                    self._discard_warm(sub_str, os.path.dirname(sub_str))
+                    parent_str = os.path.dirname(sub_str) or "."
+                    self._discard_warm(sub_str, parent_str)
             assert seen is not None
             self._cold.prune_unseen(seen)
             # A session killed mid-call never gets its result; don't keep it forever.

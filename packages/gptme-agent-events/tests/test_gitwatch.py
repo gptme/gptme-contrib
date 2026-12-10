@@ -506,3 +506,20 @@ def test_only_exact_github_hosts_authorize_repository_details(
     commit(repo, "origin provenance", "s")
     commits = [e for e in watcher.poll() if e.kind == "commit"]
     assert commits[-1].detail.get("repo") == expected_repo
+
+
+def test_new_worktree_commit_discovered_without_full_scan(repo, tmp_path):
+    """A worktree created after startup must have its HEAD reflog discovered on
+    the next hot poll (rediscover=False), without waiting for a full sweep."""
+    w = GitWatcher()
+    w.watch(str(repo))
+    assert w.poll(rediscover=False) == []
+
+    wt = tmp_path / "wt-new"
+    git("worktree", "add", "-q", "-b", "feat-wt", str(wt), cwd=repo)
+    sha = commit(wt, "worktree commit", "sess-wt")
+
+    events = [e for e in w.poll(rediscover=False) if e.kind == "commit"]
+    assert [(e.session, e.detail["sha"]) for e in events] == [("sess-wt", sha[:12])]
+    # Subsequent full sweep must not re-emit the same commit.
+    assert [e for e in w.poll(rediscover=True) if e.kind == "commit"] == []
