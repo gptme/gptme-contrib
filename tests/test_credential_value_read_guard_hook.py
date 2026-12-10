@@ -158,6 +158,36 @@ def test_unresolvable_or_oversized_walk_fails_closed(
     assert _denied("grep -rn foo clean", tree)
 
 
+def test_disappearing_symlink_is_not_evidence_of_safe_reach(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alias = tree / "clean" / "settings"
+    alias.symlink_to("a.txt")
+
+    def failed_readlink(path: str) -> str:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(guard.os, "readlink", failed_readlink)
+    assert _denied("cat clean/settings", tree)
+    assert _denied("grep -R fixture clean", tree)
+
+
+def test_walk_deadline_covers_file_link_checks(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(guard.time, "monotonic", lambda: now[0])
+
+    def slow_link_check(path: str) -> bool:
+        now[0] += guard._WALK_MAX_SECONDS + 1
+        return False
+
+    monkeypatch.setattr(guard, "_links_to_cred", slow_link_check)
+    search = guard._Search("grep", guard.split_commands("-R fixture clean")[0])
+    with pytest.raises(guard._Unresolved):
+        guard._walk_reaches(str(tree / "clean"), search)
+
+
 @pytest.mark.parametrize("option", ["--directories recurse", "--directories=recurse"])
 def test_long_directories_option_reaches_multiline_value(
     tree: Path, option: str

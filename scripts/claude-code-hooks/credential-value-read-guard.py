@@ -357,6 +357,8 @@ def _walk_reaches(root: str, search: _Search) -> bool:
         if seen > _WALK_MAX_ENTRIES or time.monotonic() > deadline:
             raise _Unresolved
         for name in files:
+            if time.monotonic() > deadline:
+                raise _Unresolved
             # grep -R / rg -L also open file links; --exclude and hidden-file
             # rules apply to the link's name, not the target's.
             is_cred = _CRED_NAME_RE.match(name) or (
@@ -366,6 +368,8 @@ def _walk_reaches(root: str, search: _Search) -> bool:
                 # rg skips hidden files unless asked; grep -r does not.
                 if search.hidden or not name.startswith("."):
                     return True
+        if time.monotonic() > deadline:
+            raise _Unresolved
     return False
 
 
@@ -481,7 +485,7 @@ def _segment_reason(
             return UNRESOLVED_REASON
         try:
             reached, value_free = _segment_reaches(name, args, cwd)
-        except _Unresolved:
+        except (_Unresolved, OSError):
             return UNRESOLVED_REASON
         return READ_REASON if reached and not value_free else None
     if name in _WRAPPERS or _INTERPRETER_RE.match(name):
