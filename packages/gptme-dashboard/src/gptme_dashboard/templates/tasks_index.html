@@ -281,7 +281,7 @@ ul.task-list li:last-child { border-bottom: none; }
     if (tagSel) tagSel.value = p.get('tag') || '';
     if (assigneeSel) assigneeSel.value = p.get('assignee') || '';
     for (const name of Object.keys(chipGroups)) {
-      const want = new Set((p.get(name) || '').split(',').filter(Boolean).map(v => v === 'none' ? '' : v));
+      const want = new Set((p.get(name) || '').split(',').filter(Boolean).map(v => name === 'priority' && v === 'none' ? '' : v));
       want.forEach(v => ensureChip(name, v));
       chipGroups[name].forEach(c => c.setAttribute('aria-pressed', String(want.has(c.dataset.value) && p.has(name))));
     }

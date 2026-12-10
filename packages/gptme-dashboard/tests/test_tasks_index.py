@@ -1,6 +1,12 @@
 """Task index (tasks/index.html): per-row data for the client-side filter/sort toolbar."""
 
+import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from gptme_dashboard.generate import _priority_options, generate
 
@@ -66,6 +72,58 @@ def test_tasks_index_tag_with_pipe_and_unknown_priority(tmp_path: Path):
     assert '<option value="ui|ux">ui|ux (1)</option>' in html
     assert 'data-value="urgent"' in html
     assert html.index('data-value="low"') < html.index('data-value="urgent"')
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("?state=none", {"state": ["none"], "priority": []}),
+        ("?priority=none", {"state": [], "priority": [""]}),
+        (
+            "?state=none,active&priority=none,high",
+            {"state": ["none", "active"], "priority": ["", "high"]},
+        ),
+    ],
+)
+def test_filter_url_none_is_only_a_priority_sentinel(tmp_path: Path, query, expected):
+    """Execute the rendered URL reader: a custom state named none stays literal."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the client-side URL reader")
+    workspace = _workspace(tmp_path)
+    tasks = workspace / "tasks"
+    tasks.mkdir()
+    (tasks / "none.md").write_text("---\nstate: none\n---\n# None state\n")
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "tasks" / "index.html").read_text()
+    reader = re.search(r"  function readUrl\(\) \{.*?\n  \}", html, re.DOTALL)
+    assert reader is not None
+    script = """
+const location = {search: QUERY};
+const q = {};
+const sortSel = null, tagSel = null, assigneeSel = null;
+const SORTS = ['state'];
+const chipGroups = {state: [], priority: []};
+function ensureOption() {}
+function ensureChip(name, value) {
+  chipGroups[name].push({
+    dataset: {value},
+    setAttribute(key, value) { this[key] = value; },
+  });
+}
+READER
+readUrl();
+console.log(JSON.stringify(Object.fromEntries(
+  Object.entries(chipGroups).map(([name, chips]) => [
+    name, chips.filter(c => c['aria-pressed'] === 'true').map(c => c.dataset.value),
+  ])
+)));
+""".replace("QUERY", json.dumps(query)).replace("READER", reader.group())
+    result = subprocess.run(
+        [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
+    )
+    assert json.loads(result.stdout) == expected
 
 
 def test_priority_options_order():
