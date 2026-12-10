@@ -90,7 +90,7 @@ def post_save_diagnostics_hook(
         yield Message(
             "system",
             f"⚡ **Auto-diagnostics** for `{file.name}`:\n{result}\n\n"
-            "_Use `lsp diagnostics {file.name}` for full details._",
+            f"_Use `lsp diagnostics {file.name}` for full details._",
         )
 
 
@@ -98,15 +98,19 @@ def register() -> None:
     """Register LSP hooks with gptme."""
     logger.info("LSP plugin: Registering hooks")
 
-    # Register post-save hook for FILE_SAVE_POST (covers save tool)
+    # The save and patch tools trigger their post hooks with the same kwargs
+    # (log, workspace, path, content, created), so one function serves both.
     register_hook(
         name="lsp.post_save_diagnostics",
         hook_type=HookType.FILE_SAVE_POST,
         func=post_save_diagnostics_hook,
         priority=0,  # Default priority
     )
-
-    # Note: FILE_PATCH_POST is not registered, so patch edits get no
-    # auto-diagnostics yet. For now, focusing on saves.
+    register_hook(
+        name="lsp.post_patch_diagnostics",
+        hook_type=HookType.FILE_PATCH_POST,
+        func=post_save_diagnostics_hook,
+        priority=0,
+    )
 
     logger.info("LSP plugin: Hooks registered")
