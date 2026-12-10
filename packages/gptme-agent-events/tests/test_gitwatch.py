@@ -523,3 +523,26 @@ def test_new_worktree_commit_discovered_without_full_scan(repo, tmp_path):
     assert [(e.session, e.detail["sha"]) for e in events] == [("sess-wt", sha[:12])]
     # Subsequent full sweep must not re-emit the same commit.
     assert [e for e in w.poll(rediscover=True) if e.kind == "commit"] == []
+
+
+def test_worktree_polled_before_logs_head_exists_still_reports_commit(repo, tmp_path):
+    """If a poll lands after worktrees/<id> is created but before logs/HEAD
+    exists, the later commit must still be discovered on hot polls."""
+    w = GitWatcher()
+    w.watch(str(repo))
+    assert w.poll(rediscover=False) == []
+
+    # Simulate an in-progress `git worktree add` admin dir with no logs/HEAD yet.
+    admin = repo / ".git" / "worktrees" / "pending-wt"
+    admin.mkdir(parents=True)
+    assert w.poll(rediscover=False) == []
+
+    # Now write a commit reflog entry into logs/HEAD without touching worktrees/ mtime.
+    sha = commit(repo, "wt-backed", "sess-delayed-wt")
+    logs_dir = admin / "logs"
+    logs_dir.mkdir()
+    head_log = (repo / ".git" / "logs" / "HEAD").read_text().splitlines()[-1]
+    (logs_dir / "HEAD").write_text(head_log + "\n")
+
+    events = [e for e in w.poll(rediscover=False) if e.kind == "commit"]
+    assert any(e.session == "sess-delayed-wt" and e.detail["sha"] == sha[:12] for e in events)

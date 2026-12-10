@@ -117,8 +117,16 @@ class GitWatcher:
 
     def _reflogs(self, common: Path) -> list[Path]:
         logs = [common / "logs" / "HEAD"]
-        logs += sorted(common.glob("worktrees/*/logs/HEAD"))
-        return [p for p in logs if p.is_file()]
+        wt_root = common / "worktrees"
+        if wt_root.is_dir():
+            # Include each worktree's expected logs/HEAD path even before checkout
+            # finishes creating it: _new_lines() safely ignores missing files and
+            # picks up the first commit on the next poll without needing another
+            # worktrees-dir mtime bump.
+            for wt in sorted(wt_root.iterdir()):
+                if wt.is_dir():
+                    logs.append(wt / "logs" / "HEAD")
+        return logs
 
     def _remote_reflogs(self, common: Path, since: float) -> list[Path]:
         """Reflogs of remote-tracking refs whose directory changed since last poll."""
