@@ -96,3 +96,26 @@ def test_single_store_dependency_resolution_still_works():
     assert resolve_dependency_links(
         {"depends": ["build", "archived"]}, "../", urls, by_store, {"archived": "source"}
     ) == {"build": "../tasks/build.html", "archived": "source"}
+
+
+@pytest.mark.parametrize("git_entry", ["directory", "file"])
+def test_nested_repository_does_not_get_parent_source_links(tmp_path, monkeypatch, git_entry):
+    workspace = tmp_path / "ws"
+    nested = workspace / "vendor/project"
+    directory = nested / "tasks"
+    directory.mkdir(parents=True)
+    if git_entry == "directory":
+        (nested / ".git").mkdir()
+    else:
+        (nested / ".git").write_text("gitdir: ../../.git/modules/project\n")
+    (directory / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n[Notes](notes.md)\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={directory}")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setattr(
+        "gptme_dashboard.generate.detect_github_url", lambda _: "https://github.com/example/work"
+    )
+    output = tmp_path / "site"
+    data = generate(workspace, output, task_stores_from_env=True)
+    assert data["tasks"][0]["path"] == ""
+    assert not data["tasks"][0].get("gh_url")
+    assert "/blob/HEAD/vendor/" not in (output / "tasks/work/deploy.html").read_text()

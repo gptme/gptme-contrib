@@ -50,10 +50,19 @@ def task_source_path(md_file: Path, workspace: Path, store: str = "") -> str:
     External files have no source in the workspace repository. Do not fabricate
     GitHub URLs or rewrite their body links against that repository.
     """
+    root = workspace.resolve()
+    source = md_file.resolve()
     try:
-        return md_file.resolve().relative_to(workspace.resolve()).as_posix()
+        relative = source.relative_to(root)
     except ValueError:
         return ""
+    # A nested checkout/submodule is not part of the parent repository's tree.
+    for directory in source.parents:
+        if directory == root:
+            break
+        if (directory / ".git").exists():
+            return ""
+    return relative.as_posix()
 
 
 def build_dependency_maps(

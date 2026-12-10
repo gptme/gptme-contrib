@@ -88,10 +88,14 @@ Check the selected stores before publishing the output. `GPTODO_TASKS_DIR` suppr
 named overlay; the dashboard then keeps its usual workspace-local single-store layout.
 
 The tasks index offers a store filter (`?store=work`), and detail pages use
-`tasks/<store>/<id>.html`. Plain dependencies resolve only in their owning store;
+`tasks/<store>/<id>.html`. Store names must use ASCII letters, digits, `_`, `-` or
+`.` (not `.` or `..` alone), so they are safe as both URL and filesystem components.
+Plain dependencies resolve only in their owning store;
 use `store:id` for cross-store dependencies. External stores have no workspace-repository
 source URL: their GitHub source link is omitted and body links are left as authored,
-not rewritten into fabricated workspace URLs. Workspace-local stores retain source links.
+not rewritten into fabricated workspace URLs. Stores inside nested repositories or
+submodules also omit parent-repository source links. Other workspace-local stores retain
+source links.
 Python callers opt in with `task_stores_from_env=True` on `generate`, `generate_json`,
 `collect_workspace_data` or `scan_tasks`.
 

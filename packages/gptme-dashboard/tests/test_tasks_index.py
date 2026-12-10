@@ -439,7 +439,9 @@ def test_tasks_dir_takes_precedence_over_tasks_path(
     assert data["tasks"][0]["page_url"] == "tasks/local.html"
 
 
-@pytest.mark.parametrize("bad_store", ["../escape", "a/b", "a\\b", ".", ".."])
+@pytest.mark.parametrize(
+    "bad_store", ["../escape", "a/b", "a\\b", ".", "..", "work#1", "work?x", "work%2fother", "a b"]
+)
 def test_task_page_path_rejects_unsafe_store_name(bad_store: str):
     with pytest.raises(ValueError, match="invalid task store name"):
         task_page_path("deploy", store=bad_store)
