@@ -117,7 +117,13 @@ def resolve_dependency_links(
     task_store = task.get("store", "")
     links: dict[str, str] = {}
     for dep in task["depends"]:
-        if task_store and (task_store, dep) in dependency_urls_by_store:
+        if task_store and ":" in dep:
+            # Qualified references cannot be shadowed by a local colon ID,
+            # including when the referenced store/task does not exist.
+            store, task_id = dep.split(":", 1)
+            target = dependency_urls_by_store.get((store, task_id))
+            links[dep] = root_prefix + target if target else ""
+        elif task_store and (task_store, dep) in dependency_urls_by_store:
             links[dep] = root_prefix + dependency_urls_by_store[(task_store, dep)]
         elif dep in dependency_urls:
             links[dep] = root_prefix + dependency_urls[dep]

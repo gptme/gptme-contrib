@@ -188,3 +188,24 @@ def test_cli_invalid_store_configuration_is_usage_error(
     assert "Error:" in result.output
     assert "Traceback" not in result.output
     assert "GPTODO_TASKS_PATH" in result.output or "invalid task store name" in result.output
+
+
+def test_qualified_dependency_cannot_be_shadowed_by_local_colon_id():
+    tasks = [
+        {"id": "work:deploy", "store": "personal", "page_url": "tasks/personal/work:deploy.html"},
+        {"id": "deploy", "store": "work", "page_url": "tasks/work/deploy.html"},
+        {
+            "id": "missing:deploy",
+            "store": "personal",
+            "page_url": "tasks/personal/missing:deploy.html",
+        },
+    ]
+    urls, by_store = build_dependency_maps(tasks)
+    links = resolve_dependency_links(
+        {"store": "personal", "depends": ["work:deploy", "missing:deploy"]},
+        "../../",
+        urls,
+        by_store,
+        {},
+    )
+    assert links == {"work:deploy": "../../tasks/work/deploy.html", "missing:deploy": ""}
