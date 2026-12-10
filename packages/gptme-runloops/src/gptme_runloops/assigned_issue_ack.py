@@ -12,9 +12,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # ``--cleanup`` only reads and removes the acknowledgement reaction, and it is
-# also the interruption (SIGTERM) path, where a service manager's stop timeout
-# is typically well under a minute. It must not inherit the session budget.
-CLEANUP_TIMEOUT_SECONDS = 60
+# also the interruption (SIGTERM) path. Leave five seconds for finalization under
+# a 30s service stop timeout instead of inheriting the session budget. This bounds
+# the cleanup attempt; a stalled hook may not finish removing the reaction.
+CLEANUP_TIMEOUT_SECONDS = 25
 
 
 def run_assigned_issue_ack(
