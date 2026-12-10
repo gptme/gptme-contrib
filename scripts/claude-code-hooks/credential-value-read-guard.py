@@ -692,13 +692,19 @@ def _quoted_alias_risk(text: str, cwd: str | None) -> bool:
     operands. shlex joins adjacent quoted/escaped fragments within each word.
     This is an extra refusal screen, not an allowance or a nested shell parser.
     """
-    for match in _RISKY_READER_RE.finditer(text):
+    # Probe word boundaries independently: an outer substitution's quotes can
+    # be unbalanced from a candidate's perspective. Decode the executable and
+    # its operands together so literal fragments retain their shell meaning.
+    for boundary in re.finditer(r"(?:^|(?<=[\s;&|(`{]))", text):
         words = shlex.shlex(
-            text[match.end() :], posix=True, punctuation_chars="();|&<>"
+            text[boundary.end() :], posix=True, punctuation_chars="();|&<>"
         )
         words.whitespace_split = True
         words.commenters = ""
         try:
+            executable = next(words, "")
+            if os.path.basename(executable) not in _READERS:
+                continue
             for word in words:
                 # shlex has removed quoting: even a token consisting only of
                 # punctuation could be a quoted filename. Check, don't discard.

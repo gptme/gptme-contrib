@@ -809,6 +809,34 @@ def test_unparseable_quoted_alias_with_spaces(
     assert _denied(command, aliased)
 
 
+@pytest.mark.parametrize("reader", ['c"a"t', "c'a't", r"c\at", '/bin/c"a"t'])
+@pytest.mark.parametrize("context", ["{}", "echo $({})", 'echo "$({})"'])
+def test_quoted_alias_screen_normalizes_reader_words(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+    context: str,
+) -> None:
+    # Exercise lexical recognition with inert names and a stub predicate;
+    # no shell execution or credential fixture is needed for this boundary.
+    checked: list[str] = []
+    expected = str(tmp_path / "report draft")
+
+    def marked_path(path: str) -> bool:
+        checked.append(str(path))
+        return str(path) == expected
+
+    monkeypatch.setattr(guard, "_links_to_cred", marked_path)
+    command = context.format(f'{reader} "report draft"')
+    assert guard._quoted_alias_risk(command, str(tmp_path))
+    assert expected in checked
+    assert _denied(command, tmp_path)
+
+    monkeypatch.setattr(guard, "_links_to_cred", lambda path: False)
+    assert not guard._quoted_alias_risk(command, str(tmp_path))
+    assert not _denied(command, tmp_path)
+
+
 @pytest.mark.parametrize("name", ["my;settings", "my|settings", "my(settings)", ";"])
 def test_unparseable_quoted_alias_with_punctuation(aliased: Path, name: str) -> None:
     (aliased / name).symlink_to(".env")
