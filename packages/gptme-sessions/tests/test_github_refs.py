@@ -926,3 +926,133 @@ def test_checkout_does_not_invent_head_repository(tmp_path: Path) -> None:
         "gptme/gptme#50", path=idx, head_repo="timetobuildbob/gptme", head_branch="feat/fork"
     )
     assert result.sessions[0].action_counts == {"checked_out": 1}
+
+
+@pytest.mark.parametrize("group,url_kind", [("pr", "pull"), ("issue", "issues")])
+def test_create_does_not_attribute_compound_output(group: str, url_kind: str) -> None:
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_call_id="create",
+                tool_input={
+                    "command": f"printf 'https://github.com/o/r/{url_kind}/10\\n'; "
+                    f"gh {group} create -R o/r --title t --body 'Closes #30'"
+                },
+            ),
+            NormalizedMessage(
+                role="tool_result",
+                content=f"https://github.com/o/r/{url_kind}/10\n"
+                f"https://github.com/o/r/{url_kind}/20\n",
+                tool_call_id="create",
+            ),
+        ]
+    )
+    # The result has no per-command provenance. Do not invent a creation;
+    # explicit input references and body links are still useful.
+    assert not any(e.action == "created" for e in events)
+    assert any(e.action == "linked" and e.number == 30 for e in events)
+
+
+def test_git_c_does_not_change_following_gh_cwd(tmp_path: Path) -> None:
+    repo_a, repo_b = tmp_path / "a", tmp_path / "b"
+    _init_git_repo(repo_a, {"origin": ("https://github.com/o/a.git", None)})
+    _init_git_repo(repo_b, {"origin": ("https://github.com/o/b.git", None)})
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                cwd=str(repo_a),
+                tool_input={"command": f"git -C {repo_b} push origin feature && gh pr view 12"},
+            )
+        ]
+    )
+    assert [(e.repo, e.action) for e in events] == [("o/b", "pushed"), ("o/a", "viewed")]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'result="$(gh pr review 10 -R o/r --approve)"',
+        'echo "$(gh pr review 10 -R o/r --approve)"',
+        "result=`gh pr review 10 -R o/r --approve`",
+        "cat <(gh pr review 10 -R o/r --approve)",
+        'echo "$(echo $(gh pr review 10 -R o/r --approve))"',
+    ],
+)
+def test_refs_executable_substitutions(command: str) -> None:
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_input={"command": command},
+                tool_call_id="sub",
+            ),
+            NormalizedMessage(role="tool_result", content="", tool_call_id="sub"),
+        ]
+    )
+    assert [(e.repo, e.number, e.action, e.ok) for e in events] == [("o/r", 10, "reviewed", None)]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo '$(gh pr review 10 -R o/r --approve)'",
+        "echo '`gh pr review 10 -R o/r --approve`'",
+        "# $(gh pr review 10 -R o/r --approve)",
+    ],
+)
+def test_refs_literal_substitutions_are_not_actions(command: str) -> None:
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant", content="", tool_name="Bash", tool_input={"command": command}
+            )
+        ]
+    )
+    assert events == []
+
+
+def test_refs_substitution_cwd_is_isolated(tmp_path: Path) -> None:
+    repo_a, repo_b = tmp_path / "a", tmp_path / "b"
+    _init_git_repo(repo_a, {"origin": ("https://github.com/o/a.git", None)})
+    _init_git_repo(repo_b, {"origin": ("https://github.com/o/b.git", None)})
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                cwd=str(repo_a),
+                tool_input={"command": f'echo "$(cd {repo_b}; gh pr view 10)"; gh pr view 12'},
+            )
+        ]
+    )
+    assert [(e.repo, e.number, e.action) for e in events] == [
+        ("o/b", 10, "viewed"),
+        ("o/a", 12, "viewed"),
+    ]
+
+
+def test_refs_cd_still_changes_following_gh_cwd(tmp_path: Path) -> None:
+    repo_a, repo_b = tmp_path / "a", tmp_path / "b"
+    _init_git_repo(repo_a, {"origin": ("https://github.com/o/a.git", None)})
+    _init_git_repo(repo_b, {"origin": ("https://github.com/o/b.git", None)})
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                cwd=str(repo_a),
+                tool_input={"command": f"cd {repo_b} && gh pr view 12"},
+            )
+        ]
+    )
+    assert [(e.repo, e.number, e.action) for e in events] == [("o/b", 12, "viewed")]

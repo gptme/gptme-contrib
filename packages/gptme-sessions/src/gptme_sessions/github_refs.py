@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .shell_parse import (
+    _command_substitutions,
     _gh_api_args,
     _gh_api_endpoint,
     _gh_api_writes,
@@ -492,6 +493,11 @@ def _extract_from_shell(
     if not segments:
         return []
 
+    # Combined output has no per-command provenance. Do not recover creation
+    # URLs (or checkout branches) from a result shared by multiple commands.
+    if len(segments) > 1 or _command_substitutions(stripped):
+        paired_result = None
+
     # A multi-command shell call has only one final exit status, so individual
     # commands cannot inherit a blanket ok=1 or ok=0.
     if paired_result is None or len(segments) > 1:
@@ -510,14 +516,32 @@ def _extract_from_shell(
     cur_cwd = cwd
 
     for seg in segments:
-        seg_cwd = command_repo_dir(seg, cur_cwd)
-        if seg_cwd != cur_cwd:
-            cur_cwd = seg_cwd
-
         tokens = _shell_tokens(seg)
         command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
             continue
+
+        # Substitutions execute in a child shell. Neither the outer command's
+        # status/output nor a child's cwd/branch state belongs to the other.
+        if shell_depth < 8:
+            for sub in _command_substitutions(seg):
+                events.extend(
+                    _extract_from_shell(
+                        sub,
+                        cwd=cur_cwd,
+                        paired_result=None,
+                        seq=seq,
+                        ts=ts,
+                        repo_cache=repo_cache,
+                        last_pushed_branch=last_pushed_branch.copy(),
+                        shell_depth=shell_depth + 1,
+                    )
+                )
+
+        # Only an executed cd changes the shell directory for later segments.
+        # In particular, git -C is local to that invocation.
+        if command_words and command_words[0] == "cd":
+            cur_cwd = command_repo_dir(seg, cur_cwd)
 
         # Descend only into a shell's explicit -c script, never arbitrary arguments.
         if command_words and command_words[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh", "dash"}:
@@ -550,7 +574,9 @@ def _extract_from_shell(
         push_info = _parse_git_push(command_words)
         if push_info is not None:
             remote, branch = push_info
-            repo = resolve_repo_from_dir(cur_cwd, repo_cache, preferred_remote=remote)
+            repo = resolve_repo_from_dir(
+                command_repo_dir(seg, cur_cwd), repo_cache, preferred_remote=remote
+            )
             events.append(
                 RefEvent(
                     repo=repo,
