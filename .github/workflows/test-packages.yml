@@ -359,6 +359,8 @@ jobs:
 
       - name: Run coverage for all packages
         env:
+          # Use Python 3.12's PEP 669 sys.monitoring core instead of CTracer.
+          COVERAGE_CORE: sysmon
           # JSON array of package names on PRs; empty (cover everything) otherwise
           PR_PACKAGES: ${{ github.event_name == 'pull_request' && needs.discover.outputs.packages || '' }}
         run: |
@@ -375,7 +377,8 @@ jobs:
             # Only packages with both tests/ and src/
             if [ -d "$pkg/tests" ] && [ -d "$pkg/src" ]; then
               echo "=== Coverage for $name ==="
-              uv run --with pytest --with pytest-cov --with pytest-timeout pytest "$pkg/tests" \
+              uv run --with pytest --with pytest-cov --with pytest-timeout --with pytest-xdist pytest "$pkg/tests" \
+                -n auto \
                 --cov="$pkg/src" \
                 --cov-append \
                 --cov-report=term-missing \
