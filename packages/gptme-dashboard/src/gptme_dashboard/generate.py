@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
@@ -2030,6 +2031,24 @@ def collect_workspace_data(
     }
 
 
+_KNOWN_PRIORITIES = ("high", "medium", "low")
+
+
+def _priority_options(priorities: Iterable[str]) -> list[str]:
+    """Priority chips for the task index, in sort order.
+
+    Known priorities come first, then any other value present (e.g. ``urgent``)
+    alphabetically, then ``""`` (no priority) last. Every present value gets a
+    chip, so pressing a chip never hides a task that no chip can bring back.
+    A literal ``none`` priority is no priority: the URL already uses ``none``
+    as the token for ``""``, so a separate chip could not round-trip.
+    """
+    present = {"" if p == "none" else p for p in priorities}
+    known = [p for p in _KNOWN_PRIORITIES if p in present]
+    other = sorted(present - set(_KNOWN_PRIORITIES) - {""})
+    return known + other + ([""] if "" in present else [])
+
+
 def generate(
     workspace: Path,
     output: Path,
@@ -2214,11 +2233,7 @@ def generate(
             assignees=sorted(
                 {task["assigned_to"] for task in data["tasks"] if task["assigned_to"]}
             ),
-            priorities=[
-                p
-                for p in ("high", "medium", "low", "")
-                if any(task["priority"] == p for task in data["tasks"])
-            ],
+            priorities=_priority_options(task["priority"] for task in data["tasks"]),
             root_prefix="../",
         )
         tasks_index_path = output / "tasks" / "index.html"
