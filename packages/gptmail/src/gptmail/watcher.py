@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from email.parser import HeaderParser
 from pathlib import Path
 
 from gptmail.communication_utils.private_io import open_private
@@ -117,9 +118,15 @@ def sync_emails():
 
 
 def find_email_file(message_id: str) -> Path | None:
-    """Find email file by message ID."""
+    """Find the inbox file whose own ``Message-ID`` header is ``message_id``.
+
+    Replies cite the ID in ``In-Reply-To``/``References`` and bodies can quote
+    it, so searching the whole file would pick whichever came first.
+    """
     for f in INBOX_DIR.glob("*.md"):
-        if message_id in f.read_text():
+        # Parses the header block only, up to the first blank line.
+        own_id = HeaderParser().parsestr(f.read_text()).get("Message-ID", "")
+        if own_id.strip() == message_id:
             return f
     return None
 
