@@ -365,8 +365,11 @@ Denied for a gh command:
 - **Wrappers and assignments** in front of gh: `env`, `command`, `timeout`,
   `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `coproc`, `{`).
   A quoted heredoc that mentions gh is refused the same way unless every stage
-  of its pipeline is `cat`, `tee` or `gh`: anything else may run it as a script
-  (`bash <<'EOF'`, `cat <<'EOF' | sh`, `ssh host <<'EOF'`, `docker exec -i c sh`).
+  of its pipeline is `cat`, `tee` or a known gh text consumer (`gh api`, or
+  `gh pr|issue|release create|edit|comment|review`). Other gh subcommands,
+  aliases and extensions are not assumed to be data sinks: `gh cs ssh`, like
+  `bash <<'EOF'`, `cat <<'EOF' | sh`, `ssh host <<'EOF'` and `docker exec -i c sh`,
+  may run the input as a script.
 - **Missing value**: `--body`/`-b`/`--title`/`-t`/`--notes`/`-n` with nothing
   after it, or a `gh api -f`/`-F` body, title or message field with no `=`.
 
@@ -400,6 +403,11 @@ Known limits (this is a mistake guard, not a sandbox or an alias evaluator):
   `g$()h pr comment 1 -b "$(cmd)"`) are likewise outside the relevance screen.
   Treating `-b`/`-t`/`-n`/`-f`/`-F` alone as gh evidence would block ordinary
   non-gh commands user-wide; use a literal gh executable for checked calls.
+- File contents and later uses of written files are not tracked. A quoted
+  heredoc written with `cat`/`tee` is data even if a later command runs that
+  file. Write-then-run scripts are outside this mistake guard's boundary;
+  use direct gh calls for checked arguments. Refusing every later interpreter
+  merely because a body file mentions gh would also block unrelated scripts.
 - The hook only reads the command text. It never runs or expands it, so a
   dangerous substitution in a denied command is not executed.
 

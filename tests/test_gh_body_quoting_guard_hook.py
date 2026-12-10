@@ -214,6 +214,22 @@ def test_heredoc_script_running_gh_is_denied(command: str) -> None:
     assert _is_denied(command)
 
 
+@pytest.mark.parametrize(
+    "invocation",
+    [
+        "gh codespace ssh -c example",
+        "gh cs ssh -c example",
+        "gh custom-alias",
+        "gh extension exec custom",
+        "gh -R owner/repo codespace ssh -c example",
+    ],
+)
+def test_gh_execution_subcommands_are_not_heredoc_data_sinks(invocation: str) -> None:
+    # Only inspect inert command text: no remote connection or alias is run.
+    command = f"{invocation} <<'EOF'\ngh pr view 1\nEOF"
+    assert guard.evaluate(command) == guard.WRAPPER_REASON
+
+
 @pytest.mark.parametrize("command", DENIED_LATER_COMMAND)
 def test_later_gh_command_in_sequence_is_checked(command: str) -> None:
     assert _is_denied(command)
@@ -281,6 +297,9 @@ ALLOWED_GH = [
     "cat > /tmp/body.md <<'EOF'\nRun gh pr view 1 --body \"$(x)\"\nEOF",
     "tee /tmp/body.md <<'EOF'\nmentions gh\nEOF",
     "cat <<'EOF' | gh pr create --title t --body-file -\nsee gh docs\nEOF",
+    "gh -R owner/repo pr comment 1 --body-file - <<'EOF'\nsee gh docs\nEOF",
+    "gh --repo=owner/repo issue create --body-file - <<'EOF'\nsee gh docs\nEOF",
+    'gh api graphql --input - <<\'EOF\'\n{"query": "gh docs"}\nEOF',
     # Termination matters: if the tab-stripped terminator were missed, the
     # body would run to end of input and the command would be refused.
     "gh pr create --body-file - <<-'EOF'\n\tx\n\tEOF\necho done",

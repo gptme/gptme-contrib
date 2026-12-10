@@ -17,8 +17,8 @@ the command (see ``shell_tokens.py``) and denies a gh command when:
   itself;
 * gh runs behind a wrapper or assignment the guard does not interpret
   (``env``, ``command``, ``timeout``, ``xargs``, ``bash -c``, ``VAR=x gh``),
-  or a heredoc that mentions gh is fed to a pipeline with any program other
-  than ``cat``, ``tee`` or ``gh`` (``bash <<'EOF'``, ``ssh host <<'EOF'``);
+  or a heredoc that mentions gh is fed to a pipeline not known to consume
+  it as data (``bash <<'EOF'``, ``ssh host <<'EOF'``, ``gh cs ssh``);
 * a text flag or ``gh api`` text field is missing its value.
 
 Single-quoted and escaped text stays allowed, including ``'it'\\''s'``, a
@@ -118,7 +118,28 @@ _TRANSPARENT = frozenset(
 # Programs known to treat a heredoc body (or piped text) as data. Anything
 # else may run it as a script: a shell, ``ssh host``, ``docker exec -i c sh``,
 # ``su``, an interpreter reading stdin. An allowlist keeps those refused.
-_DATA_SINKS = frozenset({"cat", "tee", "gh"})
+_DATA_SINKS = frozenset({"cat", "tee"})
+
+
+def _gh_data_sink(words: tuple[Word, ...]) -> bool:
+    """Recognize built-in text consumers, not aliases, extensions or remote shells."""
+    args = [word.value for word in words[1:]]
+    while args:
+        if args[0] in ("-R", "--repo"):
+            args = args[2:]
+        elif args[0].startswith("--repo=") or args[0].startswith("-R"):
+            args = args[1:]
+        else:
+            break
+    return bool(args) and (
+        args[0] == "api"
+        or (
+            len(args) >= 2
+            and args[0] in {"pr", "issue", "release"}
+            and args[1] in {"create", "edit", "comment", "review"}
+        )
+    )
+
 
 UNSUPPORTED_REASON = (
     "Blocked: this gh command uses shell syntax the guard cannot verify "
@@ -241,7 +262,12 @@ def _only_data_sinks(stages: tuple[tuple[Word, ...], ...]) -> bool:
         if lead >= len(words):
             return False
         head = words[lead]
-        if head.dynamic or _basename(head) not in _DATA_SINKS:
+        if any(word.dynamic for word in words[lead:]):
+            return False
+        if _basename(head) == "gh":
+            if not _gh_data_sink(words[lead:]):
+                return False
+        elif _basename(head) not in _DATA_SINKS:
             return False
     return True
 
