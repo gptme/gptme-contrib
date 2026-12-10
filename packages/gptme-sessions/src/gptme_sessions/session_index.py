@@ -1346,6 +1346,7 @@ def refs_of(
     *,
     path: Path | None = None,
     min_action: str | None = None,
+    since: str | None = None,
 ) -> list[SessionRefHit]:
     """Return every GitHub ref touched by *session* (session_id or path)."""
     min_rank = 0
@@ -1356,20 +1357,19 @@ def refs_of(
         min_rank = ACTION_RANK[min_action]
 
     with closing(open_reader(path)) as conn:
-        srow = conn.execute(
-            "SELECT key, session_id, path FROM sessions WHERE session_id = ? OR path = ? LIMIT 1",
-            (session, session),
-        ).fetchone()
-        if srow is None:
-            raise SessionIndexError(f"session {session!r} not found in index")
-        skey, sid, spath = srow
+        skey, sid, _ = _resolve_session(conn, session)
+        spath = conn.execute("SELECT path FROM sessions WHERE key = ?", (skey,)).fetchone()[0]
         prefix = _session_citation_prefix(conn, skey, sid, spath)
 
-        rows = conn.execute(
+        query = (
             "SELECT repo, number, branch, kind, action, seq, ts"
-            " FROM session_refs WHERE session_key = ? ORDER BY seq",
-            (skey,),
-        ).fetchall()
+            " FROM session_refs WHERE session_key = ?"
+        )
+        params: list[Any] = [skey]
+        if since is not None:
+            query += " AND julianday(ts) >= julianday(?)"
+            params.append(since)
+        rows = conn.execute(query + " ORDER BY seq", params).fetchall()
 
         grouped: dict[tuple[str | None, int | None, str | None], list[tuple[Any, ...]]] = {}
         for row in rows:

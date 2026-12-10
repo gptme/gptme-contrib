@@ -313,10 +313,11 @@ def refs_command(
         raise click.UsageError("Provide either REF (e.g. owner/repo#123) or --session ID.")
 
     min_act = min_action.lower() if min_action else None
+    since_iso = _parse_since(since)
 
     if session_id is not None:
         try:
-            hits = session_index.refs_of(session_id, min_action=min_act)
+            hits = session_index.refs_of(session_id, min_action=min_act, since=since_iso)
         except SessionIndexError as exc:
             raise click.ClickException(_safe(str(exc)))
         if as_json:
@@ -346,7 +347,6 @@ def refs_command(
         raise click.ClickException(
             f"invalid GitHub ref {ref!r} (expected owner/repo#N or a GitHub PR/issue URL)"
         )
-    since_iso = _parse_since(since)
     head_branch: str | None = None
     try:
         res = session_index.refs_for(

@@ -10,6 +10,7 @@ number. Refs in user/system turns, tool output, or free-form body/heredoc text
 from __future__ import annotations
 
 import configparser
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,7 @@ from .shell_parse import (
     _strip_heredoc_bodies,
     command_repo_dir,
 )
+from .signals import _command_words
 from .transcript import NormalizedMessage, SessionTranscript
 
 # Strongest-first action ranking.
@@ -387,16 +389,10 @@ def _parse_gh_flags(args: list[str]) -> tuple[str | None, str | None, list[str],
 
 def _parse_git_push(tokens: list[str]) -> tuple[str | None, str | None] | None:
     """Parse ``git [-C dir] push [opts] [remote] [refspec]`` -> ``(remote, branch)``."""
-    # Find 'git' token
-    git_idx = None
-    for i, tok in enumerate(tokens):
-        if tok.rsplit("/", 1)[-1] == "git":
-            git_idx = i
-            break
-    if git_idx is None:
+    if not tokens or tokens[0].rsplit("/", 1)[-1] != "git":
         return None
     # Skip git global options to find subcommand
-    i = git_idx + 1
+    i = 1
     git_val_opts = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
     while i < len(tokens):
         t = tokens[i]
@@ -510,13 +506,14 @@ def _extract_from_shell(
             cur_cwd = seg_cwd
 
         tokens = _shell_tokens(seg)
+        command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
             continue
 
         seg_emitted_refs: set[tuple[str | None, int | None]] = set()
 
         # 1. Check `git push`
-        push_info = _parse_git_push(tokens)
+        push_info = _parse_git_push(command_words)
         if push_info is not None:
             remote, branch = push_info
             repo = resolve_repo_from_dir(cur_cwd, repo_cache, preferred_remote=remote)
@@ -537,7 +534,11 @@ def _extract_from_shell(
             continue
 
         # 2. Check `gh api`
-        api_args = _gh_api_args(seg)
+        api_args = (
+            _gh_api_args(seg)
+            if command_words and command_words[0].rsplit("/", 1)[-1] == "gh"
+            else None
+        )
         if api_args is not None:
             endpoint = _gh_api_endpoint(api_args)
             if endpoint:
@@ -574,15 +575,9 @@ def _extract_from_shell(
             continue
 
         # 3. Check `gh pr <subcmd>` / `gh issue <subcmd>`
-        gh_idx = None
-        for idx, tok in enumerate(tokens):
-            if tok.rsplit("/", 1)[-1] == "gh":
-                gh_idx = idx
-                break
-
-        if gh_idx is not None and gh_idx + 2 < len(tokens):
-            group = tokens[gh_idx + 1]
-            subcmd = tokens[gh_idx + 2]
+        if len(command_words) >= 3 and command_words[0].rsplit("/", 1)[-1] == "gh":
+            group = command_words[1]
+            subcmd = command_words[2]
             action_map = (
                 _GH_PR_ACTION_MAP
                 if group == "pr"
@@ -593,7 +588,7 @@ def _extract_from_shell(
             if action_map is not None and subcmd in action_map:
                 action = action_map[subcmd]
                 kind = "pr" if group == "pr" else "issue"
-                rest = tokens[gh_idx + 3 :]
+                rest = command_words[3:]
                 repo_flag, head_flag, bodies, positionals = _parse_gh_flags(rest)
                 default_repo = repo_flag or resolve_repo_from_dir(cur_cwd, repo_cache)
 
@@ -807,7 +802,37 @@ def extract_refs(
         paired = results_by_id.get(msg.tool_call_id) if msg.tool_call_id else None
         tool_lower = msg.tool_name.lower()
 
-        if tool_lower in _SHELL_TOOLS:
+        if tool_lower == "exec":
+            raw = (msg.tool_input or {}).get("raw", "")
+            if not isinstance(raw, str):
+                continue
+            invocations = list(re.finditer(r"tools\.exec_command\s*\(\s*", raw))
+            for i, invocation in enumerate(invocations):
+                end = invocations[i + 1].start() if i + 1 < len(invocations) else len(raw)
+                source = raw[invocation.end() : end]
+                # Match JSON string-valued properties, including JS's unquoted
+                # property names, without treating the JavaScript itself as shell.
+                properties = {}
+                for key in ("cmd", "workdir"):
+                    match = re.search(rf'(?:"{key}"|\b{key})\s*:\s*("(?:[^"\\]|\\.)*")', source)
+                    if match:
+                        try:
+                            properties[key] = json.loads(match.group(1))
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                if "cmd" in properties:
+                    events.extend(
+                        _extract_from_shell(
+                            properties["cmd"],
+                            cwd=properties.get("workdir") or msg.cwd or default_cwd,
+                            paired_result=paired if len(invocations) == 1 else None,
+                            seq=seq,
+                            ts=msg.timestamp,
+                            repo_cache=cache,
+                            last_pushed_branch=last_pushed_branch,
+                        )
+                    )
+        elif tool_lower in _SHELL_TOOLS:
             cmd = _shell_command_text(msg)
             if cmd:
                 events.extend(

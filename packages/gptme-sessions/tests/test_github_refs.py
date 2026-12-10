@@ -494,3 +494,122 @@ def test_session_index_refs_v4_rebuild_incremental_and_cli(
     assert r_rev.exit_code == 0, r_rev.output
     rev_payload = json.loads(r_rev.output)
     assert len(rev_payload) == 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo gh pr merge 55 -R gptme/gptme",
+        "printf '%s ' gh issue close 55 -R gptme/gptme",
+        "echo git push origin feat/demo",
+        "echo gh api repos/gptme/gptme/pulls/55/merge -X PUT",
+    ],
+)
+def test_command_arguments_are_not_mutations(command: str) -> None:
+    messages = [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={"command": command},
+            tool_call_id="call",
+        ),
+        NormalizedMessage(role="tool_result", content="printed", tool_call_id="call"),
+    ]
+    assert extract_refs(messages) == []
+
+
+@pytest.mark.parametrize("prefix", ["", "env LANG=C ", "timeout 30 ", "command "])
+def test_wrapped_command_is_mutation(prefix: str) -> None:
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_input={"command": prefix + "gh pr merge 55 -R gptme/gptme"},
+            )
+        ]
+    )
+    assert [(e.number, e.action) for e in events] == [(55, "merged")]
+
+
+def test_codex_custom_exec_refs(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"origin": ("https://github.com/gptme/gptme.git", None)})
+    args = json.dumps({"cmd": "gh pr review 10 --approve", "workdir": str(repo)})
+    records = [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "exec1",
+                "input": f"const r = await tools.exec_command({args});",
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "exec1",
+                "output": "Exit code: 0\nApproved",
+            },
+        },
+    ]
+    events = extract_refs(_normalize_codex(records))
+    assert [(e.repo, e.number, e.action, e.ok) for e in events] == [
+        ("gptme/gptme", 10, "reviewed", 1)
+    ]
+
+
+def test_refs_of_duplicate_session_and_since(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from click.testing import CliRunner
+    from gptme_sessions import session_index
+    from gptme_sessions.cli import cli
+
+    paths = []
+    for subdir in ("a", "b"):
+        path = tmp_path / subdir / "same.jsonl"
+        path.parent.mkdir()
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": ts,
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": f"t{number}",
+                            "name": "Bash",
+                            "input": {"command": f"gh pr view {number} -R gptme/gptme"},
+                        }
+                    ]
+                },
+            }
+            for number, ts in [(10, "2026-12-09T10:00:00Z"), (20, "2026-12-10T10:00:00Z")]
+        ]
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        paths.append(path)
+    idx = tmp_path / "index.sqlite"
+    session_index.build_index(path=idx, paths=paths)
+    with pytest.raises(session_index.SessionIndexError, match="more than one session"):
+        session_index.refs_of("same", path=idx)
+    hits = session_index.refs_of(str(paths[0]), path=idx, since="2026-12-10T00:00:00Z")
+    assert [h.number for h in hits] == [20]
+    monkeypatch.setenv(session_index.INDEX_ENV, str(idx))
+    result = CliRunner().invoke(
+        cli,
+        [
+            "refs",
+            "--session",
+            str(paths[0]),
+            "--since",
+            "2026-12-10T00:00:00Z",
+            "--json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert [h["number"] for h in json.loads(result.output)] == [20]
