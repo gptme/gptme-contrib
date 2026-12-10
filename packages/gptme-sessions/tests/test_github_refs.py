@@ -1,0 +1,471 @@
+"""Tests for github_refs: normalized-turn GitHub PR/issue reference extractor."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from gptme_sessions.github_refs import (
+    ParsedRef,
+    extract_refs,
+    extract_transcript_refs,
+    parse_ref,
+    resolve_repo_from_dir,
+)
+from gptme_sessions.transcript import NormalizedMessage, _normalize_codex, read_transcript
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("gptme/gptme#123", ParsedRef("gptme/gptme", 123, "unknown")),
+        ("GPTME/GPTME-CONTRIB#3045", ParsedRef("gptme/gptme-contrib", 3045, "unknown")),
+        ("https://github.com/gptme/gptme/pull/123", ParsedRef("gptme/gptme", 123, "pr")),
+        ("https://github.com/gptme/gptme/pull/123/", ParsedRef("gptme/gptme", 123, "pr")),
+        (
+            "https://github.com/gptme/gptme/pull/123/files",
+            ParsedRef("gptme/gptme", 123, "pr"),
+        ),
+        (
+            "https://github.com/ErikBjare/bob/issues/1971#issuecomment-7516920684",
+            ParsedRef("erikbjare/bob", 1971, "issue"),
+        ),
+        (
+            "HTTPS://GITHUB.COM/ActivityWatch/aw-webui/PULL/42/commits?w=1",
+            ParsedRef("activitywatch/aw-webui", 42, "pr"),
+        ),
+        ("not-a-ref", None),
+        ("#123", None),
+        ("https://github.com/gptme/gptme/commits/master", None),
+        ("", None),
+    ],
+)
+def test_parse_ref(raw: str, expected: ParsedRef | None) -> None:
+    assert parse_ref(raw) == expected
+
+
+def _init_git_repo(path: Path, remotes: dict[str, tuple[str, str | None]]) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    for name, (url, gh_resolved) in remotes.items():
+        subprocess.run(["git", "remote", "add", name, url], cwd=path, check=True)
+        if gh_resolved is not None:
+            subprocess.run(
+                ["git", "config", f"remote.{name}.gh-resolved", gh_resolved],
+                cwd=path,
+                check=True,
+            )
+
+
+def test_resolve_repo_prefers_gh_resolved_base(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "fork-repo"
+    _init_git_repo(
+        repo_dir,
+        {
+            "origin": ("git@github.com:TimeToBuildBob/gptme.git", None),
+            "upstream": ("https://github.com/gptme/gptme.git", "base"),
+        },
+    )
+    assert resolve_repo_from_dir(str(repo_dir)) == "gptme/gptme"
+    # Explicit preferred_remote (e.g. git push origin) resolves that remote
+    assert resolve_repo_from_dir(str(repo_dir), preferred_remote="origin") == "timetobuildbob/gptme"
+    # Missing directory -> None (never guess)
+    assert resolve_repo_from_dir(str(tmp_path / "does-not-exist")) is None
+
+
+def test_extract_refs_shell_actions_and_negatives(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "bob"
+    _init_git_repo(repo_dir, {"origin": ("https://github.com/ErikBjare/bob.git", None)})
+
+    msgs = [
+        # User/system turns with refs must be ignored
+        NormalizedMessage(role="user", content="Please check gptme/gptme#999"),
+        NormalizedMessage(
+            role="system", content="Context: https://github.com/gptme/gptme/pull/888"
+        ),
+        # 2: gh pr view with -R
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={"command": "gh pr view 12 -R gptme/gptme"},
+            tool_call_id="c1",
+            timestamp="2026-12-10T10:00:00Z",
+        ),
+        NormalizedMessage(
+            role="tool_result",
+            content="title: fix",
+            tool_result="title: fix",
+            tool_call_id="c1",
+        ),
+        # 4: gh pr merge failed -> ok=0
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={"command": "gh pr merge 55 --squash"},
+            tool_call_id="c2",
+            cwd=str(repo_dir),
+            timestamp="2026-12-10T10:01:00Z",
+        ),
+        NormalizedMessage(
+            role="tool_result",
+            content="merge failed",
+            tool_result="merge failed",
+            tool_call_id="c2",
+            is_error=True,
+        ),
+        # 6: Output-only negative: gh pr list output mentions #9 and Merged pull request #9
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={"command": "gh pr list -R gptme/gptme"},
+            tool_call_id="c3",
+        ),
+        NormalizedMessage(
+            role="tool_result",
+            content="Merged pull request #9 https://github.com/gptme/gptme/pull/9",
+            tool_result="Merged pull request #9 https://github.com/gptme/gptme/pull/9",
+            tool_call_id="c3",
+        ),
+        # 8: Heredoc body negative: refs inside cat <<'EOF' must not count
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={
+                "command": "cat <<'EOF' > /tmp/note.md\nSee gptme/gptme#777\ngh pr merge 777\nEOF"
+            },
+            tool_call_id="c4",
+        ),
+        NormalizedMessage(role="tool_result", content="", tool_result="", tool_call_id="c4"),
+        # 10: gh pr create with --body "Closes #42" -> created from result URL + linked #42
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={
+                "command": 'gh pr create -R gptme/gptme --head feat/x --title "t" --body "Closes #42 and mentions gptme/gptme#999"'
+            },
+            tool_call_id="c5",
+        ),
+        NormalizedMessage(
+            role="tool_result",
+            content="https://github.com/gptme/gptme/pull/101\n",
+            tool_result="https://github.com/gptme/gptme/pull/101\n",
+            tool_call_id="c5",
+        ),
+        # 12: Multi-command shell call -> ok=None (uncertainty preserved)
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={"command": f"cd {repo_dir} && gh pr checks 77"},
+            tool_call_id="c6",
+        ),
+        NormalizedMessage(role="tool_result", content="ok", tool_result="ok", tool_call_id="c6"),
+        # 14: Unresolved repo (missing dir) -> repo=None
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            tool_input={"command": "gh issue view 33"},
+            tool_call_id="c7",
+            cwd=str(tmp_path / "gone"),
+        ),
+        NormalizedMessage(role="tool_result", content="ok", tool_result="ok", tool_call_id="c7"),
+    ]
+
+    events = extract_refs(msgs)
+    by_action = {(e.repo, e.number, e.action): e for e in events}
+
+    assert ("gptme/gptme", 12, "viewed") in by_action
+    assert by_action[("gptme/gptme", 12, "viewed")].ok == 1
+
+    assert ("erikbjare/bob", 55, "merged") in by_action
+    assert by_action[("erikbjare/bob", 55, "merged")].ok == 0
+
+    assert ("gptme/gptme", 101, "created") in by_action
+    assert by_action[("gptme/gptme", 101, "created")].branch == "feat/x"
+    assert ("gptme/gptme", 42, "linked") in by_action
+
+    # Multi-command call retains ok=None
+    assert ("erikbjare/bob", 77, "ci") in by_action
+    assert by_action[("erikbjare/bob", 77, "ci")].ok is None
+
+    # Unresolved repo preserved as None
+    assert (None, 33, "viewed") in by_action
+
+    # Negatives must not appear
+    numbers = {e.number for e in events}
+    assert 999 not in numbers
+    assert 888 not in numbers
+    assert 9 not in numbers
+    assert 777 not in numbers
+
+
+def test_harness_fixtures_cc_codex_gptme_agy(tmp_path: Path) -> None:
+    # 1. Claude Code JSONL
+    cc_path = tmp_path / "cc.jsonl"
+    cc_lines = [
+        {
+            "type": "assistant",
+            "timestamp": "2026-12-10T10:00:00Z",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu_1",
+                        "name": "Bash",
+                        "input": {"command": "gh pr review 10 -R gptme/gptme --approve"},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "timestamp": "2026-12-10T10:00:01Z",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "Approved"}]
+            },
+        },
+    ]
+    cc_path.write_text("\n".join(json.dumps(x) for x in cc_lines) + "\n")
+    cc_events = extract_transcript_refs(read_transcript(cc_path))
+    assert len(cc_events) == 1
+    assert (cc_events[0].repo, cc_events[0].number, cc_events[0].action, cc_events[0].ok) == (
+        "gptme/gptme",
+        10,
+        "reviewed",
+        1,
+    )
+
+    # 2. Codex JSONL
+    codex_path = tmp_path / "codex.jsonl"
+    codex_lines = [
+        {"type": "session_meta", "payload": {"id": "cx1", "cwd": str(tmp_path)}},
+        {
+            "type": "response_item",
+            "timestamp": "2026-12-10T10:00:00Z",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "call_1",
+                "arguments": json.dumps({"cmd": "gh issue comment 20 -R gptme/gptme -b 'done'"}),
+            },
+        },
+        {
+            "type": "response_item",
+            "timestamp": "2026-12-10T10:00:01Z",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "Exit code: 0\nhttps://github.com/gptme/gptme/issues/20#issuecomment-1",
+            },
+        },
+    ]
+    codex_path.write_text("\n".join(json.dumps(x) for x in codex_lines) + "\n")
+    codex_events = extract_refs(_normalize_codex(codex_lines))
+    assert len(codex_events) == 1
+    assert (
+        codex_events[0].repo,
+        codex_events[0].number,
+        codex_events[0].action,
+        codex_events[0].ok,
+    ) == ("gptme/gptme", 20, "commented", 1)
+
+    # 3. gptme JSONL
+    gptme_dir = tmp_path / "2026-12-10-gptme-test"
+    gptme_dir.mkdir()
+    gptme_path = gptme_dir / "conversation.jsonl"
+    gptme_lines = [
+        {
+            "role": "assistant",
+            "content": "```shell\ngh pr diff 30 -R gptme/gptme\n```",
+            "timestamp": "2026-12-10T10:00:00Z",
+        },
+        {
+            "role": "system",
+            "content": "Ran command: `gh pr diff 30 -R gptme/gptme`\n\ndiff --git a/x b/x",
+            "timestamp": "2026-12-10T10:00:01Z",
+        },
+    ]
+    gptme_path.write_text("\n".join(json.dumps(x) for x in gptme_lines) + "\n")
+    gptme_events = extract_transcript_refs(read_transcript(gptme_path))
+    assert any((e.repo, e.number, e.action) == ("gptme/gptme", 30, "viewed") for e in gptme_events)
+
+    # 4. agy (no tool_call_id): created without URL is dropped, other rows get ok=None
+    agy_msgs = [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="run_command",
+            tool_input={"CommandLine": "gh pr create -R gptme/gptme --title x --body y"},
+            tool_call_id=None,
+        ),
+        NormalizedMessage(
+            role="tool_result",
+            content="https://github.com/gptme/gptme/pull/999",
+            tool_result="https://github.com/gptme/gptme/pull/999",
+            tool_call_id=None,
+        ),
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="run_command",
+            tool_input={"CommandLine": "gh pr view 40 -R gptme/gptme"},
+            tool_call_id=None,
+        ),
+    ]
+    agy_events = extract_refs(agy_msgs)
+    assert len(agy_events) == 1
+    assert (agy_events[0].repo, agy_events[0].number, agy_events[0].action, agy_events[0].ok) == (
+        "gptme/gptme",
+        40,
+        "viewed",
+        None,
+    )
+
+
+def test_session_index_refs_v4_rebuild_incremental_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from click.testing import CliRunner
+
+    from gptme_sessions import session_index
+    from gptme_sessions.cli import cli
+
+    assert session_index.INDEX_VERSION == 4
+    assert "session_refs" in session_index.PUBLIC_TABLES
+
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, {"origin": ("https://github.com/gptme/gptme.git", None)})
+
+    # Build two CC trajectories: one creates PR #50 on branch feat/demo, another pushes to feat/demo
+    s1 = tmp_path / "s1.jsonl"
+    s1.write_text(
+        "\n".join(
+            json.dumps(x)
+            for x in [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-10T10:00:00Z",
+                    "cwd": str(repo_dir),
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "t1",
+                                "name": "Bash",
+                                "input": {
+                                    "command": "gh pr create --head feat/demo --title t --body 'Closes #12'"
+                                },
+                            }
+                        ]
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-10T10:00:01Z",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t1",
+                                "content": "https://github.com/gptme/gptme/pull/50",
+                            }
+                        ]
+                    },
+                },
+            ]
+        )
+        + "\n"
+    )
+    s2 = tmp_path / "s2.jsonl"
+    s2.write_text(
+        "\n".join(
+            json.dumps(x)
+            for x in [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-10T11:00:00Z",
+                    "cwd": str(repo_dir),
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "t2",
+                                "name": "Bash",
+                                "input": {"command": "git push origin feat/demo"},
+                            }
+                        ]
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-10T11:00:01Z",
+                    "message": {
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "t2", "content": "pushed"}
+                        ]
+                    },
+                },
+            ]
+        )
+        + "\n"
+    )
+
+    idx_path = tmp_path / "index.sqlite"
+    # Build once, then simulate an old version-3 index (missing session_refs) to verify auto-rebuild
+    session_index.build_index(path=idx_path, paths=[s1])
+    with sqlite3.connect(idx_path) as conn:
+        conn.execute("UPDATE meta SET value = '3' WHERE key = 'version'")
+        conn.execute("DROP TABLE session_refs")
+        conn.commit()
+
+    # Incremental: rebuilds from v3 on s1, then adds s2 incrementally
+    session_index.build_index(path=idx_path, paths=[s1])
+    session_index.build_index(path=idx_path, paths=[s1, s2])
+    with sqlite3.connect(idx_path) as c_inc:
+        inc_digest = session_index.content_digest(c_inc)
+
+    # Full rebuild: s1+s2 from scratch
+    idx_full = tmp_path / "index_full.sqlite"
+    session_index.build_index(path=idx_full, paths=[s1, s2], rebuild=True)
+    with sqlite3.connect(idx_full) as c_full:
+        full_digest = session_index.content_digest(c_full)
+
+    assert inc_digest == full_digest
+
+    # refs_for maps both created (s1) and pushed (s2 via feat/demo)
+    res = session_index.refs_for("gptme/gptme#50", path=idx_path)
+    assert res.ref == "gptme/gptme#50"
+    assert res.head_branch == "feat/demo"
+    actions = {h.session_id: h.strongest_action for h in res.sessions}
+    assert actions == {"s1": "created", "s2": "pushed"}
+
+    # refs_of returns created #50 and linked #12 for s1
+    s1_refs = session_index.refs_of("s1", path=idx_path)
+    assert {(r.ref, r.strongest_action) for r in s1_refs} == {
+        ("gptme/gptme#50", "created"),
+        ("gptme/gptme#12", "linked"),
+    }
+
+    # CLI tests: refs <ref> --json and refs --session
+    monkeypatch.setenv(session_index.INDEX_ENV, str(idx_path))
+    runner = CliRunner()
+    r_fwd = runner.invoke(cli, ["refs", "https://github.com/gptme/gptme/pull/50/files", "--json"])
+    assert r_fwd.exit_code == 0, r_fwd.output
+    payload = json.loads(r_fwd.output)
+    assert payload["ref"] == "gptme/gptme#50"
+    assert len(payload["sessions"]) == 2
+
+    r_rev = runner.invoke(cli, ["refs", "--session", "s1", "--json"])
+    assert r_rev.exit_code == 0, r_rev.output
+    rev_payload = json.loads(r_rev.output)
+    assert len(rev_payload) == 2

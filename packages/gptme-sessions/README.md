@@ -255,7 +255,7 @@ resolve against `--journal-root` (default: the record's project dir).
 | Trajectories | `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
-| Provenance | `blame`, `threads`, `thread ID` |
+| Provenance | `blame`, `refs`, `threads`, `thread ID` |
 
 Run `gptme-sessions <command> --help` for options.
 
@@ -293,6 +293,38 @@ gptme-sessions blame src/hello.py --records /path/to/session-records.jsonl
 
 A runnable, self-contained demo lives in
 [`examples/sessions-blame/`](examples/sessions-blame/README.md).
+
+### Reverse lookup (`refs`)
+
+`refs` answers *"which local sessions touched `owner/repo#N`, how, when, and how do I jump back into one?"* offline from the transcript index (`session_refs` table). Unlike `blame`, it sees reviewers, mergers, CI fixers and readers, not only commit authors.
+
+```bash
+gptme-sessions refs gptme/gptme#123
+gptme-sessions refs https://github.com/gptme/gptme/pull/123/files --since 7d --min-action viewed
+gptme-sessions refs gptme/gptme#123 --gh     # opt-in gh call to resolve head branch for pushed rows
+gptme-sessions refs --session <session-id>   # everything one session touched
+gptme-sessions refs gptme/gptme#123 --json
+```
+
+Limits: `refs` only sees trajectories on **this host** and is only as fresh as the last `gptme-sessions index` run. Bare `gh` commands whose working directory is gone or ambiguous at index time are stored with `repo IS NULL` and reported in the footer rather than guessed.
+
+Abandoned-work SQL example (sessions that acted on a PR that no indexed session ever merged):
+
+```sql
+SELECT r.repo || '#' || r.number AS ref,
+       count(DISTINCT r.session_key) AS sessions,
+       max(r.ts) AS last_ts
+FROM session_refs r
+WHERE r.repo IS NOT NULL AND r.number IS NOT NULL
+  AND r.action IN ('created', 'pushed', 'reviewed', 'commented', 'edited')
+  AND NOT EXISTS (
+    SELECT 1 FROM session_refs m
+    WHERE m.repo = r.repo AND m.number = r.number AND m.action = 'merged' AND m.ok = 1
+  )
+GROUP BY r.repo, r.number
+ORDER BY last_ts DESC
+LIMIT 20;
+```
 
 ### Journal path pre-allocation
 

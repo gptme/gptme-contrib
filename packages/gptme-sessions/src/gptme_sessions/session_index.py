@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .agy import native_full_companion
+from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
@@ -47,7 +48,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 3  # Native agy normalization replaces previously empty gptme turns.
+INDEX_VERSION = 4  # Add session_refs table for offline GitHub PR/issue reverse lookup.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -114,10 +115,24 @@ END;
 CREATE TRIGGER turn_rows_ad AFTER DELETE ON turn_rows BEGIN
     INSERT INTO turns_fts(turns_fts, rowid, text) VALUES ('delete', old.id, old.text);
 END;
+CREATE TABLE session_refs (
+    session_key INTEGER NOT NULL,
+    repo TEXT,
+    number INTEGER,
+    branch TEXT,
+    kind TEXT NOT NULL,
+    action TEXT NOT NULL,
+    ok INTEGER,
+    seq INTEGER NOT NULL,
+    ts TEXT
+);
+CREATE INDEX session_refs_by_ref ON session_refs(repo, number);
+CREATE INDEX session_refs_by_branch ON session_refs(repo, branch);
+CREATE INDEX session_refs_by_session ON session_refs(session_key);
 """
 
 # What `schema` documents; the remaining objects are FTS and bookkeeping internals.
-PUBLIC_TABLES = ("sessions", "turns", "turns_fts")
+PUBLIC_TABLES = ("sessions", "turns", "turns_fts", "session_refs")
 
 
 class SessionIndexError(Exception):
@@ -382,17 +397,26 @@ class BuildStats:
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
+        conn.execute("DELETE FROM session_refs WHERE session_key = ?", row)
         conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
         conn.execute("DELETE FROM sessions WHERE key = ?", row)
 
 
-def _index_file(conn: sqlite3.Connection, path: Path, size: int, mtime_ns: int) -> bool:
+def _index_file(
+    conn: sqlite3.Connection,
+    path: Path,
+    size: int,
+    mtime_ns: int,
+    repo_cache: dict[str, str | None] | None = None,
+) -> bool:
     """(Re)index one trajectory. Returns False when it could not be parsed."""
     error = None
     transcript = None
+    refs = []
     try:
         transcript = read_transcript(path)
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
+        refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)
@@ -422,6 +446,26 @@ def _index_file(conn: sqlite3.Connection, path: Path, size: int, mtime_ns: int) 
                 for seq, m, text in rendered
             ],
         )
+        if refs:
+            conn.executemany(
+                "INSERT INTO session_refs"
+                " (session_key, repo, number, branch, kind, action, ok, seq, ts)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        cur.lastrowid,
+                        r.repo,
+                        r.number,
+                        r.branch,
+                        r.kind,
+                        r.action,
+                        r.ok,
+                        r.seq,
+                        r.ts,
+                    )
+                    for r in refs
+                ],
+            )
     # Failures are remembered too, so a broken file is retried only when it changes.
     conn.execute(
         "INSERT OR REPLACE INTO files (path, size, mtime_ns, error) VALUES (?,?,?,?)",
@@ -555,6 +599,9 @@ def content_digest(conn: sqlite3.Connection) -> str:
         " cost_usd, deliverables FROM sessions ORDER BY path",
         "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
         " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
+        "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.kind, r.action, r.ok, r.ts"
+        " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
+        " ORDER BY s.path, r.seq, r.repo, r.number, r.branch, r.action",
     ):
         for row in conn.execute(query):
             digest.update(repr(row).encode())
@@ -1090,3 +1137,282 @@ def describe(path: Path | None = None, samples: int = 2) -> list[dict[str, Any]]
                 entry["samples"] = [dict(zip(names, row)) for row in cur]
             out.append(entry)
     return out
+
+
+# ---------------------------------------------------------------------------
+# GitHub refs reverse lookup (refs_for / refs_of)
+# ---------------------------------------------------------------------------
+
+
+def resume_hint(
+    harness: str,
+    session_id: str,
+    project: str | None = None,
+    session_name: str | None = None,
+) -> str | None:
+    """Human-operated resume command hint for a session, or None if unsupported."""
+    h = (harness or "").lower()
+    if h == "claude-code":
+        prefix = f"cd {project} && " if project else ""
+        return f"{prefix}claude --resume {session_id}"
+    if h == "codex":
+        return f"codex resume {session_id}"
+    if h == "gptme":
+        name = session_name or session_id
+        return f"gptme --name {name}"
+    return None
+
+
+@dataclass
+class RefSessionHit:
+    """One session that touched a GitHub PR/issue."""
+
+    session_id: str
+    harness: str
+    strongest_action: str
+    action_counts: dict[str, int]
+    first_citation: str
+    last_citation: str
+    first_ts: str | None
+    last_ts: str | None
+    outcome: str | None
+    cost_usd: float | None
+    resume: str | None
+    project: str | None = None
+    path: str | None = None
+
+
+@dataclass
+class RefsForResult:
+    """Result of ``refs_for`` including unresolved-repo coverage count."""
+
+    ref: str
+    sessions: list[RefSessionHit]
+    unresolved_count: int
+    head_branch: str | None = None
+
+
+@dataclass
+class SessionRefHit:
+    """One GitHub ref touched by a given session (reverse of ``RefSessionHit``)."""
+
+    ref: str | None  # "owner/repo#N", "owner/repo@branch", or "#N (unresolved)"
+    repo: str | None
+    number: int | None
+    branch: str | None
+    kind: str
+    strongest_action: str
+    action_counts: dict[str, int]
+    first_citation: str
+    last_citation: str
+    first_ts: str | None
+    last_ts: str | None
+
+
+def _session_citation_prefix(
+    conn: sqlite3.Connection, session_key: int, session_id: str, path: str
+) -> str:
+    cnt = conn.execute(
+        "SELECT count(*) FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()[0]
+    return session_id if cnt == 1 else path
+
+
+def refs_for(
+    ref: str,
+    *,
+    path: Path | None = None,
+    since: str | None = None,
+    min_action: str | None = None,
+    head_branch: str | None = None,
+) -> RefsForResult:
+    """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
+
+    Matches on ``(repo, number)`` regardless of ``kind``. Also maps ``pushed``
+    branch rows to the PR using any branch recorded on ``created``/``checked_out``
+    rows for that ref (or *head_branch* when supplied by ``--gh``).
+    """
+    parsed = parse_ref(ref)
+    if parsed is None:
+        raise SessionIndexError(
+            f"invalid GitHub ref {ref!r} (expected owner/repo#N or a GitHub PR/issue URL)"
+        )
+    min_rank = 0
+    if min_action is not None:
+        if min_action not in ACTION_RANK:
+            valid = ", ".join(ACTION_RANK)
+            raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
+        min_rank = ACTION_RANK[min_action]
+
+    with closing(open_reader(path)) as conn:
+        # Discover known head branches for this PR from indexed created/checked_out rows.
+        branches: set[str] = set()
+        if head_branch:
+            branches.add(head_branch)
+        for (br,) in conn.execute(
+            "SELECT DISTINCT branch FROM session_refs"
+            " WHERE repo = ? AND number = ? AND branch IS NOT NULL",
+            (parsed.repo, parsed.number),
+        ):
+            if br:
+                branches.add(br)
+
+        # Fetch matching rows (direct ref rows + pushed branch rows).
+        params: list[Any] = [parsed.repo, parsed.number]
+        where = "(r.repo = ? AND r.number = ?)"
+        if branches:
+            placeholders = ",".join("?" for _ in branches)
+            where = f"({where} OR (r.repo = ? AND r.action = 'pushed' AND r.branch IN ({placeholders})))"
+            params.extend([parsed.repo, *sorted(branches)])
+        if since:
+            where = f"({where}) AND COALESCE(r.ts, s.started_at, '') >= ?"
+            params.append(since)
+
+        rows = conn.execute(
+            "SELECT s.key, s.session_id, s.harness, s.session_name, s.project, s.path,"
+            " s.outcome, s.cost_usd, r.action, r.seq, r.ts"
+            " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
+            f" WHERE {where}"  # noqa: S608
+            " ORDER BY s.key, r.seq",
+            params,
+        ).fetchall()
+
+        unresolved_count = conn.execute(
+            "SELECT count(*) FROM session_refs WHERE repo IS NULL AND number = ?",
+            (parsed.number,),
+        ).fetchone()[0]
+
+        grouped: dict[int, list[tuple[Any, ...]]] = {}
+        for row in rows:
+            grouped.setdefault(row[0], []).append(row)
+
+        hits: list[RefSessionHit] = []
+        for skey, srows in grouped.items():
+            _, sid, harness, sname, project, spath, outcome, cost_usd = srows[0][:8]
+            counts: dict[str, int] = {}
+            strongest = "referenced"
+            best_rank = -1
+            seqs: list[int] = []
+            timestamps: list[str] = []
+            for r in srows:
+                act, seq, ts = r[8], r[9], r[10]
+                counts[act] = counts.get(act, 0) + 1
+                rank = ACTION_RANK.get(act, 0)
+                if rank > best_rank:
+                    best_rank = rank
+                    strongest = act
+                seqs.append(seq)
+                if ts:
+                    timestamps.append(ts)
+            if best_rank < min_rank:
+                continue
+            prefix = _session_citation_prefix(conn, skey, sid, spath)
+            hits.append(
+                RefSessionHit(
+                    session_id=sid,
+                    harness=harness,
+                    strongest_action=strongest,
+                    action_counts=counts,
+                    first_citation=f"{prefix}:{min(seqs)}",
+                    last_citation=f"{prefix}:{max(seqs)}",
+                    first_ts=min(timestamps) if timestamps else None,
+                    last_ts=max(timestamps) if timestamps else None,
+                    outcome=outcome,
+                    cost_usd=cost_usd,
+                    resume=resume_hint(harness, sid, project, sname),
+                    project=project,
+                    path=spath,
+                )
+            )
+
+        hits.sort(
+            key=lambda h: (
+                -ACTION_RANK.get(h.strongest_action, 0),
+                h.last_ts or "",
+                h.session_id,
+            ),
+        )
+        return RefsForResult(
+            ref=parsed.canonical,
+            sessions=hits,
+            unresolved_count=unresolved_count,
+            head_branch=sorted(branches)[0] if branches else None,
+        )
+
+
+def refs_of(
+    session: str,
+    *,
+    path: Path | None = None,
+    min_action: str | None = None,
+) -> list[SessionRefHit]:
+    """Return every GitHub ref touched by *session* (session_id or path)."""
+    min_rank = 0
+    if min_action is not None:
+        if min_action not in ACTION_RANK:
+            valid = ", ".join(ACTION_RANK)
+            raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
+        min_rank = ACTION_RANK[min_action]
+
+    with closing(open_reader(path)) as conn:
+        srow = conn.execute(
+            "SELECT key, session_id, path FROM sessions WHERE session_id = ? OR path = ? LIMIT 1",
+            (session, session),
+        ).fetchone()
+        if srow is None:
+            raise SessionIndexError(f"session {session!r} not found in index")
+        skey, sid, spath = srow
+        prefix = _session_citation_prefix(conn, skey, sid, spath)
+
+        rows = conn.execute(
+            "SELECT repo, number, branch, kind, action, seq, ts"
+            " FROM session_refs WHERE session_key = ? ORDER BY seq",
+            (skey,),
+        ).fetchall()
+
+        grouped: dict[tuple[str | None, int | None, str | None], list[tuple[Any, ...]]] = {}
+        for row in rows:
+            key = (row[0], row[1], None if row[1] is not None else row[2])
+            grouped.setdefault(key, []).append(row)
+
+        hits: list[SessionRefHit] = []
+        for (repo, number, branch), rrows in grouped.items():
+            counts: dict[str, int] = {}
+            strongest = "referenced"
+            best_rank = -1
+            seqs: list[int] = []
+            timestamps: list[str] = []
+            kind = rrows[0][3]
+            for r in rrows:
+                act, seq, ts = r[4], r[5], r[6]
+                counts[act] = counts.get(act, 0) + 1
+                rank = ACTION_RANK.get(act, 0)
+                if rank > best_rank:
+                    best_rank = rank
+                    strongest = act
+                seqs.append(seq)
+                if ts:
+                    timestamps.append(ts)
+            if best_rank < min_rank:
+                continue
+            if number is not None:
+                label = f"{repo}#{number}" if repo else f"#{number} (unresolved)"
+            else:
+                label = f"{repo}@{branch}" if repo else f"@{branch} (unresolved)"
+            hits.append(
+                SessionRefHit(
+                    ref=label,
+                    repo=repo,
+                    number=number,
+                    branch=branch,
+                    kind=kind,
+                    strongest_action=strongest,
+                    action_counts=counts,
+                    first_citation=f"{prefix}:{min(seqs)}",
+                    last_citation=f"{prefix}:{max(seqs)}",
+                    first_ts=min(timestamps) if timestamps else None,
+                    last_ts=max(timestamps) if timestamps else None,
+                )
+            )
+        hits.sort(key=lambda h: (-ACTION_RANK.get(h.strongest_action, 0), h.ref or ""))
+        return hits

@@ -77,6 +77,7 @@ class NormalizedMessage:
     tool_call_id: str | None = None
     is_reasoning: bool = False
     usage: dict | None = None
+    cwd: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
@@ -555,6 +556,8 @@ def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
     for record in msgs:
         rec_type = record.get("type", "")
         ts = _ts_str(_parse_timestamp(record.get("timestamp", "")))
+        raw_cwd = record.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
 
         if rec_type == "assistant":
             content_list = record.get("message", {}).get("content", [])
@@ -579,12 +582,15 @@ def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
                             tool_name=tool_name,
                             tool_input=tool_input if isinstance(tool_input, dict) else {},
                             tool_call_id=item.get("id") or None,
+                            cwd=cwd,
                         )
                     )
             # Emit the text turn before tool calls (if any text)
             text = "\n".join(p for p in text_parts if p).strip()
             if text:
-                normalized.append(NormalizedMessage(role="assistant", content=text, timestamp=ts))
+                normalized.append(
+                    NormalizedMessage(role="assistant", content=text, timestamp=ts, cwd=cwd)
+                )
             normalized.extend(tool_messages)
 
         elif rec_type == "user":
@@ -682,10 +688,18 @@ def _normalize_codex(msgs: list[dict]) -> list[NormalizedMessage]:
     Developer messages map to system instructions, never assistant actions.
     """
     normalized: list[NormalizedMessage] = []
+    current_cwd: str | None = None
 
     for record in msgs:
         rec_type = record.get("type", "")
         ts = _ts_str(_parse_timestamp(record.get("timestamp", "")))
+
+        if rec_type in ("session_meta", "turn_context"):
+            payload = record.get("payload") or {}
+            raw_cwd = payload.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd:
+                current_cwd = raw_cwd
+            continue
 
         if rec_type == "response_item":
             payload = record.get("payload") or {}
@@ -723,6 +737,9 @@ def _normalize_codex(msgs: list[dict]) -> list[NormalizedMessage]:
                         tool_input = {"raw": args}
                 else:
                     tool_input = args if isinstance(args, dict) else {}
+                call_cwd = tool_input.get("workdir")
+                if not isinstance(call_cwd, str) or not call_cwd:
+                    call_cwd = current_cwd
                 normalized.append(
                     NormalizedMessage(
                         role="assistant",
@@ -731,6 +748,7 @@ def _normalize_codex(msgs: list[dict]) -> list[NormalizedMessage]:
                         tool_name=tool_name,
                         tool_input=tool_input,
                         tool_call_id=payload.get("call_id") or None,
+                        cwd=call_cwd,
                     )
                 )
 
