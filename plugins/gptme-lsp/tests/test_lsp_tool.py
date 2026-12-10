@@ -197,23 +197,35 @@ def test_register_attaches_post_edit_hooks(tmp_path):
         names = [h.name for h in registry.get_hooks(HookType.FILE_PATCH_POST)]
         assert names == ["lsp.post_patch_diagnostics"]
 
-        # Dispatch with the kwargs gptme's save and patch tools pass; an
-        # unsupported extension returns before any language server is started.
-        saved = tmp_path / "notes.txt"
-        saved.write_text("hello")
-        for hook_type, created in (
-            (HookType.FILE_SAVE_POST, True),
-            (HookType.FILE_PATCH_POST, False),
-        ):
-            msgs = trigger_hook(
-                hook_type,
-                log=None,
-                workspace=None,
-                path=saved,
-                content="hello",
-                created=created,
-            )
-            assert list(msgs or []) == []
+        # Dispatch with the kwargs gptme's save and patch tools pass. The
+        # diagnostics call is stubbed so no language server starts. A yielded
+        # sentinel proves the hook ran: gptme drops kwargs a hook does not
+        # declare, but a required parameter the tool does not pass raises a
+        # TypeError that the dispatcher swallows, leaving an empty result.
+        saved = tmp_path / "mod.py"
+        saved.write_text("x = 1\n")
+        with patch(
+            "gptme_lsp.hooks.post_save._get_quick_lsp_diagnostics",
+            return_value="SENTINEL-DIAG",
+        ) as diag:
+            for hook_type, created in (
+                (HookType.FILE_SAVE_POST, True),
+                (HookType.FILE_PATCH_POST, False),
+            ):
+                msgs = list(
+                    trigger_hook(
+                        hook_type,
+                        log=None,
+                        workspace=None,
+                        path=saved,
+                        content="x = 1\n",
+                        created=created,
+                    )
+                    or []
+                )
+                assert len(msgs) == 1, (hook_type, msgs)
+                assert "SENTINEL-DIAG" in msgs[0].content
+        assert diag.call_count == 2
     finally:
         set_registry(old)
 
