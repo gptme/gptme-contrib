@@ -50,6 +50,20 @@ fi
 # --git-common-dir may be relative to REPO, not to our cwd.
 COMMON_DIR="$(cd "$REPO" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
 
+# Read the common file directly: --show-toplevel follows a leaked core.worktree
+# and can point at another session's files (or a directory that no longer exists).
+# Only conventional main-checkout .git directories qualify. Submodules and
+# separate-git-dir repositories legitimately use core.worktree; leave them alone.
+if [ "$(basename "$COMMON_DIR")" = ".git" ] &&
+  git config --file "$COMMON_DIR/config" --get-all core.worktree >/dev/null 2>&1; then
+  echo "warning: core.worktree is set in shared config $COMMON_DIR/config" >&2
+  echo "Git may be showing another worktree's files as this checkout's changes." >&2
+  echo "Do not restore those files or bypass hooks with --no-verify." >&2
+  echo "Preserve the config and coordinate with other sessions before repair." >&2
+  printf 'After confirming this is an unintended redirect, repair with:\n  git config --file %q --unset-all core.worktree\n' "$COMMON_DIR/config" >&2
+  exit 1
+fi
+
 if [ -n "$(git -C "$REPO" config --get core.hooksPath || true)" ]; then
   HOOKS_PATH_SET=1
 else

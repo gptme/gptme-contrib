@@ -17,6 +17,19 @@ existing different hook is kept as `pre-commit.bak.<timestamp>`; `--check`
 reports what is missing and exits 1. All four helpers need `flock`
 (macOS: `brew install flock`). See `lessons/workflow/shared-checkout-git-safety.md`.
 
+Both setup and `--check` refuse a `core.worktree` entry in a conventional main
+checkout's shared `.git/config`, before changing config or installing hooks.
+Run `--check` at session startup, **before** pull, status-based cleanup or restore:
+a leaked value can make the main checkout show another worktree's files as its
+own dirty changes, even when the target no longer exists. The warning names the
+common config and prints a shell-quoted, file-anchored repair command. Preserve
+that config and coordinate with other sessions before deciding to unset the
+value; do not restore the apparent dirty files or bypass hooks with `--no-verify`.
+This check never repairs automatically and does not identify the writer.
+Submodule/separate-git-dir configs and per-worktree `config.worktree` entries
+are not flagged. It is an explicit setup/startup check, not a periodic monitor
+or a new commit-hook check; existing installations must invoke `--check` to use it.
+
 ## Committing from a dirty shared checkout
 
 `git-safe-commit` refuses to run pre-commit while other files have unstaged

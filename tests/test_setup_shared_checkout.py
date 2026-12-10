@@ -46,6 +46,21 @@ def _run(repo: Path, *args: str, home: Path) -> subprocess.CompletedProcess[str]
     )
 
 
+@pytest.fixture(autouse=True)
+def isolate_git_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These real-Git fixtures can run inside a commit hook. Never let a fixture's
+    # git init/config follow the parent hook's repository/index routing.
+    for key in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     path = tmp_path / "repo"
@@ -265,3 +280,101 @@ def test_rejects_non_repo(tmp_path: Path) -> None:
     result = _run(tmp_path, home=tmp_path)
     assert result.returncode == 2
     assert "not a git repository" in result.stderr
+
+
+@pytest.mark.parametrize("entrypoint", ["main", "linked"])
+@pytest.mark.parametrize("target", ["linked", "missing"])
+@pytest.mark.parametrize("check", [True, False])
+def test_shared_core_worktree_is_refused_without_mutation(
+    repo: Path, tmp_path: Path, entrypoint: str, target: str, check: bool
+) -> None:
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+    linked = tmp_path / "linked checkout"
+    _git(repo, "worktree", "add", "-q", "--detach", str(linked))
+    assert _run(repo, home=tmp_path).returncode == 0
+    config = repo / ".git" / "config"
+    destination = linked if target == "linked" else tmp_path / "missing checkout"
+    _git(repo, "config", "--local", "core.worktree", str(destination))
+    before = config.read_bytes()
+    root = repo if entrypoint == "main" else linked
+    result = _run(root, *(["--check"] if check else []), home=tmp_path)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "core.worktree" in result.stderr
+    assert str(config) in result.stderr
+    assert "Do not restore" in result.stderr
+    assert "--no-verify" in result.stderr
+    assert "--unset-all core.worktree" in result.stderr
+    assert config.read_bytes() == before
+    assert "ok:" not in result.stdout
+
+
+def test_submodule_core_worktree_is_not_a_shared_config_leak(
+    repo: Path, tmp_path: Path
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _git(source, "init", "-q")
+    _git(
+        source,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    )
+    _git(
+        repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(source),
+        "sub",
+    )
+    sub = repo / "sub"
+    config = repo / ".git" / "modules" / "sub" / "config"
+    before = config.read_bytes()
+    assert _git(sub, "config", "--get", "core.worktree")
+    assert _run(sub, home=tmp_path).returncode == 0
+    assert _run(sub, "--check", home=tmp_path).returncode == 0
+    # Setup changes its safety settings, but must preserve core.worktree.
+    assert _git(sub, "config", "--get", "core.worktree") == "../../../sub"
+    assert b"worktree = ../../../sub" in before
+
+
+def test_separate_git_dir_core_worktree_is_preserved(tmp_path: Path) -> None:
+    repo = tmp_path / "checkout"
+    gitdir = tmp_path / "metadata"
+    repo.mkdir()
+    _git(repo, "init", "-q", "--separate-git-dir", str(gitdir))
+    _git(repo, "config", "core.worktree", str(repo))
+    assert _run(repo, home=tmp_path).returncode == 0
+    before = (gitdir / "config").read_bytes()
+    assert _run(repo, "--check", home=tmp_path).returncode == 0
+    assert (gitdir / "config").read_bytes() == before
+
+
+def test_per_worktree_core_worktree_is_not_a_shared_config_leak(
+    repo: Path, tmp_path: Path
+) -> None:
+    _git(repo, "config", "extensions.worktreeConfig", "true")
+    _git(repo, "config", "--worktree", "core.worktree", str(repo))
+    assert _run(repo, home=tmp_path).returncode == 0
+    assert _run(repo, "--check", home=tmp_path).returncode == 0
+    assert _git(repo, "config", "--worktree", "core.worktree") == str(repo)
+
+
+def test_shared_core_worktree_equal_to_main_is_warned_not_removed(
+    repo: Path, tmp_path: Path
+) -> None:
+    _git(repo, "config", "core.worktree", str(repo))
+    before = (repo / ".git" / "config").read_bytes()
+    result = _run(repo, "--check", home=tmp_path)
+    assert result.returncode == 1
+    assert "core.worktree is set" in result.stderr
+    assert (repo / ".git" / "config").read_bytes() == before
