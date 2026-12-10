@@ -24,6 +24,7 @@ from .shell_parse import (
     _shell_tokens,
     _split_shell_segments,
     _strip_heredoc_bodies,
+    _subshell_spans,
     command_repo_dir,
 )
 from .signals import _codex_output_metadata, _command_words
@@ -489,13 +490,26 @@ def _extract_from_shell(
     """Extract RefEvents from one shell tool call."""
     # Preserve raw heredoc text only for linked-issue extraction on create/comment/edit.
     stripped = _strip_heredoc_bodies(cmd)
+    # Keep parenthesized shell groups intact so their cwd/branch changes cannot
+    # escape into later commands. Nested groups are handled by recursion.
+    spans = _subshell_spans(stripped)
+    groups = [
+        (a, b)
+        for a, b in spans
+        if not any(x < a < b < y for x, y in spans) and (a == 0 or stripped[a - 1] not in "$<>")
+    ]
+    subshells = {}
+    for a, b in sorted(groups, reverse=True):
+        marker = f"__REFS_SUBSHELL_{a}__"
+        subshells[marker] = stripped[a + 1 : b]
+        stripped = stripped[:a] + marker + stripped[b + 1 :]
     segments = [s for s in _split_shell_segments(stripped) if s.strip()]
     if not segments:
         return []
 
     # Combined output has no per-command provenance. Do not recover creation
     # URLs (or checkout branches) from a result shared by multiple commands.
-    if len(segments) > 1 or _command_substitutions(stripped):
+    if len(segments) > 1 or subshells or _command_substitutions(stripped):
         paired_result = None
 
     # A multi-command shell call has only one final exit status, so individual
@@ -519,6 +533,21 @@ def _extract_from_shell(
         tokens = _shell_tokens(seg)
         command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
+            continue
+        if seg.strip() in subshells:
+            if shell_depth < 8:
+                events.extend(
+                    _extract_from_shell(
+                        subshells[seg.strip()],
+                        cwd=cur_cwd,
+                        paired_result=None,
+                        seq=seq,
+                        ts=ts,
+                        repo_cache=repo_cache,
+                        last_pushed_branch=last_pushed_branch.copy(),
+                        shell_depth=shell_depth + 1,
+                    )
+                )
             continue
 
         # Substitutions execute in a child shell. Neither the outer command's
@@ -569,6 +598,11 @@ def _extract_from_shell(
             continue
 
         seg_emitted_refs: set[tuple[str | None, int | None]] = set()
+
+        # A branch-changing command invalidates earlier implicit-head evidence.
+        if command_words and command_words[0].rsplit("/", 1)[-1] == "git":
+            if any(word in {"switch", "checkout"} for word in command_words[1:]):
+                last_pushed_branch.clear()
 
         # 1. Check `git push`
         push_info = _parse_git_push(command_words)
@@ -882,7 +916,11 @@ def extract_refs(
                 paired.tool_result or paired.content or "",
                 allow_legacy_exec_command=tool_lower == "exec_command",
             )
-            if exit_code is not None:
+            if re.search(
+                r"Process running with session ID \d+", paired.tool_result or paired.content or ""
+            ):
+                paired = None  # async acknowledgment is not a completed command
+            elif exit_code is not None:
                 paired = replace(paired, is_error=paired.is_error or exit_code != 0)
 
         if tool_lower == "exec":

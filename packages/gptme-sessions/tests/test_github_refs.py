@@ -1056,3 +1056,77 @@ def test_refs_cd_still_changes_following_gh_cwd(tmp_path: Path) -> None:
         ]
     )
     assert [(e.repo, e.number, e.action) for e in events] == [("o/b", 12, "viewed")]
+
+
+def test_refs_parenthesized_subshell_cwd_is_isolated(tmp_path: Path) -> None:
+    repo_a, repo_b = tmp_path / "a", tmp_path / "b"
+    _init_git_repo(repo_a, {"origin": ("https://github.com/o/a.git", None)})
+    _init_git_repo(repo_b, {"origin": ("https://github.com/o/b.git", None)})
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                cwd=str(repo_a),
+                tool_input={"command": f"(cd {repo_b}; gh pr view 10); gh pr view 12"},
+            )
+        ]
+    )
+    assert [(e.repo, e.number, e.action) for e in events] == [
+        ("o/b", 10, "viewed"),
+        ("o/a", 12, "viewed"),
+    ]
+
+
+def test_refs_running_codex_merge_is_not_success() -> None:
+    records = [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "exec_command",
+                "call_id": "c",
+                "arguments": json.dumps({"cmd": "gh pr merge 55 -R o/r"}),
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c",
+                "output": "Process running with session ID 123\nOutput:\n",
+            },
+        },
+    ]
+    events = extract_refs(_normalize_codex(records))
+    assert [(e.number, e.action, e.ok) for e in events] == [(55, "merged", None)]
+
+
+def test_refs_branch_switch_invalidates_push_inference(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"origin": ("https://github.com/o/r.git", None)})
+    messages = [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            cwd=str(repo),
+            tool_call_id=str(i),
+            tool_input={"command": cmd},
+        )
+        for i, cmd in enumerate(
+            [
+                "git push origin feature-a",
+                "git switch feature-b",
+                "gh pr create --title t --body b",
+            ]
+        )
+    ]
+    messages.append(
+        NormalizedMessage(
+            role="tool_result", content="https://github.com/o/r/pull/20", tool_call_id="2"
+        )
+    )
+    created = next(e for e in extract_refs(messages) if e.action == "created")
+    assert created.branch is None
