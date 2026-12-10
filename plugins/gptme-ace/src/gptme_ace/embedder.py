@@ -12,6 +12,7 @@ FAISS for efficient vector search (with numpy fallback).
 """
 
 import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -22,21 +23,15 @@ from typing import Any, Dict, List, Tuple
 import click
 import numpy as np
 
-try:
-    from sentence_transformers import (
-        SentenceTransformer,  # type: ignore[import-not-found]
-    )
-
-    SENTENCE_TRANSFORMERS_AVAILABLE = True
-except ImportError:
-    SENTENCE_TRANSFORMERS_AVAILABLE = False
-
-try:
-    import faiss  # type: ignore[import-not-found]
-
-    FAISS_AVAILABLE = True
-except ImportError:
-    FAISS_AVAILABLE = False
+# sentence-transformers and faiss are optional and slow to import (~8 s for
+# sentence-transformers with torch/transformers). This module is imported by
+# the plugin entry point, so importing them here would tax every gptme start
+# where gptme-ace[embeddings] is installed. Check availability without
+# importing; import at first use.
+SENTENCE_TRANSFORMERS_AVAILABLE = (
+    importlib.util.find_spec("sentence_transformers") is not None
+)
+FAISS_AVAILABLE = importlib.util.find_spec("faiss") is not None
 
 
 class LessonEmbedder:
@@ -171,6 +166,10 @@ class LessonEmbedder:
             return False
 
         if self.model is None:
+            from sentence_transformers import (  # type: ignore[import-not-found]
+                SentenceTransformer,
+            )
+
             print(f"Loading model: {self.model_name}...")
             self.model = SentenceTransformer(self.model_name)
         return True
@@ -183,6 +182,8 @@ class LessonEmbedder:
         index_path = self.embeddings_dir / "index.faiss"
 
         if FAISS_AVAILABLE:
+            import faiss  # type: ignore[import-not-found]
+
             if index_path.exists():
                 self.index = faiss.read_index(str(index_path))
             else:
@@ -202,6 +203,8 @@ class LessonEmbedder:
         index_path = self.embeddings_dir / "index.faiss"
 
         if FAISS_AVAILABLE and self.index is not None:
+            import faiss  # type: ignore[import-not-found]
+
             faiss.write_index(self.index, str(index_path))
         elif self.index is not None:
             # Fallback: save numpy embeddings
@@ -335,6 +338,8 @@ class LessonEmbedder:
         # Initialize index if needed
         if self.index is None:
             if FAISS_AVAILABLE:
+                import faiss  # type: ignore[import-not-found]
+
                 dim = self.config["embedding_dim"]
                 self.index = faiss.IndexFlatL2(dim)
             else:
