@@ -108,3 +108,23 @@ assert instance.check_new_lesson('query') == []
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_import_defers_numpy_until_first_use():
+    # numpy is ~40 ms of every gptme start; only embedding/analytics calls need it.
+    code = """
+import sys
+import gptme_ace
+from gptme_ace import embedder, hybrid_retriever, retrieval_analytics
+assert 'numpy' not in sys.modules, 'numpy imported at plugin load'
+score = hybrid_retriever.semantic_score(
+    embedder.np.array([1.0, 0.0]), embedder.np.array([1.0, 0.0])
+)
+assert 'numpy' in sys.modules
+assert abs(score - 1.0) < 1e-9
+"""
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr

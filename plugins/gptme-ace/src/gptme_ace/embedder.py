@@ -11,6 +11,8 @@ Uses Sentence-BERT for local, free, fast embeddings.
 FAISS for efficient vector search (with numpy fallback).
 """
 
+from __future__ import annotations
+
 import hashlib
 import importlib.util
 import json
@@ -18,10 +20,14 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
 import click
-import numpy as np
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    from ._lazy_numpy import np  # numpy loads on first use (~40 ms)
 
 # sentence-transformers and faiss are optional and slow to import (~8 s for
 # sentence-transformers with torch/transformers). This module is imported by

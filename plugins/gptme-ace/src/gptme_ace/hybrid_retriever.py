@@ -3,12 +3,17 @@
 Implements Phase 5.2 of ACE context optimization.
 """
 
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    from ._lazy_numpy import np  # numpy loads on first use (~40 ms)
 
 
 @dataclass
