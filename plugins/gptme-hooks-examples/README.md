@@ -14,12 +14,6 @@ posts a system message on every hook it handles.
 - Yielding `Message`s from a hook
 - Priorities (higher runs first)
 
-> **Heads-up:** `tool_pre_execute_hook` in `example_hooks.py` still uses the
-> older `(log, workspace, tool_use)` signature. Current gptme calls
-> `TOOL_EXECUTE_PRE` hooks with a single `ToolExecutePreData` argument (see
-> [signatures](#hook-signatures) below). For an up-to-date tool hook, see
-> [gptme-action-receipts](../gptme-action-receipts/README.md).
-
 For real-world hook plugins in this repo, see
 [gptme-action-receipts](../gptme-action-receipts/README.md) (`TOOL_EXECUTE_PRE`
 audit + gate) and
@@ -83,8 +77,9 @@ def register():
 Hooks are generators; a hook that only observes can `return` without yielding.
 Yielded `Message`s are added to the conversation. `StopPropagation()` (no
 arguments) stops lower-priority hooks of the same type; it does **not** cancel
-the tool call itself. Allowing or skipping a tool call goes through gptme's
-confirmation mechanism (`TOOL_CONFIRM` hooks returning a `ConfirmationResult`).
+the tool call itself. To deny execution from a `TOOL_EXECUTE_PRE` hook, call
+`data.deny(reason)`. Interactive confirmation goes through `TOOL_CONFIRM` hooks
+returning a `ConfirmationResult`.
 
 ## Hook signatures
 

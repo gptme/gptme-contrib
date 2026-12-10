@@ -3,6 +3,7 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+from gptme.hooks.types import ToolExecutePreData
 from gptme.message import Message
 from gptme_example_hooks.hooks.example_hooks import (
     message_post_process_hook,
@@ -47,7 +48,8 @@ def test_tool_pre_execute_hook():
     mock_tool_use.tool = "shell"
     mock_tool_use.content = "echo 'test'"
 
-    messages = list(tool_pre_execute_hook(mock_log, workspace, mock_tool_use))
+    data = ToolExecutePreData(log=mock_log, workspace=workspace, tool_use=mock_tool_use)
+    messages = list(tool_pre_execute_hook(data))
 
     assert len(messages) == 1
     assert messages[0].role == "system"
