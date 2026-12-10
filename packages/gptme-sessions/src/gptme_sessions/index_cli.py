@@ -228,4 +228,128 @@ def schema_command(as_json: bool) -> None:
     click.echo("For an id prefix use GLOB 'abc*' (indexed), not LIKE 'abc%'.")
 
 
-index_commands = (index_command, read_command, sql_command, schema_command)
+@click.command("refs")
+@click.argument("ref", required=False, default=None)
+@click.option(
+    "--session", "session_ref", default=None, help="Show all GitHub refs touched by one session"
+)
+@click.option(
+    "--since", default=None, help="Only include activity since e.g. '7d', '2h', or '2026-12-01'"
+)
+@click.option(
+    "--min-action",
+    default=None,
+    help="Minimum action strength ('acted', 'viewed', 'created', 'merged', ...)",
+)
+@click.option(
+    "--gh",
+    "use_gh",
+    is_flag=True,
+    help="Allow one 'gh pr view' call to resolve a PR head branch for push matching",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+def refs_command(
+    ref: str | None,
+    session_ref: str | None,
+    since: str | None,
+    min_action: str | None,
+    use_gh: bool,
+    as_json: bool,
+) -> None:
+    """Reverse-lookup which sessions touched a GitHub PR or issue.
+
+    \b
+    Examples:
+        gptme-sessions refs gptme/gptme#123
+        gptme-sessions refs https://github.com/gptme/gptme/pull/123 --since 7d --min-action acted
+        gptme-sessions refs --session <session_id>
+    """
+    if bool(ref) == bool(session_ref):
+        raise click.UsageError(
+            "Provide either REF (owner/repo#N or URL) or --session <id>, not both."
+        )
+
+    try:
+        if session_ref:
+            res = session_index.refs_of(session_ref, min_action=min_action)
+            if as_json:
+                click.echo(json.dumps(dataclasses.asdict(res), indent=2))
+                return
+            click.echo(_safe(f"{res.session_id}  [{res.harness}]  ({len(res.refs)} ref(s))"))
+            for t in res.refs:
+                label = (
+                    f"{t.repo or '<unresolved>'}#{t.number}"
+                    if t.number is not None
+                    else f"{t.repo or '<unresolved>'}:{t.branch}"
+                )
+                counts = ", ".join(f"{k}:{v}" for k, v in t.action_counts.items())
+                cite = (
+                    t.first_citation
+                    if t.first_citation == t.last_citation
+                    else f"{t.first_citation}..{t.last_citation}"
+                )
+                span = ""
+                if t.first_ts:
+                    span = (
+                        t.first_ts[:16]
+                        if not t.last_ts or t.first_ts[:16] == t.last_ts[:16]
+                        else f"{t.first_ts[:16]}..{t.last_ts[:16]}"
+                    )
+                click.echo(
+                    _safe(f"  {t.strongest_action:<11} {label:<32} ({counts})  {cite}  {span}")
+                )
+            if res.unresolved_count:
+                click.echo(
+                    f"\n({res.unresolved_count} unresolved-repo row(s) in this session)",
+                    err=True,
+                )
+            return
+
+        assert ref is not None
+        fwd = session_index.refs_for(
+            ref,
+            since=since,
+            min_action=min_action,
+            use_gh=use_gh,
+        )
+    except SessionIndexError as exc:
+        raise click.ClickException(_safe(str(exc)))
+
+    if as_json:
+        click.echo(json.dumps(dataclasses.asdict(fwd), indent=2))
+        return
+
+    branch_note = f"  branches={','.join(fwd.branches)}" if fwd.branches else ""
+    click.echo(_safe(f"{fwd.ref}  ({len(fwd.sessions)} session(s)){branch_note}"))
+    for s in fwd.sessions:
+        counts = ", ".join(f"{k}:{v}" for k, v in s.action_counts.items())
+        cite = (
+            s.first_citation
+            if s.first_citation == s.last_citation
+            else f"{s.first_citation}..{s.last_citation}"
+        )
+        span = ""
+        if s.first_ts:
+            span = (
+                s.first_ts[:16]
+                if not s.last_ts or s.first_ts[:16] == s.last_ts[:16]
+                else f"{s.first_ts[:16]}..{s.last_ts[:16]}"
+            )
+        meta_parts = [s.harness]
+        if s.outcome:
+            meta_parts.append(s.outcome)
+        if s.cost_usd is not None:
+            meta_parts.append(f"${s.cost_usd:.2f}")
+        meta = " ".join(meta_parts)
+        click.echo(_safe(f"  {s.strongest_action:<11} {cite:<28} [{meta}]  ({counts})  {span}"))
+        if s.resume_hint:
+            click.echo(_safe(f"              resume: {s.resume_hint}"))
+    if fwd.unresolved_matching_number or fwd.unresolved_total:
+        click.echo(
+            f"\n(unresolved-repo rows: {fwd.unresolved_matching_number} with #{fwd.number},"
+            f" {fwd.unresolved_total} total in index)",
+            err=True,
+        )
+
+
+index_commands = (index_command, read_command, sql_command, schema_command, refs_command)

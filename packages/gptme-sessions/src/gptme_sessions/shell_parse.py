@@ -18,9 +18,9 @@ has_git_push_command(cmd) -> bool
 from __future__ import annotations
 
 import os.path
-
 import re
-from typing import Any
+import shlex
+from typing import Any, NamedTuple
 
 # ---------------------------------------------------------------------------
 # Optional tree-sitter-bash parser
@@ -411,3 +411,590 @@ def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
             step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
         )
     return here
+
+
+# ---------------------------------------------------------------------------
+# Shell segmentation, tokenization, heredoc stripping, and gh api parsing
+# ---------------------------------------------------------------------------
+
+
+def _subst_end(cmd: str, i: int) -> int:
+    """Index just past the substitution starting at ``cmd[i]``.
+
+    ``cmd[i]`` is ``$``/``<``/``>`` followed by ``(``, or a backtick.
+    Quotes inside the body are honoured when matching the closing paren.
+    """
+    n = len(cmd)
+    if cmd[i] == "`":
+        end = cmd.find("`", i + 1)
+        return n if end < 0 else end + 1
+    j, depth, inner = i + 2, 1, None
+    while j < n:
+        d = cmd[j]
+        if d == "\\" and inner != "'":
+            j += 2
+            continue
+        if inner:
+            if d == inner:
+                inner = None
+        elif d in "'\"":
+            inner = d
+        elif d == "(":
+            depth += 1
+        elif d == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return n
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Split a shell command on ``|``, ``||``, ``&&``, ``;`` and newlines.
+
+    Operators inside single or double quotes are literal text, not separators,
+    so ``--jq '.a | .b' -f body=x`` stays one segment. Backslash escapes are
+    honoured outside single quotes. Not a full shell parser: an unterminated
+    quote just runs to the end of the command.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and quote != "'" and i + 1 < n:
+            buf.append(cmd[i : i + 2])
+            i += 2
+            continue
+        if quote != "'" and (
+            c == "`" or (c in "$<>" and cmd[i + 1 : i + 2] == "(" and (c == "$" or not quote))
+        ):
+            # A substitution is one word of this command: operators inside
+            # it (``$(printf 1 | cat)``) belong to the inner command.
+            end = _subst_end(cmd, i)
+            buf.append(cmd[i:end])
+            i = end
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+            buf.append(c)
+        elif c in "'\"":
+            quote = c
+            buf.append(c)
+        elif c == "#" and (not buf or buf[-1] in (" ", "\t", "(")):
+            # Unquoted comment: operators in it are not separators. Skip to
+            # the newline, which still ends the segment.
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        elif c in "|&;\n":
+            if c == "&" and (cmd[i + 1 : i + 2] == ">" or (buf and buf[-1] in "<>")):
+                buf.append(c)  # redirect (2>&1, &>, >&), not a separator
+            else:
+                segments.append("".join(buf))
+                buf = []
+                if c in "|&" and cmd[i + 1 : i + 2] == c:
+                    i += 1
+        else:
+            buf.append(c)
+        i += 1
+    segments.append("".join(buf))
+    return segments
+
+
+def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
+    """Bodies of ``$(...)``, backtick and ``<(...)``/``>(...)`` substitutions
+    that bash would execute.
+
+    Substitutions run unquoted and inside double quotes
+    (``x="$(gh api ... -f body=x)"``) but not inside single quotes or shell
+    comments, so ``printf '$(gh api ... -f x)'`` yields nothing. Process
+    substitution only happens unquoted. Only
+    outermost bodies are returned; callers recurse for nested ones.
+    In an unquoted heredoc, quotes and comment markers are literal and only
+    command substitutions (not process substitutions) expand.
+    """
+    bodies: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if heredoc:
+            if c == "`" or cmd.startswith("$(", i):
+                end = _subst_end(cmd, i)
+                offset, closing = (1, "`") if c == "`" else (2, ")")
+                body_end = end - 1 if cmd[end - 1 : end] == closing else end
+                bodies.append(cmd[i + offset : body_end])
+                i = end
+                continue
+            i += 1
+            continue
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif (c == "$" or (c in "<>" and quote is None)) and cmd[i + 1 : i + 2] == "(":
+            end = _subst_end(cmd, i)
+            body_end = end - 1 if cmd[end - 1 : end] == ")" else end
+            bodies.append(cmd[i + 2 : body_end])
+            i = end
+            continue
+        elif c == "`":
+            end = _subst_end(cmd, i)
+            body_end = end - 1 if cmd[end - 1 : end] == "`" else end
+            bodies.append(cmd[i + 1 : body_end])
+            i = end
+            continue
+        elif quote == '"':
+            if c == '"':
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n(;|&"):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        i += 1
+    return bodies
+
+
+def _shell_tokens(segment: str) -> list[str]:
+    """Shell words of a segment, with unquoted grouping/redirect punctuation
+    split into tokens of its own (``(gh ... -X GET)`` -> ``GET``, ``)``).
+
+    shlex's own comment handling is disabled: it treats a mid-word ``#`` as a
+    comment (``-H X-Issue:#5 -f body=x`` would lose ``-f``), whereas bash
+    only starts a comment at a word boundary. Segments come from
+    ``_split_shell_segments``, which already drops real comments.
+    """
+    lexer = shlex.shlex(segment, posix=True, punctuation_chars="();<>|&")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return segment.split()
+
+
+def _mask_substitutions(segment: str) -> str:
+    """Replace each substitution in the raw segment with one opaque word.
+
+    Process substitution (``<(...)``/``>(...)``), command substitution
+    (``body=$(...)``) and backticks are separate commands whose output or
+    path becomes part of a single argument, so ``--input <(gh api -X GET
+    ...)`` or ``-f body=$(gh api -X GET ...)`` must not lend the inner
+    ``-X GET`` to the outer invocation. ``_command_substitutions`` checks each
+    body as a command of its own. Masking happens before quote removal, so a
+    single-quoted backtick (``--jq '"`"'``) stays literal data.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(segment)
+    while i < n:
+        c = segment[i]
+        if c == "\\" and quote != "'" and i + 1 < n:
+            out.append(segment[i : i + 2])
+            i += 2
+            continue
+        if quote != "'" and (
+            c == "`" or (c in "$<>" and segment[i + 1 : i + 2] == "(" and (c == "$" or not quote))
+        ):
+            out.append("/dev/fd/63" if c in "<>" else "SUBST")
+            i = _subst_end(segment, i)
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _paren_delta(tok: str) -> int:
+    """Net ``(`` minus ``)`` of an unquoted punctuation token, else 0."""
+    if tok and not tok.strip("();<>|&"):
+        return tok.count("(") - tok.count(")")
+    return 0
+
+
+class _GhApiArgs(NamedTuple):
+    options: list[tuple[str, str | None]]  # (long name, value)
+    positionals: list[str]
+    value_indices: set[int]  # args indices consumed as a separate option value
+    invalid: bool  # gh would reject the flags (unknown shorthand) and send nothing
+
+
+# Short flags of ``gh api`` (see ``gh api --help``), mapped to long names.
+_GH_API_SHORT_VALUE = {
+    "F": "--field",
+    "H": "--header",
+    "q": "--jq",
+    "X": "--method",
+    "p": "--preview",
+    "f": "--raw-field",
+    "t": "--template",
+}
+_GH_API_SHORT_BOOL = {"i": "--include"}
+_GH_API_LONG_VALUE = frozenset({"--cache", "--hostname", "--input", *_GH_API_SHORT_VALUE.values()})
+
+
+def _gh_api_parse(args: list[str]) -> _GhApiArgs:
+    """Parse ``gh api`` arguments the way gh's flag parser (pflag) does.
+
+    Long options take ``--opt value`` or ``--opt=value``. Short boolean flags
+    cluster with a trailing value flag (``-if body=x``, ``-iXPOST``,
+    ``-X=POST``); the value of an option is never read as a flag
+    (``--template '-f'``). An unknown shorthand (``-sf``) makes gh exit before
+    sending anything, so the invocation is marked invalid. ``--`` ends options.
+    """
+    options: list[tuple[str, str | None]] = []
+    positionals: list[str] = []
+    value_indices: set[int] = set()
+    invalid = False
+    i, n = 0, len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            positionals.extend(args[i + 1 :])
+            break
+        if tok.startswith("--"):
+            name, eq, val = tok.partition("=")
+            if eq:
+                options.append((name, val))
+            elif name in _GH_API_LONG_VALUE and i + 1 < n:
+                options.append((name, args[i + 1]))
+                value_indices.add(i + 1)
+                i += 1
+            else:
+                options.append((name, None))
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            for j, ch in enumerate(tok[1:], start=1):
+                if ch in _GH_API_SHORT_VALUE:
+                    name = _GH_API_SHORT_VALUE[ch]
+                    rest = tok[j + 1 :]
+                    if rest:
+                        options.append((name, rest.removeprefix("=")))
+                    elif i + 1 < n:
+                        options.append((name, args[i + 1]))
+                        value_indices.add(i + 1)
+                        i += 1
+                    else:
+                        options.append((name, None))
+                    break
+                if ch in _GH_API_SHORT_BOOL:
+                    rest = tok[j + 1 :]
+                    if rest.startswith("="):
+                        value = rest[1:]
+                        invalid |= value not in (
+                            "1",
+                            "t",
+                            "T",
+                            "TRUE",
+                            "true",
+                            "True",
+                            "0",
+                            "f",
+                            "F",
+                            "FALSE",
+                            "false",
+                            "False",
+                        )
+                        options.append((_GH_API_SHORT_BOOL[ch], value))
+                        break
+                    options.append((_GH_API_SHORT_BOOL[ch], None))
+                else:
+                    invalid = True
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    return _GhApiArgs(options, positionals, value_indices, invalid)
+
+
+def _gh_api_endpoint(args: list[str]) -> str | None:
+    """The endpoint (first positional argument) of a ``gh api`` invocation."""
+    positionals = _gh_api_parse(args).positionals
+    return positionals[0] if positionals else None
+
+
+def _gh_api_writes(args: list[str]) -> bool:
+    """True if ``gh api`` arguments describe a write (non-GET) request.
+
+    Flags are read from shell tokens, not raw text, so a quoted argument value
+    such as ``-f body='Use -X GET'`` is not mistaken for a method flag, and the
+    value of an option like ``--jq``/``--template`` is never read as a flag.
+    gh switches to POST when any field or ``--input`` is given.
+    """
+    parsed = _gh_api_parse(args)
+    if parsed.invalid:
+        return False
+    method: str | None = None
+    has_field = False
+    for name, value in parsed.options:
+        if name == "--method":
+            method = value
+        elif name in ("--field", "--raw-field", "--input"):
+            has_field = True
+    if method is not None:
+        # HEAD fetches headers only; like GET it posts nothing.
+        return method.upper() not in ("GET", "HEAD")
+    return has_field
+
+
+def _gh_api_args(segment: str) -> list[str] | None:
+    """Arguments after an unquoted ``gh api`` in the segment, or None if absent.
+
+    The ``gh api`` pair is located anywhere among the shell tokens, so any
+    leading syntax resolves without enumerating it: ``VAR=x``, wrappers
+    (``env``, ``command``, ``timeout 5``, ``xargs``), shell keywords (``if``,
+    ``then``, ``while``, ``!``), grouping (``(gh``, ``{``).
+    Substitutions are masked first, so a ``gh api`` inside one is checked
+    separately via ``_command_substitutions``. Command names compare by
+    basename (``/usr/bin/gh``). A ``gh api`` mentioned inside a
+    quoted argument stays part of one token and does not count.
+    """
+    tokens = _shell_tokens(_mask_substitutions(segment))
+    for i in range(len(tokens) - 1):
+        name = re.split(r"[=({!$`]", tokens[i])[-1].rsplit("/", 1)[-1]
+        if name == "gh" and tokens[i + 1] == "api":
+            args = tokens[i + 2 :]
+            # An unmatched ``)`` closes the group or substitution this
+            # invocation sits in; what follows is not its arguments. Option
+            # values are data, so a quoted ``--template ')'`` does not close it.
+            values = _gh_api_parse(args).value_indices
+            depth = 0
+            for j, tok in enumerate(args):
+                if j in values:
+                    continue
+                depth += _paren_delta(tok)
+                if depth < 0:
+                    return args[:j]
+            return args
+    return None
+
+
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_CMD_PREFIXES = frozenset({"env", "command", "exec", "nohup", "sudo", "time", "timeout", "xargs"})
+_PREFIX_VALUE_OPTS = {
+    "env": frozenset({"-u", "-C", "-S"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
+    "timeout": frozenset({"-s", "-k"}),
+    "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}),
+}
+_SHELL_KEYWORDS = frozenset({"(", "{", "!", "if", "then", "elif", "else", "while", "until", "do"})
+_INTERPRETERS = frozenset({"python", "python3", *_SHELLS})
+_UV_VALUE_OPTS = frozenset({"--package", "--with", "--project", "--directory", "--python"})
+
+
+def _command_words(segment: str, keep_interpreter: bool = False) -> list[str]:
+    """Words of the command a segment runs, from its program name onwards."""
+    words = _shell_tokens(_mask_substitutions(segment))
+    i = 0
+    while i < len(words):
+        word = words[i]
+        name = word.rsplit("/", 1)[-1]
+        if word in _SHELL_KEYWORDS or re.match(r"^\w+=", word):
+            i += 1
+        elif name in _CMD_PREFIXES:
+            value_opts = _PREFIX_VALUE_OPTS.get(name, frozenset())
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or words[i][:1].isdigit()):
+                i += 2 if words[i] in value_opts else 1
+        elif name == "uv" and words[i + 1 : i + 2] == ["run"]:
+            i += 2
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in _UV_VALUE_OPTS else 1
+        elif name in _INTERPRETERS and i + 1 < len(words):
+            if keep_interpreter:
+                return words[i:]
+            i += 1
+            while i < len(words) and words[i][:1] in ("-", "+"):
+                opt = words[i]
+                if name in _SHELLS and opt in ("-o", "+o", "-O", "+O"):
+                    if opt == "-o" and words[i + 1 : i + 2] == ["noexec"]:
+                        return []
+                    i += 2
+                    continue
+                if name in _SHELLS and opt[0] == "-" and not opt.startswith("--") and "n" in opt:
+                    return []
+                i += 1
+        else:
+            return words[i:]
+    return []
+
+
+def _shell_reads_stdin(segment: str) -> bool:
+    """Whether a shell invocation consumes stdin as an executable script."""
+    segment = re.sub(
+        r"(?<!\S)\d*(?:>>?|<|>&|<&|&>)(?:\s*)(?:'[^']*'|\"[^\"]*\"|[^\s;|&]+)", " ", segment
+    )
+    tokens = _shell_tokens(segment)
+    for i, tok in enumerate(tokens):
+        if tok.rsplit("/", 1)[-1] not in _SHELLS:
+            continue
+        prefix = tokens[:i]
+        if (
+            prefix
+            and prefix[0].rsplit("/", 1)[-1]
+            not in {
+                "env",
+                "timeout",
+                "command",
+                "exec",
+                "sudo",
+            }
+            and not all("=" in word for word in prefix)
+        ):
+            return False
+        stdin = False
+        j = i + 1
+        while j < len(tokens):
+            opt = tokens[j]
+            if opt == "--":
+                j += 1
+                break
+            if opt in ("-o", "+o", "-O", "+O"):
+                if opt == "-o" and tokens[j + 1 : j + 2] == ["noexec"]:
+                    return False
+                j += 2
+                continue
+            if opt.startswith("--"):
+                j += 1
+                continue
+            if opt.startswith("-") and len(opt) > 1:
+                if "c" in opt[1:] or "n" in opt[1:]:
+                    return False
+                stdin = stdin or "s" in opt[1:]
+                j += 1
+                continue
+            break
+        return stdin or j == len(tokens)
+    return False
+
+
+def _shell_c_script(segment: str) -> str | None:
+    """The inline script of a ``bash -c '<script>'`` invocation in the segment."""
+    tokens = _command_words(segment, keep_interpreter=True)
+    if tokens and tokens[0].rsplit("/", 1)[-1] in _SHELLS:
+        has_c = noexec = False
+        j = 1
+        while j < len(tokens):
+            opt = tokens[j]
+            if opt in ("-o", "+o", "-O", "+O"):
+                noexec = noexec or (opt == "-o" and tokens[j + 1 : j + 2] == ["noexec"])
+                j += 2
+                continue
+            if opt.startswith("--"):
+                j += 1
+                continue
+            if opt[:1] in "-+" and len(opt) > 1:
+                has_c = has_c or (opt[0] == "-" and "c" in opt[1:])
+                noexec = noexec or (opt[0] == "-" and "n" in opt[1:])
+                j += 1
+                continue
+            break
+        if noexec:
+            return None
+        if has_c and j < len(tokens):
+            return tokens[j]
+    return None
+
+
+_HEREDOC_OP_RE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([A-Za-z0-9_.@%+-]+))")
+
+
+def _strip_heredoc_bodies(cmd: str) -> str:
+    """Drop here-document bodies, which bash feeds as data, not commands.
+
+    A body line such as ``gh api ... -f body=x`` inside ``cat > doc.md <<'EOF'``
+    is text, not a command. With a quoted delimiter (``<<'EOF'``, ``<<"EOF"``,
+    ``<<\\EOF``) the body is fully literal and is removed. With an unquoted
+    delimiter bash still expands ``$(...)``/backticks in it, so only those
+    substitutions are kept, one per line. ``<<-`` strips leading tabs before
+    matching the terminator; ``<<<`` (here-string) is not a heredoc. Bodies
+    supplied as a shell's stdin script are retained for recursive matching.
+    """
+    out: list[str] = []
+    pending: list[tuple[str, bool, bool, int]] = []  # delimiter, quoted, strip_tabs, header_start
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and quote != "'" and i + 1 < n:
+            out.append(cmd[i : i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&("):
+            end = cmd.find("\n", i)
+            end = n if end < 0 else end
+            out.append(cmd[i:end])
+            i = end
+            continue
+        elif cmd.startswith("$((", i) or cmd.startswith("((", i):
+            # Arithmetic left shifts are not heredoc redirections. Preserve
+            # the expression so later substitution extraction can inspect it.
+            end = _subst_end(cmd, i) if c == "$" else i + _subst_end("$" + cmd[i:], 0) - 1
+            out.append(cmd[i:end])
+            i = end
+            continue
+        elif cmd.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            continue
+        elif c == "<" and cmd.startswith("<<", i):
+            m = _HEREDOC_OP_RE.match(cmd, i)
+            if m:
+                bare = m.group(5)
+                word = m.group(2) if m.group(2) is not None else m.group(3)
+                quoted = bare is None or bool(m.group(4))
+                header = "".join(out)
+                start = len(header) - len(_split_shell_segments(header)[-1])
+                pending.append((bare if word is None else word, quoted, bool(m.group(1)), start))
+                # The shell consumes the operator and delimiter, not gh's
+                # argument parser (where -EOF would look like a flag).
+                out.append(" ")
+                i = m.end()
+                continue
+        elif c == "\n" and pending:
+            header = "".join(out)
+            out.append(c)
+            i += 1
+            for word, quoted, strip_tabs, start in pending:
+                script = _shell_reads_stdin(_split_shell_segments(header[start:])[0])
+                body: list[str] = []
+                while i < n:
+                    end = cmd.find("\n", i)
+                    end = n if end < 0 else end
+                    line = cmd[i:end]
+                    i = end + 1
+                    if (line.lstrip("\t") if strip_tabs else line) == word:
+                        break
+                    body.append(line.lstrip("\t") if strip_tabs else line)
+                if script:
+                    # A shell with no script operand (or with -s) executes
+                    # stdin. Keep it as a separate script for recursive matching.
+                    script_body = "\n".join(body)
+                    out.append(f"$({script_body})\n")
+                elif not quoted:
+                    out.extend(
+                        f"$({sub})\n"
+                        for sub in _command_substitutions("\n".join(body), heredoc=True)
+                    )
+            pending = []
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)

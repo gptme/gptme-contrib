@@ -251,7 +251,7 @@ resolve against `--journal-root` (default: the record's project dir).
 |-------|----------|
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
 | Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution` |
-| Search | `index`, `search`, `read`, `sql`, `schema` |
+| Search | `index`, `search`, `read`, `refs`, `sql`, `schema` |
 | Trajectories | `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
@@ -289,6 +289,38 @@ gptme-sessions blame src/watchdog.py --line 42
 gptme-sessions blame src/watchdog.py --limit 5 --json
 gptme-sessions blame gptme/gptme-contrib#1252          # PR/issue ref; needs an authenticated gh CLI
 gptme-sessions blame src/hello.py --records /path/to/session-records.jsonl
+```
+
+### GitHub ref reverse lookup (`refs`)
+
+`refs` answers *"which local sessions touched `owner/repo#N`, how, when, and how do I inspect or resume one?"* directly from the offline transcript index (`session_refs` table, populated by `gptme-sessions index`).
+
+```bash
+gptme-sessions refs gptme/gptme#123
+gptme-sessions refs https://github.com/gptme/gptme/pull/123 --since 7d --min-action acted
+gptme-sessions refs gptme/gptme#123 --gh --json          # opt-in gh pr view for head branch push matching
+gptme-sessions refs --session <session_id>               # everything one session touched
+```
+
+Limits:
+- **Host-local and index-fresh**: `refs` only sees trajectories on this host and is only as fresh as the last `gptme-sessions index` run. Use it to complement `gh pr list`, not replace it.
+- **Unresolved repos**: bare `gh pr view 12` calls whose directory is missing or has ambiguous git remotes are stored with `repo = NULL` (never guessed) and surfaced in the command footer.
+
+Example — find abandoned work (sessions that acted on a PR that was never merged in the local index) via `sql`:
+
+```sql
+SELECT r.repo, r.number, count(DISTINCT r.session_key) AS sessions,
+       max(r.ts) AS last_seen
+FROM session_refs r
+WHERE r.repo IS NOT NULL AND r.number IS NOT NULL
+  AND r.action IN ('created', 'pushed', 'reviewed', 'commented', 'edited')
+  AND NOT EXISTS (
+    SELECT 1 FROM session_refs m
+    WHERE m.repo = r.repo AND m.number = r.number AND m.action = 'merged' AND m.ok = 1
+  )
+GROUP BY r.repo, r.number
+ORDER BY last_seen DESC
+LIMIT 20;
 ```
 
 A runnable, self-contained demo lives in
