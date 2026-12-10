@@ -103,10 +103,17 @@ jobs:
           # always_run hooks (file-size-ratchet, check-root-structure,
           # validate-submodule-commits) still execute on every PR, and push /
           # merge_group keep the full --all-files scan.
+          # Lint/type configs live at any depth (packages/*/pyproject.toml,
+          # nested mypy.ini), so match them with glob pathspecs. Makefile is
+          # here because hooks run `make` targets; the two scripts/ entries are
+          # hook entrypoints outside scripts/precommit/.
           if [ "$EVENT_NAME" = "pull_request" ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             if git diff --name-only HEAD^1 HEAD -- \
-                .pre-commit-config.yaml .pre-commit-hooks.yaml mypy.ini pyproject.toml \
-                uv.lock scripts/precommit/ .github/workflows/pre-commit.yml | grep -q .; then
+                .pre-commit-config.yaml .pre-commit-hooks.yaml Makefile uv.lock .jscpd.json \
+                ':(glob)**/pyproject.toml' ':(glob)**/mypy.ini' ':(glob)**/ruff.toml' \
+                ':(glob)**/.ruff.toml' ':(glob)**/.shellcheckrc' \
+                scripts/precommit/ scripts/typecheck-changed.py scripts/verify-package-coverage.py \
+                .github/workflows/pre-commit.yml | grep -q .; then
               pre-commit run --all-files
             else
               pre-commit run --from-ref HEAD^1 --to-ref HEAD
