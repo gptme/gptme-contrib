@@ -219,6 +219,34 @@ def test_cleanup_without_delivery_check(tmp_path):
     assert "--cleanup" in calls[0]["argv"]
 
 
+@pytest.mark.parametrize("session_timeout", [5, 3600])
+def test_cleanup_timeout_is_bounded_not_the_session_budget(tmp_path, session_timeout):
+    """gptme/gptme-contrib#2972: ``--cleanup`` is also the SIGTERM path, so it
+    must not wait ``plan.timeout + 30`` while the await waiter still may."""
+    from dataclasses import replace
+
+    from gptme_runloops.assigned_issue_ack import (
+        CLEANUP_TIMEOUT_SECONDS,
+        run_assigned_issue_ack,
+    )
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    plan = replace(plan, timeout=session_timeout)
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    hooks = make_hooks(run_cmd=fake, assigned_issue_ack=["ack-hook"])
+
+    run_assigned_issue_ack(item, plan, config, hooks)
+    run_assigned_issue_ack(item, plan, config, hooks, stop_file=tmp_path / "stop")
+
+    cleanup, await_ = fake.find("ack-hook")
+    assert "--cleanup" in cleanup["argv"]
+    assert cleanup["timeout"] == min(session_timeout + 30, CLEANUP_TIMEOUT_SECONDS)
+    assert "--await-response" in await_["argv"]
+    assert await_["timeout"] == session_timeout + 30
+
+
 def test_skipped_lifecycle_never_starts_ack(tmp_path, monkeypatch):
     from gptme_runloops.merge_lifecycle import LifecycleResult
 

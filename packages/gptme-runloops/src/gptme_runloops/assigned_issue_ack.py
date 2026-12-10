@@ -11,6 +11,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# ``--cleanup`` only reads and removes the acknowledgement reaction, and it is
+# also the interruption (SIGTERM) path, where a service manager's stop timeout
+# is typically well under a minute. It must not inherit the session budget.
+CLEANUP_TIMEOUT_SECONDS = 60
+
 
 def run_assigned_issue_ack(
     item: RunItem,
@@ -52,7 +57,11 @@ def run_assigned_issue_ack(
             capture_output=True,
             text=True,
             cwd=str(config.workspace),
-            timeout=plan.timeout + 30,
+            timeout=(
+                plan.timeout + 30
+                if stop_file is not None
+                else min(plan.timeout + 30, CLEANUP_TIMEOUT_SECONDS)
+            ),
         )
         result = (proc.stdout or "").strip()
         if proc.returncode:

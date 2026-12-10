@@ -73,10 +73,21 @@ def _write_msg(
 
 
 def _dead_pid() -> int:
-    """Spawn a short-lived child and wait for it so its PID is guaranteed dead."""
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    return proc.pid
+    """Return a PID that passes registration validation but can never be live.
+
+    A reaped child's PID is not safe: the kernel can hand it to another process
+    before the test reads it back. Linux allocates PIDs strictly below
+    ``kernel.pid_max`` (itself capped at ``MAX_PID``), so ``pid_max`` is never a
+    live PID. Elsewhere (macOS/BSD max out near 99999) ``MAX_PID`` is far above
+    any real PID.
+    """
+    try:
+        pid = int(Path("/proc/sys/kernel/pid_max").read_text().strip())
+    except (OSError, ValueError):
+        pid = agent_sessions.MAX_PID
+    assert 0 < pid <= agent_sessions.MAX_PID
+    assert not agent_sessions.pid_is_alive(pid)
+    return pid
 
 
 # -- Session registry tests --------------------------------------------------
@@ -254,7 +265,9 @@ def test_out_of_range_pid_registration_is_pruned_not_crashing(workspace: Path) -
     watched = CliRunner().invoke(
         agent, ["inbox-watch", "--session", "poison", "--once", "--timeout", "0.2s"]
     )
-    assert not isinstance(watched.exception, OverflowError), watched.output
+    # The poisoned registration reads as stale, not as a crash: an empty inbox
+    # times out cleanly (exit 124) rather than erroring for any reason.
+    assert watched.exit_code == 124, watched.output
 
     (sessions / "poison.json").write_text(json.dumps(poisoned), encoding="utf-8")
     rereg = CliRunner().invoke(agent, ["session", "register", "poison", "--pid", str(os.getpid())])

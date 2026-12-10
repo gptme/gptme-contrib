@@ -16,6 +16,15 @@ ZERO = "0" * 40
 URL = "git@github.com:Some/Repo.git"
 
 
+def _git_version() -> tuple[int, ...]:
+    out = subprocess.run(
+        ["git", "--version"], check=True, capture_output=True, text=True
+    ).stdout
+    # "git version 2.43.0" / "git version 2.39.3 (Apple Git-146)"
+    parts = out.split()[2].split(".")
+    return tuple(int(p) for p in parts[:2] if p.isdigit())
+
+
 def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return subprocess.run(
         ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, env=env
@@ -155,6 +164,11 @@ def test_removed_and_context_lines_are_not_scanned(tmp_path: Path):
     assert "new" in scanned and "BADWORD" not in scanned
 
 
+@pytest.mark.skipif(
+    _git_version() < (2, 36),
+    reason="--diff-merges=remerge needs git >= 2.36; older git falls back to "
+    "the plain patch, which omits conflict resolutions",
+)
 def test_merge_conflict_resolution_is_scanned(tmp_path: Path):
     """Both parents and every message are clean; only the conflict
     resolution adds BADWORD. `git log -p` alone omits merge diffs."""
