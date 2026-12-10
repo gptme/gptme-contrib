@@ -77,7 +77,7 @@ class GitWatcher:
         self._logs: dict[Path, tuple[int, int]] = {}  # reflog -> (offset, inode)
         self._reported: dict[Path, tuple[int, set[str]]] = {}  # epoch + lines at that second
         self._log_lists: dict[Path, list[Path]] = {}  # common -> HEAD/worktree reflogs
-        self._worktrees_mtime: dict[Path, float | None] = {}  # common -> worktrees dir mtime
+        self._worktrees_sig: dict[Path, tuple[int, int] | None] = {}  # (mtime_ns, nlink)
         self._ref_dirs: dict[Path, dict[Path, float]] = {}  # common -> refs/remotes dirs
 
     # -- registration --------------------------------------------------------
@@ -118,14 +118,20 @@ class GitWatcher:
     def _reflogs(self, common: Path) -> list[Path]:
         logs = [common / "logs" / "HEAD"]
         wt_root = common / "worktrees"
-        if wt_root.is_dir():
-            # Include each worktree's expected logs/HEAD path even before checkout
-            # finishes creating it: _new_lines() safely ignores missing files and
-            # picks up the first commit on the next poll without needing another
-            # worktrees-dir mtime bump.
-            for wt in sorted(wt_root.iterdir()):
+        try:
+            entries = sorted(wt_root.iterdir())
+        except OSError:
+            return logs
+        # Include each worktree's expected logs/HEAD path even before checkout
+        # finishes creating it: _new_lines() safely ignores missing files and
+        # picks up the first commit on the next poll without needing another
+        # worktrees-dir mtime bump.
+        for wt in entries:
+            try:
                 if wt.is_dir():
                     logs.append(wt / "logs" / "HEAD")
+            except OSError:
+                continue
         return logs
 
     def _remote_reflogs(self, common: Path, since: float) -> list[Path]:
@@ -245,14 +251,15 @@ class GitWatcher:
         return (out or "").split(",")[0].strip()
 
     def _worktrees_changed(self, common: Path) -> bool:
-        """True if ``<common>/worktrees`` appeared, disappeared, or changed mtime."""
+        """True if ``<common>/worktrees`` appeared, disappeared, or changed (mtime_ns, nlink)."""
         wt_dir = common / "worktrees"
         try:
-            mtime: float | None = wt_dir.stat().st_mtime
+            st = wt_dir.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_nlink)
         except OSError:
-            mtime = None
-        if common not in self._worktrees_mtime or self._worktrees_mtime[common] != mtime:
-            self._worktrees_mtime[common] = mtime
+            sig = None
+        if common not in self._worktrees_sig or self._worktrees_sig[common] != sig:
+            self._worktrees_sig[common] = sig
             return True
         return False
 
@@ -269,7 +276,7 @@ class GitWatcher:
                 if not common.is_dir():
                     del self._repos[common]
                     self._log_lists.pop(common, None)
-                    self._worktrees_mtime.pop(common, None)
+                    self._worktrees_sig.pop(common, None)
                     self._ref_dirs.pop(common, None)
             for directory, common in tuple(self._common.items()):
                 if not os.path.isdir(directory) or not common.is_dir():

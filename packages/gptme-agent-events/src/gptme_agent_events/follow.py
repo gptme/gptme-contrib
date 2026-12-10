@@ -146,8 +146,13 @@ def _join_norm(dir_str: str, name: str) -> str:
     return f"{dir_str}/{name}"
 
 
+def _path_str(key: Path | str) -> str:
+    """Match ``Path``'s spelling (strips ``./`` and trailing ``/``) without collapsing ``..``."""
+    return os.fspath(key) if isinstance(key, Path) else os.fspath(Path(key))
+
+
 class _PathKeyDict(MutableMapping[Path, tuple[int, int]]):
-    """Compact path-keyed dict storing normalized ``str`` keys internally to avoid
+    """Compact path-keyed dict storing ``Path``-normalized ``str`` keys internally to avoid
     retaining tens of thousands of ``Path`` objects for cold trajectories."""
 
     __slots__ = ("_data",)
@@ -156,17 +161,19 @@ class _PathKeyDict(MutableMapping[Path, tuple[int, int]]):
         self._data: dict[str, tuple[int, int]] = {}
 
     def __getitem__(self, key: Path | str) -> tuple[int, int]:
-        return self._data[os.path.normpath(os.fspath(key))]
+        return self._data[_path_str(key)]
 
     def __setitem__(self, key: Path | str, value: tuple[int, int]) -> None:
-        self._data[os.path.normpath(os.fspath(key))] = value
+        self._data[_path_str(key)] = value
 
     def __delitem__(self, key: Path | str) -> None:
-        del self._data[os.path.normpath(os.fspath(key))]
+        del self._data[_path_str(key)]
 
     def __contains__(self, key: object) -> bool:
+        if isinstance(key, Path):
+            return os.fspath(key) in self._data
         if isinstance(key, (str, os.PathLike)):
-            return os.path.normpath(os.fspath(key)) in self._data
+            return os.fspath(Path(key)) in self._data
         return False
 
     def __iter__(self) -> Iterator[Path]:
@@ -322,8 +329,7 @@ class Follower:
         # Pre-compiled merged pattern trie per source so sibling patterns share
         # one scandir per directory and literal segments use direct stat().
         self._compiled_sources: list[tuple[str, str, _TrieNode]] = [
-            (src.harness, os.path.normpath(os.fspath(src.root)), _build_pattern_trie(src.patterns))
-            for src in sources
+            (src.harness, _path_str(src.root), _build_pattern_trie(src.patterns)) for src in sources
         ]
         self._last_scan: float | None = None
         self._last_full: float | None = None
