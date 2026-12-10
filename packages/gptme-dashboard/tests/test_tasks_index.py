@@ -1,5 +1,6 @@
 """Task index (tasks/index.html): per-row data for the client-side filter/sort toolbar."""
 
+import html
 import json
 import re
 import shutil
@@ -224,3 +225,79 @@ def test_priority_options_order():
     ]
     assert _priority_options([]) == []
     assert _priority_options(["none", "high"]) == ["high", ""]
+
+
+def test_carriage_return_tag_matches_its_task_and_round_trips(tmp_path: Path):
+    """A browser reads the selector value and clickable tag from raw attributes,
+    where the HTML parser turns CRLF and CR into LF; the JSON row tags keep the
+    raw characters. The rendered row-tag parser must agree with the attributes."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the client-side row parser")
+    workspace = _workspace(tmp_path)
+    tasks = workspace / "tasks"
+    tasks.mkdir()
+    (tasks / "cr.md").write_text(
+        '---\nstate: active\ntags: ["ui\\rux", "a\\r\\nb", "it\'s|x"]\n---\n# CR\n'
+    )
+    output = tmp_path / "site"
+    generate(workspace, output)
+    with open(output / "tasks" / "index.html", newline="") as f:
+        raw = f.read()
+    # HTML input-stream preprocessing (WHATWG): CRLF and lone CR become LF.
+    parsed = raw.replace("\r\n", "\n").replace("\r", "\n")
+    row_json = re.search(r"data-tags='([^']*)'", parsed)
+    assert row_json is not None
+    row_tags = json.loads(row_json.group(1).replace("&#39;", "'"))
+    assert row_tags == ["ui\rux", "a\r\nb", "it's|x"]
+    select = re.search(r'<select id="tf-tag".*?</select>', parsed, re.DOTALL)
+    assert select is not None
+    options = [html.unescape(v) for v in re.findall(r'<option value="([^"]+)"', select.group())]
+    clickable = [html.unescape(v) for v in re.findall(r'data-tag="([^"]*)"', parsed)]
+    assert sorted(options) == sorted(clickable) == sorted(["ui\nux", "a\nb", "it's|x"])
+
+    helper = re.search(r"  function htmlValue\(value\) \{.*?\n  \}", parsed, re.DOTALL)
+    tags_expr = re.search(r"    tags: (li\.dataset\.tags \?[^\n]*),\n", parsed)
+    assert tags_expr is not None
+    functions = []
+    for function in ("pressed", "readUrl", "writeUrl"):
+        match = re.search(rf"  function {function}\([^)]*\) \{{.*?\n  \}}", parsed, re.DOTALL)
+        assert match is not None
+        functions.append(match.group())
+    script = """
+HELPER
+const li = {dataset: {tags: ROW_JSON}};
+const rowTags = TAGS_EXPR;
+const location = {search: '', pathname: '/tasks/', hash: ''};
+const history = {replaceState(_state, _title, url) {
+  location.search = new URL(url, 'https://example.test/tasks/').search;
+}};
+const q = {value: ''};
+const sortSel = null, assigneeSel = null;
+const tagSel = {value: ''};
+const SORTS = ['state'];
+const chipGroups = {state: [], priority: []};
+function ensureOption() {}
+function ensureChip() {}
+FUNCTIONS
+const out = [];
+for (const selected of SELECTED) {
+  tagSel.value = selected;
+  writeUrl();
+  tagSel.value = '';
+  readUrl();
+  out.push({matches: rowTags.includes(selected), restored: tagSel.value === selected});
+}
+console.log(JSON.stringify(out));
+"""
+    script = (
+        script.replace("HELPER", helper.group() if helper else "")
+        .replace("ROW_JSON", json.dumps(row_json.group(1).replace("&#39;", "'")))
+        .replace("TAGS_EXPR", tags_expr.group(1))
+        .replace("FUNCTIONS", "\n".join(functions))
+        .replace("SELECTED", json.dumps(options + clickable))
+    )
+    result = subprocess.run(
+        [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
+    )
+    assert json.loads(result.stdout) == [{"matches": True, "restored": True}] * 6
