@@ -12,6 +12,7 @@ FAISS for efficient vector search (with numpy fallback).
 """
 
 import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -22,21 +23,28 @@ from typing import Any, Dict, List, Tuple
 import click
 import numpy as np
 
-try:
-    from sentence_transformers import (
-        SentenceTransformer,  # type: ignore[import-not-found]
-    )
+# sentence-transformers and faiss are optional and slow to import (~8 s for
+# sentence-transformers with torch/transformers). This module is imported by
+# the plugin entry point, so importing them here would tax every gptme start
+# where gptme-ace[embeddings] is installed. Check availability without
+# importing; import at first use.
+SENTENCE_TRANSFORMERS_AVAILABLE = (
+    importlib.util.find_spec("sentence_transformers") is not None
+)
+FAISS_AVAILABLE = importlib.util.find_spec("faiss") is not None
 
-    SENTENCE_TRANSFORMERS_AVAILABLE = True
-except ImportError:
-    SENTENCE_TRANSFORMERS_AVAILABLE = False
 
-try:
-    import faiss  # type: ignore[import-not-found]
+def _load_faiss() -> Any:
+    """Import on first use, preserving the NumPy fallback for broken installs."""
+    global FAISS_AVAILABLE
+    if FAISS_AVAILABLE:
+        try:
+            import faiss  # type: ignore[import-not-found]
 
-    FAISS_AVAILABLE = True
-except ImportError:
-    FAISS_AVAILABLE = False
+            return faiss
+        except ImportError:
+            FAISS_AVAILABLE = False
+    return None
 
 
 class LessonEmbedder:
@@ -165,6 +173,15 @@ class LessonEmbedder:
         Returns:
             True if model loaded successfully, False if sentence-transformers not installed
         """
+        global SENTENCE_TRANSFORMERS_AVAILABLE
+        if self.model is None and SENTENCE_TRANSFORMERS_AVAILABLE:
+            try:
+                from sentence_transformers import (  # type: ignore[import-not-found]
+                    SentenceTransformer,
+                )
+            except ImportError:
+                SENTENCE_TRANSFORMERS_AVAILABLE = False
+
         if not SENTENCE_TRANSFORMERS_AVAILABLE:
             print("Error: sentence-transformers not installed.")
             print("Install: pip install sentence-transformers")
@@ -182,7 +199,7 @@ class LessonEmbedder:
         """
         index_path = self.embeddings_dir / "index.faiss"
 
-        if FAISS_AVAILABLE:
+        if (faiss := _load_faiss()) is not None:
             if index_path.exists():
                 self.index = faiss.read_index(str(index_path))
             else:
@@ -201,7 +218,7 @@ class LessonEmbedder:
         """Save FAISS index to file, or numpy array as fallback."""
         index_path = self.embeddings_dir / "index.faiss"
 
-        if FAISS_AVAILABLE and self.index is not None:
+        if self.index is not None and (faiss := _load_faiss()) is not None:
             faiss.write_index(self.index, str(index_path))
         elif self.index is not None:
             # Fallback: save numpy embeddings
@@ -334,7 +351,7 @@ class LessonEmbedder:
 
         # Initialize index if needed
         if self.index is None:
-            if FAISS_AVAILABLE:
+            if (faiss := _load_faiss()) is not None:
                 dim = self.config["embedding_dim"]
                 self.index = faiss.IndexFlatL2(dim)
             else:
