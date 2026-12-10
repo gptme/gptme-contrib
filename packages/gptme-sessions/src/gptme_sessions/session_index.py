@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 4  # Add session_refs table for offline GitHub PR/issue reverse lookup.
+INDEX_VERSION = 5  # Record PR head repositories separately from base repositories.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -121,6 +121,7 @@ CREATE TABLE session_refs (
     repo TEXT,
     number INTEGER,
     branch TEXT,
+    head_repo TEXT,
     kind TEXT NOT NULL,
     action TEXT NOT NULL,
     ok INTEGER,
@@ -450,14 +451,15 @@ def _index_file(
         if refs:
             conn.executemany(
                 "INSERT INTO session_refs"
-                " (session_key, repo, number, branch, kind, action, ok, seq, ts)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                " (session_key, repo, number, branch, head_repo, kind, action, ok, seq, ts)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
                         cur.lastrowid,
                         r.repo,
                         r.number,
                         r.branch,
+                        r.head_repo,
                         r.kind,
                         r.action,
                         r.ok,
@@ -600,7 +602,7 @@ def content_digest(conn: sqlite3.Connection) -> str:
         " cost_usd, deliverables FROM sessions ORDER BY path",
         "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
         " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
-        "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.kind, r.action, r.ok, r.ts"
+        "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.head_repo, r.kind, r.action, r.ok, r.ts"
         " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
         " ORDER BY s.path, r.seq, r.repo, r.number, r.branch, r.action",
     ):
@@ -1226,12 +1228,14 @@ def refs_for(
     since: str | None = None,
     min_action: str | None = None,
     head_branch: str | None = None,
+    head_repo: str | None = None,
 ) -> RefsForResult:
     """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
 
     Matches on ``(repo, number)`` regardless of ``kind``. Also maps ``pushed``
     branch rows to the PR using any branch recorded on ``created``/``checked_out``
-    rows for that ref (or *head_branch* when supplied by ``--gh``).
+    rows for that ref (or *head_branch* and *head_repo* supplied by ``--gh``).
+    Fork pushes match the head repository, never arbitrary same-named branches.
     """
     parsed = parse_ref(ref)
     if parsed is None:
@@ -1247,26 +1251,26 @@ def refs_for(
 
     with closing(open_reader(path)) as conn:
         # Discover known head branches for this PR from indexed created/checked_out rows.
-        branches: set[str] = set()
+        branch_repos: set[tuple[str, str]] = set()
         if head_branch:
-            branches.add(head_branch)
-        for (br,) in conn.execute(
-            "SELECT DISTINCT branch FROM session_refs"
+            branch_repos.add(((head_repo or parsed.repo).lower(), head_branch))
+        for br, repo in conn.execute(
+            "SELECT DISTINCT branch, COALESCE(head_repo, repo) FROM session_refs"
             " WHERE repo = ? AND number = ? AND branch IS NOT NULL",
             (parsed.repo, parsed.number),
         ):
             if br:
-                branches.add(br)
+                branch_repos.add((repo, br))
+        branches = {br for _, br in branch_repos}
 
-        # Fetch matching rows (direct ref rows + pushed branch rows).
+        # Match the head repository AND branch; branch names alone collide across forks.
         params: list[Any] = [parsed.repo, parsed.number]
         where = "(r.repo = ? AND r.number = ?)"
-        if branches:
-            placeholders = ",".join("?" for _ in branches)
-            where = f"({where} OR (r.repo = ? AND r.action = 'pushed' AND r.branch IN ({placeholders})))"
-            params.extend([parsed.repo, *sorted(branches)])
+        for repo, br in sorted(branch_repos):
+            where = f"({where} OR (r.repo = ? AND r.action = 'pushed' AND r.branch = ?))"
+            params.extend([repo, br])
         if since:
-            where = f"({where}) AND COALESCE(r.ts, s.started_at, '') >= ?"
+            where = f"({where}) AND julianday(COALESCE(r.ts, s.started_at)) >= julianday(?)"
             params.append(since)
 
         rows = conn.execute(

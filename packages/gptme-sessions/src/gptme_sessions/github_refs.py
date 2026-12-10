@@ -53,6 +53,7 @@ _SHELL_TOOLS = frozenset(
         "exec_command",
         "run_command",
         "run_shell_command",
+        "run_terminal_command",
         "terminal",
         "execute_command",
     }
@@ -138,6 +139,7 @@ class RefEvent:
     ok: int | None  # 1 confirmed, 0 failed, None unconfirmed
     seq: int  # turn index in transcript.messages
     ts: str | None
+    head_repo: str | None = None  # PR branch repository, distinct from its base repo
 
 
 def parse_ref(text: str) -> ParsedRef | None:
@@ -215,6 +217,8 @@ def resolve_repo_from_dir(
     Falls back to ``origin`` if unambiguous. Returns ``None`` if the directory is
     missing, not a git repo, or ambiguous.
     """
+    if preferred_remote and (slug := _remote_url_to_slug(preferred_remote)):
+        return slug
     if not directory:
         return None
     cache_key = f"{directory}\0{preferred_remote or ''}"
@@ -238,8 +242,12 @@ def resolve_repo_from_dir(
                         slug = _remote_url_to_slug(url) if url else None
                         remotes[rname] = (slug, gh_resolved)
 
-                if preferred_remote and preferred_remote in remotes:
-                    result = remotes[preferred_remote][0]
+                if preferred_remote:
+                    result = (
+                        remotes[preferred_remote][0]
+                        if preferred_remote in remotes
+                        else _remote_url_to_slug(preferred_remote)
+                    )
                 else:
                     # 1. Prefer remote marked gh-resolved = base
                     base_slugs = [
@@ -610,11 +618,21 @@ def _extract_from_shell(
                         branch = head_flag or (
                             last_pushed_branch.get(created_ref.repo) if kind == "pr" else None
                         )
+                        head_repo = None
+                        if branch and kind == "pr":
+                            if ":" in branch:
+                                owner, branch = branch.split(":", 1)
+                                head_repo = f"{owner}/{created_ref.repo.split('/', 1)[1]}".lower()
+                            else:
+                                head_repo = resolve_repo_from_dir(
+                                    cur_cwd, repo_cache, preferred_remote="origin"
+                                )
                         events.append(
                             RefEvent(
                                 repo=created_ref.repo,
                                 number=created_ref.number,
                                 branch=branch,
+                                head_repo=head_repo,
                                 kind=kind,
                                 action="created",
                                 ok=call_ok,

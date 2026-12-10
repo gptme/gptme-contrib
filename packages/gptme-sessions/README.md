@@ -301,7 +301,7 @@ A runnable, self-contained demo lives in
 ```bash
 gptme-sessions refs gptme/gptme#123
 gptme-sessions refs https://github.com/gptme/gptme/pull/123/files --since 7d --min-action viewed
-gptme-sessions refs gptme/gptme#123 --gh     # opt-in gh call to resolve head branch for pushed rows
+gptme-sessions refs gptme/gptme#123 --gh     # opt-in gh call for head repository + branch (including forks)
 gptme-sessions refs --session <session-id>   # everything one session touched
 gptme-sessions refs gptme/gptme#123 --json
 ```

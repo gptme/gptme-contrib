@@ -253,8 +253,8 @@ def _parse_since(value: str | None) -> str | None:
     return value.strip()
 
 
-def _gh_head_branch(repo: str, number: int) -> str | None:
-    """Resolve a PR's head branch via one ``gh pr view`` call (opt-in ``--gh`` only)."""
+def _gh_head_branch(repo: str, number: int) -> tuple[str, str] | None:
+    """Resolve a PR's head repository and branch (opt-in ``--gh`` only)."""
     try:
         proc = subprocess.run(
             [
@@ -265,9 +265,7 @@ def _gh_head_branch(repo: str, number: int) -> str | None:
                 "--repo",
                 repo,
                 "--json",
-                "headRefName",
-                "--jq",
-                ".headRefName",
+                "headRefName,headRepository,headRepositoryOwner",
             ],
             capture_output=True,
             text=True,
@@ -278,8 +276,16 @@ def _gh_head_branch(repo: str, number: int) -> str | None:
         return None
     if proc.returncode != 0:
         return None
-    branch = proc.stdout.strip()
-    return branch or None
+    try:
+        data = json.loads(proc.stdout)
+        branch = data.get("headRefName")
+        owner = (data.get("headRepositoryOwner") or {}).get("login")
+        name = (data.get("headRepository") or {}).get("name")
+        if all(isinstance(value, str) and value for value in (branch, owner, name)):
+            return f"{owner}/{name}".lower(), branch
+    except (ValueError, AttributeError):
+        pass
+    return None
 
 
 @click.command("refs")
@@ -352,11 +358,16 @@ def refs_command(
         res = session_index.refs_for(
             ref, since=since_iso, min_action=min_act, head_branch=head_branch
         )
-        if use_gh and res.head_branch is None:
-            head_branch = _gh_head_branch(parsed.repo, parsed.number)
-            if head_branch:
+        if use_gh:
+            head = _gh_head_branch(parsed.repo, parsed.number)
+            if head:
+                head_repo, head_branch = head
                 res = session_index.refs_for(
-                    ref, since=since_iso, min_action=min_act, head_branch=head_branch
+                    ref,
+                    since=since_iso,
+                    min_action=min_act,
+                    head_branch=head_branch,
+                    head_repo=head_repo,
                 )
     except SessionIndexError as exc:
         raise click.ClickException(_safe(str(exc)))

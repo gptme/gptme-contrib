@@ -356,8 +356,9 @@ def test_harness_fixtures_cc_codex_gptme_agy(tmp_path: Path) -> None:
     )
 
 
-def test_session_index_refs_v4_rebuild_incremental_and_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("old_version", [3, 4])
+def test_session_index_refs_v5_rebuild_incremental_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_version: int
 ) -> None:
     import sqlite3
     from click.testing import CliRunner
@@ -365,7 +366,7 @@ def test_session_index_refs_v4_rebuild_incremental_and_cli(
     from gptme_sessions import session_index
     from gptme_sessions.cli import cli
 
-    assert session_index.INDEX_VERSION == 4
+    assert session_index.INDEX_VERSION == 5
     assert "session_refs" in session_index.PUBLIC_TABLES
 
     repo_dir = tmp_path / "repo"
@@ -449,7 +450,7 @@ def test_session_index_refs_v4_rebuild_incremental_and_cli(
     # Build once, then simulate an old version-3 index (missing session_refs) to verify auto-rebuild
     session_index.build_index(path=idx_path, paths=[s1])
     with sqlite3.connect(idx_path) as conn:
-        conn.execute("UPDATE meta SET value = '3' WHERE key = 'version'")
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'version'", (str(old_version),))
         conn.execute("DROP TABLE session_refs")
         conn.commit()
 
@@ -613,3 +614,180 @@ def test_refs_of_duplicate_session_and_since(
     )
     assert result.exit_code == 0, result.output
     assert [h["number"] for h in json.loads(result.output)] == [20]
+
+
+def test_grok_terminal_refs(tmp_path: Path) -> None:
+    from gptme_sessions.transcript import _normalize_grok
+
+    records = [
+        {
+            "type": "tool_call",
+            "toolName": "run_terminal_command",
+            "toolCallId": "g1",
+            "rawInput": {"command": "gh pr review 10 -R gptme/gptme --approve"},
+        },
+        {
+            "type": "tool_call_update",
+            "toolCallId": "g1",
+            "status": "completed",
+            "rawOutput": {"stdout": "Approved", "exit_code": 0},
+        },
+    ]
+    events = extract_refs(_normalize_grok(records))
+    assert [(e.repo, e.number, e.action, e.ok) for e in events] == [
+        ("gptme/gptme", 10, "reviewed", 1)
+    ]
+
+
+def test_refs_for_since_compares_instants(tmp_path: Path) -> None:
+    from gptme_sessions import session_index
+
+    transcript = tmp_path / "offset.jsonl"
+    transcript.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "timestamp": ts,
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "name": "Bash",
+                                "id": str(i),
+                                "input": {"command": "gh pr view 50 -R gptme/gptme"},
+                            }
+                        ]
+                    },
+                }
+            )
+            for i, ts in enumerate(
+                [
+                    "2026-12-10T10:00:00+02:00",
+                    "2026-12-10T08:30:00-02:00",
+                ]
+            )
+        )
+        + "\n"
+    )
+    idx = tmp_path / "index.sqlite"
+    session_index.build_index(path=idx, paths=[transcript])
+    result = session_index.refs_for("gptme/gptme#50", path=idx, since="2026-12-10T09:00:00+00:00")
+    assert len(result.sessions) == 1
+    assert result.sessions[0].action_counts == {"viewed": 1}
+    assert result.sessions[0].first_citation.endswith(":1")
+
+
+@pytest.mark.parametrize("head", ["feat/fork", "TimeToBuildBob:feat/fork"])
+def test_refs_for_fork_pushes(tmp_path: Path, head: str) -> None:
+    from gptme_sessions import session_index
+
+    repo = tmp_path / "fork"
+    _init_git_repo(
+        repo,
+        {
+            "origin": ("git@github.com:TimeToBuildBob/gptme.git", None),
+            "upstream": ("https://github.com/gptme/gptme.git", "base"),
+        },
+    )
+    paths = []
+    for name, command, output in [
+        (
+            "create",
+            f"gh pr create -R gptme/gptme --head {head} --title t --body b",
+            "https://github.com/gptme/gptme/pull/50",
+        ),
+        ("push", "git push origin feat/fork", "pushed"),
+        ("unrelated", "git push https://github.com/other/gptme.git feat/fork", "pushed"),
+    ]:
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text(
+            "\n".join(
+                json.dumps(r)
+                for r in [
+                    {
+                        "type": "assistant",
+                        "cwd": str(repo),
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "name": "Bash",
+                                    "id": name,
+                                    "input": {"command": command},
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": name, "content": output}
+                            ]
+                        },
+                    },
+                ]
+            )
+            + "\n"
+        )
+        paths.append(path)
+    idx = tmp_path / "index.sqlite"
+    session_index.build_index(path=idx, paths=paths)
+    result = session_index.refs_for("gptme/gptme#50", path=idx)
+    assert {h.session_id: h.strongest_action for h in result.sessions} == {
+        "create": "created",
+        "push": "pushed",
+    }
+
+
+def test_refs_gh_uses_head_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from click.testing import CliRunner
+    from gptme_sessions import index_cli, session_index
+    from gptme_sessions.cli import cli
+
+    transcript = tmp_path / "push.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "name": "Bash",
+                            "id": "p",
+                            "input": {
+                                "command": "git push https://github.com/TimeToBuildBob/gptme.git feat/fork"
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+        + "\n"
+    )
+    idx = tmp_path / "index.sqlite"
+    session_index.build_index(path=idx, paths=[transcript])
+    monkeypatch.setenv(session_index.INDEX_ENV, str(idx))
+    calls = []
+
+    def gh_run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            json.dumps(
+                {
+                    "headRefName": "feat/fork",
+                    "headRepository": {"name": "gptme"},
+                    "headRepositoryOwner": {"login": "TimeToBuildBob"},
+                }
+            ),
+        )
+
+    monkeypatch.setattr(index_cli.subprocess, "run", gh_run)
+    result = CliRunner().invoke(cli, ["refs", "gptme/gptme#50", "--gh", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [s["session_id"] for s in json.loads(result.output)["sessions"]] == ["push"]
+    assert len(calls) == 1
