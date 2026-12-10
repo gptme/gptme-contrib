@@ -106,3 +106,15 @@ def test_custom_logical_ids_remain_exact(workspace: Path) -> None:
     result = CliRunner().invoke(agent_cli.agent, ["answers", "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output) == []
+
+
+def test_text_output_is_read_only(workspace: Path) -> None:
+    _write_local(
+        workspace / "messages/inbox",
+        "answer.md",
+        {"from": "erbot", "to": "bob", "in_reply_to": ASK, "subject": "Approved"},
+    )
+    result = CliRunner().invoke(agent_cli.agent, ["answers"])
+    assert result.exit_code == 0, result.output
+    assert "1 unread answer(s):" in result.output
+    assert "answer.md  from erbot: Approved" in result.output
