@@ -13,6 +13,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
 from gptme.hooks import HookType
 
 REPO = Path(__file__).resolve().parent.parent
@@ -20,13 +21,22 @@ REFERENCE = re.compile(r"\bHookType\.([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _tracked_python_files() -> list[Path]:
-    out = subprocess.run(
-        ["git", "ls-files", "-z", "--", "*.py"],
-        cwd=REPO,
-        capture_output=True,
-        check=True,
-    ).stdout.decode()
-    return [REPO / name for name in out.split("\0") if name]
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--", "*.py"],
+            cwd=REPO,
+            capture_output=True,
+            check=True,
+        ).stdout.decode()
+    except (OSError, subprocess.CalledProcessError) as e:
+        pytest.skip(f"needs a git checkout: {e}")
+    this_file = Path(__file__).resolve()
+    # This file names invalid members on purpose (fixtures, __members__).
+    return [
+        REPO / name
+        for name in out.split("\0")
+        if name and (REPO / name).resolve() != this_file
+    ]
 
 
 def _references(files: list[Path], root: Path) -> list[tuple[str, str]]:
