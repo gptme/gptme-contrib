@@ -97,6 +97,60 @@ def _continues_unfinished_line(prev_line: str | None) -> bool:
     return bool(prev) and not _SENTENCE_END_RE.search(prev)
 
 
+# A wrapped line fills most of the source's line width; a heading or list item
+# above a marker is far shorter. Measured against the 90th-percentile body line
+# so a few long outliers (URLs, unwrapped paragraphs) do not set the width.
+_WRAP_WIDTH_PERCENTILE = 0.9
+_WRAP_FILL_RATIO = 0.7
+_LETTER_WORD_RE = re.compile(r"[^\W\d_]+")
+
+
+def _wrap_width(lines: list[str], fences: dict[int, int]) -> int:
+    """Typical full-line width of the body text outside fenced code."""
+    fenced: set[int] = set()
+    for start, end in fences.items():
+        fenced.update(range(start, end + 1))
+    widths = sorted(
+        len(raw.strip()) for i, raw in enumerate(lines) if i not in fenced and raw.strip()
+    )
+    if not widths:
+        return 0
+    return widths[min(len(widths) - 1, int(len(widths) * _WRAP_WIDTH_PERCENTILE))]
+
+
+def _reads_as_sentence(marker: str) -> bool:
+    """True if the words after "Chapter N" read as a sentence, not a title.
+
+    Titles capitalise their content words ("Chapter 2: Core Concepts");
+    a sentence fragment has lowercase ones ("Chapter 2. The evaluator
+    applies procedures"). Only words of four or more letters count, so
+    short function words in a title ("Chapter 2 Lists and Trees") are
+    not mistaken for prose. No word list: capitalisation alone.
+    """
+    m = _BOOK_CHAPTER_RE.match(marker)
+    rest = marker[m.end() :] if m else marker
+    return any(len(w) >= 4 and w[0].islower() for w in _LETTER_WORD_RE.findall(rest))
+
+
+def _is_wrapped_continuation(
+    line: str, prev_line: str | None, prev_body: bool, wrap_width: int
+) -> bool:
+    """True if a chapter-looking ``line`` is a hard-wrapped sentence fragment.
+
+    Needs both layout and wording evidence, because either alone misfires:
+    the line above is body text that stops mid-sentence *and* fills the
+    source's line width (it was broken by wrapping, not by the author ending
+    a list item or title), and the marker's own words read as a sentence.
+    """
+    if not (prev_body and prev_line is not None):
+        return False
+    if not _continues_unfinished_line(prev_line):
+        return False
+    if len(prev_line.strip()) < _WRAP_FILL_RATIO * wrap_width:
+        return False
+    return _reads_as_sentence(line)
+
+
 def _fence_open(raw_line: str) -> str | None:
     """Return the fence run if ``raw_line`` can open a fenced code block."""
     fm = _BOOK_FENCE_RE.match(raw_line)
@@ -276,6 +330,7 @@ def parse_book_text(
 
     lines = text.splitlines()
     fences = _closed_fences(lines)
+    wrap_width = _wrap_width(lines, fences)
     # Index of the line closing the fenced block we are inside, if any.
     fence_end: int | None = None
     for i, raw_line in enumerate(lines):
@@ -304,6 +359,12 @@ def parse_book_text(
             if hm:
                 header_text = hm.group(2).strip()
                 is_chapter = len(hm.group(1)) <= 2
+            elif _chapter_marker(line) and _is_wrapped_continuation(
+                line, lines[i - 1] if i else None, prev_body, wrap_width
+            ):
+                # Prose that merely starts "Chapter N": all words stay body
+                # and the current chapter keeps its label.
+                pass
             elif _chapter_marker(line):
                 header_text, is_chapter = line, True
                 # A marker directly under an unfinished body line may be a

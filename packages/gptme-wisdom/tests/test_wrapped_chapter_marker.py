@@ -70,7 +70,7 @@ def test_heading_after_blank_line_is_not_duplicated_into_body():
 @pytest.mark.parametrize("fence", ["```", "~~~"])
 @pytest.mark.parametrize("code", ["", "value = 1\n"])
 def test_heading_after_code_fence_is_not_duplicated(fence, code):
-    text = f"Chapter 1 Intro\n{BODY}\n{fence}python\n{code}{fence}\n" f"Chapter 2 Next\n{BODY}\n"
+    text = f"Chapter 1 Intro\n{BODY}\n{fence}python\n{code}{fence}\nChapter 2 Next\n{BODY}\n"
     docs = _parse(text)
     assert [d.chapter for d in docs] == ["Chapter 1 Intro", "Chapter 2 Next"]
     assert "Chapter 2 Next" not in _all_content(docs)
@@ -82,3 +82,46 @@ def test_heading_after_finished_sentence_is_not_duplicated(ending):
     text = f"Chapter 1 Intro\n{BODY}{ending}\nChapter 2 Next\n{BODY}\n"
     docs = _parse(text)
     assert "Chapter 2" not in _all_content(docs)
+
+
+def _w(prefix: str, n: int) -> str:
+    return " ".join(f"{prefix}{i}" for i in range(n))
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "Chapter 2. The evaluator applies procedures",
+        "Chapter 3 (Lists) showed that",
+        "Chapter 2 I argued",
+        "Part Two of the solution copies",
+    ],
+)
+def test_wrapped_capitalised_sentence_is_not_a_chapter(marker):
+    text = f"# Chapter 3 Lists\n{_w('a', 100)} as shown in\n{marker}\n{_w('b', 100)}\n"
+    docs = _parse(text)
+    assert {d.chapter for d in docs} == {"Chapter 3 Lists"}
+    assert marker in _all_content(docs)
+
+
+def test_wrapped_sentence_keeps_current_chapter_label():
+    text = (
+        f"# Chapter 3 Lists\n{_w('a', 100)} as shown in\n"
+        f"Chapter 2. The evaluator applies procedures\n{_w('b', 100)}\n"
+    )
+    docs = _parse(text)
+    assert all(d.chapter == "Chapter 3 Lists" for d in docs)
+    assert "evaluator" in _all_content(docs)
+
+
+def test_title_heading_under_long_unfinished_line_is_still_a_chapter():
+    text = f"# Chapter 1 Intro\n{BODY}\nChapter 2 Core Concepts\n{BODY}\n"
+    docs = _parse(text)
+    assert [d.chapter for d in docs] == ["Chapter 1 Intro", "Chapter 2 Core Concepts"]
+
+
+def test_sentence_case_heading_under_short_unfinished_line_is_a_chapter():
+    # A short line above is a list item or title, not a wrapped sentence.
+    text = f"# Chapter 1 Intro\n{BODY}.\n1. Read the text\nChapter 2 The evaluator applies procedures\n{BODY}\n"
+    docs = _parse(text)
+    assert docs[-1].chapter == "Chapter 2 The evaluator applies procedures"
