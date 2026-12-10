@@ -47,7 +47,11 @@ def test_tool_execute_pre_dispatch_with_data_object(tmp_path: Path) -> None:
     assert any(
         "About to execute tool: shell" in message.content for message in messages
     )
-    assert not data.denied
+
+
+def test_tool_execute_pre_dispatch_without_tool(tmp_path: Path) -> None:
+    data = ToolExecutePreData(log=Log(), workspace=tmp_path, tool_use=None)
+    assert list(trigger_hook(HookType.TOOL_EXECUTE_PRE, data)) == []
 
 
 def test_turn_post_dispatch() -> None:

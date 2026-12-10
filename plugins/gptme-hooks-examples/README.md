@@ -78,7 +78,8 @@ Hooks are generators; a hook that only observes can `return` without yielding.
 Yielded `Message`s are added to the conversation. `StopPropagation()` (no
 arguments) stops lower-priority hooks of the same type; it does **not** cancel
 the tool call itself. To deny execution from a `TOOL_EXECUTE_PRE` hook, call
-`data.deny(reason)`. Interactive confirmation goes through `TOOL_CONFIRM` hooks
+`data.deny(reason)` on current gptme master (this API is not available in the
+0.35.1 release). Interactive confirmation goes through `TOOL_CONFIRM` hooks
 returning a `ConfirmationResult`.
 
 ## Hook signatures
