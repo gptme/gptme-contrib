@@ -173,10 +173,43 @@ def test_execute_diagnostics_python_file(tmp_path):
     assert "Diagnostics" in result.content
 
 
-def test_hooks_module_exists():
-    """Test that hooks module can be imported."""
-    # Just test that registration function exists and is callable
-    assert callable(register)
+def test_register_attaches_post_save_hook(tmp_path):
+    """register() must target a HookType that exists in gptme.
+
+    gptme's plugin loader logs and swallows exceptions from register(), so a
+    wrong enum member silently disables the post-save diagnostics hook.
+    """
+    from gptme.hooks import (
+        HookRegistry,
+        HookType,
+        get_registry,
+        set_registry,
+        trigger_hook,
+    )
+
+    old = get_registry()
+    registry = HookRegistry()
+    set_registry(registry)
+    try:
+        register()
+        names = [h.name for h in registry.get_hooks(HookType.FILE_SAVE_POST)]
+        assert names == ["lsp.post_save_diagnostics"]
+
+        # Dispatch with the kwargs gptme's save tool passes; an unsupported
+        # extension returns before any language server is started.
+        saved = tmp_path / "notes.txt"
+        saved.write_text("hello")
+        msgs = trigger_hook(
+            HookType.FILE_SAVE_POST,
+            log=None,
+            workspace=None,
+            path=saved,
+            content="hello",
+            created=True,
+        )
+        assert list(msgs or []) == []
+    finally:
+        set_registry(old)
 
 
 def test_tools_module_exists():
