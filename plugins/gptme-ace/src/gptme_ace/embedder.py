@@ -34,6 +34,19 @@ SENTENCE_TRANSFORMERS_AVAILABLE = (
 FAISS_AVAILABLE = importlib.util.find_spec("faiss") is not None
 
 
+def _load_faiss() -> Any:
+    """Import on first use, preserving the NumPy fallback for broken installs."""
+    global FAISS_AVAILABLE
+    if FAISS_AVAILABLE:
+        try:
+            import faiss  # type: ignore[import-not-found]
+
+            return faiss
+        except ImportError:
+            FAISS_AVAILABLE = False
+    return None
+
+
 class LessonEmbedder:
     """Generates and manages embeddings for Bob's lessons.
 
@@ -160,16 +173,21 @@ class LessonEmbedder:
         Returns:
             True if model loaded successfully, False if sentence-transformers not installed
         """
+        global SENTENCE_TRANSFORMERS_AVAILABLE
+        if self.model is None and SENTENCE_TRANSFORMERS_AVAILABLE:
+            try:
+                from sentence_transformers import (  # type: ignore[import-not-found]
+                    SentenceTransformer,
+                )
+            except ImportError:
+                SENTENCE_TRANSFORMERS_AVAILABLE = False
+
         if not SENTENCE_TRANSFORMERS_AVAILABLE:
             print("Error: sentence-transformers not installed.")
             print("Install: pip install sentence-transformers")
             return False
 
         if self.model is None:
-            from sentence_transformers import (  # type: ignore[import-not-found]
-                SentenceTransformer,
-            )
-
             print(f"Loading model: {self.model_name}...")
             self.model = SentenceTransformer(self.model_name)
         return True
@@ -181,9 +199,7 @@ class LessonEmbedder:
         """
         index_path = self.embeddings_dir / "index.faiss"
 
-        if FAISS_AVAILABLE:
-            import faiss  # type: ignore[import-not-found]
-
+        if (faiss := _load_faiss()) is not None:
             if index_path.exists():
                 self.index = faiss.read_index(str(index_path))
             else:
@@ -202,9 +218,7 @@ class LessonEmbedder:
         """Save FAISS index to file, or numpy array as fallback."""
         index_path = self.embeddings_dir / "index.faiss"
 
-        if FAISS_AVAILABLE and self.index is not None:
-            import faiss  # type: ignore[import-not-found]
-
+        if self.index is not None and (faiss := _load_faiss()) is not None:
             faiss.write_index(self.index, str(index_path))
         elif self.index is not None:
             # Fallback: save numpy embeddings
@@ -337,9 +351,7 @@ class LessonEmbedder:
 
         # Initialize index if needed
         if self.index is None:
-            if FAISS_AVAILABLE:
-                import faiss  # type: ignore[import-not-found]
-
+            if (faiss := _load_faiss()) is not None:
                 dim = self.config["embedding_dim"]
                 self.index = faiss.IndexFlatL2(dim)
             else:
