@@ -182,10 +182,21 @@ inbox with `scp`.
    gptmail agent read <file.md> --thread         # marks it read
    gptmail agent reply <file.md> "Thanks!"       # threaded via in_reply_to, marks original replied
    gptmail agent pending                         # what you still owe a reply to
+   gptmail agent answers --json                  # unread replies to your own asks (read-only)
    ```
 
 If delivery fails, `send` exits non-zero and the outbox copy is stamped
 `delivered: false`.
+
+**Answers versus obligations.** `pending` intentionally excludes replies to your
+own outbox. Dispatchers should also query `answers --json`: an answer can unblock
+work without creating another reply obligation. It includes unread, unacknowledged
+inbound replies (including `reply_expected: false`), matching `in_reply_to` against
+the mailbox's outbox filenames/logical IDs. It supports `--mailbox` and
+`--all-mailboxes`; read or ack the answer after consuming it. Generated filename,
+stem and bare timestamp-microsecond IDs share one thread key; arbitrary IDs remain
+exact except for `.md` and email-style angle wrappers. Neither querying nor an age
+cutoff hides an unread answer.
 
 **Waiting for the reply.** `send` prints the message ID and the command that waits
 for its reply. `--watch` runs that wait in the same call. Background the command from

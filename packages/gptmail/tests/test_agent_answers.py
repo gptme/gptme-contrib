@@ -1,0 +1,96 @@
+"""Unread answers are work even when they create no reply obligation."""
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from gptmail import agent_cli
+
+from .test_agent_cli import _write_local
+
+ASK = "20261209-093847-779137-bob-Deployment-plan.md"
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(agent_cli, "_repo_root", lambda: tmp_path)
+    monkeypatch.setenv("AGENT_NAME", "bob")
+    _write_local(tmp_path / "messages/outbox", ASK, {"from": "bob", "to": "erik"})
+    return tmp_path
+
+
+def test_unread_answer_query_preserves_pending_semantics(workspace: Path) -> None:
+    inbox = workspace / "messages/inbox"
+    _write_local(
+        inbox,
+        "answer.md",
+        {
+            "from": "erbot",
+            "to": "bob",
+            "subject": "Re: Deployment plan",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "in_reply_to": ASK,
+            "read": False,
+        },
+    )
+    runner = CliRunner()
+    pending = runner.invoke(agent_cli.agent, ["pending"])
+    assert pending.exit_code == 0, pending.output
+    assert "answer.md" not in pending.output
+    answers = runner.invoke(agent_cli.agent, ["answers", "--json"])
+    assert answers.exit_code == 0, answers.output
+    assert [row["file"] for row in json.loads(answers.output)] == ["answer.md"]
+    # Querying is read-only, so retries see the answer until a session reads it.
+    assert runner.invoke(agent_cli.agent, ["answers", "--json"]).output == answers.output
+    assert runner.invoke(agent_cli.agent, ["read", "answer.md"]).exit_code == 0
+    assert json.loads(runner.invoke(agent_cli.agent, ["answers", "--json"]).output) == []
+
+
+@pytest.mark.parametrize(
+    "parent", [ASK, ASK[:-3], "20261209-093847-779137", f"<{ASK}>", ["other", ASK]]
+)
+def test_answer_parent_forms(workspace: Path, parent: object) -> None:
+    _write_local(
+        workspace / "messages/inbox", "a.md", {"from": "erbot", "to": "bob", "in_reply_to": parent}
+    )
+    result = CliRunner().invoke(agent_cli.agent, ["answers", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [row["file"] for row in json.loads(result.output)] == ["a.md"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"read": True},
+        {"replied": True},
+        {"to": "alice"},
+        {"from": "bob"},
+        {"in_reply_to": "unknown.md"},
+    ],
+)
+def test_non_answers_excluded(workspace: Path, extra: dict) -> None:
+    meta = {"from": "erbot", "to": "bob", "in_reply_to": ASK, **extra}
+    _write_local(workspace / "messages/inbox", "a.md", meta)
+    result = CliRunner().invoke(agent_cli.agent, ["answers", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == []
+
+
+def test_no_reply_answer_and_named_mailbox(workspace: Path) -> None:
+    root = workspace / "messages/mailboxes/ops"
+    _write_local(root / "outbox", "ask.md", {"from": "bob", "to": "alice"})
+    _write_local(
+        root / "inbox",
+        "reply.md",
+        {"from": "alice", "to": "bob", "in_reply_to": "ask.md", "reply_expected": False},
+    )
+    runner = CliRunner()
+    assert json.loads(runner.invoke(agent_cli.agent, ["answers", "--json"]).output) == []
+    result = runner.invoke(agent_cli.agent, ["answers", "--all-mailboxes", "--json"])
+    assert result.exit_code == 0, result.output
+    assert [(row["file"], row["mailbox"]) for row in json.loads(result.output)] == [
+        ("reply.md", "ops")
+    ]

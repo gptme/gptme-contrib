@@ -49,6 +49,7 @@ from pathlib import Path
 import click
 import yaml
 
+from gptmail.agent_answers import attach_answer_command
 from gptmail.agent_sessions import attach_session_commands
 from gptmail.pull_validation import safe_pull_filename
 from gptmail.communication_utils.state.locks import FileLock
@@ -1089,6 +1090,17 @@ def _thread_key(value: object) -> str:
     """
     key = str(value).strip().strip("<>")
     return key[:-3] if key.endswith(".md") else key
+
+
+def normalize_message_id(value: object) -> str:
+    """Correlate generated filename IDs with bare timestamp-microsecond receipts.
+
+    Reuse watch's wrapper/suffix normalization, but keep its full local handles
+    unchanged: watch output must still name a readable inbox file.
+    """
+    key = _thread_key(value) if value else ""
+    generated = re.fullmatch(r"(\d{8}-\d{6}-\d{6})(?:-.+)?", key)
+    return generated.group(1) if generated else key
 
 
 def _parent_keys(meta: dict) -> list[str]:
@@ -2493,6 +2505,7 @@ def watch(
         click.echo("\nWatch stopped.", err=True)
 
 
+attach_answer_command(agent)
 attach_session_commands(
     agent,
     get_messages_dir=lambda: _messages_dir(),
