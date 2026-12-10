@@ -687,7 +687,9 @@ def _quoted_alias_risk(text: str, cwd: str | None) -> bool:
     """
     if not _RISKY_READER_RE.search(text.translate(_QUOTE_CHARS)):
         return False
-    for match in re.finditer(r"'([^'\n]*)'|\"([^\"\n]*)\"", text):
+    # Inspect overlapping pairs too: the outer quotes of "$(cat 'a b')"
+    # must not consume the inner operand (whose own quotes may also be double).
+    for match in re.finditer(r"(?='([^'\n]*)'|\"([^\"\n]*)\")", text):
         path = match.group(1) if match.group(1) is not None else match.group(2)
         if not path or (cwd is None and not os.path.isabs(os.path.expanduser(path))):
             continue
