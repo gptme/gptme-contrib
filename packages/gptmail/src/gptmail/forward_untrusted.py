@@ -39,9 +39,11 @@ guards cover that:
   too and cannot resurface after a later checkout touches it. Run it once
   before enabling a timer on a freshly cloned inbox.
 - With no ordinary-forward history in the ledger, a run that would forward
-  more than ``limit`` messages forwards none of them, exits 2 and points at
+  more than ``limit`` messages forwards none of them and points at
   ``--baseline``: that count is a backlog, not new mail. Quarantine notices
-  are still sent; their ledger rows do not count as forward history.
+  are still sent; their ledger rows do not count as forward history. The run
+  exits 2 unless a delivery fails or a quarantine notice is given up, which
+  takes precedence and exits 1.
 
 A quarantine notice that fails is recorded too. After ``MAX_DELIVERY_ATTEMPTS``
 failures it is given up (``status=quarantine-notice-failed``), so a send that
@@ -358,10 +360,16 @@ def load_forwarded_ids(ledger: Path) -> set[str]:
     return {row["message_id"] for row in _ledger_rows(ledger) if row.get("status") != FAILED_STATUS}
 
 
-def load_failure_counts(ledger: Path) -> Counter[str]:
-    """Failed delivery attempts per message-id."""
+def load_failure_counts(ledger: Path, kind: str | None = None) -> Counter[str]:
+    """Failed delivery attempts of one *kind* per message-id.
+
+    Ordinary forwards (no kind) and quarantine notices are separate deliveries:
+    attempts at one must not exhaust the other's retries.
+    """
     return Counter(
-        row["message_id"] for row in _ledger_rows(ledger) if row.get("status") == FAILED_STATUS
+        row["message_id"]
+        for row in _ledger_rows(ledger)
+        if row.get("status") == FAILED_STATUS and row.get("kind") == kind
     )
 
 
@@ -518,6 +526,7 @@ def _forward_untrusted(
     )
     already_forwarded = load_forwarded_ids(ledger)
     failure_counts = load_failure_counts(ledger)
+    quarantine_failure_counts = load_failure_counts(ledger, QUARANTINE_KIND)
 
     candidates: list[Item] = []
     quarantined: list[Item] = []
@@ -650,7 +659,7 @@ def _forward_untrusted(
         echo(f"  {date.isoformat()}  ref={ref}")
         if dry_run:
             continue
-        attempts = failure_counts[message_id]
+        attempts = quarantine_failure_counts[message_id]
         if attempts >= MAX_DELIVERY_ATTEMPTS:
             # The notice is already header-only, so there is nothing safer to
             # fall back to. Give up once, and count it as a failed run.
@@ -693,7 +702,7 @@ def _forward_untrusted(
                     "failed_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
-            failure_counts[message_id] += 1
+            quarantine_failure_counts[message_id] += 1
             continue
         record_forward(
             ledger,
@@ -818,6 +827,8 @@ def _forward_untrusted(
             f"sent {quarantine_notices} quarantine notice(s), "
             f"{failure_notices} failure notice(s), {failures} failed delivery(s)."
         )
-    if backlog_refused:
-        return 2
-    return 1 if failures else 0
+    # A failed delivery outranks the backlog refusal: a given-up quarantine
+    # notice is reported once, while the refusal repeats until --baseline.
+    if failures:
+        return 1
+    return 2 if backlog_refused else 0

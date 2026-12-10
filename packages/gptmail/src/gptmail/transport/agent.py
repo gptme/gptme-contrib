@@ -110,7 +110,7 @@ def meta_of(path: Path) -> dict | None:
     """
     try:
         content = path.read_text()
-    except OSError:
+    except (OSError, UnicodeDecodeError):  # one bad file must not abort a scan
         return None
     return split_frontmatter(content)[0]
 

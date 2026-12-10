@@ -789,3 +789,48 @@ def test_backlog_refusal_still_sends_quarantine_notices(tmp_path, env):
     code, _, recorder = _run(tmp_path, limit=2)
     assert code == 2
     assert recorder.sent == []
+
+
+def test_failed_quarantine_notice_is_not_masked_by_backlog_refusal(tmp_path, env):
+    """gptme/gptme-contrib#2972: delivery failures outrank the backlog exit."""
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
+    _write(tmp_path, "canary.md", "alerts@canary.example", to="agent+canary@example.org")
+    _backlog(tmp_path, 3)
+    lines: list[str] = []
+    subjects: list[str] = []
+
+    def fail(workspace, agent_email, to, subject, body):
+        subjects.append(subject)
+        raise ValueError("blocked")
+
+    code = mod.forward_untrusted(tmp_path, max_age_days=None, limit=2, send=fail, echo=lines.append)
+    assert code == 1
+    assert any("--baseline" in line for line in lines)
+    assert subjects == ["[QUARANTINED] message held for manual inspection"]
+
+
+def _ledger_failures(workspace: Path, message_id: str, kind: str | None) -> None:
+    ledger = workspace / mod.DEFAULT_LEDGER
+    for _ in range(mod.MAX_DELIVERY_ATTEMPTS):
+        entry = {"message_id": message_id, "status": mod.FAILED_STATUS}
+        if kind:
+            entry["kind"] = kind
+        mod.record_forward(ledger, entry)
+
+
+def test_ordinary_failures_do_not_exhaust_a_quarantine_notice(tmp_path, env):
+    """gptme/gptme-contrib#2972: attempts are counted per delivery kind."""
+    _ledger_failures(tmp_path, "<canary.md@example.com>", None)
+    env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "agent+canary@example.org")
+    _write(tmp_path, "canary.md", "alerts@canary.example", to="agent+canary@example.org")
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert [s for _, s, _ in recorder.sent] == ["[QUARANTINED] message held for manual inspection"]
+
+
+def test_quarantine_failures_do_not_exhaust_an_ordinary_forward(tmp_path, env):
+    _ledger_failures(tmp_path, "<a.md@example.com>", mod.QUARANTINE_KIND)
+    _write(tmp_path, "a.md", "human@example.net")
+    code, _, recorder = _run(tmp_path)
+    assert code == 0
+    assert [s for _, s, _ in recorder.sent] == ["[UNTRUSTED FWD] Subject of a.md"]
