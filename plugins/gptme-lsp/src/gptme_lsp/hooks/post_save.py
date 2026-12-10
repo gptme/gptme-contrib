@@ -90,7 +90,7 @@ def post_save_diagnostics_hook(
         yield Message(
             "system",
             f"⚡ **Auto-diagnostics** for `{file.name}`:\n{result}\n\n"
-            "_Use `lsp diagnostics {file.name}` for full details._",
+            f"_Use `lsp diagnostics {file.name}` for full details._",
         )
 
 

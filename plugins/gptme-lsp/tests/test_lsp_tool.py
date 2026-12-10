@@ -225,6 +225,7 @@ def test_register_attaches_post_edit_hooks(tmp_path):
                 )
                 assert len(msgs) == 1, (hook_type, msgs)
                 assert "SENTINEL-DIAG" in msgs[0].content
+                assert "`lsp diagnostics mod.py`" in msgs[0].content
         assert diag.call_count == 2
     finally:
         set_registry(old)
