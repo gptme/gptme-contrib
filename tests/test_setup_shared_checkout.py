@@ -285,9 +285,19 @@ def test_rejects_non_repo(tmp_path: Path) -> None:
 @pytest.mark.parametrize("entrypoint", ["main", "linked"])
 @pytest.mark.parametrize("target", ["linked", "missing"])
 @pytest.mark.parametrize("check", [True, False])
+@pytest.mark.parametrize("symlink_repo", [False, True])
 def test_shared_core_worktree_is_refused_without_mutation(
-    repo: Path, tmp_path: Path, entrypoint: str, target: str, check: bool
+    repo: Path,
+    tmp_path: Path,
+    entrypoint: str,
+    target: str,
+    check: bool,
+    symlink_repo: bool,
 ) -> None:
+    if symlink_repo:
+        alias = tmp_path / "repo alias"
+        alias.symlink_to(repo, target_is_directory=True)
+        repo = alias
     _git(repo, "commit", "-q", "--allow-empty", "-m", "init")
     linked = tmp_path / "linked checkout"
     _git(repo, "worktree", "add", "-q", "--detach", str(linked))
@@ -300,7 +310,7 @@ def test_shared_core_worktree_is_refused_without_mutation(
     result = _run(root, *(["--check"] if check else []), home=tmp_path)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "core.worktree" in result.stderr
-    assert str(config) in result.stderr
+    assert str(config.resolve()) in result.stderr
     assert "Do not restore" in result.stderr
     assert "--no-verify" in result.stderr
     assert "--unset-all core.worktree" in result.stderr
