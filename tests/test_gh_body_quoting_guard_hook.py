@@ -201,8 +201,11 @@ DENIED_HEREDOC_SCRIPTS = [
     "bash <<'EOF'\ngh pr comment 1 --body \"$(cmd)\"\nEOF",
     "sh -s <<'EOF'\ngh pr comment 1 --body x\nEOF",
     "cat <<'EOF' | bash\ngh pr comment 1 --body \"$(cmd)\"\nEOF",
-    # The body ends at the terminator; a later gh command is still judged.
-    "gh pr create --body-file - <<-'EOF'\n\tx\n\tEOF\ngh pr comment 1 --body \"$X\"",
+    # A shell that is not the head word, or a remote shell, runs it too.
+    "ssh host <<'EOF'\ngh pr comment 1 --body \"$(cmd)\"\nEOF",
+    "docker exec -i c bash <<'EOF'\ngh pr comment 1 --body x\nEOF",
+    "kubectl exec -i p -- sh <<'EOF'\ngh pr comment 1 --body x\nEOF",
+    "python3 - <<'EOF'\nsubprocess.run(['gh', 'pr', 'comment'])\nEOF",
 ]
 
 
@@ -276,6 +279,11 @@ ALLOWED_GH = [
     'gh api repos/o/r/issues/1/comments --input - <<\'EOF\'\n{"body": "x"}\nEOF',
     # Writing a body file that mentions gh is not running gh.
     "cat > /tmp/body.md <<'EOF'\nRun gh pr view 1 --body \"$(x)\"\nEOF",
+    "tee /tmp/body.md <<'EOF'\nmentions gh\nEOF",
+    "cat <<'EOF' | gh pr create --title t --body-file -\nsee gh docs\nEOF",
+    # Termination matters: if the tab-stripped terminator were missed, the
+    # body would run to end of input and the command would be refused.
+    "gh pr create --body-file - <<-'EOF'\n\tx\n\tEOF\necho done",
 ]
 
 
@@ -498,6 +506,18 @@ def test_quoted_heredoc_body_is_data_not_commands() -> None:
     assert pipelines[0].stage_heredocs == (("rm -rf $(x)",),)
     assert pipelines[0].has_redirections
     assert pipelines[1].stage_heredocs == ((),)
+
+
+def test_command_after_heredoc_terminator_is_scanned() -> None:
+    command = (
+        "gh pr create --body-file - <<-'EOF'\n\tx\n\tEOF\ngh pr comment 1 --body \"$X\""
+    )
+    first, second = shell_tokens.split_pipelines(command, redirects=True, heredocs=True)
+    assert first.stage_heredocs == (("x",),)
+    (words,) = second.stages
+    assert [w.value for w in words][:3] == ["gh", "pr", "comment"]
+    assert words[-1].dynamic
+    assert guard._gh_reason(words) == guard.UNSUPPORTED_REASON
 
 
 def test_heredoc_strip_tabs_and_multiple_bodies() -> None:

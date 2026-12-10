@@ -364,8 +364,9 @@ Denied for a gh command:
   `head -n 20 log.txt 2>&1` and `rm -f $(ls *.tmp)` remain allowed.
 - **Wrappers and assignments** in front of gh: `env`, `command`, `timeout`,
   `xargs`, `bash -c`, `VAR=x gh ...`, shell keywords (`if`, `then`, `coproc`, `{`).
-  A quoted heredoc that mentions gh is refused the same way when a shell in its
-  pipeline may run it as a script (`bash <<'EOF'`, `cat <<'EOF' | sh`).
+  A quoted heredoc that mentions gh is refused the same way unless every stage
+  of its pipeline is `cat`, `tee` or `gh`: anything else may run it as a script
+  (`bash <<'EOF'`, `cat <<'EOF' | sh`, `ssh host <<'EOF'`, `docker exec -i c sh`).
 - **Missing value**: `--body`/`-b`/`--title`/`-t`/`--notes`/`-n` with nothing
   after it, or a `gh api -f`/`-F` body, title or message field with no `=`.
 

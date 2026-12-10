@@ -17,7 +17,8 @@ the command (see ``shell_tokens.py``) and denies a gh command when:
   itself;
 * gh runs behind a wrapper or assignment the guard does not interpret
   (``env``, ``command``, ``timeout``, ``xargs``, ``bash -c``, ``VAR=x gh``),
-  or a heredoc that mentions gh is fed to such a program (``bash <<'EOF'``);
+  or a heredoc that mentions gh is fed to a pipeline with any program other
+  than ``cat``, ``tee`` or ``gh`` (``bash <<'EOF'``, ``ssh host <<'EOF'``);
 * a text flag or ``gh api`` text field is missing its value.
 
 Single-quoted and escaped text stays allowed, including ``'it'\\''s'``, a
@@ -114,8 +115,10 @@ _TRANSPARENT = frozenset(
     },
 )  # fmt: skip
 
-# Programs that may run a heredoc body (or piped text) as commands.
-_INTERPRETERS = _TRANSPARENT | {"source", "."}
+# Programs known to treat a heredoc body (or piped text) as data. Anything
+# else may run it as a script: a shell, ``ssh host``, ``docker exec -i c sh``,
+# ``su``, an interpreter reading stdin. An allowlist keeps those refused.
+_DATA_SINKS = frozenset({"cat", "tee", "gh"})
 
 UNSUPPORTED_REASON = (
     "Blocked: this gh command uses shell syntax the guard cannot verify "
@@ -229,17 +232,18 @@ def _gh_reason(words: tuple[Word, ...]) -> str | None:
     return None
 
 
-def _feeds_interpreter(stages: tuple[tuple[Word, ...], ...]) -> bool:
-    """True if any stage of a pipeline is a program that runs its input."""
+def _only_data_sinks(stages: tuple[tuple[Word, ...], ...]) -> bool:
+    """True if every stage of a pipeline is a program that treats input as data."""
     for words in stages:
         lead = 0
         while lead < len(words) and _is_assignment(words[lead]):
             lead += 1
-        if lead < len(words) and (
-            words[lead].dynamic or _basename(words[lead]) in _INTERPRETERS
-        ):
-            return True
-    return False
+        if lead >= len(words):
+            return False
+        head = words[lead]
+        if head.dynamic or _basename(head) not in _DATA_SINKS:
+            return False
+    return True
 
 
 def _segment_reason(words: tuple[Word, ...]) -> str | None:
@@ -272,11 +276,12 @@ def evaluate(command: str) -> str | None:
             reason = _segment_reason(words)
             if reason is not None:
                 return reason
-        # A quoted heredoc body is data for its command. When a shell in the
-        # pipeline may run it as a script, a gh command inside escapes the
-        # check above, so treat it like ``bash -c 'gh ...'``.
+        # A quoted heredoc body is data for its command. Unless every stage
+        # is known to treat it as data, it may run as a script, and a gh
+        # command inside escapes the check above: treat it like
+        # ``bash -c 'gh ...'``.
         bodies = [body for docs in pipeline.stage_heredocs for body in docs]
-        if any(_could_mention_gh(body) for body in bodies) and _feeds_interpreter(
+        if any(_could_mention_gh(body) for body in bodies) and not _only_data_sinks(
             pipeline.stages
         ):
             return WRAPPER_REASON
