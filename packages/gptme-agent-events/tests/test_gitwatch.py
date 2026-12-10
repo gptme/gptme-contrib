@@ -532,17 +532,20 @@ def test_worktree_polled_before_logs_head_exists_still_reports_commit(repo, tmp_
     w.watch(str(repo))
     assert w.poll(rediscover=False) == []
 
-    # Simulate an in-progress `git worktree add` admin dir with no logs/HEAD yet.
+    # Create a real commit first (so git won't prune the synthetic admin dir),
+    # consume it from the main HEAD reflog, then replay its reflog line into a
+    # newly created worktree admin dir whose logs/HEAD appears after a poll.
+    sha = commit(repo, "wt-backed", "sess-delayed-wt")
+    head_log = (repo / ".git" / "logs" / "HEAD").read_text().splitlines()[-1]
+    assert len([e for e in w.poll(rediscover=False) if e.kind == "commit"]) == 1
+
     admin = repo / ".git" / "worktrees" / "pending-wt"
     admin.mkdir(parents=True)
     assert w.poll(rediscover=False) == []
 
-    # Now write a commit reflog entry into logs/HEAD without touching worktrees/ mtime.
-    sha = commit(repo, "wt-backed", "sess-delayed-wt")
     logs_dir = admin / "logs"
-    logs_dir.mkdir()
-    head_log = (repo / ".git" / "logs" / "HEAD").read_text().splitlines()[-1]
+    logs_dir.mkdir(parents=True, exist_ok=True)
     (logs_dir / "HEAD").write_text(head_log + "\n")
 
     events = [e for e in w.poll(rediscover=False) if e.kind == "commit"]
-    assert any(e.session == "sess-delayed-wt" and e.detail["sha"] == sha[:12] for e in events)
+    assert [(e.session, e.detail["sha"]) for e in events] == [("sess-delayed-wt", sha[:12])]
