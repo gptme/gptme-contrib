@@ -767,12 +767,13 @@ def _reply_with_max_tokens(messages: list[Message], model_name: str) -> Message:
     gptme caches provider clients and cannot yet swap OPENROUTER_API_KEY per call.
     Falls back to CC subprocess when ANTHROPIC_API_KEY is absent or a placeholder.
 
-    Models from any other provider (e.g. ``openai-subscription/...``,
+    Subscription providers (e.g. ``openai-subscription/...``,
     ``grok-subscription/...``) go straight to gptme's reply(): neither the
     direct OpenRouter call nor ``claude -p`` can serve them, and they are the
-    route a loop falls back to when the OpenRouter account is dry.
+    route a loop falls back to when the OpenRouter account is dry. Other
+    providers retain their existing routing, including scoped-key billing.
     """
-    if model_name.split("/", 1)[0] not in {"openrouter", "anthropic"}:
+    if model_name.split("/", 1)[0].endswith("-subscription"):
         return reply(messages, model_name, stream=False, max_tokens=TWITTER_MAX_TOKENS)
     scoped_api_key = _resolve_scoped_openrouter_api_key()
     shared_api_key = os.environ.get("OPENROUTER_API_KEY", "")

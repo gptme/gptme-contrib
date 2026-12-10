@@ -1135,11 +1135,22 @@ def test_subscription_model_bypasses_openrouter_and_cc(
     ]
 
 
+@pytest.mark.parametrize(
+    ("model_name", "api_model"),
+    [
+        ("openrouter/deepseek/deepseek-v4.1", "deepseek/deepseek-v4.1"),
+        ("openai/gpt-4o", "openai/gpt-4o"),
+        ("deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+        ("google/gemini-2.5-pro", "google/gemini-2.5-pro"),
+    ],
+)
 def test_openrouter_model_with_scoped_key_keeps_direct_path(
     llm_module: types.ModuleType,
     monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    api_model: str,
 ) -> None:
-    """The subscription bypass must not reroute OpenRouter models to reply()."""
+    """The subscription bypass must preserve scoped-key routing and billing."""
     monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
     monkeypatch.setenv("OPENROUTER_API_KEY_TWITTER", "twitter-key")
     sent: dict[str, Any] = {}
@@ -1164,8 +1175,8 @@ def test_openrouter_model_with_scoped_key_keeps_direct_path(
 
     monkeypatch.setattr(llm_module, "reply", forbidden)
 
-    result = llm_module._reply_with_max_tokens([], "openrouter/deepseek/deepseek-v4.1")
+    result = llm_module._reply_with_max_tokens([], model_name)
 
     assert result.content == "direct"
     assert sent["api_key"] == "twitter-key"
-    assert sent["model"] == "deepseek/deepseek-v4.1"
+    assert sent["model"] == api_model
