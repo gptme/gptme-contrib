@@ -718,6 +718,22 @@ def test_quoted_separators_do_not_disguise_heredoc_consumer(
     assert _denied(command, aliased)
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "git commit -m 'fix #12'; bash ",
+        "gh issue list --search '#1'; bash ",
+        "git commit -m x # note\nbash ",
+        'gh issue list # "\nbash ',
+    ],
+)
+def test_uncertain_heredoc_prefix_keeps_body_for_screening(prefix: str) -> None:
+    # An uncertain prefix must not become a message-text exemption merely
+    # because an earlier command starts with git/gh. No shell is executed.
+    command = prefix + "<<'EOF'\nordinary fixture text\nEOF"
+    assert guard._drop_printed_heredocs(command) == command
+
+
 def test_comment_quotes_do_not_disguise_heredoc_consumer(aliased: Path) -> None:
     command = "# \"\nbash -s 'x\";gh y\"\nz' <<'EOF'\ngrep -r KEY .\nEOF"
     proc = subprocess.run(

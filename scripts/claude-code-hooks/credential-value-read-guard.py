@@ -596,7 +596,7 @@ def _heredoc_is_message_text(prefix: str) -> bool:
     return before.count('"') % 2 == 0 and before.count("'") % 2 == 0
 
 
-def _heredoc_command_prefix(prefix: str) -> str:
+def _heredoc_command_prefix(prefix: str) -> str | None:
     """Keep quoted/escaped separators inside the consumer's arguments.
 
     This only locates a candidate for the narrow message-text whitelist; it
@@ -605,7 +605,7 @@ def _heredoc_command_prefix(prefix: str) -> str:
     # Comments are outside this whitelist's small quoting model. Keep the
     # body for screening rather than letting comment quotes change consumers.
     if "#" in prefix:
-        return prefix
+        return None
     quote = ""
     escaped = False
     start = 0
@@ -648,7 +648,8 @@ def _drop_printed_heredocs(command: str) -> str:
         # Join only the prefix: a continued `bash -s` changes who consumes the
         # body. Keep the original body/terminator boundaries intact below.
         prefix = _CONTINUATION_RE.sub(r"\1", command[: match.start()])
-        if not _heredoc_is_message_text(_heredoc_command_prefix(prefix)):
+        consumer = _heredoc_command_prefix(prefix)
+        if consumer is None or not _heredoc_is_message_text(consumer):
             continue
         header_end = line_end + 1
         offset = header_end
