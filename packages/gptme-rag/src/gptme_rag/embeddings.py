@@ -11,11 +11,36 @@ import urllib.request
 from _thread import LockType
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from chromadb.api.types import Documents, EmbeddingFunction
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
+
+_REAL_SENTENCE_TRANSFORMER = SentenceTransformer
+_SENTENCE_TRANSFORMER_CACHE: dict[tuple[str, str], Any] = {}
+_SENTENCE_TRANSFORMER_CACHE_LOCK = threading.Lock()
+
+
+def _get_sentence_transformer(model_name: str, device: str) -> Any:
+    """Return a cached SentenceTransformer instance for ``(model_name, device)``.
+
+    Reusing the loaded read-only model avoids repeated weight deserialization
+    and HuggingFace Hub metadata checks when multiple Indexer instances are
+    created in the same process. Monkeypatched ``SentenceTransformer`` classes
+    (used in tests) bypass the cache.
+    """
+    if SentenceTransformer is not _REAL_SENTENCE_TRANSFORMER:
+        return SentenceTransformer(model_name, device=device)
+    key = (model_name, device)
+    with _SENTENCE_TRANSFORMER_CACHE_LOCK:
+        model = _SENTENCE_TRANSFORMER_CACHE.get(key)
+        if model is None:
+            model = SentenceTransformer(model_name, device=device)
+            _SENTENCE_TRANSFORMER_CACHE[key] = model
+        return model
+
 
 OPENROUTER_EMBEDDINGS_ENDPOINT = "https://openrouter.ai/api/v1/embeddings"
 DEFAULT_OPENROUTER_EMBEDDING_MODEL = "openai/text-embedding-3-large"
@@ -52,7 +77,7 @@ class ModernBERTEmbedding(EmbeddingFunction):
         """
         self.model_name = model_name
         self.is_msmarco = "msmarco" in model_name.lower()
-        self.model = SentenceTransformer(model_name, device=device)
+        self.model = _get_sentence_transformer(model_name, device)
         self.cache_model = _sentence_transformer_cache_key(model_name, self.model)
         self.cache = (
             _open_local_embedding_cache(cache_path) if self.cache_model is not None else None
@@ -573,7 +598,7 @@ class GenericSentenceTransformerEmbedding(EmbeddingFunction):
             cache_path: See :class:`ModernBERTEmbedding`.
         """
         self.model_name = model_name
-        self.model = SentenceTransformer(model_name, device=device)
+        self.model = _get_sentence_transformer(model_name, device)
         self.cache_model = _sentence_transformer_cache_key(model_name, self.model)
         self.cache = (
             _open_local_embedding_cache(cache_path) if self.cache_model is not None else None
