@@ -534,11 +534,11 @@ def _extract_from_shell(
         command_words = _command_words(seg, keep_interpreter=True)
         if not tokens:
             continue
-        if seg.strip() in subshells:
+        if command_words and command_words[0] in subshells:
             if shell_depth < 8:
                 events.extend(
                     _extract_from_shell(
-                        subshells[seg.strip()],
+                        subshells[command_words[0]],
                         cwd=cur_cwd,
                         paired_result=None,
                         seq=seq,
@@ -623,8 +623,7 @@ def _extract_from_shell(
                     ts=ts,
                 )
             )
-            if repo and branch:
-                last_pushed_branch[repo] = branch
+            # A push destination does not prove which branch is checked out.
             continue
 
         # 2. Check `gh api`
@@ -706,11 +705,9 @@ def _extract_from_shell(
                             if kind == "pr"
                             else None
                         )
-                        branch = head_flag or (
-                            last_pushed_branch.get(head_repo or created_ref.repo)
-                            if kind == "pr"
-                            else None
-                        )
+                        # Without --head, historical checkout state is unknown.
+                        # Never infer it from a prior push's destination branch.
+                        branch = head_flag if kind == "pr" else None
                         if branch and kind == "pr":
                             if ":" in branch:
                                 owner, branch = branch.split(":", 1)
@@ -862,13 +859,20 @@ def _extract_from_mcp_or_fetch(
         if isinstance(num, int) or (isinstance(num, str) and num.isdigit()):
             number = int(num)
             kind = "pr" if "pull" in tool or "pull_number" in inp else "issue"
-            if "merge" in tool:
+            # Match operation verbs, not object nouns: get_*_reviews and
+            # get_*_comments inspect existing activity, they do not submit it.
+            operation = re.split(r"[._]", tool)
+            if "merge" in operation:
                 action = "merged"
-            elif "review" in tool:
-                action = "reviewed"
-            elif "comment" in tool:
-                action = "commented"
-            elif "update" in tool or "edit" in tool:
+            elif any(verb in operation for verb in ("create", "submit", "add")):
+                action = (
+                    "reviewed"
+                    if "review" in operation
+                    else "commented"
+                    if "comment" in operation
+                    else "created"
+                )
+            elif any(verb in operation for verb in ("update", "edit")):
                 action = "edited"
             else:
                 action = "viewed"

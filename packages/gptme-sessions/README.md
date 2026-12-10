@@ -306,7 +306,7 @@ gptme-sessions refs --session <session-id>   # everything one session touched
 gptme-sessions refs gptme/gptme#123 --json
 ```
 
-Limits: `refs` only sees trajectories on **this host** and is only as fresh as the last `gptme-sessions index` run. Bare `gh` commands whose working directory is gone or ambiguous at index time are stored with `repo IS NULL` and reported in the footer rather than guessed. Compound shell calls have no per-command output provenance: creation URLs and checkout branches are recovered only from a single command's paired result. Commands inside substitutions are indexed as attempted actions with unknown success, without borrowing the outer command's output.
+Limits: `refs` only sees trajectories on **this host** and is only as fresh as the last `gptme-sessions index` run. Bare `gh` commands whose working directory is gone or ambiguous at index time are stored with `repo IS NULL` and reported in the footer rather than guessed. Compound shell calls have no per-command output provenance: creation URLs and checkout branches are recovered only from a single command's paired result. Commands inside substitutions are indexed as attempted actions with unknown success, without borrowing the outer command's output. An implicit PR head is not inferred from a prior push destination: use an explicit `--head` in the recorded creation command, or opt into `refs --gh` to resolve the head repository and branch.
 
 Abandoned-work SQL example (sessions that acted on a PR that no indexed session ever merged):
 

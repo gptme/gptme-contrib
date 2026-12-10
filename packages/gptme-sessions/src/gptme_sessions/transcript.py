@@ -674,6 +674,9 @@ def _codex_output_text(output: object) -> tuple[str, bool]:
             continue
         lines.append(str(inner["output"]))
         exit_code = inner.get("exit_code")
+        if inner.get("session_id") is not None and exit_code is None:
+            # Keep async completion evidence when unwrapping the JSON output.
+            lines.append(f"Process running with session ID {inner['session_id']}")
         is_error |= isinstance(exit_code, int) and exit_code != 0
     return "\n".join(lines), is_error
 

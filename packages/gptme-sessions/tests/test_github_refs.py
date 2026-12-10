@@ -872,7 +872,8 @@ def test_fork_implicit_create_after_push(tmp_path: Path) -> None:
         ]
     )
     created = next(e for e in events if e.action == "created")
-    assert (created.branch, created.head_repo) == ("feat/fork", "timetobuildbob/gptme")
+    # The named push does not establish the branch used by implicit creation.
+    assert (created.branch, created.head_repo) == (None, "timetobuildbob/gptme")
 
 
 def test_checkout_does_not_invent_head_repository(tmp_path: Path) -> None:
@@ -1130,3 +1131,112 @@ def test_refs_branch_switch_invalidates_push_inference(tmp_path: Path) -> None:
     )
     created = next(e for e in extract_refs(messages) if e.action == "created")
     assert created.branch is None
+
+
+@pytest.mark.parametrize("exit_code,expected_ok", [(None, None), (0, 1), (1, 0)])
+def test_refs_structured_codex_completion(exit_code: int | None, expected_ok: int | None) -> None:
+    records = [
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "c",
+                "input": 'await tools.exec_command({"cmd":"gh pr merge 55 -R o/r"})',
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "c",
+                "output": [
+                    {"type": "input_text", "text": "Script completed"},
+                    {
+                        "type": "input_text",
+                        "text": json.dumps(
+                            {
+                                "session_id": 123 if exit_code is None else None,
+                                "exit_code": exit_code,
+                                "output": "",
+                            }
+                        ),
+                    },
+                ],
+            },
+        },
+    ]
+    events = extract_refs(_normalize_codex(records))
+    assert [(e.number, e.action, e.ok) for e in events] == [(55, "merged", expected_ok)]
+
+
+@pytest.mark.parametrize(
+    "operation,expected",
+    [
+        ("get_pull_request_reviews", "viewed"),
+        ("get_issue_comments", "viewed"),
+        ("pull_request_read", "viewed"),
+        ("add_issue_comment", "commented"),
+        ("create_pull_request_review", "reviewed"),
+        ("merge_pull_request", "merged"),
+        ("update_pull_request", "edited"),
+    ],
+)
+def test_refs_mcp_read_write_actions(operation: str, expected: str) -> None:
+    messages = [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name=f"github.{operation}",
+            tool_input={"owner": "o", "repo": "r", "pull_number": 10},
+            tool_call_id="c",
+        ),
+        NormalizedMessage(role="tool_result", content="done", tool_call_id="c"),
+    ]
+    assert [(e.action, e.ok) for e in extract_refs(messages)] == [(expected, 1)]
+
+
+@pytest.mark.parametrize("push", ["git push origin feature-a", "git push origin HEAD:feature-a"])
+def test_refs_push_destination_is_not_current_branch(tmp_path: Path, push: str) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"origin": ("https://github.com/o/r.git", None)})
+    messages = [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            cwd=str(repo),
+            tool_input={"command": push},
+        ),
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            cwd=str(repo),
+            tool_call_id="c",
+            tool_input={"command": "gh pr create --title t --body b"},
+        ),
+        NormalizedMessage(
+            role="tool_result",
+            content="https://github.com/o/r/pull/20",
+            tool_call_id="c",
+        ),
+    ]
+    events = extract_refs(messages)
+    assert next(e for e in events if e.action == "pushed").branch == "feature-a"
+    assert next(e for e in events if e.action == "created").branch is None
+
+
+@pytest.mark.parametrize("suffix", ["2>&1", ">/tmp/refs-output", "2>/dev/null"])
+def test_refs_redirected_subshell(suffix: str) -> None:
+    events = extract_refs(
+        [
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                tool_name="Bash",
+                tool_input={"command": f"(gh pr review 10 -R o/r --approve) {suffix}"},
+            )
+        ]
+    )
+    assert [(e.repo, e.number, e.action, e.ok) for e in events] == [("o/r", 10, "reviewed", None)]
