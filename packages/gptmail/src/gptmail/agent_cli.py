@@ -667,7 +667,9 @@ def _pending_messages(
                 delivered_ok = m.get("delivered") is not False
                 if delivered_ok or not _is_push_reachable(recipient, agents):
                     replied_to.add((recipient.strip().lower(), str(m["in_reply_to"])))
-            my_outbox_ids.add(f.name)
+            my_outbox_ids.add(normalize_message_id(f.name))
+            if m and m.get("message_id"):
+                my_outbox_ids.add(normalize_message_id(m["message_id"]))
 
     pending: list[dict] = []
     if not inbox.exists():
@@ -689,7 +691,7 @@ def _pending_messages(
             continue
         in_reply_to = m.get("in_reply_to")
         thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
-        if any(str(thread_id) in my_outbox_ids for thread_id in thread_ids):
+        if any(normalize_message_id(thread_id) in my_outbox_ids for thread_id in thread_ids):
             continue
         if window > 0:
             age = _age_days(m, now)

@@ -59,6 +59,25 @@ def test_answer_parent_forms(workspace: Path, parent: object) -> None:
     result = CliRunner().invoke(agent_cli.agent, ["answers", "--json"])
     assert result.exit_code == 0, result.output
     assert [row["file"] for row in json.loads(result.output)] == ["a.md"]
+    pending = CliRunner().invoke(agent_cli.agent, ["pending"])
+    assert pending.exit_code == 0, pending.output
+    assert "a.md" not in pending.output
+
+
+def test_logical_id_answer_is_not_a_reply_obligation(workspace: Path) -> None:
+    _write_local(workspace / "messages/outbox", "custom.md", {"message_id": "ticket-A"})
+    _write_local(
+        workspace / "messages/inbox",
+        "answer.md",
+        {"from": "erbot", "to": "bob", "in_reply_to": "<ticket-A>"},
+    )
+    runner = CliRunner()
+    answers = runner.invoke(agent_cli.agent, ["answers", "--json"])
+    assert answers.exit_code == 0, answers.output
+    assert [row["file"] for row in json.loads(answers.output)] == ["answer.md"]
+    pending = runner.invoke(agent_cli.agent, ["pending"])
+    assert pending.exit_code == 0, pending.output
+    assert "answer.md" not in pending.output
 
 
 @pytest.mark.parametrize(
