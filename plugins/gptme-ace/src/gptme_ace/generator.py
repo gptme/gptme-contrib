@@ -25,6 +25,7 @@ Optimizations:
 - Quality filtering
 """
 
+import importlib.util
 import json
 import logging
 import re
@@ -51,14 +52,8 @@ except ImportError:  # pragma: no cover - standalone PEP 723 execution
 
 _logger = logging.getLogger(__name__)
 
-try:
-    import anthropic
-except ImportError:
-    anthropic = None  # noqa: F811
-    _logger.warning(
-        "anthropic package not installed. Generator features will be unavailable. "
-        "Install with: pip install anthropic"
-    )
+# The SDK import costs ~0.8 s, so agents import it on construction.
+HAS_ANTHROPIC = importlib.util.find_spec("anthropic") is not None
 
 
 # Optimization 3: Domain Context
@@ -357,10 +352,12 @@ class GeneratorAgent:
             workspace: Workspace root, used to resolve the agent identity in the
                 domain context (auto-detected from the env/home when omitted)
         """
-        if anthropic is None:
+        if not HAS_ANTHROPIC:
             raise ImportError(
                 "anthropic package required. Install: pip install anthropic"
             )
+        import anthropic
+
         self.client = anthropic.Anthropic(api_key=api_key)
         self.model = model if model else _get_default_anthropic_model()
         self.workspace = workspace
