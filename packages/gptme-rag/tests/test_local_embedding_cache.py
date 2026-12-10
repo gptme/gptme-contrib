@@ -8,9 +8,12 @@ whole cost of an incremental run, so unchanged chunks must be cache hits.
 
 from __future__ import annotations
 
+import gc
 import os
 import sqlite3
 import stat
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -292,3 +295,70 @@ def test_local_embedding_cache_disabled_by_env(
     fn(["a"])
     fn(["a"])
     assert fn.model.encoded == [["a"], ["a"]]
+
+
+class _BorrowCheckingTransformer:
+    """Fails like a HuggingFace fast tokenizer when two threads encode at once."""
+
+    def __init__(self, model_name: str, device: str = "cpu") -> None:
+        self._busy = threading.Lock()
+
+    def modules(self):
+        return [SimpleNamespace(config=SimpleNamespace(_commit_hash="fake-revision"))]
+
+    def encode(self, texts, batch_size, convert_to_numpy, normalize_embeddings):
+        if not self._busy.acquire(blocking=False):
+            raise RuntimeError("Already borrowed")
+        try:
+            time.sleep(0.02)
+            return np.array([[float(len(t)), 0.5] for t in texts])
+        finally:
+            self._busy.release()
+
+
+@pytest.fixture
+def shared_model_cache(monkeypatch: pytest.MonkeyPatch):
+    """Route the real (cached) path through the fake model class."""
+    monkeypatch.setattr(emb, "SentenceTransformer", _BorrowCheckingTransformer)
+    monkeypatch.setattr(emb, "_REAL_SENTENCE_TRANSFORMER", _BorrowCheckingTransformer)
+    # Fresh containers of the module's own types, so the test exercises them.
+    for name in ("_SENTENCE_TRANSFORMER_CACHE", "_SENTENCE_TRANSFORMER_ENCODE_LOCKS"):
+        monkeypatch.setattr(emb, name, type(getattr(emb, name, {}))(), raising=False)
+    monkeypatch.setenv(emb.LOCAL_EMBEDDING_CACHE_ENV, "off")
+    return emb
+
+
+def test_shared_model_encodes_are_serialized_across_embedders(shared_model_cache) -> None:
+    first = emb.ModernBERTEmbedding()
+    second = emb.GenericSentenceTransformerEmbedding("joe32140/ModernBERT-base-msmarco")
+    assert first.model is second.model
+
+    errors: list[BaseException] = []
+
+    def run(fn, text: str) -> None:
+        try:
+            for i in range(5):
+                fn([f"{text}-{i}"])
+        except BaseException as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=run, args=(fn, name))
+        for fn, name in ((first, "a"), (second, "b"), (first, "c"), (second, "d"))
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+
+def test_shared_model_is_released_when_last_embedder_goes(shared_model_cache) -> None:
+    fn = emb.ModernBERTEmbedding()
+    key = ("joe32140/ModernBERT-base-msmarco", "cpu")
+    assert emb._SENTENCE_TRANSFORMER_CACHE.get(key) is fn.model
+
+    del fn
+    gc.collect()
+    assert emb._SENTENCE_TRANSFORMER_CACHE.get(key) is None
+    assert len(emb._SENTENCE_TRANSFORMER_ENCODE_LOCKS) == 0

@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from _thread import LockType
 from collections.abc import Callable
 from pathlib import Path
@@ -19,27 +20,38 @@ from sentence_transformers import SentenceTransformer
 logger = logging.getLogger(__name__)
 
 _REAL_SENTENCE_TRANSFORMER = SentenceTransformer
-_SENTENCE_TRANSFORMER_CACHE: dict[tuple[str, str], Any] = {}
+# Weak values: a loaded model stays shared while any embedder holds it and is
+# freed once the last one is gone, so long-running processes do not pin every
+# model they ever loaded.
+_SENTENCE_TRANSFORMER_CACHE: weakref.WeakValueDictionary[tuple[str, str], Any] = (
+    weakref.WeakValueDictionary()
+)
+_SENTENCE_TRANSFORMER_ENCODE_LOCKS: weakref.WeakKeyDictionary[Any, LockType] = (
+    weakref.WeakKeyDictionary()
+)
 _SENTENCE_TRANSFORMER_CACHE_LOCK = threading.Lock()
 
 
-def _get_sentence_transformer(model_name: str, device: str) -> Any:
-    """Return a cached SentenceTransformer instance for ``(model_name, device)``.
+def _get_sentence_transformer(model_name: str, device: str) -> tuple[Any, LockType]:
+    """Return a shared SentenceTransformer for ``(model_name, device)`` and its encode lock.
 
     Reusing the loaded read-only model avoids repeated weight deserialization
     and HuggingFace Hub metadata checks when multiple Indexer instances are
-    created in the same process. Monkeypatched ``SentenceTransformer`` classes
-    (used in tests) bypass the cache.
+    created in the same process. The model's fast tokenizer is not safe for
+    concurrent use ("Already borrowed"), so every holder of a shared model must
+    call ``encode`` under the returned lock. Monkeypatched ``SentenceTransformer``
+    classes (used in tests) bypass the cache.
     """
     if SentenceTransformer is not _REAL_SENTENCE_TRANSFORMER:
-        return SentenceTransformer(model_name, device=device)
+        return SentenceTransformer(model_name, device=device), threading.Lock()
     key = (model_name, device)
     with _SENTENCE_TRANSFORMER_CACHE_LOCK:
         model = _SENTENCE_TRANSFORMER_CACHE.get(key)
         if model is None:
             model = SentenceTransformer(model_name, device=device)
             _SENTENCE_TRANSFORMER_CACHE[key] = model
-        return model
+            _SENTENCE_TRANSFORMER_ENCODE_LOCKS[model] = threading.Lock()
+        return model, _SENTENCE_TRANSFORMER_ENCODE_LOCKS[model]
 
 
 OPENROUTER_EMBEDDINGS_ENDPOINT = "https://openrouter.ai/api/v1/embeddings"
@@ -77,7 +89,7 @@ class ModernBERTEmbedding(EmbeddingFunction):
         """
         self.model_name = model_name
         self.is_msmarco = "msmarco" in model_name.lower()
-        self.model = _get_sentence_transformer(model_name, device)
+        self.model, self._encode_lock = _get_sentence_transformer(model_name, device)
         self.cache_model = _sentence_transformer_cache_key(model_name, self.model)
         self.cache = (
             _open_local_embedding_cache(cache_path) if self.cache_model is not None else None
@@ -93,12 +105,13 @@ class ModernBERTEmbedding(EmbeddingFunction):
 
     def _encode(self, texts: list[str]) -> list[list[float]]:
         # Batch inputs for efficiency
-        embeddings: list[list[float]] = self.model.encode(
-            texts,
-            batch_size=32,  # Adjust based on GPU memory
-            convert_to_numpy=True,
-            normalize_embeddings=True,  # Normalize for cosine similarity
-        ).tolist()
+        with self._encode_lock:
+            embeddings: list[list[float]] = self.model.encode(
+                texts,
+                batch_size=32,  # Adjust based on GPU memory
+                convert_to_numpy=True,
+                normalize_embeddings=True,  # Normalize for cosine similarity
+            ).tolist()
         return embeddings
 
     def __call__(self, texts: Documents) -> list[list[float]]:  # type: ignore[override]
@@ -598,7 +611,7 @@ class GenericSentenceTransformerEmbedding(EmbeddingFunction):
             cache_path: See :class:`ModernBERTEmbedding`.
         """
         self.model_name = model_name
-        self.model = _get_sentence_transformer(model_name, device)
+        self.model, self._encode_lock = _get_sentence_transformer(model_name, device)
         self.cache_model = _sentence_transformer_cache_key(model_name, self.model)
         self.cache = (
             _open_local_embedding_cache(cache_path) if self.cache_model is not None else None
@@ -613,12 +626,13 @@ class GenericSentenceTransformerEmbedding(EmbeddingFunction):
         self._stats_lock = threading.Lock()
 
     def _encode(self, texts: list[str]) -> list[list[float]]:
-        embeddings: list[list[float]] = self.model.encode(
-            texts,
-            batch_size=32,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-        ).tolist()
+        with self._encode_lock:
+            embeddings: list[list[float]] = self.model.encode(
+                texts,
+                batch_size=32,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+            ).tolist()
         return embeddings
 
     def __call__(self, texts: Documents) -> list[list[float]]:  # type: ignore[override]
