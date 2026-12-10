@@ -217,11 +217,11 @@ ul.task-list li:last-child { border-bottom: none; }
     priority: Array.from(document.querySelectorAll('#tf-priority .chip')),
   };
   // Tag selector values and clickable tags are raw HTML attributes, which the HTML
-  // parser normalizes (CRLF and CR become LF). Row tags come from JSON and keep
-  // the raw characters, so normalize them the same way or a selected tag with a
-  // carriage return would never match its own task.
+  // parser normalizes (CRLF/CR become LF, NUL becomes U+FFFD). Row tags come from
+  // JSON and keep the raw characters, so normalize them the same way or selecting
+  // a tag containing these characters would hide its own task.
   function htmlValue(value) {
-    return String(value).replace(/\r\n?/g, '\n');
+    return String(value).replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD');
   }
   // Remember each row's home list so the grouped view can be restored after sorting.
   const rows =Array.from(groups.querySelectorAll('li[data-state]')).map((li, i) => ({

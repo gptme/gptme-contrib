@@ -229,7 +229,7 @@ def test_priority_options_order():
 
 def test_carriage_return_tag_matches_its_task_and_round_trips(tmp_path: Path):
     """A browser reads the selector value and clickable tag from raw attributes,
-    where the HTML parser turns CRLF and CR into LF; the JSON row tags keep the
+    where the HTML parser turns CRLF/CR into LF and NUL into U+FFFD; JSON keeps the
     raw characters. The rendered row-tag parser must agree with the attributes."""
     node = shutil.which("node")
     if node is None:
@@ -238,23 +238,24 @@ def test_carriage_return_tag_matches_its_task_and_round_trips(tmp_path: Path):
     tasks = workspace / "tasks"
     tasks.mkdir()
     (tasks / "cr.md").write_text(
-        '---\nstate: active\ntags: ["ui\\rux", "a\\r\\nb", "it\'s|x"]\n---\n# CR\n'
+        '---\nstate: active\ntags: ["ui\\rux", "a\\r\\nb", "it\'s|x", "a\\0b"]\n---\n# CR\n'
     )
     output = tmp_path / "site"
     generate(workspace, output)
     with open(output / "tasks" / "index.html", newline="") as f:
         raw = f.read()
-    # HTML input-stream preprocessing (WHATWG): CRLF and lone CR become LF.
-    parsed = raw.replace("\r\n", "\n").replace("\r", "\n")
+    # HTML preprocessing normalizes newlines; attribute parsing replaces literal NUL.
+    # JSON's escaped NUL survives both steps, unlike NUL in raw attribute values.
+    parsed = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "\ufffd")
     row_json = re.search(r"data-tags='([^']*)'", parsed)
     assert row_json is not None
     row_tags = json.loads(row_json.group(1).replace("&#39;", "'"))
-    assert row_tags == ["ui\rux", "a\r\nb", "it's|x"]
+    assert row_tags == ["ui\rux", "a\r\nb", "it's|x", "a\0b"]
     select = re.search(r'<select id="tf-tag".*?</select>', parsed, re.DOTALL)
     assert select is not None
     options = [html.unescape(v) for v in re.findall(r'<option value="([^"]+)"', select.group())]
     clickable = [html.unescape(v) for v in re.findall(r'data-tag="([^"]*)"', parsed)]
-    assert sorted(options) == sorted(clickable) == sorted(["ui\nux", "a\nb", "it's|x"])
+    assert sorted(options) == sorted(clickable) == sorted(["ui\nux", "a\nb", "it's|x", "a\ufffdb"])
 
     helper = re.search(r"  function htmlValue\(value\) \{.*?\n  \}", parsed, re.DOTALL)
     tags_expr = re.search(r"    tags: (li\.dataset\.tags \?[^\n]*),\n", parsed)
@@ -300,4 +301,4 @@ console.log(JSON.stringify(out));
     result = subprocess.run(
         [node, "-e", script], capture_output=True, text=True, check=True, timeout=15
     )
-    assert json.loads(result.stdout) == [{"matches": True, "restored": True}] * 6
+    assert json.loads(result.stdout) == [{"matches": True, "restored": True}] * 8
