@@ -732,7 +732,16 @@ def test_comment_quotes_do_not_disguise_heredoc_consumer(aliased: Path) -> None:
     assert _denied(command, aliased)
 
 
-@pytest.mark.parametrize("operand", ["'my settings'", '"my settings"'])
+@pytest.mark.parametrize(
+    "operand",
+    [
+        "'my settings'",
+        '"my settings"',
+        "'my 'settings",
+        'my" settings"',
+        r"my\ settings",
+    ],
+)
 @pytest.mark.parametrize("quoted_substitution", [False, True])
 def test_unparseable_quoted_alias_with_spaces(
     aliased: Path, operand: str, quoted_substitution: bool

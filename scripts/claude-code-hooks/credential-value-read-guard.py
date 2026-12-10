@@ -81,6 +81,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from collections.abc import Mapping
@@ -680,22 +681,33 @@ def _unparseable_reader_risk(command: str, cwd: str | None = None) -> bool:
 
 
 def _quoted_alias_risk(text: str, cwd: str | None) -> bool:
-    """Keep whole quoted paths as additional candidates before quote removal.
+    """Check literal shell words after readers without expanding nested programs.
 
-    This is a conservative refusal screen: a quoted alias anywhere alongside
-    a known reader is enough, even if it is not that reader's operand.
+    Start at each reader so an outer substitution's quotes do not swallow its
+    operands. shlex joins adjacent quoted/escaped fragments within each word.
+    This is an extra refusal screen, not an allowance or a nested shell parser.
     """
-    if not _RISKY_READER_RE.search(text.translate(_QUOTE_CHARS)):
-        return False
-    # Inspect overlapping pairs too: the outer quotes of "$(cat 'a b')"
-    # must not consume the inner operand (whose own quotes may also be double).
-    for match in re.finditer(r"(?='([^'\n]*)'|\"([^\"\n]*)\")", text):
-        path = match.group(1) if match.group(1) is not None else match.group(2)
-        if not path or (cwd is None and not os.path.isabs(os.path.expanduser(path))):
-            continue
+    for match in _RISKY_READER_RE.finditer(text):
+        words = shlex.shlex(
+            text[match.end() :], posix=True, punctuation_chars="();|&<>"
+        )
+        words.whitespace_split = True
+        words.commenters = ""
         try:
-            if _links_to_cred(_resolve(path, cwd)):
-                return True
+            for word in words:
+                if any(char in word for char in "();|&<>"):
+                    break
+                for path in (word, word.partition("=")[2]):
+                    if not path or (
+                        cwd is None and not os.path.isabs(os.path.expanduser(path))
+                    ):
+                        continue
+                    if _links_to_cred(_resolve(path, cwd)):
+                        return True
+        except ValueError:
+            # Unbalanced outer quotes / unsupported text remain covered by
+            # the raw refusal screen; never treat lexer failure as safe.
+            continue
         except OSError:
             return True
     return False
