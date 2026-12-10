@@ -35,6 +35,17 @@ from .trimmer import (
     register as register_trimmer,
 )
 
+
+def register() -> None:
+    """Register the trimmer and summarizer hooks.
+
+    gptme's folder discovery (``[plugins] paths``) imports this package and
+    calls its ``register()``; the entry point uses the same function.
+    """
+    register_trimmer()
+    register_summarizer()
+
+
 __all__ = [
     "BYPASS_ENV_VAR",
     "DEFAULT_MAX_OUTPUT_CHARS",
@@ -56,6 +67,7 @@ __all__ = [
     "generation_pre_hook",
     "get_summarizer_config",
     "get_trimmer_config",
+    "register",
     "register_summarizer",
     "register_trimmer",
     "reset_state",

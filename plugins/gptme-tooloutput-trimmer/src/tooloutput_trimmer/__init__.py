@@ -18,10 +18,9 @@ except ModuleNotFoundError:
 
 
 def _register_hooks() -> None:
-    from .hooks import register_summarizer, register_trimmer
+    from .hooks import register
 
-    register_trimmer()
-    register_summarizer()
+    register()
 
 
 plugin = GptmePlugin(
