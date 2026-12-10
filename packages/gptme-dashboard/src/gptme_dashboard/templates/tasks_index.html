@@ -36,6 +36,8 @@ header h1 {
   color: var(--text-dim);
 }
 .state-nav a:hover { color: var(--accent); border-color: var(--accent); text-decoration: none; }
+/* The toolbar's state chips replace the anchor nav once JS runs. */
+.state-nav[hidden] { display: none; }
 
 /* Filter/sort toolbar: progressive enhancement, shown only when JS runs. */
 .task-controls {
@@ -50,7 +52,9 @@ header h1 {
 }
 .task-controls[hidden] { display: none; }
 .tc-row { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.tc-row[hidden], .tc-field[hidden] { display: none; }
 .tc-row .tc-label { color: var(--text-dim); min-width: 4.5rem; }
+.tc-field { display: inline-flex; gap: 0.4rem; align-items: center; }
 .task-controls input[type="search"], .task-controls select {
   background: transparent;
   color: inherit;
@@ -116,7 +120,7 @@ ul.task-list li:last-child { border-bottom: none; }
   <h1>All tasks <span class="count-badge">({{ tasks | length }})</span></h1>
   <p class="meta">Every task in the workspace, including completed and cancelled ones. The
     <a href="{{ root_prefix }}index.html#tasks">dashboard listing</a> shows only open tasks.</p>
-  <div class="state-nav">
+  <div class="state-nav" id="state-nav">
     {% for group in task_groups %}<a href="#state-{{ group.state_slug }}">{{ group.state }} ({{ group.tasks | length }})</a>{% endfor %}
   </div>
 </header>
@@ -138,27 +142,25 @@ ul.task-list li:last-child { border-bottom: none; }
     <span class="tc-label">state</span>
     {% for group in task_groups %}<button type="button" class="chip" data-value="{{ group.state }}" aria-pressed="false">{{ group.state }}</button>{% endfor %}
   </div>
-  {% if priorities %}
-  <div class="tc-row" id="tf-priority" role="group" aria-label="Priority">
+  <div class="tc-row" id="tf-priority" role="group" aria-label="Priority"{% if not priorities %} hidden{% endif %}>
     <span class="tc-label">priority</span>
     {% for p in priorities %}<button type="button" class="chip" data-value="{{ p }}" aria-pressed="false">{{ p or "none" }}</button>{% endfor %}
   </div>
-  {% endif %}
   <div class="tc-row">
-    {% if tag_counts %}
+    <span class="tc-field"{% if not tag_counts %} hidden{% endif %}>
     <span class="tc-label">tag</span>
     <select id="tf-tag" aria-label="Tag">
       <option value="">any</option>
       {% for tag, count in tag_counts %}<option value="{{ tag }}">{{ tag }} ({{ count }})</option>{% endfor %}
     </select>
-    {% endif %}
-    {% if assignees %}
+    </span>
+    <span class="tc-field"{% if not assignees %} hidden{% endif %}>
     <span class="tc-label">assignee</span>
     <select id="tf-assignee" aria-label="Assignee">
       <option value="">any</option>
       {% for a in assignees %}<option value="{{ a }}">{{ a }}</option>{% endfor %}
     </select>
-    {% endif %}
+    </span>
   </div>
 </div>
 
@@ -168,7 +170,7 @@ ul.task-list li:last-child { border-bottom: none; }
   <h2>{{ group.state }} <span class="count-badge">(<span class="group-count">{{ group.tasks | length }}</span>)</span></h2>
   <ul class="task-list">
     {% for task in group.tasks %}
-    <li data-state="{{ task.state }}" data-priority="{{ task.priority }}" data-tags="{{ task.tags | join('|') }}" data-assignee="{{ task.assigned_to }}" data-created="{{ task.created or '' }}" data-title="{{ task.title }}">
+    <li data-state="{{ task.state }}" data-priority="{{ task.priority }}" data-tags='{{ task.tags | tojson }}' data-assignee="{{ task.assigned_to }}" data-created="{{ task.created or '' }}" data-title="{{ task.title }}">
       <div class="task-line">
         <a href="{{ root_prefix }}{{ task.page_url }}">{{ task.title }}</a>
         <span class="tag state-label">{{ task.state }}</span>
@@ -200,6 +202,10 @@ ul.task-list li:last-child { border-bottom: none; }
   const empty = document.getElementById('tf-empty');
   if (!controls || !groups) return;
   controls.hidden = false;
+  // The anchor nav targets #state-* sections, which sorting and filtering hide, and
+  // its counts don't follow the filters. The state chips replace it.
+  const stateNav = document.getElementById('state-nav');
+  if (stateNav) stateNav.hidden = true;
 
   const q = document.getElementById('tf-q');
   const sortSel = document.getElementById('tf-sort');
@@ -207,31 +213,75 @@ ul.task-list li:last-child { border-bottom: none; }
   const assigneeSel = document.getElementById('tf-assignee');
   const countEl = document.getElementById('tf-count');
   const chipGroups = {
-    state: document.querySelectorAll('#tf-state .chip'),
-    priority: document.querySelectorAll('#tf-priority .chip'),
+    state: Array.from(document.querySelectorAll('#tf-state .chip')),
+    priority: Array.from(document.querySelectorAll('#tf-priority .chip')),
   };
   // Remember each row's home list so the grouped view can be restored after sorting.
   const rows = Array.from(groups.querySelectorAll('li[data-state]')).map((li, i) => ({
     li, home: li.parentElement, i,
     state: li.dataset.state, priority: li.dataset.priority,
-    tags: li.dataset.tags ? li.dataset.tags.split('|') : [],
+    tags: li.dataset.tags ? JSON.parse(li.dataset.tags) : [],
     assignee: li.dataset.assignee, created: li.dataset.created,
-    text: (li.dataset.title + ' ' + li.dataset.tags + ' ' + li.dataset.assignee + ' ' + li.dataset.state).toLowerCase(),
+  })).map(r => Object.assign(r, {
+    text: [r.li.dataset.title, ...r.tags, r.assignee, r.state].join(' ').toLowerCase(),
   }));
-  const PRIO = { high: 0, medium: 1, low: 2, '': 3 };
+  // Priority sort rank follows the server-rendered chip order: high, medium, low,
+  // any other value, then none.
+  const PRIO = {};
+  chipGroups.priority.forEach((c, i) => { PRIO[c.dataset.value] = i; });
+  const prioRank = v => PRIO[v] ?? chipGroups.priority.length;
+  const SORTS = sortSel ? Array.from(sortSel.options).map(o => o.value) : ['state'];
+
+  function onChip(e) {
+    const c = e.currentTarget;
+    c.setAttribute('aria-pressed', String(c.getAttribute('aria-pressed') !== 'true'));
+    apply();
+  }
+
+  // A saved/shared URL can name a value this regeneration no longer has (nothing is
+  // `waiting` today). Add it as an empty chip/option so the view stays a filter that
+  // matches nothing, instead of silently widening to every task.
+  function ensureChip(name, v) {
+    if (chipGroups[name].some(c => c.dataset.value === v)) return;
+    const row = document.getElementById('tf-' + name);
+    if (!row) return;
+    const c = document.createElement('button');
+    c.type = 'button';
+    c.className = 'chip';
+    c.dataset.value = v;
+    c.textContent = v || 'none';
+    c.setAttribute('aria-pressed', 'false');
+    c.addEventListener('click', onChip);
+    row.appendChild(c);
+    row.hidden = false;
+    chipGroups[name].push(c);
+  }
+
+  function ensureOption(sel, v) {
+    if (!sel || !v || Array.from(sel.options).some(o => o.value === v)) return;
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = v + ' (0)';
+    sel.appendChild(o);
+    if (sel.parentElement) sel.parentElement.hidden = false;
+  }
 
   function pressed(name) {
-    return new Set(Array.from(chipGroups[name]).filter(c => c.getAttribute('aria-pressed') === 'true').map(c => c.dataset.value));
+    return new Set(chipGroups[name].filter(c => c.getAttribute('aria-pressed') === 'true').map(c => c.dataset.value));
   }
 
   function readUrl() {
     const p = new URLSearchParams(location.search);
     q.value = p.get('q') || '';
-    if (sortSel) sortSel.value = p.get('sort') || 'state';
+    const sort = p.get('sort');
+    if (sortSel) sortSel.value = SORTS.includes(sort) ? sort : 'state';
+    ensureOption(tagSel, p.get('tag'));
+    ensureOption(assigneeSel, p.get('assignee'));
     if (tagSel) tagSel.value = p.get('tag') || '';
     if (assigneeSel) assigneeSel.value = p.get('assignee') || '';
     for (const name of Object.keys(chipGroups)) {
       const want = new Set((p.get(name) || '').split(',').filter(Boolean).map(v => v === 'none' ? '' : v));
+      want.forEach(v => ensureChip(name, v));
       chipGroups[name].forEach(c => c.setAttribute('aria-pressed', String(want.has(c.dataset.value) && p.has(name))));
     }
   }
@@ -279,7 +329,7 @@ ul.task-list li:last-child { border-bottom: none; }
       });
     } else {
       const cmp = {
-        priority: (a, b) => (PRIO[a.priority] ?? 3) - (PRIO[b.priority] ?? 3) || a.i - b.i,
+        priority: (a, b) => prioRank(a.priority) - prioRank(b.priority) || a.i - b.i,
         // Missing created dates sort last in both directions.
         newest: (a, b) => (b.created || '').localeCompare(a.created || '') || a.i - b.i,
         oldest: (a, b) => (a.created ? 0 : 1) - (b.created ? 0 : 1) || (a.created || '').localeCompare(b.created || '') || a.i - b.i,
@@ -294,10 +344,7 @@ ul.task-list li:last-child { border-bottom: none; }
     writeUrl();
   }
 
-  Object.values(chipGroups).forEach(list => list.forEach(c => c.addEventListener('click', () => {
-    c.setAttribute('aria-pressed', String(c.getAttribute('aria-pressed') !== 'true'));
-    apply();
-  })));
+  Object.values(chipGroups).forEach(list => list.forEach(c => c.addEventListener('click', onChip)));
   [q].forEach(el => el.addEventListener('input', apply));
   [sortSel, tagSel, assigneeSel].forEach(el => el && el.addEventListener('change', apply));
   document.getElementById('tf-clear').addEventListener('click', () => {
