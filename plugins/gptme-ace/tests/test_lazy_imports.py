@@ -128,3 +128,16 @@ assert abs(score - 1.0) < 1e-9
         [sys.executable, "-c", code], env=env, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_embedder_runs_as_script_by_path():
+    # embedder.py has a shebang and a __main__ block; a relative import would
+    # raise "attempted relative import with no known parent package" here.
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    result = subprocess.run(
+        [sys.executable, str(SRC / "gptme_ace" / "embedder.py"), "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

@@ -27,7 +27,7 @@ import click
 if TYPE_CHECKING:
     import numpy as np
 else:
-    from ._lazy_numpy import np  # numpy loads on first use (~40 ms)
+    from gptme_ace._lazy_numpy import np  # numpy loads on first use (~40 ms)
 
 # sentence-transformers and faiss are optional and slow to import (~8 s for
 # sentence-transformers with torch/transformers). This module is imported by

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import numpy as np
 else:
-    from ._lazy_numpy import np  # numpy loads on first use (~40 ms)
+    from gptme_ace._lazy_numpy import np  # numpy loads on first use (~40 ms)
 
 
 @dataclass
