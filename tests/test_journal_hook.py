@@ -471,6 +471,56 @@ Testing compaction hook.
     )
     assert not list((repo / "journal").rglob("*leaked*"))
 
+    # Blank / whitespace-only metadata fields (e.g. `outcome:   `) default cleanly.
+    mod.run_hook(
+        cfg,
+        {
+            "hook_event_name": "PostCompact",
+            "session_id": "cc-blank",
+            "trigger": "auto",
+            "cwd": str(repo),
+            "compact_summary": (
+                "<journal-entry>\nfile: new\ntopic: blank-outcome\n"
+                "outcome:   \nproject:   \n---\n"
+                "## What happened\n- Handled blank outcome.\n</journal-entry>"
+            ),
+        },
+    )
+    blank = list((repo / "journal").rglob("claude-code-blank-outcome.md"))
+    assert len(blank) == 1
+    assert "outcome: partial" in blank[0].read_text(encoding="utf-8")
+
+
+def test_readonly_journal_commands_do_not_suppress_stop_nudge(
+    env: tuple[Any, Any, Path], tmp_path: Path
+) -> None:
+    mod, cfg, repo = env
+    tr = _write_jsonl(
+        tmp_path / "read-journal.jsonl",
+        [
+            _agy_user(0),
+            _agy_cmd(1, "git commit -m 'feat: real change'"),
+            _agy_cmd(2, "cat journal/2026-12-09/prev.md"),
+            _agy_cmd(3, "ls journal/2026-12-10/"),
+            _agy_cmd(4, "grep -r foo journal/2026-12-09/"),
+        ],
+    )
+    out, _ = mod.run_hook(
+        cfg,
+        {
+            "hookEventName": "Stop",
+            "conversationId": "a-read-journal",
+            "transcriptPath": tr,
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+        },
+    )
+    parsed = json.loads(out)
+    assert parsed["decision"] == "continue"
+    assert "git commit" in parsed["reason"]
+
 
 # --- Shared guards & CLI smoke test ------------------------------------------
 

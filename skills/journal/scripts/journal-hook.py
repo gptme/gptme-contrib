@@ -359,6 +359,11 @@ def _is_journal_only_command(
         f"{journal_dir}/" in cmd or "journal:" in cmd
     ):
         return True
+    if re.search(
+        rf"(?:>>?|\btee\b)\s*(?:-a\s+)?[^\n]*{re.escape(journal_dir)}/\d{{4}}-\d{{2}}-\d{{2}}/",
+        cmd,
+    ):
+        return True
     return False
 
 
@@ -536,15 +541,14 @@ def analyze_transcript(
                         if not _is_non_project_write(val):
                             summary.file_edits.append((step_idx, val))
                     elif kind == "cmd":
-                        if cmd_re.search(val):
+                        if _is_journal_only_command(val, journal_dir, cmd_re):
                             summary.last_journal_step = max(
                                 summary.last_journal_step, step_idx
                             )
                             m = path_re.search(val)
                             if m:
                                 summary.known_journal_path = m.group(1)
-                            if _is_journal_only_command(val, journal_dir, cmd_re):
-                                continue
+                            continue
                         # A standalone push right after a journal commit finishes journaling.
                         if (
                             summary.last_journal_step >= 0
@@ -678,8 +682,9 @@ def _parse_journal_block(block: str) -> tuple[dict[str, str], str]:
     meta: dict[str, str] = {}
     for line in head.splitlines():
         k, _, v = line.partition(":")
-        if v:
-            meta[k.strip().lower()] = v.strip()
+        stripped = v.strip()
+        if stripped:
+            meta[k.strip().lower()] = stripped
     return meta, body.strip()
 
 
@@ -758,7 +763,7 @@ def handle_post_compact(
         while target.exists():
             target = day_dir / f"{harness}-{topic}-{n}.md"
             n += 1
-        outcome = meta.get("outcome", "partial").split()[0].lower()
+        outcome = (meta.get("outcome") or "partial").split()[0].lower()
         if outcome not in ("done", "partial", "blocked"):
             outcome = "partial"
         front = [
