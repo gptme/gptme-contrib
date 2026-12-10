@@ -357,16 +357,25 @@ def test_submodule_core_worktree_is_not_a_shared_config_leak(
     assert b"worktree = ../../../sub" in before
 
 
-def test_separate_git_dir_core_worktree_is_preserved(tmp_path: Path) -> None:
+@pytest.mark.parametrize("gitdir_name", ["metadata", ".git"])
+def test_separate_git_dir_core_worktree_is_preserved(
+    tmp_path: Path, gitdir_name: str
+) -> None:
     repo = tmp_path / "checkout"
-    gitdir = tmp_path / "metadata"
+    gitdir = tmp_path / gitdir_name
     repo.mkdir()
     _git(repo, "init", "-q", "--separate-git-dir", str(gitdir))
     _git(repo, "config", "core.worktree", str(repo))
-    assert _run(repo, home=tmp_path).returncode == 0
+    before_setup = (gitdir / "config").read_bytes()
+    # The basename heuristic also refuses a separate Git dir named .git.
+    expected = 1 if gitdir_name == ".git" else 0
+    assert _run(repo, home=tmp_path).returncode == expected
+    if expected:
+        assert (gitdir / "config").read_bytes() == before_setup
     before = (gitdir / "config").read_bytes()
-    assert _run(repo, "--check", home=tmp_path).returncode == 0
+    assert _run(repo, "--check", home=tmp_path).returncode == expected
     assert (gitdir / "config").read_bytes() == before
+    assert _git(repo, "config", "core.worktree") == str(repo)
 
 
 def test_per_worktree_core_worktree_is_not_a_shared_config_leak(

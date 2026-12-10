@@ -52,8 +52,9 @@ COMMON_DIR="$(cd "$REPO" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
 
 # Read the common file directly: --show-toplevel follows a leaked core.worktree
 # and can point at another session's files (or a directory that no longer exists).
-# Only conventional main-checkout .git directories qualify. Submodules and
-# separate-git-dir repositories legitimately use core.worktree; leave them alone.
+# The .git basename is a heuristic: submodules and differently named separate
+# Git directories are excluded, but a separate Git directory named .git also
+# needs manual review. Never remove an intentional core.worktree automatically.
 if [ "$(basename "$COMMON_DIR")" = ".git" ] &&
   git config --file "$COMMON_DIR/config" --get-all core.worktree >/dev/null 2>&1; then
   echo "warning: core.worktree is set in shared config $COMMON_DIR/config" >&2

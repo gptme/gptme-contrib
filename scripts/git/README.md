@@ -26,9 +26,14 @@ common config and prints a shell-quoted, file-anchored repair command. Preserve
 that config and coordinate with other sessions before deciding to unset the
 value; do not restore the apparent dirty files or bypass hooks with `--no-verify`.
 This check never repairs automatically and does not identify the writer.
-Submodule/separate-git-dir configs and per-worktree `config.worktree` entries
-are not flagged. It is an explicit setup/startup check, not a periodic monitor
-or a new commit-hook check; existing installations must invoke `--check` to use it.
+Submodule configs, separate Git directories not named `.git`, and per-worktree
+`config.worktree` entries are not flagged. The `.git` basename is a heuristic:
+a separate Git directory itself named `.git` is also refused, even when its
+`core.worktree` is intentional. A self-pointing shared value is refused too.
+For these intentional layouts, preserve the value and configure the safety
+settings/hooks manually; do not blindly run the suggested repair command.
+It is an explicit setup/startup check, not a periodic monitor or a new
+commit-hook check; existing installations must invoke `--check` to use it.
 
 ## Committing from a dirty shared checkout
 
