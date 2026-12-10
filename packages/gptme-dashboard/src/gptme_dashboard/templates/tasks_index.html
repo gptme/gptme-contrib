@@ -216,12 +216,19 @@ ul.task-list li:last-child { border-bottom: none; }
     state: Array.from(document.querySelectorAll('#tf-state .chip')),
     priority: Array.from(document.querySelectorAll('#tf-priority .chip')),
   };
+  // Tag selector values and clickable tags are raw HTML attributes, which the HTML
+  // parser normalizes (CRLF/CR become LF, NUL becomes U+FFFD). Row tags come from
+  // JSON and keep the raw characters, so normalize them the same way or selecting
+  // a tag containing these characters would hide its own task.
+  function htmlValue(value) {
+    return String(value).replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD');
+  }
   // Remember each row's home list so the grouped view can be restored after sorting.
-  const rows = Array.from(groups.querySelectorAll('li[data-state]')).map((li, i) => ({
+  const rows =Array.from(groups.querySelectorAll('li[data-state]')).map((li, i) => ({
     li, home: li.parentElement, i,
     // 'none' is the URL token for no priority, so a literal `priority: none` is the same.
     state: li.dataset.state, priority: li.dataset.priority === 'none' ? '' : li.dataset.priority,
-    tags: li.dataset.tags ? JSON.parse(li.dataset.tags) : [],
+    tags: li.dataset.tags ? JSON.parse(li.dataset.tags).map(htmlValue) : [],
     assignee: li.dataset.assignee, created: li.dataset.created,
   })).map(r => Object.assign(r, {
     text: [r.li.dataset.title, ...r.tags, r.assignee, r.state].join(' ').toLowerCase(),
