@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     # Types only: the runtime modules are loaded by path above to avoid the
     # heavy gptme_review/__init__. mypy resolves annotations from the package.
     from gptme_review import merge_policy  # noqa: F401
+    from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
@@ -177,9 +178,8 @@ else:
     non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
-    verbatim_release_notes = _load_review_module(
-        "release_notes_exemption"
-    ).verbatim_release_notes
+    _release_notes = _load_review_module("release_notes_exemption")
+    verbatim_release_notes = _release_notes.verbatim_release_notes
 
 MAX_GRAPHQL_PAGE_SIZE = 100
 DEFAULT_MIN_GREPTILE_SCORE = 5
@@ -2889,6 +2889,7 @@ def classify_category(
 # regardless of which directory it touches. Every other repo's
 # classify_category call is untouched by this block.
 _GPTME_CORE_REPO = "gptme/gptme"
+_SPEC_LIKE_DOC_REASON = "Touches spec-like documentation requiring human review"
 
 # A newly *added* .py file at most one subdirectory below gptme/ — deep
 # enough to catch a new subpackage module (gptme/hooks/guardrails.py,
@@ -5203,11 +5204,13 @@ def evaluate_pr(
 
     category_reasons: list[str] = []
     if repo == _GPTME_CORE_REPO:
+        spec_docs = [p for p in touched if is_doc_file(p) and is_spec_like_doc(p)]
         # gptme/gptme: diff shape, not path category (see the block above
         # classify_category's definition). The sensitive/bot-config/spec-
         # like-doc hard stops classify_category also enforces still apply
         # here; only the "must fall into an allowed category" requirement is
-        # replaced, and only for this repo.
+        # replaced, and only for this repo. Except README.md in a proven
+        # release-docs follow-up (gptme/gptme#5761): release_docs_waiver.
         if any(is_sensitive_path(path) for path in touched):
             result.category = None
             category_reasons.append("Touches sensitive/security/infra paths")
@@ -5216,12 +5219,14 @@ def evaluate_pr(
             category_reasons.append(
                 "Bot/CI config changes require human review under current policy"
             )
-        elif any(is_doc_file(path) and is_spec_like_doc(path) for path in touched):
+        elif spec_docs and not all(
+            map(_release_notes.is_release_docs_followup_path, touched)
+        ):
             result.category = None
-            category_reasons.append(
-                "Touches spec-like documentation requiring human review"
-            )
+            category_reasons.append(_SPEC_LIKE_DOC_REASON)
         else:
+            if spec_docs:  # README.md; only a proven follow-up removes the hold
+                category_reasons.append(_SPEC_LIKE_DOC_REASON)
             file_shapes = _fetch_pr_file_shapes(repo, number)
             totals = _fetch_pr_file_totals(repo, number)
             if not _gptme_core_shapes_cover_files(file_shapes, files, totals):
@@ -5250,12 +5255,19 @@ def evaluate_pr(
                 if verbatim:
                     pages = ", ".join(sorted(verbatim))
                     result.warnings.append(f"Release notes identical to tag: {pages}")
+                if spec_docs:
+                    waived, note = _release_notes.release_docs_waiver(
+                        file_shapes, verbatim
+                    )
+                    result.warnings.append(note)
+                    if waived:
+                        category_reasons.remove(_SPEC_LIKE_DOC_REASON)
                 shape_reasons = gptme_core_route_to_erik_reasons(
                     title, cast("str", pr.get("body") or ""), file_shapes, verbatim
                 )
-                if shape_reasons:
+                category_reasons.extend(shape_reasons)
+                if category_reasons:
                     result.category = None
-                    category_reasons.extend(shape_reasons)
                 else:
                     result.category = "gptme-core-diff-shape-eligible"
     elif repo == _GPTME_CONTRIB_REPO:
