@@ -120,10 +120,19 @@ DENIED_UNSUPPORTED = [
     "{ gh pr comment 1 --body x; }",
     "(gh pr comment 1 --body x)",
     "gh pr comment 1 --body x &",
+    # Unquoted heredoc bodies are expanded by the shell; here-strings are
+    # not modelled. Quoted heredocs need a terminator line.
     "gh pr comment 1 --body-file - <<EOF\nx\nEOF",
     "gh pr comment 1 --body-file - <<< x",
-    "gh pr comment 1 --body x > /tmp/out",
-    "gh pr comment 1 --body x 2>&1",
+    "gh pr comment 1 --body-file - <<'EOF'\nx\n",
+    "gh pr comment 1 --body-file - <<'EOF'",
+    'gh pr comment 1 --body-file - <<"E$X"\nx\nE$X',
+    # A redirection never hides an expansion in gh's own arguments.
+    'gh pr comment 1 --body "$(cmd)" 2>&1',
+    'gh pr comment 1 --body "$HOME" > /tmp/out',
+    'gh pr comment 1 --body x > "$(touch y)"',
+    "gh pr comment 1 --body x >| /tmp/out",
+    "gh pr comment 1 --body x |& tee log",
     "if true; then gh pr comment 1 --body x; fi",
     "gh pr comment 1 --body x && echo $(date)",
     'echo ok; gh pr comment 1 --body x && gh pr comment 2 --body "$(x)"',
@@ -186,6 +195,22 @@ DENIED_LATER_COMMAND = [
 ]
 
 
+DENIED_HEREDOC_SCRIPTS = [
+    # A heredoc fed to a shell is a script: a gh command inside it is not
+    # checked as an argument list, so refuse it like ``bash -c 'gh ...'``.
+    "bash <<'EOF'\ngh pr comment 1 --body \"$(cmd)\"\nEOF",
+    "sh -s <<'EOF'\ngh pr comment 1 --body x\nEOF",
+    "cat <<'EOF' | bash\ngh pr comment 1 --body \"$(cmd)\"\nEOF",
+    # The body ends at the terminator; a later gh command is still judged.
+    "gh pr create --body-file - <<-'EOF'\n\tx\n\tEOF\ngh pr comment 1 --body \"$X\"",
+]
+
+
+@pytest.mark.parametrize("command", DENIED_HEREDOC_SCRIPTS)
+def test_heredoc_script_running_gh_is_denied(command: str) -> None:
+    assert _is_denied(command)
+
+
 @pytest.mark.parametrize("command", DENIED_LATER_COMMAND)
 def test_later_gh_command_in_sequence_is_checked(command: str) -> None:
     assert _is_denied(command)
@@ -236,6 +261,21 @@ ALLOWED_GH = [
     "gh pr comment 1 --body x#y",
     "echo ok && gh pr comment 1 --body 'x' ; echo done",
     "gh pr comment 1 --body 'safe' && gh pr comment 2 --body 'also $5'",
+    # Plain redirections do not touch gh's arguments (ErikBjare/bob#1897).
+    "gh pr comment 1 --body x > /tmp/out",
+    "gh pr comment 1 --body x 2>&1",
+    "gh pr view 1 -R o/r 2>&1",
+    "gh run view 5 --log-failed > /tmp/x.log",
+    "gh pr view 1 --json state --jq .state 2>/dev/null || echo none",
+    "gh pr checks 1 &> /tmp/checks.log",
+    # Quoted-delimiter heredocs are literal data for --body-file -.
+    "gh pr create --title x --body-file - <<'EOF'\nsee `foo` and $(x) ${Y}\nEOF",
+    'gh pr comment 1 --body-file - << "EOF"\nliteral $5\nEOF',
+    "gh pr comment 1 --body-file - <<\\EOF\nx\nEOF\necho done",
+    "gh pr comment 1 --body-file - <<-'EOF'\n\tindented\n\tEOF",
+    'gh api repos/o/r/issues/1/comments --input - <<\'EOF\'\n{"body": "x"}\nEOF',
+    # Writing a body file that mentions gh is not running gh.
+    "cat > /tmp/body.md <<'EOF'\nRun gh pr view 1 --body \"$(x)\"\nEOF",
 ]
 
 
@@ -445,3 +485,44 @@ def test_trailing_comment_is_dropped() -> None:
 def test_unsupported_syntax_raises(command: str) -> None:
     with pytest.raises(shell_tokens.Unsupported):
         shell_tokens.split_commands(command)
+
+
+def test_quoted_heredoc_body_is_data_not_commands() -> None:
+    command = "cat <<'EOF' > out; echo after\nrm -rf $(x)\nEOF\necho next"
+    pipelines = shell_tokens.split_pipelines(command, redirects=True, heredocs=True)
+    assert [[[w.value for w in st] for st in p.stages] for p in pipelines] == [
+        [["cat"]],
+        [["echo", "after"]],
+        [["echo", "next"]],
+    ]
+    assert pipelines[0].stage_heredocs == (("rm -rf $(x)",),)
+    assert pipelines[0].has_redirections
+    assert pipelines[1].stage_heredocs == ((),)
+
+
+def test_heredoc_strip_tabs_and_multiple_bodies() -> None:
+    command = "cmd <<-'A' <<'B'\n\tone\n\tA\ntwo\nB"
+    (pipeline,) = shell_tokens.split_pipelines(command, redirects=True, heredocs=True)
+    assert pipeline.stage_heredocs == (("one", "two"),)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<EOF\nx\nEOF",  # unquoted: body is expanded
+        "cat <<'EOF'\nx",  # no terminator
+        "cat <<''\n\n",  # empty delimiter
+        "cat <<< x",  # here-string
+        "<<'EOF'\nx\nEOF",  # no command words
+    ],
+)
+def test_unsupported_heredocs_raise(command: str) -> None:
+    with pytest.raises(shell_tokens.Unsupported):
+        shell_tokens.split_pipelines(command, redirects=True, heredocs=True)
+
+
+def test_heredocs_stay_unsupported_without_opt_in() -> None:
+    with pytest.raises(shell_tokens.Unsupported):
+        shell_tokens.split_pipelines("cat <<'EOF'\nx\nEOF", redirects=True)
+    with pytest.raises(ValueError):
+        shell_tokens.split_pipelines("cat", heredocs=True)

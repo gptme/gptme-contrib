@@ -30,6 +30,13 @@ means.
 word, consumes their target, and omits them from the stage words. Heredocs,
 here-strings, ``>|``, ``|&`` and process substitution stay unsupported, and a
 missing operand (``a |``, ``&& b``) is refused rather than dropped.
+
+``heredocs=True`` (only with ``redirects=True``) also accepts heredocs whose
+delimiter is quoted (``<<'EOF'``, ``<<"EOF"``, ``<<\\EOF``, ``<<-'EOF'``). The
+shell does not expand such a body, so it is literal data: the body is consumed
+up to its delimiter line and reported in :attr:`Pipeline.stage_heredocs`, never
+tokenized as commands. Unquoted delimiters (the body would be expanded), a
+missing terminator, and a heredoc on a command with no words stay unsupported.
 """
 
 from __future__ import annotations
@@ -99,6 +106,9 @@ class Pipeline:
     stages: tuple[tuple[Word, ...], ...]
     separator: Operator
     has_redirections: bool = False
+    # Literal heredoc bodies per stage (same order as ``stages``). Only filled
+    # when scanning with ``heredocs=True``; empty tuples otherwise.
+    stage_heredocs: tuple[tuple[str, ...], ...] = ()
 
 
 def split_commands(command: str) -> list[tuple[Word, ...]]:
@@ -110,31 +120,62 @@ def split_commands(command: str) -> list[tuple[Word, ...]]:
     return [words for words, _ in _Scanner(command).run()]
 
 
-def split_pipelines(command: str, *, redirects: bool = False) -> list[Pipeline]:
+def split_pipelines(
+    command: str, *, redirects: bool = False, heredocs: bool = False
+) -> list[Pipeline]:
     """Split *command* into pipelines, keeping the list operators between them.
 
     ``redirects=True`` accepts plain file-descriptor redirections (see the
     module docstring); they are consumed and not reported as words.
+    ``heredocs=True`` additionally accepts quoted-delimiter heredocs.
     """
+    if heredocs and not redirects:
+        raise ValueError("heredocs=True requires redirects=True")
     pipelines: list[Pipeline] = []
     stages: list[tuple[Word, ...]] = []
-    scanner = _Scanner(command, redirects=redirects)
+    bodies: list[tuple[str, ...]] = []
+    scanner = _Scanner(command, redirects=redirects, heredocs=heredocs)
     has_redirections = False
     for index, (words, op) in enumerate(scanner.run()):
         stages.append(words)
+        bodies.append(
+            tuple(doc.body for doc in scanner.command_heredocs.get(index, ()))
+        )
         has_redirections |= index in scanner.redirected_commands
         if op != "|":
-            pipelines.append(Pipeline(tuple(stages), op, has_redirections))
+            pipelines.append(
+                Pipeline(tuple(stages), op, has_redirections, tuple(bodies))
+            )
             stages = []
+            bodies = []
             has_redirections = False
     return pipelines
 
 
+@dataclass
+class _Heredoc:
+    delimiter: str
+    strip_tabs: bool
+    body: str = ""
+
+
+# Characters that end an unquoted heredoc delimiter word.
+_DELIMITER_STOP = frozenset(" \t\n;&|<>()")
+
+
 class _Scanner:
-    def __init__(self, text: str, *, redirects: bool = False) -> None:
+    def __init__(
+        self, text: str, *, redirects: bool = False, heredocs: bool = False
+    ) -> None:
         self.text = text
         self.pos = 0
         self.redirects = redirects
+        self.heredocs = heredocs
+        # Heredocs of the command being scanned, those whose body has not been
+        # read yet, and the finished ones keyed by command index.
+        self.current_heredocs: list[_Heredoc] = []
+        self.pending_heredocs: list[_Heredoc] = []
+        self.command_heredocs: dict[int, list[_Heredoc]] = {}
         self.commands: list[tuple[tuple[Word, ...], Operator]] = []
         self.words: list[Word] = []
         self.frags: list[Fragment] | None = None  # word in progress, if any
@@ -152,6 +193,8 @@ class _Scanner:
             elif char == "\n" or char == ";":
                 self._end_command("\n" if char == "\n" else ";")
                 self.pos += 1
+                if char == "\n" and self.pending_heredocs:
+                    self._read_heredoc_bodies()
             elif char == "|":
                 if nxt == "&":
                     raise Unsupported("|& pipelines are not supported")
@@ -189,6 +232,8 @@ class _Scanner:
                 self._add("unquoted", char)
                 self.pos += 1
         self._end_command("")
+        if self.pending_heredocs:
+            raise Unsupported("heredoc without a body")
         return self.commands
 
     def _fd_prefix_ok(self) -> bool:
@@ -207,7 +252,11 @@ class _Scanner:
         j = start + 1
         nxt = text[j] if j < len(text) else ""
         if op == "<" and nxt == "<":
-            raise Unsupported("heredocs and here-strings are not supported")
+            if not self.heredocs or text[j + 1 : j + 2] == "<":
+                raise Unsupported("heredocs and here-strings are not supported")
+            self._heredoc(j + 1)
+            self.redirected_commands.add(len(self.commands))
+            return
         if nxt == "(" or (op == ">" and nxt == "|") or (op == "<" and nxt == ">"):
             raise Unsupported("process substitution and >| are not supported")
         if op == ">" and nxt == ">":
@@ -219,6 +268,70 @@ class _Scanner:
         self.redirected_commands.add(len(self.commands))
         self.redirect_target = True
         self.pos = j
+
+    def _heredoc(self, start: int) -> None:
+        """Parse a heredoc delimiter after ``<<``; the body is read at the newline."""
+        text = self.text
+        j = start
+        strip_tabs = j < len(text) and text[j] == "-"
+        if strip_tabs:
+            j += 1
+        while j < len(text) and text[j] in " \t":
+            j += 1
+        parts: list[str] = []
+        quoted = False
+        while j < len(text) and text[j] not in _DELIMITER_STOP:
+            char = text[j]
+            if char in "'\"":
+                close = text.find(char, j + 1)
+                if close == -1:
+                    raise Unsupported("unbalanced quote in heredoc delimiter")
+                inner = text[j + 1 : close]
+                if char == '"' and any(c in inner for c in "$`\\"):
+                    raise Unsupported("unsupported heredoc delimiter")
+                parts.append(inner)
+                quoted = True
+                j = close + 1
+            elif char == "\\":
+                if j + 1 >= len(text) or text[j + 1] == "\n":
+                    raise Unsupported("unsupported heredoc delimiter")
+                parts.append(text[j + 1])
+                quoted = True
+                j += 2
+            elif char in "$`":
+                raise Unsupported("unsupported heredoc delimiter")
+            else:
+                parts.append(char)
+                j += 1
+        delimiter = "".join(parts)
+        if not quoted:
+            raise Unsupported("unquoted heredoc bodies are expanded by the shell")
+        if not delimiter:
+            raise Unsupported("empty heredoc delimiter")
+        doc = _Heredoc(delimiter, strip_tabs)
+        self.current_heredocs.append(doc)
+        self.pending_heredocs.append(doc)
+        self.pos = j
+
+    def _read_heredoc_bodies(self) -> None:
+        """Consume pending heredoc bodies, starting at the current line."""
+        text = self.text
+        for doc in self.pending_heredocs:
+            lines: list[str] = []
+            while True:
+                if self.pos >= len(text):
+                    raise Unsupported("heredoc without its terminator")
+                end = text.find("\n", self.pos)
+                stop = len(text) if end == -1 else end
+                line = text[self.pos : stop]
+                self.pos = stop if end == -1 else stop + 1
+                if doc.strip_tabs:
+                    line = line.lstrip("\t")
+                if line == doc.delimiter:
+                    break
+                lines.append(line)
+            doc.body = "\n".join(lines)
+        self.pending_heredocs = []
 
     def _add(self, kind: FragmentKind, text: str, expands: bool = False) -> None:
         if self.frags is None:
@@ -242,6 +355,11 @@ class _Scanner:
         if self.redirect_target:
             raise Unsupported("redirection without a target")
         pending = self.commands[-1][1] if self.commands else None
+        if self.current_heredocs:
+            if not self.words:
+                raise Unsupported("heredoc on a command without words")
+            self.command_heredocs[len(self.commands)] = self.current_heredocs
+            self.current_heredocs = []
         if self.words:
             self.commands.append((tuple(self.words), op))
             self.words = []

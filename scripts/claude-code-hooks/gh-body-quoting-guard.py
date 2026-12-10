@@ -10,16 +10,21 @@ the command (see ``shell_tokens.py``) and denies a gh command when:
 * a text or path word contains an active expansion (``$(...)``, backticks,
   ``$NAME``, ``${...}``), an unquoted glob, or a brace list, in any position;
 * the command uses shell syntax the bounded tokenizer does not model
-  (unbalanced quotes, grouping, background ``&``, redirections, heredocs,
-  ANSI-C/locale quotes, backslash-newline). Normally this requires a standalone
-  ``gh`` marker; ANSI-C/locale quote markers are conservatively refused even
-  without it, since they can encode the executable itself;
+  (unbalanced quotes, grouping, background ``&``, unquoted heredocs,
+  here-strings, ANSI-C/locale quotes, backslash-newline). Normally this
+  requires a standalone ``gh`` marker; ANSI-C/locale quote markers are
+  conservatively refused even without it, since they can encode the executable
+  itself;
 * gh runs behind a wrapper or assignment the guard does not interpret
-  (``env``, ``command``, ``timeout``, ``xargs``, ``bash -c``, ``VAR=x gh``);
+  (``env``, ``command``, ``timeout``, ``xargs``, ``bash -c``, ``VAR=x gh``),
+  or a heredoc that mentions gh is fed to such a program (``bash <<'EOF'``);
 * a text flag or ``gh api`` text field is missing its value.
 
 Single-quoted and escaped text stays allowed, including ``'it'\\''s'``, a
-backtick or ``$5`` inside single quotes, and ``--body-file FILE``. Deny reasons
+backtick or ``$5`` inside single quotes, and ``--body-file FILE``. Plain
+redirections (``2>&1``, ``> /tmp/run.log``, ``2>/dev/null``) and quoted-delimiter
+heredocs (``--body-file - <<'EOF'``) do not touch gh's arguments and are allowed:
+a quoted heredoc body is literal data the shell never expands. Deny reasons
 are generic and never echo the command, since it may carry sensitive text.
 
 This is a mistake guard, not a sandbox or an alias evaluator. It does not
@@ -47,7 +52,7 @@ _HOOK_DIR = str(Path(__file__).resolve().parent)
 if _HOOK_DIR not in sys.path:
     sys.path.insert(0, _HOOK_DIR)
 
-from shell_tokens import Word, split_commands  # noqa: E402
+from shell_tokens import Word, split_pipelines  # noqa: E402
 
 # A standalone ``gh`` word, not part of a longer name (``ghost``, ``gh-cli``).
 GH_MARKER = re.compile(r"(?<![\w.\-])gh(?![\w.\-])")
@@ -108,6 +113,9 @@ _TRANSPARENT = frozenset(
         "select", "function", "coproc", "!", "{", "}", "[[",
     },
 )  # fmt: skip
+
+# Programs that may run a heredoc body (or piped text) as commands.
+_INTERPRETERS = _TRANSPARENT | {"source", "."}
 
 UNSUPPORTED_REASON = (
     "Blocked: this gh command uses shell syntax the guard cannot verify "
@@ -221,6 +229,19 @@ def _gh_reason(words: tuple[Word, ...]) -> str | None:
     return None
 
 
+def _feeds_interpreter(stages: tuple[tuple[Word, ...], ...]) -> bool:
+    """True if any stage of a pipeline is a program that runs its input."""
+    for words in stages:
+        lead = 0
+        while lead < len(words) and _is_assignment(words[lead]):
+            lead += 1
+        if lead < len(words) and (
+            words[lead].dynamic or _basename(words[lead]) in _INTERPRETERS
+        ):
+            return True
+    return False
+
+
 def _segment_reason(words: tuple[Word, ...]) -> str | None:
     """Judge one simple command (words separated by operators)."""
     lead = 0
@@ -241,15 +262,24 @@ def _segment_reason(words: tuple[Word, ...]) -> str | None:
 def evaluate(command: str) -> str | None:
     """Return a generic deny reason for *command*, or None to allow it."""
     try:
-        commands = split_commands(command)
+        pipelines = split_pipelines(command, redirects=True, heredocs=True)
     except Exception:
         # Unsupported syntax, or a tokenizer fault. Fail closed only where a gh
         # executable could be involved; other commands are out of scope.
         return UNSUPPORTED_REASON if _could_mention_gh(command) else None
-    for words in commands:
-        reason = _segment_reason(words)
-        if reason is not None:
-            return reason
+    for pipeline in pipelines:
+        for words in pipeline.stages:
+            reason = _segment_reason(words)
+            if reason is not None:
+                return reason
+        # A quoted heredoc body is data for its command. When a shell in the
+        # pipeline may run it as a script, a gh command inside escapes the
+        # check above, so treat it like ``bash -c 'gh ...'``.
+        bodies = [body for docs in pipeline.stage_heredocs for body in docs]
+        if any(_could_mention_gh(body) for body in bodies) and _feeds_interpreter(
+            pipeline.stages
+        ):
+            return WRAPPER_REASON
     return None
 
 
