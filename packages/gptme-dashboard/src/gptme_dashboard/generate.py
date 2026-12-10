@@ -41,6 +41,7 @@ from .task_stores import (
     get_task_stores as _get_task_stores,
     resolve_dependency_links,
     task_source_path as _task_source_path,
+    validate_store_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -352,8 +353,7 @@ def task_page_path(task_id: str, store: str = "") -> str:
          task_id='my-task', store='work' -> 'tasks/work/my-task.html'
     """
     if store:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", store) or store in (".", "..", "index.html"):
-            raise ValueError(f"invalid task store name {store!r}")
+        validate_store_name(store)
         return f"tasks/{store}/{task_id}.html"
     return f"tasks/{task_id}.html"
 

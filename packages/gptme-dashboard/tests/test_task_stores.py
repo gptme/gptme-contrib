@@ -119,3 +119,72 @@ def test_nested_repository_does_not_get_parent_source_links(tmp_path, monkeypatc
     assert data["tasks"][0]["path"] == ""
     assert not data["tasks"][0].get("gh_url")
     assert "/blob/HEAD/vendor/" not in (output / "tasks/work/deploy.html").read_text()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("layout", ["symlink", "submodule"])
+def test_single_store_preserves_logical_source_paths(tmp_path, monkeypatch, fallback, layout):
+    import sys
+
+    from gptme_dashboard.generate import build_page_map, scan_tasks
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tasks = workspace / "tasks"
+    if layout == "symlink":
+        external = tmp_path / "external"
+        external.mkdir()
+        tasks.symlink_to(external, target_is_directory=True)
+    else:
+        tasks.mkdir()
+        (tasks / ".git").write_text("gitdir: ../.git/modules/tasks\n")
+    (tasks / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n[Notes](notes.md)\n")
+    monkeypatch.setattr(
+        "gptme_dashboard.generate.detect_github_url", lambda _: "https://github.com/example/work"
+    )
+    scanned = scan_tasks(workspace)
+    assert scanned[0]["path"] == "tasks/deploy.md"
+    output = tmp_path / "site"
+    data = generate(workspace, output)
+    assert data["tasks"][0]["gh_url"].endswith("/blob/HEAD/tasks/deploy.md")
+    assert build_page_map(data)["tasks/deploy.md"] == "tasks/deploy.html"
+    assert "/blob/HEAD/tasks/notes.md" in (output / "tasks/deploy.html").read_text()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("name", ["my store", "work#1", "index.html"])
+def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fallback, name):
+    import sys
+
+    from gptme_dashboard.generate import scan_tasks
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"{name}={tmp_path / 'missing'}")
+    with pytest.raises(ValueError, match="invalid task store name"):
+        scan_tasks(tmp_path, task_stores_from_env=True)
+
+
+@pytest.mark.parametrize("html", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("config", ["my store={dir}", "malformed", "work={dir}:work={dir}"])
+def test_cli_invalid_store_configuration_is_usage_error(
+    tmp_path, monkeypatch, html, fallback, config
+):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", config.format(dir=tmp_path))
+    args = ["generate", "--workspace", str(tmp_path), "--task-stores-from-env", "--json"]
+    if html:
+        args += ["--output", str(tmp_path / "site")]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert "Error:" in result.output
+    assert "Traceback" not in result.output
+    assert "GPTODO_TASKS_PATH" in result.output or "invalid task store name" in result.output

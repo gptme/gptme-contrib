@@ -3,10 +3,32 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
+class TaskStoreConfigError(ValueError):
+    """Invalid named-store configuration for dashboard generation."""
+
+
+def validate_store_name(name: str) -> None:
+    """Require a safe, non-reserved dashboard URL component."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", "..", "index.html"):
+        raise TaskStoreConfigError(f"invalid task store name {name!r}")
+
+
 def get_task_stores() -> list[tuple[str, Path]] | None:
+    """Discover and validate all stores, including empty or missing directories."""
+    try:
+        stores = _discover_task_stores()
+        for name, _ in stores or []:
+            validate_store_name(name)
+        return stores
+    except ValueError as exc:
+        raise TaskStoreConfigError(str(exc)) from exc
+
+
+def _discover_task_stores() -> list[tuple[str, Path]] | None:
     """Return named task stores from ``GPTODO_TASKS_PATH``, or None for single-store.
 
     Uses ``gptodo.utils.get_task_stores`` when available; falls back to parsing
@@ -45,11 +67,15 @@ def get_task_stores() -> list[tuple[str, Path]] | None:
 
 
 def task_source_path(md_file: Path, workspace: Path, store: str = "") -> str:
-    """Return a real workspace-relative source, or empty for an external store.
+    """Return a legacy single-store path or a provenance-checked named-store source.
 
-    External files have no source in the workspace repository. Do not fabricate
-    GitHub URLs or rewrite their body links against that repository.
+    External named-store files have no source in the workspace repository. Do not
+    fabricate GitHub URLs or rewrite their body links against that repository.
     """
+    # Preserve the pre-overlay contract for workspace/tasks, including symlinks
+    # and submodules. Named stores alone require repository provenance checks.
+    if not store:
+        return f"tasks/{md_file.name}"
     root = workspace.resolve()
     source = md_file.resolve()
     try:
