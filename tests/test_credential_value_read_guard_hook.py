@@ -158,6 +158,36 @@ def test_unresolvable_or_oversized_walk_fails_closed(
     assert _denied("grep -rn foo clean", tree)
 
 
+def test_disappearing_symlink_is_not_evidence_of_safe_reach(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alias = tree / "clean" / "settings"
+    alias.symlink_to("a.txt")
+
+    def failed_readlink(path: str) -> str:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(guard.os, "readlink", failed_readlink)
+    assert _denied("cat clean/settings", tree)
+    assert _denied("grep -R fixture clean", tree)
+
+
+def test_walk_deadline_covers_file_link_checks(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(guard.time, "monotonic", lambda: now[0])
+
+    def slow_link_check(path: str) -> bool:
+        now[0] += guard._WALK_MAX_SECONDS + 1
+        return False
+
+    monkeypatch.setattr(guard, "_links_to_cred", slow_link_check)
+    search = guard._Search("grep", guard.split_commands("-R fixture clean")[0])
+    with pytest.raises(guard._Unresolved):
+        guard._walk_reaches(str(tree / "clean"), search)
+
+
 @pytest.mark.parametrize("option", ["--directories recurse", "--directories=recurse"])
 def test_long_directories_option_reaches_multiline_value(
     tree: Path, option: str
@@ -543,6 +573,31 @@ def test_recursive_search_honors_excludes(tree: Path) -> None:
     assert not _denied("rg --hidden -g '!.env*' -g '!config.local.toml' foo .", tree)
 
 
+@pytest.mark.parametrize("operand", [".env", ".e*", "work/settings"])
+@pytest.mark.parametrize("option", ["-g", "--glob", "--glob="])
+def test_rg_explicit_operands_ignore_negative_globs(
+    aliased: Path, operand: str, option: str
+) -> None:
+    pattern = "!settings" if operand == "work/settings" else "!.env"
+    separator = "" if option.endswith("=") else " "
+    command = f"rg {option}{separator}'{pattern}' KEY {operand}"
+    if shutil.which("rg"):
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", command],
+            cwd=aliased,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
+def test_grep_explicit_operands_honor_exclusions(aliased: Path) -> None:
+    assert not _denied("grep --exclude=.env KEY .env", aliased)
+    assert not _denied("grep --exclude=settings KEY work/settings", aliased)
+
+
 def test_does_not_walk_git_directory(tree: Path) -> None:
     # Only .git/.env exists under this root; the walk skips .git.
     (tree / "only").mkdir()
@@ -649,6 +704,8 @@ COMMIT_MESSAGE_HEREDOCS = [
     "git commit -m \"$(cat <<'EOF'\nfix: stop using rg and head [bug]\nEOF\n)\"",
     "gh pr create --body \"$(cat <<'EOF'\nrg and ag, grep * too\nEOF\n)\"",
     "git commit -F - <<'EOF'\nuse ack and head [bug]\nEOF",
+    "echo 'x;y' && git commit -F - <<'EOF'\nhead [bug]\nEOF",
+    "echo 'x\ny' ; gh pr create --body-file - <<'EOF'\nhead [bug]\nEOF",
 ]
 
 
@@ -660,8 +717,147 @@ def test_message_heredoc_mentioning_readers_is_allowed(
     assert not _denied(command)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > script.py <<'EOF'\nitems = [1, 2]\nEOF",
+        "cat <<'EOF' > README.md\nRun it? Yes.\nEOF",
+        "tee config.yaml <<'EOF'\nlist: [a, b]\nEOF",
+        "cat <<'EOF'\nUse $(ls -A) to list files.\nEOF",
+        "(cat VERSION)\nif [ -f x ]; then echo yes; fi",
+    ],
+)
+def test_reader_arguments_do_not_include_later_lines(command: str, tree: Path) -> None:
+    assert not _denied(command, tree)
+
+
+@pytest.mark.parametrize("argument", ["'x;gh y'", "'x\ngit commit -F -'", r"x\;gh\ y"])
+def test_quoted_separators_do_not_disguise_heredoc_consumer(
+    argument: str, aliased: Path
+) -> None:
+    command = f"bash -s {argument} <<'EOF'\ngrep -r KEY .\nEOF"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "git commit -m 'fix #12'; bash ",
+        "gh issue list --search '#1'; bash ",
+        "git commit -m x # note\nbash ",
+        'gh issue list # "\nbash ',
+    ],
+)
+def test_uncertain_heredoc_prefix_keeps_body_for_screening(prefix: str) -> None:
+    # An uncertain prefix must not become a message-text exemption merely
+    # because an earlier command starts with git/gh. No shell is executed.
+    command = prefix + "<<'EOF'\nordinary fixture text\nEOF"
+    assert guard._drop_printed_heredocs(command) == command
+
+
+def test_comment_quotes_do_not_disguise_heredoc_consumer(aliased: Path) -> None:
+    command = "# \"\nbash -s 'x\";gh y\"\nz' <<'EOF'\ngrep -r KEY .\nEOF"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        "'my settings'",
+        '"my settings"',
+        "'my 'settings",
+        'my" settings"',
+        r"my\ settings",
+    ],
+)
+@pytest.mark.parametrize("quoted_substitution", [False, True])
+def test_unparseable_quoted_alias_with_spaces(
+    aliased: Path, operand: str, quoted_substitution: bool
+) -> None:
+    (aliased / "my settings").symlink_to(".env")
+    substitution = f"$(cat {operand})"
+    command = (
+        f'echo "{substitution}"' if quoted_substitution else f"echo {substitution}"
+    )
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
+@pytest.mark.parametrize("reader", ['c"a"t', "c'a't", r"c\at", '/bin/c"a"t'])
+@pytest.mark.parametrize("context", ["{}", "echo $({})", 'echo "$({})"'])
+def test_quoted_alias_screen_normalizes_reader_words(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+    context: str,
+) -> None:
+    # Exercise lexical recognition with inert names and a stub predicate;
+    # no shell execution or credential fixture is needed for this boundary.
+    checked: list[str] = []
+    expected = str(tmp_path / "report draft")
+
+    def marked_path(path: str) -> bool:
+        checked.append(str(path))
+        return str(path) == expected
+
+    monkeypatch.setattr(guard, "_links_to_cred", marked_path)
+    command = context.format(f'{reader} "report draft"')
+    assert guard._quoted_alias_risk(command, str(tmp_path))
+    assert expected in checked
+    assert _denied(command, tmp_path)
+
+    monkeypatch.setattr(guard, "_links_to_cred", lambda path: False)
+    assert not guard._quoted_alias_risk(command, str(tmp_path))
+    assert not _denied(command, tmp_path)
+
+
+@pytest.mark.parametrize("name", ["my;settings", "my|settings", "my(settings)", ";"])
+def test_unparseable_quoted_alias_with_punctuation(aliased: Path, name: str) -> None:
+    (aliased / name).symlink_to(".env")
+    command = f"echo \"$(cat '{name}')\""
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
 HEREDOC_STILL_RISKY = [
     "bash <<'EOF'\nrg KEY\nEOF",
+    "bash -s \\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF",
+    "bash -s \\\ngh x --body-file - <<'EOF'\nrg --hidden KEY .\nEOF",
+    "bash -s \\\n\\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF",
     "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" && rg KEY .",
     "cat <<'EOF'\nmsg\nEOF\ngrep -r KEY .",
     "cat <<'EOF'\nrg KEY\n",
@@ -682,6 +878,24 @@ def test_heredoc_stripping_keeps_runnable_text(
 ) -> None:
     monkeypatch.chdir(tree)
     assert _denied(command)
+
+
+def test_continued_shell_prefix_runs_heredoc_instead_of_committing(
+    aliased: Path,
+) -> None:
+    if not shutil.which("rg"):
+        pytest.skip("ripgrep not installed")
+    command = "bash -s \\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
 
 
 def test_override_does_not_rescue_unsupported_syntax() -> None:
@@ -769,3 +983,264 @@ def test_subprocess_replay_matches_in_process() -> None:
     assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert run("grep -q KEY .env") == ""
     assert run("echo hello") == ""
+
+
+# --- #2949: exclusion syntax, unknown cwd, symlink aliases ----------------
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--exclude='.[^e]nv'",
+        "--exclude='.[[:digit:]]nv'",
+        r"--exclude='.[\-z]nv'",
+    ],
+)
+def test_exclusion_fnmatch_would_misread_is_refused(tree: Path, option: str) -> None:
+    # Everything else reachable is excluded, so only the odd pattern decides.
+    assert _denied(
+        f"grep -r {option} --exclude='*.toml' --exclude='.env?*' SECOND_SECRET .", tree
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -r --exclude-dir='[^s]ub' --exclude=.env SECOND_SECRET .",
+        "rg --hidden -g '!.[^e]nv' -g '!*.toml' -g '!.env?*' SECOND_SECRET",
+        "rg --hidden --glob='!.[^e]nv' -g '!*.toml' -g '!.env?*' SECOND_SECRET",
+        "grep -c --exclude='[^a]' SECOND_SECRET .env",
+    ],
+)
+def test_other_exclusion_options_are_refused(tree: Path, command: str) -> None:
+    assert _denied(command, tree)
+
+
+def test_plain_exclusions_are_still_honored(tree: Path) -> None:
+    assert not _denied(
+        "grep -r --exclude='.[!x]nv' --exclude='.env.*' --exclude='*.toml' key .", tree
+    )
+
+
+def _no_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gone() -> str:
+        raise FileNotFoundError("cwd deleted")
+
+    monkeypatch.setattr(guard.os, "getcwd", gone)
+
+
+@pytest.mark.parametrize(
+    "command", ["grep -r KEY .", "rg KEY", "cat .e*", "cat .env", "grep -rn KEY"]
+)
+def test_unavailable_cwd_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    _no_cwd(monkeypatch)
+    assert _denied(command)
+
+
+@pytest.mark.parametrize("command", ["ls", "cat notes.txt", "git status"])
+def test_unavailable_cwd_leaves_unrelated_commands_alone(
+    monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    _no_cwd(monkeypatch)
+    assert not _denied(command)
+
+
+def test_hook_process_in_deleted_cwd_denies(tmp_path: Path) -> None:
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    payload = json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": "grep -r KEY ."}}
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'cd "$1" && rmdir "$1" && exec "$2" "$3"',
+            "_",
+            str(gone),
+            sys.executable,
+            str(_GUARD_PATH),
+        ],
+        input=payload,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == (
+        "deny"
+    )
+
+
+@pytest.fixture()
+def aliased(tmp_path: Path) -> Path:
+    """Links to a .env that is itself a link to an unremarkably named file."""
+    (tmp_path / "values").write_text("KEY=v\n")
+    (tmp_path / ".env").symlink_to("values")
+    (tmp_path / "work").mkdir()
+    (tmp_path / "work" / "settings").symlink_to("../.env")
+    (tmp_path / "work" / "again").symlink_to(tmp_path / "work" / "settings")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat work/settings",
+        "cat work/again",
+        "cat work/sett*",
+        "grep KEY work/settings",
+        "dd if=work/settings",
+        "grep -R KEY work",
+        "rg -L KEY work",
+        "grep -R --exclude=values KEY work",
+    ],
+)
+def test_symlink_alias_of_credential_file_is_denied(
+    aliased: Path, command: str
+) -> None:
+    assert _denied(command, aliased)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # grep -r and rg without -L do not open links met during the walk.
+        "grep -r KEY work",
+        "rg KEY work",
+        # Exclusions apply to the link's own name.
+        "grep -R --exclude=settings --exclude=again KEY work",
+        "grep -c KEY work/settings",
+        "wc -l work/settings",
+    ],
+)
+def test_symlink_alias_unread_or_value_free_is_allowed(
+    aliased: Path, command: str
+) -> None:
+    assert not _denied(command, aliased)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "$(cat work/settings)"',
+        'echo "$(dd if=work/settings)"',
+        "cat<work/settings",
+        "cat 0<work/again",
+        "(head work/again)",
+        "cat work/settings > out.txt",
+    ],
+)
+def test_unparseable_existing_alias_read_is_denied(aliased: Path, command: str) -> None:
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    printed = (aliased / "out.txt").read_text() if ">" in command else proc.stdout
+    assert "KEY=v" in printed
+    assert _denied(command, aliased)
+
+
+def test_same_command_symlink_creation_is_outside_snapshot_boundary(
+    aliased: Path,
+) -> None:
+    command = "ln -s .env s && cat s"
+    # The hook does not simulate mutations or their execution outcomes.
+    assert not _denied(command, aliased)
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied("cat s", aliased)
+
+
+def test_absolute_alias_is_denied_after_cd(aliased: Path) -> None:
+    assert _denied(f"cd /tmp && cat {aliased}/work/settings", aliased)
+
+
+def test_link_to_directory_named_like_credential_file_is_walked(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").mkdir()  # a virtualenv, not a values file
+    (tmp_path / "venv").symlink_to(".env")
+    assert not _denied("grep -r KEY venv", tmp_path)
+
+
+def test_ordinary_symlink_and_link_loop_are_allowed(tmp_path: Path) -> None:
+    (tmp_path / "a").write_text("x\n")
+    (tmp_path / "link").symlink_to("a")
+    (tmp_path / "loop").symlink_to("loop")
+    assert not _denied("cat link loop", tmp_path)
+
+
+# --- #2949: forms the unparseable path used to allow ----------------------
+
+UNPARSEABLE_REACH = [
+    "(/usr/bin/grep -r KEY .)",
+    "(grep \\\n -r KEY .)",
+    "(gr\\\nep -r KEY .)",
+    "cat .en\\\nv",
+    "# note\\\nrg KEY > out",
+    "(grep --directories recurse KEY .)",
+    "(grep -nd recurse KEY .)",
+    "(grep KEY . -d recurse)",
+    "cat $(ls -A)",
+    "cat $(\nls -A\n)",
+    "head $(\nfind . -type f\n)",
+    "cat `ls -A`",
+    "grep K $(find . -type f)",
+    "head $(git ls-files)",
+    'echo "$(find . -type f -exec cat {} +)"',
+    'echo "$(find . -type f -exec /bin/cat {} \\;)"',
+    'echo "$(find . -type f | xargs cat)"',
+    'echo "$(find . -type f -print0 | xargs -0 -n 1 head)"',
+    "cat VERSION $(rg KEY .)",
+    # An escaped backslash does not continue the line.
+    "echo a\\\\\nrg KEY > out",
+    # A continuation must not erase the heredoc terminator Bash honors.
+    "git commit -F - <<'EOF'\ntext \\\nEOF\nrg KEY .\nEOF\n",
+]
+
+
+def test_multiline_listing_substitution_reaches_synthetic_credentials(
+    aliased: Path,
+) -> None:
+    command = "cat $(\nls -A\n)"
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
+@pytest.mark.parametrize("command", UNPARSEABLE_REACH)
+def test_unparseable_unnamed_reach_is_denied(command: str) -> None:
+    assert _denied(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "$(cat VERSION)"',
+        'grep -n "$(git rev-parse HEAD)" notes.txt',
+        'echo "$(find . -name x | xargs wc -l)"',
+        'echo "$(find . -type f -exec wc -l {} +)"',
+        "ls $(find . -type d)",
+    ],
+)
+def test_unparseable_without_reader_reach_is_allowed(command: str) -> None:
+    assert not _denied(command)

@@ -452,12 +452,18 @@ Reach is decided from the filesystem, never from the search pattern:
   `~/.config/gptme/config.local.toml`, and paths embedded after `=` in reader
   options/assignments (`dd if=.env`, `diff --from-file=.env /dev/null`);
 - a glob that expands to it (`cat .e*`), resolved against the payload `cwd`;
+- an existing symlink whose chain passes through a credential name (`cat settings`
+  where `settings -> .env`), whether named, globbed, or met by `grep -R` / `rg -L`.
+  During a walk, exclusions and hidden-file rules apply to the link's own name.
+  For explicitly named files (including shell-expanded globs), grep honors
+  `--exclude` but rg ignores `-g '!GLOB'`, so those rg reads are still denied;
 - `grep -r`/`-R`/`--recursive`/`-d recurse` (and `rg --hidden`, `-uu`, `-.`)
   over a directory that contains one. The walk is bounded, skips `.git`,
   `node_modules`, `.venv`, and honors `--exclude=`, `--exclude-dir=` and
   `rg -g '!GLOB'`. Both `--directories=recurse` and `--directories recurse`
   are recognized. A walk that is too large, has a missing root, or starts from
-  an unresolvable directory is denied rather than assumed safe. Variable roots
+  an unresolvable directory is denied rather than assumed safe, including when
+  the payload has no `cwd` and the process's directory was deleted. Variable roots
   such as `grep -r KEY "$WORK"` are refused too: the guard cannot walk the
   runtime expansion. Name the root literally. Any `cd`,
   `pushd` or `popd` invalidates the tracked directory: the tokenizer drops
@@ -489,6 +495,9 @@ Refused, by design:
   metacharacters with an active glob (`cat '[work]'/.e*`) is also refused;
   flattening quotes would change which directory is searched. Use explicit
   paths. Function definitions mentioning a credential file are also refused.
+- The same bracket patterns, or a backslash inside a bracket set, in
+  `--exclude`, `--exclude-dir` and `rg -g '!GLOB'`: `--exclude='.[^e]nv'`
+  does not exclude `.env` for grep, though Python's matcher says it does.
 - **Positive rg globs** (`-g '.env'`, `--glob=.env`) are refused: they can
   include hidden files even without `--hidden`. Negative exclusion globs stay
   supported. Active globs in the implicit grep/rg pattern position are also
@@ -517,8 +526,12 @@ Refused, by design:
   grouping, background `&`, unbalanced quotes) when the command text mentions a
   credential file. Commands that do not mention one are out of scope. A heredoc
   commit message that mentions `.env` is therefore a documented false positive.
-  The relevance screen removes quote/escape characters conservatively so
-  split literal spellings such as `.e"nv"` cannot hide that mention.
+  The relevance screen removes quote/escape characters and joins continuation
+  lines conservatively so split spellings such as `.e"nv"` cannot hide that
+  mention. Without a mention, unsupported text is still refused when it has a
+  recursive grep, any `rg`/`ag`/`ack`, a reader with a glob or file-listing
+  operand (`cat $(ls -A)`, `grep K $(find . -type f)`), or a reader run by
+  `xargs` / `find -exec`.
 
 Override for a deliberate scoped read: prefix `AGENT_ALLOW_CREDENTIAL_READ=1`
 (or `BOB_ALLOW_CREDENTIAL_READ=1`). It does not rescue unsupported syntax.
@@ -526,9 +539,12 @@ Override for a deliberate scoped read: prefix `AGENT_ALLOW_CREDENTIAL_READ=1`
 Not covered (mistake guard, not a sandbox): xtrace (`bash -x`), `env` /
 `systemctl show` dumps and unit-file reads (the original port's other
 shapes, left for separate follow-ups), exfiltration via programs not listed
-(`curl -d @.env`, `uv run`, `make`), and values that only an expansion can
-name (`cat "$F"`). Reasons are generic and never echo the command; malformed
-hook JSON or a non-Bash payload is a no-op.
+(`curl -d @.env`, `uv run`, `make`), values that only an expansion can name
+(`F=.env; cat $F`; variables are deliberately not tracked), hard links and
+copies, symlinks created or retargeted earlier in the same command
+(`ln -s .env s && cat s`; reach inspects the filesystem before execution), and
+relative symlink aliases once the cwd is unknown (after `cd`). Reasons are generic
+and never echo the command; malformed hook JSON or a non-Bash payload is a no-op.
 
 Register it like the gh guard (`shell_tokens.py` must sit beside it):
 
