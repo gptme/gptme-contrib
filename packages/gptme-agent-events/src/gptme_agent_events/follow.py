@@ -36,13 +36,15 @@ on Linux and macOS. It copes with the ways harnesses write their logs:
 
 from __future__ import annotations
 
+import fnmatch as _fnmatch
 import json
 import os
+import re
+import stat as _stat
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from fnmatch import fnmatch
 from pathlib import Path
 
 from .event import AgentEvent
@@ -50,6 +52,139 @@ from .extractors import EXTRACTORS, Extractor
 from .gitwatch import GitWatcher
 
 HARNESSES = tuple(EXTRACTORS)
+
+_GLOB_META = frozenset("*?[")
+
+
+def _compile_part_matcher(pattern: str) -> Callable[[str], bool] | None:
+    """Return a fast predicate for a single path segment, or None for ``*``."""
+    if pattern == "*":
+        return None
+    if not any(ch in _GLOB_META for ch in pattern):
+        return pattern.__eq__
+    if pattern.startswith("*") and not any(ch in _GLOB_META for ch in pattern[1:]):
+        suffix = pattern[1:]
+
+        def _match_suffix(name: str) -> bool:
+            return name.endswith(suffix)
+
+        return _match_suffix
+    rx = re.compile(_fnmatch.translate(pattern))
+
+    def _match_regex(name: str) -> bool:
+        return rx.match(name) is not None
+
+    return _match_regex
+
+
+def _is_literal(pattern: str) -> bool:
+    return not any(ch in _GLOB_META for ch in pattern)
+
+
+@dataclass
+class _TrieNode:
+    """Merged pattern trie node so sibling patterns share one scandir per dir."""
+
+    key: tuple[str, ...]
+    file_literals: list[str]
+    file_matchers: list[Callable[[str], bool] | None]
+    dir_literals: dict[str, _TrieNode]
+    dir_wildcards: list[tuple[Callable[[str], bool] | None, _TrieNode]]
+
+    @property
+    def needs_scandir(self) -> bool:
+        return bool(self.file_matchers or self.dir_wildcards)
+
+    @property
+    def has_subdirs(self) -> bool:
+        return bool(self.dir_literals or self.dir_wildcards)
+
+
+def _build_pattern_trie(patterns: tuple[str, ...]) -> _TrieNode:
+    """Compile a source's glob patterns into a merged prefix trie."""
+
+    def _build(seqs: list[tuple[str, ...]]) -> _TrieNode:
+        file_lits: list[str] = []
+        file_matchers: list[Callable[[str], bool] | None] = []
+        dir_groups: dict[str, list[tuple[str, ...]]] = {}
+        for seq in seqs:
+            if len(seq) == 1:
+                seg = seq[0]
+                if _is_literal(seg):
+                    if seg not in file_lits:
+                        file_lits.append(seg)
+                else:
+                    file_matchers.append(_compile_part_matcher(seg))
+            else:
+                dir_groups.setdefault(seq[0], []).append(seq[1:])
+        dir_lits: dict[str, _TrieNode] = {}
+        dir_wilds: list[tuple[Callable[[str], bool] | None, _TrieNode]] = []
+        for seg, sub_seqs in dir_groups.items():
+            child = _build(sub_seqs)
+            if _is_literal(seg):
+                dir_lits[seg] = child
+            else:
+                dir_wilds.append((_compile_part_matcher(seg), child))
+        key = tuple(sorted("/".join(s) for s in seqs))
+        return _TrieNode(
+            key=key,
+            file_literals=file_lits,
+            file_matchers=file_matchers,
+            dir_literals=dir_lits,
+            dir_wildcards=dir_wilds,
+        )
+
+    return _build([Path(p).parts for p in patterns])
+
+
+class _PathKeyDict(MutableMapping[Path, tuple[int, int]]):
+    """Compact path-keyed dict storing ``str`` keys internally to avoid
+    retaining tens of thousands of ``Path`` objects for cold trajectories."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self) -> None:
+        self._data: dict[str, tuple[int, int]] = {}
+
+    def __getitem__(self, key: Path | str) -> tuple[int, int]:
+        return self._data[os.fspath(key)]
+
+    def __setitem__(self, key: Path | str, value: tuple[int, int]) -> None:
+        self._data[os.fspath(key)] = value
+
+    def __delitem__(self, key: Path | str) -> None:
+        del self._data[os.fspath(key)]
+
+    def __contains__(self, key: object) -> bool:
+        if isinstance(key, (str, os.PathLike)):
+            return os.fspath(key) in self._data
+        return False
+
+    def __iter__(self) -> Iterator[Path]:
+        for k in self._data:
+            yield Path(k)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def get_str(self, key: str) -> tuple[int, int] | None:
+        return self._data.get(key)
+
+    def set_str(self, key: str, value: tuple[int, int]) -> None:
+        self._data[key] = value
+
+    def pop_str(self, key: str) -> tuple[int, int] | None:
+        return self._data.pop(key, None)
+
+    def has_str(self, key: str) -> bool:
+        return key in self._data
+
+    def prune_unseen(self, seen: set[str]) -> None:
+        if len(seen) < len(self._data):
+            self._data = {k: v for k, v in self._data.items() if k in seen}
+        else:
+            for k in [k for k in self._data if k not in seen]:
+                del self._data[k]
 
 
 @dataclass(frozen=True)
@@ -155,7 +290,8 @@ class Follower:
         self.from_start = from_start
         self.clock = clock
         self._files: dict[Path, _File] = {}  # followed (recently active)
-        self._cold: dict[Path, tuple[int, int]] = {}  # idle: (offset, inode)
+        self._files_by_str: set[str] = set()  # fast O(1) str lookup mirror of _files
+        self._cold: _PathKeyDict = _PathKeyDict()  # idle: str(path) -> (offset, inode)
         # (mtime, extractor) of idle files with open tool calls: the result of a
         # long call can arrive after the file went idle.
         self._cold_extractors: dict[Path, tuple[float, Extractor]] = {}
@@ -163,72 +299,200 @@ class Follower:
         # filename stem and lose the cwd until the session re-states them.
         self._cold_identity: dict[Path, tuple[str, str | None]] = {}
         # matching subdirectory names at the last listing, for non-leaf directories
+        # (only non-empty sets are stored so tens of thousands of leaf/project dirs
+        # don't hold empty sets in memory)
         self._children: dict[Path, set[str]] = {}
         self._warm: set[Path] = set()  # directories quick scans descend into
-        # directory mtime at its last listing, per remaining pattern: a listing
-        # for one pattern says nothing about the subdirectories or files another
-        # pattern wants from the same directory (claude-code lists a project dir
-        # as a leaf for transcripts and as a parent of session dirs for subagents)
+        self._warm_str: set[str] = set()  # str mirror of _warm for zero-Path hot walk
+        self._warm_by_parent: dict[str, set[str]] = {}  # parent str -> warm child strs
+        # directory mtime at its last listing, per remaining pattern (roots + warm dirs only)
         self._listed_mtime: dict[tuple[Path, tuple[str, ...]], float] = {}
-        self._full_listed: set[Path] | None = None  # directories listed by the running full scan
+        self._listed_mtime_str: dict[tuple[str, tuple[str, ...]], float] = {}
+        self._full_listed: set[str] | None = None  # dir strs listed by the running full scan
+        self._root_strs: set[str] = set()  # source roots (kept in _listed_mtime)
+        # Pre-compiled merged pattern trie per source so sibling patterns share
+        # one scandir per directory and literal segments use direct stat().
+        self._compiled_sources: list[tuple[str, str, _TrieNode]] = [
+            (src.harness, os.fspath(src.root), _build_pattern_trie(src.patterns)) for src in sources
+        ]
         self._last_scan: float | None = None
         self._last_full: float | None = None
 
+    def _add_warm(self, sub_str: str, parent_str: str) -> None:
+        if sub_str not in self._warm_str:
+            self._warm_str.add(sub_str)
+            self._warm.add(Path(sub_str))
+            self._warm_by_parent.setdefault(parent_str, set()).add(sub_str)
+
+    def _discard_warm(self, sub_str: str, parent_str: str) -> None:
+        if sub_str in self._warm_str:
+            self._warm_str.discard(sub_str)
+            self._warm.discard(Path(sub_str))
+            siblings = self._warm_by_parent.get(parent_str)
+            if siblings is not None:
+                siblings.discard(sub_str)
+                if not siblings:
+                    del self._warm_by_parent[parent_str]
+
+    def _set_listed_mtime(
+        self,
+        dir_str: str,
+        node_key: tuple[str, ...],
+        mtime: float,
+        *,
+        is_root: bool,
+    ) -> None:
+        # Quick scans only ever visit source roots and warm directories, so
+        # retaining mtime entries for tens of thousands of cold dirs wastes RAM.
+        if is_root or dir_str in self._warm_str:
+            self._listed_mtime_str[(dir_str, node_key)] = mtime
+            self._listed_mtime[(Path(dir_str), node_key)] = mtime
+
     # -- discovery ---------------------------------------------------------
 
-    def _walk(self, directory: Path, parts: tuple[str, ...], full: bool, now: float):
-        """Yield files under ``directory`` matching ``parts``, pruning cold dirs on quick scans.
+    def _walk(
+        self,
+        dir_str: str,
+        node: _TrieNode,
+        full: bool,
+        now: float,
+        *,
+        is_root: bool = False,
+        known_mtime: float | None = None,
+    ) -> Iterator[tuple[str, os.stat_result | None, os.DirEntry[str] | None]]:
+        """Yield ``(path_str, stat_result_or_none, DirEntry_or_none)`` matching ``node``."""
+        if known_mtime is not None:
+            mtime = known_mtime
+        else:
+            try:
+                mtime = os.stat(dir_str).st_mtime  # before listing: a racing add re-lists next time
+            except OSError:
+                return
 
-        Quick scans don't re-list a directory whose mtime is unchanged since its
-        last listing for the same ``parts``: no entries were added, so there is
-        nothing new to find there (appends to known files are seen by polling or
-        the full sweep).
-        """
-        try:
-            mtime = directory.stat().st_mtime  # before listing: a racing add re-lists next time
-        except OSError:
+        key_str = (dir_str, node.key)
+        if not full and self.rescan_interval > 0 and self._listed_mtime_str.get(key_str) == mtime:
+            if node.has_subdirs:
+                warm_children = self._warm_by_parent.get(dir_str)
+                if warm_children:
+                    for sub_str in list(warm_children):
+                        name = os.path.basename(sub_str)
+                        lit_child = node.dir_literals.get(name)
+                        if lit_child is not None:
+                            yield from self._walk(sub_str, lit_child, full, now)
+                        for matcher, wild_child in node.dir_wildcards:
+                            if matcher is None or matcher(name):
+                                yield from self._walk(sub_str, wild_child, full, now)
             return
-        key = (directory, parts)
-        if not full and self.rescan_interval > 0 and self._listed_mtime.get(key) == mtime:
-            if len(parts) > 1:
-                # Iterate the (small) warm set, not the (possibly huge) listing.
-                for sub in [w for w in self._warm if w.parent == directory]:
-                    if fnmatch(sub.name, parts[0]):
-                        yield from self._walk(sub, parts[1:], full, now)
-            return
-        try:
-            entries = list(os.scandir(directory))
-        except OSError:
-            return
-        self._listed_mtime[key] = mtime
-        if self._full_listed is not None:
-            self._full_listed.add(directory)
-        if len(parts) == 1:
-            for e in entries:
-                if fnmatch(e.name, parts[0]) and e.is_file():
-                    yield Path(e.path)
-            return
-        # Keep only the names compared against below. Storing whole listings,
-        # leaf directories included, held every transcript filename for the
-        # life of the process (1.2M names, most of a ~450 MB tail on one host).
-        subdirs = [e for e in entries if fnmatch(e.name, parts[0]) and e.is_dir()]
-        known = self._children.get(directory)
-        self._children[directory] = {e.name for e in subdirs}
-        for e in subdirs:
-            sub = Path(e.path)
-            if full:
+
+        # Fast path: literal-only node (e.g. `subagents` or `conversation.jsonl`).
+        # Probe exact child paths via stat() without opening/scanning the directory.
+        if not node.needs_scandir:
+            self._set_listed_mtime(dir_str, node.key, mtime, is_root=is_root)
+            if self._full_listed is not None:
+                self._full_listed.add(dir_str)
+            for fname in node.file_literals:
+                fpath = f"{dir_str}/{fname}"
                 try:
-                    recent = now - e.stat().st_mtime <= self.warm_horizon
+                    st = os.stat(fpath)
                 except OSError:
                     continue
-                if recent:
-                    self._warm.add(sub)
+                if _stat.S_ISREG(st.st_mode):
+                    yield fpath, st, None
+            if node.dir_literals:
+                found_sub_names: set[str] = set()
+                dir_path = Path(dir_str) if (is_root or dir_str in self._warm_str) else None
+                known = self._children.get(dir_path) if dir_path is not None else None
+                warm_cutoff = now - self.warm_horizon
+                for dname, child_node in node.dir_literals.items():
+                    sub_str = f"{dir_str}/{dname}"
+                    try:
+                        st = os.stat(sub_str)
+                    except OSError:
+                        continue
+                    if not _stat.S_ISDIR(st.st_mode):
+                        continue
+                    found_sub_names.add(dname)
+                    if full:
+                        if st.st_mtime >= warm_cutoff:
+                            self._add_warm(sub_str, dir_str)
+                        else:
+                            self._discard_warm(sub_str, dir_str)
+                    elif known is None or dname not in known:
+                        self._add_warm(sub_str, dir_str)
+                    if full or sub_str in self._warm_str:
+                        yield from self._walk(
+                            sub_str, child_node, full, now, known_mtime=st.st_mtime
+                        )
+                if dir_path is not None:
+                    if found_sub_names:
+                        self._children[dir_path] = found_sub_names
+                    elif dir_path in self._children:
+                        del self._children[dir_path]
+            return
+
+        try:
+            with os.scandir(dir_str) as it:
+                entries = list(it)
+        except OSError:
+            return
+
+        self._set_listed_mtime(dir_str, node.key, mtime, is_root=is_root)
+        if self._full_listed is not None:
+            self._full_listed.add(dir_str)
+
+        file_lit_set = set(node.file_literals) if node.file_literals else None
+        matched_subdirs: list[tuple[os.DirEntry[str], list[_TrieNode]]] = []
+
+        for e in entries:
+            name = e.name
+            if node.has_subdirs and e.is_dir():
+                targets: list[_TrieNode] = []
+                lit_child = node.dir_literals.get(name)
+                if lit_child is not None:
+                    targets.append(lit_child)
+                for matcher, wild_child in node.dir_wildcards:
+                    if matcher is None or matcher(name):
+                        targets.append(wild_child)
+                if targets:
+                    matched_subdirs.append((e, targets))
+                continue
+            if (file_lit_set is not None and name in file_lit_set) or any(
+                m is None or m(name) for m in node.file_matchers
+            ):
+                if e.is_file():
+                    yield e.path, None, e
+
+        if not node.has_subdirs:
+            return
+
+        dir_path = Path(dir_str) if (is_root or dir_str in self._warm_str) else None
+        known = self._children.get(dir_path) if dir_path is not None else None
+        if dir_path is not None:
+            if matched_subdirs:
+                self._children[dir_path] = {e.name for e, _ in matched_subdirs}
+            elif dir_path in self._children:
+                del self._children[dir_path]
+
+        # Drop entries list before recursing so memory stays O(depth), not O(tree).
+        del entries
+        warm_cutoff = now - self.warm_horizon
+        for e, targets in matched_subdirs:
+            sub_str = e.path
+            sub_mtime: float | None = None
+            if full:
+                try:
+                    sub_mtime = e.stat().st_mtime
+                except OSError:
+                    continue
+                if sub_mtime >= warm_cutoff:
+                    self._add_warm(sub_str, dir_str)
                 else:
-                    self._warm.discard(sub)
+                    self._discard_warm(sub_str, dir_str)
             elif known is None or e.name not in known:
-                self._warm.add(sub)  # appeared since the last listing
-            if full or sub in self._warm:
-                yield from self._walk(sub, parts[1:], full, now)
+                self._add_warm(sub_str, dir_str)  # appeared since the last listing
+            if full or sub_str in self._warm_str:
+                for child_node in targets:
+                    yield from self._walk(sub_str, child_node, full, now, known_mtime=sub_mtime)
 
     def _scan(self, full: bool) -> None:
         now = self.clock()
@@ -236,27 +500,39 @@ class Follower:
         self._last_scan = now
         if full:
             self._last_full = now
-        seen: set[Path] = set()
+        seen: set[str] | None = set() if full else None
         self._full_listed = set() if full else None
         try:
-            for src in self.sources:
-                if not src.root.is_dir():
+            self._root_strs.clear()
+            for harness, root_str, root_node in self._compiled_sources:
+                if not os.path.isdir(root_str):
                     continue
-                for pattern in src.patterns:
-                    for path in self._walk(src.root, Path(pattern).parts, full, now):
-                        seen.add(path)
-                        self._consider(src.harness, path, full, first, now)
+                self._root_strs.add(root_str)
+                for path_str, st, entry in self._walk(root_str, root_node, full, now, is_root=True):
+                    if seen is not None:
+                        seen.add(path_str)
+                    self._consider(harness, path_str, st, entry, full, first, now)
             listed = self._full_listed
         finally:
             self._full_listed = None
         if listed is not None:
-            # A full scan lists every directory it can reach; forget the rest
-            # (deleted worktree and project dirs) instead of keeping them forever.
-            self._listed_mtime = {k: m for k, m in self._listed_mtime.items() if k[0] in listed}
-            self._children = {d: c for d, c in self._children.items() if d in listed}
-            self._warm &= listed
-            for gone in [p for p in self._cold if p not in seen]:
-                del self._cold[gone]
+            # A full scan lists every directory it can reach; forget deleted or
+            # cold directories from _listed_mtime/_children/_warm instead of
+            # keeping them forever.
+            keep_dirs = listed & (self._warm_str | self._root_strs)
+            self._listed_mtime_str = {
+                k: m for k, m in self._listed_mtime_str.items() if k[0] in keep_dirs
+            }
+            self._listed_mtime = {
+                (Path(d), parts): m for (d, parts), m in self._listed_mtime_str.items()
+            }
+            self._children = {d: c for d, c in self._children.items() if os.fspath(d) in keep_dirs}
+            gone_warm = self._warm_str - listed
+            if gone_warm:
+                for sub_str in gone_warm:
+                    self._discard_warm(sub_str, os.path.dirname(sub_str))
+            assert seen is not None
+            self._cold.prune_unseen(seen)
             # A session killed mid-call never gets its result; don't keep it forever.
             self._cold_extractors = {
                 p: (mtime, ex)
@@ -265,18 +541,32 @@ class Follower:
             }
             self._cold_identity = {p: v for p, v in self._cold_identity.items() if p in self._cold}
 
-    def _consider(self, harness: str, path: Path, full: bool, first: bool, now: float) -> None:
-        if path in self._files or (path in self._cold and not full):
-            return  # followed files are polled; idle ones are re-checked on full sweeps
-        try:
-            st = path.stat()
-        except OSError:
+    def _consider(
+        self,
+        harness: str,
+        path_str: str,
+        st: os.stat_result | None,
+        entry: os.DirEntry[str] | None,
+        full: bool,
+        first: bool,
+        now: float,
+    ) -> None:
+        if path_str in self._files_by_str:
             return
-        if path in self._cold:
-            offset, inode = self._cold[path]
+        cold_rec = self._cold.get_str(path_str)
+        if cold_rec is not None and not full:
+            return  # followed files are polled; idle ones are re-checked on full sweeps
+        if st is None:
+            try:
+                st = entry.stat() if entry is not None else os.stat(path_str)
+            except OSError:
+                return
+        if cold_rec is not None:
+            offset, inode = cold_rec
             if st.st_ino == inode and st.st_size == offset:
                 return
-            del self._cold[path]
+            self._cold.pop_str(path_str)
+            path = Path(path_str)
             _, extractor = self._cold_extractors.pop(path, (0.0, None))
             identity = self._cold_identity.pop(path, None)
             appended = st.st_ino == inode and st.st_size > offset
@@ -294,13 +584,16 @@ class Follower:
                 not_before="" if appended else _iso(now - self.discovery_slack),
                 extractor=extractor if appended else None,  # a rewrite is re-read whole
             )
+            self._files_by_str.add(path_str)
             return
         if first:
             if now - st.st_mtime > self.active_window:
-                self._cold[path] = (st.st_size, st.st_ino)
+                self._cold.set_str(path_str, (st.st_size, st.st_ino))
                 return
+            path = Path(path_str)
             if self.from_start:
                 self._files[path] = _File(harness, path, 0, st.st_ino, st.st_mtime)
+                self._files_by_str.add(path_str)
                 return
             # Tailed from the end: nothing is reported yet, so a rewrite before
             # the first new event would replay everything. The bytes skipped
@@ -314,6 +607,7 @@ class Follower:
                 st.st_mtime,
                 last_ts=_iso(st.st_mtime),
             )
+            self._files_by_str.add(path_str)
             return
         # Appeared after startup: a new session, or history moved into place.
         # Quick scans prune cold dirs, so a first sighting on a full sweep
@@ -322,6 +616,7 @@ class Follower:
         lookback = (
             max(self.discovery_slack, self.full_scan_interval) if full else self.discovery_slack
         )
+        path = Path(path_str)
         self._files[path] = _File(
             harness,
             path,
@@ -331,6 +626,7 @@ class Follower:
             announce="subagents" not in path.parts,  # subagents belong to their parent
             not_before=_iso(now - lookback),
         )
+        self._files_by_str.add(path_str)
 
     # -- reading -----------------------------------------------------------
 
@@ -353,6 +649,7 @@ class Follower:
             st = f.path.stat()
         except OSError:
             del self._files[f.path]
+            self._files_by_str.discard(os.fspath(f.path))
             return []
         f.mtime = st.st_mtime
         if st.st_ino != f.inode or st.st_size < f.offset:
@@ -404,19 +701,20 @@ class Follower:
     def poll(self) -> list[AgentEvent]:
         """One pass: scan if due, read new lines from followed files, retire idle ones."""
         now = self.clock()
-        scanned = True
+        full_scanned = False
         if self._last_full is None or now - self._last_full >= self.full_scan_interval:
             self._scan(full=True)
+            full_scanned = True
         elif self._last_scan is None or now - self._last_scan >= self.rescan_interval:
             self._scan(full=False)
-        else:
-            scanned = False
         events: list[AgentEvent] = []
         for f in list(self._files.values()):
             events += self._read(f)
             if f.path in self._files and now - f.mtime > self.active_window:
                 del self._files[f.path]
-                self._cold[f.path] = (f.offset - len(f.buf), f.inode)
+                path_str = os.fspath(f.path)
+                self._files_by_str.discard(path_str)
+                self._cold.set_str(path_str, (f.offset - len(f.buf), f.inode))
                 if f.extractor is not None:
                     self._cold_identity[f.path] = (f.extractor.session, f.extractor.cwd)
                     if f.extractor.has_open_calls:
@@ -424,7 +722,7 @@ class Follower:
         for e in events:
             self._session_harness[e.session] = e.harness
         if self.git is not None:
-            events = self._with_git(events, rediscover=scanned)
+            events = self._with_git(events, rediscover=full_scanned)
         return events
 
     def _with_git(self, events: list[AgentEvent], rediscover: bool) -> list[AgentEvent]:
