@@ -194,8 +194,10 @@ work without creating another reply obligation. It includes unread, unacknowledg
 inbound replies (including `reply_expected: false`), matching `in_reply_to` against
 the mailbox's outbox filenames/logical IDs. It supports `--mailbox` and
 `--all-mailboxes`; read or ack the answer after consuming it. Generated filename,
-stem and bare timestamp-microsecond IDs share one thread key; arbitrary IDs remain
-exact except for `.md` and email-style angle wrappers. Neither querying nor an age
+stem and bare timestamp-microsecond IDs share one thread key. The
+`YYYYMMDD-HHMMSS-microseconds` prefix namespace is reserved for generated IDs;
+custom logical IDs outside that namespace remain exact except for `.md` and
+email-style angle wrappers. Neither querying nor an age
 cutoff hides an unread answer.
 
 **Waiting for the reply.** `send` prints the message ID and the command that waits

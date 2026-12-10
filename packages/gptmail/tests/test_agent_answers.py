@@ -94,3 +94,15 @@ def test_no_reply_answer_and_named_mailbox(workspace: Path) -> None:
     assert [(row["file"], row["mailbox"]) for row in json.loads(result.output)] == [
         ("reply.md", "ops")
     ]
+
+
+def test_custom_logical_ids_remain_exact(workspace: Path) -> None:
+    _write_local(workspace / "messages/outbox", "custom.md", {"message_id": "ticket-A"})
+    _write_local(
+        workspace / "messages/inbox",
+        "unrelated.md",
+        {"from": "erbot", "to": "bob", "in_reply_to": "ticket-B"},
+    )
+    result = CliRunner().invoke(agent_cli.agent, ["answers", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == []
