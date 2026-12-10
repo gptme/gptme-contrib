@@ -173,7 +173,7 @@ def test_execute_diagnostics_python_file(tmp_path):
     assert "Diagnostics" in result.content
 
 
-def test_register_attaches_post_save_hook(tmp_path):
+def test_register_attaches_post_edit_hooks(tmp_path):
     """register() must target a HookType that exists in gptme.
 
     gptme's plugin loader logs and swallows exceptions from register(), so a
@@ -194,20 +194,26 @@ def test_register_attaches_post_save_hook(tmp_path):
         register()
         names = [h.name for h in registry.get_hooks(HookType.FILE_SAVE_POST)]
         assert names == ["lsp.post_save_diagnostics"]
+        names = [h.name for h in registry.get_hooks(HookType.FILE_PATCH_POST)]
+        assert names == ["lsp.post_patch_diagnostics"]
 
-        # Dispatch with the kwargs gptme's save tool passes; an unsupported
-        # extension returns before any language server is started.
+        # Dispatch with the kwargs gptme's save and patch tools pass; an
+        # unsupported extension returns before any language server is started.
         saved = tmp_path / "notes.txt"
         saved.write_text("hello")
-        msgs = trigger_hook(
-            HookType.FILE_SAVE_POST,
-            log=None,
-            workspace=None,
-            path=saved,
-            content="hello",
-            created=True,
-        )
-        assert list(msgs or []) == []
+        for hook_type, created in (
+            (HookType.FILE_SAVE_POST, True),
+            (HookType.FILE_PATCH_POST, False),
+        ):
+            msgs = trigger_hook(
+                hook_type,
+                log=None,
+                workspace=None,
+                path=saved,
+                content="hello",
+                created=created,
+            )
+            assert list(msgs or []) == []
     finally:
         set_registry(old)
 
