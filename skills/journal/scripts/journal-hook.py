@@ -132,6 +132,56 @@ def _parse_skip_workspaces(cli_values: list[str]) -> tuple[Path, ...]:
     return tuple(result)
 
 
+def _parse_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def _extract_session_start_time(transcript_path: str) -> datetime | None:
+    """Return the earliest ISO timestamp from a JSONL transcript, in local tz."""
+    if not transcript_path:
+        return None
+    path = Path(transcript_path)
+    if not path.is_file():
+        return None
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            for _ in range(50):
+                line = f.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                ts = row.get("timestamp") or row.get("created_at")
+                if not isinstance(ts, str) or not ts.strip():
+                    continue
+                iso = ts.strip()
+                if iso.endswith("Z"):
+                    iso = iso[:-1] + "+00:00"
+                try:
+                    dt = datetime.fromisoformat(iso)
+                except ValueError:
+                    continue
+                if dt.tzinfo is None:
+                    return dt.astimezone()
+                return dt.astimezone()
+    except OSError:
+        return None
+    return None
+
+
 def build_config(argv: list[str] | None = None) -> HookConfig:
     parser = argparse.ArgumentParser(
         description="Cross-harness lifecycle hook for automatic session journaling."
@@ -187,9 +237,7 @@ def build_config(argv: list[str] | None = None) -> HookConfig:
     parser.add_argument(
         "--file-edit-threshold",
         type=int,
-        default=int(
-            os.environ.get("JOURNAL_HOOK_FILE_EDIT_THRESHOLD", str(FILE_EDIT_THRESHOLD))
-        ),
+        default=_parse_int_env("JOURNAL_HOOK_FILE_EDIT_THRESHOLD", FILE_EDIT_THRESHOLD),
     )
     args = parser.parse_args(argv)
 
@@ -336,13 +384,16 @@ def unquote_arg(value: Any) -> str:
     return value
 
 
+JOURNAL_COMMIT_MSG_RE = re.compile(r"""(?:^|[\s'"])journal:\s""", re.I)
+
+
 def _journal_patterns(journal_dir: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
     escaped = re.escape(journal_dir)
     path_re = re.compile(
         rf"(?:^|/|\\)({escaped}/\d{{4}}-\d{{2}}-\d{{2}}/[A-Za-z0-9._-]+\.md)"
     )
     cmd_re = re.compile(
-        rf"(?:journal-new\.sh|{escaped}/\d{{4}}-\d{{2}}-\d{{2}}/|git\s+[^\n]*\bcommit\b[^\n]*journal:)",
+        rf"""(?:journal-new\.sh|{escaped}/\d{{4}}-\d{{2}}-\d{{2}}/|git\s+[^\n]*\bcommit\b[^\n]*(?:^|[\s'"])journal:\s)""",
         re.I,
     )
     return path_re, cmd_re
@@ -353,10 +404,15 @@ def _is_journal_only_command(
 ) -> bool:
     if not cmd_re.search(cmd):
         return False
-    if "journal-new.sh" in cmd:
+    if "journal-new.sh" in cmd and not re.search(
+        r"\b(?:git\s+(?:add|commit|diff|status|log)|pytest)\b", cmd
+    ):
         return True
     if re.search(r"\b(?:safe-push-master|git-safe-commit|commit|push)\b", cmd) and (
-        f"{journal_dir}/" in cmd or "journal:" in cmd
+        re.search(
+            rf"(?:^|[\s'\"/]){re.escape(journal_dir)}/\d{{4}}-\d{{2}}-\d{{2}}/", cmd
+        )
+        or bool(JOURNAL_COMMIT_MSG_RE.search(cmd))
     ):
         return True
     if re.search(
@@ -756,7 +812,12 @@ def handle_post_compact(
             re.sub(r"[^a-z0-9-]+", "-", meta.get("topic", "").lower()).strip("-")[:60]
             or f"session-{sid[:8] or 'unknown'}"
         )
-        day_dir = journal_root / now.strftime("%Y-%m-%d")
+        transcript_path = str(
+            payload.get("transcript_path") or payload.get("transcriptPath") or ""
+        )
+        started_dt = _extract_session_start_time(transcript_path) or now
+        work_day = started_dt.strftime("%Y-%m-%d")
+        day_dir = journal_root / work_day
         day_dir.mkdir(parents=True, exist_ok=True)
         target = day_dir / f"{harness}-{topic}.md"
         n = 2
@@ -766,6 +827,11 @@ def handle_post_compact(
         outcome = (meta.get("outcome") or "partial").split()[0].lower()
         if outcome not in ("done", "partial", "blocked"):
             outcome = "partial"
+        write_note = (
+            f"written {stamp} by the compaction hook ({trigger or 'compact'})"
+            if work_day != now.strftime("%Y-%m-%d")
+            else f"written by the compaction hook ({trigger or 'compact'})"
+        )
         front = [
             "---",
             f"harness: {harness}",
@@ -773,7 +839,7 @@ def handle_post_compact(
             f"project: {meta.get('project', Path(cwd).name if cwd else repo.name)}",
             f"model: {meta.get('model', 'unknown')}",
             f"outcome: {outcome}",
-            f"started: {now.strftime('%Y-%m-%dT%H:%M%z')}  # written by the compaction hook ({trigger or 'compact'})",
+            f"started: {started_dt.strftime('%Y-%m-%dT%H:%M%z')}  # {write_note}",
             f"session: {sid}",
             "---",
             "",
@@ -974,8 +1040,10 @@ def run_hook(cfg: HookConfig, payload: dict[str, Any]) -> tuple[str, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    cfg = build_config(argv)
+    cfg: HookConfig | None = None
+    raw = ""
     try:
+        cfg = build_config(argv)
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
@@ -984,10 +1052,19 @@ def main(argv: list[str] | None = None) -> int:
         if out:
             print(out)
         return code
-    except Exception as e:
-        harness = cfg.harness if cfg.harness != "auto" else "unknown"
-        log_event(cfg, harness, event="error", error=f"{type(e).__name__}: {e}"[:200])
-        if cfg.harness == "agy":
+    except (Exception, SystemExit) as e:
+        if isinstance(e, SystemExit) and e.code in (0, None):
+            return 0
+        if cfg is not None:
+            harness = cfg.harness if cfg.harness != "auto" else "unknown"
+            log_event(
+                cfg, harness, event="error", error=f"{type(e).__name__}: {e}"[:200]
+            )
+        is_agy = (cfg is not None and cfg.harness == "agy") or any(
+            k in raw
+            for k in ('"hookEventName"', '"conversationId"', '"transcriptPath"')
+        )
+        if is_agy:
             print("{}")
         return 0
 

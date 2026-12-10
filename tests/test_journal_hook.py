@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -104,7 +105,9 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Path
     state = tmp_path / "state"
     skip = tmp_path / "fleet-agent"
     skip.mkdir()
-    monkeypatch.delenv("JOURNAL_HOOK_DISABLE", raising=False)
+    for key in list(os.environ):
+        if key.startswith("JOURNAL_HOOK_"):
+            monkeypatch.delenv(key, raising=False)
     mod = _load_hook()
     cfg = mod.build_config(
         [
@@ -618,6 +621,9 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
         "fullyIdle": True,
         "continuationActive": False,
     }
+    clean_env = {
+        k: v for k, v in os.environ.items() if not k.startswith("JOURNAL_HOOK_")
+    }
     proc = subprocess.run(
         [
             sys.executable,
@@ -631,8 +637,94 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        env=clean_env,
     )
     assert proc.returncode == 0, proc.stderr
     parsed = json.loads(proc.stdout)
     assert parsed["decision"] == "continue"
     assert "3 file edits" in parsed["reason"]
+
+    # Invalid JOURNAL_HOOK_FILE_EDIT_THRESHOLD fails open cleanly (falls back to default).
+    proc_bad = subprocess.run(
+        [
+            sys.executable,
+            str(HOOK_PATH),
+            "--journal-repo",
+            str(repo),
+            "--state-dir",
+            str(tmp_path / "state2"),
+        ],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**clean_env, "JOURNAL_HOOK_FILE_EDIT_THRESHOLD": "not-an-int"},
+    )
+    assert proc_bad.returncode == 0, proc_bad.stderr
+    assert json.loads(proc_bad.stdout)["decision"] == "continue"
+
+
+def test_conventional_journal_scope_commit_still_triggers_stop(
+    env: tuple[Any, Any, Path], tmp_path: Path
+) -> None:
+    mod, cfg, repo = env
+    tr = _write_jsonl(
+        tmp_path / "conv-commit.jsonl",
+        [
+            _agy_user(0),
+            _agy_cmd(
+                1,
+                'git add skills/journal/scripts/journal-new.sh && git commit -m "fix(journal): handle edge case"',
+            ),
+        ],
+    )
+    out, _ = mod.run_hook(
+        cfg,
+        {
+            "hookEventName": "Stop",
+            "conversationId": "a-conv",
+            "transcriptPath": tr,
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+        },
+    )
+    parsed = json.loads(out)
+    assert parsed["decision"] == "continue"
+    assert "git commit" in parsed["reason"]
+
+
+def test_postcompact_dates_entry_from_transcript_start_timestamp(
+    env: tuple[Any, Any, Path], tmp_path: Path
+) -> None:
+    mod, cfg, repo = env
+    tr = _write_jsonl(
+        tmp_path / "old-session.jsonl",
+        [
+            {
+                "type": "user",
+                "timestamp": "2026-09-26T12:00:00+00:00",
+                "message": {"role": "user", "content": "start"},
+            }
+        ],
+    )
+    mod.run_hook(
+        cfg,
+        {
+            "hook_event_name": "PostCompact",
+            "session_id": "cc-dated",
+            "trigger": "auto",
+            "cwd": str(repo),
+            "transcript_path": tr,
+            "compact_summary": (
+                "<journal-entry>\nfile: new\ntopic: dated-session\n"
+                "outcome: done\n---\n## What happened\n- Late compaction.\n</journal-entry>"
+            ),
+        },
+    )
+    dated = repo / "journal" / "2026-09-26" / "claude-code-dated-session.md"
+    assert dated.is_file()
+    text = dated.read_text(encoding="utf-8")
+    assert "started: 2026-09-26T" in text
+    assert "Late compaction." in text
