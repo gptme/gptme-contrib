@@ -77,3 +77,4 @@ def test_priority_options_order():
         "",
     ]
     assert _priority_options([]) == []
+    assert _priority_options(["none", "high"]) == ["high", ""]

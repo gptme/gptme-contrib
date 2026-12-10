@@ -2040,8 +2040,10 @@ def _priority_options(priorities: Iterable[str]) -> list[str]:
     Known priorities come first, then any other value present (e.g. ``urgent``)
     alphabetically, then ``""`` (no priority) last. Every present value gets a
     chip, so pressing a chip never hides a task that no chip can bring back.
+    A literal ``none`` priority is no priority: the URL already uses ``none``
+    as the token for ``""``, so a separate chip could not round-trip.
     """
-    present = set(priorities)
+    present = {"" if p == "none" else p for p in priorities}
     known = [p for p in _KNOWN_PRIORITIES if p in present]
     other = sorted(present - set(_KNOWN_PRIORITIES) - {""})
     return known + other + ([""] if "" in present else [])

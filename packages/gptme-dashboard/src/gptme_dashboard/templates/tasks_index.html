@@ -219,7 +219,8 @@ ul.task-list li:last-child { border-bottom: none; }
   // Remember each row's home list so the grouped view can be restored after sorting.
   const rows = Array.from(groups.querySelectorAll('li[data-state]')).map((li, i) => ({
     li, home: li.parentElement, i,
-    state: li.dataset.state, priority: li.dataset.priority,
+    // 'none' is the URL token for no priority, so a literal `priority: none` is the same.
+    state: li.dataset.state, priority: li.dataset.priority === 'none' ? '' : li.dataset.priority,
     tags: li.dataset.tags ? JSON.parse(li.dataset.tags) : [],
     assignee: li.dataset.assignee, created: li.dataset.created,
   })).map(r => Object.assign(r, {
