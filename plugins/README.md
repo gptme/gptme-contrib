@@ -75,7 +75,7 @@ paths = ["path/to/gptme-contrib/plugins/gptme-lsp"]
 enabled = ["gptme_lsp"]   # optional allowlist; omit or leave empty to enable everything discovered
 ```
 
-Pointing `paths` at the whole `plugins/` directory also discovers the tool plugins, but the allowlist then matches directory names (`gptme-lsp`) rather than package names.
+Pointing `paths` at the whole `plugins/` directory also discovers every plugin with its tools, hooks and commands (gptme after gptme/gptme#5884; gptme 0.39.x and earlier load only the tools in this mode, so `gptme-lsp`'s post-save hook needs the per-plugin path above). The allowlist then matches directory names (`gptme-lsp`) rather than package names.
 
 Plugin dependencies, extras and config keys differ. Each plugin's README has its exact install line and settings.
 
