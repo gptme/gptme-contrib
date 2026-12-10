@@ -695,8 +695,8 @@ def _quoted_alias_risk(text: str, cwd: str | None) -> bool:
         words.commenters = ""
         try:
             for word in words:
-                if any(char in word for char in "();|&<>"):
-                    break
+                # shlex has removed quoting: even a token consisting only of
+                # punctuation could be a quoted filename. Check, don't discard.
                 for path in (word, word.partition("=")[2]):
                     if not path or (
                         cwd is None and not os.path.isabs(os.path.expanduser(path))

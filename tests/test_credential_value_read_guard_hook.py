@@ -763,6 +763,22 @@ def test_unparseable_quoted_alias_with_spaces(
     assert _denied(command, aliased)
 
 
+@pytest.mark.parametrize("name", ["my;settings", "my|settings", "my(settings)", ";"])
+def test_unparseable_quoted_alias_with_punctuation(aliased: Path, name: str) -> None:
+    (aliased / name).symlink_to(".env")
+    command = f"echo \"$(cat '{name}')\""
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", command],
+        cwd=aliased,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert "KEY=v" in proc.stdout
+    assert _denied(command, aliased)
+
+
 HEREDOC_STILL_RISKY = [
     "bash <<'EOF'\nrg KEY\nEOF",
     "bash -s \\\ngit commit -F - <<'EOF'\nrg --hidden KEY .\nEOF",
