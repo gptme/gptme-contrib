@@ -877,10 +877,18 @@ class LaneDispatcher:
                 prefix = self.slot_manager.unit_prefix
                 unit_name = _derive_unit_name(slot_key, lane, prefix)
                 legacy_name = _derive_legacy_unit_name(slot_key, prefix)
+                other_lane = "slow" if lane == "fast" else "fast"
 
-                # Dedupe: skip if slot is already busy for this key
-                if self.slot_manager._is_busy(unit_name) or self.slot_manager._is_busy(
-                    legacy_name
+                # Dedupe: skip if a worker for this key is busy in either lane.
+                # The same item can change lanes while its previous worker
+                # runs (gptme-contrib#3056).
+                if any(
+                    self.slot_manager._is_busy(name)
+                    for name in (
+                        unit_name,
+                        _derive_unit_name(slot_key, other_lane, prefix),
+                        legacy_name,
+                    )
                 ):
                     deferred += 1
                     continue
