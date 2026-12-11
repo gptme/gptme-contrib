@@ -81,7 +81,9 @@ def route_task_ids(
         if _is_bare_filename(task_id):
             task_id = task_id.removesuffix(".md")
         name, sep, rest = task_id.partition(":")
-        if task_id.isdigit():
+        # A task named like a number (2.md) wins over row numbering, as in
+        # single-store commands, so an all-digit name is never misrouted.
+        if task_id.isdigit() and not any((s[1] / f"{task_id}.md").exists() for s in stores):
             # ``list`` numbers the merged tasks of every store by creation date,
             # so resolve the number the same way and route to its owner.
             if by_date is None:

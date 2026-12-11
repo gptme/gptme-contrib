@@ -145,3 +145,19 @@ def test_path_outside_every_store_is_refused(stores, tmp_path):
     assert "not inside any store" in result.output
     assert _state(personal / "write-report.md") == "todo"
     assert _state(outside) == "todo"
+
+
+def test_all_digit_task_name_wins_over_row_number(stores):
+    """A task named 2.md or 2027.md resolves by name, not by list row (#3070)."""
+    personal, team = stores
+    named = _task(personal, "2")
+    team_only = _task(team, "2027")
+
+    for task_id, path in (("2", named), ("2027", team_only)):
+        result = _run("edit", task_id, "--set", "priority", "high")
+        assert result.exit_code == 0, result.output
+        assert frontmatter.load(path).metadata["priority"] == "high"
+    for other in ("write-report", "shared-name", "deploy"):
+        for store in (personal, team):
+            if (store / f"{other}.md").exists():
+                assert "priority" not in frontmatter.load(store / f"{other}.md").metadata
