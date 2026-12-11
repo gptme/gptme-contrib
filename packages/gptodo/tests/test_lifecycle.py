@@ -826,7 +826,6 @@ def test_library_bool_failure_contract(tmp_path):
     assert path.read_bytes() == before
 
 
-
 def test_edit_archived_path_never_writes_the_live_namesake(tmp_path, monkeypatch):
     """An archive path is not resolved to the live task of the same name (#3071)."""
     live = write_task(tmp_path, "deploy", priority="low")
@@ -889,3 +888,18 @@ def test_edit_remove_matches_yaml_typed_list_items(tmp_path, monkeypatch):
         assert result.exit_code == 0, result.output
 
     assert frontmatter.load(path).metadata["tags"] == [1, "x"]
+
+
+def test_edit_add_to_list_of_mappings(tmp_path, monkeypatch):
+    """--add appends to a list holding mappings instead of crashing (#3079)."""
+    path = write_task(tmp_path)
+    path.write_text(
+        path.read_text().replace("state: todo", "state: todo\nrelated:\n- url: https://e.x/1")
+    )
+    monkeypatch.chdir(tmp_path)
+
+    for _ in range(2):
+        result = CliRunner().invoke(cli, ["edit", "task", "--add", "related", "y"])
+        assert result.exit_code == 0, result.output
+
+    assert frontmatter.load(path).metadata["related"] == [{"url": "https://e.x/1"}, "y"]

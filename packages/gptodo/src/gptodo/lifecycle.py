@@ -238,7 +238,13 @@ def transform_post(
                     f"Cannot {op} {field}: expected a list, got {type(current).__name__}"
                 )
             if op == "add":
-                post.metadata[field] = list(dict.fromkeys(current + [value]))
+                # Dedupe by equality, not hashing: hand-written items can be
+                # mappings (related: [{url: ...}]), which dict.fromkeys rejects.
+                merged: list[Any] = []
+                for item in current + [value]:
+                    if item not in merged:
+                        merged.append(item)
+                post.metadata[field] = merged
             else:
                 post.metadata[field] = [x for x in current if not _list_item_matches(x, value)]
         else:  # set operation, including replacement/clearing of list fields
