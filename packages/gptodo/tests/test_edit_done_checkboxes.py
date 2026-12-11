@@ -219,6 +219,21 @@ def test_recurring_task_skips_need_no_follow_up(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
 
 
+def test_cron_recurring_task_skips_need_follow_up(tmp_path, monkeypatch):
+    # A cron recur stays in done (no reset), so an unowned skip is dropped work
+    # and the gate applies (gptme-contrib#3072).
+    (path,) = make_tasks(
+        tmp_path,
+        monkeypatch,
+        {"task": "- [x] a\n- [-] b (not needed this cycle)"},
+        extra="recur: '0 9 * * 1'\n",
+    )
+    before = path.read_bytes()
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code != 0, result.output
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("adding_recurrence", [False, True])
 @pytest.mark.parametrize("state_first", [False, True])
 def test_skip_gate_uses_resulting_recurrence(tmp_path, monkeypatch, adding_recurrence, state_first):
