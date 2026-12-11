@@ -2172,8 +2172,35 @@ def _disarm_hook_budget() -> None:
         signal.setitimer(signal.ITIMER_REAL, 0.0)
 
 
+_SELECTOR_KEY = b"LESSONS_SELECTOR_COMMAND"
+
+
+def _selector_possibly_configured() -> bool:
+    """Byte-scan the user config layers so an absent opt-in selector skips the
+    ~90 ms ``gptme.config`` import. Anything unusual answers True (real loader)."""
+    try:
+        # gptme's loader hardcodes ~/.config (ignores XDG_CONFIG_HOME); match it.
+        cfg_dir = os.path.expanduser("~/.config/gptme")
+        if not os.path.isabs(cfg_dir) or not os.path.exists(
+            os.path.join(cfg_dir, "config.toml")
+        ):
+            return True
+        for name in ("config.runtime.toml", "config.toml", "config.local.toml"):
+            try:
+                with open(os.path.join(cfg_dir, name), "rb") as fh:
+                    if _SELECTOR_KEY in fh.read():
+                        return True
+            except FileNotFoundError:
+                continue
+        return False
+    except Exception:
+        return True
+
+
 def _selector_settings() -> dict:
     """Only global user configuration may authorize selector execution/spend."""
+    if not _selector_possibly_configured():
+        return {}
     try:
         from gptme.config import load_user_config
 
