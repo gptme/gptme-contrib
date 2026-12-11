@@ -457,15 +457,15 @@ fi
 # entry 0 drops them for merge-tree only. env overlays the new index and
 # keeps argv starting with merge-tree for spies. 10# so a leading-zero count
 # (01) names KEY_1, not KEY_01 — git reads KEY_<decimal>. Git also accepts
-# COUNT=+0, -0, and a leading-space 0; bash 10# does not. Strip leading
-# whitespace and +, and map -0 to 0, before the conversion.
+# COUNT=+0, -0, -00, and a leading-space 0; bash 10# does not. Strip
+# leading whitespace and +, and map -0+ to 0, before the conversion.
 # GIT_CONFIG_PARAMETERS outranks COUNT, so append 'core.commitGraph=false'
 # last; a caller-set 'core.commitGraph=true' still loses.
 merge_tree() {
     local raw="${GIT_CONFIG_COUNT:-0}"
     raw="${raw#"${raw%%[![:space:]]*}"}"
     raw="${raw#+}"
-    [ "$raw" = "-0" ] && raw=0
+    [[ "$raw" =~ ^-0+$ ]] && raw=0
     local i=$((10#${raw:-0}))
     local params="${GIT_CONFIG_PARAMETERS-}"
     params="${params:+$params }'core.commitGraph=false'"

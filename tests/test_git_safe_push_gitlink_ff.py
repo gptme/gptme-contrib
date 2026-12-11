@@ -222,9 +222,9 @@ def test_merge_tree_overrides_git_config_parameters(tmp_path: Path) -> None:
         assert params.endswith("'core.commitGraph=false'"), block
 
 
-@pytest.mark.parametrize("count", ["+0", "-0", " 0"])
+@pytest.mark.parametrize("count", ["+0", "-0", "-00", " 0"])
 def test_merge_tree_accepts_git_zero_counts(tmp_path: Path, count: str) -> None:
-    """Git accepts COUNT=+0, -0, and a leading-space 0; bash 10# does not."""
+    """Git accepts COUNT=+0, -0, -00, and a leading-space 0; bash 10# does not."""
     clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
     bin_dir, log = _merge_tree_spy(tmp_path)
     res = _run(
