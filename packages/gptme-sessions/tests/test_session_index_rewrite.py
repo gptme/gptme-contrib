@@ -61,7 +61,7 @@ def test_atomic_rewrite_invalidates_public_staleness_surfaces(tmp_path, surface)
     tmp.write_text(_log(log, "newword"))
     os.utime(tmp, ns=(before.st_atime_ns, before.st_mtime_ns))
     os.replace(tmp, log)
-    assert source_fingerprint(log) == expected  # public tuple stays compatible
+    assert source_fingerprint(log) != expected
 
     if surface == "fingerprints":
         assert str(log) not in indexed_fingerprints(db)
@@ -72,9 +72,12 @@ def test_atomic_rewrite_invalidates_public_staleness_surfaces(tmp_path, surface)
             read_turns(f"{log}:0", path=db, sources={log: expected})
 
     build_index(db, paths=[log])
-    assert indexed_fingerprints(db)[str(log)] == expected
-    assert search_index("newword", path=db, sources={log: expected}).results
-    assert "newword" in read_turns(f"{log}:0", path=db, sources={log: expected})[2][0].text
+    with pytest.raises(SessionIndexError, match="stale"):
+        read_turns(f"{log}:0", path=db, sources={log: expected})
+    current = source_fingerprint(log)
+    assert indexed_fingerprints(db)[str(log)] == current
+    assert search_index("newword", path=db, sources={log: current}).results
+    assert "newword" in read_turns(f"{log}:0", path=db, sources={log: current})[2][0].text
 
 
 def test_unchanged_file_is_not_reindexed(tmp_path):

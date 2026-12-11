@@ -306,6 +306,10 @@ class SymbolIndex:
 
     entries: dict[str, list[IndexEntry]] = field(default_factory=dict)
     imports: dict[str, list[ImportInfo]] = field(default_factory=dict)
+    # Capture before parsing so a slow build cannot age out a racily-clean file.
+    started_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
 
     def lookup(self, name: str) -> list[IndexEntry]:
         """Return all definitions of ``name`` across the index."""
@@ -537,10 +541,10 @@ class SqliteIndexCache:
         conn.commit()
 
     def _saved_at(self) -> float | None:
-        """Epoch seconds of the last ``save()``, from ``last_updated`` metadata."""
+        """Epoch seconds when source reading began; legacy caches miss once."""
         conn = self._connect()
         row = conn.execute(
-            "SELECT value FROM metadata WHERE key = 'last_updated'"
+            "SELECT value FROM metadata WHERE key = 'index_started_at'"
         ).fetchone()
         if row is None:
             return None
@@ -687,6 +691,10 @@ class SqliteIndexCache:
                     (_db_text(fp_str), _file_mtime(fp), self._directory),
                 )
 
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("index_started_at", index.started_at),
+        )
         last_updated = datetime.now(timezone.utc).isoformat()
         conn.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
@@ -746,7 +754,13 @@ class SqliteIndexCache:
             )
             imports.setdefault(str(file), []).append(imp)
 
-        return SymbolIndex(entries=entries, imports=imports)
+        started_at = self._saved_at()
+        assert started_at is not None  # is_fresh() required valid metadata
+        return SymbolIndex(
+            entries=entries,
+            imports=imports,
+            started_at=datetime.fromtimestamp(started_at, timezone.utc).isoformat(),
+        )
 
     def close(self) -> None:
         """Close the SQLite connection."""

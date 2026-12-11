@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 7  # files.file_id records dev:ino so atomic rewrites are detected.
+INDEX_VERSION = 7  # Identity-bound fingerprints and files.file_id detect atomic rewrites.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -288,7 +288,7 @@ def open_reader(path: Path | None = None) -> sqlite3.Connection:
 
 
 def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]:
-    """``{source path: (size, mtime_ns)}`` of every source indexed without error.
+    """``{source path: (size, metadata_token)}`` for successfully indexed sources.
 
     Compare with :func:`source_fingerprint` to tell which sources the index
     snapshot covers, which changed since the last build, and which are missing.
@@ -353,7 +353,10 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
 
 
 def source_fingerprint(source: Path) -> tuple[int, int]:
-    """Return the live indexed fingerprint, including native log companions.
+    """Return ``(size, metadata_token)``, including native log companions.
+
+    The token includes timestamps and file identities; it is not an mtime.
+    Compare for equality only and retain the whole tuple as a read receipt.
 
     Call only after authorizing the source path; companion detection may inspect
     the source. Filesystem errors propagate to the caller.
@@ -362,25 +365,28 @@ def source_fingerprint(source: Path) -> tuple[int, int]:
 
 
 def _source_fingerprint(source: Path) -> tuple[int, int]:
-    """Size and mtime that change whenever the indexed content can change.
+    """Size and opaque metadata token, including atomic-replacement identity.
 
     A native agy log is read together with its full companion, so a rewrite of
     the companion alone must invalidate the indexed transcript.
     """
     st = source.stat()
-    size, mtime_ns = st.st_size, st.st_mtime_ns
+    size = st.st_size
+    stamp = f"{st.st_mtime_ns}:{_stat_id(st)}"
     companion = native_full_companion(source)
     if companion is not None:
         try:
             cst = companion.stat()
         except OSError:
-            return size, mtime_ns
-        size += cst.st_size
-        # Preserve both timestamps independently in the existing INTEGER slot.
-        # max() hides same-size changes to an older companion.
-        stamp = f"{mtime_ns}:{cst.st_mtime_ns}".encode()
-        mtime_ns = int.from_bytes(hashlib.blake2b(stamp, digest_size=8).digest(), "big") >> 1
-    return size, mtime_ns
+            pass
+        else:
+            size += cst.st_size
+            stamp += f":{cst.st_mtime_ns}:{_stat_id(cst)}"
+    # Keep the two-integer receipt shape, but bind it to file identity too.
+    # Otherwise an old receipt becomes valid again after an atomic rewrite and
+    # rebuild with the same size/mtime, silently changing citation coordinates.
+    token = int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
+    return size, token
 
 
 def _stat_id(st: os.stat_result) -> str:
@@ -394,7 +400,7 @@ def _source_identity(source: Path) -> str:
     rewrites conversation.jsonl on undo, edit and fork through a temp file and
     ``os.replace``, which installs a new inode. A same-size rewrite in the same
     timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
-    The public (size, mtime_ns) fingerprint is left unchanged.
+    Fingerprint receipts also include this identity in their metadata token.
     """
     ident = _stat_id(source.stat())
     companion = native_full_companion(source)
@@ -847,7 +853,7 @@ def search_index(
 
     Every term must occur in the same turn; when nothing does, falls back to
     any-term matching and says so through ``partial``. ``sources`` is an optional
-    canonical-path allowlist with expected (size, mtime_ns) fingerprints; only
+    canonical-path allowlist with expected (size, metadata_token) receipts; only
     unchanged indexed sources participate, before ranking/LIMIT. Scoped results
     always cite exact source paths and include their snapshot fingerprints.
     The caller owns root/harness authorization; metadata checks are best-effort

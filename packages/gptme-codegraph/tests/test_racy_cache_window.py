@@ -142,6 +142,25 @@ class TestSqliteIndexRacyWindow:
         loaded = cache.load()
         assert loaded is None or not loaded.lookup("old_name")
 
+    def test_slow_build_does_not_age_out_racy_sources(self, project, monkeypatch):
+        from datetime import datetime, timezone
+
+        src = project / "a.py"
+        timestamp = src.stat().st_mtime
+        index = core.build_index(project)
+        _edit_in_place_same_tick(src)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(timestamp + 2 * WINDOW_S, timezone.utc)
+
+        monkeypatch.setattr(core, "datetime", Later)
+        cache = core.SqliteIndexCache(str(project))
+        cache.save(index)
+        assert not cache.is_fresh()
+        assert cache.load() is None
+
     def test_append_in_same_tick_is_seen(self, project):
         cache = core.SqliteIndexCache(str(project))
         cache.save(core.build_index(project))
