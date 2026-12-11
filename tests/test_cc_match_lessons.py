@@ -2840,6 +2840,27 @@ def test_main_budget_per_event_and_per_session(hook, tmp_path, monkeypatch, caps
     assert receipts[-1]["budget_dropped"] == 3
 
 
+def test_claim_loser_does_not_spend_session_budget(hook, tmp_path, monkeypatch, capsys):
+    """#3064: a hook that loses the in-flight claim must refund its reservation."""
+    lessons = [_budget_lesson(0), _budget_lesson(1)]
+    _patch_main_for_budget(hook, tmp_path, monkeypatch, lessons)
+    size = hook._context_bytes([lessons[0]], "UserPromptSubmit")
+    monkeypatch.setenv(hook.SESSION_BYTE_BUDGET_ENV, str(2 * size + 100))
+    l0 = lessons[0]["path"]
+    hook.update_session_state(  # the winner reserved l0 and holds its claim
+        "s",
+        lambda st: st.update(
+            budget_bytes=size, inflight={l0: time.time()}, inflight_owners={l0: "w"}
+        ),
+    )
+    assert _run_prompt(hook, monkeypatch, capsys, "s", "k0") == ""
+    hook.update_session_state(
+        "s", lambda st: st.update(injected=[l0], inflight={}, inflight_owners={})
+    )
+    assert hook.load_session_state("s")["budget_bytes"] == size
+    assert "### l1\n" in _run_prompt(hook, monkeypatch, capsys, "s", "k1")
+
+
 def test_main_marks_only_kept_lessons_injected(hook, tmp_path, monkeypatch, capsys):
     lessons = [_budget_lesson(i) for i in range(5)]
     _patch_main_for_budget(hook, tmp_path, monkeypatch, lessons)

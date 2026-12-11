@@ -1931,6 +1931,27 @@ def reserve_lesson_budget(
     return kept, {"budget_dropped": len(dropped), "session_bytes": used}
 
 
+def refund_lesson_budget(session_id, reserved, kept, event_type) -> None:
+    """Return the bytes reserved for lessons this hook lost the claim on."""
+    refund = _context_bytes(reserved, event_type) - (
+        _context_bytes(kept, event_type) if kept else 0
+    )
+    if refund <= 0:
+        return
+
+    def _refund(state: dict) -> None:
+        try:
+            used = max(int(state.get("budget_bytes", 0)), 0)
+        except (TypeError, ValueError):
+            return
+        state["budget_bytes"] = max(used - refund, 0)
+
+    update_session_state(session_id, _refund)
+    _RECEIPT_FIELDS["session_bytes"] = max(
+        int(_RECEIPT_FIELDS["session_bytes"]) - refund, 0
+    )
+
+
 def claim_inflight_lessons(
     session_id, matches, event_type="", *, release=False, claimed=None, owner=""
 ):
@@ -2653,6 +2674,10 @@ def _match_and_emit(
         claim_inflight_lessons(
             session_id, candidates, event_type, claimed=matches, owner=owner
         )
+        if "session_bytes" in _RECEIPT_FIELDS and len(matches) < len(candidates):
+            # The budget was debited before the claim; lessons a parallel hook
+            # won are emitted there, not here, so refund them (#3064).
+            refund_lesson_budget(session_id, candidates, matches, event_type)
         # Phase 1a efficacy events.
         _log_lesson_events(session_id, event_type, matches, already_injected)
         context = format_lessons(matches, already_injected, event_type=event_type)
