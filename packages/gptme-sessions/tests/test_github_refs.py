@@ -1289,6 +1289,9 @@ def test_refs_push_repo_from_push_output_when_cwd_gone(
         ("git push origin feat/x", _PUSH_OUTPUT + "To github.com:o/other.git\n"),
         # No destination line at all.
         ("git push origin feat/x", "Everything up-to-date\n"),
+        # A hostname suffix or local directory is not GitHub.
+        ("git push origin feat/x", "To ssh://git@notgithub.com/o/r.git\n"),
+        ("git push origin feat/x", "To /tmp/github.com/o/r.git\n"),
     ],
 )
 def test_refs_push_repo_from_output_stays_null_without_provenance(

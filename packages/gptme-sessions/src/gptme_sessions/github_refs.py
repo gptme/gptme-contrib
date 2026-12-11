@@ -80,7 +80,8 @@ _LINKED_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _REMOTE_SLUG_RE = re.compile(
-    r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    r"^(?:(?:https?|ssh|git)://)?(?:[^/@:\s]+@)?github\.com[:/]"
+    r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )
 _CHECKOUT_BRANCH_RE = re.compile(r"Switched to (?:a new )?branch '([^']+)'")
