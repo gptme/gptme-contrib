@@ -80,7 +80,7 @@ _LINKED_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _REMOTE_SLUG_RE = re.compile(
-    r"^(?:(?:https?|ssh|git)://)?(?:[^/@:\s]+@)?github\.com[:/]"
+    r"^(?:(?:https?|ssh|git)://)?(?:[^/@\s]+@)?github\.com[:/]"
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )

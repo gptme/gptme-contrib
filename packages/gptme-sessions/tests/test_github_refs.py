@@ -1343,3 +1343,18 @@ def test_resolve_repo_uses_first_remote_url(tmp_path: Path, preferred_remote: st
         == "git@github.com:o/r.git"
     )
     assert resolve_repo_from_dir(str(repo), preferred_remote=preferred_remote) == "o/r"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://x-access-token:example@github.com/o/r.git",
+        "https://example@github.com/o/r.git",
+        "ssh://git@github.com/o/r.git",
+        "git@github.com:o/r.git",
+    ],
+)
+def test_resolve_repo_authenticated_remote(tmp_path: Path, url: str) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"origin": (url, None)})
+    assert resolve_repo_from_dir(str(repo)) == "o/r"
