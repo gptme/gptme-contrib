@@ -11,6 +11,18 @@ import pytest
 from gptme_codegraph.core import SqliteIndexCache, build_index
 
 
+def _rewrite(path: Path, text: str) -> None:
+    """Rewrite with a distinct mtime, even when writes share a filesystem tick.
+
+    The cache compares float mtimes, so use a full second rather than a
+    nanosecond increment that can disappear during conversion to float.
+    """
+    before = path.stat().st_mtime_ns
+    path.write_text(text)
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, before + 1_000_000_000))
+
+
 @pytest.fixture
 def sample_dir(tmp_path):
     """Create a minimal multi-file project."""
@@ -64,10 +76,13 @@ def test_sqlite_freshness_detects_mtime_change(sample_dir):
     assert cache.is_fresh()
 
     # Modify a file
-    (Path(sample_dir) / "utils.py").write_text("""\
+    _rewrite(
+        Path(sample_dir) / "utils.py",
+        """\
 def add(a, b):
     return a + b + 1  # modified
-""")
+""",
+    )
 
     assert not cache.is_fresh()
     cache.close()
@@ -133,10 +148,13 @@ def test_sqlite_autorebuild_on_stale(sample_dir):
     cache.save(index)
     assert cache.is_fresh()
 
-    (Path(sample_dir) / "utils.py").write_text("""\
+    _rewrite(
+        Path(sample_dir) / "utils.py",
+        """\
 def add(a, b):
     return a + b + 1
-""")
+""",
+    )
 
     loaded = cache.load()
     assert loaded is None
@@ -290,7 +308,7 @@ def test_sqlite_cache_roundtrips_non_utf8_directory(tmp_path, monkeypatch):
     loaded = reopened.load()
     assert loaded is not None
     assert loaded.lookup("example")[0].file == str(source)
-    source.write_text("def changed(): pass\n")
+    _rewrite(source, "def changed(): pass\n")
     assert not reopened.is_fresh()
     reopened.close()
 
