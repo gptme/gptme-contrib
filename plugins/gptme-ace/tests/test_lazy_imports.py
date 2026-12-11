@@ -130,14 +130,36 @@ assert abs(score - 1.0) < 1e-9
     assert result.returncode == 0, result.stderr
 
 
-def test_embedder_runs_as_script_by_path():
-    # embedder.py has a shebang and a __main__ block; a relative import would
-    # raise "attempted relative import with no known parent package" here.
-    env = {**os.environ, "PYTHONPATH": str(SRC)}
+def test_embedder_runs_as_script_by_path(tmp_path):
+    import click
+
+    # Skip site initialization so editable-install .pth files cannot make the
+    # package importable. Expose Click's dependencies, but not the ACE src root.
+    code = """
+import runpy
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import importlib.util
+assert importlib.util.find_spec('gptme_ace') is None
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
     result = subprocess.run(
-        [sys.executable, str(SRC / "gptme_ace" / "embedder.py"), "--help"],
-        env=env,
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            code,
+            str(Path(click.__file__).resolve().parent.parent),
+            str(SRC / "gptme_ace" / "embedder.py"),
+            "--help",
+        ],
+        cwd=tmp_path,
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
+    assert "Usage:" in result.stdout

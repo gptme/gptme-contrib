@@ -24,7 +24,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
 import click
 
-if TYPE_CHECKING:
+if TYPE_CHECKING or not __package__:
+    # Direct script execution has no package on sys.path. Keep its original
+    # NumPy import; only plugin/package loading needs to defer that cost.
     import numpy as np
 else:
     from gptme_ace._lazy_numpy import np  # numpy loads on first use (~40 ms)
