@@ -528,8 +528,8 @@ def evaluate_matcher(
             continue
 
         exp = set(q.expected)
-        hits = [p for p in preds if p in exp]
-        prec = len(hits) / len(preds) if preds else 0.0
+        hits = [p for p in dict.fromkeys(preds) if p in exp]
+        prec = len(hits) / k
         rec = len(hits) / len(exp) if exp else 0.0
         rr = 0.0
         for rank, p in enumerate(preds, 1):
@@ -595,13 +595,18 @@ def evaluate_matcher(
 
 
 def load_gptme_lessons(lessons_dir: Path) -> list[Any]:
+    if not lessons_dir.exists():
+        raise FileNotFoundError(f"Lessons directory does not exist: {lessons_dir}")
+    if not lessons_dir.is_dir():
+        raise NotADirectoryError(f"Lessons path is not a directory: {lessons_dir}")
+
+    paths = [p for p in sorted(lessons_dir.rglob("*.md")) if p.name != "README.md"]
+    if not paths:
+        raise ValueError(f"No lesson markdown files found in: {lessons_dir}")
+
     from gptme.lessons.parser import parse_lesson
 
-    return [
-        parse_lesson(p)
-        for p in sorted(lessons_dir.rglob("*.md"))
-        if p.name != "README.md"
-    ]
+    return [parse_lesson(p) for p in paths]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -625,10 +630,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.gptme_src is not None:
         sys.path.insert(0, str(args.gptme_src))
 
+    try:
+        lessons = load_gptme_lessons(args.lessons_dir)
+    except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
+        ap.error(str(exc))
+
     from gptme.lessons.hybrid_matcher import HybridConfig, HybridLessonMatcher
     from gptme.lessons.matcher import MatchContext
 
-    lessons = load_gptme_lessons(args.lessons_dir)
     matcher = HybridLessonMatcher(HybridConfig(enable_semantic=False))
     matcher.embedder = None  # force deterministic BM25+keyword path
 

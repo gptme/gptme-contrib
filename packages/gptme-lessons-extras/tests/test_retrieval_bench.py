@@ -9,6 +9,8 @@ from gptme_lessons_extras.retrieval_bench import (
     BENCHMARK_QUERIES,
     BenchQuery,
     evaluate_matcher,
+    load_gptme_lessons,
+    main,
 )
 
 
@@ -38,14 +40,35 @@ def test_evaluate_matcher_perfect_and_false_injection() -> None:
         BenchQuery("p1", "train", "semantic", "q1", ("a",)),
         BenchQuery("n1", "train", "negative", "q2", ()),
     )
-    m_perf, _ = evaluate_matcher(
+    # Standard P@k divides by k (not len(preds)): 1 hit with k=1 is 1.0, with k=3 is 1/3
+    m_perf_k1, _ = evaluate_matcher(
+        lambda p: ["a"] if p == "q1" else [], qs, split="train", k=1
+    )
+    assert m_perf_k1.precision_at_k == 1.0
+    assert m_perf_k1.recall_at_k == 1.0
+    assert m_perf_k1.mrr == 1.0
+    assert m_perf_k1.false_injection_rate == 0.0
+    assert m_perf_k1.composite == 1.0
+
+    m_single_k3, _ = evaluate_matcher(
         lambda p: ["a"] if p == "q1" else [], qs, split="train", k=3
     )
-    assert m_perf.precision_at_k == 1.0
-    assert m_perf.recall_at_k == 1.0
-    assert m_perf.mrr == 1.0
-    assert m_perf.false_injection_rate == 0.0
-    assert m_perf.composite == 1.0
+    assert m_single_k3.precision_at_k == pytest.approx(1 / 3, abs=1e-4)
+    assert m_single_k3.recall_at_k == 1.0
+    assert m_single_k3.f1_at_k == pytest.approx(0.5, abs=1e-4)
+    assert m_single_k3.mrr == 1.0
+    assert m_single_k3.false_injection_rate == 0.0
+
+    qs_three = (
+        BenchQuery("p1", "train", "semantic", "q1", ("a", "b", "c")),
+        BenchQuery("n1", "train", "negative", "q2", ()),
+    )
+    m_full_k3, _ = evaluate_matcher(
+        lambda p: ["a", "b", "c"] if p == "q1" else [], qs_three, split="train", k=3
+    )
+    assert m_full_k3.precision_at_k == 1.0
+    assert m_full_k3.recall_at_k == 1.0
+    assert m_full_k3.composite == 1.0
 
     m_fp, _ = evaluate_matcher(lambda _p: ["x"], qs, split="train", k=3)
     assert m_fp.precision_at_k == 0.0
@@ -66,5 +89,30 @@ def test_evaluate_matcher_validation_and_no_negatives() -> None:
     # Without negative queries, zero-match composite must be 0.0 (no free +0.30 from FIR=0)
     m_miss, _ = evaluate_matcher(lambda _p: [], pos_only, split="train", k=3)
     assert m_miss.composite == 0.0
-    m_hit, _ = evaluate_matcher(lambda _p: ["a"], pos_only, split="train", k=3)
+    m_hit, _ = evaluate_matcher(lambda _p: ["a"], pos_only, split="train", k=1)
     assert m_hit.composite == 1.0
+
+
+def test_load_gptme_lessons_and_cli_reject_invalid_lessons_dir(tmp_path: Path) -> None:
+    missing = tmp_path / "does-not-exist"
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        load_gptme_lessons(missing)
+
+    not_a_dir = tmp_path / "file.md"
+    not_a_dir.write_text("# not a dir\n", encoding="utf-8")
+    with pytest.raises(NotADirectoryError, match="not a directory"):
+        load_gptme_lessons(not_a_dir)
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    (empty_dir / "README.md").write_text("# readme only\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="No lesson markdown files found"):
+        load_gptme_lessons(empty_dir)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--lessons-dir", str(missing)])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_empty:
+        main(["--lessons-dir", str(empty_dir)])
+    assert exc_empty.value.code == 2
