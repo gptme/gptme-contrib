@@ -159,5 +159,41 @@ def test_long_parallel_result_does_not_hide_later_sibling(hook, tmp_path, remind
     expected = "x" * 800 + "\n" + conflict
     assert hook.extract_recent_transcript_text(path) == expected
     assert (
-        hook.extract_recent_transcript_text(path, max_total_chars=820) == expected[:820]
+        hook.extract_recent_transcript_text(path, max_total_chars=820)
+        == "x" * (820 - len(conflict) - 1) + "\n" + conflict
+    )
+
+
+@pytest.mark.parametrize("earlier_count", [2, 5])
+@pytest.mark.parametrize("max_total_chars", [30, 820, 1500])
+def test_total_cap_prioritizes_latest_parallel_result(
+    hook, tmp_path, earlier_count, max_total_chars
+):
+    conflict = "CONFLICT (content): merge conflict in app.py"
+    contents = ["a" * 3000] * earlier_count + [conflict]
+    rows = [
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "content": content} for content in contents
+                ],
+            },
+        }
+    ]
+    path = _write_rows(tmp_path / "t.jsonl", rows)
+    text = hook.extract_recent_transcript_text(path, max_total_chars=max_total_chars)
+    assert len(text) <= max_total_chars
+    assert text.endswith(conflict[:max_total_chars])
+    assert "stale" not in text
+
+
+def test_total_cap_prioritizes_latest_message_prefix(hook, tmp_path):
+    path = _write_rows(
+        tmp_path / "t.jsonl", _tool_result_rows("old " * 1000, "CONFLICT " + "x" * 3000)
+    )
+    assert (
+        hook.extract_recent_transcript_text(path, max_messages=2, max_total_chars=20)
+        == "CONFLICT " + "x" * 11
     )

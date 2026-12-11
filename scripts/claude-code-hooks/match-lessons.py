@@ -1724,7 +1724,8 @@ def extract_recent_transcript_text(
     Includes: tool_result content (string, or the text blocks of a list),
     most recent message only. Parallel results in one message share a window
     entry; an all-empty result message still replaces the window. Each sibling
-    gets its own character budget before the combined total cap is applied.
+    gets its own character budget. The total cap prioritizes newer results'
+    prefixes, then returns the retained text in transcript order.
     """
     if not transcript_path or max_messages <= 0:
         return ""
@@ -1764,17 +1765,26 @@ def extract_recent_transcript_text(
         # Strip complete reminders from each selected result before slicing:
         # otherwise the slice can remove the closing tag and leave injected
         # lesson text in the next match query (gptme-contrib#341, #2515).
-        # Limit siblings individually so a long first output cannot consume
-        # every later sibling's per-result budget.
+        # Allocate the total budget newest-first, including separators, so
+        # earlier long siblings cannot hide the latest output. Keep prefixes
+        # (not a tail slice, which would drop error headers), and restore order.
         cleaned = (
             re.sub(
                 r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL
             )[:max_chars_per_message]
-            for results in recent
-            for text in results
+            for results in reversed(recent)
+            for text in reversed(results)
         )
-        combined = "\n".join(text for text in cleaned if text.strip())
-        return combined[:max_total_chars]
+        selected: list[str] = []
+        remaining = max_total_chars
+        for text in cleaned:
+            available = remaining - bool(selected)
+            if available <= 0:
+                break
+            if text.strip():
+                selected.append(text[:available])
+                remaining = available - len(selected[-1])
+        return "\n".join(reversed(selected))
     except TimeoutError:
         raise  # hook budget alarm: must reach the top-level handler
     except Exception:
