@@ -297,6 +297,11 @@ def test_execute_gptme_preserves_child_exit_status_through_tee(
     assert f"Exit code: {child_exit}" in log_text
     # Streaming is preserved: tee still writes the child's stdout to the log.
     assert "child ran" in log_text
+    # The run header survives tee (gptme/gptme-contrib#3060): tee must append,
+    # not truncate, and the header stays ahead of the child's output.
+    assert "Command:" in log_text
+    assert "Shell timeout:" in log_text
+    assert log_text.index("=== Output ===") < log_text.index("child ran")
 
 
 def test_gptme_executor_is_available():
