@@ -2281,6 +2281,7 @@ class AgentEmail:
                     "body_snippet": body_snippet,
                     "body_snippet_raw": body_snippet_raw,
                     "mime_digest": headers.get("X-Gptmail-Mime-Digest", ""),
+                    "local_sent": is_recorded_local_send,
                     "file": existing_file,
                 }
                 index.setdefault(key, []).append(entry)
@@ -2437,6 +2438,18 @@ class AgentEmail:
             #                  (body may differ due to Gmail processing)
             # For inbox emails: need stricter matching including body
             if folder == "sent":
+                # The metadata-only rules exist for Gmail's Sent copy of a
+                # message we sent locally, whose body may be re-rendered. A
+                # stored copy that is not a recorded local send came from the
+                # maildir itself, so a different body there is a different
+                # message ("CORRECTION: ..." a minute later), not a copy
+                # (gptme/gptme-contrib#3092).
+                same_body = body_snippet in (
+                    existing["body_snippet"],
+                    existing["body_snippet_raw"],
+                )
+                if not same_body and not existing.get("local_sent"):
+                    continue
                 # Strong match: In-Reply-To + Date + (Subject or Body)
                 if (
                     "in_reply_to" in matches
