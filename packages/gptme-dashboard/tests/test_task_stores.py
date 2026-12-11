@@ -257,9 +257,12 @@ def test_cli_casefold_store_collision_is_usage_error(tmp_path, monkeypatch, html
         "CON",
         "nul",
         "aux",
+        "COM0",
         "COM1",
+        "lpt0",
         "lpt9",
         "nul.x",
+        "lpt0.x",
     ],
 )
 def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fallback, name):

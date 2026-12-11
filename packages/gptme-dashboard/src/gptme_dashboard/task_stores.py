@@ -13,10 +13,12 @@ class TaskStoreConfigError(ValueError):
 
 # Win32 device names, matched against the stem before the first '.' so
 # `NUL`, `con`, and `nul.x` are all rejected. `console` and `COM10` stay valid.
+# COM0/LPT0 are reserved alongside COM1-9/LPT1-9 (MSDN: Naming Files, Paths,
+# and Namespaces).
 _WIN32_DEVICE_STEMS = frozenset(
     {"con", "prn", "aux", "nul"}
-    | {f"com{i}" for i in range(1, 10)}
-    | {f"lpt{i}" for i in range(1, 10)}
+    | {f"com{i}" for i in range(0, 10)}
+    | {f"lpt{i}" for i in range(0, 10)}
 )
 
 
@@ -24,8 +26,8 @@ def validate_store_name(name: str) -> None:
     """Require a safe, non-reserved dashboard URL component."""
     # Win32 strips trailing dots from path components, so `work.` and `work`
     # are the same directory on NTFS even though casefold() treats them as distinct.
-    # Device names (`CON`, `NUL`, `COM1`, …) cannot be created as normal
-    # directories, in any case and with or without an extension.
+    # Device names (`CON`, `NUL`, `COM0`, `LPT0`, …) cannot be created as
+    # normal directories, in any case and with or without an extension.
     stem = name.split(".", 1)[0].casefold()
     if (
         not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
