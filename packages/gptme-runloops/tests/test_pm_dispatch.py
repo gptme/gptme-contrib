@@ -3114,3 +3114,30 @@ class TestIsErikAgentMessage:
         assert is_principal_sender(" Erbot ") is True
         assert is_principal_sender("alice") is False
         assert is_principal_sender("") is False
+
+
+@pytest.mark.parametrize(
+    ("running_unit", "types"),
+    [
+        ("bob-pm-fast-slot-o-r-5", ["ci_failure", "mention"]),  # fast -> slow
+        ("bob-pm-slow-slot-o-r-5", ["mention"]),  # slow -> fast
+    ],
+)
+def test_item_changing_lane_is_not_double_dispatched(running_unit, types):
+    """gptme-contrib#3056: dedupe must see the item's worker in the other lane."""
+    running = {running_unit}
+    mgr = SlotManager(
+        slot_cap=3,
+        fast_burst_allowance=1,
+        count_running=lambda: len(running),
+        count_running_lane=lambda lane: sum(1 for u in running if f"-{lane}-" in u),
+        is_busy=lambda unit: unit in running,
+        unit_prefix="bob-pm",
+    )
+    launched: list[str] = []
+    ld = LaneDispatcher(
+        slot_manager=mgr,
+        dispatch_callback=lambda **kw: launched.append(kw["slot_unit"]) or True,
+    )
+    n, deferred, _ = ld.dispatch([SlotItem(repo="o/r", number=5, types=types)])
+    assert (launched, n, deferred) == ([], 0, 1)
