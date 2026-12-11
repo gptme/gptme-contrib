@@ -9,6 +9,7 @@
 """CLI interface for the email system."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,16 @@ import click
 
 from gptmail.communication_utils.state.tracking import MessageState
 from gptmail.lib import AgentEmail
+
+
+
+_REPLY_PREFIX = re.compile(r"re:\s*", re.IGNORECASE)
+
+
+def reply_subject(subject: str) -> str:
+    """A reply's subject: exactly one Re: at the front, whatever its case (#3095)."""
+    subject = subject.strip()
+    return subject if _REPLY_PREFIX.match(subject) else f"Re: {subject}".rstrip()
 
 
 def _version_string() -> str:
@@ -415,10 +426,8 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
                 err=True,
             )
 
-    # Keep original subject, add Re: if needed
-    subject = headers.get("Subject", "").strip()
-    if not subject.startswith("Re: "):
-        subject = f"Re: {subject}".rstrip()
+    # Keep original subject, add Re: unless one is already there in any case (#3095)
+    subject = reply_subject(headers.get("Subject", ""))
 
     # Get content from editor if not provided
     if content is None:
