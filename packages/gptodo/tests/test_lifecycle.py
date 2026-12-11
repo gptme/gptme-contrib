@@ -856,3 +856,22 @@ def test_edit_live_task_by_filename_or_path(tmp_path, monkeypatch, ref):
 
     assert result.exit_code == 0, result.output
     assert frontmatter.load(live).metadata["priority"] == "high"
+
+
+def test_mutate_bom_task_edits_metadata_in_place(tmp_path):
+    """Editing a BOM task keeps its metadata, not a second frontmatter (#3073)."""
+    path = tmp_path / "b.md"
+    path.write_text(
+        "﻿---\nstate: active\ncreated: 2026-12-01\npriority: low\ndepends:\n- a\n---\n# B\n",
+        encoding="utf-8",
+    )
+
+    mutate_task(path, patch={"priority": "high"})
+
+    text = path.read_text(encoding="utf-8")
+    assert text.count("---\n") == 2
+    meta = frontmatter.load(path).metadata
+    assert meta["state"] == "active"
+    assert meta["priority"] == "high"
+    assert meta["depends"] == ["a"]
+    assert str(meta["created"]) == "2026-12-01"
