@@ -650,3 +650,24 @@ def test_cli_no_fresh_rerun_after_codex_turn_ran_then_failed():
     out = json.loads(res.output)
     assert out["is_error"] and out["agent_output"]
     assert run.call_count == 1
+
+
+def test_cli_no_fresh_rerun_after_gptme_tool_call_then_error(tmp_path, monkeypatch):
+    # Same bug class as gptme/gptme-contrib#3059: the resumed gptme session
+    # emitted only a tool call (no prose) and then crashed. JSON mode does not
+    # replay history, so any assistant row means this run acted.
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path))
+    proc = _proc(_gptme_stdout("```shell\ngit push\n```"), returncode=1)
+    res, run = _invoke_resume_fresh("gptme", "/usr/bin/gptme", proc)
+    assert res.exit_code == 1, res.output
+    out = json.loads(res.output)
+    assert out["is_error"] and out["agent_output"]
+    assert run.call_count == 1
+
+
+def test_gptme_error_without_assistant_rows_has_no_agent_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPTME_LOGS_HOME", str(tmp_path))
+    proc = _proc(_gptme_stdout(), returncode=1)
+    with patch.object(ro.subprocess, "run", return_value=proc):
+        r = GptmeExecutor().run_once("more", WS, 60, resume=SID)
+    assert r.is_error and not r.agent_output

@@ -381,7 +381,7 @@ def gptme_run_once(
     r = _run(cmd, workspace, timeout, env)
     if r is None:
         return _timeout_result("gptme", model, name, resume, timeout)
-    text, cost, used_model = "", 0.0, model
+    text, cost, used_model, ran = "", 0.0, model, False
     for line in r.stdout.splitlines():
         try:
             msg = json.loads(line)
@@ -389,6 +389,9 @@ def gptme_run_once(
             continue
         if msg.get("type") != "message" or msg.get("role") != "assistant":
             continue
+        # JSON mode does not replay history, so any assistant row (even a
+        # tool-call-only one) means this run acted.
+        ran = True
         meta = msg.get("metadata") or {}
         cost += meta.get("cost") or 0.0
         used_model = meta.get("model") or used_model
@@ -406,7 +409,7 @@ def gptme_run_once(
         exit_code=(r.returncode or 1) if failed else 0,
         resumed=bool(resume),
         cost_usd=cost or None,
-        agent_output=bool(text),
+        agent_output=bool(text) or ran,
     )
 
 
