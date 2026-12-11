@@ -5891,8 +5891,9 @@ def import_issues(
     # Ensure tasks directory exists
     tasks_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load existing tasks to check for duplicates
-    existing_tasks = load_tasks(tasks_dir)
+    # Check every configured store for duplicates, matching status --github.
+    stores = get_task_stores()
+    existing_tasks = load_store_tasks(stores) if stores is not None else load_tasks(tasks_dir)
     existing_tracking: Set[str] = set()
     for task in existing_tasks:
         tracking = task.metadata.get("tracking")

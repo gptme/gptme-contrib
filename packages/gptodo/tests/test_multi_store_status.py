@@ -98,3 +98,49 @@ def test_status_github_counts_issues_tracked_in_any_store(stores, tmp_path, monk
     )
     assert result.exit_code == 0, result.output
     assert "all 1 open issues tracked" in result.output
+
+
+@pytest.mark.parametrize("tracking_list", [False, True])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_import_github_skips_issues_tracked_in_any_store(
+    stores, tmp_path, monkeypatch, tracking_list, dry_run
+):
+    """The import suggested by status must not duplicate another store's issue."""
+    import gptodo.cli as gcli
+
+    tracked_url = "https://github.com/o/r/issues/7"
+    new_url = "https://github.com/o/r/issues/8"
+    tracking = f"['{tracked_url}']" if tracking_list else tracked_url
+    tracked_path = tmp_path / "team-inbox" / "fix-login.md"
+    content = (
+        "---\nstate: todo\ncreated: 2026-12-01T10:00:00+00:00\n"
+        f"tracking: {tracking}\n---\n\n# fix-login\n"
+    )
+    tracked_path.write_text(content)
+    monkeypatch.setattr(
+        gcli,
+        "fetch_github_issues",
+        lambda *args, **kw: [
+            {"number": 7, "title": "Login broken", "tracking_ref": tracked_url, "url": tracked_url},
+            {"number": 8, "title": "New issue", "tracking_ref": new_url, "url": new_url},
+        ],
+    )
+    runner = CliRunner()
+    status = runner.invoke(cli, ["status", "--github", "--repo", "o/r"], catch_exceptions=False)
+    assert status.exit_code == 0, status.output
+    assert "1 untracked, 1 already in tasks" in status.output
+    assert "Import with: gptodo import --source github --repo o/r" in status.output
+
+    args = ["import", "--source", "github", "--repo", "o/r", "--json"]
+    if dry_run:
+        args.append("--dry-run")
+    result = runner.invoke(cli, args, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert [issue["tracking_ref"] for issue in data["imported"]] == [new_url]
+    assert [issue["tracking_ref"] for issue in data["skipped"]] == [tracked_url]
+    assert tracked_path.read_text() == content
+    created = list((tmp_path / "tasks").glob("*.md"))
+    assert len(created) == (0 if dry_run else 1)
+    if created:
+        assert new_url in created[0].read_text()
