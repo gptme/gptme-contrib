@@ -4,6 +4,11 @@ import sqlite3
 from datetime import datetime, timezone
 
 
+def generation_time() -> str:
+    """Capture before parsing so a slow build cannot age out a racily-clean file."""
+    return datetime.now(timezone.utc).isoformat()
+
+
 def index_started_at(conn: sqlite3.Connection) -> float | None:
     """Epoch seconds when source reading began; legacy caches miss once."""
     row = conn.execute(

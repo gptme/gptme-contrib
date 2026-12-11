@@ -36,7 +36,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar, cast
 
-from .cache_metadata import index_started_at, require_started_at
+if __package__:
+    from . import cache_metadata
+else:
+    import cache_metadata  # type: ignore[no-redef,import-not-found]
 
 # ---------------------------------------------------------------------------
 # Language mapping
@@ -308,10 +311,7 @@ class SymbolIndex:
 
     entries: dict[str, list[IndexEntry]] = field(default_factory=dict)
     imports: dict[str, list[ImportInfo]] = field(default_factory=dict)
-    # Capture before parsing so a slow build cannot age out a racily-clean file.
-    started_at: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
-    )
+    started_at: str = field(default_factory=cache_metadata.generation_time)
 
     def lookup(self, name: str) -> list[IndexEntry]:
         """Return all definitions of ``name`` across the index."""
@@ -574,7 +574,7 @@ class SqliteIndexCache:
         ).fetchall()
         tracked = {_from_db_text(row[0]): row[1] for row in rows}
 
-        saved_at = index_started_at(conn)
+        saved_at = cache_metadata.index_started_at(conn)
         if saved_at is None:
             return False
         racy_threshold = saved_at - _RACY_WINDOW_S
@@ -744,7 +744,9 @@ class SqliteIndexCache:
             imports.setdefault(str(file), []).append(imp)
 
         return SymbolIndex(
-            entries=entries, imports=imports, started_at=require_started_at(conn)
+            entries=entries,
+            imports=imports,
+            started_at=cache_metadata.require_started_at(conn),
         )
 
     def close(self) -> None:
