@@ -50,6 +50,12 @@ def test_no_selector_key_skips_gptme_config_import(tmp_path):
     assert out["settings"] == {}
 
 
+def test_guards_only_config_still_loads_settings(tmp_path):
+    # Measurement-only setup: the precision path reads GUARDS without a COMMAND.
+    out = _run(tmp_path, {"config.toml": "[env]\nLESSONS_SELECTOR_GUARDS = 'a,b'\n"})
+    assert out["settings"].get("LESSONS_SELECTOR_GUARDS") == "a,b"
+
+
 @pytest.mark.parametrize(
     "layer", ["config.toml", "config.local.toml", "config.runtime.toml"]
 )

@@ -2172,12 +2172,13 @@ def _disarm_hook_budget() -> None:
         signal.setitimer(signal.ITIMER_REAL, 0.0)
 
 
-_SELECTOR_KEY = b"LESSONS_SELECTOR_COMMAND"
+# Prefix, not COMMAND: the precision path reads LESSONS_SELECTOR_GUARDS on its own.
+_SELECTOR_KEY = b"LESSONS_SELECTOR_"
 
 
 def _selector_possibly_configured() -> bool:
-    """Byte-scan the user config layers so an absent opt-in selector skips the
-    ~90 ms ``gptme.config`` import. Anything unusual answers True (real loader)."""
+    """Byte-scan the user config layers so absent ``LESSONS_SELECTOR_*`` keys skip
+    the ~90 ms ``gptme.config`` import. Anything unusual answers True (real loader)."""
     try:
         # gptme's loader hardcodes ~/.config (ignores XDG_CONFIG_HOME); match it.
         cfg_dir = os.path.expanduser("~/.config/gptme")
