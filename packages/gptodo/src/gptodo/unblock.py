@@ -3,7 +3,8 @@
 When a task is marked as done, automatically update dependent tasks:
 1. Find all tasks with `requires: [<task_id>]` or `waiting_for: <task>`
 2. Check if all dependencies are now satisfied
-3. Clear `waiting_for` if it was pointing to the completed task
+3. Clear `waiting_for` if it was pointing to the completed task, and release
+   a waiting task with no remaining gate to todo
 4. Report which tasks were unblocked
 """
 
@@ -172,15 +173,20 @@ def auto_unblock_tasks(
 
                 # Check if task is now fully unblocked using the existing task object
                 # Update requires from the modified metadata
-                task_requires = post.metadata.get("requires", []) or post.metadata.get(
-                    "depends", []
+                task_requires = list(post.metadata.get("requires") or []) + list(
+                    post.metadata.get("depends") or []
                 )
 
                 # Check if all dependencies are satisfied
                 all_deps_done = True
                 for dep_name in task_requires:
-                    # Skip URL-based dependencies
+                    # A URL gate must be known closed before a state transition;
+                    # absent or unknown cache entries cannot prove it resolved.
                     if isinstance(dep_name, str) and dep_name.startswith(("http://", "https://")):
+                        cached = (issue_cache or {}).get(dep_name)
+                        if not cached or cached.get("state") != "CLOSED":
+                            all_deps_done = False
+                            break
                         continue
                     dep_task = all_tasks_dict.get(dep_name)
                     if dep_task and _fresh_state(dep_task) not in ["done", "cancelled"]:
@@ -197,6 +203,21 @@ def auto_unblock_tasks(
                     and "cleared waiting_for" not in changes_made
                 ):
                     changes_made.append("now ready")
+
+                # Resolving the last blocker releases a waiting task to todo,
+                # even if waiting_for cleared on an earlier completion. A wait:
+                # date or probe: has its own release path.
+                if (
+                    not post.metadata.get("waiting_for")
+                    and post.metadata.get("state") == "waiting"
+                    and all_deps_done
+                    and not post.metadata.get("wait")
+                    and not post.metadata.get("probe")
+                ):
+                    post.metadata["state"] = "todo"
+                    for field in ("wait_kind", "recheck_after"):
+                        post.metadata.pop(field, None)
+                    changes_made.append("moved to todo")
 
                 return [
                     ("set", key, post.metadata.get(key))

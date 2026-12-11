@@ -4,6 +4,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+import pytest
+
 from gptodo.frontmatter_compat import frontmatter
 
 from gptodo.unblock import auto_unblock_tasks, find_dependent_tasks
@@ -132,6 +134,138 @@ class TestAutoUnblockTasks:
         post = frontmatter.load(task_b_path)
         assert "waiting_for" not in post.metadata
         assert "waiting_since" not in post.metadata
+
+    def test_waiting_dependent_released_to_todo(self, tmp_path):
+        """A waiting task whose only blocker cleared moves to todo (#3085)."""
+        create_task_file(tmp_path, "dep-a", {"state": "done"})
+        meta = {
+            "state": "waiting",
+            "waiting_for": "dep-a",
+            "waiting_since": "2025-01-01",
+            "wait_kind": "human",
+        }
+        path = create_task_file(tmp_path, "blocked-b", meta)
+        tasks = [
+            create_task_info("dep-a", tmp_path / "dep-a.md", state="done"),
+            create_task_info("blocked-b", path, state="waiting", metadata=meta),
+        ]
+
+        unblocked = auto_unblock_tasks(["dep-a"], tasks, tmp_path)
+
+        assert unblocked == [("blocked-b", "cleared waiting_for, moved to todo")]
+        post = frontmatter.load(path)
+        assert post.metadata["state"] == "todo"
+        for field in ("waiting_for", "waiting_since", "wait_kind"):
+            assert field not in post.metadata
+
+    def test_structured_waiting_for_released_to_todo(self, tmp_path):
+        """The structured-condition path releases the task too."""
+        create_task_file(tmp_path, "dep-a", {"state": "done"})
+        meta = {"state": "waiting", "waiting_for": {"type": "task", "ref": "dep-a"}}
+        path = create_task_file(tmp_path, "blocked-b", meta)
+        tasks = [
+            create_task_info("dep-a", tmp_path / "dep-a.md", state="done"),
+            create_task_info("blocked-b", path, state="waiting", metadata=meta),
+        ]
+
+        auto_unblock_tasks(["dep-a"], tasks, tmp_path)
+
+        assert frontmatter.load(path).metadata["state"] == "todo"
+
+    def test_waiting_dependent_with_other_gate_stays_waiting(self, tmp_path):
+        """A remaining probe, wait date or open dependency keeps the task waiting."""
+        create_task_file(tmp_path, "dep-a", {"state": "done"})
+        create_task_file(tmp_path, "dep-c", {"state": "active"})
+        cases = {
+            "with-probe": {"probe": "true"},
+            "with-wait": {"wait": "2099-01-01T00:00:00+00:00"},
+            "with-open-dep": {"depends": ["dep-c"]},
+        }
+        tasks = [
+            create_task_info("dep-a", tmp_path / "dep-a.md", state="done"),
+            create_task_info("dep-c", tmp_path / "dep-c.md", state="active"),
+        ]
+        paths = {}
+        for name, extra in cases.items():
+            meta = {"state": "waiting", "waiting_for": "dep-a", **extra}
+            paths[name] = create_task_file(tmp_path, name, meta)
+            tasks.append(
+                create_task_info(
+                    name,
+                    paths[name],
+                    state="waiting",
+                    depends=extra.get("depends"),
+                    metadata=meta,
+                )
+            )
+
+        auto_unblock_tasks(["dep-a"], tasks, tmp_path)
+
+        for name, path in paths.items():
+            post = frontmatter.load(path)
+            assert post.metadata["state"] == "waiting", name
+            assert "waiting_for" not in post.metadata, name
+
+    @pytest.mark.parametrize("field", ["requires", "depends"])
+    @pytest.mark.parametrize("url_state", ["OPEN", "CLOSED", "UNKNOWN", None])
+    def test_waiting_dependent_url_gate(self, tmp_path, field, url_state):
+        """Only a known closed URL dependency permits an automatic release."""
+        url = "https://github.com/org/repo/issues/42"
+        create_task_file(tmp_path, "dep-a", {"state": "done"})
+        meta = {"state": "waiting", "waiting_for": "dep-a", field: [url]}
+        path = create_task_file(tmp_path, "blocked-b", meta)
+        tasks = [
+            create_task_info("dep-a", tmp_path / "dep-a.md", state="done"),
+            create_task_info("blocked-b", path, state="waiting", metadata=meta),
+        ]
+        cache = {url: {"state": url_state}} if url_state else None
+
+        unblocked = auto_unblock_tasks(["dep-a"], tasks, tmp_path, cache)
+
+        post = frontmatter.load(path)
+        assert "waiting_for" not in post.metadata
+        assert post.metadata["state"] == ("todo" if url_state == "CLOSED" else "waiting")
+        assert ("moved to todo" in unblocked[0][1]) == (url_state == "CLOSED")
+
+    def test_waiting_dependent_checks_both_dependency_fields(self, tmp_path):
+        """A satisfied requires list must not hide an open depends gate."""
+        create_task_file(tmp_path, "dep-a", {"state": "done"})
+        create_task_file(tmp_path, "dep-c", {"state": "active"})
+        meta = {
+            "state": "waiting",
+            "waiting_for": "dep-a",
+            "requires": ["dep-a"],
+            "depends": ["dep-c"],
+        }
+        path = create_task_file(tmp_path, "blocked-b", meta)
+        tasks = [
+            create_task_info("dep-a", tmp_path / "dep-a.md", state="done"),
+            create_task_info("dep-c", tmp_path / "dep-c.md", state="active"),
+            create_task_info("blocked-b", path, state="waiting", metadata=meta),
+        ]
+
+        auto_unblock_tasks(["dep-a"], tasks, tmp_path)
+
+        assert frontmatter.load(path).metadata["state"] == "waiting"
+
+    @pytest.mark.parametrize("completion_order", [("dep-a", "dep-c"), ("dep-c", "dep-a")])
+    def test_waiting_dependent_released_regardless_of_completion_order(
+        self, tmp_path, completion_order
+    ):
+        """The last dependency releases the task even if waiting_for cleared earlier."""
+        for name in ("dep-a", "dep-c"):
+            create_task_file(tmp_path, name, {"state": "active"})
+        path = create_task_file(
+            tmp_path,
+            "blocked-b",
+            {"state": "waiting", "waiting_for": "dep-a", "depends": ["dep-c"]},
+        )
+        from gptodo.utils import load_tasks
+
+        for index, name in enumerate(completion_order):
+            create_task_file(tmp_path, name, {"state": "done"})
+            auto_unblock_tasks([name], load_tasks(tmp_path), tmp_path)
+            assert frontmatter.load(path).metadata["state"] == ("waiting" if index == 0 else "todo")
 
     def test_multiple_completed_tasks(self, tmp_path):
         """Multiple completed tasks unblock their dependents."""
