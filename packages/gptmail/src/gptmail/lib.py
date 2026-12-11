@@ -33,6 +33,7 @@ Example:
 """
 
 import email.charset
+import errno
 import hashlib
 import html
 import inspect
@@ -2696,6 +2697,15 @@ class AgentEmail:
                             self._mark_replied(in_reply_to, message_id)
                             print(f"Marked {in_reply_to} as replied by {message_id}")
 
+                except OSError as e:
+                    print(f"Error processing {msg_path}: {e}")
+                    failed += 1
+                    # An overlong Message-ID cannot become a valid filename on
+                    # retry. Other I/O failures (including permissions) may be
+                    # repaired without changing the message.
+                    if e.errno == errno.ENAMETOOLONG:
+                        processed_files.add(maildir_filename)
+                    continue
                 except Exception as e:
                     print(f"Error processing {msg_path}: {e}")
                     failed += 1
