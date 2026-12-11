@@ -240,6 +240,15 @@ def listed_dirs(f: Follower) -> set[Path]:
     return {directory for directory, _ in f._listed_mtime}
 
 
+def child_dirs(f: Follower) -> set[Path]:
+    return {directory for directory, _ in f._children}
+
+
+def children(f: Follower, directory: Path) -> set[str]:
+    """Union of matching subdirectory names over every trie node that listed it."""
+    return set().union(*(names for (d, _), names in f._children.items() if d == directory))
+
+
 def test_quick_scan_finds_new_session_subagent(tmp_path):
     """#2847: the project dir is listed as a leaf for transcripts and as a
     parent for session dirs; the leaf listing must not hide a new session dir
@@ -312,15 +321,15 @@ def test_directory_state_is_bounded(tmp_path):
     f = make(tmp_path, clock)
     f.poll()
     # filenames in a leaf listing are never compared against, so aren't stored
-    assert f._children[root] == {"proj", "gone"}
-    assert f._children[proj] == {"sess"}
+    assert children(f, root) == {"proj", "gone"}
+    assert children(f, proj) == {"sess"}
     assert all(len(names) <= 2 for names in f._children.values())
     assert gone in listed_dirs(f)
     shutil.rmtree(gone)
     clock.t += 61  # next poll runs a full scan
     f.poll()
-    assert f._children[root] == {"proj"}
-    assert gone not in listed_dirs(f) and gone not in f._children and gone not in f._warm
+    assert children(f, root) == {"proj"}
+    assert gone not in listed_dirs(f) and gone not in child_dirs(f) and gone not in f._warm
     assert proj in listed_dirs(f)
 
 
@@ -571,7 +580,7 @@ def test_warm_by_parent_index_stays_in_sync_and_cold_dirs_pruned_from_caches(tmp
     assert warm_dir in f._warm and cold_dir not in f._warm
     assert f._warm_by_parent[os.fspath(root)] == {os.fspath(warm_dir)}
     assert cold_dir not in listed_dirs(f)
-    assert cold_dir not in f._children
+    assert cold_dir not in child_dirs(f)
     assert (cold_dir / "c.jsonl") in f._cold
 
     shutil.rmtree(warm_dir)
@@ -639,3 +648,41 @@ def test_relative_root_retire_and_resume(tmp_path, monkeypatch):
         fh.write(json.dumps(msg) + "\n")
     touch(log, clock)
     assert [e.kind for e in f.poll()] == ["turn_end"]
+
+
+def test_two_patterns_reaching_one_dir_do_not_rewarm_unchanged_subdirs(tmp_path):
+    """gptme/gptme-contrib#2972 (#2842): a literal and a wildcard pattern both
+    reach ``proj``, and each filters its listing to different subdirectories.
+    The cached child names must be kept per pattern, or the second listing
+    overwrites the first and a later quick re-list of ``proj`` re-warms a cold
+    subdirectory that never changed."""
+    from gptme_agent_events.follow import Source
+
+    clock = Clock()
+    clock.t = NOW
+    root = tmp_path / "root"
+    proj = root / "proj"
+    old = NOW - 3 * 86400
+    for sub in ("a", "b"):
+        (proj / sub).mkdir(parents=True)
+        (proj / sub / "x.jsonl").write_text("")
+        os.utime(proj / sub / "x.jsonl", (old, old))
+        os.utime(proj / sub, (old, old))
+    touch(proj, clock)
+    f = Follower(
+        [Source("gptme", root, ("proj/a/*.jsonl", "*/b/*.jsonl"))],
+        rescan_interval=0,
+        full_scan_interval=60,
+        clock=clock,
+    )
+    f.poll()
+    assert proj in f._warm
+    assert proj / "a" not in f._warm and proj / "b" not in f._warm
+
+    # proj changes for an unrelated reason; the quick scan re-lists it under
+    # both patterns, but neither cold subdirectory appeared or changed.
+    (proj / "unrelated.txt").write_text("")
+    clock.t += 10
+    touch(proj, clock)
+    f.poll()
+    assert proj / "a" not in f._warm and proj / "b" not in f._warm

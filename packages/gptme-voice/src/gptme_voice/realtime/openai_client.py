@@ -501,7 +501,14 @@ class OpenAIRealtimeClient:
         self._ws: websockets.ClientConnection | None = None
         self._receive_task: asyncio.Task | None = None
         self._tool_tasks: set[asyncio.Task] = set()
+        # In-flight ``subagent`` dispatches. A ``subagent_cancel`` from the same
+        # response waits for them, or it could run before the subagent it is
+        # meant to stop has registered and find nothing to cancel.
+        self._subagent_dispatch_tasks: set[asyncio.Task] = set()
         self._tool_response_lock = asyncio.Lock()
+        # Set once disconnect() starts: nobody hears a reply after that, so a
+        # tool finishing during the teardown drain must not request one.
+        self._closing = False
         self._responding = False  # True while AI is generating a response
         # Set between response.done and the next response.created.
         self._response_idle = asyncio.Event()
@@ -819,6 +826,7 @@ class OpenAIRealtimeClient:
         # Its reply state must not keep the new session busy or extend its drain.
         self._responding = False
         self._response_requested = False
+        self._closing = False
         self._tool_response_lock = asyncio.Lock()
         self._response_idle = asyncio.Event()
         self._response_idle.set()
@@ -1079,6 +1087,10 @@ class OpenAIRealtimeClient:
         stop_audio_output: bool = False,
     ) -> None:
         """Disconnect from OpenAI Realtime API."""
+        # Tools still running may finish during the drain below. Their output is
+        # recorded, but a reply requested now would be generated (and billed)
+        # with nobody left to hear it.
+        self._closing = True
         if stop_audio_output:
             # Once the call-side websocket is closing, late provider audio is
             # more trouble than it's worth. Keep transcript callbacks alive so
@@ -1426,9 +1438,18 @@ class OpenAIRealtimeClient:
                     # Run the tool off the receive loop: awaiting it inline
                     # would leave later provider events unread while it runs,
                     # including the response.done carrying billable usage.
-                    task = asyncio.create_task(self._handle_tool_event(event, self._ws))
+                    name = event.get("name", "")
+                    wait_for: set[asyncio.Task] = set()
+                    if name == "subagent_cancel":
+                        wait_for = set(self._subagent_dispatch_tasks)
+                    task = asyncio.create_task(
+                        self._handle_tool_event(event, self._ws, wait_for=wait_for)
+                    )
                     self._tool_tasks.add(task)
                     task.add_done_callback(self._tool_tasks.discard)
+                    if name == "subagent":
+                        self._subagent_dispatch_tasks.add(task)
+                        task.add_done_callback(self._subagent_dispatch_tasks.discard)
                     continue
                 await self._handle_event(event)
         except websockets.ConnectionClosed:
@@ -1436,11 +1457,20 @@ class OpenAIRealtimeClient:
         except asyncio.CancelledError:
             raise
 
-    async def _handle_tool_event(self, event: dict, ws: Any) -> None:
-        """Handle a function-call event in its own task; a failing tool is logged."""
+    async def _handle_tool_event(
+        self, event: dict, ws: Any, *, wait_for: set[asyncio.Task] | None = None
+    ) -> None:
+        """Handle a function-call event in its own task; a failing tool is logged.
+
+        ``wait_for`` holds earlier tool tasks this call must not overtake (a
+        ``subagent_cancel`` after the ``subagent`` dispatch it targets). Their
+        failures are theirs to log; this call only waits for them to finish.
+        """
         # Runs in the task's own context copy, so it binds only this task.
         _TOOL_TASK_SOCKET.set(ws)
         try:
+            if wait_for:
+                await asyncio.wait(wait_for)
             await self._handle_event(event)
         except asyncio.CancelledError:
             raise
@@ -1584,14 +1614,19 @@ class OpenAIRealtimeClient:
                         }
                     },
                 )
-                if self._should_auto_respond_after_function_output(name, result):
+                if (
+                    self._should_auto_respond_after_function_output(name, result)
+                    and not self._closing
+                ):
                     # Tools can finish concurrently, including before the
                     # originating response.done. Serialize reply requests and
                     # wait for the preceding reply to finish before each send.
                     async with self._tool_response_lock:
                         while not self._response_idle.is_set():
                             await self._response_idle.wait()
-                        await self._send_event("response.create", {})
+                        # The call may have ended while this waited its turn.
+                        if not self._closing:
+                            await self._send_event("response.create", {})
 
         # Errors
         elif event_type == "error":

@@ -680,3 +680,114 @@ def test_background_result_from_a_tool_reaches_the_reconnected_socket(
         "conversation.item.create",
         "response.create",
     ], sent
+
+
+def test_tool_finishing_during_hangup_drain_requests_no_reply(monkeypatch) -> None:
+    """gptme/gptme-contrib#2972 (#2907): a tool that completes after hangup
+    still records its output, but must not ask for a reply nobody will hear
+    (it would be generated, billed and persisted as an unheard turn)."""
+
+    async def _exercise() -> list[dict]:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _tool(_name: str, _args: dict) -> dict:
+            started.set()
+            await release.wait()
+            return {"ok": True}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _tool
+        await client.connect()
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event(
+            {"type": "response.created", "response": {"id": "r1"}}
+        )
+        await socket.feed(
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "c1",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+        )
+        await asyncio.wait_for(started.wait(), timeout=0.5)
+        server = VoiceServer.__new__(VoiceServer)
+        teardown = asyncio.create_task(
+            VoiceServer._disconnect_realtime_client(server, client)
+        )
+        await asyncio.sleep(0.05)  # hangup drain is running
+        release.set()
+        await socket.feed(
+            {
+                "type": "response.done",
+                "response": {"id": "r1", "status": "completed", "usage": USAGE},
+            }
+        )
+        await asyncio.wait_for(teardown, timeout=5)
+        return socket.sent
+
+    sent = asyncio.run(_exercise())
+    outputs = [
+        e["item"]["call_id"]
+        for e in sent
+        if e["type"] == "conversation.item.create"
+        and e["item"]["type"] == "function_call_output"
+    ]
+    assert outputs == ["c1"], "the tool's output must still be recorded"
+    assert "response.create" not in [e["type"] for e in sent]
+
+
+def test_subagent_cancel_waits_for_dispatch_in_same_response(monkeypatch) -> None:
+    """gptme/gptme-contrib#2972 (#2907): tool calls run concurrently, so a
+    ``subagent_cancel`` emitted right after ``subagent`` could otherwise run
+    before the dispatch registers the subagent it is meant to stop."""
+
+    async def _exercise() -> list[tuple[str, list[str]]]:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        registered: list[str] = []
+        seen: list[tuple[str, list[str]]] = []
+
+        async def _tool(name: str, _args: dict) -> dict:
+            if name == "subagent":
+                await asyncio.sleep(0.05)  # a suspension before registration
+                registered.append("task-1")
+                seen.append((name, list(registered)))
+                return {"status": "dispatched"}
+            seen.append((name, list(registered)))
+            return {"status": "cancelled" if registered else "not_found"}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _tool
+        await client.connect()
+        try:
+            for call_id, name in (("c1", "subagent"), ("c2", "subagent_cancel")):
+                await socket.feed(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": "{}",
+                    }
+                )
+            for _ in range(100):
+                if len(seen) == 2:
+                    break
+                await asyncio.sleep(0.01)
+            return seen
+        finally:
+            await client.disconnect()
+
+    seen = asyncio.run(_exercise())
+    assert seen == [("subagent", ["task-1"]), ("subagent_cancel", ["task-1"])]

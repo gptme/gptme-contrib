@@ -269,29 +269,42 @@ def publish_message(
     # storage. Older senders can still deliver CRLF or lone-CR messages safely.
     raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     meta = validate_message(raw, expected_sender=expected_sender, self_name=self_name)
-    # A legacy pull or previous push may already have delivered this logical
-    # message. Keep its local read/replied stamps rather than publishing again.
-    logical_id = meta.get("message_id")
-    if isinstance(logical_id, str) and logical_id:
-        for existing in sorted(inbox.glob("*.md")):
-            prior = meta_of(existing) or {}
-            prior_sender = prior.get("from")
-            if (
-                prior.get("message_id", existing.name) == logical_id
-                and isinstance(prior_sender, str)
-                and prior_sender.lower() == meta["from"].lower()
-            ):
-                return existing
-    ensure_private_dir(inbox, tighten_existing=False)
+    raw_id = meta.get("message_id")
+    logical_id = raw_id if isinstance(raw_id, str) and raw_id else None
     fence = meta.get("reply_fence")
-    if fence is None:
+    ensure_private_dir(inbox, tighten_existing=False)
+    if logical_id is None and fence is None:
         return _stage_and_link(raw, inbox, meta)
-    # Hold the fence lock through publication: admitting fence 2 and linking it
-    # must be one step, or a concurrent fence 1 could be admitted after the
-    # ledger moved on yet link into the inbox before fence 2 does.
-    with _reply_fence_lock(inbox):
-        _admit_reply_fence(inbox, meta["from"].lower(), meta["in_reply_to"], fence)
+    # The message-id dedupe scan and the link must be one step, like fence
+    # admission: two concurrent retries of the same push would otherwise both
+    # miss each other in the scan and both publish (the second as ``-2.md``).
+    with _inbox_publish_lock(inbox):
+        if logical_id is not None:
+            existing = _find_delivered(inbox, logical_id, meta["from"])
+            if existing is not None:
+                # A legacy pull or previous push already delivered this logical
+                # message. Keep its local read/replied stamps; do not republish.
+                return existing
+        if fence is not None:
+            # Admitting fence 2 and linking it must also be one step, or a
+            # concurrent fence 1 could be admitted after the ledger moved on
+            # yet link into the inbox before fence 2 does.
+            _admit_reply_fence(inbox, meta["from"].lower(), meta["in_reply_to"], fence)
         return _stage_and_link(raw, inbox, meta)
+
+
+def _find_delivered(inbox: Path, logical_id: str, sender: str) -> Path | None:
+    """Return the inbox file already holding ``logical_id`` from ``sender``."""
+    for existing in sorted(inbox.glob("*.md")):
+        prior = meta_of(existing) or {}
+        prior_sender = prior.get("from")
+        if (
+            prior.get("message_id", existing.name) == logical_id
+            and isinstance(prior_sender, str)
+            and prior_sender.lower() == sender.lower()
+        ):
+            return existing
+    return None
 
 
 def _stage_and_link(raw: str, inbox: Path, meta: dict) -> Path:
@@ -309,8 +322,12 @@ def _stage_and_link(raw: str, inbox: Path, meta: dict) -> Path:
 
 
 @contextlib.contextmanager
-def _reply_fence_lock(inbox: Path) -> Iterator[None]:
-    """Serialize fence admission and inbox publication for one inbox."""
+def _inbox_publish_lock(inbox: Path) -> Iterator[None]:
+    """Serialize dedupe/fence checks and inbox publication for one inbox.
+
+    The lock file keeps its historical reply-fence name so receivers running
+    an older gptmail still exclude each other during an upgrade.
+    """
     with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -321,7 +338,7 @@ def _admit_reply_fence(inbox: Path, sender: str, parent: str, fence: int) -> Non
 
     The sender is bound by ``--expect-sender``, so one peer cannot raise the
     fence on another peer's replies. Equal fences pass: the same holder may
-    retry or send a follow-up. The caller holds :func:`_reply_fence_lock`.
+    retry or send a follow-up. The caller holds :func:`_inbox_publish_lock`.
     """
     ledger = inbox / REPLY_FENCES_FILE
     key = f"{sender}\n{parent}"
