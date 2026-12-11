@@ -1636,15 +1636,15 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
     """Parse ``name1=dir1:name2=dir2`` (``os.pathsep``-separated) into named stores.
 
     Raises ValueError on a malformed entry, a duplicate store name, or a
-    directory listed twice (directly, or through a symlink or ``..``): a
-    duplicate directory would list every task twice and make each id ambiguous
-    against itself.
+    directory listed twice (by resolved path or filesystem identity), or a
+    directory that cannot be resolved. A duplicate directory would list every
+    task twice and make each id ambiguous against itself.
     """
     import os
 
     stores: List[Tuple[str, Path]] = []
     seen: set[str] = set()
-    seen_dirs: dict[Path, str] = {}
+    seen_dirs: dict[Path | tuple[int, int], str] = {}
     for entry in value.split(os.pathsep):
         entry = entry.strip()
         if not entry:
@@ -1659,13 +1659,25 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
             raise ValueError(f"{TASKS_PATH_ENV} store name {name!r} is listed twice")
         seen.add(name)
         path = Path(directory).expanduser()
-        resolved = path.resolve()
-        if resolved in seen_dirs:
+        try:
+            resolved = path.resolve()
+            try:
+                info = resolved.stat()
+            except FileNotFoundError:
+                info = None
+        except (OSError, RuntimeError) as e:
             raise ValueError(
-                f"{TASKS_PATH_ENV} stores {seen_dirs[resolved]!r} and {name!r} "
+                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} "
+                f"cannot be resolved: {e}"
+            ) from e
+        # Missing directories (and filesystems without inode IDs) use realpaths.
+        key = (info.st_dev, info.st_ino) if info and info.st_ino else resolved
+        if key in seen_dirs:
+            raise ValueError(
+                f"{TASKS_PATH_ENV} stores {seen_dirs[key]!r} and {name!r} "
                 f"name the same directory {str(resolved)!r}"
             )
-        seen_dirs[resolved] = name
+        seen_dirs[key] = name
         stores.append((name, path))
     return stores
 
