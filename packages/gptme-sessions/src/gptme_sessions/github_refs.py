@@ -9,9 +9,9 @@ number. Refs in user/system turns, tool output, or free-form body/heredoc text
 
 from __future__ import annotations
 
-import configparser
 import json
 import re
+import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
@@ -80,7 +80,8 @@ _LINKED_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _REMOTE_SLUG_RE = re.compile(
-    r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+    r"^(?:(?:https?|ssh|git|git\+ssh|ssh\+git)://)?(?:[^/@\s]+@)?github\.com[:/]"
+    r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )
 _CHECKOUT_BRANCH_RE = re.compile(r"Switched to (?:a new )?branch '([^']+)'")
@@ -170,6 +171,18 @@ def _remote_url_to_slug(url: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+_PUSH_DEST_RE = re.compile(r"^To (\S+)\s*$", re.MULTILINE)
+
+
+def _repo_from_push_output(output: str) -> str | None:
+    """Return the single GitHub repo named by ``To <url>`` lines in ``git push`` output.
+
+    ``None`` when no destination is printed or the output names several repos.
+    """
+    slugs = {_remote_url_to_slug(url) for url in _PUSH_DEST_RE.findall(output)}
+    return slugs.pop() if len(slugs) == 1 else None
+
+
 def _find_git_config(start_dir: Path) -> Path | None:
     """Locate the git config file for *start_dir* (supports normal repos and worktrees)."""
     cur = start_dir
@@ -233,16 +246,29 @@ def resolve_repo_from_dir(
         if path.is_dir():
             cfg_path = _find_git_config(path)
             if cfg_path is not None:
-                parser = configparser.ConfigParser(interpolation=None)
-                parser.read(cfg_path, encoding="utf-8")
-                remotes: dict[str, tuple[str | None, str | None]] = {}
-                for section in parser.sections():
-                    if section.startswith('remote "') and section.endswith('"'):
-                        rname = section[8:-1]
-                        url = parser.get(section, "url", fallback=None)
-                        gh_resolved = parser.get(section, "gh-resolved", fallback=None)
-                        slug = _remote_url_to_slug(url) if url else None
-                        remotes[rname] = (slug, gh_resolved)
+                # Let Git parse its own multi-valued/valueless config. Keep the
+                # first URL, matching `git remote get-url`, not the last one.
+                config = subprocess.run(
+                    ["git", "config", "--file", str(cfg_path), "--null", "--list"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=5,
+                )
+                remote_values: dict[str, dict[str, str]] = {}
+                for entry in config.stdout.split("\0"):
+                    key, _, value = entry.partition("\n")
+                    if key.startswith("remote.") and "." in key[7:]:
+                        rname, option = key[7:].rsplit(".", 1)
+                        values = remote_values.setdefault(rname, {})
+                        if option == "url":
+                            values.setdefault(option, value)
+                        else:
+                            values[option] = value
+                remotes: dict[str, tuple[str | None, str | None]] = {
+                    name: (_remote_url_to_slug(values.get("url", "")), values.get("gh-resolved"))
+                    for name, values in remote_values.items()
+                }
 
                 if preferred_remote:
                     result = (
@@ -611,6 +637,10 @@ def _extract_from_shell(
             repo = resolve_repo_from_dir(
                 command_repo_dir(seg, cur_cwd), repo_cache, preferred_remote=remote
             )
+            # The checkout may be gone by index time (removed worktree). A result
+            # paired with this single command names its destination; use that.
+            if repo is None and paired_result is not None and len(segments) == 1:
+                repo = _repo_from_push_output(result_text)
             events.append(
                 RefEvent(
                     repo=repo,
