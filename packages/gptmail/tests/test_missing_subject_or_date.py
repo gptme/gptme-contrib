@@ -115,6 +115,7 @@ def test_cli_list_shows_placeholder_for_empty_subject(
     _drop_four(inbox)
     agent.sync_from_maildir("inbox")
     monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda **_: agent.workspace)
+    monkeypatch.setenv("AGENT_EMAIL", "bob@example.com")
 
     result = CliRunner().invoke(cli, ["list"])
 
