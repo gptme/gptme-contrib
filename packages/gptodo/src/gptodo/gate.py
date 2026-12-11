@@ -251,8 +251,15 @@ def derived_probe(gate: Gate) -> str | None:
 
 
 def _gate_identity(raw: dict[str, Any]) -> tuple[Any, Any]:
-    """Use the same ref normalization for stamping and enforcing history."""
+    """Use the same ref normalization for stamping and enforcing history.
+
+    Only pr/issue/task gates resolve through ``ref``. For other kinds ``ref``
+    has no meaning, so adding, changing, or removing it must not count as a
+    new gate (which would reset the one-deadline-push history).
+    """
     kind, ref = raw.get("kind"), _text(raw.get("ref"))
+    if kind not in (GateKind.PR, GateKind.ISSUE, GateKind.TASK):
+        return kind, None
     if kind in (GateKind.PR, GateKind.ISSUE) and ref is not None:
         parsed = parse_github_ref(ref)
         if parsed is not None:
