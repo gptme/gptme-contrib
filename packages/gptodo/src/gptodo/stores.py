@@ -19,6 +19,7 @@ from gptodo.utils import (
     TaskInfo,
     _LazyArchiveTasks,
     build_dependency_universe,
+    find_repo_root,
     get_task_stores,
     load_store_tasks,
     load_tasks,
@@ -26,6 +27,7 @@ from gptodo.utils import (
 
 
 _OWNING_STORE = "gptodo.owning_store"
+_CALLER_ROOT = "gptodo.caller_root"
 
 
 def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str, Path]:
@@ -140,6 +142,10 @@ def set_tasks_dir_for_command(directory: Path) -> None:
             f"store directory {directory} must be named 'tasks' to be written to"
         )
     old = os.environ.get("GPTODO_TASKS_DIR")
+    # Routing repoints find_repo_root() at the store; keep the caller's own
+    # workspace so the agent name is not read from another agent's gptme.toml.
+    meta = click.get_current_context().meta
+    meta.setdefault(_CALLER_ROOT, find_repo_root(Path.cwd()))
     os.environ["GPTODO_TASKS_DIR"] = str(directory)
 
     def restore() -> None:
@@ -149,6 +155,12 @@ def set_tasks_dir_for_command(directory: Path) -> None:
             os.environ["GPTODO_TASKS_DIR"] = old
 
     click.get_current_context().call_on_close(restore)
+
+
+def caller_repo_root(routed_root: Path) -> Path:
+    """The workspace the user invoked gptodo from, before store routing."""
+    root: Path = click.get_current_context().meta.get(_CALLER_ROOT, routed_root)
+    return root
 
 
 def use_owning_store(task_ids: list[str]) -> list[str]:

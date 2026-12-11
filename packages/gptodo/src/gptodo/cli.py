@@ -102,6 +102,7 @@ from gptodo.gate import parse_gate
 # Import utilities directly from utils
 # Using absolute imports (not relative) for uv script compatibility
 from gptodo.stores import (
+    caller_repo_root,
     check_all_stores,
     get_task_stores_or_usage_error,
     is_claimed,
@@ -3497,7 +3498,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
         sys.exit(1)
 
     task = target_tasks[0]
-    agent = _resolve_agent_name(repo_root, agent_override)
+    agent = _resolve_agent_name(caller_repo_root(repo_root), agent_override)
 
     from gptodo.lifecycle import mutate_task, TransitionError
 
@@ -6184,7 +6185,7 @@ def add(
     console = Console(stderr=True)
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
-    assigned_to = _resolve_agent_name(repo_root, assigned_to)
+    assigned_to = _resolve_agent_name(caller_repo_root(repo_root), assigned_to)
 
     # Ensure tasks directory exists
     tasks_dir.mkdir(parents=True, exist_ok=True)
