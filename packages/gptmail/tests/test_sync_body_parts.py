@@ -141,3 +141,14 @@ def test_sync_deduplicates_body_with_a_new_message_id(tmp_path: Path, raw: str) 
     stored = list((agent.email_dir / "inbox").glob("*.md"))
     assert len(stored) == 1
     assert stored[0].name == agent._format_filename("<original@example.com>")
+
+
+def test_sync_keeps_distinct_attachments_with_identical_cover_text(tmp_path: Path) -> None:
+    _sync(tmp_path, "original", LOG)
+    agent = AgentEmail(str(tmp_path), "test@example.com")
+    maildir = tmp_path / "maildir"
+    changed = LOG.replace("ERROR something in a log file", "ERROR different log contents")
+    (maildir / "new" / "changed").write_bytes((HEADERS.format(mid="changed") + changed).encode())
+    agent.external_maildir_folders["inbox"] = maildir
+    agent.sync_from_maildir("inbox")
+    assert len(list((agent.email_dir / "inbox").glob("*.md"))) == 2

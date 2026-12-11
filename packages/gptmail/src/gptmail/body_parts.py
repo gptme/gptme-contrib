@@ -49,3 +49,33 @@ def body_parts(msg: Message) -> list[Message]:
     if ctype in ("text/plain", "text/html"):
         return [msg]
     return []
+
+
+def mime_digest(msg: Message) -> str:
+    """Fingerprint multipart content independently of transport Message-ID.
+
+    Storage contains only the selected body, so preserve a local digest of all
+    MIME content to distinguish deliveries with different attachments. Boundary
+    strings and transfer encodings are transport details, not content.
+    """
+    import hashlib
+    import json
+
+    def content(part: Message) -> object:
+        metadata = (
+            part.get_content_type(),
+            part.get_content_charset(),
+            part.get_filename(),
+            part.get_content_disposition(),
+            part.get("Content-ID"),
+            part.get_param("start"),
+        )
+        payload = part.get_payload()
+        if isinstance(payload, list):
+            return metadata, [content(child) for child in payload if isinstance(child, Message)]
+        decoded = part.get_payload(decode=True)
+        return metadata, decoded.hex() if isinstance(decoded, bytes) else str(payload or "")
+
+    if not msg.is_multipart():
+        return ""
+    return hashlib.sha256(json.dumps(content(msg), ensure_ascii=True).encode()).hexdigest()

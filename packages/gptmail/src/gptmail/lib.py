@@ -63,7 +63,7 @@ from typing import Any, Dict, NamedTuple, Tuple
 
 import markdown
 
-from gptmail.body_parts import body_parts
+from gptmail.body_parts import body_parts, mime_digest
 from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
@@ -2253,6 +2253,7 @@ class AgentEmail:
                     "date": msg_date,
                     "body_snippet": body_snippet,
                     "body_snippet_raw": body_snippet_raw,
+                    "mime_digest": headers.get("X-Gptmail-Mime-Digest", ""),
                     "file": existing_file,
                 }
                 index.setdefault(key, []).append(entry)
@@ -2353,8 +2354,12 @@ class AgentEmail:
                     seen_files.add(entry["file"])
                     candidates.append(entry)
 
+        digest = mime_digest(email_msg)
         # Check each candidate for actual duplicate
         for existing in candidates:
+            # Body-only comparison cannot distinguish different attachments.
+            if (digest or existing.get("mime_digest")) and digest != existing.get("mime_digest"):
+                continue
             # Compare key fields
             matches = []
 
@@ -2620,6 +2625,9 @@ class AgentEmail:
                             values = [_single_line_header(email_msg[key])]
                         headers.extend(f"{key}: {value}" for value in values)
 
+                    # Locally computed, never copied from an incoming header.
+                    if digest := mime_digest(email_msg):
+                        headers.append(f"X-Gptmail-Mime-Digest: {digest}")
                     # Handle multipart messages
                     if email_msg.is_multipart():
                         multipart_body = _body_text(email_msg)
