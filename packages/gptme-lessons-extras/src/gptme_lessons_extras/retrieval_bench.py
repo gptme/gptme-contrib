@@ -498,7 +498,11 @@ def evaluate_matcher(
     k: int = 3,
 ) -> tuple[RetrievalMetrics, list[dict[str, Any]]]:
     """Run ``match_fn(prompt) -> list[lesson_stem]`` on benchmark queries."""
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
     selected = [q for q in queries if split == "all" or q.split == split]
+    if not selected:
+        raise ValueError(f"No queries matched split={split!r}")
     t0 = time.perf_counter()
 
     precisions: list[float] = []
@@ -560,9 +564,14 @@ def evaluate_matcher(
     mix_r = sum(mix_recalls) / max(len(mix_recalls), 1)
     f1 = (2 * p_at_k * r_at_k / (p_at_k + r_at_k)) if (p_at_k + r_at_k) > 0 else 0.0
     mrr = sum(rrs) / max(n_pos, 1)
-    fir = neg_fp / max(n_neg, 1)
-    avg_neg = neg_total_injected / max(n_neg, 1)
-    composite = 0.40 * f1 + 0.30 * mrr + 0.30 * (1.0 - fir)
+    fir = (neg_fp / n_neg) if n_neg > 0 else 0.0
+    avg_neg = (neg_total_injected / n_neg) if n_neg > 0 else 0.0
+    if n_neg > 0 and n_pos > 0:
+        composite = 0.40 * f1 + 0.30 * mrr + 0.30 * (1.0 - fir)
+    elif n_pos > 0:
+        composite = (0.40 * f1 + 0.30 * mrr) / 0.70
+    else:
+        composite = 1.0 - fir
 
     metrics = RetrievalMetrics(
         split=split,
@@ -610,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Print missed positives and false injections",
     )
     args = ap.parse_args(argv)
+    if args.k < 1:
+        ap.error(f"--k must be >= 1, got {args.k}")
 
     if args.gptme_src is not None:
         sys.path.insert(0, str(args.gptme_src))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from gptme_lessons_extras.retrieval_bench import (
     BENCHMARK_QUERIES,
     BenchQuery,
@@ -51,3 +52,19 @@ def test_evaluate_matcher_perfect_and_false_injection() -> None:
     assert m_fp.recall_at_k == 0.0
     assert m_fp.false_injection_rate == 1.0
     assert m_fp.composite == 0.0
+
+
+def test_evaluate_matcher_validation_and_no_negatives() -> None:
+    pos_only = (BenchQuery("p1", "train", "semantic", "q1", ("a",)),)
+    with pytest.raises(ValueError, match="k must be >= 1"):
+        evaluate_matcher(lambda _p: ["a"], pos_only, split="train", k=0)
+    with pytest.raises(ValueError, match="k must be >= 1"):
+        evaluate_matcher(lambda _p: ["a"], pos_only, split="train", k=-1)
+    with pytest.raises(ValueError, match="No queries matched"):
+        evaluate_matcher(lambda _p: ["a"], pos_only, split="validation", k=3)
+
+    # Without negative queries, zero-match composite must be 0.0 (no free +0.30 from FIR=0)
+    m_miss, _ = evaluate_matcher(lambda _p: [], pos_only, split="train", k=3)
+    assert m_miss.composite == 0.0
+    m_hit, _ = evaluate_matcher(lambda _p: ["a"], pos_only, split="train", k=3)
+    assert m_hit.composite == 1.0
