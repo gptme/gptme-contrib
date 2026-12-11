@@ -337,3 +337,42 @@ def test_hidden_unowned_skip_blocks_completion(tmp_path, monkeypatch, body):
     assert result.exit_code != 0, result.output
     assert "dropped" in result.output
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        # Blockquoted checklist item (#3077).
+        ("> - [x] first step\n> - [ ] ship release", "> - [x] ship release"),
+        # Skipped item toggled back to done (#3077).
+        ("- [x] first step\n- [-] ship release (dropped)", "- [x] ship release"),
+        # Strikethrough skipped item toggled back to done.
+        ("- [x] first step\n- [ ] ~~ship release~~ (dropped)", "- [x] ship release"),
+    ],
+)
+def test_same_edit_subtask_done_projects_every_checkbox_form(tmp_path, monkeypatch, body, expected):
+    """The done gate previews the same toggle mutate_task writes, so one combined
+    edit agrees with the same change split into two edits."""
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": body})
+    result = CliRunner().invoke(
+        cli,
+        ["edit", "task", "--set-subtask", "ship release", "done", "--set", "state", "done"],
+    )
+    assert result.exit_code == 0, result.output
+    post = frontmatter.load(path)
+    assert post["state"] == "done"
+    assert expected in post.content
+
+
+def test_same_edit_subtask_todo_counts_as_pending(tmp_path, monkeypatch):
+    """Unticking an item in the completing edit would write a done task with a
+    pending checkbox, so the preview must count it as pending."""
+    (path,) = make_tasks(tmp_path, monkeypatch, {"task": "- [x] first step\n- [x] ship release"})
+    before = path.read_bytes()
+    result = CliRunner().invoke(
+        cli,
+        ["edit", "task", "--set-subtask", "ship release", "todo", "--set", "state", "done"],
+    )
+    assert result.exit_code != 0, result.output
+    assert "unresolved checkbox" in result.output
+    assert path.read_bytes() == before
