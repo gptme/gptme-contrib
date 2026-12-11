@@ -1124,6 +1124,9 @@ class OpenAIRealtimeClient:
                 pass
 
         tool_tasks, self._tool_tasks = self._tool_tasks, set()
+        # A straggler dispatch must not leak into the next connection's
+        # subagent_cancel wait.
+        self._subagent_dispatch_tasks = set()
         for task in tool_tasks:
             task.cancel()
         if tool_tasks:
@@ -1470,7 +1473,8 @@ class OpenAIRealtimeClient:
         _TOOL_TASK_SOCKET.set(ws)
         try:
             if wait_for:
-                await asyncio.wait(wait_for)
+                # Bounded: a stalled dispatch must not swallow the cancel.
+                await asyncio.wait(wait_for, timeout=_TYPED_CANCEL_WAIT_SECONDS)
             await self._handle_event(event)
         except asyncio.CancelledError:
             raise

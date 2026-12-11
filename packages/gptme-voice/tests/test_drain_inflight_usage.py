@@ -791,3 +791,49 @@ def test_subagent_cancel_waits_for_dispatch_in_same_response(monkeypatch) -> Non
 
     seen = asyncio.run(_exercise())
     assert seen == [("subagent", ["task-1"]), ("subagent_cancel", ["task-1"])]
+
+
+def test_subagent_cancel_wait_is_bounded_and_reset_on_disconnect(monkeypatch) -> None:
+    """A stalled ``subagent`` dispatch must not block ``subagent_cancel``
+    forever, and a straggler must not leak across ``disconnect()``."""
+
+    async def _exercise() -> tuple[list[str], int]:
+        socket = _QueuedWebSocket()
+
+        async def _fake_connect(*_a, **_k):
+            return socket
+
+        monkeypatch.setattr(oc.websockets, "connect", _fake_connect)
+        monkeypatch.setattr(oc, "_TYPED_CANCEL_WAIT_SECONDS", 0.05)
+        seen: list[str] = []
+
+        async def _tool(name: str, _args: dict) -> dict:
+            if name == "subagent":
+                await asyncio.sleep(3600)  # stalls before returning a receipt
+            seen.append(name)
+            return {"status": "cancelled"}
+
+        client = OpenAIRealtimeClient(api_key="k")
+        client.on_function_call = _tool
+        await client.connect()
+        try:
+            for call_id, name in (("c1", "subagent"), ("c2", "subagent_cancel")):
+                await socket.feed(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": "{}",
+                    }
+                )
+            for _ in range(100):
+                if seen:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await client.disconnect()
+        return seen, len(client._subagent_dispatch_tasks)
+
+    seen, leftover = asyncio.run(_exercise())
+    assert seen == ["subagent_cancel"]
+    assert leftover == 0
