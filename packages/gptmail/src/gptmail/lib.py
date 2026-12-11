@@ -306,8 +306,12 @@ def _single_line_header(value: object) -> str:
     ``To:`` naming the agent) or end the block early, pushing Message-ID and
     In-Reply-To into the body. Read-back uses universal newlines, so a lone CR
     is a line break too.
+
+    The result is also stripped: a folded header (``Message-ID:\r\n <id>``,
+    common from Exchange/Outlook) unfolds to a value with leading whitespace,
+    which would otherwise end up in the stored filename and Subject.
     """
-    return _HEADER_LINE_BREAK_RE.sub(" ", str(value))
+    return _HEADER_LINE_BREAK_RE.sub(" ", str(value)).strip()
 
 
 def _header_values_ci(headers: dict[str, str], names: tuple[str, ...]) -> list[str]:
@@ -2564,7 +2568,8 @@ class AgentEmail:
                     email_msg = message_from_bytes(msg_bytes, policy=default)
 
                     # Get Message-ID
-                    message_id = email_msg["Message-ID"]
+                    raw_message_id = email_msg["Message-ID"]
+                    message_id = _single_line_header(raw_message_id) if raw_message_id else ""
                     if not message_id:
                         print(f"Warning: No Message-ID in {msg_path}")
                         failed += 1
@@ -2692,7 +2697,10 @@ class AgentEmail:
 
                     # For sent emails, extract In-Reply-To to mark original as replied
                     if folder == "sent" and "In-Reply-To" in email_msg:
-                        in_reply_to = email_msg["In-Reply-To"]
+                        raw_in_reply_to = email_msg["In-Reply-To"]
+                        in_reply_to = (
+                            _single_line_header(raw_in_reply_to) if raw_in_reply_to else ""
+                        )
                         if in_reply_to:
                             self._mark_replied(in_reply_to, message_id)
                             print(f"Marked {in_reply_to} as replied by {message_id}")
