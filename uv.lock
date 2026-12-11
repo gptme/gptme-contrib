@@ -2502,7 +2502,6 @@ source = { editable = "packages/gptme-runloops" }
 dependencies = [
     { name = "click" },
     { name = "gptme-sessions" },
-    { name = "pydantic" },
     { name = "pyyaml" },
 ]
 
@@ -2518,7 +2517,6 @@ requires-dist = [
     { name = "click", specifier = ">=8.0.0" },
     { name = "gptme-sessions", editable = "packages/gptme-sessions" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
-    { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
     { name = "pytest-mock", marker = "extra == 'dev'", specifier = ">=3.0.0" },
     { name = "pyyaml", specifier = ">=6.0.0" },

@@ -95,8 +95,6 @@ instructions still forbid trivial pushes merely to chase a higher score.
 | `run-item --workspace DIR [--work-file F] ...` | Execute a single project-monitoring work item (`--dry-run` prints the execution plan) |
 | `email` | Sync mail (`mbsync -a`), then answer unreplied messages using [gptmail](../gptmail/README.md) |
 | `team [--tools LIST]` | Coordinator agent with restricted tools that delegates work to subagents via gptodo. The restriction is only enforced on the `gptme` backend: claude-code, codex and grok-build log a warning and run with their normal tools |
-| `review [--working-tree \| --base SHA --head SHA] [--output F] [--model M]` | Legacy: LLM review of a local diff, emitted as `ReviewArtifact` JSON (no forge access needed). Production local-diff review is `scripts/github/ai-review-local.py` in the agent workspace |
-| `review-pr OWNER/REPO#NUM [--shadow\|--publish] [--min-confidence X]` | **Retired path.** `pm-run-item-slot.sh` refuses to route a PR here. Production GitHub-posting review is the separate [`gptme-review`](../gptme-review/README.md) package (`gptme_review.core` + writer) |
 
 `autonomous`, `email`, `team` and `monitoring` accept `--workspace` (default: current
 directory), `--model`, `--tool-format markdown|xml|tool` and `--backend`.
@@ -255,35 +253,13 @@ The target is `granted`, not the slots the dispatcher requested: covering a
 one-slot request while five granted slots sit idle is the starvation this
 measures.
 
-## Review artifact output
+## Review engines
 
-**Retirement note (2026-11-26):** `review-pr` no longer routes a PR (see the
-command table above), and `review` is legacy. The wire format below still
-describes what `review --output` writes and what existing consumers can read;
-it is not the output of the live review engines (`gptme-review`, or
-`scripts/github/ai-review-local.py` in the agent workspace).
-
-`review` and `review-pr` now write **canonical core v2 JSON**, both on stdout
-and with `--output`. Consumers can load it directly with
-`gptme.util.review.ReviewArtifact.from_json()`; no forge-neutral reader is needed
-for these new outputs. Local reviews use PR number zero. Unsafe or unknown
-merge verdicts still exit nonzero, even when the artifact was written successfully.
-
-The internal Python `pr_review.schema.ReviewArtifact` is a v1 Pydantic model and
-stays one: this package deliberately has no `gptme` dependency, so it cannot
-import core's dataclass, and the public contract is the v2 wire format, not the
-in-memory type. Its `model_dump_json()` still serializes the internal shape; use
-`pr_review.core_compat.artifact_json()` or `save_artifact()` for the public wire
-format. Consumers previously using `schema.ReviewArtifact.model_validate_json()`
-on CLI output must migrate to the core reader (or read the v2 dictionary).
-
-V2 output retains actionable severity, finding identity (`independence_key`),
-category, open/dropped status, merge safety, target kind, diff fingerprint,
-the reviewed `base`/`head` SHAs (a working-tree review has no head), `model`,
-`reviewed_at`, `review_duration_s`, and per-finding evidence (`quote`) and fix
-hint (`suggestion`). Summary, prompt version and confidence are not in the wire
-format; the returned Python object still carries them. A confirmed *defect*
-stays `status: "open"`; core's `"confirmed"` means a verified *fix*.
+The `review` and `review-pr` commands and the `gptme_runloops.pr_review` module
+were retired on 2026-11-26 and have since been deleted. Production GitHub review is
+[`gptme-review`](../gptme-review/README.md). Local-diff review is
+`scripts/github/ai-review-local.py` in the agent workspace. The shared artifact
+schema is `gptme.util.review.ReviewArtifact`.
 
 ## Python API
 
@@ -314,8 +290,6 @@ Other modules:
   callback returns the subset actually filed, not a count, so deduplication preserves exact
   identities in `LadderResult.filed`. The module also provides `bound_session_gate`, which admits a
   work session only when it holds a bound item ([#2310](https://github.com/gptme/gptme-contrib/issues/2310))
-- `gptme_runloops.pr_review` — versioned, forge-neutral `ReviewArtifact`/`Finding` schema, reviewer,
-  verifier, GitHub adapter and a golden corpus for evaluating reviewer models
 - `gptme_runloops.pm_dispatch`, `merge_lifecycle`, `pm_bandit`, `worker_records`,
   `prompt_templates` — project-monitoring internals (lane dispatch, PR merge state machine,
   session records)
@@ -456,7 +430,7 @@ executor capability, not deployment of a shell fallback. Enable the detector
 only after the actual executor and any shell adapters support the same policy.
 Shell deployments must normalize mixed types before cheap self-merge pre-gates,
 lifecycle, prompt concatenation, coordination claims and post-session wait/merge.
-Do not route this type through the retired `review-pr` intercept.
+Do not route this type through the `automated-pr-review` intercept.
 
 PR state is observed, but movement or issue comments do not count as a review.
 `worker_records.viewer_review_since(repo, number, since_iso, *, cwd, runner=...)`

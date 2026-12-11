@@ -77,7 +77,7 @@ The API alone does not migrate those production callers.
 ## Source
 
 - Reviewer and comment renderer: `scripts/github/ai-review.py` + `ai_review_lib.py`
-  in Bob's workspace (private repo; the reviewer is being extracted, see
-  [`packages/gptme-runloops/src/gptme_runloops/pr_review/`](../packages/gptme-runloops/src/gptme_runloops/pr_review/)).
+  in Bob's workspace (private repo). The shared extracted engine is
+  [`gptme-review`](../packages/gptme-review/README.md).
 - `@TimeToBuildBob fix` trigger: [`scripts/github/activity-gate.sh`](../scripts/github/activity-gate.sh).
 - Merge gate: [`scripts/github/self-merge-check.py`](../scripts/github/self-merge-check.py).
