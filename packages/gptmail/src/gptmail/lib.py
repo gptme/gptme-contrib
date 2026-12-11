@@ -2000,11 +2000,14 @@ class AgentEmail:
             invalid_default = datetime.now(timezone.utc)
 
         try:
-            # Try parsing RFC 2822 format
-
-            return parsedate_to_datetime(date_str)
+            parsed = parsedate_to_datetime(date_str)
         except Exception:
             return invalid_default
+        # A zone-less or "-0000" Date parses naive; RFC 5322 reads -0000 as
+        # UTC, and every caller compares against aware datetimes.
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
 
     def _format_thread_display(self, message_id: str) -> str:
         """Format a complete thread for display."""
