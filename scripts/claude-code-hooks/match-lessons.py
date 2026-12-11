@@ -1655,12 +1655,36 @@ def _strip_quoted_spans(text: str) -> str:
     # The operator line itself is kept (it holds the real command); only the body
     # and terminator go. An unterminated heredoc drops everything after its line.
     text = _HEREDOC_RE.sub(r"\g<head>", text)
-    # One left-to-right pass so the earliest quote wins: a `"` inside single
-    # quotes (`tr -d '"'`) must not open a fake double-quoted span that eats
-    # real command tokens. Double-quoted spans honour backslash escapes; single
-    # quotes have none in POSIX shell.
-    text = re.sub(r"'[^']*'" + "|" + r'"(?:[^"\\]|\\.)*"', " ", text)
-    return text
+    # Scan left-to-right: quotes inside a quoted span, an outside escape, or a
+    # comment must not open a fake span that eats real command tokens.
+    quoted = re.compile(r"'[^']*'" + "|" + r'"(?:[^"\\]|\\.)*"')
+    parts = []
+    i = 0
+    word_start = True
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and i + 1 < len(text):
+            parts.append(text[i : i + 2])
+            # A line continuation does not start or end a shell word.
+            if text[i + 1] != "\n":
+                word_start = False
+            i += 2
+            continue
+        if char == "#" and word_start:
+            end = text.find("\n", i)
+            if end == -1:
+                break
+            i = end
+            continue
+        if char in "'\"" and (span := quoted.match(text, i)):
+            parts.append(" ")
+            word_start = False
+            i = span.end()
+            continue
+        parts.append(char)
+        word_start = char.isspace() or char in ";&|()<>"
+        i += 1
+    return "".join(parts)
 
 
 def build_pretool_match_text(tool_name: str, tool_input: dict) -> str:

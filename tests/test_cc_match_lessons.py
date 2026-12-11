@@ -478,6 +478,35 @@ def test_double_quote_inside_single_quotes_keeps_command(hook):
     assert "done" not in text, repr(text)
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        r"echo don\'t && ",
+        r"echo \" && ",
+        "# don't match this comment\n",
+        "echo ok;# don't match this comment\n",
+    ],
+)
+def test_nonquoting_quotes_keep_command(hook, prefix):
+    cmd = prefix + 'git push --force && git commit -m "it\'s done"'
+    text = hook.build_pretool_match_text("Bash", {"command": cmd})
+    assert "git push --force" in text, repr(text)
+    assert "done" not in text, repr(text)
+
+
+@pytest.mark.parametrize("word", ["foo#bar", "'foo'#bar", r"foo\ #bar", r"\#bar"])
+def test_hash_inside_word_is_not_a_comment(hook, word):
+    text = hook._strip_quoted_spans(f"echo {word} && git push --force")
+    assert "#bar" in text
+    assert "git push --force" in text
+
+
+def test_line_continuation_preserves_comment_boundary(hook):
+    # After an escaped newline, # is a comment only if it began a shell word.
+    assert hook._strip_quoted_spans("echo \\\n# don't match this") == "echo \\\n"
+    assert "#bar" in hook._strip_quoted_spans("echo foo\\\n#bar")
+
+
 def test_build_pretool_match_text_multiple_fields(hook):
     """Multiple known fields are all included in output."""
     text = hook.build_pretool_match_text(
