@@ -903,3 +903,30 @@ def test_edit_add_to_list_of_mappings(tmp_path, monkeypatch):
         assert result.exit_code == 0, result.output
 
     assert frontmatter.load(path).metadata["related"] == [{"url": "https://e.x/1"}, "y"]
+
+
+@pytest.mark.parametrize("value", ["2026-02-30", "2026-13-01", "["])
+def test_edit_remove_invalid_yaml_scalar_is_noop(tmp_path, monkeypatch, value):
+    """Invalid YAML/date CLI strings do not crash on non-string list items."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", "state: todo\ntags: [2026, infra]"))
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", "--remove", "tag", value])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).metadata["tags"] == [2026, "infra"]
+
+
+@pytest.mark.parametrize("value", ["2026", "on", "2026-01-01"])
+def test_edit_add_deduplicates_yaml_typed_list_items(tmp_path, monkeypatch, value):
+    """Adding an existing YAML-typed item uses the same identity as removal."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", f"state: todo\ntags: [{value}, infra]"))
+    before = frontmatter.load(path).metadata["tags"]
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", "--add", "tag", value])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).metadata["tags"] == before

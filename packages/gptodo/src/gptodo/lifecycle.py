@@ -109,7 +109,7 @@ def _list_item_matches(item: Any, value: Any) -> bool:
         return bool(item == value)
     try:
         typed = yaml.safe_load(value)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
         return False
     return type(item) is type(typed) and item == typed
 
@@ -238,11 +238,11 @@ def transform_post(
                     f"Cannot {op} {field}: expected a list, got {type(current).__name__}"
                 )
             if op == "add":
-                # Dedupe by equality, not hashing: hand-written items can be
-                # mappings (related: [{url: ...}]), which dict.fromkeys rejects.
+                # Match as removal does, without hashing: hand-written items can
+                # be mappings (related: [{url: ...}]) or YAML-typed scalars.
                 merged: list[Any] = []
                 for item in current + [value]:
-                    if item not in merged:
+                    if not any(_list_item_matches(existing, item) for existing in merged):
                         merged.append(item)
                 post.metadata[field] = merged
             else:
