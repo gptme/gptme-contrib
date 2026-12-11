@@ -413,9 +413,11 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
                 err=True,
             )
 
-    # Keep original subject, add Re: if needed
+    # Keep original subject, add Re: if needed. The prefix is matched
+    # case-insensitively and without requiring a space, so "RE: Budget",
+    # "re: Budget" and "Re:Budget" are not stacked into "Re: RE: Budget".
     subject = headers["Subject"]
-    if not subject.startswith("Re: "):
+    if not subject.lower().startswith("re:"):
         subject = "Re: " + subject
 
     # Get content from editor if not provided
