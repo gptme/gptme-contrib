@@ -15,6 +15,20 @@ def isolated_cache_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(commit_map, "_CACHE_DIR", tmp_path / "gptme-codegraph-cache")
 
 
+@pytest.fixture(autouse=True)
+def no_racy_window(monkeypatch):
+    """Existing tests write files and expect an immediate cache hit.
+
+    The racily-clean check treats files written within the last 2 s as
+    possibly rewritten, so disable it here; the tests of the check itself
+    (test_racy_cache_window.py) set their own window.
+    """
+    from gptme_codegraph import commit_map, core
+
+    monkeypatch.setattr(commit_map, "_RACY_WINDOW_S", 0.0)
+    monkeypatch.setattr(core, "_RACY_WINDOW_S", 0.0)
+
+
 _TREESITTER_FREE = {"test_search_cache"}
 
 

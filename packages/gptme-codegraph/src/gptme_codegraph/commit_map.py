@@ -188,6 +188,41 @@ def _stat_fingerprint(directory: Path) -> tuple[str | None, int]:
     return digest.hexdigest(), count
 
 
+#: Source files are edited in place or by atomic replace, so (mtime_ns, size) can
+#: stay the same across a same-size edit that lands in the same timestamp tick as
+#: the previous write. Like git's "racily clean" rule, a map is not cached while
+#: any tracked file's mtime is within this window of (or after) the moment its
+#: fingerprint was taken: that file may be rewritten again in the same tick.
+#: A later hit has the same fingerprint, so the same (mtime_ns, size) for every
+#: file, and the verdict cannot change; deciding it once at write time keeps the
+#: hit path to a single ``git ls-files``. Entries carry ``_stat_taken_at`` to
+#: mark that they were written under this rule.
+_RACY_WINDOW_S = 2.0
+
+
+def _fingerprint_is_racy(directory: Path, taken_at: float) -> bool:
+    """True if a fingerprint taken at ``taken_at`` may hide a same-tick edit."""
+    if _RACY_WINDOW_S <= 0:
+        return False
+    result = _tracked_source_files(directory)
+    if result is None:
+        return True
+    tracked, _ = result
+    threshold = taken_at - _RACY_WINDOW_S
+    for path in tracked:
+        try:
+            if path.stat().st_mtime >= threshold:
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _written_under_racy_rule(entry: dict[str, object]) -> bool:
+    """False for entries cached before the racily-clean rule; they miss once."""
+    return _RACY_WINDOW_S <= 0 or isinstance(entry.get("_stat_taken_at"), int | float)
+
+
 def _repo_cache_key(directory: Path) -> str:
     """Return a stable cache key for a repo directory (sha256 of resolved path)."""
     return hashlib.sha256(str(directory.resolve()).encode()).hexdigest()[:16]
@@ -251,6 +286,7 @@ def generate_map(
     # mtime values).
     stat_fp: str | None = None
     cache_key: str | None = None
+    stat_taken_at = time.time()
     if use_cache:
         stat_fp, _ = _stat_fingerprint(directory)
         if stat_fp is not None:
@@ -261,6 +297,7 @@ def generate_map(
                 and cached.get("_stat_fingerprint") == stat_fp
                 and cached.get("max_files") == max_files
                 and cached.get("max_symbols_per_file") == max_symbols_per_file
+                and _written_under_racy_rule(cached)
             ):
                 # Cache hit: stat fingerprint and generation parameters matched.
                 # Return cached tree-sitter result + metadata, with a refreshed
@@ -310,14 +347,23 @@ def generate_map(
         "max_symbols_per_file": max_symbols_per_file,
     }
 
-    if use_cache and stat_fp is not None and cache_key is not None:
+    if (
+        use_cache
+        and stat_fp is not None
+        and cache_key is not None
+        and not _fingerprint_is_racy(directory, stat_taken_at)
+    ):
         # Reuse the stat fingerprint already computed before the tree-sitter
         # build — avoids a TOCTOU window where the second call could see
         # different mtime values (parallel writes, editor auto-save).
         try:
             _write_cache(
                 cache_key,
-                {**result, "_stat_fingerprint": stat_fp},
+                {
+                    **result,
+                    "_stat_fingerprint": stat_fp,
+                    "_stat_taken_at": stat_taken_at,
+                },
             )
         except OSError:
             pass  # cache write is optional; caller still gets the computed result

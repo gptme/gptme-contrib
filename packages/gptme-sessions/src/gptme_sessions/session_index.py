@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 6  # Resolve pushed repos from paired `git push` output.
+INDEX_VERSION = 7  # files.file_id records dev:ino so atomic rewrites are detected.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -86,7 +86,8 @@ CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
-    error TEXT
+    error TEXT,
+    file_id TEXT
 );
 CREATE TABLE turn_rows (
     id INTEGER PRIMARY KEY,
@@ -373,6 +374,29 @@ def _source_fingerprint(source: Path) -> tuple[int, int]:
     return size, mtime_ns
 
 
+def _stat_id(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def _source_identity(source: Path) -> str:
+    """Device and inode of the source (and its agy companion), as ``dev:ino[|dev:ino]``.
+
+    Trajectories are appended in place, which keeps the inode, but gptme
+    rewrites conversation.jsonl on undo, edit and fork through a temp file and
+    ``os.replace``, which installs a new inode. A same-size rewrite in the same
+    timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
+    The public (size, mtime_ns) fingerprint is left unchanged.
+    """
+    ident = _stat_id(source.stat())
+    companion = native_full_companion(source)
+    if companion is not None:
+        try:
+            ident += "|" + _stat_id(companion.stat())
+        except OSError:
+            pass
+    return ident
+
+
 def discover_paths(days: int | None = None) -> list[Path]:
     """Trajectory files of every discoverable session, sorted and deduplicated."""
     end = date.max if days is None else date.today() + timedelta(days=1)
@@ -410,8 +434,14 @@ def _index_file(
     size: int,
     mtime_ns: int,
     repo_cache: dict[str, str | None] | None = None,
+    file_id: str | None = None,
 ) -> bool:
-    """(Re)index one trajectory. Returns False when it could not be parsed."""
+    """(Re)index one trajectory. Returns False when it could not be parsed.
+
+    ``file_id`` comes from :func:`_source_identity`, taken by the caller before
+    the read along with (size, mtime_ns), so a rewrite during the read shows up
+    as a change on the next build.
+    """
     error = None
     transcript = None
     refs = []
@@ -471,8 +501,8 @@ def _index_file(
             )
     # Failures are remembered too, so a broken file is retried only when it changes.
     conn.execute(
-        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error) VALUES (?,?,?,?)",
-        (str(path), size, mtime_ns, error),
+        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id) VALUES (?,?,?,?,?)",
+        (str(path), size, mtime_ns, error, file_id),
     )
     return error is None
 
@@ -552,8 +582,8 @@ def build_index(
         found = discover_paths(days) if paths is None else sorted({p.resolve() for p in paths})
         stats.discovered = len(found)
         known = {
-            row[0]: (row[1], row[2])
-            for row in conn.execute("SELECT path, size, mtime_ns FROM files")
+            row[0]: (row[1], row[2], row[3])
+            for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         for known_path in known:
             if not os.path.lexists(known_path):
@@ -569,10 +599,14 @@ def build_index(
             except OSError:
                 stats.failed += 1
                 continue
-            if known.get(str(source)) == (size, mtime_ns):
+            try:
+                file_id: str | None = _source_identity(source)
+            except OSError:
+                file_id = None
+            if known.get(str(source)) == (size, mtime_ns, file_id):
                 stats.unchanged += 1
             else:
-                if _index_file(conn, source, size, mtime_ns):
+                if _index_file(conn, source, size, mtime_ns, file_id=file_id):
                     stats.indexed += 1
                 else:
                     stats.failed += 1

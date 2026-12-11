@@ -413,6 +413,10 @@ def _db_path(directory: str) -> str:
     return str(_ensure_state_dir() / f"index_{name}_{h}.db")
 
 
+# See SqliteIndexCache.is_fresh: git-style racily-clean window.
+_RACY_WINDOW_S = 2.0
+
+
 def _file_mtime(path: Path) -> float:
     """Return file mtime, or 0 if file doesn't exist."""
     try:
@@ -532,12 +536,29 @@ class SqliteIndexCache:
         )
         conn.commit()
 
+    def _saved_at(self) -> float | None:
+        """Epoch seconds of the last ``save()``, from ``last_updated`` metadata."""
+        conn = self._connect()
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key = 'last_updated'"
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return datetime.fromisoformat(str(row[0])).timestamp()
+        except ValueError:
+            return None
+
     def is_fresh(self) -> bool:
         """Check if the cached index is up-to-date with the filesystem.
 
         Returns True if:
         - The database has entries for this directory
         - All indexed files still exist and have the same mtime
+        - No indexed file is "racily clean" (mtime within ``_RACY_WINDOW_S``
+          of, or after, the last save): an edit in the same timestamp tick as
+          the previous write keeps the mtime, and files are edited in place or
+          by atomic replace, so neither size nor inode alone would catch it.
         - The discovered source set still matches the cached file set
         """
         conn = self._connect()
@@ -560,11 +581,18 @@ class SqliteIndexCache:
         ).fetchall()
         tracked = {_from_db_text(row[0]): row[1] for row in rows}
 
+        saved_at = self._saved_at()
+        if saved_at is None:
+            return False
+        racy_threshold = saved_at - _RACY_WINDOW_S
         for filepath, cached_mtime in tracked.items():
             fp = Path(filepath)
             if not fp.exists():
                 return False
-            if _file_mtime(fp) != cached_mtime:
+            mtime = _file_mtime(fp)
+            if mtime != cached_mtime:
+                return False
+            if _RACY_WINDOW_S > 0 and mtime >= racy_threshold:
                 return False
 
         # Detect additions and removals, including files newly excluded by gitignore.
