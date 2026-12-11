@@ -2266,9 +2266,13 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
             paths_to_try = [
                 task_path,  # As-is
                 tasks_dir / task_path,  # Relative to tasks dir
-                tasks_dir / task_path.name,  # Just the filename
                 repo_root / task_path,  # Relative to repo root
             ]
+            # Match by filename only for a bare filename. A path with a
+            # directory (tasks/archive/x.md) names one file; matching the
+            # live task of the same name would edit a different file.
+            if task_path.parent == Path("."):
+                paths_to_try.append(tasks_dir / task_path.name)
             # Try to find task by any of the paths
             task = None
             for path in paths_to_try:
