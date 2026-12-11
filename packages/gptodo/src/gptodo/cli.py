@@ -7287,7 +7287,18 @@ def subtask_cmd(
         return
 
     # Update parent task's spawned_tasks and coordination_mode
-    _update_parent_task(parent_task.path, created_tasks, mode)
+    from gptodo.lifecycle import TransitionError
+    from yaml import YAMLError
+
+    try:
+        _update_parent_task(parent_task.path, created_tasks, mode)
+    except (TransitionError, OSError, YAMLError) as exc:
+        raise click.ClickException(
+            f"Could not update parent {parent_task.id}: {exc}. "
+            f"Created child files retained: {', '.join(created_tasks)}. "
+            "Repair the parent and add these IDs to spawned_tasks manually; "
+            "rerunning subtask skips existing child files."
+        ) from exc
 
     console.print(f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]")
     console.print(f"  Coordination mode: {mode}")

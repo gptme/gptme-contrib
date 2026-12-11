@@ -1,5 +1,6 @@
 """`gptodo subtask` updates the parent's spawned_tasks without corrupting it (#3067)."""
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
@@ -53,10 +54,40 @@ def test_indented_block_list_is_not_folded_into_previous_key(tmp_path, monkeypat
 
 
 def test_flow_list_still_merges_without_duplicates(tmp_path, monkeypatch):
-    parent = setup(tmp_path, monkeypatch, "spawned_tasks: [child-a, child-b]\n")
+    # child-c is already referenced, but its file is missing and will be created.
+    parent = setup(tmp_path, monkeypatch, "spawned_tasks: [child-a, child-b, child-c]\n")
     assert subtask("child-c").exit_code == 0
     assert meta(parent)["spawned_tasks"] == ["child-a", "child-b", "child-c"]
     assert meta(parent)["coordination_mode"] == "parallel"
+
+
+@pytest.mark.parametrize("failure", ["invalid-yaml", "missing-parent", "refused"])
+def test_parent_update_failure_reports_retained_children(tmp_path, monkeypatch, failure):
+    from gptodo import lifecycle
+
+    parent = setup(tmp_path, monkeypatch, "")
+    mutate_task = lifecycle.mutate_task
+
+    def fail_update(path, **kwargs):
+        # Simulate the parent changing after load_tasks but before the locked read.
+        if failure == "invalid-yaml":
+            parent.write_text("---\nspawned_tasks: [\n---\n# Parent\n")
+        elif failure == "missing-parent":
+            parent.unlink()
+        else:
+            raise lifecycle.TransitionError("parent update refused")
+        return mutate_task(path, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "mutate_task", fail_update)
+    result = subtask("child-c", "child-d")
+    assert result.exit_code == 1, result.output
+    assert "Could not update parent parent" in result.output
+    assert "retained" in result.output
+    assert "child-c" in result.output and "child-d" in result.output
+    assert "Traceback" not in result.output
+    assert "Created 2 subtasks from" not in result.output
+    for name in ("child-c", "child-d"):
+        assert meta(parent.parent / f"{name}.md")["spawned_from"] == "parent"
 
 
 def test_new_parent_records_each_created_child_once(tmp_path, monkeypatch):
