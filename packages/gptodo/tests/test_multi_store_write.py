@@ -147,6 +147,51 @@ def test_path_outside_every_store_is_refused(stores, tmp_path):
     assert _state(outside) == "todo"
 
 
+@pytest.mark.parametrize("task_id", ["2.md", "2027.md"])
+def test_all_digit_filename_routes_by_name(stores, task_id):
+    personal, team = stores
+    named = _task(personal if task_id == "2.md" else team, task_id.removesuffix(".md"))
+    result = _run("edit", task_id, "--set", "priority", "high")
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(named).metadata["priority"] == "high"
+    for store in (personal, team):
+        for path in store.glob("*.md"):
+            if path != named:
+                assert "priority" not in frontmatter.load(path).metadata
+
+
+def test_missing_numeric_filename_does_not_edit_a_list_row(stores):
+    personal, team = stores
+    result = _run("edit", "2.md", "--set", "priority", "high")
+    assert result.exit_code == 2
+    assert "not inside any store" in result.output
+    for store in (personal, team):
+        for path in store.glob("*.md"):
+            assert "priority" not in frontmatter.load(path).metadata
+
+
+def test_existing_numeric_file_outside_stores_is_not_redirected(stores, tmp_path):
+    personal, _ = stores
+    named = _task(personal, "2")
+    outside = _task(tmp_path, "2")
+    result = _run("edit", "2.md", "--set", "priority", "high")
+    assert result.exit_code == 2
+    assert "not inside any store" in result.output
+    assert "priority" not in frontmatter.load(named).metadata
+    assert "priority" not in frontmatter.load(outside).metadata
+
+
+def test_ambiguous_numeric_filename_requires_a_store(stores):
+    personal, team = stores
+    for store in (personal, team):
+        _task(store, "2")
+    result = _run("edit", "2.md", "--set", "priority", "high")
+    assert result.exit_code == 2
+    assert "exists in several stores" in result.output
+    for store in (personal, team):
+        assert "priority" not in frontmatter.load(store / "2.md").metadata
+
+
 def test_all_digit_task_name_wins_over_row_number(stores):
     """A task named 2.md or 2027.md resolves by name, not by list row (#3070)."""
     personal, team = stores

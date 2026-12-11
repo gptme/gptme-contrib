@@ -42,17 +42,19 @@ def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str,
     raise ValueError(f"unknown store {name!r} (known: {known})")
 
 
-def _is_bare_filename(task_id: str) -> bool:
+def _is_bare_filename(task_id: str, stores: List[Tuple[str, Path]]) -> bool:
     """True for ``deploy.md`` typed as a name rather than as a path to a file.
 
     Only a name that names no existing file is rewritten. A real file outside
     every store stays a path, so it is refused instead of silently editing a
-    same-named task in a store. A numeric ``<n>.md`` is never rewritten: a
-    ``.md`` suffix marks a file, not a ``list`` row number.
+    same-named task in a store. A numeric ``<n>.md`` is rewritten only when
+    a store holds that task, so a missing filename cannot select a list row.
     """
     if not task_id.endswith(".md") or Path(task_id).name != task_id:
         return False
-    if task_id.removesuffix(".md").isdigit():
+    if task_id.removesuffix(".md").isdigit() and not any(
+        (directory / task_id).exists() for _, directory in stores
+    ):
         return False
     return not Path(task_id).expanduser().exists()
 
@@ -78,7 +80,7 @@ def route_task_ids(
     bare_ids: List[str] = []
     by_date: List[TaskInfo] | None = None
     for task_id in task_ids:
-        if _is_bare_filename(task_id):
+        if _is_bare_filename(task_id, stores):
             task_id = task_id.removesuffix(".md")
         name, sep, rest = task_id.partition(":")
         # A task named like a number (2.md) wins over row numbering, as in
