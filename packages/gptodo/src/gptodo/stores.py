@@ -67,7 +67,8 @@ def route_task_ids(
     """Find the one store that owns ``task_ids`` and return it with bare ids.
 
     ``store:id`` names the store explicitly. A plain id resolves to the store
-    whose directory holds ``<id>.md``; an id in several stores is ambiguous.
+    whose directory holds ``<id>.md``, else to the store whose archive holds it;
+    an id in several stores is ambiguous.
     A plain id found nowhere routes to the default (first) store, so the
     command reports it as not found there. A numeric id is the number ``list``
     shows over the merged stores; it resolves to that task's store and name. A ``.md`` path routes to the store
@@ -116,6 +117,14 @@ def route_task_ids(
             bare_ids.append(task_id)
         else:
             matches = [s for s in stores if (s[1] / f"{task_id}.md").exists()]
+            if not matches:
+                # Not live anywhere: route to the store that archived it, as
+                # single-store ``show`` finds ``archive/**/<id>.md`` (#3074).
+                matches = [
+                    s
+                    for s in stores
+                    if _LazyArchiveTasks({}, s[1] / "archive").has_archived(task_id)
+                ]
             if len(matches) > 1:
                 options = ", ".join(f"{n}:{task_id}" for n, _ in matches)
                 raise ValueError(

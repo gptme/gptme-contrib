@@ -88,3 +88,34 @@ def test_malformed_tasks_path_is_a_usage_error(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, ["list", "--json"])
     assert result.exit_code == 2
     assert "NAME=DIR" in result.output
+
+
+@pytest.fixture
+def tasks_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """Two stores named ``tasks`` (``show`` routes into one store's repo)."""
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.delenv("TASKS_REPO_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    me, team = tmp_path / "me" / "tasks", tmp_path / "team" / "tasks"
+    _task(me, "write-report")
+    _task(team, "deploy")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={me}:team={team}")
+    return me, team
+
+
+def test_show_plain_id_finds_task_archived_in_non_default_store(tasks_stores):
+    """gptme-contrib#3074: route an archived id to the store that archived it."""
+    _, team = tasks_stores
+    _task(team / "archive" / "2026", "old-release", state="done")
+    result = CliRunner().invoke(cli, ["show", "old-release"])
+    assert result.exit_code == 0, result.output
+    assert "old-release" in result.output
+
+
+def test_plain_id_archived_in_two_stores_is_ambiguous(tasks_stores):
+    me, team = tasks_stores
+    _task(me / "archive", "old-release", state="done")
+    _task(team / "archive", "old-release", state="done")
+    result = CliRunner().invoke(cli, ["show", "old-release"])
+    assert result.exit_code != 0
+    assert "several stores" in result.output + str(result.exception)
