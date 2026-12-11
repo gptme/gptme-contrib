@@ -7287,7 +7287,18 @@ def subtask_cmd(
         return
 
     # Update parent task's spawned_tasks and coordination_mode
-    _update_parent_task(parent_task.path, created_tasks, mode)
+    from gptodo.lifecycle import TransitionError
+    from yaml import YAMLError
+
+    try:
+        _update_parent_task(parent_task.path, created_tasks, mode)
+    except (TransitionError, OSError, YAMLError) as exc:
+        raise click.ClickException(
+            f"Could not update parent {parent_task.id}: {exc}. "
+            f"Created child files retained: {', '.join(created_tasks)}. "
+            "Repair the parent and add these IDs to spawned_tasks manually; "
+            "rerunning subtask skips existing child files."
+        ) from exc
 
     console.print(f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]")
     console.print(f"  Coordination mode: {mode}")
@@ -7295,45 +7306,27 @@ def subtask_cmd(
 
 
 def _update_parent_task(parent_path: Path, new_subtasks: list[str], coordination_mode: str):
-    """Update parent task with spawned_tasks and coordination_mode."""
-    import re
+    """Update parent task with spawned_tasks and coordination_mode.
 
-    content = parent_path.read_text()
+    Goes through the locked lifecycle writer instead of line regexes, so a
+    block-style ``spawned_tasks`` list (what yaml.dump writes) and names with
+    commas round-trip, and no other key changes (gptme-contrib#3067).
+    """
+    from gptodo.lifecycle import TransitionError, mutate_task
 
-    # Find the frontmatter section
-    match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
-    if not match:
-        return
+    def prepare(post):
+        existing = post.metadata.get("spawned_tasks") or []
+        if isinstance(existing, str):
+            existing = [existing]
+        elif not isinstance(existing, list):
+            raise TransitionError("spawned_tasks must be a list or a task ID string")
+        merged = list(dict.fromkeys([*(str(t) for t in existing), *new_subtasks]))
+        return [
+            ("set", "spawned_tasks", merged),
+            ("set", "coordination_mode", coordination_mode),
+        ]
 
-    frontmatter_text = match.group(1)
-    rest = content[match.end() :]
-
-    # Parse existing spawned_tasks if any
-    existing_spawned = []
-    spawned_match = re.search(r"^spawned_tasks:\s*\[(.*?)\]", frontmatter_text, re.MULTILINE)
-    if spawned_match:
-        existing = spawned_match.group(1)
-        if existing.strip():
-            existing_spawned = [t.strip().strip("'\"") for t in existing.split(",")]
-
-    # Combine with new tasks (avoid duplicates)
-    all_subtasks = list(dict.fromkeys(existing_spawned + new_subtasks))
-
-    # Update frontmatter
-    # Remove old spawned_tasks line if exists
-    frontmatter_text = re.sub(r"^spawned_tasks:.*\n?", "", frontmatter_text, flags=re.MULTILINE)
-    # Remove old coordination_mode line if exists
-    frontmatter_text = re.sub(r"^coordination_mode:.*\n?", "", frontmatter_text, flags=re.MULTILINE)
-
-    # Add new fields
-    subtasks_str = ", ".join(all_subtasks)
-    frontmatter_text = frontmatter_text.rstrip() + "\n"
-    frontmatter_text += f"spawned_tasks: [{subtasks_str}]\n"
-    frontmatter_text += f"coordination_mode: {coordination_mode}\n"
-
-    # Reconstruct file
-    new_content = f"---\n{frontmatter_text}---{rest}"
-    parent_path.write_text(new_content)
+    mutate_task(parent_path, prepare=prepare, completion_effects=False)
 
 
 # ============================================================================
