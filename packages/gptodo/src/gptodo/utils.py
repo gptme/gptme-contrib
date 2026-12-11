@@ -2615,11 +2615,15 @@ def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
         logger.warning("Could not save cache: %s", e)
 
 
-def extract_external_urls(task: TaskInfo) -> List[str]:
-    """Extract external URLs from task's requires, related, and tracking fields."""
-    urls = []
+def extract_tracking_urls(task: TaskInfo) -> List[str]:
+    """Extract the external URLs a task *owns* through its ``tracking`` field.
 
-    # Check tracking field (full URLs)
+    Ownership is what ``status --github`` and ``import`` use to decide whether
+    an issue already has a task. A ``related`` or ``blocks`` URL is only a
+    reference: a task that mentions issue #7 does not track it, so #7 still
+    needs its own task.
+    """
+    urls = []
     tracking = task.metadata.get("tracking")
     if tracking:
         if isinstance(tracking, list):
@@ -2628,6 +2632,12 @@ def extract_external_urls(task: TaskInfo) -> List[str]:
                     urls.append(item)
         elif isinstance(tracking, str) and tracking.startswith(("http://", "https://")):
             urls.append(tracking)
+    return urls
+
+
+def extract_external_urls(task: TaskInfo) -> List[str]:
+    """Extract external URLs from task's tracking, blocks, and related fields."""
+    urls = extract_tracking_urls(task)
 
     # Check blocks field
     blocks = task.metadata.get("blocks")

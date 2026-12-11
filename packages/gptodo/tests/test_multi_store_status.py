@@ -187,3 +187,63 @@ def test_import_reports_malformed_stores_as_usage_error(tmp_path, monkeypatch, i
     assert result.exit_code == 2, result.output
     assert "Error:" in result.output
     assert not (tmp_path / "tasks").exists()
+
+
+@pytest.mark.parametrize("field", ["related", "blocks"])
+@pytest.mark.parametrize("as_list", [False, True])
+@pytest.mark.parametrize("multi_store", [False, True])
+def test_status_and_import_agree_a_reference_is_not_tracking(
+    tmp_path, monkeypatch, field, as_list, multi_store
+):
+    """gptme-contrib#3155: a related/blocks URL references an issue, it does not own it.
+
+    status --github must report the issue untracked, import must create its
+    task, and afterwards status must count it tracked.
+    """
+    import gptodo.cli as gcli
+
+    monkeypatch.delenv("TASKS_REPO_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    if multi_store:
+        tasks_dir = tmp_path / "team" / "tasks"
+        tasks_dir.mkdir(parents=True)
+        (tmp_path / "me" / "tasks").mkdir(parents=True)
+        monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+        monkeypatch.setenv(
+            "GPTODO_TASKS_PATH",
+            f"me={tmp_path / 'me' / 'tasks'}{os.pathsep}team={tasks_dir}",
+        )
+    else:
+        tasks_dir = tmp_path / "tasks"
+        tasks_dir.mkdir()
+        monkeypatch.delenv("GPTODO_TASKS_PATH", raising=False)
+        monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks_dir))
+
+    url = "https://github.com/o/r/issues/7"
+    value = f"['{url}']" if as_list else url
+    (tasks_dir / "umbrella.md").write_text(
+        f"---\nstate: todo\ncreated: 2026-12-01T10:00:00+00:00\n{field}: {value}\n"
+        "---\n\n# umbrella\n"
+    )
+    monkeypatch.setattr(
+        gcli,
+        "fetch_github_issues",
+        lambda *args, **kw: [
+            {"number": 7, "title": "Login broken", "tracking_ref": url, "url": url}
+        ],
+    )
+    runner = CliRunner()
+    status = runner.invoke(cli, ["status", "--github", "--repo", "o/r"], catch_exceptions=False)
+    assert status.exit_code == 0, status.output
+    assert "1 untracked, 0 already in tasks" in status.output
+
+    args = ["import", "--source", "github", "--repo", "o/r", "--json"]
+    if multi_store:
+        args.extend(["--store", "team"])
+    result = runner.invoke(cli, args, catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    assert [i["tracking_ref"] for i in json.loads(result.output)["imported"]] == [url]
+
+    status = runner.invoke(cli, ["status", "--github", "--repo", "o/r"], catch_exceptions=False)
+    assert status.exit_code == 0, status.output
+    assert "all 1 open issues tracked" in status.output
