@@ -11,10 +11,47 @@ class TaskStoreConfigError(ValueError):
     """Invalid named-store configuration for dashboard generation."""
 
 
+# Win32 device names, matched against the stem before the first '.' so
+# `NUL`, `con`, and `nul.x` are all rejected. `console` and `COM10` stay valid.
+# COM0/LPT0 are reserved alongside COM1-9/LPT1-9 (MSDN: Naming Files, Paths,
+# and Namespaces).
+_WIN32_DEVICE_STEMS = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(0, 10)}
+    | {f"lpt{i}" for i in range(0, 10)}
+)
+
+
 def validate_store_name(name: str) -> None:
     """Require a safe, non-reserved dashboard URL component."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", "..", "index.html"):
+    # Win32 strips trailing dots from path components, so `work.` and `work`
+    # are the same directory on NTFS even though casefold() treats them as distinct.
+    # Device names (`CON`, `NUL`, `COM0`, `LPT0`, …) cannot be created as
+    # normal directories, in any case and with or without an extension.
+    stem = name.split(".", 1)[0].casefold()
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+        or name.endswith(".")
+        or name.casefold() in (".", "..", "index.html")
+        or stem in _WIN32_DEVICE_STEMS
+    ):
         raise TaskStoreConfigError(f"invalid task store name {name!r}")
+
+
+def _reject_casefolded_store_collisions(stores: list[tuple[str, Path]] | None) -> None:
+    """Reject names that would collide as ``tasks/<store>/`` on APFS/NTFS."""
+    if not stores:
+        return
+    seen: dict[str, str] = {}
+    for name, _ in stores:
+        key = name.casefold()
+        previous = seen.get(key)
+        if previous is not None:
+            raise TaskStoreConfigError(
+                f"task store name {name!r} collides with {previous!r} "
+                "on case-insensitive filesystems"
+            )
+        seen[key] = name
 
 
 def get_task_stores() -> list[tuple[str, Path]] | None:
@@ -23,6 +60,7 @@ def get_task_stores() -> list[tuple[str, Path]] | None:
         stores = _discover_task_stores()
         for name, _ in stores or []:
             validate_store_name(name)
+        _reject_casefolded_store_collisions(stores)
         return stores
     except ValueError as exc:
         raise TaskStoreConfigError(str(exc)) from exc

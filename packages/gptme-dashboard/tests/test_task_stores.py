@@ -1,5 +1,7 @@
 """Source provenance and dependency isolation for task overlays."""
 
+import os
+
 import pytest
 from click.testing import CliRunner
 
@@ -154,7 +156,115 @@ def test_single_store_preserves_logical_source_paths(tmp_path, monkeypatch, fall
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("name", ["my store", "work#1", "index.html"])
+def test_casefold_store_names_are_rejected_at_discovery(tmp_path, monkeypatch, fallback):
+    import sys
+
+    from gptme_dashboard.generate import scan_tasks
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    work = tmp_path / "a"
+    other = tmp_path / "b"
+    work.mkdir()
+    other.mkdir()
+    (work / "deploy.md").write_text("---\nstate: active\n---\n# Work deploy\n")
+    (other / "deploy.md").write_text("---\nstate: active\n---\n# work deploy\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"Work={work}{os.pathsep}work={other}")
+    with pytest.raises(ValueError, match="collides with"):
+        scan_tasks(tmp_path, task_stores_from_env=True)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_casefold_store_names_do_not_overwrite_pages(tmp_path, monkeypatch, fallback):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    work = tmp_path / "a"
+    other = tmp_path / "b"
+    work.mkdir()
+    other.mkdir()
+    (work / "deploy.md").write_text("---\nstate: active\n---\n# Work deploy\n")
+    (other / "deploy.md").write_text("---\nstate: active\n---\n# work deploy\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"Work={work}{os.pathsep}work={other}")
+    output = tmp_path / "site"
+    with pytest.raises(ValueError, match="collides with"):
+        generate(workspace, output, task_stores_from_env=True)
+    assert not list(output.rglob("*.html"))
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_mixed_case_distinct_store_names_are_kept(tmp_path, monkeypatch, fallback):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    work = tmp_path / "WorkTasks"
+    personal = tmp_path / "personalTasks"
+    work.mkdir()
+    personal.mkdir()
+    (work / "deploy.md").write_text("---\nstate: active\n---\n# Deploy\n")
+    (personal / "inbox.md").write_text("---\nstate: active\n---\n# Inbox\n")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"Work={work}{os.pathsep}personal={personal}")
+    output = tmp_path / "site"
+    data = generate(workspace, output, task_stores_from_env=True)
+    assert sorted(t["store"] for t in data["tasks"]) == ["Work", "personal"]
+    assert (output / "tasks/Work/deploy.html").exists()
+    assert (output / "tasks/personal/inbox.html").exists()
+
+
+@pytest.mark.parametrize("html", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_cli_casefold_store_collision_is_usage_error(tmp_path, monkeypatch, html, fallback):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    work = tmp_path / "a"
+    other = tmp_path / "b"
+    work.mkdir()
+    other.mkdir()
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"Work={work}{os.pathsep}work={other}")
+    args = ["generate", "--workspace", str(tmp_path), "--task-stores-from-env", "--json"]
+    if html:
+        args += ["--output", str(tmp_path / "site")]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert "Error:" in result.output
+    assert "Traceback" not in result.output
+    assert "collides with" in result.output
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "my store",
+        "work#1",
+        "index.html",
+        "INDEX.HTML",
+        "Index.html",
+        "work.",
+        "foo..",
+        "CON",
+        "nul",
+        "aux",
+        "COM0",
+        "COM1",
+        "lpt0",
+        "lpt9",
+        "nul.x",
+        "lpt0.x",
+    ],
+)
 def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fallback, name):
     import sys
 
@@ -166,6 +276,13 @@ def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fal
     monkeypatch.setenv("GPTODO_TASKS_PATH", f"{name}={tmp_path / 'missing'}")
     with pytest.raises(ValueError, match="invalid task store name"):
         scan_tasks(tmp_path, task_stores_from_env=True)
+
+
+@pytest.mark.parametrize("name", ["console", "COM10", "printer", "nullish"])
+def test_win32_device_prefix_is_not_overmatched(name):
+    from gptme_dashboard.task_stores import validate_store_name
+
+    validate_store_name(name)
 
 
 @pytest.mark.parametrize("html", [False, True])
