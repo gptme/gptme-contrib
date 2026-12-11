@@ -2483,6 +2483,14 @@ def watch(interval: int, fix: bool, once: bool, verbose: bool):
         parse_waiting_for,
     )
 
+    # A non-positive interval makes the sleep loop below (`for _ in range(interval)`)
+    # return at once, so the daemon fires a check per iteration instead of one per
+    # interval. `gptodo gate watch` already refuses the same value; do it here too.
+    if interval < 1:
+        raise click.BadParameter(
+            f"interval must be a positive number of seconds, got {interval}"
+        )
+
     console = Console()
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
