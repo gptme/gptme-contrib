@@ -3073,12 +3073,13 @@ def test_recent_transcript_strips_reminders_before_limiting(
     ]
     transcript.write_text("\n".join(map(json.dumps, entries)) + "\n")
 
-    expected = first[:800] + "\n" + latest.replace(reminder, "")[:800]
+    latest_prefix = latest.replace(reminder, "")[:800]
+    expected = first[: max_total_chars - len(latest_prefix) - 1] + "\n" + latest_prefix
     assert (
         hook.extract_recent_transcript_text(
             str(transcript), max_messages=2, max_total_chars=max_total_chars
         )
-        == expected[:max_total_chars]
+        == expected
     )
 
 

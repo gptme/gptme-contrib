@@ -256,6 +256,8 @@ try:
     if _HOOK_DIR not in sys.path:
         sys.path.insert(0, _HOOK_DIR)
     from shell_match_text import strip_quoted_spans as _strip_quoted_spans
+    from transcript_window import message_tool_results as _message_tool_results
+    from transcript_window import select_window as _select_window
 
     _SHELL_MATCH_AVAILABLE = True
 except ImportError:
@@ -263,7 +265,7 @@ except ImportError:
 
 try:
     if not _SHELL_MATCH_AVAILABLE:
-        raise ImportError("copy shell_match_text.py alongside match-lessons.py")
+        raise ImportError("copy shell_match_text.py and transcript_window.py alongside")
     from gptme_rag.lesson_matcher import (
         BM25_MIN_RAW as _BM25_MIN_RAW,
     )
@@ -334,9 +336,10 @@ except ImportError as exc:
 def _warn_dependency_missing() -> None:
     print(
         "Warning: dependency_missing: cannot import hook dependencies "
-        f"(shell_match_text, gptme_rag.lesson_matcher) with {sys.executable}: "
+        f"(shell_match_text, transcript_window, gptme_rag.lesson_matcher) with "
+        f"{sys.executable}: "
         f"{_GPTME_RAG_IMPORT_ERROR}. Install gptme-rag in the workspace venv, "
-        "use its interpreter, and copy shell_match_text.py alongside the hook.",
+        "use its interpreter, and copy the hook's helper modules alongside it.",
         file=sys.stderr,
     )
 
@@ -1691,7 +1694,7 @@ def extract_recent_transcript_text(
     max_chars_per_message: int = 800,
     max_total_chars: int = 1500,
 ) -> str:
-    """Extract text from the most recent tool result in the transcript.
+    """Extract text from the most recent tool-result message in the transcript.
 
     Broadens lesson matching beyond tool input — lessons can be triggered by
     keywords appearing in tool outputs (e.g. "merge conflicts" in a Bash
@@ -1709,12 +1712,16 @@ def extract_recent_transcript_text(
     happened" lesson triggers.
 
     Skips: system prompt, assistant text blocks, tool_use inputs.
-    Includes: tool_result content strings only (most recent).
+    Includes: tool_result content (string, or the text blocks of a list),
+    most recent message only. Parallel results in one message share a window
+    entry; an all-empty result message still replaces the window. Each sibling
+    gets its own character budget. The total cap prioritizes newer results'
+    prefixes, then returns the retained text in transcript order.
     """
     if not transcript_path or max_messages <= 0:
         return ""
     try:
-        recent: deque[str] = deque(maxlen=max_messages)
+        recent: deque[list[str]] = deque(maxlen=max_messages)
         with open(transcript_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -1730,31 +1737,15 @@ def extract_recent_transcript_text(
                 role = message.get("role", "")
                 content = message.get("content", "")
 
-                # Tool result content only (skip assistant text — too noisy)
+                # Tool result content only (skip assistant text — too noisy).
+                # Parallel siblings share one window entry: an empty/image
+                # sibling must not evict useful text, but an all-empty message
+                # still clears stale output from the previous message (#3063).
                 if entry_type == "user" and role == "user":
-                    if isinstance(content, list):
-                        for block in content:
-                            if (
-                                isinstance(block, dict)
-                                and block.get("type") == "tool_result"
-                            ):
-                                tool_content = block.get("content", "")
-                                if (
-                                    isinstance(tool_content, str)
-                                    and tool_content[:max_chars_per_message].strip()
-                                ):
-                                    recent.append(tool_content)
+                    if results := _message_tool_results(content):
+                        recent.append(results)
 
-        # Strip complete reminders from each selected result before slicing:
-        # otherwise the slice can remove the closing tag and leave injected
-        # lesson text in the next match query (gptme-contrib#341, #2515).
-        combined = "\n".join(
-            re.sub(
-                r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL
-            )[:max_chars_per_message]
-            for text in recent
-        )
-        return combined[:max_total_chars]
+        return _select_window(recent, max_chars_per_message, max_total_chars)
     except TimeoutError:
         raise  # hook budget alarm: must reach the top-level handler
     except Exception:

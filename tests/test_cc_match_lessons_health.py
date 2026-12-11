@@ -14,9 +14,8 @@ HOOK = Path(__file__).parents[1] / "scripts/claude-code-hooks/match-lessons.py"
 
 @pytest.fixture(autouse=True)
 def copy_hook_helper(tmp_path):
-    shutil.copyfile(
-        HOOK.with_name("shell_match_text.py"), tmp_path / "shell_match_text.py"
-    )
+    for helper in ("shell_match_text.py", "transcript_window.py"):
+        shutil.copyfile(HOOK.with_name(helper), tmp_path / helper)
 
 
 @pytest.fixture
