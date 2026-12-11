@@ -265,12 +265,15 @@ def check_comment(ref: str, pattern: str) -> tuple[bool, str | None]:
                 "gh",
                 "api",
                 f"repos/{owner}/{repo}/issues/{number}/comments",
+                # Without --paginate gh returns only the first 30 comments,
+                # and on busy threads the newest ones are what a wait wants.
+                "--paginate",
                 "--jq",
                 ".[].body",
             ],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
         )
 
         if result.returncode != 0:
