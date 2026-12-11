@@ -238,12 +238,16 @@ def transform_post(
                     f"Cannot {op} {field}: expected a list, got {type(current).__name__}"
                 )
             if op == "add":
-                # Match as removal does, without hashing: hand-written items can
-                # be mappings (related: [{url: ...}]) or YAML-typed scalars.
+                # Dedupe by equality, not hashing: hand-written items can be
+                # mappings (related: [{url: ...}]), which dict.fromkeys rejects.
                 merged: list[Any] = []
-                for item in current + [value]:
-                    if not any(_list_item_matches(existing, item) for existing in merged):
+                for item in current:
+                    if item not in merged:
                         merged.append(item)
+                # Only the incoming CLI value is a selector; preserve distinct
+                # stored types such as 2026 and "2026" in the existing list.
+                if not any(_list_item_matches(item, value) for item in merged):
+                    merged.append(value)
                 post.metadata[field] = merged
             else:
                 post.metadata[field] = [x for x in current if not _list_item_matches(x, value)]

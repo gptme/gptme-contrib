@@ -930,3 +930,17 @@ def test_edit_add_deduplicates_yaml_typed_list_items(tmp_path, monkeypatch, valu
 
     assert result.exit_code == 0, result.output
     assert frontmatter.load(path).metadata["tags"] == before
+
+
+@pytest.mark.parametrize("items", ['2026, "2026"', '"2026", 2026'])
+def test_edit_add_preserves_distinct_stored_scalar_types(tmp_path, monkeypatch, items):
+    """Selector matching must not normalize unrelated existing quoted entries."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", f"state: todo\ntags: [{items}]"))
+    before = frontmatter.load(path).metadata["tags"]
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", "--add", "tag", "infra"])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).metadata["tags"] == before + ["infra"]
