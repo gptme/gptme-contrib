@@ -466,6 +466,18 @@ def test_build_pretool_match_text_command(hook):
     assert "git rebase origin/master" in text
 
 
+def test_double_quote_inside_single_quotes_keeps_command(hook):
+    """gptme/gptme-contrib#3062: `tr -d '"'` must not open a fake double-quoted
+    span that swallows `git push --force` and exposes the quoted `done`."""
+    cmd = (
+        "jq -r '.body' f.json | tr -d '\"' && git push --force origin master"
+        ' && echo "done"'
+    )
+    text = hook.build_pretool_match_text("Bash", {"command": cmd})
+    assert "git push --force" in text, repr(text)
+    assert "done" not in text, repr(text)
+
+
 def test_build_pretool_match_text_multiple_fields(hook):
     """Multiple known fields are all included in output."""
     text = hook.build_pretool_match_text(

@@ -1655,10 +1655,11 @@ def _strip_quoted_spans(text: str) -> str:
     # The operator line itself is kept (it holds the real command); only the body
     # and terminator go. An unterminated heredoc drops everything after its line.
     text = _HEREDOC_RE.sub(r"\g<head>", text)
-    # Double-quoted spans (handle backslash escapes inside them)
-    text = re.sub(r'"(?:[^"\\]|\\.)*"', " ", text)
-    # Single-quoted spans (no escapes inside single quotes in POSIX shell)
-    text = re.sub(r"'[^']*'", " ", text)
+    # One left-to-right pass so the earliest quote wins: a `"` inside single
+    # quotes (`tr -d '"'`) must not open a fake double-quoted span that eats
+    # real command tokens. Double-quoted spans honour backslash escapes; single
+    # quotes have none in POSIX shell.
+    text = re.sub(r"'[^']*'" + "|" + r'"(?:[^"\\]|\\.)*"', " ", text)
     return text
 
 
