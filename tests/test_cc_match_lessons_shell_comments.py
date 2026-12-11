@@ -5,6 +5,11 @@ import pytest
 from tests.test_cc_match_lessons import HOOK_PATH, load_hook
 
 
+@pytest.fixture
+def hook():
+    return load_hook(HOOK_PATH)
+
+
 @pytest.mark.parametrize(
     "word",
     ["${v:- #}", "${v:-${w:- #}}", "${v:- \\} #}", "${v:- '#' #}"],
@@ -20,3 +25,44 @@ def test_comment_after_parameter_expansion_is_removed():
     text = hook._strip_quoted_spans("echo ${v:- #} # don't match this\ngit status")
     assert "don't" not in text
     assert "git status" in text
+
+
+def test_double_quote_inside_single_quotes_keeps_command(hook):
+    """gptme/gptme-contrib#3062: `tr -d '"'` must not open a fake double-quoted
+    span that swallows `git push --force` and exposes the quoted `done`."""
+    cmd = (
+        "jq -r '.body' f.json | tr -d '\"' && git push --force origin master"
+        ' && echo "done"'
+    )
+    text = hook.build_pretool_match_text("Bash", {"command": cmd})
+    assert "git push --force" in text, repr(text)
+    assert "done" not in text, repr(text)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        r"echo don\'t && ",
+        r"echo \" && ",
+        "# don't match this comment\n",
+        "echo ok;# don't match this comment\n",
+    ],
+)
+def test_nonquoting_quotes_keep_command(hook, prefix):
+    cmd = prefix + 'git push --force && git commit -m "it\'s done"'
+    text = hook.build_pretool_match_text("Bash", {"command": cmd})
+    assert "git push --force" in text, repr(text)
+    assert "done" not in text, repr(text)
+
+
+@pytest.mark.parametrize("word", ["foo#bar", "'foo'#bar", r"foo\ #bar", r"\#bar"])
+def test_hash_inside_word_is_not_a_comment(hook, word):
+    text = hook._strip_quoted_spans(f"echo {word} && git push --force")
+    assert "#bar" in text
+    assert "git push --force" in text
+
+
+def test_line_continuation_preserves_comment_boundary(hook):
+    # After an escaped newline, # is a comment only if it began a shell word.
+    assert hook._strip_quoted_spans("echo \\\n# don't match this") == "echo \\\n"
+    assert "#bar" in hook._strip_quoted_spans("echo foo\\\n#bar")

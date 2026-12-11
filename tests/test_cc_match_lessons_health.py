@@ -12,6 +12,13 @@ import pytest
 HOOK = Path(__file__).parents[1] / "scripts/claude-code-hooks/match-lessons.py"
 
 
+@pytest.fixture(autouse=True)
+def copy_hook_helper(tmp_path):
+    shutil.copyfile(
+        HOOK.with_name("shell_match_text.py"), tmp_path / "shell_match_text.py"
+    )
+
+
 @pytest.fixture
 def cli(tmp_path):
     # Copy outside any real workspace so discovery cannot use the developer's brain.
