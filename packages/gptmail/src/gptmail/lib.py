@@ -33,6 +33,7 @@ Example:
 """
 
 import email.charset
+import errno
 import hashlib
 import html
 import inspect
@@ -2699,8 +2700,11 @@ class AgentEmail:
                 except OSError as e:
                     print(f"Error processing {msg_path}: {e}")
                     failed += 1
-                    # A rename race or storage failure says nothing about the
-                    # message content. Leave it eligible for the next sync.
+                    # An overlong Message-ID cannot become a valid filename on
+                    # retry. Other I/O failures (including permissions) may be
+                    # repaired without changing the message.
+                    if e.errno == errno.ENAMETOOLONG:
+                        processed_files.add(maildir_filename)
                     continue
                 except Exception as e:
                     print(f"Error processing {msg_path}: {e}")

@@ -91,3 +91,17 @@ def test_missing_message_id_remains_permanently_processed(
     capsys.readouterr()
     agent.sync_from_maildir("inbox")
     assert "No Message-ID" not in capsys.readouterr().out
+
+
+def test_overlong_message_id_is_not_retried_forever(
+    maildir_agent: tuple[AgentEmail, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent, source, _ = maildir_agent
+    source.write_text(RAW.replace("<retry@example.com>", "<" + "a" * 300 + "@x>"))
+
+    agent.sync_from_maildir("inbox")
+
+    assert source.name in agent._load_sync_state("inbox")
+    assert "File name too long" in capsys.readouterr().out
+    agent.sync_from_maildir("inbox")
+    assert "File name too long" not in capsys.readouterr().out
