@@ -2696,6 +2696,12 @@ class AgentEmail:
                             self._mark_replied(in_reply_to, message_id)
                             print(f"Marked {in_reply_to} as replied by {message_id}")
 
+                except OSError as e:
+                    print(f"Error processing {msg_path}: {e}")
+                    failed += 1
+                    # A rename race or storage failure says nothing about the
+                    # message content. Leave it eligible for the next sync.
+                    continue
                 except Exception as e:
                     print(f"Error processing {msg_path}: {e}")
                     failed += 1
