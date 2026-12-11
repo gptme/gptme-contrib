@@ -246,7 +246,21 @@ def test_cli_casefold_store_collision_is_usage_error(tmp_path, monkeypatch, html
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize(
     "name",
-    ["my store", "work#1", "index.html", "INDEX.HTML", "Index.html", "work.", "foo.."],
+    [
+        "my store",
+        "work#1",
+        "index.html",
+        "INDEX.HTML",
+        "Index.html",
+        "work.",
+        "foo..",
+        "CON",
+        "nul",
+        "aux",
+        "COM1",
+        "lpt9",
+        "nul.x",
+    ],
 )
 def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fallback, name):
     import sys
@@ -259,6 +273,13 @@ def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fal
     monkeypatch.setenv("GPTODO_TASKS_PATH", f"{name}={tmp_path / 'missing'}")
     with pytest.raises(ValueError, match="invalid task store name"):
         scan_tasks(tmp_path, task_stores_from_env=True)
+
+
+@pytest.mark.parametrize("name", ["console", "COM10", "printer", "nullish"])
+def test_win32_device_prefix_is_not_overmatched(name):
+    from gptme_dashboard.task_stores import validate_store_name
+
+    validate_store_name(name)
 
 
 @pytest.mark.parametrize("html", [False, True])
