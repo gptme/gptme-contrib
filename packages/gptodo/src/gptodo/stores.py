@@ -42,17 +42,19 @@ def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str,
     raise ValueError(f"unknown store {name!r} (known: {known})")
 
 
-def _is_bare_filename(task_id: str) -> bool:
+def _is_bare_filename(task_id: str, stores: List[Tuple[str, Path]]) -> bool:
     """True for ``deploy.md`` typed as a name rather than as a path to a file.
 
     Only a name that names no existing file is rewritten. A real file outside
     every store stays a path, so it is refused instead of silently editing a
-    same-named task in a store. A numeric ``<n>.md`` is never rewritten: a
-    ``.md`` suffix marks a file, not a ``list`` row number.
+    same-named task in a store. A numeric ``<n>.md`` is rewritten only when
+    a store holds that task, so a missing filename cannot select a list row.
     """
     if not task_id.endswith(".md") or Path(task_id).name != task_id:
         return False
-    if task_id.removesuffix(".md").isdigit():
+    if task_id.removesuffix(".md").isdigit() and not any(
+        (directory / task_id).exists() for _, directory in stores
+    ):
         return False
     return not Path(task_id).expanduser().exists()
 
@@ -78,10 +80,12 @@ def route_task_ids(
     bare_ids: List[str] = []
     by_date: List[TaskInfo] | None = None
     for task_id in task_ids:
-        if _is_bare_filename(task_id):
+        if _is_bare_filename(task_id, stores):
             task_id = task_id.removesuffix(".md")
         name, sep, rest = task_id.partition(":")
-        if task_id.isdigit():
+        # A task named like a number (2.md) wins over row numbering, as in
+        # single-store commands, so an all-digit name is never misrouted.
+        if task_id.isdigit() and not any((s[1] / f"{task_id}.md").exists() for s in stores):
             # ``list`` numbers the merged tasks of every store by creation date,
             # so resolve the number the same way and route to its owner.
             if by_date is None:
@@ -105,7 +109,8 @@ def route_task_ids(
                 # act on, so a default-store fallback would edit a same-named
                 # task there instead of the file that was named.
                 raise ValueError(f"{task_id} is not inside any store in GPTODO_TASKS_PATH")
-            store = matches[0]
+            # Nested stores both contain the path; the innermost one owns it.
+            store = max(matches, key=lambda s: len(s[1].expanduser().resolve().parts))
             bare_ids.append(task_id)
         else:
             matches = [s for s in stores if (s[1] / f"{task_id}.md").exists()]
