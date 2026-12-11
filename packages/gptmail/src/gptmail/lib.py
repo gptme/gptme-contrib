@@ -63,6 +63,7 @@ from typing import Any, Dict, NamedTuple, Tuple
 
 import markdown
 
+from gptmail.body_parts import body_parts
 from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
@@ -528,6 +529,26 @@ class UnrepliedEmail(NamedTuple):
     sender: str
     date: datetime
     folder: str
+
+
+def _decoded_text(part: Message) -> str:
+    """Decoded text of one leaf part (``_part_text`` for modern parts)."""
+    if isinstance(part, EmailMessage):
+        return _part_text(part)
+    payload = part.get_payload(decode=True)
+    if isinstance(payload, bytes):
+        return payload.decode("utf-8", errors="replace")
+    return str(payload or "")
+
+
+def _body_text(msg: Message) -> str | None:
+    """The message's own body text: its inline plain parts joined in order, else
+    its HTML parts; ``None`` when it has no body text at all."""
+    plain, html = body_parts(msg)
+    parts = plain or html
+    if not parts:
+        return None
+    return "\n".join(_decoded_text(part) for part in parts)
 
 
 def _bare_address(header: str) -> str:
@@ -2307,18 +2328,9 @@ class AgentEmail:
 
         # Get message body for content comparison
         if email_msg.is_multipart():
-            body = ""
-            for part in email_msg.walk():
-                if part.get_content_type() == "text/plain":
-                    content = (
-                        _part_text(part)
-                        if isinstance(part, EmailMessage)
-                        else part.get_payload(decode=True)
-                    )
-                    if isinstance(content, bytes):
-                        content = content.decode("utf-8", errors="replace")
-                    body = content
-                    break
+            # Same extraction as the stored body, so a resynced copy compares equal.
+            plain, _ = body_parts(email_msg)
+            body = "\n".join(_decoded_text(part) for part in plain)
         else:
             body = (
                 _part_text(email_msg)
@@ -2613,33 +2625,11 @@ class AgentEmail:
 
                     # Handle multipart messages
                     if email_msg.is_multipart():
-                        # Try to find text/plain part first
-                        text_part: Message | None = None
-                        for part in email_msg.walk():
-                            if part.get_content_type() == "text/plain":
-                                text_part = part
-                                break
-
-                        # If no text/plain, try text/html
-                        if not text_part:
-                            for part in email_msg.walk():
-                                if part.get_content_type() == "text/html":
-                                    text_part = part
-                                    break
-
-                        if text_part:
-                            if isinstance(text_part, EmailMessage):
-                                body = _part_text(text_part)
-                            else:
-                                payload = text_part.get_payload(decode=True)
-                                body = (
-                                    payload.decode("utf-8", errors="replace")
-                                    if isinstance(payload, bytes)
-                                    else str(payload or "")
-                                )
-                        else:
+                        multipart_body = _body_text(email_msg)
+                        if multipart_body is None:
                             print(f"Warning: No text content found in {message_id}")
-                            body = ""
+                            multipart_body = ""
+                        body = multipart_body
                     else:
                         # Single part message
                         if isinstance(email_msg, EmailMessage):
