@@ -357,8 +357,11 @@ if __name__ == "__main__" and "--self-check" not in sys.argv[1:]:
 
 # PreToolUse throttle: minimum seconds between lesson matches
 PRETOOL_COOLDOWN_SECONDS = 15
-# Thompson sampling: weight of posterior mean in final score (additive)
-TS_WEIGHT = 1.0
+# Thompson sampling: weight of posterior mean in final score (additive).
+# Retired to 0 (ErikBjare/bob#2057): the lesson posterior is trained on an
+# unvalidated session grade and penalises lessons that fire in hard sessions.
+# ts_score is still recorded per result for audit; it no longer moves ranking.
+TS_WEIGHT = 0.0
 # Maximum lessons to inject per PreToolUse event
 MAX_PRETOOL_LESSONS = 3
 # Maximum lessons to inject per UserPromptSubmit event
