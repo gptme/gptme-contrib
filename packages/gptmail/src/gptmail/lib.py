@@ -86,8 +86,19 @@ _utf8_qp.body_encoding = email.charset.QP
 _LOCAL_SENT_RECORD = ".local-sent"
 
 
+# A same-thread reply from the same sender with an identical body is only a
+# re-delivered copy when its Date is close to the stored one; the same text sent
+# again hours later is a new message (gptme/gptme-contrib#3092).
+_SAME_THREAD_DUP_WINDOW_S = 3600
+
+
 def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
-    """Ignore local send-audit metadata, never arbitrary incoming content."""
+    """Fingerprint the whole body, ignoring whitespace, for duplicate detection.
+
+    Ignore local send-audit metadata, never arbitrary incoming content. The full
+    body is compared (not a prefix): two replies sharing long boilerplate, such as
+    an HTML preamble or a confidentiality notice, are different messages.
+    """
     if local_sent:
         body = re.sub(
             r"\n<!-- send-audit: allowlist=(?:default|wildcard|\d+) "
@@ -95,7 +106,10 @@ def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
             "",
             body,
         )
-    return "".join(body[:200].split())
+    normalized = "".join(body.split())
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 class _HTMLTextCollector(HTMLParser):
@@ -2344,7 +2358,7 @@ class AgentEmail:
             if isinstance(body, bytes):
                 body = body.decode("utf-8", errors="replace")
 
-        # Get first 200 chars of body for comparison (ignore whitespace differences)
+        # Fingerprint the whole body for comparison (ignore whitespace differences)
         body_snippet = _body_dedup_snippet(body) if body else ""
 
         # Check index for potential duplicates using keys
@@ -2400,12 +2414,13 @@ class AgentEmail:
                 matches.append("from")
 
             # Date match (within 2 minutes)
+            time_diff = None
             if msg_date and existing["date"]:
                 time_diff = abs((msg_date - existing["date"]).total_seconds())
                 if time_diff < 120:  # 2 minutes
                     matches.append("date")
 
-            # Body content match (first 200 chars, normalized)
+            # Body content match (whole body, whitespace-normalized)
             if (
                 body_snippet
                 and existing["body_snippet"]
@@ -2430,8 +2445,15 @@ class AgentEmail:
                     return True
             else:  # inbox
                 # Same thread and text from a *different* sender is a separate
-                # reply ("Sounds good!" from two people), not a copy.
-                if "in_reply_to" in matches and "body" in matches and "from" in matches:
+                # reply ("Sounds good!" from two people), not a copy. The same
+                # text from the same sender long after the stored copy is a
+                # new message too, so bound the window when both dates parse.
+                if (
+                    "in_reply_to" in matches
+                    and "body" in matches
+                    and "from" in matches
+                    and (time_diff is None or time_diff <= _SAME_THREAD_DUP_WINDOW_S)
+                ):
                     return True
                 if (
                     "subject" in matches
