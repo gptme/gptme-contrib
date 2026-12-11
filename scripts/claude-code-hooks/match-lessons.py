@@ -44,33 +44,13 @@ under workspace/state/ and created automatically on first use.
 
 from __future__ import annotations
 
-import hashlib
-import inspect
-import json
-import math
 import os
-import random
-import re
-import selectors
-import signal
-import subprocess
 import sys
-import tempfile
-import time
-import uuid
-from collections import deque
-from collections.abc import Collection
-from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]  # Unavailable on native Windows.
-
-# Re-exec under the workspace venv BEFORE importing gptme-rag. Claude Code
-# invokes this hook as system `python3`, which does not have gptme-rag.
+# Re-exec under the workspace venv BEFORE any other import. Claude Code invokes
+# this hook as system `python3`, which does not have gptme-rag, and every import
+# paid before the execv is paid twice.
 # Tests import this module (not as __main__) and already run under the venv.
 if __name__ == "__main__":
     _reexec_flag = "MATCH_LESSONS_VENV_REEXEC"
@@ -103,6 +83,22 @@ if __name__ == "__main__":
         ):
             os.environ[_reexec_flag] = "1"
             os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+
+import json
+import math
+import re
+import signal
+import time
+from collections import deque
+from collections.abc import Collection
+from contextlib import contextmanager, nullcontext
+from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]  # Unavailable on native Windows.
+
 
 TRIVIAL_PROBE_PROMPTS = {"hello", "hi", "ping", "pong", "test"}
 _STDIN_CACHE: str | None = None
@@ -159,6 +155,8 @@ def _write_emission_receipt(
     event_id: str | None = None,
 ) -> dict | None:
     """Append one receipt. Fail-open: a logging failure never affects the hook."""
+    import uuid
+
     try:
         record = {
             "record_type": "emission_receipt",
@@ -190,6 +188,8 @@ def _emit_context(
     intent: str = "",
 ) -> None:
     """Write the additionalContext payload, then receipt its exact byte size."""
+    import uuid
+
     result = {
         "hookSpecificOutput": {
             "hookEventName": event_type,
@@ -410,6 +410,8 @@ SKILL_BM25_MIN_Z = 5.0
 
 def _skill_bm25_supported() -> bool:
     """Only pass skill thresholds when the shared matcher supports exemptions."""
+    import inspect
+
     return _GPTME_RAG_AVAILABLE and {
         "skill_bm25_min_z",
         "skill_bm25_exempt_paths",
@@ -418,6 +420,8 @@ def _skill_bm25_supported() -> bool:
 
 def _bm25_min_z_supported() -> bool:
     """Whether the upstream score_lessons accepts the bm25_min_z override."""
+    import inspect
+
     return (
         _GPTME_RAG_AVAILABLE
         and "bm25_min_z" in inspect.signature(_upstream_score_lessons).parameters
@@ -1033,6 +1037,8 @@ def _log_dropout(
     Both arms are logged here, before formatting/dedup. Extra fields are
     additive so legacy withheld-only readers keep working.
     """
+    import uuid
+
     try:
         log_dir = _get_dropout_log_dir(workspace)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -1084,6 +1090,9 @@ def _apply_lesson_dropout(
     - validated_core: LESSON_DROPOUT_EPSILON_VALIDATED_CORE (default 0.05)
     - holdout / unknown: LESSON_DROPOUT_EPSILON (global epsilon)
     """
+    import random
+    import uuid
+
     epsilon = _get_dropout_epsilon()
 
     # Always log when epsilon>0, even if there are no matches, so
@@ -1290,6 +1299,8 @@ def _prompt_window_file(workspace: Path, state_dir: Path | None = None) -> Path:
     on the box; a prompt repeat is only meaningful inside one workspace. Linked
     worktrees of one repository count as the same workspace.
     """
+    import hashlib
+
     root = STATE_DIR if state_dir is None else state_dir
     resolved = str(_window_workspace(Path(workspace)).resolve()).encode("utf-8")
     digest = hashlib.sha256(resolved).hexdigest()[:16]
@@ -1330,6 +1341,8 @@ def _normalize_prompt_line(line: str) -> str:
 
 def _prompt_line_keys(prompt_text: str, scope: tuple) -> dict[str, list[str]]:
     """Map each scoped normalized-line digest to its original prompt lines."""
+    import hashlib
+
     keys: dict[str, list[str]] = {}
     for raw in prompt_text.splitlines():
         normalized = _normalize_prompt_line(raw)
@@ -1506,6 +1519,8 @@ def check_prompt_repeat(
     for a short deadline and skips the commit (fail-open) rather than hanging
     after SIGALRM is disarmed.
     """
+    import hashlib
+
     # Surrounding whitespace is transport noise, not user intent: strip so a
     # prompt that differs only by a trailing newline counts as the same prompt.
     digest = hashlib.sha256(
@@ -2205,6 +2220,8 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
     settings are configured.  Reads two immutable files written by
     shared_lesson_enrollment.py; never modifies state.
     """
+    import uuid
+
     try:
         if str(uuid.UUID(run_id)) != run_id:
             return False
@@ -2235,6 +2252,10 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
 
 def select_advisory_lessons(matches: list[dict], hook_input: dict) -> list[dict]:
     """Opt-in transport to the shared selector; preserve guards and memories."""
+    import selectors
+    import subprocess
+    import tempfile
+
     settings = _selector_settings()
     command_json = settings.get("LESSONS_SELECTOR_COMMAND", "")
     guards = {
@@ -2586,6 +2607,8 @@ def _match_and_emit(
     holdout_lessons,
 ):
     # --- Scan and match lessons and keyworded memories ---
+    import uuid
+
     lesson_dirs = load_lesson_dirs(workspace)
     lessons = scan_lessons(lesson_dirs)
     lessons = filter_by_harness(lessons, harness)
