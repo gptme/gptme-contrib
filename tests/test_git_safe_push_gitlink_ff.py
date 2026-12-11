@@ -115,8 +115,7 @@ def test_divergent_pins_still_refuse(tmp_path: Path) -> None:
     assert _gitlink(bare) == remote_pin
 
 
-def test_every_merge_tree_disables_commit_graph(tmp_path: Path) -> None:
-    clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
+def _merge_tree_spy(tmp_path: Path) -> tuple[Path, Path]:
     real_git = subprocess.run(
         ["sh", "-c", "command -v git"], capture_output=True, text=True, check=True
     ).stdout.strip()
@@ -127,14 +126,68 @@ def test_every_merge_tree_disables_commit_graph(tmp_path: Path) -> None:
     spy.write_text(
         "#!/bin/bash\n"
         'if [ "$1" = merge-tree ]; then\n'
-        f'  echo "${{GIT_CONFIG_KEY_0:-}}=${{GIT_CONFIG_VALUE_0:-}}" >> "{log}"\n'
+        '  n="${GIT_CONFIG_COUNT:-0}"\n'
+        f'  echo "COUNT=$n" >> "{log}"\n'
+        "  i=0\n"
+        '  while [ "$i" -lt "$n" ]; do\n'
+        '    k_var="GIT_CONFIG_KEY_$i"\n'
+        '    v_var="GIT_CONFIG_VALUE_$i"\n'
+        f'    echo "${{!k_var-}}=${{!v_var-}}" >> "{log}"\n'
+        "    i=$((i + 1))\n"
+        "  done\n"
         "fi\n"
         f'exec "{real_git}" "$@"\n'
     )
     spy.chmod(0o755)
+    return bin_dir, log
+
+
+def _spy_blocks(log: Path) -> list[list[str]]:
+    """Each merge-tree call is a COUNT= line followed by that many key=value lines."""
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in log.read_text().splitlines():
+        if line.startswith("COUNT="):
+            if current:
+                blocks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def test_every_merge_tree_disables_commit_graph(tmp_path: Path) -> None:
+    clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
+    bin_dir, log = _merge_tree_spy(tmp_path)
     res = _run(clone, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
     assert res.returncode == 0, res.stdout + res.stderr
     assert _gitlink(bare) == local_pin
-    calls = log.read_text().split()
-    assert calls, "merge-tree was never invoked"
-    assert set(calls) == {"core.commitGraph=false"}, calls
+    blocks = _spy_blocks(log)
+    assert blocks, "merge-tree was never invoked"
+    for block in blocks:
+        assert "core.commitGraph=false" in block, block
+
+
+def test_merge_tree_appends_existing_git_config(tmp_path: Path) -> None:
+    """A caller-injected GIT_CONFIG_KEY_0 must survive merge_tree (P2 on #3177)."""
+    clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
+    bin_dir, log = _merge_tree_spy(tmp_path)
+    res = _run(
+        clone,
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": "*",
+        },
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _gitlink(bare) == local_pin
+    blocks = _spy_blocks(log)
+    assert blocks, "merge-tree was never invoked"
+    for block in blocks:
+        assert block[0] == "COUNT=2", block
+        assert "safe.directory=*" in block, block
+        assert "core.commitGraph=false" in block, block
