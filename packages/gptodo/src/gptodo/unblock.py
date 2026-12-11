@@ -204,12 +204,11 @@ def auto_unblock_tasks(
                 ):
                     changes_made.append("now ready")
 
-                # Clearing the last blocker of a waiting task releases it to
-                # todo instead of leaving it waiting on nothing, where ready
-                # selection never surfaces it again. A wait: date or probe:
-                # is another declared gate, so its own release path owns it.
+                # Resolving the last blocker releases a waiting task to todo,
+                # even if waiting_for cleared on an earlier completion. A wait:
+                # date or probe: has its own release path.
                 if (
-                    "cleared waiting_for" in changes_made
+                    not post.metadata.get("waiting_for")
                     and post.metadata.get("state") == "waiting"
                     and all_deps_done
                     and not post.metadata.get("wait")

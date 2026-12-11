@@ -248,6 +248,25 @@ class TestAutoUnblockTasks:
 
         assert frontmatter.load(path).metadata["state"] == "waiting"
 
+    @pytest.mark.parametrize("completion_order", [("dep-a", "dep-c"), ("dep-c", "dep-a")])
+    def test_waiting_dependent_released_regardless_of_completion_order(
+        self, tmp_path, completion_order
+    ):
+        """The last dependency releases the task even if waiting_for cleared earlier."""
+        for name in ("dep-a", "dep-c"):
+            create_task_file(tmp_path, name, {"state": "active"})
+        path = create_task_file(
+            tmp_path,
+            "blocked-b",
+            {"state": "waiting", "waiting_for": "dep-a", "depends": ["dep-c"]},
+        )
+        from gptodo.utils import load_tasks
+
+        for index, name in enumerate(completion_order):
+            create_task_file(tmp_path, name, {"state": "done"})
+            auto_unblock_tasks([name], load_tasks(tmp_path), tmp_path)
+            assert frontmatter.load(path).metadata["state"] == ("waiting" if index == 0 else "todo")
+
     def test_multiple_completed_tasks(self, tmp_path):
         """Multiple completed tasks unblock their dependents."""
         tasks_dir = tmp_path
