@@ -107,3 +107,30 @@ def test_resynced_copy_with_new_message_id_is_still_a_duplicate(
     _sync(ws, maildir, "2", make("c2", "Mon, 01 Jan 2024 10:00:00 +0000", "Looks good."))
     assert _stored(ws, "c1")
     assert not _stored(ws, "c2")
+
+
+@pytest.mark.parametrize("unknown_date", ["", "not a date"])
+@pytest.mark.parametrize("unknown_first", [True, False])
+def test_resynced_copy_with_unknown_date_is_still_a_duplicate(
+    env: tuple[Path, Path], unknown_date: str, unknown_first: bool
+) -> None:
+    """An absent or malformed date cannot establish that a copy arrived later."""
+    ws, maildir = env
+    dates = [unknown_date, "Mon, 01 Jan 2024 10:00:00 +0000"]
+    if not unknown_first:
+        dates.reverse()
+    _sync(ws, maildir, "1", _plain("u1", dates[0], "Looks good."))
+    _sync(ws, maildir, "2", _plain("u2", dates[1], "Looks good."))
+    assert _stored(ws, "u1")
+    assert not _stored(ws, "u2")
+
+
+@pytest.mark.parametrize("date", ["Mon, 01 Jan 2024 10:00:00", "Mon, 01 Jan 2024 10:00:00 -0000"])
+def test_resynced_copy_with_zone_less_date_is_still_a_duplicate(
+    env: tuple[Path, Path], date: str
+) -> None:
+    ws, maildir = env
+    _sync(ws, maildir, "1", _plain("z1", date, "Looks good."))
+    _sync(ws, maildir, "2", _plain("z2", "Mon, 01 Jan 2024 10:00:00 +0000", "Looks good."))
+    assert _stored(ws, "z1")
+    assert not _stored(ws, "z2")

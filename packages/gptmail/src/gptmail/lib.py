@@ -92,6 +92,16 @@ _LOCAL_SENT_RECORD = ".local-sent"
 _SAME_THREAD_DUP_WINDOW_S = 3600
 
 
+def _dedup_date(date_str: str) -> datetime | None:
+    """Return a real date for dedup, never a sorting/display fallback."""
+    try:
+        parsed = parsedate_to_datetime(date_str)
+    except (ValueError, TypeError, IndexError):
+        return None
+    # Zone-less email dates (including -0000) are interpreted as UTC.
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
 def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
     """Fingerprint the whole body, ignoring whitespace, for duplicate detection.
 
@@ -2232,11 +2242,8 @@ class AgentEmail:
                 from_addr = headers.get("From", "").strip()
                 date_str = headers.get("Date", "").strip()
 
-                # Parse date
-                try:
-                    msg_date = self._parse_email_date(date_str)
-                except Exception:
-                    msg_date = None
+                # Missing/invalid dates cannot establish a dedup time window.
+                msg_date = _dedup_date(date_str)
 
                 # Only bodies recorded as locally sent can carry our send-audit
                 # trailer; folder and From headers do not establish provenance.
@@ -2339,11 +2346,8 @@ class AgentEmail:
         from_addr = email_msg.get("From", "").strip()
         date_str = email_msg.get("Date", "").strip()
 
-        # Parse date for comparison (allow 2 minute window for clock differences)
-        try:
-            msg_date = self._parse_email_date(date_str)
-        except Exception:
-            msg_date = None
+        # Parse date for comparison (allow 2 minute window for clock differences).
+        msg_date = _dedup_date(date_str)
 
         # Get message body for content comparison
         if email_msg.is_multipart():
