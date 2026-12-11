@@ -922,6 +922,33 @@ class TestScanLessons:
         lessons = scan_lessons([dir1, dir2])
         assert [sorted(lesson["keywords"]) for lesson in lessons] == [["active-in-a"]]
 
+    def test_archive_does_not_shadow_active_sibling_with_glob_chars(self, tmp_path):
+        # The sibling lookup used rglob(name), which reads "[1]" as a character
+        # class, missed the literal file and dropped the active lesson.
+        dir1 = tmp_path / "a"
+        _write_lesson(dir1 / "archive" / "foo[1].md", _basic_lesson(["old-archived"]))
+        _write_lesson(dir1 / "cat" / "foo[1].md", _basic_lesson(["active-in-a"]))
+        lessons = scan_lessons([dir1])
+        assert [sorted(lesson["keywords"]) for lesson in lessons] == [["active-in-a"]]
+
+    def test_archived_files_do_not_rewalk_the_tree(self, tmp_path, monkeypatch):
+        # One walk per lesson dir, however many archived files it holds: a walk
+        # per archived file made the scan O(archived x tree).
+        for i in range(20):
+            _write_lesson(tmp_path / "archive" / f"old{i}.md", _basic_lesson([f"old{i}"]))
+        _write_lesson(tmp_path / "cat" / "live.md", _basic_lesson(["live"]))
+        calls: list[str] = []
+        real_rglob = Path.rglob
+
+        def counting_rglob(self, pattern, *args, **kwargs):
+            calls.append(pattern)
+            return real_rglob(self, pattern, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "rglob", counting_rglob)
+        lessons = scan_lessons([tmp_path])
+        assert [lesson["keywords"] for lesson in lessons] == [["live"]]
+        assert calls == ["*.md"]
+
     def test_symlink_to_archived_lesson_stays_excluded(self, tmp_path):
         dir1 = tmp_path / "a"
         dir2 = tmp_path / "b"

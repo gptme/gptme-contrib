@@ -1217,7 +1217,12 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
     for lesson_dir in lesson_dirs:
         if not lesson_dir.exists():
             continue
-        for f in sorted(lesson_dir.rglob("*.md")):
+        files = sorted(lesson_dir.rglob("*.md"))
+        # Names with a non-archived copy anywhere in this dir. Built once per
+        # dir from the same walk: re-walking the tree per archived file was
+        # O(archived x tree) and dominated the scan on large corpora.
+        active_names = {p.name for p in files if "archive" not in p.relative_to(lesson_dir).parts}
+        for f in files:
             if f.name == "README.md":
                 continue
             # Skip tool/cache directories
@@ -1238,10 +1243,7 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
                 # carries an active (non-archived) lesson with the same name.
                 # rglob sorts ``archive/foo.md`` before ``foo.md`` so the
                 # active sibling has to be looked up explicitly.
-                if not is_skill_file and not any(
-                    "archive" not in p.relative_to(lesson_dir).parts
-                    for p in lesson_dir.rglob(f.name)
-                ):
+                if not is_skill_file and f.name not in active_names:
                     seen_names.add(f.name)
                 continue
 
