@@ -1612,7 +1612,7 @@ def test_delivers_response_after_exit_without_waiting_for_descendant_pipes(
         completion = bridge._recent_completions[-1]
         assert completion["status"] == expected_status
         if exit_code == 0:
-            assert completion["output_preview"] == "The answer is ready."
+            assert completion["output"] == "The answer is ready."
             assert _pid_alive(
                 int(pid_file.read_text())
             ), "success killed background work"

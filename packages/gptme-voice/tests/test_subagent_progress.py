@@ -96,7 +96,7 @@ def test_seed_completions_prefix_prior_ids_and_map_timeout() -> None:
     assert [row["task_id"] for row in seeded] == ["prior:task-1", "prior:task-2"]
     assert seeded[0]["status"] == "timed_out"
     assert seeded[0]["source"] == "prior_leg"
-    assert seeded[0]["output_preview"] is None
+    assert seeded[0]["output"] is None
     assert seeded[1]["status"] == "success"
 
 

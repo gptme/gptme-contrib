@@ -146,7 +146,7 @@ def seed_completions_from_timings(
                     else None
                 ),
                 "elapsed_seconds": elapsed,
-                "output_preview": None,
+                "output": None,
                 "source": "prior_leg",
             }
         )
