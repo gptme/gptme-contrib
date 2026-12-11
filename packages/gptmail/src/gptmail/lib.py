@@ -500,12 +500,19 @@ def fix_list_spacing(markdown_text: str) -> str:
 
 
 def _part_text(part: EmailMessage) -> str:
-    """Text of a MIME part; an unknown charset decodes as UTF-8 with replacement.
+    """Text of a MIME part; an unknown or missing charset decodes as UTF-8.
 
     ``get_content()`` raises ``LookupError`` for e.g. ``charset=unknown-8bit``,
     and returns ``bytes`` for a non-text part, which must decode rather than
-    become its ``b'...'`` repr.
+    become its ``b'...'`` repr. A text part with no charset (or no
+    Content-Type at all, as cron/sendmail scripts send) is decoded by
+    ``get_content()`` as us-ascii, turning every 8-bit byte into U+FFFD;
+    UTF-8 is a superset of ASCII, so decode those as UTF-8 too.
     """
+    if part.get_content_maintype() == "text" and not part.get_param("charset"):
+        payload = part.get_payload(decode=True)
+        if isinstance(payload, bytes):
+            return payload.decode("utf-8", errors="replace")
     try:
         content = part.get_content()
         if isinstance(content, bytes):
