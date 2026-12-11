@@ -3,7 +3,8 @@
 When a task is marked as done, automatically update dependent tasks:
 1. Find all tasks with `requires: [<task_id>]` or `waiting_for: <task>`
 2. Check if all dependencies are now satisfied
-3. Clear `waiting_for` if it was pointing to the completed task
+3. Clear `waiting_for` if it was pointing to the completed task, and release
+   a waiting task with no remaining gate to todo
 4. Report which tasks were unblocked
 """
 
@@ -197,6 +198,22 @@ def auto_unblock_tasks(
                     and "cleared waiting_for" not in changes_made
                 ):
                     changes_made.append("now ready")
+
+                # Clearing the last blocker of a waiting task releases it to
+                # todo instead of leaving it waiting on nothing, where ready
+                # selection never surfaces it again. A wait: date or probe:
+                # is another declared gate, so its own release path owns it.
+                if (
+                    "cleared waiting_for" in changes_made
+                    and post.metadata.get("state") == "waiting"
+                    and all_deps_done
+                    and not post.metadata.get("wait")
+                    and not post.metadata.get("probe")
+                ):
+                    post.metadata["state"] = "todo"
+                    for field in ("wait_kind", "recheck_after"):
+                        post.metadata.pop(field, None)
+                    changes_made.append("moved to todo")
 
                 return [
                     ("set", key, post.metadata.get(key))
