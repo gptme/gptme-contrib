@@ -38,6 +38,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from functools import lru_cache
 from pathlib import Path
 from collections.abc import Collection, Sequence
@@ -863,7 +864,15 @@ def _score_skill_descriptor(lesson: dict[str, Any], prompt_lower: str) -> tuple[
 # ---------------------------------------------------------------------------
 
 #: On-disk cache schema. Bump when the lesson dict shape or parsing semantics change.
-_CACHE_VERSION = 3
+_CACHE_VERSION = 4
+
+#: A file whose mtime is this close to (or after) the moment we observed it is
+#: "racily clean", as git calls it: a later write inside the same filesystem
+#: timestamp tick could keep mtime_ns and size unchanged. Such entries are parsed
+#: but never cached. 2 s covers the coarsest common granularity (FAT). This
+#: assumes the filesystem and observer clocks agree: a filesystem clock behind
+#: the observer can make a fresh file look old enough to cache.
+_RACY_WINDOW_NS = 2_000_000_000
 
 # resolved path -> (mtime_ns, size, lesson_or_None). None means parsed-but-skipped.
 _parse_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
@@ -1108,6 +1117,7 @@ def _cached_parse_lesson_file(path: Path) -> tuple[bool, dict[str, Any] | None]:
         resolved = str(path.resolve())
     except OSError:
         return False, None
+    observed_ns = time.time_ns()
     key = _stat_key(path)
     if key is None:
         return False, None
@@ -1125,8 +1135,13 @@ def _cached_parse_lesson_file(path: Path) -> tuple[bool, dict[str, Any] | None]:
     except Exception:
         return False, None
     stored = _clone_lesson(lesson) if lesson is not None else None
-    _parse_cache[resolved] = (mtime_ns, size, stored)
-    _disk_dirty = True
+    if observed_ns - mtime_ns < _RACY_WINDOW_NS:
+        # Racily clean: an edit in the same tick would be invisible to the key.
+        if _parse_cache.pop(resolved, None) is not None:
+            _disk_dirty = True
+    else:
+        _parse_cache[resolved] = (mtime_ns, size, stored)
+        _disk_dirty = True
     return True, _clone_lesson(stored) if stored is not None else None
 
 
@@ -1188,7 +1203,12 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
     ``match-lessons`` hook is a fresh process per tool call, so the on-disk
     layer is what actually avoids re-running ``yaml.safe_load`` across 800+
     unchanged lesson files. A lesson written mid-session still matches on the
-    next call because its mtime/size miss the cache.
+    next call because its mtime/size miss the cache. A file modified within
+    ``_RACY_WINDOW_NS`` of being observed is parsed but not cached, so an
+    equal-size edit landing in the same timestamp tick is not served stale.
+    This assumes filesystem mtimes and the local clock agree; it does not detect
+    same-tick edits on a filesystem whose clock lags by the window or more, or
+    edits that deliberately preserve an older mtime.
     """
     lessons: list[dict[str, Any]] = []
     seen_paths: set[str] = set()

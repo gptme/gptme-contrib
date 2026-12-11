@@ -1,7 +1,9 @@
 """Lesson ``keywords``/``patterns`` parsing (gptme/gptme-contrib#2356, L1-L3)."""
 
 import json
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -120,6 +122,8 @@ def test_scan_invalidates_pre_normalization_disk_cache(tmp_path, monkeypatch):
     lessons_dir.mkdir()
     _parse(lessons_dir, 'match:\n  keywords: "alpha phrase, beta phrase"\n')
     path = lessons_dir / "lesson.md"
+    established = time.time_ns() - 10 * matcher._RACY_WINDOW_NS
+    os.utime(path, ns=(established, established))  # outside the racy window
     old_lesson = matcher._parse_lesson_file(path)
     assert old_lesson is not None
     old_lesson["keywords"] = ["alpha phrase, beta phrase"]
