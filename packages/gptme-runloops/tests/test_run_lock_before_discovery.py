@@ -79,8 +79,12 @@ def test_working_run_records_calendar_entry_with_description(
     run = _RecordingRun(ws, work=True)
     with patch.object(run, "execute") as execute:
         execute.return_value = MagicMock(exit_code=0)
-        with patch.object(run, "post_run"):
+        with (
+            patch.object(run, "post_run"),
+            patch.object(run, "pre_run", return_value=True) as pre_run,
+        ):
             assert run.run() == 0
+        pre_run.assert_called_once_with()
     lines = isolate_lock_history.read_text().splitlines()
     assert [line.split("|")[1] for line in lines] == ["ACQUIRED", "RELEASED"]
     assert lines[0].split("|")[5] == "item#1"
