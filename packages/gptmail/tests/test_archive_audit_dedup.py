@@ -167,7 +167,7 @@ def test_filename_reuse_by_different_body_never_grants_stripping(
     other_content = (
         "From: bob@gptme.org\nTo: erik@example.com\nSubject: Reply\n"
         "In-Reply-To: <original@example.com>\n"
-        "Message-ID: <local@example.com>\n\nHello\n" + AUDIT + "\nMore appended\n"
+        "Message-ID: <local@example.com>\n\nChanged reply\n" + AUDIT + "\n"
     )
     other_path = tmp_path / "email" / "archive" / "local.md"
     other_path.write_text(other_content)
@@ -181,7 +181,7 @@ def test_filename_reuse_by_different_body_never_grants_stripping(
     for line in headers.strip().splitlines():
         key, value = line.split(": ", 1)
         incoming[key] = value
-    incoming.set_content("Hello")
+    incoming.set_content("Changed reply")
 
     # Inspect the grant directly: even a legacy record must reject the changed body.
     entries = agent._build_message_index("archive")
