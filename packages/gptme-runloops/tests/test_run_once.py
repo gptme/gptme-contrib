@@ -579,3 +579,74 @@ def test_cli_report_flag_prints_report_text():
     assert res.exit_code == 0, res.output
     assert once.call_args.kwargs["report"] is True
     assert json.loads(res.output)["report_text"] == "a\n\nb"
+
+
+def _cc_error_result(subtype: str, num_turns: int) -> str:
+    return json.dumps(
+        {
+            "type": "result",
+            "subtype": subtype,
+            "is_error": True,
+            "duration_ms": 91234,
+            "num_turns": num_turns,
+            "session_id": SID,
+            "total_cost_usd": 0.83,
+            "errors": ["API Error: 529 overloaded"],
+        }
+    )
+
+
+def _invoke_resume_fresh(backend: str, binary: str, proc: MagicMock):
+    with (
+        patch("shutil.which", return_value=binary),
+        patch.object(ro.subprocess, "run", return_value=proc) as run,
+    ):
+        res = CliRunner().invoke(
+            main,
+            [
+                "run",
+                "--workspace",
+                str(WS),
+                "--backend",
+                backend,
+                "--resume",
+                SID,
+                "--on-resume-failure",
+                "fresh",
+                "more",
+            ],
+        )
+    return res, run
+
+
+@pytest.mark.parametrize("subtype", ["error_during_execution", "error_max_turns"])
+def test_cli_no_fresh_rerun_after_claude_session_ran_then_errored(subtype):
+    # gptme/gptme-contrib#3059: the error result has no `result` key, but the
+    # session ran 12 turns; a fresh re-run would duplicate their side effects.
+    proc = _proc(_cc_error_result(subtype, 12), returncode=1)
+    res, run = _invoke_resume_fresh("claude-code", "/usr/bin/claude", proc)
+    assert res.exit_code == 1, res.output
+    out = json.loads(res.output)
+    assert out["is_error"] and out["agent_output"]
+    assert run.call_count == 1
+
+
+def test_claude_error_result_with_zero_turns_has_no_agent_output():
+    proc = _proc(_cc_error_result("error_during_execution", 0), returncode=1)
+    with patch.object(ro.subprocess, "run", return_value=proc):
+        r = ClaudeCodeExecutor().run_once("more", WS, 60, resume=SID)
+    assert r.is_error and not r.agent_output
+
+
+def test_cli_no_fresh_rerun_after_codex_turn_ran_then_failed():
+    events = [
+        {"type": "thread.started", "thread_id": SID},
+        {"type": "item.completed", "item": {"type": "command_execution"}},
+        {"type": "turn.failed", "error": {"message": "usage limit reached"}},
+    ]
+    proc = _proc("\n".join(json.dumps(e) for e in events), returncode=1)
+    res, run = _invoke_resume_fresh("codex", "/usr/bin/codex", proc)
+    assert res.exit_code == 1, res.output
+    out = json.loads(res.output)
+    assert out["is_error"] and out["agent_output"]
+    assert run.call_count == 1

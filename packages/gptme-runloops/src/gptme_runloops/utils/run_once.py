@@ -234,8 +234,10 @@ def claude_code_run_once(
         resumed=bool(resume),
         cost_usd=out.get("total_cost_usd"),
         # Evidence that the session ran is separate from final-result validity:
-        # never permit a fresh fallback after earlier assistant output.
-        agent_output=bool(text) or bool(texts),
+        # never permit a fresh fallback after earlier assistant output. An error
+        # result (error_during_execution, error_max_turns) has no `result` but
+        # still counts the turns that ran (gptme/gptme-contrib#3059).
+        agent_output=bool(text) or bool(texts) or _positive_int(out.get("num_turns")),
         report_text="\n\n".join(texts) if texts else None,
     )
 
@@ -288,7 +290,7 @@ def codex_run_once(
         r = _run(cmd, workspace, timeout, env)
         if r is None:
             return _timeout_result("codex", model, resume, resume, timeout)
-        session, err = resume, None
+        session, err, ran = resume, None, False
         for line in r.stdout.splitlines():
             try:
                 ev = json.loads(line)
@@ -296,6 +298,10 @@ def codex_run_once(
                 continue
             if ev.get("type") == "thread.started":
                 session = ev.get("thread_id") or session
+            elif ev.get("type") == "item.completed":
+                # A completed item (command, edit, message) means the turn ran,
+                # even if it then failed without writing a last message.
+                ran = True
             elif ev.get("type") in ("error", "turn.failed"):
                 err = json.dumps(ev.get("error") or ev.get("message") or ev)[:2000]
         text = last.read_text().strip() if last.exists() else ""
@@ -309,7 +315,7 @@ def codex_run_once(
         exit_code=(r.returncode or 1) if failed else 0,
         resumed=bool(resume),
         cost_usd=None,  # codex reports tokens, not cost
-        agent_output=bool(text),
+        agent_output=bool(text) or ran,
     )
 
 
@@ -402,6 +408,11 @@ def gptme_run_once(
         cost_usd=cost or None,
         agent_output=bool(text),
     )
+
+
+def _positive_int(value: object) -> bool:
+    """True for a real positive int (bool excluded), e.g. Claude's num_turns."""
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 RunOnceFn = Callable[..., RunOnceResult]
