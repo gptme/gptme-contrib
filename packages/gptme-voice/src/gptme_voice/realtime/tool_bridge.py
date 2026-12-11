@@ -799,11 +799,13 @@ class GptmeToolBridge:
                 )
                 if pending is not None
                 else None,
-                # The full answer (already bounded by _MAX_OUTPUT_LEN), not a
-                # preview: the realtime model often reads a finished lookup
-                # through subagent_status, and a 200-char cut dropped the
-                # facts the caller asked for.
-                "output": result.output if result.success else None,
+                # The full answer, not a preview: the realtime model often
+                # reads a finished lookup through subagent_status, and a
+                # 200-char cut dropped the facts the caller asked for. Bound it
+                # here too: the lookup_runner path skips _execute's truncation.
+                "output": (result.output or "")[:_MAX_OUTPUT_LEN]
+                if result.success
+                else None,
             }
         )
 
