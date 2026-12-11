@@ -806,7 +806,9 @@ class AgentEmail:
                     ).strip()
                     subject = (headers.get("Subject") or "").strip()
                     from_line = (headers.get("From") or "").strip()
-                    if not (message_id and subject and from_line):
+                    # A missing or empty Subject is legitimate mail, not a
+                    # reason to drop it from the reply queue.
+                    if not (message_id and from_line):
                         continue
 
                     # Skip if we've already seen this message in another folder
@@ -1840,15 +1842,25 @@ class AgentEmail:
         for file_path in folder_path.glob("*.md"):
             content = file_path.read_text()
 
-            # Extract headers
-            subject_match = re.search(r"Subject: (.+)", content)
-            date_match = re.search(r"Date: (.+)", content)
-            id_match = re.search(r"Message-ID: (<[^>]+>)", content)
+            # Read the header block only: a "Subject:" or "Date:" line in the
+            # body is not this message's header.
+            try:
+                headers, _body = self._markdown_to_email(content)
+            except ValueError:
+                continue
+            message_id = (headers.get("Message-ID") or headers.get("Message-Id") or "").strip()
+            if not message_id:
+                continue
 
-            if subject_match and date_match and id_match:
-                # Parse date, looks like: Fri, 07 Feb 2025 16:14:03 -0800
-                date = self._parse_email_date(date_match.group(1))
-                messages.append((id_match.group(1), subject_match.group(1), date))
+            # A missing Subject or Date must not hide the message. An empty
+            # subject is listed as ""; a missing Date sorts first.
+            subject = (headers.get("Subject") or "").strip()
+            # Parse date, looks like: Fri, 07 Feb 2025 16:14:03 -0800
+            date = self._parse_email_date((headers.get("Date") or "").strip())
+            if date.tzinfo is None:
+                # "-0000" parses naive; keep the sort key comparable.
+                date = date.replace(tzinfo=timezone.utc)
+            messages.append((message_id, subject, date))
 
         return sorted(messages, key=lambda m: m[2])  # Sort by date
 

@@ -313,6 +313,7 @@ def list_cmd(folder: str) -> None:
     # Print messages
     for msg_id, subject, date in messages:
         date_str = date.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        subject = subject or "(no subject)"
         click.echo(f"{date_str:<20} | {subject[:40]:<40} | {msg_id}")
 
 
@@ -390,7 +391,8 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
             key, value = line.split(": ", 1)
             headers[key] = value
 
-    if "From" not in headers or "Subject" not in headers:
+    # Subject is optional (#3093): mail without one still reaches check-unreplied.
+    if "From" not in headers:
         click.echo("Error: Could not parse original message headers", err=True)
         sys.exit(1)
 
@@ -414,9 +416,9 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
             )
 
     # Keep original subject, add Re: if needed
-    subject = headers["Subject"]
+    subject = headers.get("Subject", "").strip()
     if not subject.startswith("Re: "):
-        subject = "Re: " + subject
+        subject = f"Re: {subject}".rstrip()
 
     # Get content from editor if not provided
     if content is None:
