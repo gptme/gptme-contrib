@@ -1285,7 +1285,11 @@ _CLOCK_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)")
 # (``bob-autonomous-claude-code-4107``), journal names (``session-883d.md``),
 # dated paths. Labels are often all digits, so a "mixed hex" rule alone misses
 # them.
-_JOINED_ID_RE = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)+")
+# The lookbehind anchors each match at a run start. Without it, a long
+# separator-free run (pasted hex/bytecode) is rescanned from every offset, which
+# is O(n^2) and pushes the hook past its budget (#3061). Output is unchanged:
+# a match can never begin mid-run, because the run start would match first.
+_JOINED_ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)+")
 _JOINED_SEGMENT_RE = re.compile(r"[A-Za-z0-9]*\d[A-Za-z0-9]*")
 # Standalone short hashes (``883d``, ``2f8387ce``): hex with a digit and a letter.
 _MIXED_HEX_RE = re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{4,}\b")

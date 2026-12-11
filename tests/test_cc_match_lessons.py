@@ -2374,6 +2374,15 @@ def test_normalize_prompt_line_keeps_plain_numbers_and_words(hook, first, second
     assert hook._normalize_prompt_line(first) != hook._normalize_prompt_line(second)
 
 
+def test_normalize_prompt_line_is_linear_on_long_hex_run(hook):
+    """gptme/gptme-contrib#3061: a pasted separator-free blob must not be
+    rescanned from every offset (master took ~3 s on 20k chars)."""
+    line = "0x" + "6080" * 5000
+    start = time.monotonic()
+    hook._normalize_prompt_line(line)
+    assert time.monotonic() - start < 0.5
+
+
 def test_launcher_prompt_with_varying_ids_is_a_repeat(hook, tmp_path):
     """Two runs differing only in label, UUID and deadline repeat (#2170 gap)."""
     first = _launcher_prompt(
