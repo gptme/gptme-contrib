@@ -78,6 +78,7 @@ from gptodo.lib import (
     generate_task_content,
     generate_task_filename,
     map_priority_from_labels,
+    yaml_inline,
 )
 
 # Import subagent functionality (Issue #255: Multi-Agent Collaboration)
@@ -6236,10 +6237,10 @@ def add(
         ).rstrip("\n")
     lines.append(f"assigned_to: {assigned_yaml}")
     if "tags" in frontmatter_data:
-        lines.append(f"tags: {json.dumps(frontmatter_data['tags'])}")
+        lines.append(f"tags: {yaml_inline(frontmatter_data['tags'])}")
     stamp = now.isoformat()
     if state == "waiting":
-        lines.append(f"waiting_for: {json.dumps(waiting_for.strip() if waiting_for else '')}")
+        lines.append(f"waiting_for: {yaml_inline(waiting_for.strip() if waiting_for else '')}")
         lines.append(f"waiting_since: {stamp}")
         lines.append(f"first_waiting_since: {stamp}")
         lines.append("waiting_spell_count: 1")
