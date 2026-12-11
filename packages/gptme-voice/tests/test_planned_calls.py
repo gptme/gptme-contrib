@@ -410,6 +410,7 @@ def say(role, text):
         "Okay, please cancel the call.",
         "Yes please.",
         "Uh, yeah, sounds good. Thanks.",
+        "Yes, indeed.",
     ],
 )
 def test_direct_answers_to_the_skip_question_are_accepted(tmp_path, quote):

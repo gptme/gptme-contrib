@@ -392,7 +392,7 @@ def fulfill_planned_call(
         r"(?:it|that|(?:the |that )?(?:(?:later|scheduled|planned) )?call)"
         r"(?: please)?|you can|please do|go ahead|sounds good|that['’]s fine)"
     )
-    soft_assent = r"(?:sure|absolutely|definitely|of course)"
+    soft_assent = r"(?:sure|absolutely|definitely|indeed|of course)"
     # Speech padding that neither confirms nor retracts. A bare "okay" is often
     # just an acknowledgement, so it is not enough to drop a scheduled call.
     courtesy = r"(?:ok|okay|please|thanks|thank you|bye|goodbye|uh|um)"
