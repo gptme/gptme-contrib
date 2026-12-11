@@ -1723,12 +1723,13 @@ def extract_recent_transcript_text(
     Skips: system prompt, assistant text blocks, tool_use inputs.
     Includes: tool_result content (string, or the text blocks of a list),
     most recent message only. Parallel results in one message share a window
-    entry; an all-empty result message still replaces the window.
+    entry; an all-empty result message still replaces the window. Each sibling
+    gets its own character budget before the combined total cap is applied.
     """
     if not transcript_path or max_messages <= 0:
         return ""
     try:
-        recent: deque[str] = deque(maxlen=max_messages)
+        recent: deque[list[str]] = deque(maxlen=max_messages)
         with open(transcript_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -1758,16 +1759,19 @@ def extract_recent_transcript_text(
                             # window: an empty/image sibling must not evict
                             # useful text. An all-empty message still clears
                             # stale output from the previous message (#3063).
-                            recent.append("\n".join(t for t in results if t.strip()))
+                            recent.append(results)
 
         # Strip complete reminders from each selected result before slicing:
         # otherwise the slice can remove the closing tag and leave injected
         # lesson text in the next match query (gptme-contrib#341, #2515).
+        # Limit siblings individually so a long first output cannot consume
+        # every later sibling's per-result budget.
         cleaned = (
             re.sub(
                 r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL
             )[:max_chars_per_message]
-            for text in recent
+            for results in recent
+            for text in results
         )
         combined = "\n".join(text for text in cleaned if text.strip())
         return combined[:max_total_chars]

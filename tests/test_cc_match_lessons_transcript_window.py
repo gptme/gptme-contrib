@@ -135,3 +135,29 @@ def test_recent_transcript_text_empty_result_replaces_window(hook, tmp_path, lat
         _tool_result_rows("CONFLICT (content): merge conflict in app.py", latest),
     )
     assert "merge conflict" not in hook.extract_recent_transcript_text(path)
+
+
+@pytest.mark.parametrize(
+    "reminder", ["", "<system-reminder>" + "hidden " * 200 + "</system-reminder>"]
+)
+def test_long_parallel_result_does_not_hide_later_sibling(hook, tmp_path, reminder):
+    conflict = "CONFLICT (content): merge conflict in app.py"
+    rows = _tool_result_rows("stale output")
+    rows.append(
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "content": reminder + "x" * 3000},
+                    {"type": "tool_result", "content": conflict},
+                ],
+            },
+        }
+    )
+    path = _write_rows(tmp_path / "t.jsonl", rows)
+    expected = "x" * 800 + "\n" + conflict
+    assert hook.extract_recent_transcript_text(path) == expected
+    assert (
+        hook.extract_recent_transcript_text(path, max_total_chars=820) == expected[:820]
+    )
