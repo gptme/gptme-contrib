@@ -29,7 +29,7 @@ def strip_quoted_spans(text: str) -> str:
     text = _HEREDOC_RE.sub(r"\g<head>", text)
     # Scan left-to-right: quotes inside a quoted span, an outside escape, or a
     # comment must not open a fake span that eats real command tokens.
-    quoted = re.compile(r"'[^']*'" + "|" + r'"(?:[^"\\]|\\.)*"')
+    quoted = re.compile(r"'[^']*'" + "|" + r'"(?:[^"\\]|\\.)*"', re.DOTALL)
     parts = []
     i = 0
     word_start = True

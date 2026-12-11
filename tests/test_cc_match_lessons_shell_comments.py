@@ -62,6 +62,15 @@ def test_hash_inside_word_is_not_a_comment(hook, word):
     assert "git push --force" in text
 
 
+def test_line_continuation_inside_quotes_keeps_following_command(hook):
+    text = hook.build_pretool_match_text(
+        "Bash",
+        {"command": 'git commit -m "one \\\ntwo" && git push --force && echo "done"'},
+    )
+    assert "git push --force" in text, repr(text)
+    assert "done" not in text, repr(text)
+
+
 def test_line_continuation_preserves_comment_boundary(hook):
     # After an escaped newline, # is a comment only if it began a shell word.
     assert hook._strip_quoted_spans("echo \\\n# don't match this") == "echo \\\n"

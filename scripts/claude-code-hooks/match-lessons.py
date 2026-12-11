@@ -251,6 +251,19 @@ def _session_id_of(raw: str) -> str | None:
 
 
 try:
+    # Copied hooks need the sibling helper too; check before the probe shortcut.
+    _HOOK_DIR = str(Path(__file__).resolve().parent)
+    if _HOOK_DIR not in sys.path:
+        sys.path.insert(0, _HOOK_DIR)
+    from shell_match_text import strip_quoted_spans as _strip_quoted_spans
+
+    _SHELL_MATCH_AVAILABLE = True
+except ImportError:
+    _SHELL_MATCH_AVAILABLE = False
+
+try:
+    if not _SHELL_MATCH_AVAILABLE:
+        raise ImportError("copy shell_match_text.py alongside match-lessons.py")
     from gptme_rag.lesson_matcher import (
         BM25_MIN_RAW as _BM25_MIN_RAW,
     )
@@ -320,9 +333,10 @@ except ImportError as exc:
 
 def _warn_dependency_missing() -> None:
     print(
-        "Warning: dependency_missing: cannot import gptme_rag.lesson_matcher "
-        f"with {sys.executable}: {_GPTME_RAG_IMPORT_ERROR}. "
-        "Install gptme-rag in the workspace venv and use its interpreter.",
+        "Warning: dependency_missing: cannot import hook dependencies "
+        f"(shell_match_text, gptme_rag.lesson_matcher) with {sys.executable}: "
+        f"{_GPTME_RAG_IMPORT_ERROR}. Install gptme-rag in the workspace venv, "
+        "use its interpreter, and copy shell_match_text.py alongside the hook.",
         file=sys.stderr,
     )
 
@@ -1634,14 +1648,6 @@ def get_already_injected(
 # --- Match text extraction ---
 
 
-# Sibling import supports both direct hook execution and importlib-based tests.
-_HOOK_DIR = str(Path(__file__).resolve().parent)
-if _HOOK_DIR not in sys.path:
-    sys.path.insert(0, _HOOK_DIR)
-
-from shell_match_text import strip_quoted_spans as _strip_quoted_spans  # noqa: E402
-
-
 def build_pretool_match_text(tool_name: str, tool_input: dict) -> str:
     """Build match text from PreToolUse tool name and input fields."""
     parts = []
@@ -2394,6 +2400,9 @@ def main():
         transcript_path = None
     if not _GPTME_RAG_AVAILABLE:
         _warn_dependency_missing()
+        if not _SHELL_MATCH_AVAILABLE:
+            emit_empty(event_type, session_id, "dependency_missing")
+            sys.exit(0)
         # The lesson fallback is empty, but keyword memories use an independent
         # matcher. Continue through that path and annotate the final receipt.
     # Preserve user intent before all early returns (including no-match).

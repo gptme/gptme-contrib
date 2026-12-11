@@ -92,6 +92,23 @@ def test_missing_dependency_is_not_no_match(cli, tmp_path, event, prompt):
     assert "gptme_rag.lesson_matcher" in result.stderr
 
 
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
+def test_missing_shell_helper_fails_open_with_receipt(cli, tmp_path, event):
+    (tmp_path / "shell_match_text.py").unlink()
+    result = cli(event=event)
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    receipt = json.loads(
+        (tmp_path / "cc-session-health-lessons-receipts.jsonl").read_text()
+    )
+    assert receipt["reason"] == "dependency_missing"
+    assert receipt["bytes"] == 0
+    assert "shell_match_text" in result.stderr
+    check = cli("--self-check")
+    assert check.returncode == 1
+    assert "shell_match_text" in check.stderr
+
+
 def test_self_check_missing_dependency(cli):
     result = cli("--self-check", missing=True)
     assert result.returncode != 0
