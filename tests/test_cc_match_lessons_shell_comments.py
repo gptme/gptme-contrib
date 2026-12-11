@@ -62,6 +62,14 @@ def test_hash_inside_word_is_not_a_comment(hook, word):
     assert "git push --force" in text
 
 
+@pytest.mark.parametrize("separator", ["\u00a0", "\u2003", "\v", "\f", "\r"])
+def test_non_shell_whitespace_does_not_start_comment(hook, separator):
+    text = hook.build_pretool_match_text(
+        "Bash", {"command": f"echo foo{separator}#bar && git push --force"}
+    )
+    assert "git push --force" in text, repr(text)
+
+
 def test_line_continuation_inside_quotes_keeps_following_command(hook):
     text = hook.build_pretool_match_text(
         "Bash",

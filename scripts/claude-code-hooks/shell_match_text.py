@@ -63,6 +63,6 @@ def strip_quoted_spans(text: str) -> str:
             i = span.end()
             continue
         parts.append(char)
-        word_start = char.isspace() or char in ";&|()<>"
+        word_start = char in " \t\n;&|()<>"
         i += 1
     return "".join(parts)
