@@ -1437,12 +1437,19 @@ class AgentEmail:
                 # Build a simple text/html message with raw UTF-8 body.
                 # No multipart, no Content-Transfer-Encoding header.
                 # This is the format that reliably passes spam filters.
+                # Headers must still be 7-bit: RFC 2047-encode a non-ASCII
+                # Subject like the multipart path does, folding with CRLF to
+                # match the header block below.
+                if subject.isascii():
+                    subject_value = subject
+                else:
+                    subject_value = Header(subject, "utf-8").encode(linesep="\r\n")
                 header_lines = [
                     "MIME-Version: 1.0",
                     f"From: {from_value}",
                     f"To: {to_value}",
                     f"Date: {date_value}",
-                    f"Subject: {subject}",
+                    f"Subject: {subject_value}",
                     f"Message-ID: {message_id}",
                     "Content-Type: text/html; charset=utf-8",
                 ]
