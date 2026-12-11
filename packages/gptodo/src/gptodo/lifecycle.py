@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import fcntl
 import hashlib
+import math
 import os
 import re
 import tempfile
@@ -111,7 +112,11 @@ def _list_item_matches(item: Any, value: Any) -> bool:
         typed = yaml.safe_load(value)
     except (yaml.YAMLError, ValueError):
         return False
-    return type(item) is type(typed) and item == typed
+    if type(item) is not type(typed):
+        return False
+    if isinstance(item, float) and math.isnan(item) and math.isnan(typed):
+        return True
+    return bool(item == typed)
 
 
 def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:

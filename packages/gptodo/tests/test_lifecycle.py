@@ -944,3 +944,24 @@ def test_edit_add_preserves_distinct_stored_scalar_types(tmp_path, monkeypatch, 
 
     assert result.exit_code == 0, result.output
     assert frontmatter.load(path).metadata["tags"] == before + ["infra"]
+
+
+@pytest.mark.parametrize("op", ["add", "remove"])
+def test_edit_yaml_nan_list_item(tmp_path, monkeypatch, op):
+    """NaN selectors address existing YAML floats despite NaN != NaN."""
+    import math
+
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", "state: todo\ntags: [.nan, infra]"))
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", f"--{op}", "tag", ".nan"])
+
+    assert result.exit_code == 0, result.output
+    tags = frontmatter.load(path).metadata["tags"]
+    if op == "remove":
+        assert tags == ["infra"]
+    else:
+        assert len(tags) == 2
+        assert math.isnan(tags[0])
+        assert tags[1] == "infra"
