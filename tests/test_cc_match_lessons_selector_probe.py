@@ -66,6 +66,21 @@ def test_selector_key_in_any_layer_still_loads_settings(tmp_path, layer):
     assert out["settings"].get("LESSONS_SELECTOR_COMMAND") == '["x"]'
 
 
+@pytest.mark.parametrize(
+    "toml",
+    [
+        '[env]\n"LESSONS\\u005fSELECTOR_COMMAND" = \'["x"]\'\n',
+        '[env]\n"LESSONS\\U0000005fSELECTOR_COMMAND" = \'["x"]\'\n',
+    ],
+)
+def test_toml_unicode_escaped_selector_key_still_loads_settings(tmp_path, toml):
+    # tomlkit/tomllib decode those quoted keys to LESSONS_SELECTOR_COMMAND.
+    # A literal byte scan of LESSONS_SELECTOR_ misses them and would skip the loader.
+    out = _run(tmp_path, {"config.toml": toml})
+    assert out["settings"].get("LESSONS_SELECTOR_COMMAND") == '["x"]'
+    assert out["config_loaded"] is True
+
+
 def test_missing_config_falls_through_to_loader(tmp_path):
     out = _run(tmp_path, {})  # no config.toml: loader keeps first-run behaviour
     assert out["config_loaded"] is True
