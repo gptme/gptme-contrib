@@ -630,4 +630,9 @@ def test_planned_call_guidance_defers_live_feedback(tmp_path):
     guidance = planned_call_guidance([register(tmp_path)])
     assert LIVE_FEEDBACK_DEFERRAL in guidance
     assert "after the call" in guidance
-    assert "Do not promise automatic follow-up" in guidance
+    assert "Do not promise automatic follow-up." in guidance
+    assert (
+        "ask the caller to record the request in their usual follow-up channel"
+        in guidance
+    )
+    assert "unless a post-call workflow is configured" not in guidance

@@ -257,14 +257,14 @@ class DeferOnce:
 
 
 # Shared by the outbound standup guidance and the early-inbound planned-call
-# guidance. Erik (2026-12-11): live call time is for the brief and decisions;
+# guidance. Live call time is for the brief and decisions;
 # feedback and new investigations belong after the call. Automatic follow-up
 # depends on the deployment's post-call hook.
 LIVE_FEEDBACK_DEFERRAL = (
     "If the caller gives feedback on the call or the brief, or asks for something "
     "to be investigated, fixed or changed, acknowledge it in one sentence, note "
-    "that it belongs after the call, and move on. Do not promise automatic follow-up "
-    "unless a post-call workflow is configured. Do not investigate it during "
+    "that it belongs after the call, ask the caller to record the request in their usual follow-up channel "
+    "afterwards, and move on. Do not promise automatic follow-up. Do not investigate it during "
     "the call. Use the subagent tool for it only when a single quick lookup answers "
     "a question the caller is waiting on."
 )
