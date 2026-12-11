@@ -447,6 +447,15 @@ if [ "$LOCAL_COMMIT_COUNT" -eq 0 ]; then
     exit 0
 fi
 
+# Off-tree merge with commit-graphs disabled. With git 2.43, merge-ort reads a
+# submodule's commit-graph but cannot then parse submodule commits newer than
+# it ("Could not read <sha>"), so two ancestor-related pin bumps conflict with
+# "commits don't follow merge-base" and every local commit stays stranded.
+merge_tree() {
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.commitGraph GIT_CONFIG_VALUE_0=false \
+        git merge-tree "$@"
+}
+
 # Returns 0 on success, 1 on an ordinary push failure, 3 when the push was
 # aborted by the timeout bound (publication uncertain, do not retry blindly).
 push_with_output() {
@@ -558,7 +567,7 @@ exit_if_already_published() {
 LOCAL_MERGE_COUNT=$(git log --no-show-signature --merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
 if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
     if [ "$DRY_RUN" -eq 1 ]; then
-        MERGE_TREE=$(git merge-tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
+        MERGE_TREE=$(merge_tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
             echo "error: merge preview failed: $MERGE_TREE" >&2
             exit 2
         }
@@ -593,7 +602,7 @@ fi
 echo "  Publishing $LOCAL_COMMIT_COUNT local commit(s) onto $REMOTE/$TRUNK (replay, else squash)..." >&2
 
 # Compute the merged tree off-tree (no working directory mutation)
-MERGE_OUTPUT=$(git merge-tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
+MERGE_OUTPUT=$(merge_tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
     # Parse conflict info
     CONFLICTS=$(echo "$MERGE_OUTPUT" | grep "^CONFLICT " | sed 's/^CONFLICT /  /')
     echo "error: merge conflict detected" >&2
@@ -664,7 +673,7 @@ replay_local_commits() {
     # check below cannot see a change that was also reverted there. The final tree
     # check still guards against dropping a commit whose effect is not upstream.
     for commit in $(git rev-list --topo-order --reverse --no-merges --cherry-pick --right-only "$REMOTE_SHA"..."$LOCAL_SHA"); do
-        tree=$(git merge-tree --write-tree --merge-base="$commit^" "$head" "$commit" 2>/dev/null) || return 1
+        tree=$(merge_tree --write-tree --merge-base="$commit^" "$head" "$commit" 2>/dev/null) || return 1
         if [ "$tree" = "$(git rev-parse "$head^{tree}")" ] &&
             [ "$(git rev-parse "$commit^{tree}")" != "$(git rev-parse "$commit^^{tree}")" ]; then
             continue
@@ -743,7 +752,7 @@ while [ "$PUSH_ATTEMPT" -lt "$MAX_PUSH_RETRIES" ]; do
     fi
     sleep "${GIT_SAFE_PUSH_RETRY_SLEEP:-$((PUSH_ATTEMPT * 2))}"
     exit_if_already_published
-    MERGE_TREE=$(git merge-tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
+    MERGE_TREE=$(merge_tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
         echo "error: merge conflict on retry $PUSH_ATTEMPT" >&2
         exit 1
     }
