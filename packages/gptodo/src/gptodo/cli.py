@@ -1877,7 +1877,7 @@ def _show_github_issues(
 
     # Load existing tasks to find already-tracked issue URLs. With
     # GPTODO_TASKS_PATH, an issue tracked in any store counts (#3075).
-    stores = get_task_stores()
+    stores = get_task_stores_or_usage_error()
     if stores:
         existing_tasks = load_store_tasks(stores)
     else:
@@ -5880,7 +5880,7 @@ def import_issues(
         gptodo import --source linear --team ENG
     """
     # Capture the read overlay before routing writes to one store.
-    stores = get_task_stores()
+    stores = get_task_stores_or_usage_error()
     use_named_store(store_name)
     console = Console()
     repo_root = find_repo_root(Path.cwd())

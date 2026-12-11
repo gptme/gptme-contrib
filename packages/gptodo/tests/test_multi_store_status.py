@@ -174,3 +174,16 @@ def test_import_github_skips_issues_tracked_in_any_store(
         assert again.exit_code == 0, again.output
         assert json.loads(again.output)["imported"] == []
         assert json.loads(again.output)["skipped_count"] == 1
+
+
+@pytest.mark.parametrize("invalid_stores", ["foo", "me=/a/tasks:me=/b/tasks"])
+def test_import_reports_malformed_stores_as_usage_error(tmp_path, monkeypatch, invalid_stores):
+    """Invalid store configuration must not escape as a ValueError traceback."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", invalid_stores)
+    result = CliRunner().invoke(
+        cli, ["import", "--source", "github", "--repo", "o/r"], catch_exceptions=False
+    )
+    assert result.exit_code == 2, result.output
+    assert "Error:" in result.output
+    assert not (tmp_path / "tasks").exists()
