@@ -875,3 +875,93 @@ def test_mutate_bom_task_edits_metadata_in_place(tmp_path):
     assert meta["priority"] == "high"
     assert meta["depends"] == ["a"]
     assert str(meta["created"]) == "2026-12-01"
+
+
+def test_edit_remove_matches_yaml_typed_list_items(tmp_path, monkeypatch):
+    """--remove finds items YAML loaded as int/bool, without True matching 1 (#3080)."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", "state: todo\ntags: [2026, on, 1, x]"))
+    monkeypatch.chdir(tmp_path)
+
+    for item in ("2026", "on"):
+        result = CliRunner().invoke(cli, ["edit", "task", "--remove", "tag", item])
+        assert result.exit_code == 0, result.output
+
+    assert frontmatter.load(path).metadata["tags"] == [1, "x"]
+
+
+def test_edit_add_to_list_of_mappings(tmp_path, monkeypatch):
+    """--add appends to a list holding mappings instead of crashing (#3079)."""
+    path = write_task(tmp_path)
+    path.write_text(
+        path.read_text().replace("state: todo", "state: todo\nrelated:\n- url: https://e.x/1")
+    )
+    monkeypatch.chdir(tmp_path)
+
+    for _ in range(2):
+        result = CliRunner().invoke(cli, ["edit", "task", "--add", "related", "y"])
+        assert result.exit_code == 0, result.output
+
+    assert frontmatter.load(path).metadata["related"] == [{"url": "https://e.x/1"}, "y"]
+
+
+@pytest.mark.parametrize("value", ["2026-02-30", "2026-13-01", "["])
+def test_edit_remove_invalid_yaml_scalar_is_noop(tmp_path, monkeypatch, value):
+    """Invalid YAML/date CLI strings do not crash on non-string list items."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", "state: todo\ntags: [2026, infra]"))
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", "--remove", "tag", value])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).metadata["tags"] == [2026, "infra"]
+
+
+@pytest.mark.parametrize("value", ["2026", "on", "2026-01-01"])
+def test_edit_add_deduplicates_yaml_typed_list_items(tmp_path, monkeypatch, value):
+    """Adding an existing YAML-typed item uses the same identity as removal."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", f"state: todo\ntags: [{value}, infra]"))
+    before = frontmatter.load(path).metadata["tags"]
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", "--add", "tag", value])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).metadata["tags"] == before
+
+
+@pytest.mark.parametrize("items", ['2026, "2026"', '"2026", 2026'])
+def test_edit_add_preserves_distinct_stored_scalar_types(tmp_path, monkeypatch, items):
+    """Selector matching must not normalize unrelated existing quoted entries."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", f"state: todo\ntags: [{items}]"))
+    before = frontmatter.load(path).metadata["tags"]
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", "--add", "tag", "infra"])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(path).metadata["tags"] == before + ["infra"]
+
+
+@pytest.mark.parametrize("op", ["add", "remove"])
+def test_edit_yaml_nan_list_item(tmp_path, monkeypatch, op):
+    """NaN selectors address existing YAML floats despite NaN != NaN."""
+    import math
+
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", "state: todo\ntags: [.nan, infra]"))
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", "task", f"--{op}", "tag", ".nan"])
+
+    assert result.exit_code == 0, result.output
+    tags = frontmatter.load(path).metadata["tags"]
+    if op == "remove":
+        assert tags == ["infra"]
+    else:
+        assert len(tags) == 2
+        assert math.isnan(tags[0])
+        assert tags[1] == "infra"

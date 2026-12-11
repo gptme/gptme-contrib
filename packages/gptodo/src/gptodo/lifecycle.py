@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import fcntl
 import hashlib
+import math
 import os
 import re
 import tempfile
@@ -20,6 +21,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
+
+import yaml
 
 from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.gate import check_gate_change, stamp_deadline_push
@@ -94,6 +97,26 @@ def validate_transition(
             raise TransitionError(message)
         warnings.warn(message, UserWarning, stacklevel=2)
     return str(new)
+
+
+def _list_item_matches(item: Any, value: Any) -> bool:
+    """Whether a CLI string names a list item YAML may have loaded as non-str.
+
+    A hand-written ``tags: [2026, on]`` holds an int and a bool, which never
+    equal the CLI strings "2026" and "on". Compare against the value as YAML
+    reads it, by type too so True does not match 1.
+    """
+    if item == value or isinstance(item, str) or not isinstance(value, str):
+        return bool(item == value)
+    try:
+        typed = yaml.safe_load(value)
+    except (yaml.YAMLError, ValueError):
+        return False
+    if type(item) is not type(typed):
+        return False
+    if isinstance(item, float) and math.isnan(item) and math.isnan(typed):
+        return True
+    return bool(item == typed)
 
 
 def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:
@@ -220,9 +243,19 @@ def transform_post(
                     f"Cannot {op} {field}: expected a list, got {type(current).__name__}"
                 )
             if op == "add":
-                post.metadata[field] = list(dict.fromkeys(current + [value]))
+                # Dedupe by equality, not hashing: hand-written items can be
+                # mappings (related: [{url: ...}]), which dict.fromkeys rejects.
+                merged: list[Any] = []
+                for item in current:
+                    if item not in merged:
+                        merged.append(item)
+                # Only the incoming CLI value is a selector; preserve distinct
+                # stored types such as 2026 and "2026" in the existing list.
+                if not any(_list_item_matches(item, value) for item in merged):
+                    merged.append(value)
+                post.metadata[field] = merged
             else:
-                post.metadata[field] = [x for x in current if x != value]
+                post.metadata[field] = [x for x in current if not _list_item_matches(x, value)]
         else:  # set operation, including replacement/clearing of list fields
             if value is None:  # Clear field with "none" value
                 post.metadata.pop(field, None)
