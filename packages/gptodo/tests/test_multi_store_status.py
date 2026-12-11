@@ -176,7 +176,11 @@ def test_import_github_skips_issues_tracked_in_any_store(
         assert json.loads(again.output)["skipped_count"] == 1
 
 
-@pytest.mark.parametrize("invalid_stores", ["foo", "me=/a/tasks:me=/b/tasks"])
+@pytest.mark.parametrize(
+    "invalid_stores",
+    ["foo", f"me=/a/tasks{os.pathsep}me=/b/tasks"],
+    ids=["no-name", "duplicate-name"],
+)
 def test_import_reports_malformed_stores_as_usage_error(tmp_path, monkeypatch, invalid_stores):
     """Invalid store configuration must not escape as a ValueError traceback."""
     monkeypatch.chdir(tmp_path)
