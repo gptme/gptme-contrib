@@ -66,7 +66,8 @@ def test_worktree_swapped_in_same_tick_is_seen_by_hot_poll(repo, tmp_path):
     assert [e.detail["sha"] for e in w.poll()] == [sha[:12]]
 
 
-def test_push_in_same_tick_is_reported_by_full_sweep(repo, tmp_path):
+@pytest.mark.parametrize("packed", [False, True])
+def test_push_in_same_tick_is_reported_by_full_sweep(repo, tmp_path, packed):
     remote = tmp_path / "remote.git"
     git("init", "-q", "--bare", str(remote), cwd=tmp_path)
     git("remote", "set-url", "origin", str(remote), cwd=repo)
@@ -82,5 +83,10 @@ def test_push_in_same_tick_is_reported_by_full_sweep(repo, tmp_path):
     git("push", "-q", "origin", "main", cwd=repo)
     os.utime(rd, ns=(before, before))  # same tick as the previous refs update
     assert [e.kind for e in w.poll()] == ["commit"]  # hot poll cannot see it
+    if packed:
+        git("pack-refs", "--all", "--prune", cwd=repo)
+        if rd.exists():
+            rd.rmdir()  # older Git versions leave empty loose-ref directories
+        assert not rd.exists()
     assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s2")]
     assert w.poll(rediscover=True) == []  # not reported twice

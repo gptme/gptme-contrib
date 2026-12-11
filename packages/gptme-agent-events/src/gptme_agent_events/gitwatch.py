@@ -160,7 +160,13 @@ class GitWatcher:
             if first:
                 changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
             else:
-                changed = list(dirs)
+                # Packed refs may have no loose-ref directory left, but their
+                # reflogs still carry pushes missed by hot polls.
+                return [
+                    Path(root) / name
+                    for root, _subdirs, files in os.walk(logs_root)
+                    for name in files
+                ]
         else:
             changed = []
             if refs_root not in dirs and refs_root.is_dir():

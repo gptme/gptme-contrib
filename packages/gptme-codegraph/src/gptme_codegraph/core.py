@@ -36,6 +36,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar, cast
 
+from .cache_metadata import index_started_at, require_started_at
+
 # ---------------------------------------------------------------------------
 # Language mapping
 # ---------------------------------------------------------------------------
@@ -540,19 +542,6 @@ class SqliteIndexCache:
         )
         conn.commit()
 
-    def _saved_at(self) -> float | None:
-        """Epoch seconds when source reading began; legacy caches miss once."""
-        conn = self._connect()
-        row = conn.execute(
-            "SELECT value FROM metadata WHERE key = 'index_started_at'"
-        ).fetchone()
-        if row is None:
-            return None
-        try:
-            return datetime.fromisoformat(str(row[0])).timestamp()
-        except ValueError:
-            return None
-
     def is_fresh(self) -> bool:
         """Check if the cached index is up-to-date with the filesystem.
 
@@ -585,7 +574,7 @@ class SqliteIndexCache:
         ).fetchall()
         tracked = {_from_db_text(row[0]): row[1] for row in rows}
 
-        saved_at = self._saved_at()
+        saved_at = index_started_at(conn)
         if saved_at is None:
             return False
         racy_threshold = saved_at - _RACY_WINDOW_S
@@ -754,12 +743,8 @@ class SqliteIndexCache:
             )
             imports.setdefault(str(file), []).append(imp)
 
-        started_at = self._saved_at()
-        assert started_at is not None  # is_fresh() required valid metadata
         return SymbolIndex(
-            entries=entries,
-            imports=imports,
-            started_at=datetime.fromtimestamp(started_at, timezone.utc).isoformat(),
+            entries=entries, imports=imports, started_at=require_started_at(conn)
         )
 
     def close(self) -> None:
