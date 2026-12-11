@@ -1661,6 +1661,7 @@ def _strip_quoted_spans(text: str) -> str:
     parts = []
     i = 0
     word_start = True
+    parameter_depth = 0
     while i < len(text):
         char = text[i]
         if char == "\\" and i + 1 < len(text):
@@ -1670,7 +1671,15 @@ def _strip_quoted_spans(text: str) -> str:
                 word_start = False
             i += 2
             continue
-        if char == "#" and word_start:
+        if text.startswith("${", i):
+            parameter_depth += 1
+            parts.append("${")
+            word_start = False
+            i += 2
+            continue
+        if char == "}" and parameter_depth:
+            parameter_depth -= 1
+        if char == "#" and word_start and not parameter_depth:
             end = text.find("\n", i)
             if end == -1:
                 break
