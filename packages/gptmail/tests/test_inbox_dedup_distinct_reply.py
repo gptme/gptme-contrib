@@ -144,3 +144,25 @@ def test_resynced_copy_with_nul_in_body_is_still_a_duplicate(env: tuple[Path, Pa
     _sync(ws, maildir, "2", _plain("n2", "Mon, 01 Jan 2024 10:00:00 +0000", body))
     assert _stored(ws, "n1")
     assert not _stored(ws, "n2")
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "Mon, 01 Jan 99999999999999999999 10:00:00 +0000",
+        "Mon, 01 Jan 2024 10:00:00 +99999999999999999999",
+    ],
+)
+def test_overflowing_stored_date_does_not_remove_message_from_index(
+    env: tuple[Path, Path], date: str
+) -> None:
+    """Stored markdown dates bypass the email policy's header parser."""
+    from gptmail.lib import _dedup_date
+
+    assert _dedup_date(date) is None
+    ws, _ = env
+    (ws / "email" / "inbox" / "stored.md").write_text(_plain("stored", date, "Looks good."))
+    index = AgentEmail(str(ws), "bob@example.com")._build_message_index("inbox")
+    entries = [entry for bucket in index.values() for entry in bucket]
+    assert entries
+    assert all(entry["date"] is None for entry in entries)

@@ -96,10 +96,20 @@ def _dedup_date(date_str: str) -> datetime | None:
     """Return a real date for dedup, never a sorting/display fallback."""
     try:
         parsed = parsedate_to_datetime(date_str)
-    except (ValueError, TypeError, IndexError):
+    except (ValueError, TypeError, IndexError, OverflowError):
         return None
     # Zone-less email dates (including -0000) are interpreted as UTC.
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _strip_send_audit(body: str) -> str:
+    """Remove only the recognized terminal trailer, preserving the original body."""
+    return re.sub(
+        r"\n<!-- send-audit: allowlist=(?:default|wildcard|\d+) "
+        r"sent_at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z -->\s*\Z",
+        "",
+        body,
+    )
 
 
 def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
@@ -110,12 +120,7 @@ def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
     an HTML preamble or a confidentiality notice, are different messages.
     """
     if local_sent:
-        body = re.sub(
-            r"\n<!-- send-audit: allowlist=(?:default|wildcard|\d+) "
-            r"sent_at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z -->\s*\Z",
-            "",
-            body,
-        )
+        body = _strip_send_audit(body)
     # Sync removes NULs before storage; compare incoming copies the same way.
     normalized = "".join(body.replace("\0", "").split())
     if not normalized:
@@ -2248,12 +2253,13 @@ class AgentEmail:
 
                 # Only bodies recorded as locally sent can carry our send-audit
                 # trailer; folder and From headers do not establish provenance.
-                # The record binds the filename to the recorded body digest, so a
-                # different message reusing the filename is never granted stripping.
-                is_recorded_local_send = (
-                    existing_file.name in locally_sent
-                    and locally_sent[existing_file.name]
-                    == hashlib.sha256(existing_body.encode("utf-8")).hexdigest()
+                # Old senders recorded before appending the trailer. Accept that
+                # exact pre-audit digest too, never a normalized body or prefix.
+                # Both formats still bind the filename to the complete message body.
+                recorded_digest = locally_sent.get(existing_file.name)
+                is_recorded_local_send = recorded_digest is not None and recorded_digest in (
+                    hashlib.sha256(existing_body.encode("utf-8")).hexdigest(),
+                    hashlib.sha256(_strip_send_audit(existing_body).encode("utf-8")).hexdigest(),
                 )
                 body_snippet = (
                     _body_dedup_snippet(existing_body, local_sent=is_recorded_local_send)

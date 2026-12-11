@@ -16,30 +16,41 @@ def email_structure(tmp_path: Path) -> None:
         (tmp_path / "email" / folder).mkdir(parents=True)
 
 
-@pytest.mark.parametrize("body", ["Hello", "Hello\n\n", "x" * 180])
-def test_archive_matches_copy_without_local_audit(tmp_path: Path, body: str) -> None:
+@pytest.mark.parametrize("legacy_record", [False, True])
+@pytest.mark.parametrize(
+    "body", ["Hello", "Hello\n\n", "x" * 300, "<html>" + "x" * 300 + "</html>"]
+)
+@pytest.mark.parametrize("folder", ["sent", "archive"])
+def test_archive_matches_copy_without_local_audit(
+    tmp_path: Path, body: str, legacy_record: bool, folder: str
+) -> None:
     agent = AgentEmail(str(tmp_path), "bob@gptme.org")
-    archive = tmp_path / "email" / "archive"
+    archive = tmp_path / "email" / folder
     archive.mkdir(parents=True, exist_ok=True)
     headers = (
-        "From: bob@gptme.org\nTo: erik@example.com\nSubject: Reply\n"
+        "From: bob@gptme.org\nTo: erik@example.com\nSubject:\n"
         "Date: Wed, 07 Oct 2026 11:00:00 +0000\nIn-Reply-To: <original@example.com>\n"
     )
     content = headers + "Message-ID: <local@example.com>\n\n" + body + "\n" + AUDIT + "\n"
     path = archive / "local.md"
+    # Old senders recorded the exact pre-audit body, then appended the trailer.
+    path.write_text(headers + "Message-ID: <local@example.com>\n\n" + body)
+    if legacy_record:
+        agent._record_local_send(path)
     path.write_text(content)
-    agent._record_local_send(path)
+    if not legacy_record:
+        agent._record_local_send(path)
     incoming = EmailMessage()
     for line in headers.strip().splitlines():
-        key, value = line.split(": ", 1)
-        incoming[key] = value
+        key, _, value = line.partition(":")
+        incoming[key] = value.strip()
     incoming["Message-ID"] = "<reassigned@example.com>"
     incoming.set_content(body)
 
-    assert agent._is_duplicate_message(incoming, "archive")
+    assert agent._is_duplicate_message(incoming, folder)
     assert path.read_text() == content  # Comparison never modifies the stored audit.
     incoming.set_content("A genuinely different reply")
-    assert not agent._is_duplicate_message(incoming, "archive")
+    assert not agent._is_duplicate_message(incoming, folder)
 
 
 @pytest.mark.parametrize(
@@ -136,7 +147,10 @@ def test_recorded_local_send_grants_audit_stripping_after_archive(
     assert path.read_text() == content
 
 
-def test_filename_reuse_by_different_body_never_grants_stripping(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy_record", [False, True])
+def test_filename_reuse_by_different_body_never_grants_stripping(
+    tmp_path: Path, legacy_record: bool
+) -> None:
     """The record binds the digest, so a different message with the same
     filename (e.g. a Message-ID collision) is never audit-stripped."""
     agent = AgentEmail(str(tmp_path), "bob@gptme.org")
@@ -146,7 +160,7 @@ def test_filename_reuse_by_different_body_never_grants_stripping(tmp_path: Path)
         "Message-ID: <local@example.com>\n\nHello\n" + AUDIT + "\n"
     )
     sent_path = tmp_path / "email" / "sent" / "local.md"
-    sent_path.write_text(sent_content)
+    sent_path.write_text(sent_content.split("\n" + AUDIT)[0] if legacy_record else sent_content)
     agent._record_local_send(sent_path)
 
     # A different message (spoofed echo / collision) reusing the same filename.
@@ -167,9 +181,15 @@ def test_filename_reuse_by_different_body_never_grants_stripping(tmp_path: Path)
     for line in headers.strip().splitlines():
         key, value = line.split(": ", 1)
         incoming[key] = value
-    incoming.set_content("A genuinely different reply")
+    incoming.set_content("Hello")
 
-    # Not a duplicate of the collision file: its body was not granted stripping.
+    # Inspect the grant directly: even a legacy record must reject the changed body.
+    entries = agent._build_message_index("archive")
+    assert all(
+        entry["body_snippet"] == entry["body_snippet_raw"]
+        for bucket in entries.values()
+        for entry in bucket
+    )
     assert not agent._is_duplicate_message(incoming, "archive")
 
 
