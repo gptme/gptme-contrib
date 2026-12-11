@@ -60,7 +60,8 @@ Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 - ``EMAIL_QUARANTINE_RECIPIENTS``: optional exact raw addresses.
 - ``EMAIL_FORWARD_SKIP_DOMAINS``: optional sender domains (and subdomains)
   consumed by a dedicated parser, so they are not forwarded.
-- ``EMAIL_UNTRUSTED_FORWARD_LEDGER``: optional ledger path; default
+- ``EMAIL_UNTRUSTED_FORWARD_LEDGER``: optional ledger path; a relative path
+  is resolved against the workspace, not the cwd. Default
   ``<workspace>/state/email-untrusted-forwards.jsonl``.
 """
 
@@ -442,7 +443,10 @@ def forward_untrusted(
 
     if ledger is None:
         env_ledger = os.getenv("EMAIL_UNTRUSTED_FORWARD_LEDGER", "").strip()
-        ledger = Path(env_ledger) if env_ledger else workspace / DEFAULT_LEDGER
+        # A relative env path (natural in the workspace .env) is anchored at the
+        # workspace, not the cwd: a cwd-relative ledger is a fresh, empty ledger
+        # in every subdirectory, so the same mail would be forwarded again.
+        ledger = workspace / (Path(env_ledger).expanduser() if env_ledger else DEFAULT_LEDGER)
     # Selection, delivery and recording form one transaction across invocations.
     # Never unlink this lock: waiters must continue using the same inode.
     try:
