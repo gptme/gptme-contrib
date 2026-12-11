@@ -3148,7 +3148,12 @@ def edit(
     if not changes:
         refuse("No changes specified. Use --set, --add, or --remove.")
 
-    from gptodo.lifecycle import mutate_task, resolve_subtask_lines, TransitionError
+    from gptodo.lifecycle import (
+        TransitionError,
+        mutate_task,
+        resolve_subtask_lines,
+        set_subtask_line_state,
+    )
 
     # Resolve the whole checklist batch against every target before writing any
     # of them; mutate_task re-resolves under its lock against the fresh body.
@@ -3164,8 +3169,10 @@ def edit(
     # pre-edit body; set_subtask edits were validated above and mutate_task
     # re-resolves under the lock.
     def _projected_content(post) -> str:
-        # Project same-command subtask completions onto the body so a task
-        # whose last pending checkbox is ticked by this edit counts as resolved.
+        # Project same-command subtask edits onto the body with the exact
+        # toggle mutate_task applies, so a task whose last pending (or skipped,
+        # or blockquoted) checkbox is ticked by this edit counts as resolved,
+        # and one unticked by this edit counts as pending.
         content = str(post.content)
         if not subtask_edits:
             return content
@@ -3175,10 +3182,8 @@ def edit(
             return content
         lines = content.split("\n")
         for text, value in subtask_edits:
-            if value != "done" or text not in selection:
-                continue
-            line = lines[selection[text]]
-            lines[selection[text]] = re.sub(r"^(\s*)- \[ \]", r"\1- [x]", line, count=1)
+            if text in selection:
+                lines[selection[text]] = set_subtask_line_state(lines[selection[text]], value)
         return "\n".join(lines)
 
     pending_done = []

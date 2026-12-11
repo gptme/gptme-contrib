@@ -149,6 +149,38 @@ def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[st
     return selected
 
 
+def set_subtask_line_state(line: str, value: str) -> str:
+    """Return a checklist ``line`` toggled to ``value`` ("done" or "todo").
+
+    The single definition of what ``--set-subtask`` writes, shared by
+    ``transform_post`` and the CLI's done-gate preview so both agree on every
+    checkbox form ``resolve_subtask_lines`` selects (bare, blockquoted, skipped).
+    """
+    import re
+
+    target = "- [x]" if value == "done" else "- [ ]"
+    # "- [-]" is the intentionally-skipped marker; recognize it so an
+    # already-skipped item can still be toggled back to done/todo.
+    # Setting an item *to* skipped is not exposed via the CLI: a skip
+    # must carry a reason (see TASKS.md, Checkbox Semantics).
+    for marker in ("- [ ]", "- [x]", "- [-]"):
+        # Anchor to line start (after optional whitespace/blockquote)
+        # so prose occurrences like "- [x] See - [ ] item" don't
+        # steal the slot before the actual leading checkbox is found.
+        if re.match(rf"^\s*(?:>\s*)?{re.escape(marker)}", line):
+            new_line = line.replace(marker, target, 1)
+            # Strikethrough forms must have their ~~ markup stripped when
+            # toggling back; otherwise count_subtasks re-classifies the
+            # result as skipped and the toggle is a silent no-op.
+            new_line = re.sub(r"([ \t]*- \[[x ]\])\s*~~(.+?)~~.*$", r"\1 \2", new_line)
+            # Bare [-] form: strip the trailing reason parenthetical via
+            # regex (one nested level, e.g. "(deferred: see (issue #5))").
+            if marker == "- [-]":
+                new_line = re.sub(r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", new_line).rstrip()
+            return new_line
+    return line
+
+
 def transform_post(
     prior: Any,
     changes: list[Change],
@@ -201,33 +233,9 @@ def transform_post(
             # field is subtask_text, value is state ("done" or "todo"). The target
             # line was resolved against the effective body above, so a batch is
             # order-independent and never lands on a line another selector hit.
-            import re
-
             lines = post.content.split("\n")
             i = subtask_lines[field]
-            target = "- [x]" if value == "done" else "- [ ]"
-            # "- [-]" is the intentionally-skipped marker; recognize it so an
-            # already-skipped item can still be toggled back to done/todo.
-            # Setting an item *to* skipped is not exposed via the CLI: a skip
-            # must carry a reason (see TASKS.md, Checkbox Semantics).
-            for marker in ("- [ ]", "- [x]", "- [-]"):
-                # Anchor to line start (after optional whitespace/blockquote)
-                # so prose occurrences like "- [x] See - [ ] item" don't
-                # steal the slot before the actual leading checkbox is found.
-                if re.match(rf"^\s*(?:>\s*)?{re.escape(marker)}", lines[i]):
-                    new_line = lines[i].replace(marker, target, 1)
-                    # Strikethrough forms must have their ~~ markup stripped when
-                    # toggling back; otherwise count_subtasks re-classifies the
-                    # result as skipped and the toggle is a silent no-op.
-                    new_line = re.sub(r"([ \t]*- \[[x ]\])\s*~~(.+?)~~.*$", r"\1 \2", new_line)
-                    # Bare [-] form: strip the trailing reason parenthetical via
-                    # regex (one nested level, e.g. "(deferred: see (issue #5))").
-                    if marker == "- [-]":
-                        new_line = re.sub(
-                            r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", new_line
-                        ).rstrip()
-                    lines[i] = new_line
-                    break
+            lines[i] = set_subtask_line_state(lines[i], value)
             post.content = "\n".join(lines)
         elif field in CANONICAL_LIST_FIELDS and op in ("add", "remove"):
             # Handle incremental list edits (after normalization via FIELD_ALIASES).
