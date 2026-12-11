@@ -234,6 +234,10 @@ def test_broad_staging_is_denied_in_any_repo(command):
         ":(top,glob)**",
         ":(top,icase)*",
         ":/*",
+        "./*",
+        "./**",
+        ".//*",
+        ":/./*",
     ],
 )
 def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
@@ -257,6 +261,8 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         "src/**",
         ":(glob)*",
         ":(top,glob)*",
+        "./src/*",
+        "./src/a.py",
     ],
 )
 def test_scoped_magic_pathspecs_stay_allowed(pathspec):
@@ -387,6 +393,11 @@ def test_exclusion_only_pathspecs_are_broad(subcommand, pathspec):
         (["--long", "--no-lo"], False),
         (["--dry-run", "--no-dry"], False),
         (["--null", "--no-nul"], False),
+        # A --no-* that names no preview option leaves the preview intact,
+        # whatever its position.
+        (["--dry-run", "--no-verify"], True),
+        (["--no-verify", "--dry-run"], True),
+        (["--porcelain", "--no-edit"], True),
     ],
 )
 def test_commit_null_preview_matches_git(tmp_path, monkeypatch, flags, preview):

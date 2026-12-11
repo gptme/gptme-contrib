@@ -636,6 +636,9 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
                 continue
         elif path.startswith(":/"):
             pattern = path[2:]
+        # './*' is '*': Git normalizes leading './' components away.
+        while pattern.startswith("./"):
+            pattern = pattern[2:].lstrip("/")
         # Ordinary wildcards cross '/', but '**/*' still requires a slash.
         # Only glob magic makes its leading '**/' match zero directories.
         if "glob" in magic:
@@ -797,9 +800,11 @@ def _classify(
                     "--no-null",
                 }
                 matches = [option for option in negatives if option.startswith(flag)]
+                # An ambiguous abbreviation may negate a preview option; a
+                # --no-* matching none of them (--no-verify) cannot.
                 if len(matches) == 1:
                     flag = matches[0]
-                elif flag not in negatives:
+                elif len(matches) > 1:
                     dry_run = status_format = null_terminated = False
             if flag in {"--dry-run", "--no-dry-run"}:
                 dry_run = flag == "--dry-run"
