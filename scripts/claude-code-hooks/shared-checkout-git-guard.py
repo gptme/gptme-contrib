@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -79,6 +80,23 @@ def _git_dir_marker(start: Path) -> Path | None:
         if dot_git.exists():
             return dot_git
     return None
+
+
+def _repo_relposix(base: Path | None) -> str | None:
+    """Posix path of *base* relative to its repo root (``""`` at the root).
+
+    ``None`` if the repository cannot be determined.
+    """
+    if base is None or base == UNKNOWN_DIR:
+        return None
+    marker = _git_dir_marker(base)
+    if marker is None:
+        return None
+    try:
+        rel = base.resolve().relative_to(marker.parent.resolve())
+    except (ValueError, OSError):
+        return None
+    return "" if rel == Path(".") else rel.as_posix()
 
 
 def _existing(path: Path) -> Path:
@@ -622,9 +640,11 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
 
     if paths and all(excluded(path) for path in paths):
         return True
+    cwd_prefix = _repo_relposix(base)
     for path in paths:
         pattern = path
         magic: set[str] = set()
+        top = False
         if path.startswith(":("):
             signature, sep, pattern = path[2:].partition(")")
             if not sep:
@@ -634,11 +654,21 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
             # Attribute predicates and unknown magic may also narrow it.
             if magic - {"top", "glob", "icase", "literal"}:
                 continue
+            top = "top" in magic
         elif path.startswith(":/"):
             pattern = path[2:]
-        # './*' is '*': Git normalizes leading './' components away.
-        while pattern.startswith("./"):
-            pattern = pattern[2:].lstrip("/")
+            top = True
+        # Git prefix_path + normalize_path_copy: collapse '.' / '..' and
+        # resolve against the cwd prefix. `:(top)` / `:/` skip the prefix.
+        if not top and cwd_prefix:
+            pattern = posixpath.join(cwd_prefix, pattern) if pattern else cwd_prefix
+        pattern = posixpath.normpath(pattern)
+        # normpath('') and normpath('./') both become '.'. Empty still means
+        # the whole tree (`:/`, `:(top)`, `:/./`).
+        if pattern == ".":
+            pattern = ""
+        if cwd_prefix is not None and (pattern == ".." or pattern.startswith("../")):
+            return True
         # Ordinary wildcards cross '/', but '**/*' still requires a slash.
         # Only glob magic makes its leading '**/' match zero directories.
         if "glob" in magic:

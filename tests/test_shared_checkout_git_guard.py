@@ -238,6 +238,14 @@ def test_broad_staging_is_denied_in_any_repo(command):
         "./**",
         ".//*",
         ":/./*",
+        "src/../*",
+        "a/./../*",
+        ":/src/../*",
+        ":(top)src/../*",
+        ":/.",
+        ":(top).",
+        ":/./",
+        ":(top)./",
     ],
 )
 def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
@@ -253,8 +261,6 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         ":/src/a.py",
         ":(glob)src/**",
         ":(literal)*",
-        ":/.",
-        ":(top).",
         "**/*",
         ":(top)**/*",
         ":/**/*",
@@ -263,6 +269,8 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         ":(top,glob)*",
         "./src/*",
         "./src/a.py",
+        "src/../src/*",
+        "src/./a.py",
     ],
 )
 def test_scoped_magic_pathspecs_stay_allowed(pathspec):
@@ -829,11 +837,19 @@ def test_paths_resolving_to_the_repo_root_are_whole_tree(tmp_path):
         "git restore ..",
         "git add ..",
         "git reset -- ..",
+        "git add '../*'",
+        "git commit -m x '../*'",
+        "git add 'nested/../../*'",
     ):
         assert check(command, root / "src") is not None, command
+    assert check("git add 'src/../*'", root) is not None
+    assert check("git add 'a/./../*'", root) is not None
     assert check(f"git restore {root}", root / "src") is not None
     assert check("git restore ./.", root) is not None
     assert check("git restore ../src/a.py", root / "src") is None
+    assert check("git add './src/*'", root) is None
+    assert check("git add './*'", root / "src") is None
+    assert check("git add 'nested/../*'", root / "src") is None
 
 
 def test_cd_with_semicolon_checks_both_directories():
