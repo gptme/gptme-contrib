@@ -71,6 +71,7 @@ from .openai_client import (
     _load_project_instructions,
 )
 from .planned_calls import (
+    LIVE_FEEDBACK_DEFERRAL,
     DeferOnce,
     fulfill_planned_call,
     fulfillment_tool_schema,
@@ -548,6 +549,7 @@ def _build_standup_instructions_guidance() -> str:
         "changed since generation. Frame pending items as 'as of ~30 minutes ago' "
         "rather than definitely pending. Do NOT volunteer stale queue state that "
         "is not mentioned in the brief.\n"
+        f"- {LIVE_FEEDBACK_DEFERRAL}\n"
     )
 
 
@@ -3062,7 +3064,10 @@ class VoiceServer:
                         instructions = bootstrap.instructions
                         if pending_plans:
                             instructions = (
-                                planned_call_guidance(pending_plans)
+                                planned_call_guidance(
+                                    pending_plans,
+                                    defer_live_feedback=not bool(callback_brief),
+                                )
                                 + "\n\n"
                                 + instructions
                             )
