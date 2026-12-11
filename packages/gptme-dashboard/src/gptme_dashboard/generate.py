@@ -39,6 +39,7 @@ from pygments.lexers import TextLexer, get_lexer_by_name  # type: ignore[import-
 from .task_stores import (
     build_dependency_maps,
     get_task_stores as _get_task_stores,
+    reject_casefolded_task_id_collisions,
     resolve_dependency_links,
     task_source_path as _task_source_path,
     validate_store_name,
@@ -950,6 +951,7 @@ def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[d
                 if entry is not None:
                     tasks.append(entry)
 
+    reject_casefolded_task_id_collisions(tasks)
     tasks.sort(key=lambda t: (_STATE_ORDER.get(t["state"], 99), t["title"]))
     return tasks
 
