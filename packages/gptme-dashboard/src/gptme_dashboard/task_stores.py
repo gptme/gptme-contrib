@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 
@@ -59,12 +60,18 @@ def reject_casefolded_task_id_collisions(tasks: list[dict]) -> None:
 
     Compared per store (the empty store is one group). Mixed-case ids that do
     not collide stay as authored; this is a reject, not a lowercase-normalize.
+
+    The comparison key is NFC then ``casefold()`` so a Linux store that holds
+    both NFC and NFD ``café.md`` is rejected before those ids write one APFS
+    file. Full Unicode casefold still equates ``ß`` and ``ss``, which is
+    over-reject on NTFS; matching NTFS upcase belongs with the store-name
+    check in a follow-up.
     """
     seen: dict[tuple[str, str], str] = {}
     for task in tasks:
         task_id = task["id"]
         store = task.get("store") or ""
-        key = (store, task_id.casefold())
+        key = (store, unicodedata.normalize("NFC", task_id).casefold())
         previous = seen.get(key)
         if previous is not None:
             where = f" in store {store!r}" if store else ""

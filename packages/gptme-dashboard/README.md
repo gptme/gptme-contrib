@@ -100,10 +100,10 @@ All configured names are validated before scanning, even for empty or missing
 directories; invalid configuration produces a CLI usage error rather than a
 traceback.
 Task ids in the same store that differ only by case (`Deploy` and `deploy`)
-are rejected at generation time: they would write `Deploy.html` and
-`deploy.html`, which are the same file on APFS and NTFS. Rename one id
-to proceed. A `Deploy` in `work` and a `deploy` in `personal` still
-generate as separate pages.
+or by Unicode normalization (NFC vs NFD `café`) are rejected at generation
+time: they would write pages that are the same file on APFS and NTFS.
+Rename one id to proceed. A `Deploy` in `work` and a `deploy` in `personal`
+still generate as separate pages.
 Plain dependencies resolve only in their owning store;
 use `store:id` for cross-store dependencies. Named-store dependencies link only to
 emitted task pages; archive source-link fallback remains single-store-only, including

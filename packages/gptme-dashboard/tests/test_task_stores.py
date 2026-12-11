@@ -1,6 +1,7 @@
 """Source provenance and dependency isolation for task overlays."""
 
 import os
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -190,6 +191,26 @@ def test_casefold_task_ids_in_different_stores_are_kept():
             {"id": "Deploy", "store": "work"},
             {"id": "deploy", "store": "personal"},
             {"id": "Inbox", "store": ""},
+        ]
+    )
+
+
+def test_nfc_nfd_task_ids_are_rejected_per_store():
+    nfc = unicodedata.normalize("NFC", "café")
+    nfd = unicodedata.normalize("NFD", "café")
+    assert nfc != nfd
+    assert nfc.casefold() != nfd.casefold()
+    with pytest.raises(ValueError, match="collides with"):
+        reject_casefolded_task_id_collisions(
+            [
+                {"id": nfc, "store": ""},
+                {"id": nfd, "store": ""},
+            ]
+        )
+    reject_casefolded_task_id_collisions(
+        [
+            {"id": nfc, "store": "work"},
+            {"id": nfd, "store": "personal"},
         ]
     )
 
