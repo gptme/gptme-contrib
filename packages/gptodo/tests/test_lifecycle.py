@@ -826,6 +826,7 @@ def test_library_bool_failure_contract(tmp_path):
     assert path.read_bytes() == before
 
 
+
 def test_edit_archived_path_never_writes_the_live_namesake(tmp_path, monkeypatch):
     """An archive path is not resolved to the live task of the same name (#3071)."""
     live = write_task(tmp_path, "deploy", priority="low")
@@ -875,3 +876,16 @@ def test_mutate_bom_task_edits_metadata_in_place(tmp_path):
     assert meta["priority"] == "high"
     assert meta["depends"] == ["a"]
     assert str(meta["created"]) == "2026-12-01"
+
+
+def test_edit_remove_matches_yaml_typed_list_items(tmp_path, monkeypatch):
+    """--remove finds items YAML loaded as int/bool, without True matching 1 (#3080)."""
+    path = write_task(tmp_path)
+    path.write_text(path.read_text().replace("state: todo", "state: todo\ntags: [2026, on, 1, x]"))
+    monkeypatch.chdir(tmp_path)
+
+    for item in ("2026", "on"):
+        result = CliRunner().invoke(cli, ["edit", "task", "--remove", "tag", item])
+        assert result.exit_code == 0, result.output
+
+    assert frontmatter.load(path).metadata["tags"] == [1, "x"]

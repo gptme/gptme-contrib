@@ -21,6 +21,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
+import yaml
+
 from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.gate import check_gate_change, stamp_deadline_push
 from gptodo.utils import (
@@ -94,6 +96,22 @@ def validate_transition(
             raise TransitionError(message)
         warnings.warn(message, UserWarning, stacklevel=2)
     return str(new)
+
+
+def _list_item_matches(item: Any, value: Any) -> bool:
+    """Whether a CLI string names a list item YAML may have loaded as non-str.
+
+    A hand-written ``tags: [2026, on]`` holds an int and a bool, which never
+    equal the CLI strings "2026" and "on". Compare against the value as YAML
+    reads it, by type too so True does not match 1.
+    """
+    if item == value or isinstance(item, str) or not isinstance(value, str):
+        return bool(item == value)
+    try:
+        typed = yaml.safe_load(value)
+    except yaml.YAMLError:
+        return False
+    return type(item) is type(typed) and item == typed
 
 
 def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:
@@ -222,7 +240,7 @@ def transform_post(
             if op == "add":
                 post.metadata[field] = list(dict.fromkeys(current + [value]))
             else:
-                post.metadata[field] = [x for x in current if x != value]
+                post.metadata[field] = [x for x in current if not _list_item_matches(x, value)]
         else:  # set operation, including replacement/clearing of list fields
             if value is None:  # Clear field with "none" value
                 post.metadata.pop(field, None)
