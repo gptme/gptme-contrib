@@ -116,7 +116,8 @@ def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
             "",
             body,
         )
-    normalized = "".join(body.split())
+    # Sync removes NULs before storage; compare incoming copies the same way.
+    normalized = "".join(body.replace("\0", "").split())
     if not normalized:
         return ""
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()

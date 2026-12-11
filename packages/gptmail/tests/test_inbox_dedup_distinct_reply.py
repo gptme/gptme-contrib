@@ -134,3 +134,13 @@ def test_resynced_copy_with_zone_less_date_is_still_a_duplicate(
     _sync(ws, maildir, "2", _plain("z2", "Mon, 01 Jan 2024 10:00:00 +0000", "Looks good."))
     assert _stored(ws, "z1")
     assert not _stored(ws, "z2")
+
+
+def test_resynced_copy_with_nul_in_body_is_still_a_duplicate(env: tuple[Path, Path]) -> None:
+    """Fingerprint normalization must match the body written by sync."""
+    ws, maildir = env
+    body = "a" * 201 + "\0tail"
+    _sync(ws, maildir, "1", _plain("n1", "Mon, 01 Jan 2024 10:00:00 +0000", body))
+    _sync(ws, maildir, "2", _plain("n2", "Mon, 01 Jan 2024 10:00:00 +0000", body))
+    assert _stored(ws, "n1")
+    assert not _stored(ws, "n2")
