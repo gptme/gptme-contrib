@@ -330,6 +330,15 @@ class TestCheckComment:
         assert error is None
 
     @patch("subprocess.run")
+    def test_comment_reads_every_page(self, mock_run):
+        """All comment pages are requested, not only the first 30 (#3084)."""
+        from gptodo.waiting import check_comment
+
+        mock_run.return_value = MagicMock(returncode=0, stdout="LGTM")
+        check_comment("owner/repo#123", "LGTM")
+        assert "--paginate" in mock_run.call_args.args[0]
+
+    @patch("subprocess.run")
     def test_comment_not_found(self, mock_run):
         """Test when no matching comment exists."""
         from gptodo.waiting import check_comment
