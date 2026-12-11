@@ -2486,12 +2486,16 @@ def watch(interval: int, fix: bool, once: bool, verbose: bool):
     import signal
     import time
 
+    from gptodo.watch_interval import ensure_positive_interval
+
     from gptodo.waiting import (
         WaitType,
         check_condition,
         clear_resolved_conditions,
         parse_waiting_for,
     )
+
+    ensure_positive_interval(interval)
 
     console = Console()
     repo_root = find_repo_root(Path.cwd())
