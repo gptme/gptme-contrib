@@ -224,3 +224,23 @@ def test_path_in_nested_store_routes_to_the_innermost_store(tmp_path, monkeypatc
     assert result.exit_code == 0, result.output
     assert frontmatter.load(inner_task).metadata["priority"] == "high"
     assert "priority" not in frontmatter.load(outer_task).metadata
+
+
+def test_claim_and_add_record_the_callers_agent_not_the_stores(
+    stores, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """gptme-contrib#3066: owner comes from the caller's workspace, not the store's gptme.toml."""
+    personal, team = stores
+    monkeypatch.delenv("GPTODO_AGENT_NAME")
+    (tmp_path / "gptme.toml").write_text('[agent]\nname = "Bob"\n')
+    (team.parent / "gptme.toml").write_text('[agent]\nname = "Alice"\n')
+    monkeypatch.chdir(tmp_path)
+
+    result = _run("claim", "team:deploy")
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(team / "deploy.md").metadata["assigned_to"] == "bob"
+
+    result = _run("add", "--store", "team", "A new task")
+    assert result.exit_code == 0, result.output
+    added = next(p for p in team.glob("*.md") if "new-task" in p.name)
+    assert frontmatter.load(added).metadata["assigned_to"] == "bob"
