@@ -292,13 +292,22 @@ def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]
 
     Compare with :func:`source_fingerprint` to tell which sources the index
     snapshot covers, which changed since the last build, and which are missing.
+    Sources whose file identity changed (including atomic rewrites with the
+    same size and timestamp) are omitted so callers schedule a rebuild without
+    changing the public fingerprint tuple. Missing sources are omitted too.
     Raises :class:`IndexMissing` if the index is unusable.
     """
     with closing(open_reader(path)) as conn:
-        return {
-            row[0]: (row[1], row[2])
-            for row in conn.execute("SELECT path, size, mtime_ns FROM files WHERE error IS NULL")
-        }
+        fingerprints = {}
+        for source, size, mtime_ns, file_id in conn.execute(
+            "SELECT path, size, mtime_ns, file_id FROM files WHERE error IS NULL"
+        ):
+            try:
+                if _source_identity(Path(source)) == file_id:
+                    fingerprints[source] = (size, mtime_ns)
+            except OSError:
+                continue
+        return fingerprints
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +697,8 @@ SourceScope = Mapping[Path, tuple[int, int]]
 def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
     """Use a temp relation, not one SQL parameter per allowed transcript."""
     conn.execute(
-        "CREATE TEMP TABLE allowed_sources (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER)"
+        "CREATE TEMP TABLE allowed_sources"
+        " (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, file_id TEXT)"
     )
     rows = []
     for source, expected in sources.items():
@@ -699,18 +709,20 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
         if len(expected) != 2 or any(type(value) is not int or value < 0 for value in expected):
             raise SessionIndexError("invalid source fingerprint")
         try:
+            file_id = _source_identity(source)
             if _source_fingerprint(source) != expected:
                 continue
         except OSError:
             continue
-        rows.append((str(source), *expected))
-    conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?)", rows)
+        rows.append((str(source), *expected, file_id))
+    conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?, ?)", rows)
 
 
 def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]:
     row = conn.execute(
-        "SELECT f.size, f.mtime_ns FROM files f JOIN allowed_sources a"
+        "SELECT f.size, f.mtime_ns, f.file_id FROM files f JOIN allowed_sources a"
         " ON a.path = f.path AND a.size = f.size AND a.mtime_ns = f.mtime_ns"
+        " AND a.file_id = f.file_id"
         " WHERE f.path = ? AND f.error IS NULL",
         (source,),
     ).fetchone()
@@ -720,10 +732,11 @@ def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]
     try:
         if Path(source).resolve() != Path(source):
             raise SessionIndexError("stale source path changed; search again")
+        file_id = _source_identity(Path(source))
         current = _source_fingerprint(Path(source))
     except OSError as exc:
         raise SessionIndexError("stale indexed source; search again") from exc
-    if current != expected:
+    if current != expected or file_id != row[2]:
         raise SessionIndexError("stale indexed source; search again")
     return expected
 
@@ -749,7 +762,7 @@ def _ranked_turns(
     if scoped:
         where.append(
             "EXISTS (SELECT 1 FROM allowed_sources a JOIN files f ON f.path = a.path"
-            " AND f.size = a.size AND f.mtime_ns = a.mtime_ns"
+            " AND f.size = a.size AND f.mtime_ns = a.mtime_ns AND f.file_id = a.file_id"
             " WHERE a.path = s.path AND f.error IS NULL)"
         )
     if exclude_roles:
