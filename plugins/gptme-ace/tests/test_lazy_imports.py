@@ -133,16 +133,19 @@ assert abs(score - 1.0) < 1e-9
 def test_embedder_runs_as_script_by_path(tmp_path):
     import click
 
-    # Skip site initialization so editable-install .pth files cannot make the
-    # package importable. Expose Click's dependencies, but not the ACE src root.
+    # Skip editable-install .pth files and block any regular ACE installation.
+    # Expose site-packages only for the script's third-party dependencies.
     code = """
 import runpy
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv.pop(1))
 sys.path.insert(0, str(Path(sys.argv[1]).parent))
-import importlib.util
-assert importlib.util.find_spec('gptme_ace') is None
+class NoInstalledAce:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'gptme_ace' or fullname.startswith('gptme_ace.'):
+            raise ModuleNotFoundError("No module named 'gptme_ace'")
+sys.meta_path.insert(0, NoInstalledAce())
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
