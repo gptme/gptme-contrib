@@ -124,6 +124,7 @@ from gptodo.utils import (
     compute_effective_state,
     # URLs
     extract_external_urls,
+    extract_tracking_urls,
     fetch_github_issue_details,
     fetch_github_issue_state,
     fetch_linear_issue_state,
@@ -1883,10 +1884,11 @@ def _show_github_issues(
     else:
         tasks_dir = repo_root / "tasks"
         existing_tasks = load_tasks(tasks_dir) if tasks_dir.exists() else []
+    # Only `tracking` owns an issue; a related/blocks reference does not, so
+    # status and import agree on what is untracked (gptme-contrib#3155).
     tracked_urls: Set[str] = set()
     for task in existing_tasks:
-        for url in extract_external_urls(task):
-            tracked_urls.add(url)
+        tracked_urls.update(extract_tracking_urls(task))
 
     # Fetch open issues from GitHub
     gh_issues = fetch_github_issues(
@@ -5905,12 +5907,7 @@ def import_issues(
     existing_tasks = load_store_tasks(stores) if stores is not None else load_tasks(tasks_dir)
     existing_tracking: Set[str] = set()
     for task in existing_tasks:
-        tracking = task.metadata.get("tracking")
-        if tracking:
-            if isinstance(tracking, list):
-                existing_tracking.update(tracking)
-            else:
-                existing_tracking.add(tracking)
+        existing_tracking.update(extract_tracking_urls(task))
 
     # Fetch issues based on source
     if source == "github":
