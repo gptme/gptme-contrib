@@ -42,6 +42,104 @@ def test_parse_tasks_path_rejects_malformed_and_duplicates():
             parse_tasks_path(bad)
 
 
+def test_parse_tasks_path_rejects_same_directory_twice(tmp_path: Path):
+    """gptme-contrib#3076: a directory named twice would double-count every task."""
+    (tmp_path / "ws" / "tasks").mkdir(parents=True)
+    (tmp_path / "ws-link").symlink_to(tmp_path / "ws")
+    tasks = tmp_path / "ws" / "tasks"
+    for alias in (tasks, tmp_path / "ws-link" / "tasks", tasks / ".." / "tasks"):
+        with pytest.raises(ValueError, match="same directory"):
+            parse_tasks_path(f"me={tasks}:alias={alias}")
+
+
+def test_same_directory_twice_is_refused_by_cli(stores, monkeypatch, tmp_path):
+    personal, _ = stores
+    (tmp_path / "link").symlink_to(personal)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={personal}:alias={tmp_path / 'link'}")
+    result = CliRunner().invoke(cli, ["ready", "--json"])
+    assert result.exit_code == 2, result.output
+    assert "same directory" in result.output
+
+
+def test_parse_tasks_path_rejects_same_file_identity(tmp_path, monkeypatch):
+    """Model aliases whose realpaths differ (case-insensitive FS or bind mounts)."""
+    tasks, alias = tmp_path / "tasks", tmp_path / "alias"
+    tasks.mkdir()
+    alias.mkdir()
+    original_stat = Path.stat
+    identity = tasks.stat()
+
+    def stat(path, *args, **kwargs):
+        if path == alias:
+            return identity
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    with pytest.raises(ValueError, match="same directory"):
+        parse_tasks_path(f"me={tasks}:alias={alias}")
+
+
+def test_symlink_loop_is_a_usage_error(tmp_path, monkeypatch):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={loop}")
+    with pytest.raises(ValueError, match="cannot be resolved"):
+        parse_tasks_path(f"me={loop}")
+    result = CliRunner().invoke(cli, ["ready", "--json"])
+    assert result.exit_code == 2, result.output
+    assert "cannot be resolved" in result.output
+
+
+@pytest.mark.parametrize("error", [RuntimeError("symlink loop"), OSError("denied")])
+def test_parse_tasks_path_wraps_resolution_errors(tmp_path, monkeypatch, error):
+    def resolve(path):
+        raise error
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(ValueError, match="cannot be resolved"):
+        parse_tasks_path(f"me={tmp_path}")
+
+
+def test_parse_tasks_path_allows_missing_directories(tmp_path):
+    first, second = tmp_path / "missing", tmp_path / "other"
+    assert parse_tasks_path(f"a={first}:b={second}") == [("a", first), ("b", second)]
+    with pytest.raises(ValueError, match="same directory"):
+        parse_tasks_path(f"a={first}:b={first}")
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), OSError("stale mount")])
+def test_parse_tasks_path_falls_back_when_stat_fails(tmp_path, monkeypatch, error):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    original_stat = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path in (first, second):
+            raise error
+        return original_stat(path, *args, **kwargs)
+
+    # Isolate the optional identity lookup from resolve()'s own filesystem checks.
+    monkeypatch.setattr(Path, "resolve", lambda path: path)
+    monkeypatch.setattr(Path, "stat", stat)
+    assert parse_tasks_path(f"a={first}:b={second}") == [("a", first), ("b", second)]
+    with pytest.raises(ValueError, match="same directory"):
+        parse_tasks_path(f"a={first}:b={first}")
+
+
+def test_non_directory_store_does_not_hide_other_stores(stores, monkeypatch, tmp_path):
+    personal, _ = stores
+    file = tmp_path / "file"
+    file.write_text("not a directory")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={personal}:unavailable={file / 'tasks'}")
+    result = CliRunner().invoke(cli, ["list", "--json"])
+    assert result.exit_code == 0, result.output
+    tasks = json.loads(result.output)["tasks"]
+    assert {task["id"] for task in tasks} == {"write-report", "shared-name"}
+    assert all(task["store"] == "me" for task in tasks)
+
+
 def test_tasks_dir_keeps_meaning_one_store(stores, monkeypatch):
     personal, _ = stores
     assert [n for n, _ in get_task_stores() or []] == ["me", "team"]

@@ -1635,12 +1635,16 @@ TASKS_PATH_ENV = "GPTODO_TASKS_PATH"
 def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
     """Parse ``name1=dir1:name2=dir2`` (``os.pathsep``-separated) into named stores.
 
-    Raises ValueError on a malformed entry or a duplicate store name.
+    Raises ValueError on a malformed entry, a duplicate store name, or a
+    directory listed twice (by resolved path or filesystem identity), or a
+    directory that cannot be resolved. A duplicate directory would list every
+    task twice and make each id ambiguous against itself.
     """
     import os
 
     stores: List[Tuple[str, Path]] = []
     seen: set[str] = set()
+    seen_dirs: dict[Path | tuple[int, int], str] = {}
     for entry in value.split(os.pathsep):
         entry = entry.strip()
         if not entry:
@@ -1654,7 +1658,27 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
         if name in seen:
             raise ValueError(f"{TASKS_PATH_ENV} store name {name!r} is listed twice")
         seen.add(name)
-        stores.append((name, Path(directory).expanduser()))
+        path = Path(directory).expanduser()
+        try:
+            resolved = path.resolve()
+            try:
+                info = resolved.stat()
+            except OSError:
+                info = None
+        except (OSError, RuntimeError) as e:
+            raise ValueError(
+                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} "
+                f"cannot be resolved: {e}"
+            ) from e
+        # Unavailable stat identity (including missing directories) uses realpaths.
+        key = (info.st_dev, info.st_ino) if info and info.st_ino else resolved
+        if key in seen_dirs:
+            raise ValueError(
+                f"{TASKS_PATH_ENV} stores {seen_dirs[key]!r} and {name!r} "
+                f"name the same directory {str(resolved)!r}"
+            )
+        seen_dirs[key] = name
+        stores.append((name, path))
     return stores
 
 
