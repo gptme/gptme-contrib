@@ -21,7 +21,7 @@ def body_parts(msg: Message) -> list[Message]:
     wrote (gptme/gptme-contrib#3090).
     """
     ctype = msg.get_content_type()
-    if ctype == "message/rfc822" or is_attached(msg):
+    if ctype in ("message/rfc822", "message/global") or is_attached(msg):
         return []
     if msg.is_multipart():
         payload = msg.get_payload()
@@ -72,7 +72,7 @@ def mime_digest(msg: Message) -> str:
         )
         payload = part.get_payload()
         if isinstance(payload, list):
-            if part.get_content_type() == "message/rfc822":
+            if part.get_content_type() in ("message/rfc822", "message/global"):
                 return metadata, [
                     child.as_string() for child in payload if isinstance(child, Message)
                 ]

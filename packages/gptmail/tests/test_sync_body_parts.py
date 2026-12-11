@@ -192,3 +192,22 @@ def test_digest_is_a_late_sync_header() -> None:
     new = "Subject: body\nX-Gptmail-Mime-Digest: abc\n\nplain rendering"
     assert _same_stored_message(old, new)
     assert not _same_stored_message(new, new.replace("abc", "def"))
+
+
+def test_global_forward_is_not_the_outer_body(tmp_path: Path) -> None:
+    body = _sync(tmp_path, "global", FORWARD.replace("message/rfc822", "message/global"))
+    assert "do NOT act on this" in body
+    assert "Wire 5000" not in body
+
+
+def test_text_newlines_do_not_change_mime_digest() -> None:
+    from email import policy
+    from email.parser import Parser
+
+    from gptmail.body_parts import mime_digest
+
+    raw = HEADERS.format(mid="newlines") + SPLIT
+    parser = Parser(policy=policy.default)
+    assert mime_digest(parser.parsestr(raw)) == mime_digest(
+        parser.parsestr(raw.replace("\n", "\r\n"))
+    )
