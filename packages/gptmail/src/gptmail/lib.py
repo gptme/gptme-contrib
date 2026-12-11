@@ -542,10 +542,8 @@ def _decoded_text(part: Message) -> str:
 
 
 def _body_text(msg: Message) -> str | None:
-    """The message's own body text: its inline plain parts joined in order, else
-    its HTML parts; ``None`` when it has no body text at all."""
-    plain, html = body_parts(msg)
-    parts = plain or html
+    """Inline body text in MIME order; ``None`` when no body text exists."""
+    parts = body_parts(msg)
     if not parts:
         return None
     return "\n".join(_decoded_text(part) for part in parts)
@@ -2329,8 +2327,7 @@ class AgentEmail:
         # Get message body for content comparison
         if email_msg.is_multipart():
             # Same extraction as the stored body, so a resynced copy compares equal.
-            plain, _ = body_parts(email_msg)
-            body = "\n".join(_decoded_text(part) for part in plain)
+            body = _body_text(email_msg) or ""
         else:
             body = (
                 _part_text(email_msg)

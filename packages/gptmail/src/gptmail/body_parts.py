@@ -11,8 +11,8 @@ def is_attached(part: Message) -> bool:
     return disposition.lower() == "attachment" or part.get_filename() is not None
 
 
-def body_parts(msg: Message) -> tuple[list[Message], list[Message]]:
-    """``(plain, html)`` leaf parts that make up ``msg``'s own body, in order.
+def body_parts(msg: Message) -> list[Message]:
+    """The message's own body leaves, in MIME order.
 
     Inline text parts are all kept (Apple Mail splits a body around an inline
     image), ``multipart/alternative`` contributes one rendering (plain
@@ -21,8 +21,8 @@ def body_parts(msg: Message) -> tuple[list[Message], list[Message]]:
     wrote (gptme/gptme-contrib#3090).
     """
     ctype = msg.get_content_type()
-    if ctype == "message/rfc822":
-        return [], []
+    if ctype == "message/rfc822" or is_attached(msg):
+        return []
     if msg.is_multipart():
         payload = msg.get_payload()
         children = [
@@ -31,21 +31,11 @@ def body_parts(msg: Message) -> tuple[list[Message], list[Message]]:
             if isinstance(child, Message)
         ]
         if ctype == "multipart/alternative":
-            for plain, _ in children:
-                if plain:
-                    return plain, []
-            for _, html in children:
-                if html:
-                    return [], html
-            return [], []
-        return (
-            [p for plain, _ in children for p in plain],
-            [h for _, html in children for h in html],
-        )
-    if is_attached(msg):
-        return [], []
-    if ctype == "text/plain":
-        return [msg], []
-    if ctype == "text/html":
-        return [], [msg]
-    return [], []
+            for parts in children:
+                if any(part.get_content_type() == "text/plain" for part in parts):
+                    return parts
+            return next((parts for parts in children if parts), [])
+        return [part for parts in children for part in parts]
+    if ctype in ("text/plain", "text/html"):
+        return [msg]
+    return []

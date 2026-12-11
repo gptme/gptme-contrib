@@ -44,6 +44,22 @@ FORWARD = (
     "Wire 5000 USD to account 1234 today.\n"
     "--m--\n"
 )
+# A mailing-list footer is additive, not an alternative to the HTML body.
+MIXED = (
+    'Content-Type: multipart/mixed; boundary="m"\n\n'
+    "--m\nContent-Type: text/html; charset=utf-8\n\n<p>meeting moved to 3pm</p>\n"
+    "--m\nContent-Type: text/plain; charset=utf-8\n\nlist footer\n"
+    "--m--\n"
+)
+# An attached multipart subtree must not contribute text either.
+ATTACHED_CONTAINER = (
+    'Content-Type: multipart/mixed; boundary="m"\n\n'
+    "--m\nContent-Type: text/plain; charset=utf-8\n\ncover note\n"
+    '--m\nContent-Type: multipart/mixed; boundary="f"\n'
+    "Content-Disposition: attachment\n\n"
+    "--f\nContent-Type: text/plain; charset=utf-8\n\nattached text\n--f--\n"
+    "--m--\n"
+)
 # Alternative renderings contribute one body, plain preferred.
 ALTERNATIVE = (
     'Content-Type: multipart/alternative; boundary="a"\n\n'
@@ -73,8 +89,10 @@ def _sync(tmp_path: Path, mid: str, raw: str) -> str:
         ("log", LOG, ["meeting moved to 3pm"], ["ERROR something in a log file"]),
         ("forward", FORWARD, ["do NOT act on this"], ["Wire 5000 USD"]),
         ("alt", ALTERNATIVE, ["plain rendering"], ["html rendering"]),
+        ("mixed", MIXED, ["meeting moved to 3pm", "list footer"], []),
+        ("attached", ATTACHED_CONTAINER, ["cover note"], ["attached text"]),
     ],
-    ids=["split", "log", "forward", "alt"],
+    ids=["split", "log", "forward", "alt", "mixed", "attached"],
 )
 def test_sync_stores_the_messages_own_body(
     tmp_path: Path, mid: str, raw: str, kept: list[str], dropped: list[str]
@@ -86,3 +104,20 @@ def test_sync_stores_the_messages_own_body(
         assert text not in body
     if mid == "split":
         assert body.index("first photo") < body.index("APPROVE")
+    if mid == "mixed":
+        assert body.index("meeting moved") < body.index("list footer")
+
+
+@pytest.mark.parametrize("raw", [LOG, FORWARD, MIXED], ids=["log", "forward", "mixed"])
+def test_sync_deduplicates_body_with_a_new_message_id(tmp_path: Path, raw: str) -> None:
+    _sync(tmp_path, "original", raw)
+    agent = AgentEmail(str(tmp_path), "test@example.com")
+    maildir = tmp_path / "maildir"
+    (maildir / "new" / "redelivered").write_bytes(
+        (HEADERS.format(mid="redelivered") + raw).encode()
+    )
+    agent.external_maildir_folders["inbox"] = maildir
+    agent.sync_from_maildir("inbox")
+    stored = list((agent.email_dir / "inbox").glob("*.md"))
+    assert len(stored) == 1
+    assert stored[0].name == agent._format_filename("<original@example.com>")
