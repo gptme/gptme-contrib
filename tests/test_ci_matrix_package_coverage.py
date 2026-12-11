@@ -79,9 +79,9 @@ def test_matrix_ignores_symlinked_packages_and_cache(tmp_path: Path):
 
 
 def test_coverage_ignores_symlinked_packages(tmp_path: Path):
-    """Execute the workflow's coverage script with a recording uv stand-in."""
+    """Execute the workflow's coverage shard script with recording .venv stand-ins."""
     workflow = (REPO_ROOT / ".github/workflows/test-packages.yml").read_text()
-    step = workflow.split("      - name: Run coverage for all packages\n", 1)[1]
+    step = workflow.split("      - name: Run coverage for shard packages\n", 1)[1]
     step = step.split("\n      - name:", 1)[0]
     # The step may carry other keys (e.g. env:) before its run block.
     script = textwrap.dedent(step.split("        run: |\n", 1)[1])
@@ -89,19 +89,22 @@ def test_coverage_ignores_symlinked_packages(tmp_path: Path):
     (packages / "real-package" / "tests").mkdir(parents=True)
     (packages / "real-package" / "src").mkdir()
     (packages / "package-link").symlink_to("real-package", target_is_directory=True)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    uv = bin_dir / "uv"
-    uv.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALL_LOG"\n')
-    uv.chmod(0o755)
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    for tool in ("pytest", "coverage"):
+        stub = venv_bin / tool
+        stub.write_text(f'#!/bin/sh\nprintf "{tool} %s\\n" "$*" >> "$CALL_LOG"\n')
+        stub.chmod(0o755)
     log = tmp_path / "calls.log"
+    summary = tmp_path / "summary.md"
     subprocess.run(
         ["bash", "-e", "-c", script],
         cwd=tmp_path,
         env={
             **os.environ,
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SHARD_PACKAGES": "real-package package-link",
             "CALL_LOG": str(log),
+            "GITHUB_STEP_SUMMARY": str(summary),
         },
         check=True,
         capture_output=True,
