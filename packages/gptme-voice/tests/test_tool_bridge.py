@@ -1004,6 +1004,36 @@ def test_subagent_status_completion_carries_answer_past_200_chars() -> None:
     asyncio.run(_exercise())
 
 
+@pytest.mark.parametrize("runner", ["subprocess", "lookup"])
+@pytest.mark.parametrize("length", [2000, 3500])
+def test_subagent_status_completion_bounds_output_with_truncation_notice(
+    runner: str, length: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer = "x" * length
+
+    async def _exercise() -> None:
+        async def _fake_spawn(*_args, **_kwargs):
+            return _FakeProcess(returncode=0, stdout=answer + "\n")
+
+        async def _lookup(*_args, **_kwargs):
+            return tool_bridge.ToolResult(success=True, output=answer)
+
+        monkeypatch.setattr(tool_bridge, "_spawn_subagent", _fake_spawn)
+        lookup = _lookup if runner == "lookup" else None
+        bridge = GptmeToolBridge(workspace="/fake/workspace", lookup_runner=lookup)
+        await bridge._run_subagent("task-1", "long lookup")
+        status = await bridge.handle_function_call("subagent_status", {})
+        (entry,) = status["recent_completions"]
+        output = entry["output"]
+        assert len(output) <= tool_bridge._MAX_OUTPUT_LEN
+        if length > tool_bridge._MAX_OUTPUT_LEN:
+            assert output.endswith(f"\n... (truncated, {length} total chars)")
+        else:
+            assert output == answer
+
+    asyncio.run(_exercise())
+
+
 def test_subagent_status_shows_recent_completion_on_success() -> None:
     """After a task completes, subagent_status should list it in recent_completions."""
 

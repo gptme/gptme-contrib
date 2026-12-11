@@ -135,6 +135,14 @@ _RESPONSE_SUFFIX = (
 )
 
 
+def _bound_output(output: str) -> str:
+    """Keep the truncation notice inside the output budget on both paths."""
+    if len(output) <= _MAX_OUTPUT_LEN:
+        return output
+    notice = f"\n... (truncated, {len(output)} total chars)"
+    return output[: _MAX_OUTPUT_LEN - len(notice)] + notice
+
+
 def _kill_process_tree(process: "_SubagentProcess") -> None:
     """Kill the subagent's original process group (not escaped sessions).
 
@@ -803,7 +811,7 @@ class GptmeToolBridge:
                 # reads a finished lookup through subagent_status, and a
                 # 200-char cut dropped the facts the caller asked for. Bound it
                 # here too: the lookup_runner path skips _execute's truncation.
-                "output": (result.output or "")[:_MAX_OUTPUT_LEN]
+                "output": _bound_output(result.output or "")
                 if result.success
                 else None,
             }
@@ -1079,12 +1087,7 @@ class GptmeToolBridge:
 
             error = self._extract_error_text(stdout_text, stderr_text, output)
 
-            # Truncate long output
-            if len(output) > _MAX_OUTPUT_LEN:
-                output = (
-                    output[:_MAX_OUTPUT_LEN]
-                    + f"\n... (truncated, {len(output)} total chars)"
-                )
+            output = _bound_output(output)
 
             if on_completed and process.returncode is not None:
                 on_completed(process.returncode, time.monotonic())
