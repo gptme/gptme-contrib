@@ -81,6 +81,7 @@ jobs:
     outputs:
       packages: ${{ steps.discover.outputs.packages }}
       shards: ${{ steps.shard.outputs.shards }}
+      coverage_shards: ${{ steps.coverage-shard.outputs.coverage_shards }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -203,6 +204,73 @@ jobs:
               print(f"shard {shard['id']}/{shard['of']}: {shard['packages']}")
           PY
 
+      # Shard coverage packages separately from test shards: PRs cover only the
+      # discovered PR packages (typically 1 shard), while push/schedule/dispatch
+      # cover every package with both tests/ and src/ across up to 4 shards,
+      # balanced by test count so heavy suites don't pile onto one runner.
+      - name: Shard coverage packages
+        id: coverage-shard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_PACKAGES: ${{ steps.discover.outputs.packages }}
+        run: |
+          python3 - <<'PY'
+          import json, math, os
+          from pathlib import Path
+
+          packages_dir = Path("packages")
+          eligible = sorted(
+              d.name
+              for d in packages_dir.iterdir()
+              if d.is_dir()
+              and not d.is_symlink()
+              and d.name != "__pycache__"
+              and (d / "tests").is_dir()
+              and (d / "src").is_dir()
+          )
+          if os.environ.get("EVENT_NAME") == "pull_request":
+              pr_pkgs = set(json.loads(os.environ.get("PR_PACKAGES") or "[]"))
+              items = [p for p in eligible if p in pr_pkgs]
+          else:
+              items = eligible
+
+          if not items:
+              shards = []
+          else:
+              count = min(4, math.ceil(len(items) / 8))
+
+              def weight(pkg: str) -> int:
+                  tests_dir = packages_dir / pkg / "tests"
+                  if not tests_dir.is_dir():
+                      return 1
+                  n = sum(
+                      line.lstrip().startswith(("def test_", "async def test_"))
+                      for f in tests_dir.rglob("test_*.py")
+                      for line in f.read_text(errors="ignore").splitlines()
+                  )
+                  return max(1, n)
+
+              bins = [(0, []) for _ in range(count)]
+              for pkg in sorted(items, key=lambda p: (-weight(p), p)):
+                  idx = min(range(count), key=lambda i: bins[i][0])
+                  bins[idx] = (bins[idx][0] + weight(pkg), bins[idx][1] + [pkg])
+
+              non_empty = [members for _, members in bins if members]
+              shards = [
+                  {
+                      "id": i + 1,
+                      "of": len(non_empty),
+                      "packages": " ".join(sorted(members)),
+                  }
+                  for i, members in enumerate(non_empty)
+              ]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"coverage_shards={json.dumps(shards)}\n")
+          for shard in shards:
+              print(f"coverage shard {shard['id']}/{shard['of']}: {shard['packages']}")
+          PY
+
   # Test the packages in a few shards (see "Shard packages" in discover)
   test:
     name: test (${{ matrix.python-version }}, shard ${{ matrix.shard.id }}/${{ matrix.shard.of }})
@@ -308,23 +376,27 @@ jobs:
       - name: Verify minimal dependencies and real lesson emission
         run: /tmp/rag-lightweight/bin/python -I packages/gptme-rag/tests/smoke_lightweight_install.py
 
-  # Coverage report (combined for all packages)
+  # Coverage report (sharded across up to 4 runners on full runs; 1 shard on typical PRs)
   coverage:
+    name: coverage (shard ${{ matrix.shard.id }}/${{ matrix.shard.of }})
     needs: [changes, discover]
-    # Push, schedule and dispatch cover every package. On PRs, cover only the
-    # packages discover selected for the test matrix: Codecov's patch coverage
-    # needs only the changed lines, and the full loop (~12 runner-minutes) was
-    # most of this workflow's cost on a PR that touches one package. This job
-    # cannot fail a PR (each package run ends in `|| true`), so it gates nothing.
-    # !cancelled() keeps push runs independent of discover's result, as before.
+    # Push, schedule and dispatch cover every package across balanced shards.
+    # On PRs, cover only the packages discover selected for the test matrix:
+    # Codecov's patch coverage needs only the changed lines. This job cannot
+    # fail a PR (each package run ends in `|| true`), so it gates nothing.
     # Skipped in the merge queue: it gates nothing, and a Codecov upload for a
     # temporary gh-readonly-queue/* branch is noise.
     if: >-
-      ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.result == 'success' &&
-      (github.event_name != 'pull_request' ||
-       (needs.discover.result == 'success' && needs.discover.outputs.packages != '[]')) }}
+      ${{ !cancelled() && github.event_name != 'merge_group' &&
+      needs.changes.result == 'success' &&
+      needs.discover.result == 'success' &&
+      needs.discover.outputs.coverage_shards != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.discover.outputs.coverage_shards) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -356,48 +428,87 @@ jobs:
       - name: Install dependencies
         run: |
           uv sync --all-packages --all-extras
+          # pytest and pytest-cov come from the root dev dependency group; install
+          # pytest-timeout and pytest-xdist once into .venv instead of paying
+          # `uv run --with ...` overlay setup on every package.
+          uv pip install --python .venv/bin/python pytest-timeout pytest-xdist
 
-      - name: Run coverage for all packages
+      - name: Run coverage for shard packages
         env:
           # Use Python 3.12's PEP 669 sys.monitoring core instead of CTracer.
           COVERAGE_CORE: sysmon
-          # JSON array of package names on PRs; empty (cover everything) otherwise
-          PR_PACKAGES: ${{ github.event_name == 'pull_request' && needs.discover.outputs.packages || '' }}
+          SHARD_PACKAGES: ${{ matrix.shard.packages }}
         run: |
-          # Find all packages with tests and collect coverage
-          for pkg in packages/*/; do
-            pkg=${pkg%/}
-            name=$(basename "$pkg")
-            # Skip __pycache__ and symlinks
+          # Each package writes to its own COVERAGE_FILE with `--cov-report=`
+          # (no per-package term-missing table, which was O(N^2) under
+          # --cov-append across 32 packages). Combine and emit XML once at the
+          # end of the shard; Codecov natively merges disjoint shard uploads
+          # under the same `packages` flag.
+          rm -f .coverage .coverage.* coverage.xml
+          summary=()
+          read -ra shard_packages <<< "$SHARD_PACKAGES"
+          for name in "${shard_packages[@]}"; do
+            pkg="packages/$name"
             [ -L "$pkg" ] && continue
             [ "$name" = "__pycache__" ] && continue
-            if [ -n "$PR_PACKAGES" ] && ! PKG="$name" python3 -c 'import json,os,sys; sys.exit(os.environ["PKG"] not in json.loads(os.environ["PR_PACKAGES"]))'; then
-              continue
-            fi
-            # Only packages with both tests/ and src/
             if [ -d "$pkg/tests" ] && [ -d "$pkg/src" ]; then
-              echo "=== Coverage for $name ==="
-              uv run --with pytest --with pytest-cov --with pytest-timeout --with pytest-xdist pytest "$pkg/tests" \
-                -n auto \
+              echo "::group::$name"
+              start=$SECONDS
+              # Only spawn xdist workers for suites with enough test files to
+              # amortize worker startup; tiny suites run faster in-process.
+              test_files=$(find "$pkg/tests" -name 'test_*.py' | wc -l | tr -d ' ')
+              xdist_args=()
+              if [ "$test_files" -ge 10 ]; then
+                xdist_args=(-n auto)
+              fi
+              rc=0
+              COVERAGE_FILE=".coverage.$name" .venv/bin/pytest "$pkg/tests" \
+                "${xdist_args[@]}" \
                 --cov="$pkg/src" \
-                --cov-append \
-                --cov-report=term-missing \
+                --cov-report= \
                 -m "not slow" \
                 --timeout=30 \
-                -q || true
+                -q || rc=$?
+              # Retry serially if xdist hits INTERNALERROR (exit 3), e.g.
+              # single-instance file locks during parallel collection.
+              if [ "$rc" -eq 3 ] && [ "${#xdist_args[@]}" -gt 0 ]; then
+                echo "Retrying $name without xdist after pytest internal error..."
+                rm -f ".coverage.$name" ".coverage.$name".*
+                rc=0
+                COVERAGE_FILE=".coverage.$name" .venv/bin/pytest "$pkg/tests" \
+                  --cov="$pkg/src" \
+                  --cov-report= \
+                  -m "not slow" \
+                  --timeout=30 \
+                  -q || rc=$?
+              fi
+              echo "::endgroup::"
+              summary+=("$(printf '%-32s rc=%-2s %4ss' "$name" "$rc" "$((SECONDS - start))")")
             fi
           done
-          # Generate combined XML report once after all packages
-          uv run --with coverage coverage xml || true
+          if (( ${#summary[@]} > 0 )); then
+            echo "Coverage shard summary:"
+            printf '  %s\n' "${summary[@]}"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo '```'
+                printf '%s\n' "${summary[@]}"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          # Combine per-package coverage files and generate XML once per shard
+          .venv/bin/coverage combine || true
+          .venv/bin/coverage xml || true
 
       - name: Upload coverage to Codecov
         if: hashFiles('coverage.xml') != ''
         uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          file: ./coverage.xml
+          files: ./coverage.xml
           flags: packages
-          name: codecov-packages
+          name: codecov-packages-shard-${{ matrix.shard.id }}of${{ matrix.shard.of }}
           fail_ci_if_error: false
 
   # Typecheck all packages (single job, not parallelized per-package)
