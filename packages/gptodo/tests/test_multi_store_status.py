@@ -77,3 +77,24 @@ def test_check_waiting_fix_covers_every_store_and_writes_in_place(stores, tmp_pa
     assert "team:gated" in result.output
     assert "type: time" not in (team / "gated.md").read_text()
     assert not (tmp_path / "personal" / "gated.md").exists()
+
+
+def test_status_github_counts_issues_tracked_in_any_store(stores, tmp_path, monkeypatch):
+    """gptme-contrib#3075: an issue tracked by a non-default store is not untracked."""
+    import gptodo.cli as gcli
+
+    url = "https://github.com/o/r/issues/7"
+    (tmp_path / "team-inbox" / "fix-login.md").write_text(
+        f"---\nstate: todo\ncreated: 2026-12-01T10:00:00+00:00\ntracking: ['{url}']\n"
+        "---\n\n# fix-login\n"
+    )
+    monkeypatch.setattr(
+        gcli,
+        "fetch_github_issues",
+        lambda **kw: [{"number": 7, "title": "Login broken", "tracking_ref": url}],
+    )
+    result = CliRunner().invoke(
+        cli, ["status", "--github", "--repo", "o/r"], catch_exceptions=False
+    )
+    assert result.exit_code == 0, result.output
+    assert "all 1 open issues tracked" in result.output

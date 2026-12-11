@@ -1875,9 +1875,14 @@ def _show_github_issues(
             )
             return
 
-    # Load existing tasks to find already-tracked issue URLs
-    tasks_dir = repo_root / "tasks"
-    existing_tasks = load_tasks(tasks_dir) if tasks_dir.exists() else []
+    # Load existing tasks to find already-tracked issue URLs. With
+    # GPTODO_TASKS_PATH, an issue tracked in any store counts (#3075).
+    stores = get_task_stores()
+    if stores:
+        existing_tasks = load_store_tasks(stores)
+    else:
+        tasks_dir = repo_root / "tasks"
+        existing_tasks = load_tasks(tasks_dir) if tasks_dir.exists() else []
     tracked_urls: Set[str] = set()
     for task in existing_tasks:
         for url in extract_external_urls(task):
