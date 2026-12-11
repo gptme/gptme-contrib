@@ -173,15 +173,20 @@ def auto_unblock_tasks(
 
                 # Check if task is now fully unblocked using the existing task object
                 # Update requires from the modified metadata
-                task_requires = post.metadata.get("requires", []) or post.metadata.get(
-                    "depends", []
+                task_requires = list(post.metadata.get("requires") or []) + list(
+                    post.metadata.get("depends") or []
                 )
 
                 # Check if all dependencies are satisfied
                 all_deps_done = True
                 for dep_name in task_requires:
-                    # Skip URL-based dependencies
+                    # A URL gate must be known closed before a state transition;
+                    # absent or unknown cache entries cannot prove it resolved.
                     if isinstance(dep_name, str) and dep_name.startswith(("http://", "https://")):
+                        cached = (issue_cache or {}).get(dep_name)
+                        if not cached or cached.get("state") != "CLOSED":
+                            all_deps_done = False
+                            break
                         continue
                     dep_task = all_tasks_dict.get(dep_name)
                     if dep_task and _fresh_state(dep_task) not in ["done", "cancelled"]:

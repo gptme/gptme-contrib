@@ -4,6 +4,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+import pytest
+
 from gptodo.frontmatter_compat import frontmatter
 
 from gptodo.unblock import auto_unblock_tasks, find_dependent_tasks
@@ -203,6 +205,48 @@ class TestAutoUnblockTasks:
             post = frontmatter.load(path)
             assert post.metadata["state"] == "waiting", name
             assert "waiting_for" not in post.metadata, name
+
+    @pytest.mark.parametrize("field", ["requires", "depends"])
+    @pytest.mark.parametrize("url_state", ["OPEN", "CLOSED", "UNKNOWN", None])
+    def test_waiting_dependent_url_gate(self, tmp_path, field, url_state):
+        """Only a known closed URL dependency permits an automatic release."""
+        url = "https://github.com/org/repo/issues/42"
+        create_task_file(tmp_path, "dep-a", {"state": "done"})
+        meta = {"state": "waiting", "waiting_for": "dep-a", field: [url]}
+        path = create_task_file(tmp_path, "blocked-b", meta)
+        tasks = [
+            create_task_info("dep-a", tmp_path / "dep-a.md", state="done"),
+            create_task_info("blocked-b", path, state="waiting", metadata=meta),
+        ]
+        cache = {url: {"state": url_state}} if url_state else None
+
+        unblocked = auto_unblock_tasks(["dep-a"], tasks, tmp_path, cache)
+
+        post = frontmatter.load(path)
+        assert "waiting_for" not in post.metadata
+        assert post.metadata["state"] == ("todo" if url_state == "CLOSED" else "waiting")
+        assert ("moved to todo" in unblocked[0][1]) == (url_state == "CLOSED")
+
+    def test_waiting_dependent_checks_both_dependency_fields(self, tmp_path):
+        """A satisfied requires list must not hide an open depends gate."""
+        create_task_file(tmp_path, "dep-a", {"state": "done"})
+        create_task_file(tmp_path, "dep-c", {"state": "active"})
+        meta = {
+            "state": "waiting",
+            "waiting_for": "dep-a",
+            "requires": ["dep-a"],
+            "depends": ["dep-c"],
+        }
+        path = create_task_file(tmp_path, "blocked-b", meta)
+        tasks = [
+            create_task_info("dep-a", tmp_path / "dep-a.md", state="done"),
+            create_task_info("dep-c", tmp_path / "dep-c.md", state="active"),
+            create_task_info("blocked-b", path, state="waiting", metadata=meta),
+        ]
+
+        auto_unblock_tasks(["dep-a"], tasks, tmp_path)
+
+        assert frontmatter.load(path).metadata["state"] == "waiting"
 
     def test_multiple_completed_tasks(self, tmp_path):
         """Multiple completed tasks unblock their dependents."""
