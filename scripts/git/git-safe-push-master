@@ -447,10 +447,11 @@ if [ "$LOCAL_COMMIT_COUNT" -eq 0 ]; then
     exit 0
 fi
 
-# Off-tree merge with commit-graphs disabled. With git 2.43, merge-ort reads a
-# submodule's commit-graph but cannot then parse submodule commits newer than
-# it ("Could not read <sha>"), so two ancestor-related pin bumps conflict with
-# "commits don't follow merge-base" and every local commit stays stranded.
+# Off-tree merge with commit-graphs disabled. With git 2.43 and commit-graphs
+# enabled, merge-ort can fail to parse submodule commits ("Could not read
+# <sha>"; a freshly written submodule graph does not help), so two
+# ancestor-related pin bumps conflict with "commits don't follow merge-base"
+# and every local commit stays unpublished.
 merge_tree() {
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.commitGraph GIT_CONFIG_VALUE_0=false \
         git merge-tree "$@"
