@@ -1682,6 +1682,21 @@ def build_pretool_match_text(tool_name: str, tool_input: dict) -> str:
     return " ".join(parts)
 
 
+def _tool_result_text(content: object) -> str:
+    """Text of a tool_result ``content``: a string, or a list's text blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
 def extract_recent_transcript_text(
     transcript_path: str | None,
     max_messages: int = 1,
@@ -1706,7 +1721,8 @@ def extract_recent_transcript_text(
     happened" lesson triggers.
 
     Skips: system prompt, assistant text blocks, tool_use inputs.
-    Includes: tool_result content strings only (most recent).
+    Includes: tool_result content (string, or the text blocks of a list),
+    most recent only; an empty result still replaces the window.
     """
     if not transcript_path or max_messages <= 0:
         return ""
@@ -1735,22 +1751,24 @@ def extract_recent_transcript_text(
                                 isinstance(block, dict)
                                 and block.get("type") == "tool_result"
                             ):
-                                tool_content = block.get("content", "")
-                                if (
-                                    isinstance(tool_content, str)
-                                    and tool_content[:max_chars_per_message].strip()
-                                ):
-                                    recent.append(tool_content)
+                                # Every result is the newest output, even an
+                                # empty one or a list (Agent report, image
+                                # Read, ToolSearch): skipping it would leave a
+                                # stale earlier output in the window (#3063).
+                                recent.append(
+                                    _tool_result_text(block.get("content", ""))
+                                )
 
         # Strip complete reminders from each selected result before slicing:
         # otherwise the slice can remove the closing tag and leave injected
         # lesson text in the next match query (gptme-contrib#341, #2515).
-        combined = "\n".join(
+        cleaned = (
             re.sub(
                 r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL
             )[:max_chars_per_message]
             for text in recent
         )
+        combined = "\n".join(text for text in cleaned if text.strip())
         return combined[:max_total_chars]
     except TimeoutError:
         raise  # hook budget alarm: must reach the top-level handler
