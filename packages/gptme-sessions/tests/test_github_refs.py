@@ -1351,6 +1351,8 @@ def test_resolve_repo_uses_first_remote_url(tmp_path: Path, preferred_remote: st
         "https://x-access-token:example@github.com/o/r.git",
         "https://example@github.com/o/r.git",
         "ssh://git@github.com/o/r.git",
+        "git+ssh://git@github.com/o/r.git",
+        "ssh+git://git@github.com/o/r.git",
         "git@github.com:o/r.git",
     ],
 )
