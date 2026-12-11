@@ -10,7 +10,7 @@ import pytest
 from gptme_agent_events.gitwatch import GitWatcher
 
 ENV = {
-    **os.environ,
+    **{k: v for k, v in os.environ.items() if k not in {"GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"}},
     # Fixtures must not inherit signing or session-stamping hooks from the host.
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",

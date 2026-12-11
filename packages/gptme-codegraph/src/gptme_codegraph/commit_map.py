@@ -155,7 +155,9 @@ def _source_digest(directory: Path) -> tuple[str | None, int]:
     return digest.hexdigest(), count
 
 
-def _stat_fingerprint(directory: Path) -> tuple[str | None, int]:
+def _stat_fingerprint(
+    directory: Path, *, taken_at: float | None = None
+) -> tuple[str | None, int]:
     """Return a stat-only fingerprint of tracked source files + file count.
 
     Uses (relative_path, mtime_ns, size) tuples — no file content reads.
@@ -174,6 +176,15 @@ def _stat_fingerprint(directory: Path) -> tuple[str | None, int]:
     for path in tracked:
         try:
             stat_info = path.stat()
+            if (
+                taken_at is not None
+                and _RACY_WINDOW_S > 0
+                and stat_info.st_mtime >= taken_at - _RACY_WINDOW_S
+            ):
+                return (
+                    None,
+                    0,
+                )  # verdict uses the exact stat included in the fingerprint
             rel_path = path.relative_to(repo_root).as_posix()
             # Canonicalise: path + mtime_ns + size — no content read.
             fingerprint_line = (
@@ -198,24 +209,6 @@ def _stat_fingerprint(directory: Path) -> tuple[str | None, int]:
 #: hit path to a single ``git ls-files``. Entries carry ``_stat_taken_at`` to
 #: mark that they were written under this rule.
 _RACY_WINDOW_S = 2.0
-
-
-def _fingerprint_is_racy(directory: Path, taken_at: float) -> bool:
-    """True if a fingerprint taken at ``taken_at`` may hide a same-tick edit."""
-    if _RACY_WINDOW_S <= 0:
-        return False
-    result = _tracked_source_files(directory)
-    if result is None:
-        return True
-    tracked, _ = result
-    threshold = taken_at - _RACY_WINDOW_S
-    for path in tracked:
-        try:
-            if path.stat().st_mtime >= threshold:
-                return True
-        except OSError:
-            return True
-    return False
 
 
 def _written_under_racy_rule(entry: dict[str, object]) -> bool:
@@ -288,7 +281,7 @@ def generate_map(
     cache_key: str | None = None
     stat_taken_at = time.time()
     if use_cache:
-        stat_fp, _ = _stat_fingerprint(directory)
+        stat_fp, _ = _stat_fingerprint(directory, taken_at=stat_taken_at)
         if stat_fp is not None:
             cache_key = _repo_cache_key(directory)
             cached = _read_cache(cache_key)
@@ -347,12 +340,7 @@ def generate_map(
         "max_symbols_per_file": max_symbols_per_file,
     }
 
-    if (
-        use_cache
-        and stat_fp is not None
-        and cache_key is not None
-        and not _fingerprint_is_racy(directory, stat_taken_at)
-    ):
+    if use_cache and stat_fp is not None and cache_key is not None:
         # Reuse the stat fingerprint already computed before the tree-sitter
         # build — avoids a TOCTOU window where the second call could see
         # different mtime values (parallel writes, editor auto-save).

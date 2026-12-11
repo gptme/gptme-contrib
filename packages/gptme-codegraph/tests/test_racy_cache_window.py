@@ -94,6 +94,26 @@ class TestCommitMapRacyWindow:
         commit_map.generate_map(repo)
         assert len(calls) == 1  # the fingerprint; the racy verdict was settled at write
 
+    def test_file_removed_after_parse_cannot_hide_racy_timestamp(
+        self, repo, monkeypatch
+    ):
+        real = commit_map.build_repo_map
+        source = repo / "a.py"
+        timestamp = source.stat()
+
+        def build_then_remove(*args, **kwargs):
+            result = real(*args, **kwargs)
+            source.unlink()
+            return result
+
+        monkeypatch.setattr(commit_map, "build_repo_map", build_then_remove)
+        commit_map.generate_map(repo)
+        source.write_text(NEW)
+        os.utime(source, ns=(timestamp.st_atime_ns, timestamp.st_mtime_ns))
+        monkeypatch.setattr(commit_map, "build_repo_map", real)
+        result = json.dumps(commit_map.generate_map(repo))
+        assert "new_name" in result and "old_name" not in result
+
     def test_racy_map_is_not_cached(self, repo, monkeypatch):
         commit_map.generate_map(repo)  # a.py was just written
         assert not list(commit_map._CACHE_DIR.glob("*.json"))
