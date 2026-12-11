@@ -2433,10 +2433,15 @@ class AgentEmail:
                 matches.append("body")
 
             # Consider it a duplicate if we have strong matches
-            # For sent emails: In-Reply-To + Subject + To + Date is very strong indicator
-            #                  (body may differ due to Gmail processing)
+            # For sent emails: In-Reply-To + Subject + To + Date, with the same body
             # For inbox emails: need stricter matching including body
             if folder == "sent":
+                # A different body is a different message ("CORRECTION: ..."
+                # a minute later), not a copy (gptme/gptme-contrib#3092). The
+                # Sent copy of a local send still matches: its body is the
+                # stored one, minus the recorded send-audit trailer.
+                if body_snippet not in (existing["body_snippet"], existing["body_snippet_raw"]):
+                    continue
                 # Strong match: In-Reply-To + Date + (Subject or Body)
                 if (
                     "in_reply_to" in matches
