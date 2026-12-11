@@ -102,16 +102,23 @@ def test_status_github_counts_issues_tracked_in_any_store(stores, tmp_path, monk
 
 @pytest.mark.parametrize("tracking_list", [False, True])
 @pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("store_name", [None, "team"])
 def test_import_github_skips_issues_tracked_in_any_store(
-    stores, tmp_path, monkeypatch, tracking_list, dry_run
+    stores, tmp_path, monkeypatch, tracking_list, dry_run, store_name
 ):
     """The import suggested by status must not duplicate another store's issue."""
     import gptodo.cli as gcli
 
+    # Writes use the same tasks-directory contract as `add --store`.
+    personal = tmp_path / "me" / "tasks"
+    team = tmp_path / "team" / "tasks"
+    personal.mkdir(parents=True)
+    team.mkdir(parents=True)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={personal}{os.pathsep}team={team}")
     tracked_url = "https://github.com/o/r/issues/7"
     new_url = "https://github.com/o/r/issues/8"
     tracking = f"['{tracked_url}']" if tracking_list else tracked_url
-    tracked_path = tmp_path / "team-inbox" / "fix-login.md"
+    tracked_path = team / "fix-login.md"
     content = (
         "---\nstate: todo\ncreated: 2026-12-01T10:00:00+00:00\n"
         f"tracking: {tracking}\n---\n\n# fix-login\n"
@@ -134,13 +141,36 @@ def test_import_github_skips_issues_tracked_in_any_store(
     args = ["import", "--source", "github", "--repo", "o/r", "--json"]
     if dry_run:
         args.append("--dry-run")
+    if store_name:
+        args.extend(["--store", store_name])
     result = runner.invoke(cli, args, catch_exceptions=False)
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert [issue["tracking_ref"] for issue in data["imported"]] == [new_url]
     assert [issue["tracking_ref"] for issue in data["skipped"]] == [tracked_url]
     assert tracked_path.read_text() == content
-    created = list((tmp_path / "tasks").glob("*.md"))
+    destination = team if store_name == "team" else personal
+    created = [path for path in destination.glob("*.md") if path != tracked_path]
     assert len(created) == (0 if dry_run else 1)
+    assert not (tmp_path / "tasks").exists()
     if created:
         assert new_url in created[0].read_text()
+
+    status = runner.invoke(cli, ["status", "--github", "--repo", "o/r"], catch_exceptions=False)
+    assert status.exit_code == 0, status.output
+    if dry_run:
+        assert "1 untracked, 1 already in tasks" in status.output
+    else:
+        assert "all 2 open issues tracked" in status.output
+        # A title change must not let the same URL be imported a second time.
+        monkeypatch.setattr(
+            gcli,
+            "fetch_github_issues",
+            lambda *args, **kw: [
+                {"number": 8, "title": "Renamed issue", "tracking_ref": new_url, "url": new_url}
+            ],
+        )
+        again = runner.invoke(cli, args, catch_exceptions=False)
+        assert again.exit_code == 0, again.output
+        assert json.loads(again.output)["imported"] == []
+        assert json.loads(again.output)["skipped_count"] == 1

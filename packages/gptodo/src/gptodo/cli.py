@@ -5845,6 +5845,12 @@ def fetch(fetch_all: bool, max_age: int, output_json: bool, urls: tuple[str, ...
     is_flag=True,
     help="Output as JSON for machine consumption",
 )
+@click.option(
+    "--store",
+    "store_name",
+    default=None,
+    help="With GPTODO_TASKS_PATH: the store to import into (default: the first).",
+)
 def import_issues(
     source: str,
     repo: str | None,
@@ -5855,6 +5861,7 @@ def import_issues(
     limit: int,
     dry_run: bool,
     output_json: bool,
+    store_name: str | None,
 ):
     """Import issues from GitHub or Linear as placeholder tasks.
 
@@ -5872,6 +5879,9 @@ def import_issues(
         # Import from Linear (requires LINEAR_API_KEY)
         gptodo import --source linear --team ENG
     """
+    # Capture the read overlay before routing writes to one store.
+    stores = get_task_stores()
+    use_named_store(store_name)
     console = Console()
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
@@ -5892,7 +5902,6 @@ def import_issues(
     tasks_dir.mkdir(parents=True, exist_ok=True)
 
     # Check every configured store for duplicates, matching status --github.
-    stores = get_task_stores()
     existing_tasks = load_store_tasks(stores) if stores is not None else load_tasks(tasks_dir)
     existing_tracking: Set[str] = set()
     for task in existing_tasks:
