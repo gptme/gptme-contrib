@@ -463,7 +463,7 @@ def test_plan_assigned_issue_tier_claim_and_ack(tmp_path, monkeypatch) -> None:
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
     assert plan.timeout == 1500 and plan.time_desc == "~20 minutes"
     assert plan.claim_key == "github:gptme/gptme-contrib#1234"
-    assert plan.claim_agent == f"project-monitoring-claude-code-preselect-{os.getpid()}"
+    assert plan.claim_agent == f"project-monitoring-{os.getpid()}"
     assert plan.ack_intent is True
 
 
@@ -471,16 +471,13 @@ def test_plan_assigned_issue_tier_claim_and_ack(tmp_path, monkeypatch) -> None:
 def test_plan_claim_agent_uses_supervisor_pid(tmp_path, monkeypatch, backend) -> None:
     """The run-item supervisor owns the claim, not its parent or runner child.
 
-    The existing coordination ``*-preselect-PID`` contract probes /proc for a
-    process that already exists at acquisition and outlives claim release.
+    Coordination proves ``project-monitoring-<PID>`` dead from /proc; the
+    process exists at acquisition and outlives claim release.
     run_work_file satisfies that contract even while no runner is present.
     """
     monkeypatch.setenv("BOB_SESSION_LABEL", "0081")
     plan, _, _ = _plan_for(tmp_path, make_item(), FakeLifecycleIO(), backend=backend)
-    assert (
-        plan.claim_agent
-        == f"project-monitoring-{backend or 'unknown'}-preselect-{os.getpid()}"
-    )
+    assert plan.claim_agent == f"project-monitoring-{os.getpid()}"
     assert "BOB_SESSION_LABEL" not in plan.runner_env
 
 
@@ -506,7 +503,7 @@ def test_plan_agent_msg_prompt_uses_supervisor_claimer(tmp_path, monkeypatch) ->
     )
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
     assert plan.claim_agent is None
-    claimer = f"project-monitoring-claude-code-preselect-{os.getpid()}"
+    claimer = f"project-monitoring-{os.getpid()}"
     assert claimer in plan.prompt
     assert "pm-agent-msg-$$" not in plan.prompt
 
@@ -759,7 +756,7 @@ def test_run_work_file_claim_owner_spans_entire_lifecycle(
     owner = None
 
     def assert_owner_alive(phase):
-        assert owner == f"project-monitoring-claude-code-preselect-{os.getpid()}"
+        assert owner == f"project-monitoring-{os.getpid()}"
         # No sentinel or runner child is needed to prove this owner's liveness.
         os.kill(int(owner.rsplit("-", 1)[1]), 0)
         phases.append(phase)
@@ -5050,3 +5047,12 @@ def test_erik_agent_message_floors_at_assigned_issue_tier(tmp_path, sender) -> N
     assert timeout_tier(
         ["agent_msg_reply"], False, config, is_mention=is_erik_agent_message(detail)
     ) == (1500, "~20 minutes")
+
+
+def test_claim_owner_is_the_runner_exported_agent_id(tmp_path, monkeypatch) -> None:
+    """The worker's own claims must not deny against its parent's item claim."""
+    plan, _, _ = _plan_for(tmp_path, make_item(), FakeLifecycleIO(), backend="gptme")
+    from gptme_runloops.run_item import executor_agent_id
+
+    assert plan.claim_agent == executor_agent_id()
+    assert "preselect" not in plan.claim_agent

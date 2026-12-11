@@ -1594,6 +1594,14 @@ class ExecutionPlan:
         return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
 
 
+def executor_agent_id() -> str:
+    """The executor's coordination owner: item claims and the runner's env.
+
+    Backend-free so sequential items refresh one occupancy-marker holder.
+    """
+    return f"project-monitoring-{os.getpid()}"
+
+
 def plan_item(
     item: RunItem,
     *,
@@ -1649,10 +1657,13 @@ def plan_item(
     session_id = derive_session_id(slug, run_salt)
     # The supervisor acquires the claim before launching the runner and retains
     # it through post-session processing. Neither the outer session nor the
-    # runner child spans that lifetime. Use coordination's existing
-    # *-preselect-PID contract: this process already exists at acquisition and
-    # stays alive until _abandon_claim(), including when the runner has exited.
-    claim_agent = f"project-monitoring-{backend or 'unknown'}-preselect-{os.getpid()}"
+    # runner child spans that lifetime. This process already exists at
+    # acquisition and stays alive until _abandon_claim(), including when the
+    # runner has exited, and coordination proves ``project-monitoring-<PID>``
+    # dead from /proc. Use the same id the runner gets as
+    # BOB_AUTONOMOUS_AGENT_ID: a distinct ``-preselect-`` owner made every
+    # worker's own claims on this item deny against its parent.
+    claim_agent = executor_agent_id()
     # agent_msg has no github: claim_key, so plan.claim_agent stays None; the
     # in-prompt claim still needs this supervisor id interpolated now. Leaving
     # ``pm-agent-msg-$$`` for the LLM to expand uses a PID that dies immediately.
@@ -2049,7 +2060,7 @@ def _execute_plan(
     # (AGENT_SESSION_ID / BOB_SESSION_ID) used by trajectories and receipts.
     # Sequential items therefore refresh the same marker holder instead of
     # seeing a live foreign holder.
-    env["BOB_AUTONOMOUS_AGENT_ID"] = f"project-monitoring-{os.getpid()}"
+    env["BOB_AUTONOMOUS_AGENT_ID"] = executor_agent_id()
     env["BOB_SESSION_PID"] = str(os.getpid())
     exit_code = 0
     with ExitStack() as stack:

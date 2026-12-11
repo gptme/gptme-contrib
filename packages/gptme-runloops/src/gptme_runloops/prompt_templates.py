@@ -732,7 +732,7 @@ class ItemPromptParams:
       of the agent-msg arm (Bob passes it; empty renders no paragraph).
     - ``claim_agent`` ← the in-prompt agent_msg claimer. Must be a
       live-shaped supervisor id
-      (``project-monitoring-<backend>-preselect-<pid>``).
+      (``project-monitoring-<pid>``, the executor id the runner also gets).
       ``pm-agent-msg-$$`` is unprovable: the claim command's PID dies immediately.
     - ``workspace`` ← both ``$WORKSPACE`` *and* the hardcoded
       ``/home/bob/bob`` in the twitter/forum/agent-msg arms (identical for
@@ -832,8 +832,7 @@ class ItemPromptParams:
             "twitter_handle": self.twitter_handle or self.author,
             "forum_handle": self.forum_handle or self.agent_name.lower(),
             "peer_agents": self.peer_agents,
-            "claim_agent": self.claim_agent
-            or f"project-monitoring-unknown-preselect-{os.getpid()}",
+            "claim_agent": self.claim_agent or f"project-monitoring-{os.getpid()}",
             "greptile_helper": ctx.resolved_greptile_helper,
             "pr_address_script": ctx.resolved_pr_address_script,
             "stem": self.stem,
