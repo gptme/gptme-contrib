@@ -119,6 +119,9 @@ def detect(
         "git --no-pager reset --hard",
         "git -c color.ui=never add -A",
         "git --git-dir=.git --work-tree=. clean -fd",
+        "git --git-dir=.git --work-tree=. add './*'",
+        "git --git-dir=.git add 'src/../*'",
+        "git --git-dir=.git add '**'",
         "git --no-pager -c x=y -p restore .",
         "git restore -- .",
         "git restore --staged -- .",
@@ -238,6 +241,14 @@ def test_broad_staging_is_denied_in_any_repo(command):
         "./**",
         ".//*",
         ":/./*",
+        "src/../*",
+        "a/./../*",
+        ":/src/../*",
+        ":(top)src/../*",
+        ":/.",
+        ":(top).",
+        ":/./",
+        ":(top)./",
     ],
 )
 def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
@@ -253,8 +264,6 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         ":/src/a.py",
         ":(glob)src/**",
         ":(literal)*",
-        ":/.",
-        ":(top).",
         "**/*",
         ":(top)**/*",
         ":/**/*",
@@ -263,6 +272,8 @@ def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
         ":(top,glob)*",
         "./src/*",
         "./src/a.py",
+        "src/../src/*",
+        "src/./a.py",
     ],
 )
 def test_scoped_magic_pathspecs_stay_allowed(pathspec):
@@ -829,11 +840,72 @@ def test_paths_resolving_to_the_repo_root_are_whole_tree(tmp_path):
         "git restore ..",
         "git add ..",
         "git reset -- ..",
+        "git add '../*'",
+        "git commit -m x '../*'",
+        "git add 'nested/../../*'",
     ):
         assert check(command, root / "src") is not None, command
+    assert check("git add 'src/../*'", root) is not None
+    assert check("git add 'a/./../*'", root) is not None
     assert check(f"git restore {root}", root / "src") is not None
     assert check("git restore ./.", root) is not None
     assert check("git restore ../src/a.py", root / "src") is None
+    assert check("git add './src/*'", root) is None
+    assert check("git add './*'", root / "src") is None
+    assert check("git add 'nested/../*'", root / "src") is None
+    # --git-dir is not a pathspec prefix. Git uses cwd / --work-tree.
+    for command in (
+        "git --git-dir=.git --work-tree=. add './*'",
+        "git --git-dir=.git add './*'",
+        "git --git-dir=.git add 'src/../*'",
+        "git --git-dir=.git add '**'",
+        "GIT_DIR=.git git add './*'",
+    ):
+        assert check(command, root) is not None, command
+    # GIT_DIR without GIT_WORK_TREE defaults the work tree to cwd, so
+    # prefix is empty and './*' from src sweeps the index.
+    assert check("git --git-dir=../.git add './*'", root / "src") is not None
+    assert check("git --git-dir=../.git --work-tree=.. add './*'", root / "src") is None
+    assert (
+        check("git --git-dir=../.git --work-tree=.. add '../*'", root / "src")
+        is not None
+    )
+
+
+def test_fallible_cd_and_unknown_work_tree_keep_whole_tree_denied(tmp_path):
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    (root / "src").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def check(command: str, cwd: Path):
+        return guard.detect(
+            command,
+            cwd,
+            shared_checkout=lambda p: True,
+            stash_stack_shared=lambda p: False,
+            autostash=lambda p, sub: False,
+        )
+
+    # Fallible `cd X;`: if X is missing, git runs in cwd. Check both prefixes.
+    assert check("cd lib; git add '../*'", root / "src") is not None
+    assert check("cd src; git add './*'", root) is not None
+    # `&&` only runs git if the cd succeeded, so `./*` from src stays scoped.
+    assert check("cd src && git add './*'", root) is None
+    # Unknown cd target plus `..` used to skip fail-closed (no rule).
+    assert check('cd "$X"; git add ..', root / "src") is not None
+    # Unknown --work-tree: `./*` is whole-tree if TREE is cwd.
+    assert check("git --work-tree=\"$TREE\" restore './*'", root / "src") is not None
+    assert check('git --work-tree="$TREE" add src/a.py', root / "src") is None
+    # cwd outside the repo: absolute root path still matches via git-dir marker.
+    assert (
+        check(
+            f"git --git-dir={root / '.git'} --work-tree={root} add {root}",
+            outside,
+        )
+        is not None
+    )
 
 
 def test_cd_with_semicolon_checks_both_directories():

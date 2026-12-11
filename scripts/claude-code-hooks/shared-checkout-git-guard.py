@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -79,6 +80,51 @@ def _git_dir_marker(start: Path) -> Path | None:
         if dot_git.exists():
             return dot_git
     return None
+
+
+def _repo_relposix(base: Path | None) -> str | None:
+    """Posix path of *base* relative to its repo root (``""`` at the root).
+
+    ``None`` if the repository cannot be determined.
+    """
+    if base is None or base == UNKNOWN_DIR:
+        return None
+    marker = _git_dir_marker(base)
+    if marker is None:
+        return None
+    try:
+        rel = base.resolve().relative_to(marker.parent.resolve())
+    except (ValueError, OSError):
+        return None
+    return "" if rel == Path(".") else rel.as_posix()
+
+
+def _pathspec_prefix(
+    cwd: Path | None,
+    work_tree: Path | None = None,
+    git_dir_set: bool = False,
+) -> str | None:
+    """Git's ``--show-prefix`` (no trailing slash), or ``None`` if unknown.
+
+    Pathspecs are relative to *cwd* (after ``-C``) against the work tree.
+    ``--git-dir`` is not a prefix. With ``GIT_DIR`` and no ``GIT_WORK_TREE``,
+    Git defaults the work tree to cwd, so the prefix is empty.
+    """
+    if cwd is None or cwd == UNKNOWN_DIR:
+        return None
+    if work_tree is not None:
+        if work_tree == UNKNOWN_DIR:
+            return None
+        try:
+            rel = cwd.resolve().relative_to(work_tree.resolve())
+        except ValueError:
+            return ""  # cwd is outside the work tree: Git's prefix is empty
+        except OSError:
+            return None
+        return "" if rel == Path(".") else rel.as_posix()
+    if git_dir_set:
+        return ""
+    return _repo_relposix(cwd)
 
 
 def _existing(path: Path) -> Path:
@@ -502,10 +548,14 @@ def _git_invocation(
     dirs: list[Path],
     env: Mapping[str, str] | None = None,
     seen: set[Path] | None = None,
-) -> tuple[list[Path], str | None, list[str], tuple[str, ...]]:
-    """Target directories, subcommand, its arguments and ``-c`` settings.
+) -> tuple[list[Path], str | None, list[str], tuple[str, ...], tuple[str, ...]]:
+    """Target directories, subcommand, args, ``-c`` settings, pathspec prefixes.
 
     Each known directory a ``-C`` chain passes through is added to *seen*.
+    Pathspecs are relative to cwd after ``-C``, not to ``--git-dir``.
+    One prefix per candidate cwd (a fallible ``cd`` keeps several). An
+    unknown cwd or work tree contributes the empty prefix (cwd may be the
+    work-tree root) and, when known, the repo-relative prefix.
     """
     c_paths: list[str] = []
     configs: list[str] = []
@@ -543,6 +593,8 @@ def _git_invocation(
     sub = argv[i] if i < len(argv) else None
     args = argv[i + 1 :]
     targets: list[Path] = []
+    prefixes: list[str] = []
+    git_dir_set = git_dir is not None
     for base in dirs:
         repo = base
         for c_path in c_paths:  # -C options chain, as in git
@@ -551,13 +603,25 @@ def _git_invocation(
                 seen.add(repo)
         # --git-dir picks the repository (the predicates find a repo from
         # inside its .git too); --work-tree only adds the tree it touches.
+        # Pathspecs stay relative to cwd after -C against the work tree.
+        resolved_wt = _resolve(work_tree, repo) if work_tree is not None else None
+        prefix = _pathspec_prefix(repo, work_tree=resolved_wt, git_dir_set=git_dir_set)
+        if prefix is None:
+            # Unknown cwd / work tree: the add may run at the work-tree
+            # root (empty prefix) or at the known repo-relative cwd.
+            prefixes.append("")
+            inferred = _repo_relposix(repo)
+            if inferred:
+                prefixes.append(inferred)
+        else:
+            prefixes.append(prefix)
         if git_dir is not None:
             targets.append(_resolve(git_dir, repo))
         else:
             targets.append(repo)
         if work_tree is not None:
             targets.append(_resolve(work_tree, repo))
-    return targets, sub, args, tuple(configs)
+    return targets, sub, args, tuple(configs), tuple(dict.fromkeys(prefixes))
 
 
 def _split_args(
@@ -605,7 +669,11 @@ def _split_args(
     return longs, positionals, shorts
 
 
-def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
+def _whole_tree(
+    paths: list[str],
+    base: Path | None = None,
+    cwd_prefix: str | None = None,
+) -> bool:
     """Whether a pathspec covers the whole tree: `.`, `:/`, ..., or (from
     *base*) a path that resolves to the repository root or above it."""
     if any(path in _WHOLE_TREE for path in paths):
@@ -622,9 +690,12 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
 
     if paths and all(excluded(path) for path in paths):
         return True
+    if cwd_prefix is None:
+        cwd_prefix = _repo_relposix(base)
     for path in paths:
         pattern = path
         magic: set[str] = set()
+        top = False
         if path.startswith(":("):
             signature, sep, pattern = path[2:].partition(")")
             if not sep:
@@ -634,11 +705,21 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
             # Attribute predicates and unknown magic may also narrow it.
             if magic - {"top", "glob", "icase", "literal"}:
                 continue
+            top = "top" in magic
         elif path.startswith(":/"):
             pattern = path[2:]
-        # './*' is '*': Git normalizes leading './' components away.
-        while pattern.startswith("./"):
-            pattern = pattern[2:].lstrip("/")
+            top = True
+        # Git prefix_path + normalize_path_copy: collapse '.' / '..' and
+        # resolve against the cwd prefix. `:(top)` / `:/` skip the prefix.
+        if not top and cwd_prefix:
+            pattern = posixpath.join(cwd_prefix, pattern) if pattern else cwd_prefix
+        pattern = posixpath.normpath(pattern)
+        # normpath('') and normpath('./') both become '.'. Empty still means
+        # the whole tree (`:/`, `:(top)`, `:/./`).
+        if pattern == ".":
+            pattern = ""
+        if cwd_prefix is not None and (pattern == ".." or pattern.startswith("../")):
+            return True
         # Ordinary wildcards cross '/', but '**/*' still requires a slash.
         # Only glob magic makes its leading '**/' match zero directories.
         if "glob" in magic:
@@ -690,6 +771,7 @@ def _classify(
     args: list[str],
     configs: tuple[str, ...] = (),
     base: Path | None = None,
+    cwd_prefix: str | None = None,
 ) -> tuple[str | None, bool]:
     """``(shared-checkout rule it breaks, whether it writes the stash stack)``."""
     if sub == "stash":
@@ -715,7 +797,7 @@ def _classify(
             paths = args[args.index("--") + 1 :]
         else:
             paths = positionals[1:]
-        if _whole_tree(paths, base):
+        if _whole_tree(paths, base, cwd_prefix):
             return "git reset -- . (whole index)", False
         if paths:
             return None, False
@@ -736,7 +818,7 @@ def _classify(
             return "git checkout/switch -f", False
         explicit = "--" in args
         paths = positionals if explicit else positionals
-        if _whole_tree(paths, base):
+        if _whole_tree(paths, base, cwd_prefix):
             return "git checkout .", False
         return None, False
     if sub == "switch":
@@ -748,7 +830,9 @@ def _classify(
         _l, positionals, _s = _split_args(
             args, "s", ("--source", "--pathspec-from-file")
         )
-        return ("git restore ." if _whole_tree(positionals, base) else None), False
+        return (
+            "git restore ." if _whole_tree(positionals, base, cwd_prefix) else None
+        ), False
     if sub in ("add", "stage"):  # `git stage` is a built-in synonym for add
         longs, paths, shorts = _split_args(
             args, "", ("--chmod", "--pathspec-from-file")
@@ -756,7 +840,7 @@ def _classify(
         if "--dry-run" in longs or "n" in shorts:
             return None, False
         if (("--all" in longs or "A" in shorts) and not paths) or _whole_tree(
-            paths, base
+            paths, base, cwd_prefix
         ):
             return _BROAD_STAGING_ADD, False
         if ("--update" in longs or "u" in shorts) and not paths:
@@ -820,7 +904,7 @@ def _classify(
             return _BROAD_STAGING_COMMIT, False
         # `commit <pathspec>` commits the working-tree state of every tracked
         # file it matches, so `.` sweeps the tree just like `-a`.
-        if _whole_tree(paths, base):
+        if _whole_tree(paths, base, cwd_prefix):
             return _BROAD_STAGING_COMMIT_PATHS, False
         return None, False
     if sub in ("pull", "rebase", "merge"):
@@ -949,7 +1033,7 @@ def detect(
             elif word == "popd":
                 dirs = dir_stack.pop() if dir_stack else dirs + [UNKNOWN_DIR]
             elif os.path.basename(word) == "git":
-                targets, sub, args, configs = _git_invocation(
+                targets, sub, args, configs, prefixes = _git_invocation(
                     argv, dirs, {**exported, **env}, seen
                 )
                 base = next((t for t in targets if t != UNKNOWN_DIR), None)
@@ -982,7 +1066,18 @@ def detect(
                         )
                     ):
                         fresh.add(created)
-                rule, stack_write = _classify(sub, args, configs, base)
+                # `base` is the first known target (repo or work tree) so
+                # the git-dir-marker fallback still finds the root when cwd
+                # is outside the repository. Prefixes are per candidate cwd;
+                # --git-dir is never a prefix.
+                rule: str | None = None
+                stack_write = False
+                for prefix in prefixes or ("",):
+                    candidate, writes = _classify(sub, args, configs, base, prefix)
+                    stack_write = stack_write or writes
+                    if candidate:
+                        rule = candidate
+                        break
                 if rule in _BROAD_STAGING and targets and set(targets) <= fresh:
                     rule = None
                 if (

@@ -283,7 +283,8 @@ The command is tokenized like a shell would: quotes, escapes, `#` comments,
 redirections and heredoc bodies are handled, and it is split at `;`, `&&`,
 `||`, `|`, `&` and newlines. `cd`/`pushd` are followed in order (a `cd` inside
 a subshell stays there), and each git invocation is parsed: `-C` chains,
-`--git-dir` picks the repository, `--work-tree` adds the tree it touches.
+`--git-dir` picks the repository, `--work-tree` adds the tree it touches,
+and pathspecs stay relative to cwd (after `-C`) against the work tree.
 
 It **fails closed** on what it can't judge: a destructive command in a
 directory given by a variable (`cd "$DIR"`), or a command that doesn't
