@@ -228,6 +228,25 @@ def test_ledger_env_override(tmp_path, env):
     assert mod.load_forwarded_ids(ledger) == {"<a.md@example.com>"}
 
 
+def test_relative_ledger_env_resolves_against_workspace(tmp_path, env):
+    """Regression for #3098: a relative ledger path must not follow the cwd."""
+    workspace = tmp_path / "ws"
+    sub = workspace / "sub"
+    sub.mkdir(parents=True)
+    env.setenv("EMAIL_UNTRUSTED_FORWARD_LEDGER", "state/x.jsonl")
+    _write(workspace, "a.md", "security@pal0x.dev")
+
+    env.chdir(workspace)
+    _code, _out, first = _run(workspace)
+    env.chdir(sub)
+    _code, _out, second = _run(workspace)
+
+    assert len(first.sent) == 1
+    assert second.sent == []
+    assert mod.load_forwarded_ids(workspace / "state" / "x.jsonl") == {"<a.md@example.com>"}
+    assert not (sub / "state").exists()
+
+
 def test_cli_dry_run(tmp_path, env):
     from gptmail import cli as cli_mod
 
