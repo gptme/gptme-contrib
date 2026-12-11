@@ -30,7 +30,14 @@ def _loaded_after(payload: dict, tmp_path: Path) -> list[str]:
         input=json.dumps(payload),
         capture_output=True,
         text=True,
-        env={"HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PATH": ""},
+        env={
+            "HOME": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "PATH": "",
+            # Without this, a workspace with gptme.toml and .venv makes the hook
+            # execv into the venv, replacing the probe before it can report.
+            "MATCH_LESSONS_VENV_REEXEC": "1",
+        },
         cwd=tmp_path,
         timeout=30,
     )
