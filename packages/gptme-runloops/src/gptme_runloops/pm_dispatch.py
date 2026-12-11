@@ -1820,6 +1820,10 @@ def _record_bandit_outcome_main(argv: list[str]) -> int:
 
     from gptme_runloops.pm_bandit import PM_WORK_TYPES
 
+    # Slots launched before the retirement still report the old label.
+    if args.work_type == "automated-pr-review":
+        args.work_type = "pr-review"
+
     if args.work_type not in PM_WORK_TYPES:
         parser.error(
             f"--work-type {args.work_type!r} is not a known PM work type; "

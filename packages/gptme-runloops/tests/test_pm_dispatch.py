@@ -1815,6 +1815,28 @@ class TestRecordBanditOutcomeCLI:
         data = json.loads(state_file.read_text())
         assert "pm-model:ci-fix:haiku" in data["arms"]
 
+    def test_record_retired_work_type_uses_pr_review_arm(self, tmp_path):
+        from gptme_runloops.pm_bandit import PM_WORK_TYPES
+        from gptme_runloops.pm_dispatch import _record_bandit_outcome_main
+
+        assert "automated-pr-review" not in PM_WORK_TYPES
+        rc = _record_bandit_outcome_main(
+            [
+                "--work-type",
+                "automated-pr-review",
+                "--model",
+                "haiku",
+                "--outcome",
+                "productive",
+                "--state-dir",
+                str(tmp_path),
+            ]
+        )
+        assert rc == 0
+        data = json.loads((tmp_path / "bandit-state.json").read_text())
+        assert set(data["arms"]) == {"pm-model:pr-review:haiku"}
+        assert data["arms"]["pm-model:pr-review:haiku"]["alpha"] == 2.0
+
     def test_record_outcome_float(self, tmp_path):
         from gptme_runloops.pm_dispatch import _record_bandit_outcome_main
 
