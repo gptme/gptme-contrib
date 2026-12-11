@@ -29,6 +29,9 @@ def _identity(path: Path) -> None:
     _git("config", "user.email", "test@test.com", cwd=path)
     _git("config", "user.name", "Test", cwd=path)
     _git("config", "core.hooksPath", "/dev/null", cwd=path)
+    # Repo-local override so a global commit.gpgsign=true cannot fail fixture
+    # commits before the publication behavior is exercised.
+    _git("config", "commit.gpgsign", "false", cwd=path)
 
 
 def _sub_commit(sub: Path, name: str) -> str:
@@ -128,6 +131,7 @@ def _merge_tree_spy(tmp_path: Path) -> tuple[Path, Path]:
         'if [ "$1" = merge-tree ]; then\n'
         '  n="${GIT_CONFIG_COUNT:-0}"\n'
         f'  echo "COUNT=$n" >> "{log}"\n'
+        f'  echo "PARAMETERS=${{GIT_CONFIG_PARAMETERS-}}" >> "{log}"\n'
         "  i=0\n"
         '  while [ "$i" -lt "$n" ]; do\n'
         '    k_var="GIT_CONFIG_KEY_$i"\n'
@@ -168,6 +172,8 @@ def test_every_merge_tree_disables_commit_graph(tmp_path: Path) -> None:
     assert blocks, "merge-tree was never invoked"
     for block in blocks:
         assert "core.commitGraph=false" in block, block
+        params = next(line for line in block if line.startswith("PARAMETERS="))
+        assert params.endswith("'core.commitGraph=false'"), block
 
 
 def test_merge_tree_appends_existing_git_config(tmp_path: Path) -> None:
@@ -190,4 +196,45 @@ def test_merge_tree_appends_existing_git_config(tmp_path: Path) -> None:
     for block in blocks:
         assert block[0] == "COUNT=2", block
         assert "safe.directory=*" in block, block
+        assert "core.commitGraph=false" in block, block
+
+
+def test_merge_tree_overrides_git_config_parameters(tmp_path: Path) -> None:
+    """GIT_CONFIG_PARAMETERS outranks COUNT; last-appended false still wins."""
+    clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
+    bin_dir, log = _merge_tree_spy(tmp_path)
+    res = _run(
+        clone,
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GIT_CONFIG_PARAMETERS": "'core.commitGraph=true'",
+        },
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _gitlink(bare) == local_pin
+    blocks = _spy_blocks(log)
+    assert blocks, "merge-tree was never invoked"
+    for block in blocks:
+        params = next(line for line in block if line.startswith("PARAMETERS="))
+        assert "'core.commitGraph=true'" in params, block
+        assert params.endswith("'core.commitGraph=false'"), block
+
+
+def test_merge_tree_accepts_plus_prefixed_count(tmp_path: Path) -> None:
+    """Git accepts GIT_CONFIG_COUNT=+0; bash 10#+0 does not (P2 on #3177)."""
+    clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
+    bin_dir, log = _merge_tree_spy(tmp_path)
+    res = _run(
+        clone,
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GIT_CONFIG_COUNT": "+0",
+        },
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _gitlink(bare) == local_pin
+    blocks = _spy_blocks(log)
+    assert blocks, "merge-tree was never invoked"
+    for block in blocks:
+        assert block[0] == "COUNT=1", block
         assert "core.commitGraph=false" in block, block

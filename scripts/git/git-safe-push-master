@@ -456,13 +456,21 @@ fi
 # containers) inject safe.directory / protocol.* this way, and overwriting
 # entry 0 drops them for merge-tree only. env overlays the new index and
 # keeps argv starting with merge-tree for spies. 10# so a leading-zero count
-# (01) names KEY_1, not KEY_01 — git reads KEY_<decimal>.
+# (01) names KEY_1, not KEY_01 — git reads KEY_<decimal>. Strip a leading +
+# (git accepts GIT_CONFIG_COUNT=+0; bash 10#+0 is not a valid constant).
+# GIT_CONFIG_PARAMETERS outranks COUNT, so append 'core.commitGraph=false'
+# last; a caller-set 'core.commitGraph=true' still loses.
 merge_tree() {
-    local i=$((10#${GIT_CONFIG_COUNT:-0}))
+    local raw="${GIT_CONFIG_COUNT:-0}"
+    raw="${raw#+}"
+    local i=$((10#${raw:-0}))
+    local params="${GIT_CONFIG_PARAMETERS-}"
+    params="${params:+$params }'core.commitGraph=false'"
     env \
         "GIT_CONFIG_COUNT=$((i + 1))" \
         "GIT_CONFIG_KEY_${i}=core.commitGraph" \
         "GIT_CONFIG_VALUE_${i}=false" \
+        "GIT_CONFIG_PARAMETERS=$params" \
         git merge-tree "$@"
 }
 
