@@ -16,7 +16,7 @@
     "packages/gptme-review/src/gptme_review/core.py": 8155,
     "packages/gptme-review/src/gptme_review/writer.py": 4592,
     "packages/gptme-runloops/src/gptme_runloops/run_item.py": 4008,
-    "packages/gptme-runloops/tests/test_pm_dispatch.py": 3168,
+    "packages/gptme-runloops/tests/test_pm_dispatch.py": 3094,
     "packages/gptme-runloops/tests/test_run_item.py": 4979,
     "packages/gptme-sessions/src/gptme_sessions/cli.py": 4348,
     "packages/gptme-sessions/src/gptme_sessions/signals.py": 4472,

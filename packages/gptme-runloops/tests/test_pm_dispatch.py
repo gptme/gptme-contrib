@@ -1066,7 +1066,7 @@ class TestLaneDispatcher:
 
     def test_dispatch_work_type_propagated_to_callback(self, ld_no_slots):
         """work_type is derived and passed to dispatch_callback so the worker
-        session can route to the correct workflow (e.g. automated-pr-review)."""
+        session can route to the correct workflow (e.g. ci-fix)."""
         callback_calls = []
 
         def cb(**kwargs):
@@ -1092,38 +1092,6 @@ class TestLaneDispatcher:
         assert wt_by_slot["a/b#1"] == "assigned-issue"
         assert wt_by_slot["a/b#2"] == "pr-review"
         assert wt_by_slot["a/b#3"] == "ci-fix"
-
-    def test_dispatch_work_type_automated_pr_review_for_allowlisted_repo(
-        self, ld_no_slots, monkeypatch
-    ):
-        """Allowlisted repos route pr_update items to automated-pr-review work type."""
-        monkeypatch.setenv(
-            "AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-cloud,ErikBjare/bob"
-        )
-        callback_calls = []
-
-        def cb(**kwargs):
-            callback_calls.append(kwargs)
-            return True
-
-        ld = LaneDispatcher(
-            slot_manager=ld_no_slots.slot_manager,
-            dispatch_callback=cb,
-        )
-
-        items = [
-            make_item(repo="gptme/gptme-cloud", number=1, types=["pr_update"]),
-            make_item(repo="ErikBjare/bob", number=2, types=["pr_update"]),
-            make_item(
-                repo="gptme/gptme", number=3, types=["pr_update"]
-            ),  # not allowlisted
-        ]
-        ld.dispatch(items, backend="claude-code")
-        assert len(callback_calls) == 3
-        wt_by_repo = {c["item"].repo: c["work_type"] for c in callback_calls}
-        assert wt_by_repo["gptme/gptme-cloud"] == "automated-pr-review"
-        assert wt_by_repo["ErikBjare/bob"] == "automated-pr-review"
-        assert wt_by_repo["gptme/gptme"] == "pr-review"
 
     def test_dispatch_fast_model_routes_per_lane(self, ld_no_slots):
         callback_calls = []
@@ -1572,81 +1540,11 @@ class TestClassifyItemWorkType:
     def test_strategy_highest_priority(self):
         assert classify_item_work_type(["strategy", "ci_failure"]) == "strategy-reply"
 
-    def test_automated_review_allowlisted_repo(self, monkeypatch):
-        monkeypatch.setenv(
-            "AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-cloud,ErikBjare/bob"
-        )
-        assert (
-            classify_item_work_type(["pr_update"], repo="gptme/gptme-cloud")
-            == "automated-pr-review"
-        )
-        assert (
-            classify_item_work_type(["pr_update"], repo="ErikBjare/bob")
-            == "automated-pr-review"
-        )
-
-    def test_automated_review_non_allowlisted_falls_back(self, monkeypatch):
-        monkeypatch.setenv("AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-cloud")
-        assert classify_item_work_type(["pr_update"], repo="gptme/gptme") == "pr-review"
-
-    def test_automated_review_no_allowlist(self, monkeypatch):
-        monkeypatch.delenv("AUTOMATED_PR_REVIEW_REPOS", raising=False)
-        # Without allowlist, pr_update is always pr-review even for private repos
-        assert (
-            classify_item_work_type(["pr_update"], repo="gptme/gptme-cloud")
-            == "pr-review"
-        )
-
-    def test_automated_review_ci_takes_precedence(self, monkeypatch):
-        monkeypatch.setenv("AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-cloud")
-        # CI failure on allowlisted repo still routes to ci-fix
-        assert (
-            classify_item_work_type(
-                ["pr_update", "ci_failure"], repo="gptme/gptme-cloud"
-            )
-            == "ci-fix"
-        )
-
-    def test_automated_review_no_repo(self):
-        # No repo → original pr-review behavior
-        assert classify_item_work_type(["pr_update"]) == "pr-review"
-
     def test_pr_never_checked_routes_to_pr_review(self):
         assert classify_item_work_type(["pr_never_checked"]) == "pr-review"
 
     def test_contributor_ci_failure_routes_to_pr_review(self):
         assert classify_item_work_type(["contributor_ci_failure"]) == "pr-review"
-
-    def test_pr_never_checked_not_automated_review_in_allowlisted_repo(
-        self, monkeypatch
-    ):
-        # Approving a held workflow run requires a human click — never automated-pr-review
-        monkeypatch.setenv("AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-cloud")
-        assert (
-            classify_item_work_type(["pr_never_checked"], repo="gptme/gptme-cloud")
-            == "pr-review"
-        )
-
-    def test_pr_update_still_routes_to_automated_review_in_allowlisted_repo(
-        self, monkeypatch
-    ):
-        monkeypatch.setenv("AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-cloud")
-        assert (
-            classify_item_work_type(["pr_update"], repo="gptme/gptme-cloud")
-            == "automated-pr-review"
-        )
-
-    def test_combined_pr_never_checked_and_pr_update_not_automated_review(
-        self, monkeypatch
-    ):
-        # Even with pr_update present, pr_never_checked must block automated-pr-review
-        monkeypatch.setenv("AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-cloud")
-        assert (
-            classify_item_work_type(
-                ["pr_never_checked", "pr_update"], repo="gptme/gptme-cloud"
-            )
-            == "pr-review"
-        )
 
 
 # --- _bandit_observation_count and _resolve_model_with_bandit ---
@@ -1916,6 +1814,28 @@ class TestRecordBanditOutcomeCLI:
         assert state_file.exists()
         data = json.loads(state_file.read_text())
         assert "pm-model:ci-fix:haiku" in data["arms"]
+
+    def test_record_retired_work_type_uses_pr_review_arm(self, tmp_path):
+        from gptme_runloops.pm_bandit import PM_WORK_TYPES
+        from gptme_runloops.pm_dispatch import _record_bandit_outcome_main
+
+        assert "automated-pr-review" not in PM_WORK_TYPES
+        rc = _record_bandit_outcome_main(
+            [
+                "--work-type",
+                "automated-pr-review",
+                "--model",
+                "haiku",
+                "--outcome",
+                "productive",
+                "--state-dir",
+                str(tmp_path),
+            ]
+        )
+        assert rc == 0
+        data = json.loads((tmp_path / "bandit-state.json").read_text())
+        assert set(data["arms"]) == {"pm-model:pr-review:haiku"}
+        assert data["arms"]["pm-model:pr-review:haiku"]["alpha"] == 2.0
 
     def test_record_outcome_float(self, tmp_path):
         from gptme_runloops.pm_dispatch import _record_bandit_outcome_main
@@ -3131,10 +3051,9 @@ class TestUnitPrefix:
         ["ci_failure", "contributor_unreviewed", "reviewer_needs_fix"],
     ],
 )
-def test_contributor_unreviewed_always_slow_review_only(monkeypatch, types):
-    monkeypatch.setenv("AUTOMATED_PR_REVIEW_REPOS", "gptme/gptme-contrib")
+def test_contributor_unreviewed_always_slow_review_only(types):
     assert classify_lane(types) == "slow"
-    assert classify_item_work_type(types, repo="gptme/gptme-contrib") == "pr-review"
+    assert classify_item_work_type(types) == "pr-review"
 
 
 @pytest.mark.parametrize("phase", ["started", "completed"])

@@ -391,8 +391,8 @@ boundary removes unrelated *environment* authority, not filesystem authority.
 
 ## Contributor initial reviews (PM)
 
-`contributor_unreviewed` is a slow-lane `pr-review` session, never an
-`automated-pr-review` or code-repair session. `RunItem` normalizes mixed groups
+`contributor_unreviewed` is a slow-lane `pr-review` session, never a
+code-repair session. `RunItem` normalizes mixed groups
 to this type **before** merge-lifecycle I/O; the shared coordination claim is
 `github:OWNER/REPO#NUMBER`. The dedicated prompt replaces generic monitoring,
 repair, arc and mention instructions. It requires live PR/head/CI/managed-review
@@ -430,7 +430,6 @@ executor capability, not deployment of a shell fallback. Enable the detector
 only after the actual executor and any shell adapters support the same policy.
 Shell deployments must normalize mixed types before cheap self-merge pre-gates,
 lifecycle, prompt concatenation, coordination claims and post-session wait/merge.
-Do not route this type through the `automated-pr-review` intercept.
 
 PR state is observed, but movement or issue comments do not count as a review.
 `worker_records.viewer_review_since(repo, number, since_iso, *, cwd, runner=...)`
