@@ -3064,7 +3064,10 @@ class VoiceServer:
                         instructions = bootstrap.instructions
                         if pending_plans:
                             instructions = (
-                                planned_call_guidance(pending_plans)
+                                planned_call_guidance(
+                                    pending_plans,
+                                    defer_live_feedback=not bool(callback_brief),
+                                )
                                 + "\n\n"
                                 + instructions
                             )

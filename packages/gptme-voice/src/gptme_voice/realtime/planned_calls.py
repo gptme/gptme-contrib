@@ -258,26 +258,29 @@ class DeferOnce:
 
 # Shared by the outbound standup guidance and the early-inbound planned-call
 # guidance. Erik (2026-12-11): live call time is for the brief and decisions;
-# feedback and new investigations are captured from the transcript afterwards.
+# feedback and new investigations belong after the call. Automatic follow-up
+# depends on the deployment's post-call hook.
 LIVE_FEEDBACK_DEFERRAL = (
     "If the caller gives feedback on the call or the brief, or asks for something "
-    "to be investigated, fixed or changed, acknowledge it in one sentence, say it "
-    "will be followed up after the call, and move on. Do not investigate it during "
+    "to be investigated, fixed or changed, acknowledge it in one sentence, note "
+    "that it belongs after the call, and move on. Do not promise automatic follow-up "
+    "unless a post-call workflow is configured. Do not investigate it during "
     "the call. Use the subagent tool for it only when a single quick lookup answers "
     "a question the caller is waiting on."
 )
 
 
-def planned_call_guidance(plans: list[dict]) -> str:
+def planned_call_guidance(
+    plans: list[dict], *, defer_live_feedback: bool = True
+) -> str:
     return (
         "PREPARED UPCOMING CALLS:\n"
         "The caller called before these planned calls. Their prepared context is below. "
         "Answer brief-covered questions directly from it, at a high level focused on "
         "outcomes and decisions. Do not recite detailed in-progress PR status. "
         "Offer the relevant brief naturally and follow the caller's lead. "
-        + LIVE_FEEDBACK_DEFERRAL
-        + " "
-        "These calls remain scheduled unless their purpose is actually completed. "
+        + (LIVE_FEEDBACK_DEFERRAL + " " if defer_live_feedback else "")
+        + "These calls remain scheduled unless their purpose is actually completed. "
         "Once you have delivered a plan's brief and the caller is done with it, ask "
         "exactly one combined question, naming the purpose, such as: "
         + " / ".join(f"'{skip_question(plan)}'" for plan in plans)
