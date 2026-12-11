@@ -244,7 +244,10 @@ def test_cli_casefold_store_collision_is_usage_error(tmp_path, monkeypatch, html
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("name", ["my store", "work#1", "index.html", "INDEX.HTML", "Index.html"])
+@pytest.mark.parametrize(
+    "name",
+    ["my store", "work#1", "index.html", "INDEX.HTML", "Index.html", "work.", "foo.."],
+)
 def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fallback, name):
     import sys
 
