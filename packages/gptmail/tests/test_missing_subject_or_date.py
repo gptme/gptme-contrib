@@ -123,3 +123,24 @@ def test_cli_list_shows_placeholder_for_empty_subject(
     assert result.output.count("(no subject)") == 2
     for message_id in ALL_IDS:
         assert message_id in result.output
+
+
+@pytest.mark.parametrize("local", ["nosubj", "emptysubj"])
+def test_cli_reply_accepts_missing_or_empty_subject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: str
+) -> None:
+    agent, inbox = _setup(tmp_path, monkeypatch)
+    _drop_four(inbox)
+    agent.sync_from_maildir("inbox")
+    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda **_: agent.workspace)
+    monkeypatch.setenv("AGENT_EMAIL", "bob@example.com")
+    message_id = f"<{local}@example.com>"
+
+    result = CliRunner().invoke(cli, ["reply", message_id, "Sure, calling now."])
+
+    assert result.exit_code == 0, result.output
+    drafts = list((agent.email_dir / "drafts").glob("*.md"))
+    assert len(drafts) == 1
+    draft = drafts[0].read_text()
+    assert "\nSubject: Re:\n" in draft
+    assert f"\nIn-Reply-To: {message_id}\n" in draft
