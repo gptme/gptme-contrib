@@ -313,6 +313,7 @@ def list_cmd(folder: str) -> None:
     # Print messages
     for msg_id, subject, date in messages:
         date_str = date.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        subject = subject or "(no subject)"
         click.echo(f"{date_str:<20} | {subject[:40]:<40} | {msg_id}")
 
 
