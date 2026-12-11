@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 5  # Record PR head repositories separately from base repositories.
+INDEX_VERSION = 6  # Resolve pushed repos from paired `git push` output.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction

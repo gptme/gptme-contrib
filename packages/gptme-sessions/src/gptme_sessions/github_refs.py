@@ -170,6 +170,18 @@ def _remote_url_to_slug(url: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+_PUSH_DEST_RE = re.compile(r"^To (\S+)\s*$", re.MULTILINE)
+
+
+def _repo_from_push_output(output: str) -> str | None:
+    """Return the single GitHub repo named by ``To <url>`` lines in ``git push`` output.
+
+    ``None`` when no destination is printed or the output names several repos.
+    """
+    slugs = {_remote_url_to_slug(url) for url in _PUSH_DEST_RE.findall(output)}
+    return slugs.pop() if len(slugs) == 1 else None
+
+
 def _find_git_config(start_dir: Path) -> Path | None:
     """Locate the git config file for *start_dir* (supports normal repos and worktrees)."""
     cur = start_dir
@@ -233,7 +245,10 @@ def resolve_repo_from_dir(
         if path.is_dir():
             cfg_path = _find_git_config(path)
             if cfg_path is not None:
-                parser = configparser.ConfigParser(interpolation=None)
+                # Git config allows repeated keys and valueless booleans.
+                parser = configparser.ConfigParser(
+                    interpolation=None, strict=False, allow_no_value=True
+                )
                 parser.read(cfg_path, encoding="utf-8")
                 remotes: dict[str, tuple[str | None, str | None]] = {}
                 for section in parser.sections():
@@ -611,6 +626,10 @@ def _extract_from_shell(
             repo = resolve_repo_from_dir(
                 command_repo_dir(seg, cur_cwd), repo_cache, preferred_remote=remote
             )
+            # The checkout may be gone by index time (removed worktree). A result
+            # paired with this single command names its destination; use that.
+            if repo is None and paired_result is not None and len(segments) == 1:
+                repo = _repo_from_push_output(result_text)
             events.append(
                 RefEvent(
                     repo=repo,

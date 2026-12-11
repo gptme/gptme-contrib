@@ -356,8 +356,8 @@ def test_harness_fixtures_cc_codex_gptme_agy(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.parametrize("old_version", [3, 4])
-def test_session_index_refs_v5_rebuild_incremental_and_cli(
+@pytest.mark.parametrize("old_version", [3, 4, 5])
+def test_session_index_refs_v6_rebuild_incremental_and_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_version: int
 ) -> None:
     import sqlite3
@@ -366,7 +366,7 @@ def test_session_index_refs_v5_rebuild_incremental_and_cli(
     from gptme_sessions import session_index
     from gptme_sessions.cli import cli
 
-    assert session_index.INDEX_VERSION == 5
+    assert session_index.INDEX_VERSION == 6
     assert "session_refs" in session_index.PUBLIC_TABLES
 
     repo_dir = tmp_path / "repo"
@@ -1240,3 +1240,87 @@ def test_refs_redirected_subshell(suffix: str) -> None:
         ]
     )
     assert [(e.repo, e.number, e.action, e.ok) for e in events] == [("o/r", 10, "reviewed", None)]
+
+
+def _push_messages(command: str, cwd: str, result: str, *, is_error: bool = False) -> list:
+    return [
+        NormalizedMessage(
+            role="assistant",
+            content="",
+            tool_name="Bash",
+            cwd=cwd,
+            tool_call_id="p",
+            tool_input={"command": command},
+        ),
+        NormalizedMessage(role="tool_result", content=result, tool_call_id="p", is_error=is_error),
+    ]
+
+
+_PUSH_OUTPUT = (
+    "remote: \nTo github.com:o/r.git\n * [new branch]      feat/x -> feat/x\n"
+    "branch 'feat/x' set up to track 'origin/feat/x'.\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("result", "is_error"),
+    [
+        (_PUSH_OUTPUT, False),
+        ("To https://github.com/O/R\n * [new branch]      feat/x -> feat/x\n", False),
+        ("To github.com:o/r.git\n ! [rejected]        feat/x -> feat/x (fetch first)\n", True),
+    ],
+)
+def test_refs_push_repo_from_push_output_when_cwd_gone(
+    tmp_path: Path, result: str, is_error: bool
+) -> None:
+    gone = tmp_path / "deleted-worktree"
+    events = extract_refs(
+        _push_messages("git push -u origin feat/x", str(gone), result, is_error=is_error)
+    )
+    assert [(e.repo, e.action, e.branch) for e in events] == [("o/r", "pushed", "feat/x")]
+
+
+@pytest.mark.parametrize(
+    ("command", "result"),
+    [
+        # Compound command: the combined output has no per-command provenance.
+        ("git fetch && git push origin feat/x", _PUSH_OUTPUT),
+        # Two destinations (e.g. multiple pushurls): ambiguous.
+        ("git push origin feat/x", _PUSH_OUTPUT + "To github.com:o/other.git\n"),
+        # No destination line at all.
+        ("git push origin feat/x", "Everything up-to-date\n"),
+    ],
+)
+def test_refs_push_repo_from_output_stays_null_without_provenance(
+    tmp_path: Path, command: str, result: str
+) -> None:
+    gone = tmp_path / "deleted-worktree"
+    events = [
+        e for e in extract_refs(_push_messages(command, str(gone), result)) if e.action == "pushed"
+    ]
+    assert [e.repo for e in events] == [None]
+
+
+def test_refs_push_output_does_not_override_resolved_cwd(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"origin": ("https://github.com/o/r.git", None)})
+    result = "To github.com:o/other.git\n * [new branch] feat/x -> feat/x\n"
+    events = extract_refs(_push_messages("git push origin feat/x", str(repo), result))
+    assert [e.repo for e in events] == ["o/r"]
+
+
+def test_resolve_repo_tolerates_multi_valued_git_config(tmp_path: Path) -> None:
+    # Git allows repeated keys (extra fetch refspecs, push protections) and
+    # valueless boolean keys; neither may break remote resolution.
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, {"origin": ("git@github.com:o/r.git", None)})
+    for args in (
+        ["--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/origin/pr/*"],
+        ["--add", "push.extra", "a"],
+        ["--add", "push.extra", "b"],
+    ):
+        subprocess.run(["git", "config", *args], cwd=repo_dir, check=True)
+    with (repo_dir / ".git" / "config").open("a") as f:
+        f.write("[extra]\n\tflag\n")
+    assert resolve_repo_from_dir(str(repo_dir)) == "o/r"
+    assert resolve_repo_from_dir(str(repo_dir), preferred_remote="origin") == "o/r"
