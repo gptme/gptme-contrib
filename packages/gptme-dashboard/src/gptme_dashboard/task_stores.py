@@ -54,6 +54,27 @@ def _reject_casefolded_store_collisions(stores: list[tuple[str, Path]] | None) -
         seen[key] = name
 
 
+def reject_casefolded_task_id_collisions(tasks: list[dict]) -> None:
+    """Reject ids that would collide as ``tasks/<store>/<id>.html`` on APFS/NTFS.
+
+    Compared per store (the empty store is one group). Mixed-case ids that do
+    not collide stay as authored; this is a reject, not a lowercase-normalize.
+    """
+    seen: dict[tuple[str, str], str] = {}
+    for task in tasks:
+        task_id = task["id"]
+        store = task.get("store") or ""
+        key = (store, task_id.casefold())
+        previous = seen.get(key)
+        if previous is not None:
+            where = f" in store {store!r}" if store else ""
+            raise TaskStoreConfigError(
+                f"task id {task_id!r} collides with {previous!r}{where} "
+                "on case-insensitive filesystems"
+            )
+        seen[key] = task_id
+
+
 def get_task_stores() -> list[tuple[str, Path]] | None:
     """Discover and validate all stores, including empty or missing directories."""
     try:

@@ -1,13 +1,25 @@
 """Source provenance and dependency isolation for task overlays."""
 
 import os
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from gptme_dashboard.cli import main
 from gptme_dashboard.generate import generate
-from gptme_dashboard.task_stores import build_dependency_maps, resolve_dependency_links
+from gptme_dashboard.task_stores import (
+    build_dependency_maps,
+    reject_casefolded_task_id_collisions,
+    resolve_dependency_links,
+)
+
+
+def _write_case_differing_task_files(directory: Path) -> bool:
+    """Write Deploy.md and deploy.md. Return False when the FS collapses them."""
+    (directory / "Deploy.md").write_text("---\nstate: active\n---\n# Deploy\n")
+    (directory / "deploy.md").write_text("---\nstate: active\n---\n# deploy\n")
+    return {p.name for p in directory.glob("*.md")} == {"Deploy.md", "deploy.md"}
 
 
 def test_ambient_stores_do_not_replace_workspace_tasks(tmp_path, monkeypatch):
@@ -153,6 +165,135 @@ def test_single_store_preserves_logical_source_paths(tmp_path, monkeypatch, fall
     assert data["tasks"][0]["gh_url"].endswith("/blob/HEAD/tasks/deploy.md")
     assert build_page_map(data)["tasks/deploy.md"] == "tasks/deploy.html"
     assert "/blob/HEAD/tasks/notes.md" in (output / "tasks/deploy.html").read_text()
+
+
+def test_casefold_task_ids_are_rejected_per_store():
+    with pytest.raises(ValueError, match=r"task id 'deploy' collides with 'Deploy'"):
+        reject_casefolded_task_id_collisions(
+            [
+                {"id": "Deploy", "store": ""},
+                {"id": "deploy", "store": ""},
+            ]
+        )
+    with pytest.raises(ValueError, match=r"in store 'work'"):
+        reject_casefolded_task_id_collisions(
+            [
+                {"id": "Deploy", "store": "work"},
+                {"id": "deploy", "store": "work"},
+            ]
+        )
+
+
+def test_casefold_task_ids_in_different_stores_are_kept():
+    reject_casefolded_task_id_collisions(
+        [
+            {"id": "Deploy", "store": "work"},
+            {"id": "deploy", "store": "personal"},
+            {"id": "Inbox", "store": ""},
+        ]
+    )
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_casefold_task_ids_are_rejected_at_scan(tmp_path, monkeypatch, fallback):
+    import sys
+
+    from gptme_dashboard.generate import scan_tasks
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    workspace = tmp_path / "ws"
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir(parents=True)
+    if not _write_case_differing_task_files(tasks_dir):
+        pytest.skip("filesystem is case-insensitive; cannot create case-differing task ids")
+    with pytest.raises(ValueError, match="collides with"):
+        scan_tasks(workspace)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_casefold_task_ids_do_not_overwrite_pages(tmp_path, monkeypatch, fallback):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir()
+    if not _write_case_differing_task_files(tasks_dir):
+        pytest.skip("filesystem is case-insensitive; cannot create case-differing task ids")
+    output = tmp_path / "site"
+    with pytest.raises(ValueError, match="collides with"):
+        generate(workspace, output)
+    assert not list(output.rglob("*.html"))
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_mixed_case_distinct_task_ids_are_kept(tmp_path, monkeypatch, fallback):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "Deploy.md").write_text("---\nstate: active\n---\n# Deploy\n")
+    (tasks_dir / "Inbox.md").write_text("---\nstate: active\n---\n# Inbox\n")
+    output = tmp_path / "site"
+    data = generate(workspace, output)
+    assert sorted(t["id"] for t in data["tasks"]) == ["Deploy", "Inbox"]
+    assert (output / "tasks/Deploy.html").exists()
+    assert (output / "tasks/Inbox.html").exists()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_same_casefold_task_id_in_different_stores_still_generates(tmp_path, monkeypatch, fallback):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    work = tmp_path / "a"
+    personal = tmp_path / "b"
+    work.mkdir()
+    personal.mkdir()
+    (work / "Deploy.md").write_text("---\nstate: active\n---\n# Work Deploy\n")
+    (personal / "deploy.md").write_text("---\nstate: active\n---\n# Personal deploy\n")
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"work={work}{os.pathsep}personal={personal}")
+    output = tmp_path / "site"
+    data = generate(workspace, output, task_stores_from_env=True)
+    assert {(t["store"], t["id"]) for t in data["tasks"]} == {
+        ("work", "Deploy"),
+        ("personal", "deploy"),
+    }
+    assert (output / "tasks/work/Deploy.html").exists()
+    assert (output / "tasks/personal/deploy.html").exists()
+
+
+@pytest.mark.parametrize("html", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_cli_casefold_task_id_collision_is_usage_error(tmp_path, monkeypatch, html, fallback):
+    import sys
+
+    if fallback:
+        monkeypatch.setitem(sys.modules, "gptodo.utils", None)
+    workspace = tmp_path / "ws"
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir(parents=True)
+    if not _write_case_differing_task_files(tasks_dir):
+        pytest.skip("filesystem is case-insensitive; cannot create case-differing task ids")
+    args = ["generate", "--workspace", str(workspace), "--json"]
+    if html:
+        args += ["--output", str(tmp_path / "site")]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 2, result.output
+    assert "Error:" in result.output
+    assert "Traceback" not in result.output
+    assert "collides with" in result.output
 
 
 @pytest.mark.parametrize("fallback", [False, True])
