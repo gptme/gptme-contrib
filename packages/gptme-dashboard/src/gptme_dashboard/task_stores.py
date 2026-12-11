@@ -55,23 +55,28 @@ def _reject_casefolded_store_collisions(stores: list[tuple[str, Path]] | None) -
         seen[key] = name
 
 
+def _caseless_nfc_key(name: str) -> str:
+    """Caseless, normalization-insensitive key: NFC, casefold, NFC again.
+
+    Casefold can reintroduce combining marks (``ΐ`` vs ``Ϊ́``), so the folded
+    form is normalized too. Full Unicode casefold still equates ``ß`` and
+    ``ss`` (NTFS over-reject); matching NTFS upcase belongs with the
+    store-name check in a follow-up.
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
 def reject_casefolded_task_id_collisions(tasks: list[dict]) -> None:
     """Reject ids that would collide as ``tasks/<store>/<id>.html`` on APFS/NTFS.
 
     Compared per store (the empty store is one group). Mixed-case ids that do
     not collide stay as authored; this is a reject, not a lowercase-normalize.
-
-    The comparison key is NFC then ``casefold()`` so a Linux store that holds
-    both NFC and NFD ``café.md`` is rejected before those ids write one APFS
-    file. Full Unicode casefold still equates ``ß`` and ``ss``, which is
-    over-reject on NTFS; matching NTFS upcase belongs with the store-name
-    check in a follow-up.
     """
     seen: dict[tuple[str, str], str] = {}
     for task in tasks:
         task_id = task["id"]
         store = task.get("store") or ""
-        key = (store, unicodedata.normalize("NFC", task_id).casefold())
+        key = (store, _caseless_nfc_key(task_id))
         previous = seen.get(key)
         if previous is not None:
             where = f" in store {store!r}" if store else ""

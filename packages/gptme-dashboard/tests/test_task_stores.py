@@ -215,6 +215,23 @@ def test_nfc_nfd_task_ids_are_rejected_per_store():
     )
 
 
+def test_casefold_then_nfc_greek_iota_ids_are_rejected():
+    # ΐ (U+0390) vs Ϊ + combining acute (U+03AA U+0301). NFC then casefold
+    # leaves these unequal; a second NFC merges them.
+    composed = "\u0390"
+    decomposed_capital = "\u03aa\u0301"
+    nfc_cf = unicodedata.normalize("NFC", composed).casefold()
+    nfc_cf_other = unicodedata.normalize("NFC", decomposed_capital).casefold()
+    assert nfc_cf != nfc_cf_other
+    with pytest.raises(ValueError, match="collides with"):
+        reject_casefolded_task_id_collisions(
+            [
+                {"id": composed, "store": ""},
+                {"id": decomposed_capital, "store": ""},
+            ]
+        )
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_casefold_task_ids_are_rejected_at_scan(tmp_path, monkeypatch, fallback):
     import sys
