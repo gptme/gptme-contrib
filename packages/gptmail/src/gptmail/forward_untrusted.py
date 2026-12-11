@@ -51,9 +51,11 @@ After ``MAX_DELIVERY_ATTEMPTS`` failures it is given up
 send that raises after delivering cannot resend every run. Giving up fails the
 run (exit 1), once.
 
-A message with failed attempts in the ledger is exempt from the age cutoff
-until it reaches a terminal row: otherwise mail the operator never received
-would age out of the scan and be lost behind a clean exit.
+A message whose last failed attempt falls inside the age window is exempt
+from the age cutoff until it reaches a terminal row: otherwise mail the
+operator never received would age out of the scan mid-retry and be lost
+behind a clean exit. Failures older than the window do not count, so stale
+rows in an existing ledger cannot resurrect months-old mail.
 
 Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 
@@ -383,6 +385,24 @@ def load_failure_counts(ledger: Path, kind: str | None = None) -> Counter[str]:
     )
 
 
+def load_last_failure_times(ledger: Path) -> dict[str, datetime]:
+    """Latest ``failed_at`` of any kind per message-id; rows without one are skipped."""
+    latest: dict[str, datetime] = {}
+    for row in _ledger_rows(ledger):
+        if row.get("status") != FAILED_STATUS:
+            continue
+        try:
+            at = datetime.fromisoformat(str(row.get("failed_at")))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        message_id = row["message_id"]
+        if message_id not in latest or at > latest[message_id]:
+            latest[message_id] = at
+    return latest
+
+
 def record_forward(ledger: Path, entry: dict[str, str]) -> None:
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with ledger.open("a+b") as fh:
@@ -541,6 +561,7 @@ def _forward_untrusted(
     failure_counts = load_failure_counts(ledger)
     quarantine_failure_counts = load_failure_counts(ledger, QUARANTINE_KIND)
     notice_failure_counts = load_failure_counts(ledger, FAILURE_NOTICE_KIND)
+    last_failure_times = load_last_failure_times(ledger)
 
     candidates: list[Item] = []
     quarantined: list[Item] = []
@@ -585,15 +606,13 @@ def _forward_untrusted(
             date = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
         except OSError:
             date = datetime.now(timezone.utc)
-        # Mail with failed attempts has not reached the operator yet: keep it
-        # until a terminal row, or it ages out silently (#3097). Retries are
-        # capped, so this cannot keep a message forever.
-        has_failed_attempts = bool(
-            failure_counts[message_id]
-            or quarantine_failure_counts[message_id]
-            or notice_failure_counts[message_id]
-        )
-        if cutoff is not None and date < cutoff and not has_failed_attempts:
+        # Mail still being retried has not reached the operator yet: keep it
+        # until a terminal row, or it ages out mid-retry, silently (#3097).
+        # Retries are capped, so this is bounded. Only a failure inside the
+        # window counts: stale rows must not resurrect long-handled mail.
+        last_failure = last_failure_times.get(message_id)
+        retrying = last_failure is not None and cutoff is not None and last_failure >= cutoff
+        if cutoff is not None and date < cutoff and not retrying:
             continue
         item = (date, path, headers, sender)
         (quarantined if is_quarantined else candidates).append(item)

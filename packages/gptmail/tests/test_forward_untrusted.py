@@ -965,3 +965,28 @@ def test_unattempted_old_mail_still_ages_out(tmp_path, env):
     recorder = Recorder()
     assert mod.forward_untrusted(tmp_path, send=recorder, echo=lambda _: None) == 0
     assert recorder.sent == []
+
+
+def test_stale_failed_rows_do_not_resurrect_old_mail(tmp_path, env):
+    """Failures older than the window (e.g. a pre-#3097 ledger) stay aged out."""
+    import os
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    path = _write(tmp_path, "a.md", "human@example.net")
+    old = time.time() - 90 * 86400
+    os.utime(path, (old, old))
+    stale = datetime.now(timezone.utc) - timedelta(days=80)
+    ledger = tmp_path / mod.DEFAULT_LEDGER
+    for kind in (None, mod.QUARANTINE_KIND):
+        entry = {
+            "message_id": "<a.md@example.com>",
+            "status": mod.FAILED_STATUS,
+            "failed_at": stale.isoformat(),
+        }
+        if kind:
+            entry["kind"] = kind
+        mod.record_forward(ledger, entry)
+    recorder = Recorder()
+    assert mod.forward_untrusted(tmp_path, send=recorder, echo=lambda _: None) == 0
+    assert recorder.sent == []
