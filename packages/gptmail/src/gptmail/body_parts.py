@@ -25,11 +25,21 @@ def body_parts(msg: Message) -> list[Message]:
         return []
     if msg.is_multipart():
         payload = msg.get_payload()
-        children = [
-            body_parts(child)
+        messages = [
+            child
             for child in (payload if isinstance(payload, list) else [])
             if isinstance(child, Message)
         ]
+        if ctype == "multipart/related":
+            # Related resources are not additive body parts. RFC 2387 defaults
+            # to the first child when no matching start Content-ID is supplied.
+            start = msg.get_param("start")
+            root = next(
+                (child for child in messages if start and child.get("Content-ID") == start),
+                messages[0] if messages else None,
+            )
+            return body_parts(root) if root is not None else []
+        children = [body_parts(child) for child in messages]
         if ctype == "multipart/alternative":
             for parts in children:
                 if any(part.get_content_type() == "text/plain" for part in parts):

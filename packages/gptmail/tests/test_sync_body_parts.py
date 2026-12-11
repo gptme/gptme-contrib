@@ -108,6 +108,26 @@ def test_sync_stores_the_messages_own_body(
         assert body.index("meeting moved") < body.index("list footer")
 
 
+@pytest.mark.parametrize("start", [None, "<body>"])
+def test_related_uses_only_the_root_body(tmp_path: Path, start: str | None) -> None:
+    root = (
+        "--r\nContent-Type: text/html; charset=utf-8\nContent-ID: <body>\n\n"
+        "<p>actual message</p>\n"
+    )
+    resource = (
+        "--r\nContent-Type: text/plain; charset=utf-8\nContent-ID: <resource>\n\n" "resource data\n"
+    )
+    params = f'; start="{start}"' if start else ""
+    raw = (
+        f'Content-Type: multipart/related; boundary="r"{params}\n\n'
+        + (resource + root if start else root + resource)
+        + "--r--\n"
+    )
+    body = _sync(tmp_path, "related", raw)
+    assert "actual message" in body
+    assert "resource data" not in body
+
+
 @pytest.mark.parametrize("raw", [LOG, FORWARD, MIXED], ids=["log", "forward", "mixed"])
 def test_sync_deduplicates_body_with_a_new_message_id(tmp_path: Path, raw: str) -> None:
     _sync(tmp_path, "original", raw)
