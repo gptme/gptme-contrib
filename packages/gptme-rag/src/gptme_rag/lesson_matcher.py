@@ -869,8 +869,9 @@ _CACHE_VERSION = 4
 #: A file whose mtime is this close to (or after) the moment we observed it is
 #: "racily clean", as git calls it: a later write inside the same filesystem
 #: timestamp tick could keep mtime_ns and size unchanged. Such entries are parsed
-#: but never cached. 2 s covers the coarsest common granularity (FAT); once a
-#: file is older than this when observed, any later write changes its mtime.
+#: but never cached. 2 s covers the coarsest common granularity (FAT). This
+#: assumes the filesystem and observer clocks agree: a filesystem clock behind
+#: the observer can make a fresh file look old enough to cache.
 _RACY_WINDOW_NS = 2_000_000_000
 
 # resolved path -> (mtime_ns, size, lesson_or_None). None means parsed-but-skipped.
@@ -1205,6 +1206,9 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
     next call because its mtime/size miss the cache. A file modified within
     ``_RACY_WINDOW_NS`` of being observed is parsed but not cached, so an
     equal-size edit landing in the same timestamp tick is not served stale.
+    This assumes filesystem mtimes and the local clock agree; it does not detect
+    same-tick edits on a filesystem whose clock lags by the window or more, or
+    edits that deliberately preserve an older mtime.
     """
     lessons: list[dict[str, Any]] = []
     seen_paths: set[str] = set()

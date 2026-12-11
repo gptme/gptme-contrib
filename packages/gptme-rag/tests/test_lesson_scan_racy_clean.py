@@ -8,7 +8,6 @@ it is parsed but not cached. Mtimes are pinned to model coarse timestamps.
 from __future__ import annotations
 
 import os
-import time
 from pathlib import Path
 
 import pytest
@@ -23,6 +22,14 @@ def _memory_only_cache(monkeypatch):
     clear_scan_cache()
     yield
     clear_scan_cache()
+
+
+@pytest.fixture
+def clock_ns(monkeypatch):
+    """Control observation time independently of filesystem writes and scheduling."""
+    clock = {"now": 1_700_000_000_000_000_000}
+    monkeypatch.setattr(lesson_matcher_mod.time, "time_ns", lambda: clock["now"])
+    return clock
 
 
 def _basic_lesson(keywords: list[str]) -> str:
@@ -52,9 +59,9 @@ def _write_fresh(path: Path, content: str, mtime_ns: int) -> None:
 class TestScanLessonsRacyClean:
     """Entries modified too close to observation are parsed but never cached."""
 
-    def test_same_tick_same_size_edit_is_seen(self, tmp_path):
+    def test_same_tick_same_size_edit_is_seen(self, tmp_path, clock_ns):
         path = tmp_path / "foo.md"
-        tick = time.time_ns()
+        tick = clock_ns["now"]
         _write_fresh(path, _basic_lesson(["old-keyword"]), tick)
         assert scan_lessons([tmp_path])[0]["keywords"] == ["old-keyword"]
         size = path.stat().st_size
@@ -63,24 +70,24 @@ class TestScanLessonsRacyClean:
         assert path.stat().st_size == size
         assert scan_lessons([tmp_path])[0]["keywords"] == ["new-keyword"]
 
-    def test_future_mtime_is_never_cached(self, tmp_path, monkeypatch):
+    def test_future_mtime_is_never_cached(self, tmp_path, monkeypatch, clock_ns):
         # Clock skew (e.g. a network filesystem ahead of us) must fail safe.
-        future = time.time_ns() + 3600 * 1_000_000_000
+        future = clock_ns["now"] + 3600 * 1_000_000_000
         _write_fresh(tmp_path / "foo.md", _basic_lesson(["skewed"]), future)
         scan_lessons([tmp_path])
         calls = _count_parses(monkeypatch)
         scan_lessons([tmp_path])
         assert calls["n"] == 1
 
-    def test_fresh_file_is_cached_once_it_ages(self, tmp_path, monkeypatch):
+    def test_fresh_file_is_cached_once_it_ages(self, tmp_path, monkeypatch, clock_ns):
         path = tmp_path / "foo.md"
-        _write_fresh(path, _basic_lesson(["kw"]), time.time_ns())
+        _write_fresh(path, _basic_lesson(["kw"]), clock_ns["now"])
         calls = _count_parses(monkeypatch)
         scan_lessons([tmp_path])
         scan_lessons([tmp_path])
         assert calls["n"] == 2  # racy: re-parsed, not served from cache
-        aged = time.time_ns() - 10 * lesson_matcher_mod._RACY_WINDOW_NS
-        os.utime(path, ns=(aged, aged))
+        # Age the unchanged file by advancing observation time, not its mtime.
+        clock_ns["now"] += lesson_matcher_mod._RACY_WINDOW_NS
         scan_lessons([tmp_path])
         scan_lessons([tmp_path])
         assert calls["n"] == 3  # parsed once more, then cached
