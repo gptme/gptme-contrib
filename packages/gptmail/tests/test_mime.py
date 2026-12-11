@@ -196,3 +196,53 @@ def test_composed_message_id_is_rfc5322_valid_with_sender_domain(email_agent):
 def test_message_id_domain_falls_back_without_leaking_hostname(email_agent, own_email):
     email_agent.own_email = own_email
     assert email_agent._generate_message_id().endswith("@localhost>")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html><body><p>Hallo</p></body></html>",  # HTML path (simple text/html)
+        "Hallo",  # markdown path (multipart/alternative)
+    ],
+    ids=["html", "markdown"],
+)
+@pytest.mark.parametrize(
+    "subject",
+    ["Grüße aus Köln", "Grüße aus Köln – " + "sehr langer Betreff " * 6],
+    ids=["short", "folded"],
+)
+def test_send_non_ascii_subject_is_rfc2047_encoded(
+    email_agent: AgentEmail, monkeypatch: pytest.MonkeyPatch, body: str, subject: str
+) -> None:
+    """Both send paths must emit a 7-bit Subject that decodes to the original (#3096)."""
+    from email import message_from_bytes
+    from email.policy import default
+
+    import gptmail.lib as lib
+
+    sent_payloads: list[bytes] = []
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def _fake_run(cmd, input=None, **kwargs):  # noqa: A002 - mirrors subprocess API
+        sent_payloads.append(input)
+        return _FakeCompleted()
+
+    monkeypatch.setattr(lib.subprocess, "run", _fake_run)
+    monkeypatch.setenv("EMAIL_SEND_ALLOWLIST", "*")
+    monkeypatch.setattr(email_agent, "_validate_msmtp_config", lambda: True)
+    monkeypatch.setattr(email_agent, "_get_msmtp_account_for_address", lambda addr: "default")
+    monkeypatch.setattr(email_agent.rate_limiter, "can_proceed", lambda: True)
+
+    message_id = email_agent.compose("recipient@example.com", subject, body)
+    email_agent.send(message_id)
+
+    assert sent_payloads, "msmtp was never invoked"
+    raw = sent_payloads[0]
+    header_block = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0]
+    assert header_block.isascii(), f"8-bit bytes in headers: {header_block!r}"
+    parsed = message_from_bytes(raw, policy=default)
+    assert parsed["Subject"] == subject
