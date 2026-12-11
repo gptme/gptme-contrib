@@ -9,9 +9,9 @@ number. Refs in user/system turns, tool output, or free-form body/heredoc text
 
 from __future__ import annotations
 
-import configparser
 import json
 import re
+import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
@@ -245,19 +245,29 @@ def resolve_repo_from_dir(
         if path.is_dir():
             cfg_path = _find_git_config(path)
             if cfg_path is not None:
-                # Git config allows repeated keys and valueless booleans.
-                parser = configparser.ConfigParser(
-                    interpolation=None, strict=False, allow_no_value=True
+                # Let Git parse its own multi-valued/valueless config. Keep the
+                # first URL, matching `git remote get-url`, not the last one.
+                config = subprocess.run(
+                    ["git", "config", "--file", str(cfg_path), "--null", "--list"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=5,
                 )
-                parser.read(cfg_path, encoding="utf-8")
-                remotes: dict[str, tuple[str | None, str | None]] = {}
-                for section in parser.sections():
-                    if section.startswith('remote "') and section.endswith('"'):
-                        rname = section[8:-1]
-                        url = parser.get(section, "url", fallback=None)
-                        gh_resolved = parser.get(section, "gh-resolved", fallback=None)
-                        slug = _remote_url_to_slug(url) if url else None
-                        remotes[rname] = (slug, gh_resolved)
+                remote_values: dict[str, dict[str, str]] = {}
+                for entry in config.stdout.split("\0"):
+                    key, _, value = entry.partition("\n")
+                    if key.startswith("remote.") and "." in key[7:]:
+                        rname, option = key[7:].rsplit(".", 1)
+                        values = remote_values.setdefault(rname, {})
+                        if option == "url":
+                            values.setdefault(option, value)
+                        else:
+                            values[option] = value
+                remotes: dict[str, tuple[str | None, str | None]] = {
+                    name: (_remote_url_to_slug(values.get("url", "")), values.get("gh-resolved"))
+                    for name, values in remote_values.items()
+                }
 
                 if preferred_remote:
                     result = (

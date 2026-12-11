@@ -1324,3 +1324,19 @@ def test_resolve_repo_tolerates_multi_valued_git_config(tmp_path: Path) -> None:
         f.write("[extra]\n\tflag\n")
     assert resolve_repo_from_dir(str(repo_dir)) == "o/r"
     assert resolve_repo_from_dir(str(repo_dir), preferred_remote="origin") == "o/r"
+
+
+@pytest.mark.parametrize("preferred_remote", [None, "origin"])
+def test_resolve_repo_uses_first_remote_url(tmp_path: Path, preferred_remote: str | None) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo, {"origin": ("git@github.com:o/r.git", None)})
+    subprocess.run(
+        ["git", "remote", "set-url", "--add", "origin", "git@github.com:o/mirror.git"],
+        cwd=repo,
+        check=True,
+    )
+    assert (
+        subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=repo, text=True).strip()
+        == "git@github.com:o/r.git"
+    )
+    assert resolve_repo_from_dir(str(repo), preferred_remote=preferred_remote) == "o/r"
