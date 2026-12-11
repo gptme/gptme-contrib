@@ -974,6 +974,36 @@ def test_subagent_status_lists_pending_dispatch() -> None:
     asyncio.run(_exercise())
 
 
+def test_subagent_status_completion_carries_answer_past_200_chars() -> None:
+    """A finished lookup read through subagent_status keeps its late facts.
+
+    On a live call the realtime model read a completed answer through
+    subagent_status, got a 200-char preview, and told the caller it could not
+    give the deadline that sat later in the same answer.
+    """
+    answer = "Background. " * 20 + "The delivery commitment is December 13."
+    assert len(answer) > 200
+
+    async def _exercise() -> None:
+        async def _fake_create_subprocess_exec(*_args, **_kwargs):
+            return _FakeProcess(returncode=0, stdout=answer + "\n")
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(tool_bridge, "_spawn_subagent", _fake_create_subprocess_exec)
+            bridge = GptmeToolBridge(workspace="/fake/workspace", timeout=10)
+            await bridge.handle_function_call(
+                "subagent", {"task": "release deadline", "mode": "fast"}
+            )
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+            status = await bridge.handle_function_call("subagent_status", {})
+            (entry,) = status["recent_completions"]
+            assert "December 13" in entry["output"]
+
+    asyncio.run(_exercise())
+
+
 def test_subagent_status_shows_recent_completion_on_success() -> None:
     """After a task completes, subagent_status should list it in recent_completions."""
 
@@ -1612,7 +1642,7 @@ def test_delivers_response_after_exit_without_waiting_for_descendant_pipes(
         completion = bridge._recent_completions[-1]
         assert completion["status"] == expected_status
         if exit_code == 0:
-            assert completion["output_preview"] == "The answer is ready."
+            assert completion["output"] == "The answer is ready."
             assert _pid_alive(
                 int(pid_file.read_text())
             ), "success killed background work"

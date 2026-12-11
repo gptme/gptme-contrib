@@ -633,7 +633,8 @@ class OpenAIRealtimeClient:
                     "a short progress transcript of retained child output (not "
                     "private reasoning), last_output, timings, and remaining budget. "
                     "First process output is not a successful answer. "
-                    "recent_completions includes this call's finished tasks and, "
+                    "recent_completions includes this call's finished tasks, each "
+                    "with its full answer in output, and, "
                     "after a reconnect, this caller's prior-leg tasks "
                     "(source=prior_leg)."
                 ),

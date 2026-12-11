@@ -740,7 +740,7 @@ class GptmeToolBridge:
                         "elapsed_seconds": round(
                             pending.completed_at - pending.started_at, 1
                         ),
-                        "output_preview": None,
+                        "output": None,
                     }
                 )
             if self.on_result:
@@ -799,9 +799,11 @@ class GptmeToolBridge:
                 )
                 if pending is not None
                 else None,
-                "output_preview": (result.output or "")[:200]
-                if result.success
-                else None,
+                # The full answer (already bounded by _MAX_OUTPUT_LEN), not a
+                # preview: the realtime model often reads a finished lookup
+                # through subagent_status, and a 200-char cut dropped the
+                # facts the caller asked for.
+                "output": result.output if result.success else None,
             }
         )
 
