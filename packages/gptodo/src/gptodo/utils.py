@@ -1663,14 +1663,14 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
             resolved = path.resolve()
             try:
                 info = resolved.stat()
-            except FileNotFoundError:
+            except OSError:
                 info = None
         except (OSError, RuntimeError) as e:
             raise ValueError(
                 f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} "
                 f"cannot be resolved: {e}"
             ) from e
-        # Missing directories (and filesystems without inode IDs) use realpaths.
+        # Unavailable stat identity (including missing directories) uses realpaths.
         key = (info.st_dev, info.st_ino) if info and info.st_ino else resolved
         if key in seen_dirs:
             raise ValueError(
