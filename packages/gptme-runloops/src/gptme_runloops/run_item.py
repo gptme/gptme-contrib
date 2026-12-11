@@ -90,6 +90,7 @@ from typing import Any
 
 from gptme_runloops.merge_lifecycle import (
     ConvergenceVerdict,
+    InstructionKind,
     LifecycleConfig,
     LifecycleResult,
     MergeLifecycleIO,
@@ -655,7 +656,7 @@ def timeout_tier(
     if (
         "contributor_unreviewed" in types
         or "greptile_convergence_adjudication" in types
-        or instruction_kind == "GREPTILE_CONVERGENCE"
+        or instruction_kind == InstructionKind.GREPTILE_CONVERGENCE.value
     ):
         return config.adjudication_timeout, config.adjudication_time_desc
     if "reviewer_needs_fix" in types or ("pr_update" in types and has_greptile_fix):
