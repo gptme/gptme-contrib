@@ -476,3 +476,26 @@ def test_draft_archived_during_delivery_still_completes_the_send(
 
     assert sent.read_text().startswith(snapshot)
     assert agent._is_completed("<orig@example.com>")
+
+
+def test_sent_copy_without_subject_matches_after_audit(agent: AgentEmail, deliveries: list) -> None:
+    """The actual send path must record the body after adding its local audit."""
+    from email.message import EmailMessage
+
+    body = "a" * 300
+    date = "Mon, 01 Jan 2024 10:00:00 +0000"
+    draft = agent.email_dir / "drafts" / "audit-copy.md"
+    draft.write_text(
+        f"To: erik@example.com\nSubject:\nDate: {date}\n"
+        f"In-Reply-To: <original@example.com>\n\n{body}\n"
+    )
+    agent.send("audit-copy")
+    assert len(deliveries) == 1
+    incoming = EmailMessage()
+    incoming["From"] = "bob@gptme.org"
+    incoming["To"] = "erik@example.com"
+    incoming["Date"] = date
+    incoming["In-Reply-To"] = "<original@example.com>"
+    incoming["Message-ID"] = "<reassigned@example.com>"
+    incoming.set_content(body)
+    assert agent._is_duplicate_message(incoming, "sent")

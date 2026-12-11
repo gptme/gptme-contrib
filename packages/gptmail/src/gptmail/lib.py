@@ -1691,8 +1691,6 @@ class AgentEmail:
                             pending_path,
                             e,
                         )
-        self._record_local_send(sent_path)
-
         # Append send audit metadata so allowlist bypasses leave a forensic trace.
         # Records the allowlist state at send time — "wildcard" if EMAIL_SEND_ALLOWLIST=*,
         # the entry count if explicit, or "default" if env var was unset.
@@ -1713,6 +1711,8 @@ class AgentEmail:
         except OSError as e:
             # Delivery already succeeded; preserve reply bookkeeping even if auditing fails.
             logger.warning("Failed to write send-audit for %s: %s", sent_path, e)
+        # Bind provenance to the final stored body, including the audit trailer.
+        self._record_local_send(sent_path)
 
         # If this is a reply, mark the original message as replied to
         headers, _ = self._markdown_to_email(content)
