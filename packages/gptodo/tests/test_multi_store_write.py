@@ -161,3 +161,21 @@ def test_all_digit_task_name_wins_over_row_number(stores):
         for store in (personal, team):
             if (store / f"{other}.md").exists():
                 assert "priority" not in frontmatter.load(store / f"{other}.md").metadata
+
+
+def test_path_in_nested_store_routes_to_the_innermost_store(tmp_path, monkeypatch):
+    """A path inside a store nested in another edits that file (#3069)."""
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.delenv("TASKS_REPO_ROOT", raising=False)
+    monkeypatch.setenv("GPTODO_AGENT_NAME", "tester")
+    monkeypatch.chdir(tmp_path)
+    outer = tmp_path / "ws" / "tasks"
+    inner = outer / "vendor" / "team" / "tasks"
+    outer_task, inner_task = _task(outer, "deploy"), _task(inner, "deploy")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={outer}{os.pathsep}team={inner}")
+
+    result = _run("edit", str(inner_task), "--set", "priority", "high")
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(inner_task).metadata["priority"] == "high"
+    assert "priority" not in frontmatter.load(outer_task).metadata

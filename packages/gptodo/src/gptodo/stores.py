@@ -107,7 +107,8 @@ def route_task_ids(
                 # act on, so a default-store fallback would edit a same-named
                 # task there instead of the file that was named.
                 raise ValueError(f"{task_id} is not inside any store in GPTODO_TASKS_PATH")
-            store = matches[0]
+            # Nested stores both contain the path; the innermost one owns it.
+            store = max(matches, key=lambda s: len(s[1].expanduser().resolve().parts))
             bare_ids.append(task_id)
         else:
             matches = [s for s in stores if (s[1] / f"{task_id}.md").exists()]
