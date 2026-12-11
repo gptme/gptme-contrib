@@ -872,6 +872,42 @@ def test_paths_resolving_to_the_repo_root_are_whole_tree(tmp_path):
     )
 
 
+def test_fallible_cd_and_unknown_work_tree_keep_whole_tree_denied(tmp_path):
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    (root / "src").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def check(command: str, cwd: Path):
+        return guard.detect(
+            command,
+            cwd,
+            shared_checkout=lambda p: True,
+            stash_stack_shared=lambda p: False,
+            autostash=lambda p, sub: False,
+        )
+
+    # Fallible `cd X;`: if X is missing, git runs in cwd. Check both prefixes.
+    assert check("cd lib; git add '../*'", root / "src") is not None
+    assert check("cd src; git add './*'", root) is not None
+    # `&&` only runs git if the cd succeeded, so `./*` from src stays scoped.
+    assert check("cd src && git add './*'", root) is None
+    # Unknown cd target plus `..` used to skip fail-closed (no rule).
+    assert check('cd "$X"; git add ..', root / "src") is not None
+    # Unknown --work-tree: `./*` is whole-tree if TREE is cwd.
+    assert check("git --work-tree=\"$TREE\" restore './*'", root / "src") is not None
+    assert check('git --work-tree="$TREE" add src/a.py', root / "src") is None
+    # cwd outside the repo: absolute root path still matches via git-dir marker.
+    assert (
+        check(
+            f"git --git-dir={root / '.git'} --work-tree={root} add {root}",
+            outside,
+        )
+        is not None
+    )
+
+
 def test_cd_with_semicolon_checks_both_directories():
     # `cd X; cmd` runs cmd in X, or in cwd if the cd fails: check both.
     assert detect(f"cd {SHARED}; git reset --hard", cwd=OTHER) is not None

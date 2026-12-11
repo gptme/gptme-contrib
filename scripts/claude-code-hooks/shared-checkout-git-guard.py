@@ -548,11 +548,14 @@ def _git_invocation(
     dirs: list[Path],
     env: Mapping[str, str] | None = None,
     seen: set[Path] | None = None,
-) -> tuple[list[Path], str | None, list[str], tuple[str, ...], Path | None, str | None]:
-    """Target directories, subcommand, args, ``-c`` settings, pathspec cwd, prefix.
+) -> tuple[list[Path], str | None, list[str], tuple[str, ...], tuple[str, ...]]:
+    """Target directories, subcommand, args, ``-c`` settings, pathspec prefixes.
 
     Each known directory a ``-C`` chain passes through is added to *seen*.
     Pathspecs are relative to cwd after ``-C``, not to ``--git-dir``.
+    One prefix per candidate cwd (a fallible ``cd`` keeps several). An
+    unknown cwd or work tree contributes the empty prefix (cwd may be the
+    work-tree root) and, when known, the repo-relative prefix.
     """
     c_paths: list[str] = []
     configs: list[str] = []
@@ -590,8 +593,7 @@ def _git_invocation(
     sub = argv[i] if i < len(argv) else None
     args = argv[i + 1 :]
     targets: list[Path] = []
-    pathspec_cwd: Path | None = None
-    cwd_prefix: str | None = None
+    prefixes: list[str] = []
     git_dir_set = git_dir is not None
     for base in dirs:
         repo = base
@@ -602,19 +604,24 @@ def _git_invocation(
         # --git-dir picks the repository (the predicates find a repo from
         # inside its .git too); --work-tree only adds the tree it touches.
         # Pathspecs stay relative to cwd after -C against the work tree.
-        if pathspec_cwd is None:
-            pathspec_cwd = repo
-            resolved_wt = _resolve(work_tree, repo) if work_tree is not None else None
-            cwd_prefix = _pathspec_prefix(
-                repo, work_tree=resolved_wt, git_dir_set=git_dir_set
-            )
+        resolved_wt = _resolve(work_tree, repo) if work_tree is not None else None
+        prefix = _pathspec_prefix(repo, work_tree=resolved_wt, git_dir_set=git_dir_set)
+        if prefix is None:
+            # Unknown cwd / work tree: the add may run at the work-tree
+            # root (empty prefix) or at the known repo-relative cwd.
+            prefixes.append("")
+            inferred = _repo_relposix(repo)
+            if inferred:
+                prefixes.append(inferred)
+        else:
+            prefixes.append(prefix)
         if git_dir is not None:
             targets.append(_resolve(git_dir, repo))
         else:
             targets.append(repo)
         if work_tree is not None:
             targets.append(_resolve(work_tree, repo))
-    return targets, sub, args, tuple(configs), pathspec_cwd, cwd_prefix
+    return targets, sub, args, tuple(configs), tuple(dict.fromkeys(prefixes))
 
 
 def _split_args(
@@ -1026,7 +1033,7 @@ def detect(
             elif word == "popd":
                 dirs = dir_stack.pop() if dir_stack else dirs + [UNKNOWN_DIR]
             elif os.path.basename(word) == "git":
-                targets, sub, args, configs, pathspec_cwd, cwd_prefix = _git_invocation(
+                targets, sub, args, configs, prefixes = _git_invocation(
                     argv, dirs, {**exported, **env}, seen
                 )
                 base = next((t for t in targets if t != UNKNOWN_DIR), None)
@@ -1059,10 +1066,18 @@ def detect(
                         )
                     ):
                         fresh.add(created)
-                classify_base = pathspec_cwd if pathspec_cwd is not None else base
-                rule, stack_write = _classify(
-                    sub, args, configs, classify_base, cwd_prefix
-                )
+                # `base` is the first known target (repo or work tree) so
+                # the git-dir-marker fallback still finds the root when cwd
+                # is outside the repository. Prefixes are per candidate cwd;
+                # --git-dir is never a prefix.
+                rule: str | None = None
+                stack_write = False
+                for prefix in prefixes or ("",):
+                    candidate, writes = _classify(sub, args, configs, base, prefix)
+                    stack_write = stack_write or writes
+                    if candidate:
+                        rule = candidate
+                        break
                 if rule in _BROAD_STAGING and targets and set(targets) <= fresh:
                     rule = None
                 if (
