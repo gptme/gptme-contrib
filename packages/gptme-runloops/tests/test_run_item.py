@@ -2410,6 +2410,36 @@ def test_post_session_unverified_delivery_honors_redelivery_cap(
     assert (config.state_dir / "notif-555.state").exists()
 
 
+def test_post_session_verified_no_action_needed_is_not_rolled_back(
+    tmp_path, cooldown_dir, monkeypatch
+) -> None:
+    """#3057: a verified no_action_needed must not roll back and re-dispatch."""
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    monkeypatch.delenv("PM_MAX_REDELIVERY_ATTEMPTS", raising=False)
+    config, item, plan, outcome, hooks, run_cmd, _ = _post_session_fixture(
+        tmp_path, exit_code=0, types=("notification",)
+    )
+    run_cmd.on(
+        "/fake/check-delivery.py",
+        stdout=(
+            '{"delivered": false, "outcome": "no_action_needed", '
+            '"needs_fallback_reply": false, "no_action": true}'
+        ),
+    )
+    config.pending_state_dir.mkdir(parents=True)
+    (config.pending_state_dir / "notif-555.map").write_text("gptme/gptme-contrib#1234")
+    (config.pending_state_dir / "notif-555.state").write_text("2026-12-11T09:00:00Z")
+    marker = cooldown_dir / "gptme-gptme-contrib-1234.event"
+    marker.write_text("fingerprint")
+
+    run_post_session(plan, item, outcome, config, hooks)
+    promote_notification_states(config)
+    attempts = redelivery_attempts_file(config, item.repo, item.number)
+    assert (config.state_dir / "notif-555.state").exists(), "notification purged"
+    assert marker.exists(), "launch fingerprint cleared"
+    assert attempts is None or not attempts.exists(), "redelivery budget charged"
+
+
 def test_post_session_failed_exit_with_verified_delivery_still_promotes(
     tmp_path, cooldown_dir
 ) -> None:
