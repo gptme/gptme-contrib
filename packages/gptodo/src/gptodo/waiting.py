@@ -163,7 +163,9 @@ def check_pr_ci(ref: str) -> tuple[bool, str | None]:
         pr_url = f"https://github.com/{owner}/{repo}/pull/{number}"
 
         result = subprocess.run(
-            ["gh", "pr", "checks", pr_url, "--json", "state,name"],
+            # `state` is SUCCESS/FAILURE/...; gh's pass/fail/pending/skipping
+            # category is the separate `bucket` field.
+            ["gh", "pr", "checks", pr_url, "--json", "bucket,state,name"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -176,13 +178,12 @@ def check_pr_ci(ref: str) -> tuple[bool, str | None]:
         if not checks:
             return False, "No CI checks found"
 
-        # All checks must pass
-        all_passed = all(c.get("state") == "pass" for c in checks)
-        if all_passed:
+        # All checks must pass (skipped checks don't block)
+        not_passed = [c["name"] for c in checks if c.get("bucket") not in ("pass", "skipping")]
+        if not not_passed:
             return True, None
 
         # Report failing/pending checks
-        not_passed = [c["name"] for c in checks if c.get("state") != "pass"]
         return False, f"Checks not passed: {', '.join(not_passed[:3])}"
 
     except subprocess.TimeoutExpired:
@@ -216,7 +217,7 @@ def check_pr_merged(ref: str) -> tuple[bool, str | None]:
                 "--repo",
                 f"{owner}/{repo}",
                 "--json",
-                "state,merged",
+                "state,mergedAt",
             ],
             capture_output=True,
             text=True,
@@ -227,7 +228,8 @@ def check_pr_merged(ref: str) -> tuple[bool, str | None]:
             return False, f"gh pr view failed: {result.stderr}"
 
         pr_data = json.loads(result.stdout)
-        if pr_data.get("merged"):
+        # gh has no `merged` JSON field; a merged PR has state MERGED.
+        if pr_data.get("state") == "MERGED":
             return True, None
         if pr_data.get("state") == "CLOSED":
             return False, "PR closed without merge"

@@ -110,30 +110,55 @@ class TestParseGitHubRef:
             parse_github_ref("just-a-task-name")
 
 
+# Shapes below are real gh 2.100 output: `gh pr checks --json` reports
+# `state` as SUCCESS/FAILURE/... and the pass/fail category in `bucket`;
+# `gh pr view --json` has no `merged` field (it is `state`/`mergedAt`).
+GH_CHECKS_GREEN = (
+    '[{"bucket": "pass", "name": "test", "state": "SUCCESS"},'
+    ' {"bucket": "skipping", "name": "deploy", "state": "SKIPPED"}]'
+)
+
+
+def _json_fields(mock_run) -> list[str]:
+    argv = mock_run.call_args.args[0]
+    return argv[argv.index("--json") + 1].split(",")
+
+
 class TestCheckPrCi:
     """Test PR CI checking."""
 
     @patch("subprocess.run")
     def test_all_checks_pass(self, mock_run):
-        """Test when all CI checks pass."""
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stdout='[{"state": "pass", "name": "test"}, {"state": "pass", "name": "lint"}]',
-        )
+        """A green PR (bucket pass/skipping) resolves."""
+        mock_run.return_value = MagicMock(returncode=0, stdout=GH_CHECKS_GREEN)
         resolved, error = check_pr_ci("gptme/gptme#1217")
         assert resolved is True
         assert error is None
+        assert "bucket" in _json_fields(mock_run)
 
     @patch("subprocess.run")
     def test_some_checks_fail(self, mock_run):
         """Test when some CI checks fail."""
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout='[{"state": "pass", "name": "test"}, {"state": "failure", "name": "lint"}]',
+            stdout='[{"bucket": "pass", "name": "test", "state": "SUCCESS"},'
+            ' {"bucket": "fail", "name": "lint", "state": "FAILURE"}]',
         )
         resolved, error = check_pr_ci("gptme/gptme#1217")
         assert resolved is False
         assert "lint" in error
+        assert "test" not in error
+
+    @patch("subprocess.run")
+    def test_pending_check_does_not_resolve(self, mock_run):
+        """A pending check keeps the wait open."""
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout='[{"bucket": "pending", "name": "test", "state": "IN_PROGRESS"}]',
+        )
+        resolved, error = check_pr_ci("gptme/gptme#1217")
+        assert resolved is False
+        assert "test" in error
 
     @patch("subprocess.run")
     def test_no_checks(self, mock_run):
@@ -148,11 +173,20 @@ class TestCheckPrMerged:
     """Test PR merged checking."""
 
     @patch("subprocess.run")
+    def test_requests_only_real_gh_fields(self, mock_run):
+        """gh rejects unknown --json fields, so `merged` must not be requested."""
+        mock_run.return_value = MagicMock(
+            returncode=0, stdout='{"state": "OPEN", "mergedAt": null}'
+        )
+        check_pr_merged("gptme/gptme#1217")
+        assert "merged" not in _json_fields(mock_run)
+
+    @patch("subprocess.run")
     def test_pr_merged(self, mock_run):
         """Test when PR is merged."""
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout='{"state": "MERGED", "merged": true}',
+            stdout='{"mergedAt": "2026-12-10T12:00:00Z", "state": "MERGED"}',
         )
         resolved, error = check_pr_merged("gptme/gptme#1217")
         assert resolved is True
@@ -163,11 +197,21 @@ class TestCheckPrMerged:
         """Test when PR is not merged."""
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout='{"state": "OPEN", "merged": false}',
+            stdout='{"mergedAt": null, "state": "OPEN"}',
         )
         resolved, error = check_pr_merged("gptme/gptme#1217")
         assert resolved is False
         assert "not yet merged" in error
+
+    @patch("subprocess.run")
+    def test_pr_closed(self, mock_run):
+        """A PR closed without merging does not resolve."""
+        mock_run.return_value = MagicMock(
+            returncode=0, stdout='{"mergedAt": null, "state": "CLOSED"}'
+        )
+        resolved, error = check_pr_merged("gptme/gptme#1217")
+        assert resolved is False
+        assert "closed without merge" in error
 
 
 class TestCheckCondition:
