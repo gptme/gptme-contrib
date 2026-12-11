@@ -14,6 +14,4 @@ def ensure_positive_interval(interval: int) -> None:
     the same value; this does it for the plain command too.
     """
     if interval < 1:
-        raise click.BadParameter(
-            f"interval must be a positive number of seconds, got {interval}"
-        )
+        raise click.BadParameter(f"interval must be a positive number of seconds, got {interval}")
