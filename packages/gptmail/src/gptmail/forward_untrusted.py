@@ -45,9 +45,15 @@ guards cover that:
   exits 2 unless a delivery fails or a quarantine notice is given up, which
   takes precedence and exits 1.
 
-A quarantine notice that fails is recorded too. After ``MAX_DELIVERY_ATTEMPTS``
-failures it is given up (``status=quarantine-notice-failed``), so a send that
-raises after delivering cannot resend every run.
+A quarantine notice or ``[FORWARD FAILED]`` notice that fails is recorded too.
+After ``MAX_DELIVERY_ATTEMPTS`` failures it is given up
+(``status=quarantine-notice-failed`` / ``status=failure-notice-failed``), so a
+send that raises after delivering cannot resend every run. Giving up fails the
+run (exit 1), once.
+
+A message with failed attempts in the ledger is exempt from the age cutoff
+until it reaches a terminal row: otherwise mail the operator never received
+would age out of the scan and be lost behind a clean exit.
 
 Configuration (environment, with ``.env`` loaded by the CLI as a fallback):
 
@@ -88,6 +94,9 @@ FAILED_STATUS = "delivery-failed"
 # Rows about quarantined mail carry this kind. They are recipient controls that
 # also run during a refused backlog, so they are not ordinary-forward history.
 QUARANTINE_KIND = "quarantine"
+# Rows about the header-only notice sent after an ordinary forward exhausted its
+# retries. Counted apart from forward attempts; still ordinary-forward history.
+FAILURE_NOTICE_KIND = "failure-notice"
 
 # Only complete header blocks are parsed; bodies are never inspected or printed.
 
@@ -531,6 +540,7 @@ def _forward_untrusted(
     already_forwarded = load_forwarded_ids(ledger)
     failure_counts = load_failure_counts(ledger)
     quarantine_failure_counts = load_failure_counts(ledger, QUARANTINE_KIND)
+    notice_failure_counts = load_failure_counts(ledger, FAILURE_NOTICE_KIND)
 
     candidates: list[Item] = []
     quarantined: list[Item] = []
@@ -575,7 +585,15 @@ def _forward_untrusted(
             date = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
         except OSError:
             date = datetime.now(timezone.utc)
-        if cutoff is not None and date < cutoff:
+        # Mail with failed attempts has not reached the operator yet: keep it
+        # until a terminal row, or it ages out silently (#3097). Retries are
+        # capped, so this cannot keep a message forever.
+        has_failed_attempts = bool(
+            failure_counts[message_id]
+            or quarantine_failure_counts[message_id]
+            or notice_failure_counts[message_id]
+        )
+        if cutoff is not None and date < cutoff and not has_failed_attempts:
             continue
         item = (date, path, headers, sender)
         (quarantined if is_quarantined else candidates).append(item)
@@ -738,10 +756,31 @@ def _forward_untrusted(
         echo(f"  {date.isoformat()}  ref={ref}{tag}")
         if dry_run:
             continue
+        attempts = failure_counts[message_id]
+        notice_attempts = notice_failure_counts[message_id]
+        if attempts >= MAX_DELIVERY_ATTEMPTS and notice_attempts >= MAX_DELIVERY_ATTEMPTS:
+            # The notice is header-only already; nothing safer remains. Give up
+            # once and fail the run, as for quarantine notices (#3097).
+            record_forward(
+                ledger,
+                {
+                    "message_id": message_id,
+                    "status": "failure-notice-failed",
+                    "kind": FAILURE_NOTICE_KIND,
+                    "sender": sender,
+                    "source_file": rel(path),
+                    "attempts": str(attempts),
+                    "notice_attempts": str(notice_attempts),
+                    "gave_up_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            already_forwarded.add(message_id)
+            failures += 1
+            echo(f"    failure notice failed {notice_attempts} times; retries stopped")
+            continue
         if sent >= limit:
             echo(f"  (limit {limit} reached; rerun to forward the rest)")
             break
-        attempts = failure_counts[message_id]
         if attempts >= MAX_DELIVERY_ATTEMPTS:
             body = DELIVERY_FAILED_NOTICE.format(
                 agent_name=agent_name,
@@ -753,6 +792,16 @@ def _forward_untrusted(
             )
             draft_id = deliver("[FORWARD FAILED] message held for manual inspection", body, ref)
             if draft_id is None:
+                record_forward(
+                    ledger,
+                    {
+                        "message_id": message_id,
+                        "status": FAILED_STATUS,
+                        "kind": FAILURE_NOTICE_KIND,
+                        "failed_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                notice_failure_counts[message_id] += 1
                 continue
             record_forward(
                 ledger,

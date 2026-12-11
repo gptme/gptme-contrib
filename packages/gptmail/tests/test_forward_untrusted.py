@@ -853,3 +853,115 @@ def test_quarantine_failures_do_not_exhaust_an_ordinary_forward(tmp_path, env):
     code, _, recorder = _run(tmp_path)
     assert code == 0
     assert [s for _, s, _ in recorder.sent] == ["[UNTRUSTED FWD] Subject of a.md"]
+
+
+def test_failed_failure_notice_is_recorded_and_capped(tmp_path, env):
+    """gptme/gptme-contrib#3097: a failing [FORWARD FAILED] notice must not resend forever."""
+    _write(tmp_path, "a.md", "human@example.net")
+    ledger = tmp_path / mod.DEFAULT_LEDGER
+    subjects: list[str] = []
+
+    def send(workspace, agent_email, to, subject, body):
+        # The notice raises after delivery: the case that would resend every run.
+        subjects.append(subject)
+        raise ValueError("timeout after delivery")
+
+    def run():
+        return mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda _: None)
+
+    for _ in range(2 * mod.MAX_DELIVERY_ATTEMPTS):
+        assert run() == 1
+    notice = "[FORWARD FAILED] message held for manual inspection"
+    assert subjects.count(notice) == mod.MAX_DELIVERY_ATTEMPTS
+    # Gives up once (a failed run) without another send, then stays quiet.
+    assert run() == 1
+    assert run() == 0
+    assert len(subjects) == 2 * mod.MAX_DELIVERY_ATTEMPTS
+    rows = mod._ledger_rows(ledger)
+    assert rows[-1]["status"] == "failure-notice-failed"
+    assert rows[-1]["kind"] == mod.FAILURE_NOTICE_KIND
+    # Notice failures are counted apart from forward attempts.
+    assert mod.load_failure_counts(ledger)["<a.md@example.com>"] == mod.MAX_DELIVERY_ATTEMPTS
+    assert (
+        mod.load_failure_counts(ledger, mod.FAILURE_NOTICE_KIND)["<a.md@example.com>"]
+        == mod.MAX_DELIVERY_ATTEMPTS
+    )
+
+
+def test_failure_notice_retry_succeeds_after_a_failed_notice(tmp_path, env):
+    _write(tmp_path, "a.md", "human@example.net")
+    notice_fails = [True]
+    subjects: list[str] = []
+
+    def send(workspace, agent_email, to, subject, body):
+        subjects.append(subject)
+        if subject.startswith("[UNTRUSTED FWD]") or notice_fails[0]:
+            raise ValueError("down")
+        return "draft-notice"
+
+    def run():
+        return mod.forward_untrusted(tmp_path, max_age_days=None, send=send, echo=lambda _: None)
+
+    for _ in range(mod.MAX_DELIVERY_ATTEMPTS + 1):
+        assert run() == 1
+    notice_fails[0] = False
+    assert run() == 0
+    assert run() == 0
+    rows = mod._ledger_rows(tmp_path / mod.DEFAULT_LEDGER)
+    assert rows[-1]["status"] == "failure-notice"
+    assert len(subjects) == mod.MAX_DELIVERY_ATTEMPTS + 2
+
+
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_failed_mail_does_not_age_out_silently(tmp_path, env, quarantined):
+    """gptme/gptme-contrib#3097: mail with failed attempts must reach a terminal row."""
+    import os
+    import time
+
+    if quarantined:
+        env.setenv("EMAIL_QUARANTINE_RECIPIENTS", "canary+x@example.com")
+        path = _write(tmp_path, "a.md", "svc@example.org", to="canary+x@example.com")
+    else:
+        path = _write(tmp_path, "a.md", "human@example.net")
+    subjects: list[str] = []
+
+    def failing(workspace, agent_email, to, subject, body):
+        subjects.append(subject)
+        raise ValueError("down")
+
+    def run():
+        lines: list[str] = []
+        code = mod.forward_untrusted(tmp_path, send=failing, echo=lines.append)
+        return code, lines
+
+    assert run()[0] == 1
+    old = time.time() - (mod.DEFAULT_MAX_AGE_DAYS + 1) * 86400
+    os.utime(path, (old, old))
+    # Past the cutoff the message is still retried, then given up: never a clean exit.
+    codes = []
+    for _ in range(2 * mod.MAX_DELIVERY_ATTEMPTS + 1):
+        code, lines = run()
+        codes.append(code)
+        if any("retries stopped" in line for line in lines):
+            break
+    assert set(codes) == {1}
+    rows = mod._ledger_rows(tmp_path / mod.DEFAULT_LEDGER)
+    assert rows[-1]["status"] == (
+        "quarantine-notice-failed" if quarantined else "failure-notice-failed"
+    )
+    # Terminal now: the aged message drops out of the scan quietly.
+    attempts = len(subjects)
+    assert run()[0] == 0
+    assert len(subjects) == attempts
+
+
+def test_unattempted_old_mail_still_ages_out(tmp_path, env):
+    import os
+    import time
+
+    path = _write(tmp_path, "a.md", "human@example.net")
+    old = time.time() - (mod.DEFAULT_MAX_AGE_DAYS + 1) * 86400
+    os.utime(path, (old, old))
+    recorder = Recorder()
+    assert mod.forward_untrusted(tmp_path, send=recorder, echo=lambda _: None) == 0
+    assert recorder.sent == []
