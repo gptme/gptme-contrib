@@ -90,9 +90,10 @@ named overlay; the dashboard then keeps its usual workspace-local single-store l
 The tasks index offers a store filter (`?store=work`), and detail pages use
 `tasks/<store>/<id>.html`. Store names must use ASCII letters, digits, `_`, `-` or
 `.` (not `.`, `..` or the reserved listing name `index.html`), so they are safe as
-both URL and filesystem components. All configured names are validated before
-scanning, even for empty or missing directories; invalid configuration produces a
-CLI usage error rather than a traceback.
+both URL and filesystem components. Names that differ only by case are also
+rejected: `tasks/<store>/` would collide on APFS and NTFS. All configured names
+are validated before scanning, even for empty or missing directories; invalid
+configuration produces a CLI usage error rather than a traceback.
 Plain dependencies resolve only in their owning store;
 use `store:id` for cross-store dependencies. Named-store dependencies link only to
 emitted task pages; archive source-link fallback remains single-store-only, including

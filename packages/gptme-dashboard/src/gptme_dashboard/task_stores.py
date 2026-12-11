@@ -17,12 +17,29 @@ def validate_store_name(name: str) -> None:
         raise TaskStoreConfigError(f"invalid task store name {name!r}")
 
 
+def _reject_casefolded_store_collisions(stores: list[tuple[str, Path]] | None) -> None:
+    """Reject names that would collide as ``tasks/<store>/`` on APFS/NTFS."""
+    if not stores:
+        return
+    seen: dict[str, str] = {}
+    for name, _ in stores:
+        key = name.casefold()
+        previous = seen.get(key)
+        if previous is not None:
+            raise TaskStoreConfigError(
+                f"task store name {name!r} collides with {previous!r} "
+                "on case-insensitive filesystems"
+            )
+        seen[key] = name
+
+
 def get_task_stores() -> list[tuple[str, Path]] | None:
     """Discover and validate all stores, including empty or missing directories."""
     try:
         stores = _discover_task_stores()
         for name, _ in stores or []:
             validate_store_name(name)
+        _reject_casefolded_store_collisions(stores)
         return stores
     except ValueError as exc:
         raise TaskStoreConfigError(str(exc)) from exc
