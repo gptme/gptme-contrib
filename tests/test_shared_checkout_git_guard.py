@@ -119,6 +119,9 @@ def detect(
         "git --no-pager reset --hard",
         "git -c color.ui=never add -A",
         "git --git-dir=.git --work-tree=. clean -fd",
+        "git --git-dir=.git --work-tree=. add './*'",
+        "git --git-dir=.git add 'src/../*'",
+        "git --git-dir=.git add '**'",
         "git --no-pager -c x=y -p restore .",
         "git restore -- .",
         "git restore --staged -- .",
@@ -850,6 +853,23 @@ def test_paths_resolving_to_the_repo_root_are_whole_tree(tmp_path):
     assert check("git add './src/*'", root) is None
     assert check("git add './*'", root / "src") is None
     assert check("git add 'nested/../*'", root / "src") is None
+    # --git-dir is not a pathspec prefix. Git uses cwd / --work-tree.
+    for command in (
+        "git --git-dir=.git --work-tree=. add './*'",
+        "git --git-dir=.git add './*'",
+        "git --git-dir=.git add 'src/../*'",
+        "git --git-dir=.git add '**'",
+        "GIT_DIR=.git git add './*'",
+    ):
+        assert check(command, root) is not None, command
+    # GIT_DIR without GIT_WORK_TREE defaults the work tree to cwd, so
+    # prefix is empty and './*' from src sweeps the index.
+    assert check("git --git-dir=../.git add './*'", root / "src") is not None
+    assert check("git --git-dir=../.git --work-tree=.. add './*'", root / "src") is None
+    assert (
+        check("git --git-dir=../.git --work-tree=.. add '../*'", root / "src")
+        is not None
+    )
 
 
 def test_cd_with_semicolon_checks_both_directories():
