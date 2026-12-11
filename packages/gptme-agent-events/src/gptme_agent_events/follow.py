@@ -314,10 +314,14 @@ class Follower:
         # (session, cwd) of idle files: a fresh extractor would fall back to the
         # filename stem and lose the cwd until the session re-states them.
         self._cold_identity: dict[Path, tuple[str, str | None]] = {}
-        # matching subdirectory names at the last listing, for non-leaf directories
-        # (only non-empty sets are stored so tens of thousands of leaf/project dirs
-        # don't hold empty sets in memory)
-        self._children: dict[Path, set[str]] = {}
+        # matching subdirectory names at the last listing, per (directory, remaining
+        # pattern) for non-leaf directories. Two trie nodes can reach one directory
+        # (a literal and a wildcard both matching it) and each filters the listing
+        # differently, so keying by directory alone let the last node's names
+        # overwrite the other's and re-warm unchanged subdirectories. Only non-empty
+        # sets are stored so tens of thousands of leaf/project dirs don't hold empty
+        # sets in memory.
+        self._children: dict[tuple[Path, tuple[str, ...]], set[str]] = {}
         self._warm: set[Path] = set()  # directories quick scans descend into
         self._warm_str: set[str] = set()  # str mirror of _warm for zero-Path hot walk
         self._warm_by_parent: dict[str, set[str]] = {}  # parent str -> warm child strs
@@ -416,8 +420,10 @@ class Follower:
                     yield fpath, st, None
             if node.dir_literals:
                 found_sub_names: set[str] = set()
-                dir_path = Path(dir_str) if (is_root or dir_str in self._warm_str) else None
-                known = self._children.get(dir_path) if dir_path is not None else None
+                children_key = (
+                    (Path(dir_str), node.key) if (is_root or dir_str in self._warm_str) else None
+                )
+                known = self._children.get(children_key) if children_key is not None else None
                 warm_cutoff = now - self.warm_horizon
                 for dname, child_node in node.dir_literals.items():
                     sub_str = _join_norm(dir_str, dname)
@@ -439,11 +445,11 @@ class Follower:
                         yield from self._walk(
                             sub_str, child_node, full, now, known_mtime=st.st_mtime
                         )
-                if dir_path is not None:
+                if children_key is not None:
                     if found_sub_names:
-                        self._children[dir_path] = found_sub_names
-                    elif dir_path in self._children:
-                        del self._children[dir_path]
+                        self._children[children_key] = found_sub_names
+                    else:
+                        self._children.pop(children_key, None)
             return
 
         try:
@@ -481,13 +487,13 @@ class Follower:
         if not node.has_subdirs:
             return
 
-        dir_path = Path(dir_str) if (is_root or dir_str in self._warm_str) else None
-        known = self._children.get(dir_path) if dir_path is not None else None
-        if dir_path is not None:
+        children_key = (Path(dir_str), node.key) if (is_root or dir_str in self._warm_str) else None
+        known = self._children.get(children_key) if children_key is not None else None
+        if children_key is not None:
             if matched_subdirs:
-                self._children[dir_path] = {e.name for e, _ in matched_subdirs}
-            elif dir_path in self._children:
-                del self._children[dir_path]
+                self._children[children_key] = {e.name for e, _ in matched_subdirs}
+            else:
+                self._children.pop(children_key, None)
 
         # Drop entries list before recursing so memory stays O(depth), not O(tree).
         del entries
@@ -542,7 +548,9 @@ class Follower:
             self._listed_mtime = {
                 (Path(d), parts): m for (d, parts), m in self._listed_mtime_str.items()
             }
-            self._children = {d: c for d, c in self._children.items() if os.fspath(d) in keep_dirs}
+            self._children = {
+                k: c for k, c in self._children.items() if os.fspath(k[0]) in keep_dirs
+            }
             gone_warm = self._warm_str - listed
             if gone_warm:
                 for sub_str in gone_warm:

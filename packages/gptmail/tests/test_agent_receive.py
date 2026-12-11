@@ -296,6 +296,57 @@ def test_receive_redelivery_sender_case_preserves_acknowledgment(tmp_path: Path)
     assert different != original
 
 
+def test_concurrent_redelivery_of_one_message_id_publishes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two retries of one push racing each other must not both publish.
+
+    The message-id dedupe scan and the link are one step: if retry 2 could
+    scan while retry 1 sits between its scan and its link, both would miss each
+    other and the inbox would hold the message twice (gptme/gptme-contrib#2972).
+    """
+    import threading
+
+    from gptmail.transport import receive
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    raw = _message().replace("from: alice", "message_id: original.md\nfrom: alice")
+    real_link = receive._link_no_clobber
+    in_link = threading.Event()
+    release = threading.Event()
+    links: list[str] = []
+
+    def gated_link(staged: Path, dest: Path, filename: str) -> Path:
+        links.append(filename)
+        if len(links) == 1:  # retry 1 passed its dedupe scan, paused before linking
+            in_link.set()
+            assert release.wait(10)
+        return real_link(staged, dest, filename)
+
+    monkeypatch.setattr(receive, "_link_no_clobber", gated_link)
+    results: list[Path] = []
+    first = threading.Thread(target=lambda: results.append(publish_message(raw, inbox)))
+    second_done = threading.Event()
+
+    def publish_second() -> None:
+        results.append(publish_message(raw, inbox))
+        second_done.set()
+
+    second = threading.Thread(target=publish_second)
+    first.start()
+    assert in_link.wait(10)
+    second.start()
+    assert not second_done.wait(0.5), "retry 2 scanned for duplicates mid-publication"
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert second_done.is_set()
+    assert len(links) == 1
+    assert len(set(results)) == 1
+    assert list(inbox.glob("*.md")) == results[:1]
+
+
 # -- CLI surface -------------------------------------------------------------
 
 
