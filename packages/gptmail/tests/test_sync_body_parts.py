@@ -152,3 +152,43 @@ def test_sync_keeps_distinct_attachments_with_identical_cover_text(tmp_path: Pat
     agent.external_maildir_folders["inbox"] = maildir
     agent.sync_from_maildir("inbox")
     assert len(list((agent.email_dir / "inbox").glob("*.md"))) == 2
+
+
+def test_sent_multipart_echo_matches_existing_local_markdown(tmp_path: Path) -> None:
+    from email import policy
+    from email.parser import Parser
+
+    _sync(tmp_path, "original", ALTERNATIVE)
+    agent = AgentEmail(str(tmp_path), "test@example.com")
+    stored = agent.email_dir / "inbox" / agent._format_filename("<original@example.com>")
+    local = "\n".join(
+        line
+        for line in stored.read_text().splitlines()
+        if not line.startswith("X-Gptmail-Mime-Digest:")
+    )
+    (agent.email_dir / "sent" / stored.name).write_text(local)
+    incoming = Parser(policy=policy.default).parsestr(HEADERS.format(mid="echo") + ALTERNATIVE)
+    assert agent._is_duplicate_message(incoming, "sent")
+
+
+def test_forwarded_headers_are_part_of_the_digest() -> None:
+    from email import policy
+    from email.parser import Parser
+
+    from gptmail.body_parts import mime_digest
+
+    parser = Parser(policy=policy.default)
+    original = parser.parsestr(HEADERS.format(mid="original") + FORWARD)
+    changed = parser.parsestr(
+        HEADERS.format(mid="changed") + FORWARD.replace("Subject: urgent", "Subject: cancelled")
+    )
+    assert mime_digest(original) != mime_digest(changed)
+
+
+def test_digest_is_a_late_sync_header() -> None:
+    from gptmail.lib import _same_stored_message
+
+    old = "Subject: body\n\nplain rendering"
+    new = "Subject: body\nX-Gptmail-Mime-Digest: abc\n\nplain rendering"
+    assert _same_stored_message(old, new)
+    assert not _same_stored_message(new, new.replace("abc", "def"))

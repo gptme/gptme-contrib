@@ -72,6 +72,10 @@ def mime_digest(msg: Message) -> str:
         )
         payload = part.get_payload()
         if isinstance(payload, list):
+            if part.get_content_type() == "message/rfc822":
+                return metadata, [
+                    child.as_string() for child in payload if isinstance(child, Message)
+                ]
             return metadata, [content(child) for child in payload if isinstance(child, Message)]
         decoded = part.get_payload(decode=True)
         return metadata, decoded.hex() if isinstance(decoded, bytes) else str(payload or "")

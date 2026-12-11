@@ -173,6 +173,7 @@ _SYNC_HEADERS = (
 # Headers added to _SYNC_HEADERS after mail had already been stored. A copy
 # written by an older version lacks them, so their absence there is no conflict.
 _LATE_SYNC_HEADERS = (
+    "X-Gptmail-Mime-Digest",
     "Reply-To",
     "Cc",
     "Bcc",
@@ -2358,8 +2359,11 @@ class AgentEmail:
         # Check each candidate for actual duplicate
         for existing in candidates:
             # Body-only comparison cannot distinguish different attachments.
-            if (digest or existing.get("mime_digest")) and digest != existing.get("mime_digest"):
-                continue
+            if folder != "sent" or existing.get("mime_digest"):
+                if (digest or existing.get("mime_digest")) and digest != existing.get(
+                    "mime_digest"
+                ):
+                    continue
             # Compare key fields
             matches = []
 
