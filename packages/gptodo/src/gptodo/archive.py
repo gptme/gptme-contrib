@@ -644,7 +644,9 @@ def _relink_archived(
 
     An archived task can link to a task that was still live when it moved (its
     link was rebased to ``../target.md``). When the target moves later, that
-    link would break; this rewrites it to the target's new place.
+    link would break; this rewrites it to the target's new place. A file that
+    cannot be read (including one that is not UTF-8) is reported in
+    ``plan.errors`` and left as it is.
     """
     if not move_map:
         return
@@ -664,7 +666,7 @@ def _relink_archived(
             if new_text == text:
                 continue
             _replace_text(path, new_text)
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             plan.errors.append(
                 {"id": path.stem, "error": f"links to moved tasks not updated in {rel}: {exc}"}
             )
