@@ -100,3 +100,15 @@ def test_date_round_trip_stays_iso() -> None:
     post = Post(content="body", waiting_since=date(2026, 5, 2))
     rendered = dumps(post)
     assert "waiting_since: 2026-05-02" in rendered
+
+
+def test_bom_file_metadata_is_read(tmp_path: Path) -> None:
+    """A leading UTF-8 BOM does not hide the frontmatter (#3073)."""
+    text = "﻿---\nstate: active\n---\nBody\n"
+    path = tmp_path / "bom.md"
+    path.write_text(text, encoding="utf-8")
+
+    assert frontmatter.loads(text).metadata == {"state": "active"}
+    assert frontmatter.load(path).metadata == {"state": "active"}
+    with path.open(encoding="utf-8") as fd:
+        assert frontmatter.load(fd).content == "Body"

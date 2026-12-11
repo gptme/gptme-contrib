@@ -49,6 +49,7 @@ class Post(dict[str, Any]):
 
 
 _DELIM = "---"
+_BOM = "\ufeff"
 _DELIM_RE = re.compile(r"^---\s*$", re.MULTILINE)
 
 
@@ -164,6 +165,7 @@ def render_update(raw_text: str, old: Any, new: Any) -> str:
     fresh. If the result does not load back to exactly ``new``'s metadata,
     fall back to a plain dump that still keeps key order.
     """
+    raw_text = raw_text.removeprefix(_BOM)
     old_meta, new_meta = dict(old.metadata), dict(new.metadata)
     matches = list(_DELIM_RE.finditer(raw_text)) if raw_text.startswith(f"{_DELIM}\n") else []
     # Slice by delimiter start: _DELIM_RE's trailing \s* can swallow newlines.
@@ -226,3 +228,32 @@ if frontmatter is None:
         dumps = staticmethod(dumps)
 
     frontmatter = _CompatModule()
+
+
+class _BomTolerant:
+    """Strip a leading UTF-8 BOM before parsing.
+
+    Neither parser recognises ``---`` behind a BOM, so a BOM file read as
+    body only: its metadata looked empty and the next edit wrote a second
+    frontmatter block above the original one (#3073).
+    """
+
+    def __init__(self, module: Any) -> None:
+        self._module = module
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+    def loads(self, text: Any, **kwargs: Any) -> Any:
+        if isinstance(text, str):
+            text = text.removeprefix(_BOM)
+        return self._module.loads(text, **kwargs)
+
+    def load(self, fd: Any, encoding: str = "utf-8", **kwargs: Any) -> Any:
+        text = fd.read() if hasattr(fd, "read") else Path(fd).read_text(encoding=encoding)
+        if isinstance(text, bytes):
+            text = text.decode(encoding)
+        return self.loads(text, **kwargs)
+
+
+frontmatter = _BomTolerant(frontmatter)
