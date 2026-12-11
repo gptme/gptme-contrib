@@ -70,6 +70,12 @@ from gptmail.communication_utils.private_io import open_private, write_private_t
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
 from gptmail.communication_utils.state.locks import FileLock, LockError
 from gptmail.communication_utils.state.tracking import ConversationTracker, MessageState
+from gptmail.dedup import (
+    _SAME_THREAD_DUP_WINDOW_S,
+    _body_dedup_snippet,
+    _dedup_date,
+    _strip_send_audit,
+)
 from gptmail.maildir_headers import imported_from_headers
 
 logger = logging.getLogger(__name__)
@@ -84,18 +90,6 @@ _utf8_qp.body_encoding = email.charset.QP
 
 # Sidecar record of filenames sent by this instance (see _record_local_send).
 _LOCAL_SENT_RECORD = ".local-sent"
-
-
-def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
-    """Ignore local send-audit metadata, never arbitrary incoming content."""
-    if local_sent:
-        body = re.sub(
-            r"\n<!-- send-audit: allowlist=(?:default|wildcard|\d+) "
-            r"sent_at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z -->\s*\Z",
-            "",
-            body,
-        )
-    return "".join(body[:200].split())
 
 
 class _HTMLTextCollector(HTMLParser):
@@ -1680,8 +1674,6 @@ class AgentEmail:
                             pending_path,
                             e,
                         )
-        self._record_local_send(sent_path)
-
         # Append send audit metadata so allowlist bypasses leave a forensic trace.
         # Records the allowlist state at send time — "wildcard" if EMAIL_SEND_ALLOWLIST=*,
         # the entry count if explicit, or "default" if env var was unset.
@@ -1702,6 +1694,8 @@ class AgentEmail:
         except OSError as e:
             # Delivery already succeeded; preserve reply bookkeeping even if auditing fails.
             logger.warning("Failed to write send-audit for %s: %s", sent_path, e)
+        # Bind provenance to the final stored body, including the audit trailer.
+        self._record_local_send(sent_path)
 
         # If this is a reply, mark the original message as replied to
         headers, _ = self._markdown_to_email(content)
@@ -2235,20 +2229,18 @@ class AgentEmail:
                 from_addr = headers.get("From", "").strip()
                 date_str = headers.get("Date", "").strip()
 
-                # Parse date
-                try:
-                    msg_date = self._parse_email_date(date_str)
-                except Exception:
-                    msg_date = None
+                # Missing/invalid dates cannot establish a dedup time window.
+                msg_date = _dedup_date(date_str)
 
                 # Only bodies recorded as locally sent can carry our send-audit
                 # trailer; folder and From headers do not establish provenance.
-                # The record binds the filename to the recorded body digest, so a
-                # different message reusing the filename is never granted stripping.
-                is_recorded_local_send = (
-                    existing_file.name in locally_sent
-                    and locally_sent[existing_file.name]
-                    == hashlib.sha256(existing_body.encode("utf-8")).hexdigest()
+                # Old senders recorded before appending the trailer. Accept that
+                # exact pre-audit digest too, never a normalized body or prefix.
+                # Both formats still bind the filename to the complete message body.
+                recorded_digest = locally_sent.get(existing_file.name)
+                is_recorded_local_send = recorded_digest is not None and recorded_digest in (
+                    hashlib.sha256(existing_body.encode("utf-8")).hexdigest(),
+                    hashlib.sha256(_strip_send_audit(existing_body).encode("utf-8")).hexdigest(),
                 )
                 body_snippet = (
                     _body_dedup_snippet(existing_body, local_sent=is_recorded_local_send)
@@ -2342,11 +2334,8 @@ class AgentEmail:
         from_addr = email_msg.get("From", "").strip()
         date_str = email_msg.get("Date", "").strip()
 
-        # Parse date for comparison (allow 2 minute window for clock differences)
-        try:
-            msg_date = self._parse_email_date(date_str)
-        except Exception:
-            msg_date = None
+        # Parse date for comparison (allow 2 minute window for clock differences).
+        msg_date = _dedup_date(date_str)
 
         # Get message body for content comparison
         if email_msg.is_multipart():
@@ -2361,7 +2350,7 @@ class AgentEmail:
             if isinstance(body, bytes):
                 body = body.decode("utf-8", errors="replace")
 
-        # Get first 200 chars of body for comparison (ignore whitespace differences)
+        # Fingerprint the whole body for comparison (ignore whitespace differences)
         body_snippet = _body_dedup_snippet(body) if body else ""
 
         # Check index for potential duplicates using keys
@@ -2417,12 +2406,13 @@ class AgentEmail:
                 matches.append("from")
 
             # Date match (within 2 minutes)
+            time_diff = None
             if msg_date and existing["date"]:
                 time_diff = abs((msg_date - existing["date"]).total_seconds())
                 if time_diff < 120:  # 2 minutes
                     matches.append("date")
 
-            # Body content match (first 200 chars, normalized)
+            # Body content match (whole body, whitespace-normalized)
             if (
                 body_snippet
                 and existing["body_snippet"]
@@ -2447,8 +2437,15 @@ class AgentEmail:
                     return True
             else:  # inbox
                 # Same thread and text from a *different* sender is a separate
-                # reply ("Sounds good!" from two people), not a copy.
-                if "in_reply_to" in matches and "body" in matches and "from" in matches:
+                # reply ("Sounds good!" from two people), not a copy. The same
+                # text from the same sender long after the stored copy is a
+                # new message too, so bound the window when both dates parse.
+                if (
+                    "in_reply_to" in matches
+                    and "body" in matches
+                    and "from" in matches
+                    and (time_diff is None or time_diff <= _SAME_THREAD_DUP_WINDOW_S)
+                ):
                     return True
                 if (
                     "subject" in matches
