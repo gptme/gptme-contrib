@@ -38,6 +38,9 @@ with tempfile.TemporaryDirectory() as directory:
     root = Path(__file__).resolve().parents[3]
     hook = workspace / "match-lessons.py"
     hook.write_bytes((root / "scripts/claude-code-hooks/match-lessons.py").read_bytes())
+    (workspace / "shell_match_text.py").write_bytes(
+        (root / "scripts/claude-code-hooks/shell_match_text.py").read_bytes()
+    )
     env = os.environ.copy()
     for name in ("PYTHONPATH", "VIRTUAL_ENV", "HOLDOUT_LESSONS", "GPTME_CURRENT_REPO"):
         env.pop(name, None)

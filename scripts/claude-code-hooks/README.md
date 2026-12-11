@@ -41,7 +41,7 @@ injects relevant lessons as `additionalContext` based on:
 
     ```sh
     # Option A: copy
-    cp scripts/claude-code-hooks/match-lessons.py /path/to/workspace/.claude/hooks/
+    cp scripts/claude-code-hooks/{match-lessons.py,shell_match_text.py} /path/to/workspace/.claude/hooks/
 
     # Option B: symlink (picks up updates automatically)
     mkdir -p /path/to/workspace/.claude/hooks

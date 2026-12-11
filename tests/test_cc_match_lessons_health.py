@@ -12,6 +12,13 @@ import pytest
 HOOK = Path(__file__).parents[1] / "scripts/claude-code-hooks/match-lessons.py"
 
 
+@pytest.fixture(autouse=True)
+def copy_hook_helper(tmp_path):
+    shutil.copyfile(
+        HOOK.with_name("shell_match_text.py"), tmp_path / "shell_match_text.py"
+    )
+
+
 @pytest.fixture
 def cli(tmp_path):
     # Copy outside any real workspace so discovery cannot use the developer's brain.
@@ -83,6 +90,23 @@ def test_missing_dependency_is_not_no_match(cli, tmp_path, event, prompt):
     assert receipts[0]["bytes"] == 0
     assert result.stderr.count("Warning:") == 1
     assert "gptme_rag.lesson_matcher" in result.stderr
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
+def test_missing_shell_helper_fails_open_with_receipt(cli, tmp_path, event):
+    (tmp_path / "shell_match_text.py").unlink()
+    result = cli(event=event)
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    receipt = json.loads(
+        (tmp_path / "cc-session-health-lessons-receipts.jsonl").read_text()
+    )
+    assert receipt["reason"] == "dependency_missing"
+    assert receipt["bytes"] == 0
+    assert "shell_match_text" in result.stderr
+    check = cli("--self-check")
+    assert check.returncode == 1
+    assert "shell_match_text" in check.stderr
 
 
 def test_self_check_missing_dependency(cli):
