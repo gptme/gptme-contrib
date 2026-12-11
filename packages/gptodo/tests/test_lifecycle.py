@@ -824,3 +824,35 @@ def test_library_bool_failure_contract(tmp_path):
     assert not update_task_state(path, None)
     assert not update_task_state(path, "invalid")
     assert path.read_bytes() == before
+
+
+def test_edit_archived_path_never_writes_the_live_namesake(tmp_path, monkeypatch):
+    """An archive path is not resolved to the live task of the same name (#3071)."""
+    live = write_task(tmp_path, "deploy", priority="low")
+    archive = tmp_path / "tasks" / "archive"
+    archive.mkdir()
+    archived = archive / "deploy.md"
+    archived.write_text(live.read_text())
+    live_before, archived_before = live.read_text(), archived.read_text()
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(
+        cli, ["edit", "tasks/archive/deploy.md", "--set", "priority", "high"]
+    )
+
+    assert result.exit_code != 0
+    assert "Task not found" in result.output
+    assert live.read_text() == live_before
+    assert archived.read_text() == archived_before
+
+
+@pytest.mark.parametrize("ref", ["deploy.md", "tasks/deploy.md"])
+def test_edit_live_task_by_filename_or_path(tmp_path, monkeypatch, ref):
+    """A bare filename and a path to the live file both still resolve."""
+    live = write_task(tmp_path, "deploy", priority="low")
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(cli, ["edit", ref, "--set", "priority", "high"])
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(live).metadata["priority"] == "high"
