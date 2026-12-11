@@ -3195,7 +3195,11 @@ def _run_post_session(
         and item.number_str != "0"
         and THREAD_DELIVERABLE_TYPES & set(item.types)
         and set(item.types) != {"merge_ready"}
-        and not (delivery_verified and delivery_outcome == "handled")
+        # A verified no_action_needed is the checker's deliberate "nothing to
+        # reply" verdict; rolling it back re-dispatches a settled thread.
+        and not (
+            delivery_verified and delivery_outcome in {"handled", "no_action_needed"}
+        )
     ):
         # The delivery check did not verify a reply. Count this through the
         # same bounded rollback as orphan_no_delivery so a permanently broken
