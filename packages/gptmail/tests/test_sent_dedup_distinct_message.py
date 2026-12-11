@@ -1,12 +1,15 @@
 """Sent dedup must keep a *different* sent message (gptme/gptme-contrib#3092).
 
-The sent rules (Subject + To + Date, or In-Reply-To + Date + Subject) ignore the
-body so Gmail's Sent copy of a locally-sent message still matches when Gmail
-re-renders it. Applied to two copies that both came from the maildir, they
-dropped a different message sent within two minutes, such as a correction.
+The sent rules (Subject + To + Date, or In-Reply-To + Date + Subject) ignored the
+body, so a different message sent within two minutes, such as a correction, was
+dropped as a copy. Gmail's Sent copy of a message sent with send() must still
+match the stored local copy.
 """
 
+import re
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from gptmail.lib import AgentEmail
@@ -82,22 +85,76 @@ def test_maildir_copy_with_same_body_is_still_dropped(
     assert not _stored(ws, "w1b")
 
 
+def _send_and_capture(ws: Path, body: str, in_reply_to: str) -> bytes:
+    """Send a draft through the real send() path and return the delivered MIME."""
+    delivered: list[bytes] = []
+
+    def fake_run(cmd: Any, input: bytes = b"", **kwargs: Any) -> Any:
+        delivered.append(input)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    headers = (
+        "To: alice@example.com\nSubject: Weekly report\n" "Date: Mon, 01 Jan 2024 10:00:00 +0000\n"
+    )
+    if in_reply_to:
+        headers += f"In-Reply-To: {in_reply_to}\n"
+    (ws / "email" / "drafts" / "d1.md").write_text(headers + "\n" + body + "\n")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("EMAIL_SEND_ALLOWLIST", "alice@example.com")
+        mp.setattr(subprocess, "run", fake_run)
+        agent = AgentEmail(str(ws), "bob@example.com")
+        mp.setattr(agent, "_validate_msmtp_config", lambda: True)
+        agent.send("d1")
+    assert len(delivered) == 1
+    return delivered[0]
+
+
+def _as_gmail_copy(mime: bytes, mid: str, date: str) -> bytes:
+    """Gmail's Sent copy: same content, reassigned Message-ID, its own Date."""
+    mime = re.sub(rb"(?mi)^Message-ID:.*$", f"Message-ID: <{mid}@example.com>".encode(), mime)
+    return re.sub(rb"(?mi)^Date:.*$", f"Date: {date}".encode(), mime)
+
+
+BODIES = [
+    "**Report**: all green.\n\n- one\n- two",
+    "<html><body><p>Report: <b>all green</b>.</p></body></html>",
+    "Rapport: allt grönt. Ünïcödé ✓ " + "long line " * 40,
+]
+
+
 @pytest.mark.parametrize("in_reply_to", ["", "<orig@example.com>"])
-def test_gmail_copy_of_local_send_with_rerendered_body_is_dropped(
+@pytest.mark.parametrize("body", BODIES)
+def test_gmail_copy_of_local_send_is_dropped(
+    env: tuple[Path, Path], capsys: pytest.CaptureFixture[str], body: str, in_reply_to: str
+) -> None:
+    """The case the old body-blind rule existed for still deduplicates."""
+    ws, maildir = env
+    mime = _send_and_capture(ws, body, in_reply_to)
+    (maildir / "new" / "1").write_bytes(
+        _as_gmail_copy(mime, "gmail", "Mon, 01 Jan 2024 10:00:20 +0000")
+    )
+    capsys.readouterr()
+    AgentEmail(str(ws), "bob@example.com").sync_from_maildir("sent")
+    assert "Skipping duplicate message" in capsys.readouterr().out
+    assert not _stored(ws, "gmail")
+
+
+@pytest.mark.parametrize("in_reply_to", ["", "<orig@example.com>"])
+def test_different_message_after_local_send_is_kept(
     env: tuple[Path, Path], in_reply_to: str
 ) -> None:
-    """The case the body-blind rule exists for still deduplicates."""
+    """A correction sent from another client a minute after a local send is new."""
     ws, maildir = env
-    agent = AgentEmail(str(ws), "bob@example.com")
-    local = ws / "email" / "sent" / "local_at_example.com.md"
-    local.write_text(_sent("local", "Mon, 01 Jan 2024 10:00:00 +0000", "**Report**", in_reply_to))
-    agent._record_local_send(local)
-
-    gmail_copy = _sent(
-        "gmail",
-        "Mon, 01 Jan 2024 10:00:20 +0000",
-        "<p><strong>Report</strong></p>",
-        in_reply_to,
+    _send_and_capture(ws, "Report: all green.", in_reply_to)
+    _sync(
+        ws,
+        maildir,
+        "1",
+        _sent(
+            "web",
+            "Mon, 01 Jan 2024 10:01:00 +0000",
+            "CORRECTION: ignore the previous mail, production is DOWN.",
+            in_reply_to,
+        ),
     )
-    _sync(ws, maildir, "1", gmail_copy)
-    assert not _stored(ws, "gmail")
+    assert _stored(ws, "web")

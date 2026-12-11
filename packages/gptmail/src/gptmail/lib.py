@@ -2281,7 +2281,6 @@ class AgentEmail:
                     "body_snippet": body_snippet,
                     "body_snippet_raw": body_snippet_raw,
                     "mime_digest": headers.get("X-Gptmail-Mime-Digest", ""),
-                    "local_sent": is_recorded_local_send,
                     "file": existing_file,
                 }
                 index.setdefault(key, []).append(entry)
@@ -2434,21 +2433,14 @@ class AgentEmail:
                 matches.append("body")
 
             # Consider it a duplicate if we have strong matches
-            # For sent emails: In-Reply-To + Subject + To + Date is very strong indicator
-            #                  (body may differ due to Gmail processing)
+            # For sent emails: In-Reply-To + Subject + To + Date, with the same body
             # For inbox emails: need stricter matching including body
             if folder == "sent":
-                # The metadata-only rules exist for Gmail's Sent copy of a
-                # message we sent locally, whose body may be re-rendered. A
-                # stored copy that is not a recorded local send came from the
-                # maildir itself, so a different body there is a different
-                # message ("CORRECTION: ..." a minute later), not a copy
-                # (gptme/gptme-contrib#3092).
-                same_body = body_snippet in (
-                    existing["body_snippet"],
-                    existing["body_snippet_raw"],
-                )
-                if not same_body and not existing.get("local_sent"):
+                # A different body is a different message ("CORRECTION: ..."
+                # a minute later), not a copy (gptme/gptme-contrib#3092). The
+                # Sent copy of a local send still matches: its body is the
+                # stored one, minus the recorded send-audit trailer.
+                if body_snippet not in (existing["body_snippet"], existing["body_snippet_raw"]):
                     continue
                 # Strong match: In-Reply-To + Date + (Subject or Body)
                 if (
