@@ -61,7 +61,7 @@ def test_flow_list_still_merges_without_duplicates(tmp_path, monkeypatch):
     assert meta(parent)["coordination_mode"] == "parallel"
 
 
-@pytest.mark.parametrize("failure", ["invalid-yaml", "missing-parent", "refused"])
+@pytest.mark.parametrize("failure", ["invalid-yaml", "missing-parent", "invalid-shape", "refused"])
 def test_parent_update_failure_reports_retained_children(tmp_path, monkeypatch, failure):
     from gptodo import lifecycle
 
@@ -74,6 +74,8 @@ def test_parent_update_failure_reports_retained_children(tmp_path, monkeypatch, 
             parent.write_text("---\nspawned_tasks: [\n---\n# Parent\n")
         elif failure == "missing-parent":
             parent.unlink()
+        elif failure == "invalid-shape":
+            parent.write_text(HEAD + "spawned_tasks: 42\n" + TAIL)
         else:
             raise lifecycle.TransitionError("parent update refused")
         return mutate_task(path, **kwargs)

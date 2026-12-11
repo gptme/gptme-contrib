@@ -7312,12 +7312,14 @@ def _update_parent_task(parent_path: Path, new_subtasks: list[str], coordination
     block-style ``spawned_tasks`` list (what yaml.dump writes) and names with
     commas round-trip, and no other key changes (gptme-contrib#3067).
     """
-    from gptodo.lifecycle import mutate_task
+    from gptodo.lifecycle import TransitionError, mutate_task
 
     def prepare(post):
         existing = post.metadata.get("spawned_tasks") or []
         if isinstance(existing, str):
             existing = [existing]
+        elif not isinstance(existing, list):
+            raise TransitionError("spawned_tasks must be a list or a task ID string")
         merged = list(dict.fromkeys([*(str(t) for t in existing), *new_subtasks]))
         return [
             ("set", "spawned_tasks", merged),
