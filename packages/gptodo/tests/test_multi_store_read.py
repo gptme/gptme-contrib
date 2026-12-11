@@ -42,6 +42,25 @@ def test_parse_tasks_path_rejects_malformed_and_duplicates():
             parse_tasks_path(bad)
 
 
+def test_parse_tasks_path_rejects_same_directory_twice(tmp_path: Path):
+    """gptme-contrib#3076: a directory named twice would double-count every task."""
+    (tmp_path / "ws" / "tasks").mkdir(parents=True)
+    (tmp_path / "ws-link").symlink_to(tmp_path / "ws")
+    tasks = tmp_path / "ws" / "tasks"
+    for alias in (tasks, tmp_path / "ws-link" / "tasks", tasks / ".." / "tasks"):
+        with pytest.raises(ValueError, match="same directory"):
+            parse_tasks_path(f"me={tasks}:alias={alias}")
+
+
+def test_same_directory_twice_is_refused_by_cli(stores, monkeypatch, tmp_path):
+    personal, _ = stores
+    (tmp_path / "link").symlink_to(personal)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={personal}:alias={tmp_path / 'link'}")
+    result = CliRunner().invoke(cli, ["ready", "--json"])
+    assert result.exit_code != 0
+    assert "same directory" in result.output + str(result.exception)
+
+
 def test_tasks_dir_keeps_meaning_one_store(stores, monkeypatch):
     personal, _ = stores
     assert [n for n, _ in get_task_stores() or []] == ["me", "team"]
