@@ -12,6 +12,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAFE_PUSH = REPO_ROOT / "scripts" / "git" / "git-safe-push-master"
 FILE_OK = ("-c", "protocol.file.allow=always")
@@ -220,21 +222,22 @@ def test_merge_tree_overrides_git_config_parameters(tmp_path: Path) -> None:
         assert params.endswith("'core.commitGraph=false'"), block
 
 
-def test_merge_tree_accepts_plus_prefixed_count(tmp_path: Path) -> None:
-    """Git accepts GIT_CONFIG_COUNT=+0; bash 10#+0 does not (P2 on #3177)."""
+@pytest.mark.parametrize("count", ["+0", "-0", " 0"])
+def test_merge_tree_accepts_git_zero_counts(tmp_path: Path, count: str) -> None:
+    """Git accepts COUNT=+0, -0, and a leading-space 0; bash 10# does not."""
     clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
     bin_dir, log = _merge_tree_spy(tmp_path)
     res = _run(
         clone,
         {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "GIT_CONFIG_COUNT": "+0",
+            "GIT_CONFIG_COUNT": count,
         },
     )
-    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.returncode == 0, (count, res.stdout + res.stderr)
     assert _gitlink(bare) == local_pin
     blocks = _spy_blocks(log)
-    assert blocks, "merge-tree was never invoked"
+    assert blocks, count
     for block in blocks:
-        assert block[0] == "COUNT=1", block
-        assert "core.commitGraph=false" in block, block
+        assert block[0] == "COUNT=1", (count, block)
+        assert "core.commitGraph=false" in block, (count, block)
