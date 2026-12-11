@@ -177,11 +177,16 @@ def test_import_github_skips_issues_tracked_in_any_store(
 
 
 @pytest.mark.parametrize(
-    "invalid_stores",
-    ["foo", f"me=/a/tasks{os.pathsep}me=/b/tasks"],
+    ("invalid_stores", "expected"),
+    [
+        ("foo", "entry 'foo' must be NAME=DIR"),
+        (f"me=/a/tasks{os.pathsep}me=/b/tasks", "store name 'me' is listed twice"),
+    ],
     ids=["no-name", "duplicate-name"],
 )
-def test_import_reports_malformed_stores_as_usage_error(tmp_path, monkeypatch, invalid_stores):
+def test_import_reports_malformed_stores_as_usage_error(
+    tmp_path, monkeypatch, invalid_stores, expected
+):
     """Invalid store configuration must not escape as a ValueError traceback."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GPTODO_TASKS_PATH", invalid_stores)
@@ -190,4 +195,5 @@ def test_import_reports_malformed_stores_as_usage_error(tmp_path, monkeypatch, i
     )
     assert result.exit_code == 2, result.output
     assert "Error:" in result.output
+    assert expected in result.output
     assert not (tmp_path / "tasks").exists()
