@@ -3593,7 +3593,7 @@ def _log_shadow_bandit_choice(
 ) -> None:
     """Log what the bandit would pick. Does not override the dispatched model."""
     try:
-        work_type = classify_item_work_type(list(item_types), repo=repo)
+        work_type = classify_item_work_type(list(item_types))
         available = [
             m for m in (model, os.environ.get("BOB_PM_FAST_LANE_MODEL", "")) if m
         ]
@@ -3622,7 +3622,7 @@ def _record_shadow_bandit_outcome(
     types (e.g. master_ci_failure) where observability is structurally absent.
     """
     try:
-        work_type = classify_item_work_type(list(item_types), repo=repo)
+        work_type = classify_item_work_type(list(item_types))
         if item_effect == EFFECT_UNKNOWN:
             _log(
                 "AGENT_PM_BANDIT_SHADOW: outcome skipped (unknown effect): "
