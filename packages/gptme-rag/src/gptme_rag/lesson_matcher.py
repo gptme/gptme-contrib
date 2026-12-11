@@ -1104,7 +1104,32 @@ def _parse_lesson_file(path: Path) -> dict[str, Any] | None:
     }
 
 
-def _cached_parse_lesson_file(path: Path) -> tuple[bool, dict[str, Any] | None]:
+class _DirRealpath:
+    """Path.resolve() for many files: a non-symlink resolves to realpath(parent)/name.
+
+    Per scan_lessons dir, so a re-pointed directory symlink is never stale.
+    """
+
+    def __init__(self) -> None:
+        self._dirs: dict[str, str] = {}
+
+    def __call__(self, path: Path) -> str:
+        p = os.fspath(path)
+        try:
+            if os.path.islink(p):
+                return str(path.resolve())
+            head, tail = os.path.split(p)
+            resolved = self._dirs.get(head)
+            if resolved is None:
+                resolved = self._dirs[head] = os.path.realpath(head)
+            return os.path.join(resolved, tail)
+        except OSError:
+            return p
+
+
+def _cached_parse_lesson_file(
+    path: Path, resolved: str | None = None
+) -> tuple[bool, dict[str, Any] | None]:
     """Return ``(readable, lesson_or_none)`` using the mtime+size cache.
 
     ``readable=False`` means the file could not be stat'd or read — the caller
@@ -1113,10 +1138,11 @@ def _cached_parse_lesson_file(path: Path) -> tuple[bool, dict[str, Any] | None]:
     """
     global _disk_dirty
     _load_disk_cache()
-    try:
-        resolved = str(path.resolve())
-    except OSError:
-        return False, None
+    if resolved is None:
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            return False, None
     observed_ns = time.time_ns()
     key = _stat_key(path)
     if key is None:
@@ -1218,24 +1244,28 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
         if not lesson_dir.exists():
             continue
         files = sorted(lesson_dir.rglob("*.md"))
+        # Path parts below lesson_dir, computed once per file: relative_to()
+        # three times per file was ~55% of a warm scan over ~1,200 lessons.
+        base = len(lesson_dir.parts)
+        rel_parts = [f.parts[base:] for f in files]
         # Names with a non-archived copy anywhere in this dir. Built once per
         # dir from the same walk: re-walking the tree per archived file was
         # O(archived x tree) and dominated the scan on large corpora.
-        active_names = {p.name for p in files if "archive" not in p.relative_to(lesson_dir).parts}
-        for f in files:
+        active_names = {f.name for f, parts in zip(files, rel_parts) if "archive" not in parts}
+        realpath = _DirRealpath()
+        for f, parts in zip(files, rel_parts):
             if f.name == "README.md":
                 continue
             # Skip tool/cache directories
-            if _SKIP_DIR_PARTS & set(f.relative_to(lesson_dir).parts):
+            if _SKIP_DIR_PARTS.intersection(parts):
                 continue
 
-            resolved = str(f.resolve())
+            resolved = realpath(f)
             if resolved in seen_paths:
                 continue
 
-            relative_path = f.relative_to(lesson_dir)
             is_skill_file = f.name == "SKILL.md"
-            if "archive" in relative_path.parts:
+            if "archive" in parts:
                 # Keep the archived target in path dedup so a differently named
                 # symlink from a later root cannot resurrect it.
                 seen_paths.add(resolved)
@@ -1251,7 +1281,7 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
                 continue
 
             seen_paths.add(resolved)
-            readable, lesson = _cached_parse_lesson_file(f)
+            readable, lesson = _cached_parse_lesson_file(f, resolved)
             if not readable:
                 continue
 
