@@ -122,11 +122,15 @@ def find_email_file(message_id: str) -> Path | None:
 
     Replies cite the ID in ``In-Reply-To``/``References`` and bodies can quote
     it, so searching the whole file would pick whichever came first.
+
+    A file can carry several ``Message-ID`` headers (e.g. an imported message
+    that had a duplicate). ``AgentEmail`` lets the last one win while
+    ``HeaderParser.get`` returns the first, so accept any of them.
     """
     for f in INBOX_DIR.glob("*.md"):
         # Parses the header block only, up to the first blank line.
-        own_id = HeaderParser().parsestr(f.read_text()).get("Message-ID", "")
-        if own_id.strip() == message_id:
+        own_ids = HeaderParser().parsestr(f.read_text()).get_all("Message-ID", [])
+        if any(str(own_id).strip() == message_id for own_id in own_ids):
             return f
     return None
 
