@@ -31,6 +31,8 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 from gptme_runloops.merge_lifecycle import (
+    ConvergenceVerdict,
+    InstructionKind,
     LifecycleResult,
     SelfMergeCheckResult,
     run_merge_lifecycle,
@@ -3181,7 +3183,7 @@ def test_timeout_tier_instruction_kind_routes_to_adjudication(tmp_path) -> None:
         ["reviewer_needs_improvement"],
         False,
         config,
-        instruction_kind="GREPTILE_CONVERGENCE",
+        instruction_kind=InstructionKind.GREPTILE_CONVERGENCE.value,
     )
     assert timeout == config.adjudication_timeout == 1500
     assert desc == config.adjudication_time_desc == "~20 minutes"
@@ -3191,6 +3193,29 @@ def test_timeout_tier_instruction_kind_routes_to_adjudication(tmp_path) -> None:
         ["reviewer_needs_improvement"], False, config, instruction_kind="OTHER"
     )
     assert timeout == config.default_timeout == 900
+
+
+@dataclass
+class _BackoffLifecycleIO(FakeLifecycleIO):
+    status: str = "backoff"
+
+    def convergence_verdict(self, repo, number):
+        return ConvergenceVerdict(verdict="stable", should_request_review=False)
+
+
+def test_plan_backoff_adjudication_gets_adjudication_timeout(tmp_path) -> None:
+    """gptme/gptme-contrib#3058: plan_item passes the enum *value* as
+    ``instruction_kind``; the backoff-spawned adjudication session must land
+    on the 1500s tier, not the 900s default."""
+    item = make_item(types=["reviewer_needs_improvement"])
+    plan, lifecycle, _ = _plan_for(tmp_path, item, _BackoffLifecycleIO())
+    assert lifecycle.instructions is InstructionKind.GREPTILE_CONVERGENCE
+    assert plan.instruction_kind == InstructionKind.GREPTILE_CONVERGENCE.value
+    config = make_config(tmp_path)
+    assert (plan.timeout, plan.time_desc) == (
+        config.adjudication_timeout,
+        config.adjudication_time_desc,
+    )
 
 
 def test_timeout_tier_direct_mention_gets_assigned_issue_budget(tmp_path) -> None:
