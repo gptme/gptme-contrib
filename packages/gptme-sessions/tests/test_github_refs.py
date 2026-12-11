@@ -366,7 +366,7 @@ def test_session_index_refs_v6_rebuild_incremental_and_cli(
     from gptme_sessions import session_index
     from gptme_sessions.cli import cli
 
-    assert session_index.INDEX_VERSION == 6
+    assert session_index.INDEX_VERSION == 7
     assert "session_refs" in session_index.PUBLIC_TABLES
 
     repo_dir = tmp_path / "repo"

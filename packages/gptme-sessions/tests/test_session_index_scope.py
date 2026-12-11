@@ -10,6 +10,7 @@ from gptme_sessions.session_index import (
     build_index,
     read_turns,
     search_index,
+    source_fingerprint,
 )
 
 
@@ -21,8 +22,7 @@ def transcript(root: Path, name: str, turns: list[tuple[str, str]]) -> Path:
 
 
 def fingerprint(source: Path) -> tuple[int, int]:
-    stat = source.stat()
-    return stat.st_size, stat.st_mtime_ns
+    return source_fingerprint(source)
 
 
 def test_scope_and_roles_filter_before_ranked_limit(tmp_path: Path) -> None:
@@ -265,7 +265,7 @@ def test_public_fingerprint_includes_native_companion(tmp_path: Path) -> None:
     index = tmp_path / "index.db"
     build_index(paths=[source], path=index)
     expected = session_index.source_fingerprint(source)
-    assert expected != fingerprint(source)
+    assert expected[0] == source.stat().st_size * 2
     result = search_index("remainder", path=index, sources={source: expected})
     assert result.source_fingerprints == {str(source): expected}
     citation = result.results[0].snippets[0].citation

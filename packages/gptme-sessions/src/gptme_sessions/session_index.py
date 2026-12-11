@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 6  # Resolve pushed repos from paired `git push` output.
+INDEX_VERSION = 7  # Identity-bound fingerprints and files.file_id detect atomic rewrites.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -86,7 +86,8 @@ CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
-    error TEXT
+    error TEXT,
+    file_id TEXT
 );
 CREATE TABLE turn_rows (
     id INTEGER PRIMARY KEY,
@@ -287,17 +288,26 @@ def open_reader(path: Path | None = None) -> sqlite3.Connection:
 
 
 def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]:
-    """``{source path: (size, mtime_ns)}`` of every source indexed without error.
+    """``{source path: (size, metadata_token)}`` for successfully indexed sources.
 
     Compare with :func:`source_fingerprint` to tell which sources the index
     snapshot covers, which changed since the last build, and which are missing.
+    Sources whose file identity changed (including atomic rewrites with the
+    same size and timestamp) are omitted so callers schedule a rebuild without
+    changing the public fingerprint tuple. Missing sources are omitted too.
     Raises :class:`IndexMissing` if the index is unusable.
     """
     with closing(open_reader(path)) as conn:
-        return {
-            row[0]: (row[1], row[2])
-            for row in conn.execute("SELECT path, size, mtime_ns FROM files WHERE error IS NULL")
-        }
+        fingerprints = {}
+        for source, size, mtime_ns, file_id in conn.execute(
+            "SELECT path, size, mtime_ns, file_id FROM files WHERE error IS NULL"
+        ):
+            try:
+                if _source_identity(Path(source)) == file_id:
+                    fingerprints[source] = (size, mtime_ns)
+            except OSError:
+                continue
+        return fingerprints
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +353,10 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
 
 
 def source_fingerprint(source: Path) -> tuple[int, int]:
-    """Return the live indexed fingerprint, including native log companions.
+    """Return ``(size, metadata_token)``, including native log companions.
+
+    The token includes timestamps and file identities; it is not an mtime.
+    Compare for equality only and retain the whole tuple as a read receipt.
 
     Call only after authorizing the source path; companion detection may inspect
     the source. Filesystem errors propagate to the caller.
@@ -352,25 +365,51 @@ def source_fingerprint(source: Path) -> tuple[int, int]:
 
 
 def _source_fingerprint(source: Path) -> tuple[int, int]:
-    """Size and mtime that change whenever the indexed content can change.
+    """Size and opaque metadata token, including atomic-replacement identity.
 
     A native agy log is read together with its full companion, so a rewrite of
     the companion alone must invalidate the indexed transcript.
     """
     st = source.stat()
-    size, mtime_ns = st.st_size, st.st_mtime_ns
+    size = st.st_size
+    stamp = f"{st.st_mtime_ns}:{_stat_id(st)}"
     companion = native_full_companion(source)
     if companion is not None:
         try:
             cst = companion.stat()
         except OSError:
-            return size, mtime_ns
-        size += cst.st_size
-        # Preserve both timestamps independently in the existing INTEGER slot.
-        # max() hides same-size changes to an older companion.
-        stamp = f"{mtime_ns}:{cst.st_mtime_ns}".encode()
-        mtime_ns = int.from_bytes(hashlib.blake2b(stamp, digest_size=8).digest(), "big") >> 1
-    return size, mtime_ns
+            pass
+        else:
+            size += cst.st_size
+            stamp += f":{cst.st_mtime_ns}:{_stat_id(cst)}"
+    # Keep the two-integer receipt shape, but bind it to file identity too.
+    # Otherwise an old receipt becomes valid again after an atomic rewrite and
+    # rebuild with the same size/mtime, silently changing citation coordinates.
+    token = int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
+    return size, token
+
+
+def _stat_id(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def _source_identity(source: Path) -> str:
+    """Device and inode of the source (and its agy companion), as ``dev:ino[|dev:ino]``.
+
+    Trajectories are appended in place, which keeps the inode, but gptme
+    rewrites conversation.jsonl on undo, edit and fork through a temp file and
+    ``os.replace``, which installs a new inode. A same-size rewrite in the same
+    timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
+    Fingerprint receipts also include this identity in their metadata token.
+    """
+    ident = _stat_id(source.stat())
+    companion = native_full_companion(source)
+    if companion is not None:
+        try:
+            ident += "|" + _stat_id(companion.stat())
+        except OSError:
+            pass
+    return ident
 
 
 def discover_paths(days: int | None = None) -> list[Path]:
@@ -410,8 +449,14 @@ def _index_file(
     size: int,
     mtime_ns: int,
     repo_cache: dict[str, str | None] | None = None,
+    file_id: str | None = None,
 ) -> bool:
-    """(Re)index one trajectory. Returns False when it could not be parsed."""
+    """(Re)index one trajectory. Returns False when it could not be parsed.
+
+    ``file_id`` comes from :func:`_source_identity`, taken by the caller before
+    the read along with (size, mtime_ns), so a rewrite during the read shows up
+    as a change on the next build.
+    """
     error = None
     transcript = None
     refs = []
@@ -471,8 +516,8 @@ def _index_file(
             )
     # Failures are remembered too, so a broken file is retried only when it changes.
     conn.execute(
-        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error) VALUES (?,?,?,?)",
-        (str(path), size, mtime_ns, error),
+        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id) VALUES (?,?,?,?,?)",
+        (str(path), size, mtime_ns, error, file_id),
     )
     return error is None
 
@@ -552,8 +597,8 @@ def build_index(
         found = discover_paths(days) if paths is None else sorted({p.resolve() for p in paths})
         stats.discovered = len(found)
         known = {
-            row[0]: (row[1], row[2])
-            for row in conn.execute("SELECT path, size, mtime_ns FROM files")
+            row[0]: (row[1], row[2], row[3])
+            for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         for known_path in known:
             if not os.path.lexists(known_path):
@@ -569,10 +614,14 @@ def build_index(
             except OSError:
                 stats.failed += 1
                 continue
-            if known.get(str(source)) == (size, mtime_ns):
+            try:
+                file_id: str | None = _source_identity(source)
+            except OSError:
+                file_id = None
+            if known.get(str(source)) == (size, mtime_ns, file_id):
                 stats.unchanged += 1
             else:
-                if _index_file(conn, source, size, mtime_ns):
+                if _index_file(conn, source, size, mtime_ns, file_id=file_id):
                     stats.indexed += 1
                 else:
                     stats.failed += 1
@@ -654,7 +703,8 @@ SourceScope = Mapping[Path, tuple[int, int]]
 def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
     """Use a temp relation, not one SQL parameter per allowed transcript."""
     conn.execute(
-        "CREATE TEMP TABLE allowed_sources (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER)"
+        "CREATE TEMP TABLE allowed_sources"
+        " (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, file_id TEXT)"
     )
     rows = []
     for source, expected in sources.items():
@@ -665,18 +715,20 @@ def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
         if len(expected) != 2 or any(type(value) is not int or value < 0 for value in expected):
             raise SessionIndexError("invalid source fingerprint")
         try:
+            file_id = _source_identity(source)
             if _source_fingerprint(source) != expected:
                 continue
         except OSError:
             continue
-        rows.append((str(source), *expected))
-    conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?)", rows)
+        rows.append((str(source), *expected, file_id))
+    conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?, ?)", rows)
 
 
 def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]:
     row = conn.execute(
-        "SELECT f.size, f.mtime_ns FROM files f JOIN allowed_sources a"
+        "SELECT f.size, f.mtime_ns, f.file_id FROM files f JOIN allowed_sources a"
         " ON a.path = f.path AND a.size = f.size AND a.mtime_ns = f.mtime_ns"
+        " AND a.file_id = f.file_id"
         " WHERE f.path = ? AND f.error IS NULL",
         (source,),
     ).fetchone()
@@ -686,10 +738,11 @@ def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]
     try:
         if Path(source).resolve() != Path(source):
             raise SessionIndexError("stale source path changed; search again")
+        file_id = _source_identity(Path(source))
         current = _source_fingerprint(Path(source))
     except OSError as exc:
         raise SessionIndexError("stale indexed source; search again") from exc
-    if current != expected:
+    if current != expected or file_id != row[2]:
         raise SessionIndexError("stale indexed source; search again")
     return expected
 
@@ -715,7 +768,7 @@ def _ranked_turns(
     if scoped:
         where.append(
             "EXISTS (SELECT 1 FROM allowed_sources a JOIN files f ON f.path = a.path"
-            " AND f.size = a.size AND f.mtime_ns = a.mtime_ns"
+            " AND f.size = a.size AND f.mtime_ns = a.mtime_ns AND f.file_id = a.file_id"
             " WHERE a.path = s.path AND f.error IS NULL)"
         )
     if exclude_roles:
@@ -800,7 +853,7 @@ def search_index(
 
     Every term must occur in the same turn; when nothing does, falls back to
     any-term matching and says so through ``partial``. ``sources`` is an optional
-    canonical-path allowlist with expected (size, mtime_ns) fingerprints; only
+    canonical-path allowlist with expected (size, metadata_token) receipts; only
     unchanged indexed sources participate, before ranking/LIMIT. Scoped results
     always cite exact source paths and include their snapshot fingerprints.
     The caller owns root/harness authorization; metadata checks are best-effort

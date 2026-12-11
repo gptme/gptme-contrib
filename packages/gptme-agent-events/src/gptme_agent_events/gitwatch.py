@@ -77,8 +77,10 @@ class GitWatcher:
         self._logs: dict[Path, tuple[int, int]] = {}  # reflog -> (offset, inode)
         self._reported: dict[Path, tuple[int, set[str]]] = {}  # epoch + lines at that second
         self._log_lists: dict[Path, list[Path]] = {}  # common -> HEAD/worktree reflogs
-        self._worktrees_sig: dict[Path, tuple[int, int] | None] = {}  # (mtime_ns, nlink)
-        self._ref_dirs: dict[Path, dict[Path, float]] = {}  # common -> refs/remotes dirs
+        self._worktrees_sig: dict[
+            Path, tuple[tuple[str, int], ...] | None
+        ] = {}  # sorted (name, inode)
+        self._ref_dirs: dict[Path, dict[Path, int]] = {}  # common -> refs/remotes dirs -> mtime_ns
 
     # -- registration --------------------------------------------------------
 
@@ -134,28 +136,44 @@ class GitWatcher:
                 continue
         return logs
 
-    def _remote_reflogs(self, common: Path, since: float) -> list[Path]:
+    def _remote_reflogs(self, common: Path, since: float, rediscover: bool = False) -> list[Path]:
         """Reflogs of remote-tracking refs whose directory changed since last poll."""
         refs_root = common / "refs" / "remotes"
         logs_root = common / "logs" / "refs" / "remotes"
         dirs = self._ref_dirs.get(common)
-        if dirs is None:
+        if dirs is None or rediscover:
+            # Full sweep: re-read every remote reflog. A ref update renames a
+            # lock file into place; if that lands in the same timestamp tick as
+            # the previous update of its directory, the directory mtime does not
+            # change and a hot poll cannot see it. Reflogs persist, so the push
+            # is then reported (late) by this sweep instead of only by the next
+            # update of the same directory.
             # First pass: remember every directory; ones touched around
             # registration count as changed (the push may precede the event).
+            first = dirs is None
             dirs = self._ref_dirs[common] = {}
             for root, _subdirs, _files in os.walk(refs_root):
                 try:
-                    dirs[Path(root)] = Path(root).stat().st_mtime
+                    dirs[Path(root)] = Path(root).stat().st_mtime_ns
                 except OSError:
                     continue
-            changed = [d for d, m in dirs.items() if m >= since - self.slack]
+            if first:
+                changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
+            else:
+                # Packed refs may have no loose-ref directory left, but their
+                # reflogs still carry pushes missed by hot polls.
+                return [
+                    Path(root) / name
+                    for root, _subdirs, files in os.walk(logs_root)
+                    for name in files
+                ]
         else:
             changed = []
             if refs_root not in dirs and refs_root.is_dir():
-                dirs[refs_root] = 0.0  # appeared with the first fetch or push
+                dirs[refs_root] = 0  # appeared with the first fetch or push
             for d, old in list(dirs.items()):
                 try:
-                    mtime = d.stat().st_mtime
+                    mtime = d.stat().st_mtime_ns
                 except OSError:
                     del dirs[d]
                     continue
@@ -175,7 +193,7 @@ class GitWatcher:
                         sub = Path(entry.path)
                         if entry.is_dir() and sub not in dirs:
                             try:
-                                dirs[sub] = sub.stat().st_mtime
+                                dirs[sub] = sub.stat().st_mtime_ns
                             except OSError:
                                 continue
                             changed.append(sub)
@@ -251,11 +269,24 @@ class GitWatcher:
         return (out or "").split(",")[0].strip()
 
     def _worktrees_changed(self, common: Path) -> bool:
-        """True if ``<common>/worktrees`` appeared, disappeared, or changed (mtime_ns, nlink)."""
+        """True if ``<common>/worktrees`` appeared, disappeared, or its set of worktrees changed."""
+        # Signature is the set of (name, inode) of the worktree admin dirs, not
+        # (mtime_ns, nlink): removing one worktree and adding another keeps nlink
+        # and, within one timestamp tick, mtime_ns unchanged, and the new
+        # worktree's commits would be missed (lost for good if it is removed
+        # again before the next full sweep). Listing a handful of entries is
+        # cheap, and a recreated worktree with the same name gets a new inode.
         wt_dir = common / "worktrees"
+        entries: list[tuple[str, int]] = []
         try:
-            st = wt_dir.stat()
-            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_nlink)
+            with os.scandir(wt_dir) as it:
+                for e in it:
+                    try:
+                        if e.is_dir():
+                            entries.append((e.name, e.stat().st_ino))
+                    except OSError:
+                        continue
+            sig: tuple[tuple[str, int], ...] | None = tuple(sorted(entries))
         except OSError:
             sig = None
         if common not in self._worktrees_sig or self._worktrees_sig[common] != sig:
@@ -286,7 +317,7 @@ class GitWatcher:
         for common, (slug, since) in list(self._repos.items()):
             if rediscover or common not in self._log_lists or self._worktrees_changed(common):
                 self._log_lists[common] = self._reflogs(common)
-            for log in self._log_lists[common] + self._remote_reflogs(common, since):
+            for log in self._log_lists[common] + self._remote_reflogs(common, since, rediscover):
                 is_remote = "remotes" in log.relative_to(common).parts
                 for line in self._new_lines(log, since):
                     m = _REFLOG_RE.match(line)

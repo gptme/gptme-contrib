@@ -1,0 +1,92 @@
+"""Worktree and remote-ref changes that land within one timestamp tick."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from gptme_agent_events.gitwatch import GitWatcher
+
+ENV = {
+    **{k: v for k, v in os.environ.items() if k not in {"GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"}},
+    # Fixtures must not inherit signing or session-stamping hooks from the host.
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+}
+
+
+def git(*args: str, cwd: Path) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=ENV, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def commit(repo: Path, msg: str, session: str | None = None) -> str:
+    (repo / "f.txt").write_text(msg)
+    git("add", "f.txt", cwd=repo)
+    body = msg + (f"\n\nGit-Session-Id: {session}" if session else "")
+    git("commit", "-q", "-m", body, cwd=repo)
+    return git("rev-parse", "HEAD", cwd=repo)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    git("init", "-q", "-b", "main", cwd=r)
+    git("remote", "add", "origin", "git@github.com:gptme/gptme.git", cwd=r)
+    return r.resolve()
+
+
+def test_worktree_swapped_in_same_tick_is_seen_by_hot_poll(repo, tmp_path):
+    commit(repo, "base", "s0")
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    w.poll()
+    wtd = common / "worktrees"
+    wt1 = tmp_path / "wt1"
+    git("worktree", "add", "-q", "-b", "f1", str(wt1), cwd=repo)
+    commit(wt1, "c1", "s1")
+    assert [e.session for e in w.poll()] == ["s1"]
+    before = wtd.stat().st_mtime_ns
+    # One worktree removed and another added: nlink is unchanged, and when both
+    # land in one timestamp tick so is mtime_ns.
+    git("worktree", "remove", str(wt1), cwd=repo)
+    wt2 = tmp_path / "wt2"
+    git("worktree", "add", "-q", "-b", "f2", str(wt2), cwd=repo)
+    sha = commit(wt2, "c2", "s2")
+    os.utime(wtd, ns=(before, before))
+    assert [e.detail["sha"] for e in w.poll()] == [sha[:12]]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_push_in_same_tick_is_reported_by_full_sweep(repo, tmp_path, packed):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    git("push", "-q", "origin", "main", cwd=repo)
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    w.poll()
+    rd = common / "refs" / "remotes" / "origin"
+    before = rd.stat().st_mtime_ns
+    commit(repo, "c2", "s2")
+    git("push", "-q", "origin", "main", cwd=repo)
+    os.utime(rd, ns=(before, before))  # same tick as the previous refs update
+    assert [e.kind for e in w.poll()] == ["commit"]  # hot poll cannot see it
+    if packed:
+        git("pack-refs", "--all", "--prune", cwd=repo)
+        if rd.exists():
+            rd.rmdir()  # older Git versions leave empty loose-ref directories
+        assert not rd.exists()
+    assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s2")]
+    assert w.poll(rediscover=True) == []  # not reported twice
