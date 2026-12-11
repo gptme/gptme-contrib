@@ -69,6 +69,62 @@ def test_recent_transcript_text_joins_text_blocks_and_skips_images(hook, tmp_pat
     assert hook.extract_recent_transcript_text(path) == "first block\nsecond block"
 
 
+@pytest.mark.parametrize("empty_first", [False, True])
+def test_parallel_empty_result_preserves_sibling_output(hook, tmp_path, empty_first):
+    conflict = "CONFLICT (content): merge conflict in app.py"
+    results = [
+        {"type": "tool_result", "content": conflict},
+        {"type": "tool_result", "content": [{"type": "image"}]},
+    ]
+    if empty_first:
+        results.reverse()
+    rows = _tool_result_rows("stale output")
+    rows.append({"type": "user", "message": {"role": "user", "content": results}})
+    path = _write_rows(tmp_path / "t.jsonl", rows)
+    assert hook.extract_recent_transcript_text(path) == conflict
+
+
+def test_parallel_results_share_one_message_window(hook, tmp_path):
+    rows = _tool_result_rows("oldest output", "previous output")
+    rows.append(
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "content": "first sibling"},
+                    {"type": "tool_result", "content": "second sibling"},
+                ],
+            },
+        }
+    )
+    path = _write_rows(tmp_path / "t.jsonl", rows)
+    assert hook.extract_recent_transcript_text(path) == "first sibling\nsecond sibling"
+    assert hook.extract_recent_transcript_text(path, max_messages=2) == (
+        "previous output\nfirst sibling\nsecond sibling"
+    )
+
+
+def test_all_empty_parallel_results_clear_previous_message(hook, tmp_path):
+    rows = _tool_result_rows("stale output")
+    rows.append(
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "content": ""},
+                    {"type": "tool_result", "content": [{"type": "image"}]},
+                ],
+            },
+        }
+    )
+    assert (
+        hook.extract_recent_transcript_text(_write_rows(tmp_path / "t.jsonl", rows))
+        == ""
+    )
+
+
 @pytest.mark.parametrize(
     "latest",
     ["", "   ", [], [{"type": "image", "source": {"type": "base64", "data": "AAAA"}}]],

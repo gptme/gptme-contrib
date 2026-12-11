@@ -1703,7 +1703,7 @@ def extract_recent_transcript_text(
     max_chars_per_message: int = 800,
     max_total_chars: int = 1500,
 ) -> str:
-    """Extract text from the most recent tool result in the transcript.
+    """Extract text from the most recent tool-result message in the transcript.
 
     Broadens lesson matching beyond tool input — lessons can be triggered by
     keywords appearing in tool outputs (e.g. "merge conflicts" in a Bash
@@ -1722,7 +1722,8 @@ def extract_recent_transcript_text(
 
     Skips: system prompt, assistant text blocks, tool_use inputs.
     Includes: tool_result content (string, or the text blocks of a list),
-    most recent only; an empty result still replaces the window.
+    most recent message only. Parallel results in one message share a window
+    entry; an all-empty result message still replaces the window.
     """
     if not transcript_path or max_messages <= 0:
         return ""
@@ -1746,18 +1747,18 @@ def extract_recent_transcript_text(
                 # Tool result content only (skip assistant text — too noisy)
                 if entry_type == "user" and role == "user":
                     if isinstance(content, list):
-                        for block in content:
-                            if (
-                                isinstance(block, dict)
-                                and block.get("type") == "tool_result"
-                            ):
-                                # Every result is the newest output, even an
-                                # empty one or a list (Agent report, image
-                                # Read, ToolSearch): skipping it would leave a
-                                # stale earlier output in the window (#3063).
-                                recent.append(
-                                    _tool_result_text(block.get("content", ""))
-                                )
+                        results = [
+                            _tool_result_text(block.get("content", ""))
+                            for block in content
+                            if isinstance(block, dict)
+                            and block.get("type") == "tool_result"
+                        ]
+                        if results:
+                            # Parallel siblings belong to the same output
+                            # window: an empty/image sibling must not evict
+                            # useful text. An all-empty message still clears
+                            # stale output from the previous message (#3063).
+                            recent.append("\n".join(t for t in results if t.strip()))
 
         # Strip complete reminders from each selected result before slicing:
         # otherwise the slice can remove the closing tag and leave injected
