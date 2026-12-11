@@ -143,3 +143,133 @@ def test_package_shard_keeps_going_and_names_failures(tmp_path):
     assert "::error::Package tests failed: bad-pkg" in result.stdout
     assert "::group::good-b" in result.stdout
     assert "bad-pkg" in summary.read_text()
+
+
+def _run_coverage_shard_step(
+    cwd: Path, event_name: str, pr_packages: list[str], tmp_path: Path
+) -> list[dict]:
+    steps = _workflow("test-packages.yml")["jobs"]["discover"]["steps"]
+    step = next(s for s in steps if s.get("id") == "coverage-shard")
+    script: str = step["run"]
+    assert "${{" not in script, "coverage-shard script expands an expression inline"
+    output = tmp_path / f"github_output_{event_name}_{len(pr_packages)}"
+    output.write_text("")
+    subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=cwd,
+        env={
+            **os.environ,
+            "EVENT_NAME": event_name,
+            "PR_PACKAGES": json.dumps(pr_packages),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (line,) = output.read_text().splitlines()
+    key, _, value = line.partition("=")
+    assert key == "coverage_shards"
+    shards: list[dict] = json.loads(value)
+    return shards
+
+
+def test_coverage_job_is_sharded_and_avoids_quadratic_reporting():
+    workflow = _workflow("test-packages.yml")
+    discover = workflow["jobs"]["discover"]
+    assert (
+        discover["outputs"]["coverage_shards"]
+        == "${{ steps.coverage-shard.outputs.coverage_shards }}"
+    )
+    cov = workflow["jobs"]["coverage"]
+    assert cov["strategy"]["fail-fast"] is False
+    assert (
+        cov["strategy"]["matrix"]["shard"]
+        == "${{ fromJson(needs.discover.outputs.coverage_shards) }}"
+    )
+    assert "shard ${{ matrix.shard.id }}/${{ matrix.shard.of }}" in cov["name"]
+    run_step = next(
+        s for s in cov["steps"] if s.get("name") == "Run coverage for shard packages"
+    )
+    script = run_step["run"]
+    assert "${{" not in script, "coverage run script expands an expression inline"
+    assert run_step["env"]["SHARD_PACKAGES"] == "${{ matrix.shard.packages }}"
+    code = "\n".join(
+        line for line in script.splitlines() if not line.lstrip().startswith("#")
+    )
+    # Guard against regressing to O(N^2) cumulative term-missing or per-pkg uv overlays.
+    assert "--cov-append" not in code
+    assert "--cov-report=term-missing" not in code
+    assert "uv run --with" not in code
+    assert "--cov-report=" in code
+    assert 'COVERAGE_FILE=".coverage.$name"' in code
+    assert ".venv/bin/coverage combine" in code
+    assert ".venv/bin/coverage xml" in code
+
+
+def test_coverage_shards_filter_eligible_packages_and_balance(tmp_path):
+    ws = tmp_path / "ws"
+    pkgs_dir = ws / "packages"
+    pkgs_dir.mkdir(parents=True)
+
+    # Create 18 eligible packages with varying test counts + 3 ineligible entries.
+    expected_eligible = []
+    for i in range(18):
+        name = f"pkg-{i:02d}"
+        expected_eligible.append(name)
+        (pkgs_dir / name / "src").mkdir(parents=True)
+        tests_dir = pkgs_dir / name / "tests"
+        tests_dir.mkdir(parents=True)
+        # First 3 packages are heavy (100 tests each); rest are light (2 tests each).
+        n_tests = 100 if i < 3 else 2
+        body = "\n".join(f"def test_{j}(): pass" for j in range(n_tests))
+        (tests_dir / "test_mod.py").write_text(body + "\n")
+
+    (pkgs_dir / "no-src" / "tests").mkdir(parents=True)
+    (pkgs_dir / "no-tests" / "src").mkdir(parents=True)
+    (pkgs_dir / "__pycache__" / "tests").mkdir(parents=True)
+    (pkgs_dir / "__pycache__" / "src").mkdir(parents=True)
+    (pkgs_dir / "symlink-pkg").symlink_to(pkgs_dir / "pkg-00")
+
+    # Push/schedule/dispatch cover all 18 eligible packages across 3 shards.
+    for event in ("push", "schedule", "workflow_dispatch"):
+        shards = _run_coverage_shard_step(ws, event, ["pkg-00"], tmp_path)
+        assert len(shards) == 3
+        assert [s["id"] for s in shards] == [1, 2, 3]
+        assert all(s["of"] == 3 for s in shards)
+        members = [p for s in shards for p in s["packages"].split()]
+        assert sorted(members) == expected_eligible
+        # The 3 heavy packages must each land in a different shard.
+        heavy_shards = {
+            s["id"]
+            for s in shards
+            for p in ("pkg-00", "pkg-01", "pkg-02")
+            if p in s["packages"].split()
+        }
+        assert heavy_shards == {1, 2, 3}
+
+    # PR touching 2 packages runs 1 shard containing only those packages.
+    pr_shards = _run_coverage_shard_step(
+        ws, "pull_request", ["pkg-05", "pkg-01", "no-src"], tmp_path
+    )
+    assert pr_shards == [{"id": 1, "of": 1, "packages": "pkg-01 pkg-05"}]
+
+    # PR with no eligible packages emits an empty shard list.
+    assert _run_coverage_shard_step(ws, "pull_request", [], tmp_path) == []
+    assert _run_coverage_shard_step(ws, "pull_request", ["no-src"], tmp_path) == []
+
+
+def test_coverage_shards_on_real_workspace(tmp_path):
+    shards = _run_coverage_shard_step(ROOT, "push", [], tmp_path)
+    expected = sorted(
+        d.name
+        for d in (ROOT / "packages").iterdir()
+        if d.is_dir()
+        and not d.is_symlink()
+        and d.name != "__pycache__"
+        and (d / "tests").is_dir()
+        and (d / "src").is_dir()
+    )
+    assert 1 <= len(shards) <= 4
+    members = [p for s in shards for p in s["packages"].split()]
+    assert sorted(members) == expected
