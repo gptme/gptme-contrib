@@ -256,6 +256,8 @@ try:
     if _HOOK_DIR not in sys.path:
         sys.path.insert(0, _HOOK_DIR)
     from shell_match_text import strip_quoted_spans as _strip_quoted_spans
+    from transcript_window import message_tool_results as _message_tool_results
+    from transcript_window import select_window as _select_window
 
     _SHELL_MATCH_AVAILABLE = True
 except ImportError:
@@ -263,7 +265,7 @@ except ImportError:
 
 try:
     if not _SHELL_MATCH_AVAILABLE:
-        raise ImportError("copy shell_match_text.py alongside match-lessons.py")
+        raise ImportError("copy shell_match_text.py and transcript_window.py alongside")
     from gptme_rag.lesson_matcher import (
         BM25_MIN_RAW as _BM25_MIN_RAW,
     )
@@ -334,9 +336,10 @@ except ImportError as exc:
 def _warn_dependency_missing() -> None:
     print(
         "Warning: dependency_missing: cannot import hook dependencies "
-        f"(shell_match_text, gptme_rag.lesson_matcher) with {sys.executable}: "
+        f"(shell_match_text, transcript_window, gptme_rag.lesson_matcher) with "
+        f"{sys.executable}: "
         f"{_GPTME_RAG_IMPORT_ERROR}. Install gptme-rag in the workspace venv, "
-        "use its interpreter, and copy shell_match_text.py alongside the hook.",
+        "use its interpreter, and copy the hook's helper modules alongside it.",
         file=sys.stderr,
     )
 
@@ -1682,21 +1685,6 @@ def build_pretool_match_text(tool_name: str, tool_input: dict) -> str:
     return " ".join(parts)
 
 
-def _tool_result_text(content: object) -> str:
-    """Text of a tool_result ``content``: a string, or a list's text blocks."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            block["text"]
-            for block in content
-            if isinstance(block, dict)
-            and block.get("type") == "text"
-            and isinstance(block.get("text"), str)
-        )
-    return ""
-
-
 def extract_recent_transcript_text(
     transcript_path: str | None,
     max_messages: int = 1,
@@ -1746,45 +1734,15 @@ def extract_recent_transcript_text(
                 role = message.get("role", "")
                 content = message.get("content", "")
 
-                # Tool result content only (skip assistant text — too noisy)
+                # Tool result content only (skip assistant text — too noisy).
+                # Parallel siblings share one window entry: an empty/image
+                # sibling must not evict useful text, but an all-empty message
+                # still clears stale output from the previous message (#3063).
                 if entry_type == "user" and role == "user":
-                    if isinstance(content, list):
-                        results = [
-                            _tool_result_text(block.get("content", ""))
-                            for block in content
-                            if isinstance(block, dict)
-                            and block.get("type") == "tool_result"
-                        ]
-                        if results:
-                            # Parallel siblings belong to the same output
-                            # window: an empty/image sibling must not evict
-                            # useful text. An all-empty message still clears
-                            # stale output from the previous message (#3063).
-                            recent.append(results)
+                    if results := _message_tool_results(content):
+                        recent.append(results)
 
-        # Strip complete reminders from each selected result before slicing:
-        # otherwise the slice can remove the closing tag and leave injected
-        # lesson text in the next match query (gptme-contrib#341, #2515).
-        # Allocate the total budget newest-first, including separators, so
-        # earlier long siblings cannot hide the latest output. Keep prefixes
-        # (not a tail slice, which would drop error headers), and restore order.
-        cleaned = (
-            re.sub(
-                r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL
-            )[:max_chars_per_message]
-            for results in reversed(recent)
-            for text in reversed(results)
-        )
-        selected: list[str] = []
-        remaining = max_total_chars
-        for text in cleaned:
-            available = remaining - bool(selected)
-            if available <= 0:
-                break
-            if text.strip():
-                selected.append(text[:available])
-                remaining = available - len(selected[-1])
-        return "\n".join(reversed(selected))
+        return _select_window(recent, max_chars_per_message, max_total_chars)
     except TimeoutError:
         raise  # hook budget alarm: must reach the top-level handler
     except Exception:
