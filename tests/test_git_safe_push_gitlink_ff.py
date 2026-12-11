@@ -171,14 +171,14 @@ def test_every_merge_tree_disables_commit_graph(tmp_path: Path) -> None:
 
 
 def test_merge_tree_appends_existing_git_config(tmp_path: Path) -> None:
-    """A caller-injected GIT_CONFIG_KEY_0 must survive merge_tree (P2 on #3177)."""
+    """Caller KEY_0 survives, including a leading-zero GIT_CONFIG_COUNT (P2 on #3177)."""
     clone, bare, _, local_pin = _setup(tmp_path, divergent=False)
     bin_dir, log = _merge_tree_spy(tmp_path)
     res = _run(
         clone,
         {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_COUNT": "01",
             "GIT_CONFIG_KEY_0": "safe.directory",
             "GIT_CONFIG_VALUE_0": "*",
         },

@@ -455,9 +455,10 @@ fi
 # Append at GIT_CONFIG_COUNT rather than replacing KEY_0: callers (CI runners,
 # containers) inject safe.directory / protocol.* this way, and overwriting
 # entry 0 drops them for merge-tree only. env overlays the new index and
-# keeps argv starting with merge-tree for spies.
+# keeps argv starting with merge-tree for spies. 10# so a leading-zero count
+# (01) names KEY_1, not KEY_01 — git reads KEY_<decimal>.
 merge_tree() {
-    local i="${GIT_CONFIG_COUNT:-0}"
+    local i=$((10#${GIT_CONFIG_COUNT:-0}))
     env \
         "GIT_CONFIG_COUNT=$((i + 1))" \
         "GIT_CONFIG_KEY_${i}=core.commitGraph" \
