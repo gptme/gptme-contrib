@@ -4778,3 +4778,11 @@ def test_tool_activity_and_cancellation_cues_reach_transport(
             ]
 
     asyncio.run(exercise())
+
+
+def test_standup_guidance_defers_live_feedback() -> None:
+    """Outbound standups defer feedback and new investigations to after the call."""
+    from gptme_voice.realtime.planned_calls import LIVE_FEEDBACK_DEFERRAL
+    from gptme_voice.realtime.server import _build_standup_instructions_guidance
+
+    assert LIVE_FEEDBACK_DEFERRAL in _build_standup_instructions_guidance()

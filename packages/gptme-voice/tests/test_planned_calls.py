@@ -621,3 +621,12 @@ async def test_transcript_fallback_waits_for_an_owed_question_but_still_ends(
         on_user("Wait, one more thing.", "item-2")
     await asyncio.sleep(0.15)
     assert ended == (["twilio:transcript-fallback"] if ends else [])
+
+
+def test_planned_call_guidance_defers_live_feedback(tmp_path):
+    """Early inbound standups defer feedback and new investigations to after the call."""
+    from gptme_voice.realtime.planned_calls import LIVE_FEEDBACK_DEFERRAL
+
+    guidance = planned_call_guidance([register(tmp_path)])
+    assert LIVE_FEEDBACK_DEFERRAL in guidance
+    assert "followed up after the call" in guidance
