@@ -44,7 +44,6 @@ from pathlib import Path
 from collections.abc import Collection, Sequence
 from typing import Any
 
-import regex
 
 # ---------------------------------------------------------------------------
 # BM25 constants (calibrated on 9,025 real injections, 2026-08-05)
@@ -1560,6 +1559,17 @@ def _bm25_zscores(scores: list[float]) -> list[float]:
 # ---------------------------------------------------------------------------
 
 
+def _regex() -> Any:
+    """The third-party regex module (supports match timeouts), imported on first use.
+
+    Most lesson corpora have no regex patterns; importing it eagerly cost ~6 ms in
+    every fresh hook process.
+    """
+    import regex
+
+    return regex
+
+
 def score_lessons(
     lessons: list[dict[str, Any]],
     prompt: str,
@@ -1653,6 +1663,7 @@ def score_lessons(
         #    uppercase chars like "GitHub" or "[A-Z].*" match prompt_lower).
         #    Lessons can come from shared repositories, so bound each search.
         for pat in lesson["patterns"]:
+            regex = _regex()
             try:
                 if regex.search(
                     pat,
