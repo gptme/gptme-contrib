@@ -164,8 +164,8 @@ def test_casefold_store_names_are_rejected_at_discovery(tmp_path, monkeypatch, f
     if fallback:
         monkeypatch.setitem(sys.modules, "gptodo.utils", None)
     monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
-    work = tmp_path / "WorkTasks"
-    other = tmp_path / "workTasks"
+    work = tmp_path / "a"
+    other = tmp_path / "b"
     work.mkdir()
     other.mkdir()
     (work / "deploy.md").write_text("---\nstate: active\n---\n# Work deploy\n")
@@ -184,8 +184,8 @@ def test_casefold_store_names_do_not_overwrite_pages(tmp_path, monkeypatch, fall
     monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    work = tmp_path / "WorkTasks"
-    other = tmp_path / "workTasks"
+    work = tmp_path / "a"
+    other = tmp_path / "b"
     work.mkdir()
     other.mkdir()
     (work / "deploy.md").write_text("---\nstate: active\n---\n# Work deploy\n")
@@ -228,8 +228,8 @@ def test_cli_casefold_store_collision_is_usage_error(tmp_path, monkeypatch, html
     if fallback:
         monkeypatch.setitem(sys.modules, "gptodo.utils", None)
     monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
-    work = tmp_path / "WorkTasks"
-    other = tmp_path / "workTasks"
+    work = tmp_path / "a"
+    other = tmp_path / "b"
     work.mkdir()
     other.mkdir()
     monkeypatch.setenv("GPTODO_TASKS_PATH", f"Work={work}{os.pathsep}work={other}")
@@ -244,7 +244,7 @@ def test_cli_casefold_store_collision_is_usage_error(tmp_path, monkeypatch, html
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("name", ["my store", "work#1", "index.html"])
+@pytest.mark.parametrize("name", ["my store", "work#1", "index.html", "INDEX.HTML", "Index.html"])
 def test_invalid_empty_store_is_rejected_at_discovery(tmp_path, monkeypatch, fallback, name):
     import sys
 

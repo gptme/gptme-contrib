@@ -89,7 +89,7 @@ named overlay; the dashboard then keeps its usual workspace-local single-store l
 
 The tasks index offers a store filter (`?store=work`), and detail pages use
 `tasks/<store>/<id>.html`. Store names must use ASCII letters, digits, `_`, `-` or
-`.` (not `.`, `..` or the reserved listing name `index.html`), so they are safe as
+`.` (not `.`, `..` or the reserved listing name `index.html`, case-insensitive), so they are safe as
 both URL and filesystem components. Names that differ only by case are also
 rejected: `tasks/<store>/` would collide on APFS and NTFS. All configured names
 are validated before scanning, even for empty or missing directories; invalid

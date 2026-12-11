@@ -13,7 +13,11 @@ class TaskStoreConfigError(ValueError):
 
 def validate_store_name(name: str) -> None:
     """Require a safe, non-reserved dashboard URL component."""
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in (".", "..", "index.html"):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name.casefold() in (
+        ".",
+        "..",
+        "index.html",
+    ):
         raise TaskStoreConfigError(f"invalid task store name {name!r}")
 
 
