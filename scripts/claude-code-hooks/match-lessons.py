@@ -2174,6 +2174,9 @@ def _disarm_hook_budget() -> None:
 
 # Prefix, not COMMAND: the precision path reads LESSONS_SELECTOR_GUARDS on its own.
 _SELECTOR_KEY = b"LESSONS_SELECTOR_"
+# tomlkit/tomllib decode ``"LESSONS\u005fSELECTOR_COMMAND"`` to the real key.
+# A literal scan of LESSONS_SELECTOR_ would miss it and skip a configured selector.
+_TOML_UNICODE_ESCAPE_RE = re.compile(rb"\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8}")
 
 
 def _selector_possibly_configured() -> bool:
@@ -2189,8 +2192,9 @@ def _selector_possibly_configured() -> bool:
         for name in ("config.runtime.toml", "config.toml", "config.local.toml"):
             try:
                 with open(os.path.join(cfg_dir, name), "rb") as fh:
-                    if _SELECTOR_KEY in fh.read():
-                        return True
+                    data = fh.read()
+                if _SELECTOR_KEY in data or _TOML_UNICODE_ESCAPE_RE.search(data):
+                    return True
             except FileNotFoundError:
                 continue
         return False
