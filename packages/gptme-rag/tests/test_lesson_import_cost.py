@@ -38,28 +38,40 @@ def test_observability_names_still_importable_from_package():
     ):
         assert name in gptme_rag.__all__
         assert getattr(gptme_rag, name).__module__ == "gptme_rag.observability"
-    from gptme_rag import IndexHealth  # noqa: F401  (from-import goes via __getattr__)
 
 
-def test_pattern_scoring_still_uses_regex_timeout():
-    from gptme_rag.lesson_matcher import score_lessons
+def test_from_import_resolves_on_cold_package():
+    # A fresh process, so the name is not yet cached in the module globals and
+    # the from-import has to go through the package __getattr__.
+    code = (
+        "from gptme_rag import IndexHealth\n"
+        "import json\n"
+        "print(json.dumps(IndexHealth.__module__))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    ).stdout
+    assert json.loads(out) == "gptme_rag.observability"
 
-    lesson = {
-        "path": "/x/l.md",
-        "title": "T",
-        "id": None,
-        "keywords": [],
-        "patterns": [r"git(hub)?\s+push"],
-        "skill_name": None,
-        "description": "",
-        "when_to_use": "",
-        "tags": [],
-        "harness_restrict": [],
-        "session_categories": [],
-        "is_skill": False,
-        "repos_restricted": False,
-        "body": "b",
-        "n_keywords": 0,
-    }
-    results = score_lessons([lesson], "please GitHub push the branch")
-    assert [r["path"] for r in results] == ["/x/l.md"]
+
+def test_pattern_scoring_loads_regex_on_first_use():
+    # The match timeout itself is pinned by
+    # test_lesson_matcher.py::test_pathological_pattern_times_out (stdlib `re`
+    # would hang there); this checks the lazy import is still the `regex` module.
+    code = """
+import json, sys
+from gptme_rag.lesson_matcher import score_lessons
+before = "regex" in sys.modules
+lesson = {
+    "path": "/x/l.md", "title": "T", "id": None, "keywords": [],
+    "patterns": [r"git(hub)?\\s+push"], "skill_name": None, "description": "",
+    "when_to_use": "", "tags": [], "harness_restrict": [], "session_categories": [],
+    "is_skill": False, "repos_restricted": False, "body": "b", "n_keywords": 0,
+}
+paths = [r["path"] for r in score_lessons([lesson], "please GitHub push the branch")]
+print(json.dumps([before, "regex" in sys.modules, paths]))
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    ).stdout
+    assert json.loads(out) == [False, True, ["/x/l.md"]]
