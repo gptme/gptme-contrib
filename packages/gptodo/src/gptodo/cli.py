@@ -142,6 +142,7 @@ from gptodo.utils import (
     has_new_activity,
     is_task_ready,
     is_valid_recur_value,
+    parse_recur_interval,
     KNOWN_FRONTMATTER_FIELDS,
     lint_frontmatter_fields,
     resolve_known_frontmatter_fields,
@@ -3181,6 +3182,19 @@ def edit(
             lines[selection[text]] = re.sub(r"^(\s*)- \[ \]", r"\1- [x]", line, count=1)
         return "\n".join(lines)
 
+    def _will_reset_to_waiting(meta: dict, changes: list) -> bool:
+        """Whether marking done resets the task to waiting instead of closing it.
+
+        Judged on the post-edit recur value, with the same parse that gates the
+        reset in mutate_task: a cron or malformed recur, or one cleared in this
+        edit, leaves the task in done, so the done gates apply to it.
+        """
+        recur = meta.get("recur")
+        for op, field, value in changes:
+            if op == "set" and field == "recur":
+                recur = value
+        return bool(recur) and parse_recur_interval(str(recur)) is not None
+
     pending_done = []
     pending_ids = []
     for task in target_tasks:
@@ -3196,14 +3210,11 @@ def edit(
         pending = count_subtasks(projected, checklist_only=True).pending
         # A recurring task keeps its skipped items across the reset, so the
         # dropped work does not vanish with the cycle; only one-shot tasks must
-        # account for it. Use the final recurrence value, including same-edit
-        # additions/removals, just as mutate_task does when applying the edit.
-        recur = next(
-            (value for op, field, value in reversed(changes) if op == "set" and field == "recur"),
-            post.metadata.get("recur"),
-        )
+        # account for it.
         unowned = (
-            [] if recur else [title for title, ok in skipped_subtask_items(projected) if not ok]
+            []
+            if _will_reset_to_waiting(post.metadata, changes)
+            else [title for title, ok in skipped_subtask_items(projected) if not ok]
         )
         problems = []
         if pending:
@@ -3228,7 +3239,7 @@ def edit(
         for task in target_tasks:
             meta = frontmatter.load(task.path).metadata
             prior = normalize_state(str(meta.get("state", "backlog") or "backlog"), warn=False)
-            if prior == "done" or meta.get("recur"):
+            if prior == "done" or _will_reset_to_waiting(meta, changes):
                 continue
             # Evidence as it will be on disk: apply this command's verified edits
             # in order, so `--set verified none` clears rather than supplies it.
