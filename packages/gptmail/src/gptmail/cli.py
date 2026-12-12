@@ -26,7 +26,6 @@ from gptmail.communication_utils.state.tracking import MessageState
 from gptmail.lib import AgentEmail
 
 
-
 _REPLY_PREFIX = re.compile(r"re:\s*", re.IGNORECASE)
 
 
