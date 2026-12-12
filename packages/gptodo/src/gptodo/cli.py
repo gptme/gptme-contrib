@@ -3058,14 +3058,20 @@ def edit(
                 else:
                     value = parsed.isoformat()
             elif field == "waiting_since":
-                # Accepts YYYY-MM-DD or full ISO datetime (e.g. YYYY-MM-DDTHH:MM:SS+00:00)
+                # Accepts YYYY-MM-DD or full ISO datetime (e.g. YYYY-MM-DDTHH:MM:SS+00:00).
+                # A value that carries a time is stored in the same ISO form `completed`
+                # writes, so `lint` never rejects a value this command just accepted.
+                # A bare date keeps its short form.
                 try:
-                    datetime.fromisoformat(value)
+                    parsed = datetime.fromisoformat(value)
                 except ValueError:
                     refuse(
                         f"Invalid {field} format. Use YYYY-MM-DD or ISO datetime, "
                         "or 'none' to clear the field"
                     )
+                else:
+                    if ":" in value:
+                        value = parsed.isoformat()
             else:
                 try:
                     created_dt = datetime.fromisoformat(value)
