@@ -2784,11 +2784,17 @@ def notification_priority:
                 # a routine coverage report. An earlier human comment or inline
                 # review still wins over a later bot bump. Repeat self-only bumps
                 # are consumed too; first-sight self activity remains eligible.
-                if [ "$_subj_type" = "PullRequest" ] \
-                        && { [ "$_notif_reason" = "author" ] || [ "$_notif_reason" = "comment" ]; } \
+                # Open issues get the same treatment for reason=comment: a nightly
+                # workflow comment ("CLS regression still present") is not a
+                # handoff, and leaving it unconsumed starved newer threads
+                # (gptme/gptme-cloud#1506 NOTIF-STARVED, 2026-12-12).
+                if { { [ "$_subj_type" = "PullRequest" ] \
+                            && { [ "$_notif_reason" = "author" ] || [ "$_notif_reason" = "comment" ]; }; } \
+                        || { [ "$_subj_type" = "Issue" ] && [ "$_notif_reason" = "comment" ]; }; } \
                         && [ "$number" -gt 0 ] 2>/dev/null; then
                     _actor_since=${prior:-0000-01-01T00:00:00Z}
                     _actor_kind=pr-all
+                    [ "$_subj_type" = "Issue" ] && _actor_kind=issue
                     _actor_class=$(notification_latest_actor_class \
                         "$repo" "$number" "$_actor_kind" "$_actor_since" "$notif_updated")
                     if [ "$_actor_class" = "bot" ] \

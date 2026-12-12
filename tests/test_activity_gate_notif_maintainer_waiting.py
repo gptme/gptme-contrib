@@ -639,3 +639,34 @@ def test_jq_filter_error_emits_and_warns() -> None:
             f"maintainer-waiting check failed for {NOTIF_REPO}#{NOTIF_NUMBER}"
             in result.stderr
         ), result.stderr
+
+
+def _run_issue_comment(human: bool) -> tuple[list[dict], str]:
+    """An open-issue `comment` bump after the watermark (gptme-cloud#1506)."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        state_file = state_dir / f"notif-{NOTIF_ID}.state"
+        state_file.write_text("2026-08-26T16:10:00Z")
+        result = _run_gate(
+            tmp,
+            state_dir,
+            reason="comment",
+            subject_type="Issue",
+            bot_after_waiting="1",
+            human_after_waiting="1" if human else "0",
+        )
+        assert result.returncode in (0, 1), result.stderr
+        return _emitted_notifications(result.stdout), state_file.read_text().strip()
+
+
+def test_bot_only_issue_comment_is_consumed() -> None:
+    emitted, watermark = _run_issue_comment(human=False)
+    assert emitted == []
+    assert watermark == "2026-08-26T17:15:04Z"
+
+
+def test_human_issue_comment_still_emits() -> None:
+    emitted, _ = _run_issue_comment(human=True)
+    assert len(emitted) == 1
