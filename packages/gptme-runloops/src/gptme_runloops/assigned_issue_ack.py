@@ -22,26 +22,41 @@ class LateAckCleanup:
     already done. That can fire during registration, before
     ``run_post_session`` checks delivery. Bind the cleanup here, then
     :meth:`release` after that check (or on the execute_plan exception path).
+
+    :meth:`release` also replays cleanup if the waiter already finished
+    while the gate was closed, so a skip during post-session ``--cleanup``
+    cannot drop a late ack.
     """
 
     def __init__(self) -> None:
         self._enable = threading.Event()
+        self._lock = threading.Lock()
+        self._ran = False
+        self._cleanup: Callable[[], object] | None = None
+        self._future: Future[Any] | None = None
 
     def bind(self, future: Future[Any], cleanup: Callable[[], object]) -> None:
-        enable = self._enable
+        self._future = future
+        self._cleanup = cleanup
 
-        def _on_done(
-            _f: Future[Any],
-            _enable: threading.Event = enable,
-            _cleanup: Callable[[], object] = cleanup,
-        ) -> None:
-            if _enable.is_set():
-                _cleanup()
+        def _on_done(_f: Future[Any], _self: LateAckCleanup = self) -> None:
+            if _self._enable.is_set():
+                _self._run_once()
 
         future.add_done_callback(_on_done)
 
+    def _run_once(self) -> None:
+        with self._lock:
+            if self._ran or self._cleanup is None:
+                return
+            self._ran = True
+            cleanup = self._cleanup
+        cleanup()
+
     def release(self) -> None:
         self._enable.set()
+        if self._future is not None and self._future.done():
+            self._run_once()
 
 
 def release_late_ack_cleanup(holder: LateAckCleanup | None) -> None:

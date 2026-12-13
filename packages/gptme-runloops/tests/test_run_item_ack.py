@@ -532,7 +532,66 @@ def test_abandoned_callback_does_not_cleanup_before_delivery_check(
     assert outcome.ack_result_json == ""
     assert events == [], "abandon callback must not clean up before delivery"
     run_post_session(plan, item, outcome, config, hooks)
-    assert events == ["delivery", "cleanup"]
+    assert events[0] == "delivery"
+    assert "cleanup" in events
+    assert events.index("delivery") < events.index("cleanup")
+
+
+def test_waiter_finishing_during_post_session_cleanup_still_cleans_up(
+    tmp_path, monkeypatch
+):
+    """A waiter that finishes during post-session --cleanup must still be replayed.
+
+    AI-review P1 f9968745a4f1 on gptme/gptme-contrib#3184: release() used to
+    only set the Event, so a skip-then-never-replay left a late ack.
+    """
+    from gptme_runloops import run_item
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    events = []
+    release_waiter = threading.Event()
+    waiter_returned = threading.Event()
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            events.append("cleanup")
+            if not release_waiter.is_set():
+                release_waiter.set()
+                assert waiter_returned.wait(2)
+                # Let the executor mark the future done and run the bound
+                # callback while the gate is still closed.
+                threading.Event().wait(0.1)
+            return subprocess.CompletedProcess(argv, 0)
+        if argv[0] == "ack-hook":
+            release_waiter.wait(10)
+            waiter_returned.set()
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        if argv[0] == "delivery-hook":
+            events.append("delivery")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"outcome":"handled"}')
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.2)
+    hooks = make_hooks(
+        run_cmd=run_cmd,
+        assigned_issue_ack=["ack-hook"],
+        delivery_check=["delivery-hook"],
+    )
+    outcome = execute_plan(plan, item, config, hooks)
+    assert events == []
+    run_post_session(plan, item, outcome, config, hooks)
+    assert events[0] == "delivery"
+    assert events.count("cleanup") >= 2
 
 
 def test_interruption_while_collecting_ack_still_cleans_up(tmp_path, monkeypatch):

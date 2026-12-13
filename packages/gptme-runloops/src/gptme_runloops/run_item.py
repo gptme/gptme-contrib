@@ -2014,8 +2014,10 @@ def execute_plan(
     except BaseException:
         # The inner ExitStack has joined the waiter before this cleanup, even
         # if trajectory resolution or backend inspection failed afterwards.
-        _run_assigned_issue_ack(item, plan, config, hooks, started_iso=started_iso)
-        late_ack_cleanup.release()
+        try:
+            _run_assigned_issue_ack(item, plan, config, hooks, started_iso=started_iso)
+        finally:
+            late_ack_cleanup.release()
         raise
 
 
@@ -2762,10 +2764,12 @@ def run_post_session(
     finally:
         # Includes interruption in record writes, trajectory reads and delivery
         # checks. The hook verifies fresh substantive delivery before removal.
-        _run_assigned_issue_ack(
-            item, plan, config, hooks, started_iso=outcome.started_iso
-        )
-        _release_late_ack_cleanup(outcome.late_ack_cleanup)
+        try:
+            _run_assigned_issue_ack(
+                item, plan, config, hooks, started_iso=outcome.started_iso
+            )
+        finally:
+            _release_late_ack_cleanup(outcome.late_ack_cleanup)
 
 
 def _run_post_session(
@@ -4015,10 +4019,16 @@ def run_work_file(
                 ):
                     overall_exit = item_outcome.exit_code
                 if item_outcome.deferred:
-                    _run_assigned_issue_ack(
-                        item, plan, config, hooks, started_iso=item_outcome.started_iso
-                    )
-                    _release_late_ack_cleanup(item_outcome.late_ack_cleanup)
+                    try:
+                        _run_assigned_issue_ack(
+                            item,
+                            plan,
+                            config,
+                            hooks,
+                            started_iso=item_outcome.started_iso,
+                        )
+                    finally:
+                        _release_late_ack_cleanup(item_outcome.late_ack_cleanup)
                     deferred_items += 1
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)
