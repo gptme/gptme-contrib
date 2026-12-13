@@ -356,7 +356,9 @@ _COMMAND_START = (
 )
 _SILENCE_REQUEST = re.compile(
     _COMMAND_START
-    + r"(?:(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)"
+    + r"(?:(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)\b"
+    r"(?=\s*(?:$|[,!.?;…]|(?:me|yet|now|until|unless|right\s+now|"
+    r"for\s+(?:now|a\s+(?:moment|minute|second)))\b))"
     r"|(?:stay|be|keep)\s+(?:completely\s+|totally\s+|really\s+)?"
     r"(?:silent|quiet)"
     r"|quiet\s+mode|let\s+me\s+think|stop\s+talking|sh+h|hush)\b",
@@ -380,6 +382,7 @@ def _silence_transition(transcript: str) -> bool | None:
     When one utterance holds both cues, the later one wins ("let me think...
     okay, go ahead" releases).
     """
+    transcript = transcript.replace("’", "'")
     hold = [m.end() for m in _SILENCE_REQUEST.finditer(transcript)]
     release = [m.end() for m in _SILENCE_RELEASE.finditer(transcript)]
     if not hold and not release:
@@ -876,6 +879,8 @@ class OpenAIRealtimeClient:
         # Its reply state must not keep the new session busy or extend its drain.
         self._responding = False
         self._response_requested = False
+        self._quiet_cancelled_response = False
+        self._quiet_cancelled_turn = False
         self._closing = False
         self._tool_response_lock = asyncio.Lock()
         self._response_idle = asyncio.Event()

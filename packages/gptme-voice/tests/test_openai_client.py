@@ -1817,6 +1817,11 @@ def test_release_before_reply_starts_does_not_double_respond() -> None:
         ("Don't reply unless I say go ahead.", True),
         ("I'm not ready to say goodbye.", None),
         ("They said go ahead.", None),
+        ("Don't speak too fast. Explain the result.", None),
+        ("Don't answer in French.", None),
+        ("Don't talk about work.", None),
+        ("Don’t reply.", True),
+        ("I’m ready.", False),
     ],
 )
 def test_silence_transition_phrases(text: str, expected: bool | None) -> None:
@@ -1891,5 +1896,29 @@ def test_quiet_release_does_not_restart_response_during_close() -> None:
         client._closing = True
         await client._handle_event({"type": "response.done", "response": {}})
         assert sent == ["response.cancel"]
+
+    asyncio.run(_exercise())
+
+
+def test_connect_clears_cancelled_response_mute_but_keeps_caller_hold() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        client = OpenAIRealtimeClient(api_key="test-key")
+        client._quiet = True
+        client._quiet_cancelled_response = True
+        client._quiet_cancelled_turn = True
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            await client.connect()
+            assert client._quiet
+            assert not client._quiet_cancelled_response
+            assert not client._quiet_cancelled_turn
+            await client.disconnect()
 
     asyncio.run(_exercise())
