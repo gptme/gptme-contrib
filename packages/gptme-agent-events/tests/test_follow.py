@@ -222,7 +222,7 @@ def test_quick_scan_skips_cold_dirs_but_finds_new_ones(tmp_path):
     os.utime(cold, (NOW - 3 * 86400, NOW - 3 * 86400))
     f = make(tmp_path, clock)
     f.poll()
-    assert cold not in f._warm and warm in f._warm
+    assert os.fspath(cold) not in f._warm_str and os.fspath(warm) in f._warm_str
     # A new file in a cold dir waits for the full sweep...
     (cold / "s1.jsonl").write_text(cc_line("a", ts="2026-11-12T12:00:01.000Z"))
     os.utime(cold, (NOW - 3 * 86400, NOW - 3 * 86400))
@@ -237,16 +237,17 @@ def test_quick_scan_skips_cold_dirs_but_finds_new_ones(tmp_path):
 
 
 def listed_dirs(f: Follower) -> set[Path]:
-    return {directory for directory, _ in f._listed_mtime}
+    return {Path(directory) for directory, _ in f._listed_mtime_str}
 
 
 def child_dirs(f: Follower) -> set[Path]:
-    return {directory for directory, _ in f._children}
+    return {Path(directory) for directory, _ in f._children}
 
 
 def children(f: Follower, directory: Path) -> set[str]:
     """Union of matching subdirectory names over every trie node that listed it."""
-    return set().union(*(names for (d, _), names in f._children.items() if d == directory))
+    d = os.fspath(directory)
+    return set().union(*(names for (dir_str, _), names in f._children.items() if dir_str == d))
 
 
 def test_quick_scan_finds_new_session_subagent(tmp_path):
@@ -329,7 +330,11 @@ def test_directory_state_is_bounded(tmp_path):
     clock.t += 61  # next poll runs a full scan
     f.poll()
     assert children(f, root) == {"proj"}
-    assert gone not in listed_dirs(f) and gone not in child_dirs(f) and gone not in f._warm
+    assert (
+        gone not in listed_dirs(f)
+        and gone not in child_dirs(f)
+        and os.fspath(gone) not in f._warm_str
+    )
     assert proj in listed_dirs(f)
 
 
@@ -560,8 +565,8 @@ def test_deleted_idle_file_drops_its_identity(tmp_path):
 
 
 def test_warm_by_parent_index_stays_in_sync_and_cold_dirs_pruned_from_caches(tmp_path):
-    """Cold directories are not retained in _listed_mtime or _children, and
-    _warm_by_parent mirrors _warm across add, cool-down, and deletion."""
+    """Cold directories are not retained in _listed_mtime_str or _children, and
+    _warm_by_parent mirrors _warm_str across add, cool-down, and deletion."""
     clock = Clock()
     clock.t = NOW
     root = tmp_path / "projects"
@@ -577,7 +582,7 @@ def test_warm_by_parent_index_stays_in_sync_and_cold_dirs_pruned_from_caches(tmp
 
     f = make(tmp_path, clock)
     f.poll()
-    assert warm_dir in f._warm and cold_dir not in f._warm
+    assert os.fspath(warm_dir) in f._warm_str and os.fspath(cold_dir) not in f._warm_str
     assert f._warm_by_parent[os.fspath(root)] == {os.fspath(warm_dir)}
     assert cold_dir not in listed_dirs(f)
     assert cold_dir not in child_dirs(f)
@@ -586,7 +591,7 @@ def test_warm_by_parent_index_stays_in_sync_and_cold_dirs_pruned_from_caches(tmp
     shutil.rmtree(warm_dir)
     clock.t += 61
     f.poll()
-    assert warm_dir not in f._warm
+    assert os.fspath(warm_dir) not in f._warm_str
     assert os.fspath(root) not in f._warm_by_parent
 
 
@@ -676,8 +681,8 @@ def test_two_patterns_reaching_one_dir_do_not_rewarm_unchanged_subdirs(tmp_path)
         clock=clock,
     )
     f.poll()
-    assert proj in f._warm
-    assert proj / "a" not in f._warm and proj / "b" not in f._warm
+    assert os.fspath(proj) in f._warm_str
+    assert os.fspath(proj / "a") not in f._warm_str and os.fspath(proj / "b") not in f._warm_str
 
     # proj changes for an unrelated reason; the quick scan re-lists it under
     # both patterns, but neither cold subdirectory appeared or changed.
@@ -685,4 +690,4 @@ def test_two_patterns_reaching_one_dir_do_not_rewarm_unchanged_subdirs(tmp_path)
     clock.t += 10
     touch(proj, clock)
     f.poll()
-    assert proj / "a" not in f._warm and proj / "b" not in f._warm
+    assert os.fspath(proj / "a") not in f._warm_str and os.fspath(proj / "b") not in f._warm_str
