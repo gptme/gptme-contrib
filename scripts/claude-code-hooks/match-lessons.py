@@ -833,7 +833,9 @@ def score_pretool_lessons(lessons: list, tool_text: str, match_text: str, **kw) 
     Labeled replay (2026-12-13): output-side BM25 carried 14 of 15 noise hits.
     """
     found = score_lessons(lessons, tool_text, **kw) if tool_text.strip() else []
-    routed = score_lessons(lessons, match_text, use_bm25=False, **kw)
+    routed = score_lessons(
+        lessons, match_text, use_bm25=False, **{**kw, "max_results": len(lessons)}
+    )
     found += [m for m in routed if _has_routing_match(m.get("matched_by", []))]
     best: dict[str, dict] = {}
     for match in sorted(found, key=lambda m: -m["score"]):
@@ -2566,6 +2568,13 @@ def main():
         match_text,
         flags=re.DOTALL,
     )
+    if lesson_bm25_text is not None:
+        lesson_bm25_text = re.sub(
+            r"<system-reminder>.*?</system-reminder>",
+            "",
+            lesson_bm25_text,
+            flags=re.DOTALL,
+        )
 
     if not match_text.strip():
         emit_empty(event_type, session_id, "empty_match_text")

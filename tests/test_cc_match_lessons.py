@@ -210,7 +210,9 @@ def test_score_pretool_lessons_bm25_only_on_tool_input(hook, tmp_path):
         return sorted(m["title"] for m in matches)
 
     # Precondition: scoring the combined text admits the lesson via BM25 alone.
-    assert "Zebrafish telemetry" in titles(hook.score_lessons(lessons, output))
+    assert "Zebrafish telemetry" in titles(
+        hook.score_lessons(lessons, output, **kwargs)
+    )
     got = hook.score_pretool_lessons(lessons, "git status", output, **kwargs)
     assert titles(got) == ["Routed"]
     got = hook.score_pretool_lessons(
