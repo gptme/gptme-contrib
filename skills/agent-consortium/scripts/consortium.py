@@ -5,17 +5,24 @@ Part of the agent-consortium skill. Usage:
   consortium.py panes                         list panes in the current tmux window
   consortium.py send PANE "prompt text"       type the prompt into PANE and press Enter
   consortium.py send PANE --file prompt.txt   same, prompt read from a file
-  consortium.py wait PANE:FILE [PANE:FILE ...] [--timeout 3h] [--marker DONE] [--interval 30]
+  consortium.py wait PANE[=FILE] [PANE[=FILE] ...] [--timeout 3h] [--interval 30]
 
-`wait` returns once every pane shows a line that is exactly the marker in its last
---tail lines (default 15) AND the given output file exists. Exit code 0 when all
-finished, 1 on timeout. Panes are tmux pane ids (%50) or targets (main:7.1).
+Each `send` appends a completion instruction with a fresh id and records it in
+$XDG_STATE_HOME/agent-consortium/. The member must end its reply with a line
+`DONE-<id>`. The instruction spells the marker out in words, so the exact string never
+appears in the echoed prompt. `wait` returns once every pane shows that exact line
+(wrapped lines joined) AND the optional output file exists, so a DONE left over from an
+earlier round never counts. Exit code 0 when all finished, 1 on timeout. Panes are tmux
+pane ids (%50) or targets (main:7.1). `--marker` overrides the recorded marker.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -26,6 +33,15 @@ def tmux(*args: str) -> str:
     return subprocess.run(
         ["tmux", *args], check=True, capture_output=True, text=True
     ).stdout
+
+
+def state_file(pane: str) -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    d = base / "agent-consortium"
+    d.mkdir(parents=True, exist_ok=True)
+    # Resolve targets like main:7.1 to the stable pane id (%50).
+    pane_id = tmux("display-message", "-p", "-t", pane, "#{pane_id}").strip()
+    return d / f"pane-{pane_id.lstrip('%')}.json"
 
 
 def parse_duration(s: str) -> float:
@@ -54,31 +70,51 @@ def cmd_send(a: argparse.Namespace) -> int:
         return 2
     # TUIs treat a newline as submit: collapse to one line so the prompt arrives whole.
     text = " ".join(text.split())
+    nonce = secrets.token_hex(4)
+    if not a.no_marker:
+        text += (
+            f" When you are completely finished, end your reply with a line that is"
+            f" exactly the word DONE, a dash, and the id {nonce}, with no spaces."
+        )
+        state_file(a.pane).write_text(json.dumps({"marker": f"DONE-{nonce}"}))
+        print(f"marker: DONE-{nonce}")
     tmux("send-keys", "-t", a.pane, "-l", text)
     time.sleep(1)  # let the TUI ingest the paste before submitting
     tmux("send-keys", "-t", a.pane, "Enter")
     return 0
 
 
-def pane_done(pane: str, marker: str, tail: int) -> bool:
-    lines = [
-        ln for ln in tmux("capture-pane", "-p", "-t", pane).splitlines() if ln.strip()
-    ]
-    pat = re.compile(rf"^\s*[•●>]?\s*{re.escape(marker)}\.?\s*$")
-    return any(pat.match(ln) for ln in lines[-tail:])
+def pane_done(pane: str, marker: str) -> bool:
+    # -J joins wrapped lines, so a long echoed prompt can't yield a bare marker line.
+    out = tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", pane)
+    pat = re.compile(rf"^\s*[•●]?\s*`?{re.escape(marker)}`?\.?\s*$")
+    return any(pat.match(ln) for ln in out.splitlines())
+
+
+def marker_for(pane: str, override: str | None) -> str:
+    if override:
+        return override
+    f = state_file(pane)
+    if not f.exists():
+        raise SystemExit(
+            f"no recorded marker for {pane}: send through this script or pass --marker"
+        )
+    marker: str = json.loads(f.read_text())["marker"]
+    return marker
 
 
 def cmd_wait(a: argparse.Namespace) -> int:
     targets = []
     for spec in a.targets:
-        pane, _, file = spec.partition(":")
-        targets.append((pane, Path(file) if file else None))
+        # '=' separates pane and file: tmux targets themselves contain ':' (main:7.1).
+        pane, _, file = spec.partition("=")
+        targets.append((pane, Path(file) if file else None, marker_for(pane, a.marker)))
     deadline = time.monotonic() + a.timeout
     pending = set(range(len(targets)))
     while pending:
         for i in sorted(pending):
-            pane, file = targets[i]
-            if (file is None or file.exists()) and pane_done(pane, a.marker, a.tail):
+            pane, file, marker = targets[i]
+            if (file is None or file.exists()) and pane_done(pane, marker):
                 print(f"done: {pane}" + (f" -> {file}" if file else ""), flush=True)
                 pending.discard(i)
         if not pending:
@@ -101,12 +137,16 @@ def main() -> int:
     s.add_argument("pane")
     s.add_argument("text", nargs="?")
     s.add_argument("--file")
+    s.add_argument(
+        "--no-marker",
+        action="store_true",
+        help="send the text as-is, without the DONE-<id> instruction",
+    )
     s.set_defaults(fn=cmd_send)
     w = sub.add_parser("wait")
-    w.add_argument("targets", nargs="+", help="PANE or PANE:OUTPUT_FILE")
+    w.add_argument("targets", nargs="+", help="PANE or PANE=OUTPUT_FILE")
     w.add_argument("--timeout", type=parse_duration, default=parse_duration("3h"))
-    w.add_argument("--marker", default="DONE")
-    w.add_argument("--tail", type=int, default=15)
+    w.add_argument("--marker", help="override the marker recorded by send")
     w.add_argument("--interval", type=float, default=30)
     w.set_defaults(fn=cmd_wait)
     a = p.parse_args()

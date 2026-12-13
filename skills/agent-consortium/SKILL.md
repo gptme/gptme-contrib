@@ -57,7 +57,7 @@ questions for the decision-maker.
 ### 1. Independent round
 Send every member the same prompt: "Read brief.md and do what it says. Work independently: do
 not read anything under `<dir>/` except your own output file. Write to `<dir>/<member>.md`.
-Reply with a 5-line summary and the line DONE."
+Reply with a 5-line summary." (`consortium.py send` appends the completion marker.)
 
 ### 2. Cross-critique round
 Each member reads the other draft(s) and writes `<dir>/<member>-critique.md` with three parts:
@@ -105,14 +105,15 @@ literal text plus Enter, and waits for a DONE marker in the pane and/or an outpu
 ```bash
 S=skills/agent-consortium/scripts/consortium.py
 $S panes                                      # list panes in this tmux window
-$S send %50 "Read brief.md and do what it says ... reply DONE"
+$S send %50 "Read brief.md and do what it says ..."   # prints marker: DONE-<id>
 $S send %51 --file round2-prompt.txt          # prompt read from a file (kept single-line)
-$S wait %50:out/neon.md %51:out/astra.md --timeout 3h   # pane:file pairs; both must finish
+$S wait %50=out/neon.md %51=out/astra.md --timeout 3h   # pane=file pairs; both must finish
 ```
 
-`wait` treats a member as finished when its output file exists **and** the pane's last lines show
-a line that is exactly `DONE`. It only looks at the screen bottom, so an old DONE further up the
-scrollback doesn't count.
+Every `send` appends an instruction to end the reply with `DONE-<id>`, using a fresh id, and
+records it per pane. `wait` treats a member as finished when its output file exists **and** the
+pane shows that exact line. A DONE left over from an earlier round, or a member that created its
+file early and is still editing it, doesn't count.
 
 **B. Headless.** Use this for scripted or background runs:
 
