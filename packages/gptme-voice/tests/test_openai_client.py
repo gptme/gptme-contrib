@@ -1687,3 +1687,124 @@ def test_audio_delta_handled_for_ga_and_beta_event_names(event_type: str) -> Non
         assert received == [b"\x01\x02"]
 
     asyncio.run(_exercise())
+
+
+def _quiet_client() -> tuple[OpenAIRealtimeClient, list[str], list[bytes], list[str]]:
+    sent: list[str] = []
+    audio: list[bytes] = []
+    cleared: list[str] = []
+
+    async def _on_audio(data: bytes) -> None:
+        audio.append(data)
+
+    async def _on_speech_started() -> None:
+        cleared.append("clear")
+
+    client = OpenAIRealtimeClient(
+        api_key="test-key", on_audio=_on_audio, on_speech_started=_on_speech_started
+    )
+
+    async def _record(event_type: str, data: dict) -> None:
+        sent.append(event_type)
+
+    client._send_event = _record  # type: ignore[method-assign]
+    return client, sent, audio, cleared
+
+
+def _user_said(text: str) -> dict:
+    return {
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": text,
+        "item_id": "item",
+    }
+
+
+_DELTA = {
+    "type": "response.output_audio.delta",
+    "delta": base64.b64encode(b"pcm").decode(),
+}
+
+
+def test_explicit_silence_request_produces_no_audible_reply() -> None:
+    """2026-12-13 call: two spoken acknowledgements after a request for quiet."""
+
+    async def _exercise() -> None:
+        client, sent, audio, cleared = _quiet_client()
+        # Server VAD starts the reply before the transcript arrives.
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event({"type": "response.created", "response": {}})
+        cleared.clear()
+        await client._handle_event(
+            _user_said(
+                "Still looking. Please don't reply. Please don't interrupt me "
+                "straight away. Let me think."
+            )
+        )
+        assert sent == ["response.cancel"]
+        assert cleared == ["clear"]
+        await client._handle_event(_DELTA)
+        await client._handle_event({"type": "response.done", "response": {}})
+        # The correction turn and mumbling while thinking stay silent.
+        for text in ("I meant stay completely silent.", "Hmm, that one is older."):
+            sent.clear()
+            await client._handle_event({"type": "input_audio_buffer.speech_started"})
+            await client._handle_event({"type": "response.created", "response": {}})
+            await client._handle_event(_DELTA)
+            await client._handle_event(_user_said(text))
+            await client._handle_event({"type": "response.done", "response": {}})
+            assert sent == ["response.cancel"]
+        assert audio == []
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize(
+    "release", ["Okay Bob, what do you think?", "Alright, bye for now."]
+)
+def test_invitation_or_farewell_releases_the_hold(release: str) -> None:
+    async def _exercise() -> None:
+        client, sent, audio, _ = _quiet_client()
+        await client._handle_event(_user_said("Let me think, don't reply."))
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event({"type": "response.done", "response": {}})
+        sent.clear()
+        await client._handle_event(_user_said(release))
+        # The releasing turn's own response was cancelled, so ask again.
+        assert sent == ["response.create"]
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event(_DELTA)
+        assert sent == ["response.create"]
+        assert audio == [b"pcm"]
+
+    asyncio.run(_exercise())
+
+
+def test_release_before_reply_starts_does_not_double_respond() -> None:
+    async def _exercise() -> None:
+        client, sent, _, _ = _quiet_client()
+        await client._handle_event(_user_said("Shh, let me think."))
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        sent.clear()
+        # Transcript beats response.created: server VAD will still reply.
+        await client._handle_event(_user_said("Okay, go ahead."))
+        assert sent == []
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Please don't reply. Let me think.", True),
+        ("stay completely silent", True),
+        ("Let me think... okay, go ahead.", False),
+        ("Go ahead. Actually wait, let me think.", True),
+        ("What's on the dashboard today?", None),
+        ("I don't think so.", None),
+    ],
+)
+def test_silence_transition_phrases(text: str, expected: bool | None) -> None:
+    from gptme_voice.realtime.openai_client import _silence_transition
+
+    assert _silence_transition(text) is expected

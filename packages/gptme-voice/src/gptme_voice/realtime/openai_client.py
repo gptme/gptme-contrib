@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -344,6 +345,44 @@ def _typed_response_tag(event: dict) -> str | None:
     return metadata.get(_TYPED_RESPONSE_KEY) if isinstance(metadata, dict) else None
 
 
+# An explicit request for quiet holds all model speech until the caller
+# clearly invites a reply or says goodbye. The model's own judgement is not
+# enough: it acknowledges the request ("Sure, take your time"), which is the
+# interruption the caller asked to avoid. Phrase lists, not a classifier: a
+# missed release costs the caller one invitation; a missed request costs an
+# interruption.
+_SILENCE_REQUEST = re.compile(
+    r"\b(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)"
+    r"|\b(?:stay|be|keep)\s+(?:completely\s+|totally\s+|really\s+)?"
+    r"(?:silent|quiet)"
+    r"|\bquiet\s+mode\b|\blet\s+me\s+think\b|\bstop\s+talking\b"
+    r"|\bsh+h\b|\bhush\b",
+    re.IGNORECASE,
+)
+_SILENCE_RELEASE = re.compile(
+    r"\bgo\s+ahead\b|\byou\s+can\s+(?:talk|speak|reply|respond|answer)\b"
+    r"|\b(?:ok(?:ay)?|hey)[,.]?\s+bob\b|\bwhat\s+do\s+you\s+think\b"
+    r"|\bare\s+you\s+(?:still\s+)?there\b|\bi'?m\s+(?:done|back|ready)\b"
+    r"|\byour\s+turn\b|\bover\s+to\s+you\b"
+    r"|\b(?:good)?bye\b|\bgood\s+night\b|\btalk\s+(?:to\s+you\s+)?later\b"
+    r"|\bhang\s+up\b|\bend\s+(?:the\s+)?call\b",
+    re.IGNORECASE,
+)
+
+
+def _silence_transition(transcript: str) -> bool | None:
+    """True to hold speech, False to release it, None for no explicit cue.
+
+    When one utterance holds both cues, the later one wins ("let me think...
+    okay, go ahead" releases).
+    """
+    hold = [m.end() for m in _SILENCE_REQUEST.finditer(transcript)]
+    release = [m.end() for m in _SILENCE_RELEASE.finditer(transcript)]
+    if not hold and not release:
+        return None
+    return max(hold, default=-1) > max(release, default=-1)
+
+
 class OpenAIRealtimeClient:
     """
     WebSocket client for OpenAI Realtime API.
@@ -510,6 +549,11 @@ class OpenAIRealtimeClient:
         # tool finishing during the teardown drain must not request one.
         self._closing = False
         self._responding = False  # True while AI is generating a response
+        # Caller asked for quiet: drop model audio, cancel responses.
+        self._quiet = False
+        # A response cancelled by the hold since the caller last spoke; the
+        # releasing turn's own response is usually among them.
+        self._quiet_cancelled_turn = False
         # Set between response.done and the next response.created.
         self._response_idle = asyncio.Event()
         self._response_idle.set()
@@ -1485,6 +1529,30 @@ class OpenAIRealtimeClient:
         except Exception:
             logger.exception("Function call handling failed")
 
+    async def _update_quiet(self, transcript: str) -> None:
+        """Enter or leave the caller-requested quiet hold.
+
+        Entering cancels the response the caller's own turn triggered (server
+        VAD usually starts it before this transcript arrives) and clears
+        playback through the barge-in callback, so nothing already queued is
+        heard. Later responses are cancelled on ``response.created``.
+        """
+        transition = _silence_transition(transcript)
+        if transition is None or transition == self._quiet:
+            return
+        self._quiet = transition
+        if not transition:
+            logger.info("Caller released the quiet hold")
+            if self._quiet_cancelled_turn and not self._responding:
+                self._quiet_cancelled_turn = False
+                await self._send_event("response.create", {})
+            return
+        logger.info("Caller asked for quiet: holding speech")
+        if self._responding or self._response_requested:
+            await self._send_event("response.cancel", {})
+        if self.on_speech_started:
+            await self._call_callback(self.on_speech_started)
+
     async def _handle_event(self, event: dict) -> None:
         """Handle an event from OpenAI Realtime API."""
         event_type = event.get("type", "")
@@ -1497,7 +1565,7 @@ class OpenAIRealtimeClient:
 
         # Audio output chunk (handle both old and new event names)
         if event_type in ("response.audio.delta", "response.output_audio.delta"):
-            if self.on_audio:
+            if self.on_audio and not self._quiet:
                 audio_b64 = event.get("delta", "")
                 audio_data = base64.b64decode(audio_b64)
                 await self._call_callback(self.on_audio, audio_data)
@@ -1534,6 +1602,7 @@ class OpenAIRealtimeClient:
             item_id = event.get("item_id")
             if transcript:
                 logger.info(f"User: {transcript}")
+                await self._update_quiet(transcript)
                 if self.on_user_transcript:
                     await self._call_callback(
                         self.on_user_transcript, transcript, item_id
@@ -1542,6 +1611,7 @@ class OpenAIRealtimeClient:
         # VAD events
         elif event_type == "input_audio_buffer.speech_started":
             logger.debug("Speech detected")
+            self._quiet_cancelled_turn = False
             if self.on_speech_started:
                 await self._call_callback(self.on_speech_started)
         elif event_type == "input_audio_buffer.speech_stopped":
@@ -1560,6 +1630,9 @@ class OpenAIRealtimeClient:
 
         # Response lifecycle — mute mic while responding
         elif event_type == "response.created":
+            if self._quiet:
+                await self._send_event("response.cancel", {})
+                self._quiet_cancelled_turn = True
             self._responding = True
             self._response_requested = False
             self._response_idle.clear()
