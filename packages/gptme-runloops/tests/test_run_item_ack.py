@@ -969,3 +969,49 @@ def test_normal_post_session_replays_late_ack_after_cleanup_timeout(
     run_post_session(plan, item, outcome, config, hooks)
     assert timeouts == [25, 25], "normal replay must get its own bounded attempt"
     assert not ack_present[0], "late acknowledgement was dropped after timeout"
+
+
+def test_ordinary_exception_replays_late_ack_with_fresh_budget(tmp_path, monkeypatch):
+    """Only interruption shares the stop budget; a RuntimeError has no deadline."""
+    from concurrent.futures import Future
+
+    from gptme_runloops import assigned_issue_ack, run_item
+
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    outcome = execute_plan(plan, item, config, make_hooks(run_cmd=fake))
+    future = Future()
+    timeouts = []
+    ack_present = [False]
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            timeouts.append(kwargs["timeout"])
+            if not future.done():
+                clock[0] += 25
+                ack_present[0] = True
+                future.set_result("{}")
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            ack_present[0] = False
+            return subprocess.CompletedProcess(argv, 0)
+        return fake(argv, **kwargs)
+
+    def failing_post_session(*args, **kwargs):
+        raise RuntimeError("post-session bug")
+
+    monkeypatch.setattr(run_item, "_run_post_session", failing_post_session)
+    hooks = make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"])
+    outcome.late_ack_cleanup.bind(
+        future,
+        lambda deadline: assigned_issue_ack.run_assigned_issue_ack(
+            item, plan, config, hooks, cleanup_deadline=deadline
+        ),
+    )
+    with pytest.raises(RuntimeError, match="post-session bug"):
+        run_post_session(plan, item, outcome, config, hooks)
+    assert timeouts == [25, 25], "a non-interrupt exception reused the stop budget"
+    assert not ack_present[0], "late acknowledgement was dropped after timeout"

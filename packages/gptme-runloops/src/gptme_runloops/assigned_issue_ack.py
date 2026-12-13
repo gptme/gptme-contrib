@@ -71,17 +71,19 @@ class LateAckCleanup:
         )
 
     def release(self) -> None:
-        # While unwinding, replay shares the preceding cleanup's stop budget.
-        # Normal completion and off-thread callbacks get a fresh bounded attempt.
+        # While unwinding an interruption (SIGTERM arrives as SystemExit, or
+        # KeyboardInterrupt), replay shares the preceding cleanup's stop budget.
+        # An ordinary Exception has no stop deadline, so like normal completion
+        # and off-thread callbacks it gets a fresh bounded attempt.
         self._enable.set()
         if (
             self._future is not None
             and self._future.done()
             and not self._done_before_caller_cleanup
         ):
-            self._run_once(
-                self._caller_cleanup_deadline if sys.exc_info()[0] is not None else None
-            )
+            exc_type = sys.exc_info()[0]
+            interrupted = exc_type is not None and not issubclass(exc_type, Exception)
+            self._run_once(self._caller_cleanup_deadline if interrupted else None)
 
 
 def release_late_ack_cleanup(holder: LateAckCleanup | None) -> None:
