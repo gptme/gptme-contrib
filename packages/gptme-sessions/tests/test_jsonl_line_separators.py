@@ -111,8 +111,14 @@ def test_lesson_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sep: str
 
 
 @pytest.mark.parametrize("sep", SEPARATORS)
-def test_pm_work_items(tmp_path: Path, sep: str) -> None:
+def test_pm_work_items(tmp_path: Path, sep: str, monkeypatch: pytest.MonkeyPatch) -> None:
     item = {"title": f"a{sep}b"}
     path = _write(tmp_path / "work.jsonl", [item])
+    read_text = Path.read_text
+
+    def latin1_locale(self: Path, encoding: str | None = None) -> str:
+        return read_text(self, encoding=encoding or "latin-1")
+
+    monkeypatch.setattr(Path, "read_text", latin1_locale)
 
     assert _pm_items(str(path)) == [item]

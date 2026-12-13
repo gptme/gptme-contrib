@@ -104,7 +104,11 @@ def _pm_items(path: str) -> list[dict[str, Any]]:
     if not path:
         return []
     try:
-        return [_object(line) for line in Path(path).read_text().split("\n") if line.strip()]
+        return [
+            _object(line)
+            for line in Path(path).read_text(encoding="utf-8").split("\n")
+            if line.strip()
+        ]
     except (OSError, UnicodeError):
         return []
 
