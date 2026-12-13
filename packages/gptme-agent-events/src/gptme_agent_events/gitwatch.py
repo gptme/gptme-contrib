@@ -153,7 +153,9 @@ class GitWatcher:
             # registration count as changed (the push may precede the event).
             first = dirs is None
             previous_sweep = self._swept.get(common, since)
-            self._swept[common] = self.clock()
+            # The first pass reads only loose-ref dirs, so packed refs pushed
+            # since registration are left for the next sweep: floor it at since.
+            self._swept[common] = since if first else self.clock()
             dirs = self._ref_dirs[common] = {}
             for root, _subdirs, _files in os.walk(refs_root):
                 try:

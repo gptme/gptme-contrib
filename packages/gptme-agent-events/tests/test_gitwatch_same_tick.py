@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -115,3 +116,22 @@ def test_full_sweep_skips_remote_reflogs_untouched_since_last_sweep(repo, tmp_pa
     # publisher by 126 MB; an untouched reflog has nothing to report.
     assert old not in w._logs
     assert old not in w._reported
+
+
+def test_packed_push_before_a_late_first_poll_is_reported_by_full_sweep(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    now = [time.time()]
+    w = GitWatcher(slack=120, clock=lambda: now[0])
+    common = w.watch(str(repo))
+    assert common is not None
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("pack-refs", "--all", "--prune", cwd=repo)
+    rd = common / "refs" / "remotes" / "origin"
+    if rd.exists():
+        rd.rmdir()  # older Git versions leave empty loose-ref directories
+    now[0] += 300  # first poll lands well after registration
+    assert [e.kind for e in w.poll()] == ["commit"]  # loose-dir pass misses the push
+    assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s1")]
