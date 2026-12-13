@@ -1909,13 +1909,18 @@ class VoiceServer:
             )
 
         recent_call = await self._consume_recent_call(caller_id, consume=consume_recent)
-        if recent_call:
+        instructions = _build_resume_instructions(
+            instructions,
+            recent_call,
+            self.resume_window_seconds,
+        )
+        # A caller who never spoke still needs a greeting on redial, but keep
+        # the prior assistant speech so a partially delivered brief isn't lost.
+        if recent_call and any(
+            turn.role == "user" and turn.text.strip() for turn in recent_call.transcript
+        ):
             return SessionBootstrap(
-                instructions=_build_resume_instructions(
-                    instructions,
-                    recent_call,
-                    self.resume_window_seconds,
-                ),
+                instructions=instructions,
                 should_greet_first=False,
             )
 
