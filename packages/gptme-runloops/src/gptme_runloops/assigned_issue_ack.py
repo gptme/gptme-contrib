@@ -17,6 +17,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _is_interrupted(exc: BaseException | None) -> bool:
+    """Keep the stop deadline even if finalization masks an interruption."""
+    pending = [exc] if exc is not None else []
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if not isinstance(current, Exception):
+            return True
+        # Suppression only affects traceback display, not the stop deadline.
+        for chained in (current.__context__, current.__cause__):
+            if chained is not None:
+                pending.append(chained)
+    return False
+
+
 class LateAckCleanup:
     """Hold abandoned-waiter cleanup until the delivery check has run.
 
@@ -71,17 +89,19 @@ class LateAckCleanup:
         )
 
     def release(self) -> None:
-        # While unwinding, replay shares the preceding cleanup's stop budget.
-        # Normal completion and off-thread callbacks get a fresh bounded attempt.
+        # While unwinding an interruption (SIGTERM arrives as SystemExit, or
+        # KeyboardInterrupt), including one masked by a finalization error,
+        # replay shares the preceding cleanup's stop budget.
+        # An ordinary Exception has no stop deadline, so like normal completion
+        # and off-thread callbacks it gets a fresh bounded attempt.
         self._enable.set()
         if (
             self._future is not None
             and self._future.done()
             and not self._done_before_caller_cleanup
         ):
-            self._run_once(
-                self._caller_cleanup_deadline if sys.exc_info()[0] is not None else None
-            )
+            interrupted = _is_interrupted(sys.exc_info()[1])
+            self._run_once(self._caller_cleanup_deadline if interrupted else None)
 
 
 def release_late_ack_cleanup(holder: LateAckCleanup | None) -> None:

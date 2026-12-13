@@ -873,8 +873,12 @@ def test_interruption_before_post_session_releases_late_ack_gate(tmp_path, monke
 
 
 @pytest.mark.parametrize("first_cleanup_seconds", [20, 25])
+@pytest.mark.parametrize("interruption", [SystemExit(143), KeyboardInterrupt()])
+@pytest.mark.parametrize(
+    "exception_chain", ["direct", "context", "cause", "suppressed", "cycle"]
+)
 def test_waiter_finishing_during_cleanup_shares_stop_budget(
-    tmp_path, monkeypatch, first_cleanup_seconds
+    tmp_path, monkeypatch, first_cleanup_seconds, interruption, exception_chain
 ):
     """Replay must not spend a second 25s before claim release on interruption."""
     from concurrent.futures import Future
@@ -906,10 +910,26 @@ def test_waiter_finishing_during_cleanup_shares_stop_budget(
                 item, plan, config, hooks, cleanup_deadline=deadline
             ),
         )
-        raise SystemExit(143)
+        if exception_chain == "direct":
+            raise interruption
+        if exception_chain == "cause":
+            # Explicit cause without implicit context must also retain the stop.
+            raise RuntimeError("finalization failed") from interruption
+        try:
+            raise interruption
+        except BaseException:
+            if exception_chain == "suppressed":
+                raise RuntimeError("finalization failed") from None
+            if exception_chain == "cycle":
+                # Exception chains can be cyclic; traversal must still terminate.
+                outer = RuntimeError("finalization failed")
+                outer.__cause__ = outer
+                raise outer
+            raise RuntimeError("finalization failed")
 
     monkeypatch.setattr(run_item, "_execute_plan", interrupted_execute)
-    with pytest.raises(SystemExit) as exc:
+    expected = type(interruption) if exception_chain == "direct" else RuntimeError
+    with pytest.raises(expected) as exc:
         run_work_file(
             _write_work_file(tmp_path, item),
             config,
@@ -920,7 +940,8 @@ def test_waiter_finishing_during_cleanup_shares_stop_budget(
             ),
             backend="codex",
         )
-    assert exc.value.code == 143
+    if isinstance(exc.value, SystemExit):
+        assert exc.value.code == 143
     assert fake.find("work-abandon")
     assert clock[0] - 100 <= 25, "serial cleanup exhausted the service stop budget"
     assert timeouts == ([25, 5] if first_cleanup_seconds == 20 else [25])
@@ -967,4 +988,63 @@ def test_normal_post_session_replays_late_ack_after_cleanup_timeout(
     )
     run_post_session(plan, item, outcome, config, hooks)
     assert timeouts == [25, 25], "normal replay must get its own bounded attempt"
+    assert not ack_present[0], "late acknowledgement was dropped after timeout"
+
+
+@pytest.mark.parametrize("chain", ["none", "ordinary", "cycle"])
+def test_non_interrupt_exception_chain_has_no_stop_deadline(chain):
+    from gptme_runloops.assigned_issue_ack import _is_interrupted
+
+    exc = RuntimeError("ordinary failure")
+    if chain == "ordinary":
+        exc.__cause__ = OSError("another ordinary failure")
+    elif chain == "cycle":
+        exc.__context__ = exc
+    assert not _is_interrupted(exc)
+    assert not _is_interrupted(None)
+
+
+def test_ordinary_exception_replays_late_ack_with_fresh_budget(tmp_path, monkeypatch):
+    """Only interruption shares the stop budget; a RuntimeError has no deadline."""
+    from concurrent.futures import Future
+
+    from gptme_runloops import assigned_issue_ack, run_item
+
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    outcome = execute_plan(plan, item, config, make_hooks(run_cmd=fake))
+    future = Future()
+    timeouts = []
+    ack_present = [False]
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            timeouts.append(kwargs["timeout"])
+            if not future.done():
+                clock[0] += 25
+                ack_present[0] = True
+                future.set_result("{}")
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            ack_present[0] = False
+            return subprocess.CompletedProcess(argv, 0)
+        return fake(argv, **kwargs)
+
+    def failing_post_session(*args, **kwargs):
+        raise RuntimeError("post-session bug")
+
+    monkeypatch.setattr(run_item, "_run_post_session", failing_post_session)
+    hooks = make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"])
+    outcome.late_ack_cleanup.bind(
+        future,
+        lambda deadline: assigned_issue_ack.run_assigned_issue_ack(
+            item, plan, config, hooks, cleanup_deadline=deadline
+        ),
+    )
+    with pytest.raises(RuntimeError, match="post-session bug"):
+        run_post_session(plan, item, outcome, config, hooks)
+    assert timeouts == [25, 25], "a non-interrupt exception reused the stop budget"
     assert not ack_present[0], "late acknowledgement was dropped after timeout"
