@@ -3,13 +3,51 @@
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .run_item import ItemPlan, RunItem, RunItemConfig, RunItemHooks
 
 logger = logging.getLogger(__name__)
+
+
+class LateAckCleanup:
+    """Hold abandoned-waiter cleanup until the delivery check has run.
+
+    ``add_done_callback`` runs the callback immediately when the future is
+    already done. That can fire during registration, before
+    ``run_post_session`` checks delivery. Bind the cleanup here, then
+    :meth:`release` after that check (or on the execute_plan exception path).
+    """
+
+    def __init__(self) -> None:
+        self._enable = threading.Event()
+
+    def bind(self, future: Future[Any], cleanup: Callable[[], object]) -> None:
+        enable = self._enable
+
+        def _on_done(
+            _f: Future[Any],
+            _enable: threading.Event = enable,
+            _cleanup: Callable[[], object] = cleanup,
+        ) -> None:
+            if _enable.is_set():
+                _cleanup()
+
+        future.add_done_callback(_on_done)
+
+    def release(self) -> None:
+        self._enable.set()
+
+
+def release_late_ack_cleanup(holder: LateAckCleanup | None) -> None:
+    if holder is not None:
+        holder.release()
+
 
 # ``--cleanup`` only reads and removes the acknowledgement reaction, and it is
 # also the interruption (SIGTERM) path. Leave five seconds for finalization under

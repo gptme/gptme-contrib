@@ -385,12 +385,10 @@ def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
         return original_touch(path, *args, **kwargs)
 
     cleanups = []
-    cleaned = threading.Event()
 
     def run_cmd(argv, **kwargs):
         if argv[0] == "ack-hook" and "--cleanup" in argv:
             cleanups.append(argv)
-            cleaned.set()
         elif argv[0] == "ack-hook":
             release.wait(10)  # models a waiter blocked until its own max-wait
             return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
@@ -398,23 +396,25 @@ def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "touch", touch)
     monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.2)
+    config = make_config(tmp_path)
+    hooks = make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"])
     started = time.monotonic()
     try:
-        outcome = execute_plan(
-            plan,
-            item,
-            make_config(tmp_path),
-            make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
-        )
+        outcome = execute_plan(plan, item, config, hooks)
         elapsed = time.monotonic() - started
         assert not cleanups  # the waiter is still live, nothing to clean yet
+        run_post_session(plan, item, outcome, config, hooks)
+        assert len(cleanups) == 1  # post-session cleanup, waiter still blocked
     finally:
         release.set()
     assert outcome.exit_code == 0
     assert outcome.ack_result_json == ""
     assert elapsed < 5
     # An ack the abandoned waiter posts late is still cleaned up.
-    assert cleaned.wait(5)
+    deadline = time.monotonic() + 5
+    while len(cleanups) < 2 and time.monotonic() < deadline:
+        threading.Event().wait(0.05)
+    assert len(cleanups) == 2
 
 
 def test_waiter_finishing_at_timeout_preserves_result_and_cleanup_order(
@@ -467,6 +467,70 @@ def test_waiter_finishing_at_timeout_preserves_result_and_cleanup_order(
     assert timed_out == [True]
     assert json.loads(outcome.ack_result_json) == {"acked": True}
     assert events == [], "cleanup must not precede the delivery check"
+    run_post_session(plan, item, outcome, config, hooks)
+    assert events == ["delivery", "cleanup"]
+
+
+def test_abandoned_callback_does_not_cleanup_before_delivery_check(
+    tmp_path, monkeypatch
+):
+    """done() false after a timed join still must not clean up before delivery.
+
+    Completing between done() and add_done_callback runs the callback
+    synchronously during registration (advisory P1 3228b270 on #3179).
+    """
+    from concurrent.futures import Future
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    original_result = Future.result
+    original_done = Future.done
+    timed_out = []
+    events = []
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def result(self, timeout=None):
+        if timeout is not None and not timed_out:
+            original_result(self, timeout=5)
+            timed_out.append(True)
+            raise FuturesTimeoutError
+        return original_result(self, timeout=timeout)
+
+    def done(self):
+        if timed_out:
+            return False
+        return original_done(self)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            if "--cleanup" in argv:
+                events.append("cleanup")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        if argv[0] == "delivery-hook":
+            events.append("delivery")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"outcome":"handled"}')
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(Future, "result", result)
+    monkeypatch.setattr(Future, "done", done)
+    hooks = make_hooks(
+        run_cmd=run_cmd,
+        assigned_issue_ack=["ack-hook"],
+        delivery_check=["delivery-hook"],
+    )
+    outcome = execute_plan(plan, item, config, hooks)
+    assert timed_out == [True]
+    assert outcome.ack_result_json == ""
+    assert events == [], "abandon callback must not clean up before delivery"
     run_post_session(plan, item, outcome, config, hooks)
     assert events == ["delivery", "cleanup"]
 

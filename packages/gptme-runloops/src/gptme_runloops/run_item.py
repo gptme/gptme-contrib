@@ -149,6 +149,8 @@ from gptme_runloops.worker_records import (
     write_worker_result_manifest,
 )
 
+from .assigned_issue_ack import LateAckCleanup
+from .assigned_issue_ack import release_late_ack_cleanup as _release_late_ack_cleanup
 from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
@@ -1841,6 +1843,11 @@ class RunItemOutcome:
     #: retry budget (gptme/gptme#3531, 2026-08-17: three auth deaths in 50min
     #: burned the budget and each restart began from scratch).
     infra_failure: str | None = None
+    #: Gate for abandoned-waiter ack cleanup. ``None`` when no waiter was
+    #: abandoned. Compare/repr excluded: it is a live Event, not observed state.
+    late_ack_cleanup: LateAckCleanup | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def _find_arc(
@@ -1989,6 +1996,7 @@ def execute_plan(
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
+    late_ack_cleanup = LateAckCleanup()
     try:
         return _execute_plan(
             plan,
@@ -2001,11 +2009,13 @@ def execute_plan(
             ack_result_json=ack_result_json,
             started_epoch=started_epoch,
             started_iso=started_iso,
+            late_ack_cleanup=late_ack_cleanup,
         )
     except BaseException:
         # The inner ExitStack has joined the waiter before this cleanup, even
         # if trajectory resolution or backend inspection failed afterwards.
         _run_assigned_issue_ack(item, plan, config, hooks, started_iso=started_iso)
+        late_ack_cleanup.release()
         raise
 
 
@@ -2021,6 +2031,7 @@ def _execute_plan(
     ack_result_json: str,
     started_epoch: int,
     started_iso: str,
+    late_ack_cleanup: LateAckCleanup,
 ) -> RunItemOutcome:
     copilot_pre = None
     codex_pre = None
@@ -2134,12 +2145,13 @@ def _execute_plan(
                         ack_result_json = ack_future.result()
                     else:
                         ack_abandoned = True
-                        # The waiter may still post its ack after the post-run
-                        # cleanup has already run. Clean up again once it ends.
-                        ack_future.add_done_callback(
-                            lambda _f: _run_assigned_issue_ack(
+                        # Late-ack cleanup must wait until after the delivery
+                        # check. A done callback can run synchronously here.
+                        late_ack_cleanup.bind(
+                            ack_future,
+                            lambda: _run_assigned_issue_ack(
                                 item, plan, config, hooks, started_iso=started_iso
-                            )
+                            ),
                         )
                         _log(
                             "WARN: ack waiter still running after a failed stop "
@@ -2238,6 +2250,7 @@ def _execute_plan(
         session_ran=session_ran,
         timed_out=timed_out,
         infra_failure=infra_failure,
+        late_ack_cleanup=late_ack_cleanup,
     )
 
 
@@ -2752,6 +2765,7 @@ def run_post_session(
         _run_assigned_issue_ack(
             item, plan, config, hooks, started_iso=outcome.started_iso
         )
+        _release_late_ack_cleanup(outcome.late_ack_cleanup)
 
 
 def _run_post_session(
@@ -4004,6 +4018,7 @@ def run_work_file(
                     _run_assigned_issue_ack(
                         item, plan, config, hooks, started_iso=item_outcome.started_iso
                     )
+                    _release_late_ack_cleanup(item_outcome.late_ack_cleanup)
                     deferred_items += 1
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)
