@@ -2131,6 +2131,13 @@ def _execute_plan(
                     )
                 except FuturesTimeoutError:
                     ack_abandoned = True
+                    # The waiter may still post its ack after the post-run
+                    # cleanup has already run. Clean up again once it ends.
+                    ack_future.add_done_callback(
+                        lambda _f: _run_assigned_issue_ack(
+                            item, plan, config, hooks, started_iso=started_iso
+                        )
+                    )
                     _log(
                         "WARN: assigned-issue ack waiter still running "
                         f"{ACK_UNSIGNALLED_JOIN_SECONDS:g}s after a failed shutdown "

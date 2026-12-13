@@ -384,8 +384,14 @@ def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
             raise OSError("temporary filesystem full")
         return original_touch(path, *args, **kwargs)
 
+    cleanups = []
+    cleaned = threading.Event()
+
     def run_cmd(argv, **kwargs):
-        if argv[0] == "ack-hook" and "--cleanup" not in argv:
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            cleanups.append(argv)
+            cleaned.set()
+        elif argv[0] == "ack-hook":
             release.wait(10)  # models a waiter blocked until its own max-wait
             return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
         return fake(argv, **kwargs)
@@ -401,11 +407,14 @@ def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
             make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
         )
         elapsed = time.monotonic() - started
+        assert not cleanups  # the waiter is still live, nothing to clean yet
     finally:
         release.set()
     assert outcome.exit_code == 0
     assert outcome.ack_result_json == ""
     assert elapsed < 5
+    # An ack the abandoned waiter posts late is still cleaned up.
+    assert cleaned.wait(5)
 
 
 def test_interruption_while_collecting_ack_still_cleans_up(tmp_path, monkeypatch):
