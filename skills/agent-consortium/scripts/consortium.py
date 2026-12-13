@@ -11,9 +11,11 @@ Each `send` appends a completion instruction with a fresh id and records it in
 $XDG_STATE_HOME/agent-consortium/. The member must end its reply with a line
 `DONE-<id>`. The instruction spells the marker out in words, so the exact string never
 appears in the echoed prompt. `wait` returns once every pane shows that exact line
-(wrapped lines joined) AND the optional output file exists, so a DONE left over from an
-earlier round never counts. Exit code 0 when all finished, 1 on timeout. Panes are tmux
-pane ids (%50) or targets (main:7.1). `--marker` overrides the recorded marker.
+(wrapped lines joined) AND the optional output file exists, so a DONE left over from
+an earlier round never counts.
+Exit code 0 when all finished, 1 on timeout or when a member's pane disappears.
+Panes are tmux pane ids (%50) or targets (main:7.1). `--marker` overrides the
+recorded marker.
 """
 
 from __future__ import annotations
@@ -78,15 +80,25 @@ def cmd_send(a: argparse.Namespace) -> int:
         )
         state_file(a.pane).write_text(json.dumps({"marker": f"DONE-{nonce}"}))
         print(f"marker: DONE-{nonce}")
+    else:
+        # A stale marker from an earlier send must not satisfy a later wait.
+        state_file(a.pane).unlink(missing_ok=True)
     tmux("send-keys", "-t", a.pane, "-l", text)
     time.sleep(1)  # let the TUI ingest the paste before submitting
     tmux("send-keys", "-t", a.pane, "Enter")
     return 0
 
 
+class PaneGone(Exception):
+    pass
+
+
 def pane_done(pane: str, marker: str) -> bool:
     # -J joins wrapped lines, so a long echoed prompt can't yield a bare marker line.
-    out = tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", pane)
+    try:
+        out = tmux("capture-pane", "-p", "-J", "-S", "-200", "-t", pane)
+    except subprocess.CalledProcessError as e:
+        raise PaneGone(pane) from e
     pat = re.compile(rf"^\s*[•●]?\s*`?{re.escape(marker)}`?\.?\s*$")
     return any(pat.match(ln) for ln in out.splitlines())
 
@@ -111,10 +123,19 @@ def cmd_wait(a: argparse.Namespace) -> int:
         targets.append((pane, Path(file) if file else None, marker_for(pane, a.marker)))
     deadline = time.monotonic() + a.timeout
     pending = set(range(len(targets)))
+    failed = False
     while pending:
         for i in sorted(pending):
             pane, file, marker = targets[i]
-            if (file is None or file.exists()) and pane_done(pane, marker):
+            try:
+                finished = (file is None or file.exists()) and pane_done(pane, marker)
+            except PaneGone:
+                # The member's pane is gone (harness exited or window closed).
+                print(f"failed: {pane} (pane no longer exists)", flush=True)
+                pending.discard(i)
+                failed = True
+                continue
+            if finished:
                 print(f"done: {pane}" + (f" -> {file}" if file else ""), flush=True)
                 pending.discard(i)
         if not pending:
@@ -124,7 +145,7 @@ def cmd_wait(a: argparse.Namespace) -> int:
                 print(f"timeout: {targets[i][0]}", flush=True)
             return 1
         time.sleep(a.interval)
-    return 0
+    return 1 if failed else 0
 
 
 def main() -> int:
