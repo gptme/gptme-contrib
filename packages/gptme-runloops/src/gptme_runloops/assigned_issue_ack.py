@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -70,15 +71,17 @@ class LateAckCleanup:
         )
 
     def release(self) -> None:
-        # Replay on this thread shares the preceding cleanup's deadline. A
-        # later done callback runs off-thread with its own bounded attempt.
+        # While unwinding, replay shares the preceding cleanup's stop budget.
+        # Normal completion and off-thread callbacks get a fresh bounded attempt.
         self._enable.set()
         if (
             self._future is not None
             and self._future.done()
             and not self._done_before_caller_cleanup
         ):
-            self._run_once(self._caller_cleanup_deadline)
+            self._run_once(
+                self._caller_cleanup_deadline if sys.exc_info()[0] is not None else None
+            )
 
 
 def release_late_ack_cleanup(holder: LateAckCleanup | None) -> None:

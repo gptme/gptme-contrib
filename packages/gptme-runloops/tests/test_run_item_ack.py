@@ -925,3 +925,47 @@ def test_waiter_finishing_during_cleanup_shares_stop_budget(
     assert fake.find("work-abandon")
     assert clock[0] - 100 <= 25, "serial cleanup exhausted the service stop budget"
     assert timeouts == ([25, 5] if first_cleanup_seconds == 20 else [25])
+
+
+@pytest.mark.parametrize("first_cleanup_seconds", [20, 25])
+def test_normal_post_session_replays_late_ack_after_cleanup_timeout(
+    tmp_path, monkeypatch, first_cleanup_seconds
+):
+    """Normal completion has no service-stop deadline to drop a late ack for."""
+    from concurrent.futures import Future
+
+    from gptme_runloops import assigned_issue_ack
+
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    outcome = execute_plan(plan, item, config, make_hooks(run_cmd=fake))
+    future = Future()
+    timeouts = []
+    ack_present = [False]
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            timeouts.append(kwargs["timeout"])
+            if not future.done():
+                clock[0] += first_cleanup_seconds
+                ack_present[0] = True
+                future.set_result("{}")
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            ack_present[0] = False
+            return subprocess.CompletedProcess(argv, 0)
+        return fake(argv, **kwargs)
+
+    hooks = make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"])
+    outcome.late_ack_cleanup.bind(
+        future,
+        lambda deadline: assigned_issue_ack.run_assigned_issue_ack(
+            item, plan, config, hooks, cleanup_deadline=deadline
+        ),
+    )
+    run_post_session(plan, item, outcome, config, hooks)
+    assert timeouts == [25, 25], "normal replay must get its own bounded attempt"
+    assert not ack_present[0], "late acknowledgement was dropped after timeout"
