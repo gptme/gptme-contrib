@@ -90,3 +90,28 @@ def test_push_in_same_tick_is_reported_by_full_sweep(repo, tmp_path, packed):
         assert not rd.exists()
     assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s2")]
     assert w.poll(rediscover=True) == []  # not reported twice
+
+
+def test_full_sweep_skips_remote_reflogs_untouched_since_last_sweep(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    git("push", "-q", "origin", "main", "main:stale/old", cwd=repo)
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    old = common / "logs" / "refs" / "remotes" / "origin" / "stale" / "old"
+    hour_ago = int((w.clock() - 3600) * 1e9)
+    # A remote branch nobody pushed to lately, in its own loose-ref directory so
+    # the hot poll does not read it either.
+    for p in (old, common / "refs" / "remotes" / "origin" / "stale"):
+        os.utime(p, ns=(hour_ago, hour_ago))
+    w.poll()
+    assert old not in w._logs
+    assert w.poll(rediscover=True) == []
+    w.poll(rediscover=True)
+    # Holding an offset for every remote branch of every repo is what grew the
+    # publisher by 126 MB; an untouched reflog has nothing to report.
+    assert old not in w._logs
+    assert old not in w._reported

@@ -81,6 +81,7 @@ class GitWatcher:
             Path, tuple[tuple[str, int], ...] | None
         ] = {}  # sorted (name, inode)
         self._ref_dirs: dict[Path, dict[Path, int]] = {}  # common -> refs/remotes dirs -> mtime_ns
+        self._swept: dict[Path, float] = {}  # common -> clock() at the last full remote sweep
 
     # -- registration --------------------------------------------------------
 
@@ -151,6 +152,8 @@ class GitWatcher:
             # First pass: remember every directory; ones touched around
             # registration count as changed (the push may precede the event).
             first = dirs is None
+            previous_sweep = self._swept.get(common, since)
+            self._swept[common] = self.clock()
             dirs = self._ref_dirs[common] = {}
             for root, _subdirs, _files in os.walk(refs_root):
                 try:
@@ -161,12 +164,22 @@ class GitWatcher:
                 changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
             else:
                 # Packed refs may have no loose-ref directory left, but their
-                # reflogs still carry pushes missed by hot polls.
-                return [
-                    Path(root) / name
-                    for root, _subdirs, files in os.walk(logs_root)
-                    for name in files
-                ]
+                # reflogs still carry pushes missed by hot polls. A missed push
+                # appended to its reflog after the previous sweep began, so
+                # older reflogs hold nothing new. Returning them anyway put
+                # every remote branch of every repo into ``_logs`` and
+                # ``_reported`` (34k entries, +126 MB RSS on Bob's host).
+                floor_ns = (previous_sweep - self.slack) * 1e9
+                recent: list[Path] = []
+                for root, _subdirs, files in os.walk(logs_root):
+                    for name in files:
+                        path = os.path.join(root, name)
+                        try:
+                            if os.stat(path).st_mtime_ns >= floor_ns:
+                                recent.append(Path(path))
+                        except OSError:
+                            continue
+                return recent
         else:
             changed = []
             if refs_root not in dirs and refs_root.is_dir():
@@ -309,6 +322,7 @@ class GitWatcher:
                     self._log_lists.pop(common, None)
                     self._worktrees_sig.pop(common, None)
                     self._ref_dirs.pop(common, None)
+                    self._swept.pop(common, None)
             for directory, common in tuple(self._common.items()):
                 if not os.path.isdir(directory) or not common.is_dir():
                     del self._common[directory]
