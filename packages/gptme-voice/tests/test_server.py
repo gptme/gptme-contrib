@@ -1938,7 +1938,10 @@ def test_build_session_bootstrap_skips_greeting_for_recent_resume() -> None:
         assert "Resume this call" in bootstrap.instructions
 
 
-def test_build_session_bootstrap_greets_when_recent_call_had_no_caller_speech() -> None:
+@pytest.mark.parametrize("assistant_text", [None, "Hi Erik. Here is today's brief."])
+def test_build_session_bootstrap_greets_when_recent_call_had_no_caller_speech(
+    assistant_text: str | None,
+) -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         server = VoiceServer()
         server.state_dir = Path(tmpdir)
@@ -1948,10 +1951,10 @@ def test_build_session_bootstrap_greets_when_recent_call_had_no_caller_speech() 
             caller_id="+46700000013",
             source="twilio",
             ended_at=1_000.0,
-            transcript=[
-                TranscriptTurn("assistant", "Hi Erik."),
-                TranscriptTurn("user", " "),
-            ],
+            transcript=(
+                [TranscriptTurn("assistant", assistant_text)] if assistant_text else []
+            )
+            + [TranscriptTurn("user", " ")],
             metadata={"from_number": "+46700000013"},
         )
         server._save_recent_call(record)
@@ -1964,7 +1967,9 @@ def test_build_session_bootstrap_greets_when_recent_call_had_no_caller_speech() 
 
         assert bootstrap.should_greet_first is True
         assert bootstrap.initial_response_instructions
-        assert "reconnected after a brief disconnect" not in bootstrap.instructions
+        assert "reconnected after a brief disconnect" in bootstrap.instructions
+        if assistant_text:
+            assert f"Assistant: {assistant_text}" in bootstrap.instructions
         assert server._load_recent_call(record.caller_id) is None
 
 
