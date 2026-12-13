@@ -188,3 +188,70 @@ def test_full_sweep_retries_remote_reflog_after_transient_error(
     now[0] += 300
     assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s1")]
     assert w.poll(rediscover=True) == []
+
+
+@pytest.mark.parametrize("failure", ["head", "remote", "stat", "walk"])
+def test_persistent_error_does_not_pin_healthy_remote_reflogs(repo, tmp_path, monkeypatch, failure):
+    import builtins
+
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    now = [time.time()]
+    w = GitWatcher(slack=120, clock=lambda: now[0])
+    common = w.watch(str(repo))
+    assert common is not None
+    git("push", "-q", "origin", "main", "main:blocked/branch", cwd=repo)
+    w.poll()
+    root = common / "logs" / "refs" / "remotes"
+    blocked = root / "origin" / "blocked"
+    failed_log = common / "logs" / "HEAD" if failure == "head" else blocked / "branch"
+    original_open, original_stat, original_walk = builtins.open, os.stat, os.walk
+
+    def fail_open(path, *args, **kwargs):
+        if failure != "stat" and Path(path) == failed_log:
+            raise PermissionError(13, "unreadable log", str(path))
+        return original_open(path, *args, **kwargs)
+
+    def fail_stat(path, *args, **kwargs):
+        if Path(path) == failed_log:
+            raise PermissionError(13, "unreadable log", str(path))
+        return original_stat(path, *args, **kwargs)
+
+    def fail_walk(top, *args, **kwargs):
+        for directory, subdirs, files in original_walk(top, *args, **kwargs):
+            if Path(directory) == blocked:
+                kwargs["onerror"](PermissionError(13, "unreadable directory", directory))
+                continue
+            yield directory, subdirs, files
+
+    # Give both the healthy and failed logs data that must be read this sweep.
+    commit(repo, "c2", "s2")
+    git("push", "-q", "origin", "main", "main:blocked/branch", cwd=repo)
+    now[0] += 300
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", fail_open)
+        if failure == "stat":
+            patch.setattr(os, "stat", fail_stat)
+        if failure == "walk":
+            patch.setattr(os, "walk", fail_walk)
+        w.poll(rediscover=True)
+        # Once the slack has elapsed, healthy logs must leave the candidate set
+        # even while the failed file/subtree still needs to be retried.
+        now[0] += 300
+        candidates = []
+        original_new_lines = w._new_lines
+
+        def track_candidates(log, since):
+            candidates.append(log)
+            return original_new_lines(log, since)
+
+        patch.setattr(w, "_new_lines", track_candidates)
+        w.poll(rediscover=True)
+        assert root / "origin" / "main" not in candidates
+    # Recovery still reports the missed event after multiple failed sweeps.
+    expected_kind = "commit" if failure == "head" else "push"
+    assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [(expected_kind, "s2")]
+    assert not w._retry
+    assert w.poll(rediscover=True) == []
