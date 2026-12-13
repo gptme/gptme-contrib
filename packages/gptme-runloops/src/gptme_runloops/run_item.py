@@ -1983,12 +1983,9 @@ def execute_plan(
     Runs the session, records confirmed rate-limit rejections (never inferred
     from 401 alone), and resolves the backend trajectory.
     ``runner_base_env=None`` preserves the legacy merge of ``os.environ`` and
-    ``ambient_env``. A supplied mapping (including an empty one) replaces both
-    for the runner subprocess. Plan metadata is then overlaid, followed by the
-    executor-owned occupancy identity. The supplied mapping is not mutated;
-    callers must explicitly include needed credentials and execution settings.
-    Other hooks and subprocesses are outside this runner-only boundary.
-
+    ``ambient_env``. An explicit mapping replaces both for the runner only;
+    plan metadata and occupancy identity are overlaid without mutating it.
+    Callers must include required credentials and execution settings.
     The optional ack hook waits for the first response alongside the runner.
     Callers must release ``outcome.late_ack_cleanup`` after checking delivery,
     including on interruption (``run_post_session``/``run_work_file`` do this).
