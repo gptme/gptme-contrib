@@ -348,20 +348,21 @@ def _typed_response_tag(event: dict) -> str | None:
 # An explicit request for quiet holds all model speech until the caller
 # clearly invites a reply or says goodbye. The model's own judgement is not
 # enough: it acknowledges the request ("Sure, take your time"), which is the
-# interruption the caller asked to avoid. Phrase lists, not a classifier: a
-# missed release costs the caller one invitation; a missed request costs an
-# interruption.
+# interruption the caller asked to avoid. Match commands at clause boundaries,
+# not phrases embedded in ordinary statements ("I don't speak French"). This
+# deliberately conservative phrase list is not a general intent classifier.
+_COMMAND_START = r"(?:^|[.!?;…])\s*(?:(?:please|actually|wait|okay|ok|i meant)[,\s]+)*"
 _SILENCE_REQUEST = re.compile(
-    r"\b(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)"
-    r"|\b(?:stay|be|keep)\s+(?:completely\s+|totally\s+|really\s+)?"
+    _COMMAND_START
+    + r"(?:(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)"
+    r"|(?:stay|be|keep)\s+(?:completely\s+|totally\s+|really\s+)?"
     r"(?:silent|quiet)"
-    r"|\bquiet\s+mode\b|\blet\s+me\s+think\b|\bstop\s+talking\b"
-    r"|\bsh+h\b|\bhush\b",
+    r"|quiet\s+mode|let\s+me\s+think|stop\s+talking|sh+h|hush)\b",
     re.IGNORECASE,
 )
 _SILENCE_RELEASE = re.compile(
     r"\bgo\s+ahead\b|\byou\s+can\s+(?:talk|speak|reply|respond|answer)\b"
-    r"|\b(?:ok(?:ay)?|hey)[,.]?\s+bob\b|\bwhat\s+do\s+you\s+think\b"
+    r"|\bwhat\s+do\s+you\s+think\b"
     r"|\bare\s+you\s+(?:still\s+)?there\b|\bi'?m\s+(?:done|back|ready)\b"
     r"|\byour\s+turn\b|\bover\s+to\s+you\b"
     r"|\b(?:good)?bye\b|\bgood\s+night\b|\btalk\s+(?:to\s+you\s+)?later\b"
@@ -938,7 +939,9 @@ class OpenAIRealtimeClient:
                 }
             },
         )
-        await self._send_event("response.create", {})
+        await self._update_quiet(text, text_turn=True)
+        if not self._quiet:
+            await self._send_event("response.create", {})
 
     @property
     def responding(self) -> bool:
@@ -978,6 +981,9 @@ class OpenAIRealtimeClient:
         # after its own answer or lost to a teardown cancel.
         if on_delivered is not None:
             on_delivered()
+        await self._update_quiet(text, text_turn=True)
+        if self._quiet:
+            return interrupted
         # A reply can start while the item is sent (e.g. for an injected
         # lookup result); check again right before response.create, with no
         # await in between other than the send itself.
@@ -1094,7 +1100,9 @@ class OpenAIRealtimeClient:
                     }
                 },
             )
-            await self._send_event("response.create", {})
+            # Results remain in context, but only the caller can release a hold.
+            if not self._quiet:
+                await self._send_event("response.create", {})
         finally:
             _TOOL_TASK_SOCKET.reset(token)
 
@@ -1529,7 +1537,7 @@ class OpenAIRealtimeClient:
         except Exception:
             logger.exception("Function call handling failed")
 
-    async def _update_quiet(self, transcript: str) -> None:
+    async def _update_quiet(self, transcript: str, *, text_turn: bool = False) -> None:
         """Enter or leave the caller-requested quiet hold.
 
         Entering cancels the response the caller's own turn triggered (server
@@ -1538,12 +1546,18 @@ class OpenAIRealtimeClient:
         heard. Later responses are cancelled on ``response.created``.
         """
         transition = _silence_transition(transcript)
+        if text_turn:
+            # Sending text is an explicit interaction, unlike ambient speech.
+            # Its sender requests the reply; don't replay an old cancelled turn.
+            self._quiet_cancelled_turn = False
+            if transition is None:
+                transition = False
         if transition is None or transition == self._quiet:
             return
         self._quiet = transition
         if not transition:
             logger.info("Caller released the quiet hold")
-            if self._quiet_cancelled_turn and not self._responding:
+            if not text_turn and self._quiet_cancelled_turn and not self._responding:
                 self._quiet_cancelled_turn = False
                 await self._send_event("response.create", {})
             return
@@ -1656,6 +1670,9 @@ class OpenAIRealtimeClient:
                 await self._call_callback(self.on_response_usage, response)
             status = event.get("response", {}).get("status", "")
             logger.debug(f"Response done: {status} (mic unmuted)")
+            if self._quiet_cancelled_turn and not self._quiet:
+                self._quiet_cancelled_turn = False
+                await self._send_event("response.create", {})
 
         # Function call (handle both old and new event names)
         elif event_type in (

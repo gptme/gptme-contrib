@@ -1802,9 +1802,75 @@ def test_release_before_reply_starts_does_not_double_respond() -> None:
         ("Go ahead. Actually wait, let me think.", True),
         ("What's on the dashboard today?", None),
         ("I don't think so.", None),
+        ("My kids don't talk to me anymore", None),
+        ("I don't speak French", None),
+        ("What do I do if they don't reply?", None),
+        ("the office has to be quiet", None),
+        ("They told me to stay quiet.", None),
+        ("Don't answerphone", None),
+        ("Please don't interrupt me.", True),
+        ("I meant stay completely silent.", True),
+        ("Okay Bob", None),
+        ("Okay Alice", None),
+        ("Okay Alice, go ahead", False),
     ],
 )
 def test_silence_transition_phrases(text: str, expected: bool | None) -> None:
     from gptme_voice.realtime.openai_client import _silence_transition
 
     assert _silence_transition(text) is expected
+
+
+def test_quiet_release_waits_for_cancelled_response_done() -> None:
+    async def _exercise() -> None:
+        client, sent, audio, _ = _quiet_client()
+        await client._handle_event(_user_said("Don't reply."))
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event(_user_said("Go ahead."))
+        assert sent == ["response.cancel"]
+        await client._handle_event({"type": "response.done", "response": {}})
+        assert sent == ["response.cancel", "response.create"]
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event(_DELTA)
+        assert audio == [b"pcm"]
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize("method", ["send_text_message", "send_typed_message"])
+@pytest.mark.parametrize("text", ["Go ahead.", "What is the status?", "Don't reply."])
+def test_text_turn_controls_quiet_hold(method: str, text: str) -> None:
+    async def _exercise() -> None:
+        client, sent, _, _ = _quiet_client()
+        client._session_settled = asyncio.Event()
+        client._session_settled.set()
+        client._quiet = True
+        client._quiet_cancelled_turn = True
+
+        async def _record(event_type: str, data: dict) -> None:
+            sent.append(event_type)
+            if event_type == "response.create":
+                await client._handle_event({"type": "response.created", **data})
+
+        client._send_event = _record  # type: ignore[method-assign]
+        await getattr(client, method)(text)
+        assert client._quiet == (text == "Don't reply.")
+        assert sent == (
+            ["conversation.item.create"]
+            if client._quiet
+            else ["conversation.item.create", "response.create"]
+        )
+
+    asyncio.run(_exercise())
+
+
+def test_injected_result_does_not_break_quiet_hold() -> None:
+    async def _exercise() -> None:
+        client, sent, _, _ = _quiet_client()
+        client._quiet = True
+        await client.inject_message("Go ahead, the result is ready.")
+        assert client._quiet
+        assert sent == ["conversation.item.create"]
+
+    asyncio.run(_exercise())
