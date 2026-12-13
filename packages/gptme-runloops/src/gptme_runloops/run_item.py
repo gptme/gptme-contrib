@@ -151,6 +151,7 @@ from gptme_runloops.worker_records import (
 
 from .assigned_issue_ack import LateAckCleanup
 from .assigned_issue_ack import cleanup_then_release as _cleanup_then_release
+from .assigned_issue_ack import release_late_ack_cleanup as _release_late_ack_cleanup
 from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
@@ -1843,8 +1844,8 @@ class RunItemOutcome:
     #: retry budget (gptme/gptme#3531, 2026-08-17: three auth deaths in 50min
     #: burned the budget and each restart began from scratch).
     infra_failure: str | None = None
-    #: Gate for abandoned-waiter ack cleanup. ``None`` when no waiter was
-    #: abandoned. Compare/repr excluded: it is a live Event, not observed state.
+    #: Gate for abandoned-waiter ack cleanup (unbound if none was abandoned).
+    #: Compare/repr excluded: it is a live Event, not observed state.
     late_ack_cleanup: LateAckCleanup | None = field(
         default=None, repr=False, compare=False
     )
@@ -1979,11 +1980,8 @@ def execute_plan(
 ) -> RunItemOutcome:
     """Run the session for one planned item (worker.sh:41-96 + 100-190).
 
-    Executes the runner subprocess, interprets the exit code, parses a
-    confirmed rate-limit rejection (writing the per-sub block file only on a
-    confirmed *rejected* event — the 2026-06-14 401-misclassification guard),
-    and resolves the backend trajectory.
-
+    Runs the session, records confirmed rate-limit rejections (never inferred
+    from 401 alone), and resolves the backend trajectory.
     ``runner_base_env=None`` preserves the legacy merge of ``os.environ`` and
     ``ambient_env``. A supplied mapping (including an empty one) replaces both
     for the runner subprocess. Plan metadata is then overlaid, followed by the
@@ -1991,11 +1989,9 @@ def execute_plan(
     callers must explicitly include needed credentials and execution settings.
     Other hooks and subprocesses are outside this runner-only boundary.
 
-    After the caller acquires coordination, the optional ack hook waits for the
-    first response alongside the runner and supplies ``ack_result_json`` telemetry.
-
-    An abandoned waiter's late ack cleanup waits for ``outcome.late_ack_cleanup``
-    to be released (``run_post_session`` does this).
+    The optional ack hook waits for the first response alongside the runner.
+    Callers must release ``outcome.late_ack_cleanup`` after checking delivery,
+    including on interruption (``run_post_session``/``run_work_file`` do this).
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
@@ -2015,8 +2011,8 @@ def execute_plan(
             late_ack_cleanup=late_ack_cleanup,
         )
     except BaseException:
-        # The inner ExitStack has joined the waiter before this cleanup, even
-        # if trajectory resolution or backend inspection failed afterwards.
+        # Normally ExitStack joined the waiter; an abandoned waiter is still
+        # running, so the gate replays cleanup if it finishes after this call.
         _cleanup_then_release(
             late_ack_cleanup,
             lambda: _run_assigned_issue_ack(
@@ -3998,6 +3994,7 @@ def run_work_file(
                 )
                 continue
 
+            item_outcome = None
             try:
                 _log(f"Dispatching item {index}/{group_count}")
                 item_outcome = execute_plan(
@@ -4066,7 +4063,13 @@ def run_work_file(
                 # bash EXIT-trap parity: the claim is abandoned on every exit
                 # path, including SIGTERM (the CLI converts it to SystemExit
                 # so this finally fires on RuntimeMaxSec kills).
-                _abandon_claim(plan, config, hooks)
+                try:
+                    # Covers interruption before run_post_session's try.
+                    _release_late_ack_cleanup(
+                        item_outcome.late_ack_cleanup if item_outcome else None
+                    )
+                finally:
+                    _abandon_claim(plan, config, hooks)
 
         promote_notification_states(config)
 

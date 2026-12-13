@@ -597,6 +597,10 @@ def test_waiter_finishing_during_post_session_cleanup_still_cleans_up(
     assert events == []
     run_post_session(plan, item, outcome, config, hooks)
     assert events[0] == "delivery"
+    for _ in range(200):
+        if events.count("cleanup") >= 2:
+            break
+        threading.Event().wait(0.01)
     assert events.count("cleanup") >= 2
 
 
@@ -817,3 +821,53 @@ def test_interruption_during_submit_signals_before_join(tmp_path, monkeypatch):
     calls = fake.find("ack-hook")
     assert len(calls) == 2
     assert "--cleanup" in calls[1]["argv"]
+
+
+def test_interruption_before_post_session_releases_late_ack_gate(tmp_path, monkeypatch):
+    """The outer lifecycle must release a gate whose post-session never starts."""
+    from gptme_runloops import run_item
+
+    item = make_item(types=["assigned_issue"])
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    release_waiter = threading.Event()
+    cleaned = threading.Event()
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            if "--cleanup" in argv:
+                cleaned.set()
+            else:
+                assert release_waiter.wait(5)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        return fake(argv, **kwargs)
+
+    def interrupted_post_session(*args, **kwargs):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.01)
+    monkeypatch.setattr(run_item, "run_post_session", interrupted_post_session)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            run_work_file(
+                _write_work_file(tmp_path, item),
+                config,
+                make_hooks(
+                    run_cmd=run_cmd,
+                    assigned_issue_ack=["ack-hook"],
+                    claim_tool=["claim-hook"],
+                ),
+                backend="codex",
+            )
+        assert exc.value.code == 143
+        assert fake.find("work-abandon")
+    finally:
+        release_waiter.set()
+    assert cleaned.wait(2), "post-session interruption left the late-ack gate closed"
