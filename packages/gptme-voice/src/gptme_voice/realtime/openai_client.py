@@ -358,11 +358,12 @@ _COMMAND_START = (
 _SILENCE_REQUEST = re.compile(
     _COMMAND_START
     + r"(?:(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)\b"
-    r"(?:\s+me)?(?=\s*(?:$|[,!.?;…]|(?:yet|now|until|unless|right\s+now|"
-    r"for\s+(?:now|a\s+(?:moment|minute|second)))\b))"
+    r"(?:\s+me)?"
     r"|(?:stay|be|keep)\s+(?:completely\s+|totally\s+|really\s+)?"
     r"(?:silent|quiet)"
-    r"|quiet\s+mode|stop\s+talking|sh+h|hush)\b",
+    r"|quiet\s+mode|stop\s+talking|sh+h|hush)\b"
+    r"(?=\s*(?:$|[,!.?;…]|(?:yet|now|until|unless|right\s+now|"
+    r"for\s+(?:now|a\s+(?:moment|minute|second)))\b))",
     re.IGNORECASE,
 )
 _SILENCE_RELEASE = re.compile(
@@ -1739,6 +1740,7 @@ class OpenAIRealtimeClient:
                 if (
                     self._should_auto_respond_after_function_output(name, result)
                     and not self._closing
+                    and not self._quiet
                 ):
                     # Tools can finish concurrently, including before the
                     # originating response.done. Serialize reply requests and
@@ -1746,8 +1748,10 @@ class OpenAIRealtimeClient:
                     async with self._tool_response_lock:
                         while not self._response_idle.is_set():
                             await self._response_idle.wait()
-                        # The call may have ended while this waited its turn.
-                        if not self._closing:
+                        # The call may have ended or the caller requested quiet
+                        # while this waited its turn. Keep the result in context
+                        # without starting a response that would be cancelled.
+                        if not self._closing and not self._quiet:
                             await self._send_event("response.create", {})
 
         # Errors

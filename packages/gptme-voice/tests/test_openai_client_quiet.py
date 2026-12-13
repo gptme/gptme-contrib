@@ -186,6 +186,14 @@ def test_release_before_reply_starts_does_not_double_respond() -> None:
         ("Don't answer in French.", None),
         ("Don't answer me in French. Explain in English.", None),
         ("Don't talk about work.", None),
+        ("Stop talking about the weather. What's on my calendar?", None),
+        ("Keep quiet about the surprise", None),
+        ("Stay quiet about work. Explain the result.", None),
+        ("Be quiet about the surprise", None),
+        ("Stop talking.", True),
+        ("Keep quiet for a moment.", True),
+        ("Stay silent until I'm ready.", True),
+        ("Be quiet now.", True),
         ("Don’t reply.", True),
         ("I’m ready.", False),
     ],
@@ -331,5 +339,60 @@ def test_quiet_cancelled_transcripts_are_not_displayed_or_persisted() -> None:
             {"type": "response.output_audio_transcript.done", "transcript": "Answer"}
         )
         assert shown == saved == ["Answer"]
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize("wait_for_response", [False, True])
+def test_tool_result_during_quiet_hold_does_not_request_speech(
+    wait_for_response: bool,
+) -> None:
+    async def _exercise() -> None:
+        ws = _FakeWebSocket()
+
+        async def _tool(name: str, arguments: dict) -> dict:
+            return {"result": "ready"}
+
+        client = OpenAIRealtimeClient(api_key="test-key", on_function_call=_tool)
+        client._ws = ws
+        if wait_for_response:
+            await client._handle_event({"type": "response.created", "response": {}})
+        else:
+            await client._handle_event(_user_said("Don't reply."))
+
+        task = asyncio.create_task(
+            client._handle_event(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "call_id": "tool-result",
+                    "name": "check_status",
+                    "arguments": "{}",
+                }
+            )
+        )
+        await asyncio.sleep(0)
+        if wait_for_response:
+            # Quiet can begin after the tool has entered its idle wait, so the
+            # hold must also be checked immediately before requesting speech.
+            assert not task.done()
+            await client._handle_event(_user_said("Don't reply."))
+            await client._handle_event({"type": "response.done", "response": {}})
+        await asyncio.wait_for(task, timeout=1)
+
+        assert client._quiet
+        assert [event["type"] for event in ws.sent] == (
+            ["conversation.item.create", "response.cancel"]
+            if wait_for_response
+            else ["conversation.item.create"]
+        )
+        output = ws.sent[0]["item"]
+        assert output["type"] == "function_call_output"
+        assert output["call_id"] == "tool-result"
+        assert not client._response_requested
+        # No tool-triggered response can set a cancelled-turn replay flag and
+        # race the caller's next server-VAD reply on release.
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event(_user_said("Go ahead."))
+        assert not any(event["type"] == "response.create" for event in ws.sent)
 
     asyncio.run(_exercise())
