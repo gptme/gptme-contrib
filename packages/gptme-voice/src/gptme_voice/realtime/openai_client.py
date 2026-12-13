@@ -351,6 +351,7 @@ def _typed_response_tag(event: dict) -> str | None:
 # interruption the caller asked to avoid. Match commands at clause boundaries,
 # not phrases embedded in ordinary statements ("I don't speak French"). This
 # deliberately conservative phrase list is not a general intent classifier.
+# "Let me think" alone is conversational filler, not an explicit silence command.
 _COMMAND_START = (
     r"(?:^|[.!?;…])\s*(?:(?:please|actually|wait|okay|ok|alright|i meant)[,\s]+)*"
 )
@@ -361,14 +362,15 @@ _SILENCE_REQUEST = re.compile(
     r"for\s+(?:now|a\s+(?:moment|minute|second)))\b))"
     r"|(?:stay|be|keep)\s+(?:completely\s+|totally\s+|really\s+)?"
     r"(?:silent|quiet)"
-    r"|quiet\s+mode|let\s+me\s+think|stop\s+talking|sh+h|hush)\b",
+    r"|quiet\s+mode|stop\s+talking|sh+h|hush)\b",
     re.IGNORECASE,
 )
 _SILENCE_RELEASE = re.compile(
     _COMMAND_START + r"(?:(?:okay|ok|hey)\s+\w+,\s*)?"
     r"(?:go\s+ahead|you\s+can\s+(?:talk|speak|reply|respond|answer)"
     r"|what\s+do\s+you\s+think"
-    r"|are\s+you\s+(?:still\s+)?there|i'?m\s+(?:done|back|ready)"
+    r"|are\s+you\s+(?:still\s+)?there|hello|can\s+you\s+hear\s+me"
+    r"|i'?m\s+(?:done|back|ready)"
     r"|your\s+turn|over\s+to\s+you"
     r"|(?:good)?bye|good\s+night|talk\s+(?:to\s+you\s+)?later"
     r"|hang\s+up|end\s+(?:the\s+)?call)\b",
@@ -1579,7 +1581,9 @@ class OpenAIRealtimeClient:
                 await self._send_event("response.create", {})
             return
         logger.info("Caller asked for quiet: holding speech")
-        if self._responding or self._response_requested:
+        # A requested response is not cancellable until response.created. An
+        # early cancel can raise cancel-not-active and falsely clear pending state.
+        if self._responding:
             self._quiet_cancelled_response = True
             await self._send_event("response.cancel", {})
         if self.on_speech_started:
