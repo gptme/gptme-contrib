@@ -1994,11 +1994,8 @@ def execute_plan(
     After the caller acquires coordination, the optional ack hook waits for the
     first response alongside the runner and supplies ``ack_result_json`` telemetry.
 
-    If the ack waiter is abandoned after a failed stop signal, its late cleanup
-    stays gated until the outcome's ``late_ack_cleanup`` is released. Callers
-    that run their own post-session must call ``release_late_ack_cleanup`` (or
-    go through ``run_post_session``); otherwise a late ack reaction is never
-    removed.
+    An abandoned waiter's late ack cleanup waits for ``outcome.late_ack_cleanup``
+    to be released (``run_post_session`` does this).
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
