@@ -1613,7 +1613,11 @@ class OpenAIRealtimeClient:
             "response.audio_transcript.delta",
             "response.output_audio_transcript.delta",
         ):
-            if self.on_transcript:
+            if (
+                self.on_transcript
+                and not self._quiet
+                and not self._quiet_cancelled_response
+            ):
                 transcript = event.get("delta", "")
                 await self._call_callback(self.on_transcript, transcript)
 
@@ -1623,7 +1627,7 @@ class OpenAIRealtimeClient:
             "response.output_audio_transcript.done",
         ):
             transcript = event.get("transcript", "")
-            if transcript:
+            if transcript and not self._quiet and not self._quiet_cancelled_response:
                 logger.info(f"AI: {transcript}")
                 if self.on_ai_transcript:
                     await self._call_callback(self.on_ai_transcript, transcript)

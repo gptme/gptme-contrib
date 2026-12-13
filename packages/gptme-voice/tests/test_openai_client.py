@@ -1941,3 +1941,30 @@ def test_typed_silence_runs_transport_clear_callback() -> None:
         assert cleared == ["clear"]
 
     asyncio.run(_exercise())
+
+
+def test_quiet_cancelled_transcripts_are_not_displayed_or_persisted() -> None:
+    async def _exercise() -> None:
+        client, _, _, _ = _quiet_client()
+        shown: list[str] = []
+        saved: list[str] = []
+        client.on_transcript = shown.append
+        client.on_ai_transcript = saved.append
+        client._quiet = True
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event(_user_said("Go ahead."))
+        for prefix in ("response.audio_transcript", "response.output_audio_transcript"):
+            await client._handle_event({"type": prefix + ".delta", "delta": "Sure"})
+            await client._handle_event({"type": prefix + ".done", "transcript": "Sure"})
+        assert shown == saved == []
+        await client._handle_event({"type": "response.done", "response": {}})
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event(
+            {"type": "response.output_audio_transcript.delta", "delta": "Answer"}
+        )
+        await client._handle_event(
+            {"type": "response.output_audio_transcript.done", "transcript": "Answer"}
+        )
+        assert shown == saved == ["Answer"]
+
+    asyncio.run(_exercise())
