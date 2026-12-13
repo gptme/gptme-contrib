@@ -684,10 +684,12 @@ def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
             state = update.get("state")
             if state not in ("DONE", "ERROR"):
                 continue
-            key = (update.get("conversation_id"), update.get("step_index"))
-            if key in wrapper_tool_steps:
-                continue
-            wrapper_tool_steps.add(key)
+            step_index = update.get("step_index")
+            if isinstance(step_index, int) and not isinstance(step_index, bool):
+                key = (update.get("conversation_id"), step_index)
+                if key in wrapper_tool_steps:
+                    continue
+                wrapper_tool_steps.add(key)
             steps += 1
             if state == "ERROR":
                 error_count += 1
