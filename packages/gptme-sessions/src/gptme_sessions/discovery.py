@@ -782,7 +782,7 @@ def _load_pi_native_records(jsonl_path: Path) -> list[dict] | None:
             "Reading stable prefix of Pi session with an incomplete UTF-8 tail: %s", jsonl_path
         )
 
-    lines = text.splitlines()
+    lines = text.split("\n")
     for line_number, line in enumerate(lines, start=1):
         line = line.strip()
         if not line:

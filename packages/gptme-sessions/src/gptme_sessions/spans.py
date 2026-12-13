@@ -373,7 +373,7 @@ def _extract_cc_spans_from_text(
     spans: list[ToolSpan] = []
     turn_index = turn_offset
 
-    for line in text.splitlines():
+    for line in text.split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -591,7 +591,7 @@ def extract_spans_from_gptme_jsonl(
     spans: list[ToolSpan] = []
     turn_index = 0
 
-    for line in text.splitlines():
+    for line in text.split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -749,7 +749,7 @@ def extract_spans_from_codex_jsonl(
     new_turn = False  # set by a turn marker; the next dispatch opens a new turn
     current_model: str | None = None
 
-    for line in text.splitlines():
+    for line in text.split("\n"):
         line = line.strip()
         if not line:
             continue
