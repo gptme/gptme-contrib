@@ -260,13 +260,11 @@ COMMENT_DELIVERABLE_TYPES: frozenset[str] = frozenset(
     }
 )
 
-# CC stream-json trajectory floor (worker.sh:205) and grok floor (worker.sh:218).
-# A failed stop signal leaves the ack waiter running until its own
-# --max-wait-seconds (the whole session budget). Bound the join so item
-# finalization and claim release can proceed. The live executor thread still
-# delays interpreter exit (and process-scoped slot release) until it finishes.
-ACK_UNSIGNALLED_JOIN_SECONDS = 30.0
+# Bounds the ack-waiter join after a failed stop signal (else the whole session
+# budget); the live executor thread still delays interpreter exit.
+ACK_UNSIGNALLED_JOIN_SECONDS = 10.0
 
+# CC stream-json trajectory floor (worker.sh:205) and grok floor (worker.sh:218).
 CC_TRAJECTORY_MIN_BYTES = 5000
 GROK_TRAJECTORY_MIN_BYTES = 1000
 
@@ -2079,7 +2077,6 @@ def _execute_plan(
                 ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
                 stop_file = Path(ack_dir) / "stop"
                 executor = ThreadPoolExecutor(max_workers=1)
-                # Joins the waiter on exit unless the bounded join below gave up.
                 stack.callback(lambda: executor.shutdown(wait=not ack_abandoned))
 
                 def stop_waiter():
@@ -2145,8 +2142,7 @@ def _execute_plan(
                             )
                         )
                         _log(
-                            "WARN: assigned-issue ack waiter still running "
-                            f"{ACK_UNSIGNALLED_JOIN_SECONDS:g}s after a failed shutdown "
+                            "WARN: ack waiter still running after a failed stop "
                             "signal; continuing without its result"
                         )
 
