@@ -93,6 +93,7 @@ from gptme_review.core import (
     suppression_entry,
 )
 from gptme_review.demotions import demoted_thread_identities
+from gptme_review.disposition_race import dispositions_only_change
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -1052,11 +1053,21 @@ def publish_review(
                 if completed_marker_serves(current, full_sha, required_served_through):
                     print("skip: another run completed this review while publishing")
                     return True
-                print(
-                    "error: review marker changed without completing this run",
-                    file=sys.stderr,
-                )
-                return False
+                after = marker_state(str(current.get("body") or ""))
+                same_comment = current.get("id") == existing.get("id")
+                if not same_comment or not dispositions_only_change(
+                    marker_state(initial_body), after
+                ):
+                    print(
+                        "error: review marker changed without completing this run",
+                        file=sys.stderr,
+                    )
+                    return False
+                # A disposition re-render landed during inference. Carry the
+                # newer map so this publish does not erase it.
+                completed_state["dispositions"] = carried_dispositions(after)
+                completed_body = marker_body(summary_body, completed_state)
+                print("note: rebased onto a disposition re-render made mid-review")
 
         summary_id: int | None = None
         if current is not None:
