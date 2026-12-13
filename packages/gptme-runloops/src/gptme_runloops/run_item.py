@@ -149,6 +149,9 @@ from gptme_runloops.worker_records import (
     write_worker_result_manifest,
 )
 
+from .assigned_issue_ack import LateAckCleanup
+from .assigned_issue_ack import cleanup_then_release as _cleanup_then_release
+from .assigned_issue_ack import release_late_ack_cleanup as _release_late_ack_cleanup
 from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
@@ -1841,6 +1844,10 @@ class RunItemOutcome:
     #: retry budget (gptme/gptme#3531, 2026-08-17: three auth deaths in 50min
     #: burned the budget and each restart began from scratch).
     infra_failure: str | None = None
+    #: Live abandoned-waiter cleanup gate, not comparable observed state.
+    late_ack_cleanup: LateAckCleanup | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def _find_arc(
@@ -1972,23 +1979,15 @@ def execute_plan(
 ) -> RunItemOutcome:
     """Run the session for one planned item (worker.sh:41-96 + 100-190).
 
-    Executes the runner subprocess, interprets the exit code, parses a
-    confirmed rate-limit rejection (writing the per-sub block file only on a
-    confirmed *rejected* event — the 2026-06-14 401-misclassification guard),
-    and resolves the backend trajectory.
-
-    ``runner_base_env=None`` preserves the legacy merge of ``os.environ`` and
-    ``ambient_env``. A supplied mapping (including an empty one) replaces both
-    for the runner subprocess. Plan metadata is then overlaid, followed by the
-    executor-owned occupancy identity. The supplied mapping is not mutated;
-    callers must explicitly include needed credentials and execution settings.
-    Other hooks and subprocesses are outside this runner-only boundary.
-
-    After the caller acquires coordination, the optional ack hook waits for the
-    first response alongside the runner and supplies ``ack_result_json`` telemetry.
+    ``runner_base_env=None`` merges ``os.environ`` and ``ambient_env``; explicit
+    mappings replace both for the runner only (include credentials/settings).
+    Plan metadata and occupancy identity are overlaid without mutating inputs.
+    The ack hook waits alongside the runner. Release ``outcome.late_ack_cleanup``
+    after checking delivery, even on interruption, as run_post_session/work_file do.
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
+    late_ack_cleanup = LateAckCleanup()
     try:
         return _execute_plan(
             plan,
@@ -2001,11 +2000,17 @@ def execute_plan(
             ack_result_json=ack_result_json,
             started_epoch=started_epoch,
             started_iso=started_iso,
+            late_ack_cleanup=late_ack_cleanup,
         )
     except BaseException:
-        # The inner ExitStack has joined the waiter before this cleanup, even
-        # if trajectory resolution or backend inspection failed afterwards.
-        _run_assigned_issue_ack(item, plan, config, hooks, started_iso=started_iso)
+        # Normally ExitStack joined the waiter; an abandoned waiter is still
+        # running, so the gate replays cleanup if it finishes after this call.
+        _cleanup_then_release(
+            late_ack_cleanup,
+            lambda: _run_assigned_issue_ack(
+                item, plan, config, hooks, started_iso=started_iso
+            ),
+        )
         raise
 
 
@@ -2021,6 +2026,7 @@ def _execute_plan(
     ack_result_json: str,
     started_epoch: int,
     started_iso: str,
+    late_ack_cleanup: LateAckCleanup,
 ) -> RunItemOutcome:
     copilot_pre = None
     codex_pre = None
@@ -2134,12 +2140,18 @@ def _execute_plan(
                         ack_result_json = ack_future.result()
                     else:
                         ack_abandoned = True
-                        # The waiter may still post its ack after the post-run
-                        # cleanup has already run. Clean up again once it ends.
-                        ack_future.add_done_callback(
-                            lambda _f: _run_assigned_issue_ack(
-                                item, plan, config, hooks, started_iso=started_iso
-                            )
+                        # Late-ack cleanup must wait until after the delivery
+                        # check. A done callback can run synchronously here.
+                        late_ack_cleanup.bind(
+                            ack_future,
+                            lambda deadline: _run_assigned_issue_ack(
+                                item,
+                                plan,
+                                config,
+                                hooks,
+                                started_iso=started_iso,
+                                cleanup_deadline=deadline,
+                            ),
                         )
                         _log(
                             "WARN: ack waiter still running after a failed stop "
@@ -2238,6 +2250,7 @@ def _execute_plan(
         session_ran=session_ran,
         timed_out=timed_out,
         infra_failure=infra_failure,
+        late_ack_cleanup=late_ack_cleanup,
     )
 
 
@@ -2749,8 +2762,11 @@ def run_post_session(
     finally:
         # Includes interruption in record writes, trajectory reads and delivery
         # checks. The hook verifies fresh substantive delivery before removal.
-        _run_assigned_issue_ack(
-            item, plan, config, hooks, started_iso=outcome.started_iso
+        _cleanup_then_release(
+            outcome.late_ack_cleanup,
+            lambda: _run_assigned_issue_ack(
+                item, plan, config, hooks, started_iso=outcome.started_iso
+            ),
         )
 
 
@@ -3975,6 +3991,7 @@ def run_work_file(
                 )
                 continue
 
+            item_outcome = None
             try:
                 _log(f"Dispatching item {index}/{group_count}")
                 item_outcome = execute_plan(
@@ -4001,8 +4018,15 @@ def run_work_file(
                 ):
                     overall_exit = item_outcome.exit_code
                 if item_outcome.deferred:
-                    _run_assigned_issue_ack(
-                        item, plan, config, hooks, started_iso=item_outcome.started_iso
+                    _cleanup_then_release(
+                        item_outcome.late_ack_cleanup,
+                        lambda: _run_assigned_issue_ack(
+                            item,
+                            plan,
+                            config,
+                            hooks,
+                            started_iso=item_outcome.started_iso,
+                        ),
                     )
                     deferred_items += 1
                     clear_slot_event_markers(
@@ -4036,7 +4060,13 @@ def run_work_file(
                 # bash EXIT-trap parity: the claim is abandoned on every exit
                 # path, including SIGTERM (the CLI converts it to SystemExit
                 # so this finally fires on RuntimeMaxSec kills).
-                _abandon_claim(plan, config, hooks)
+                try:
+                    # Covers interruption before run_post_session's try.
+                    _release_late_ack_cleanup(
+                        item_outcome.late_ack_cleanup if item_outcome else None
+                    )
+                finally:
+                    _abandon_claim(plan, config, hooks)
 
         promote_notification_states(config)
 

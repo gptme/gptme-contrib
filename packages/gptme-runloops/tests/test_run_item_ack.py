@@ -385,12 +385,10 @@ def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
         return original_touch(path, *args, **kwargs)
 
     cleanups = []
-    cleaned = threading.Event()
 
     def run_cmd(argv, **kwargs):
         if argv[0] == "ack-hook" and "--cleanup" in argv:
             cleanups.append(argv)
-            cleaned.set()
         elif argv[0] == "ack-hook":
             release.wait(10)  # models a waiter blocked until its own max-wait
             return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
@@ -398,23 +396,25 @@ def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "touch", touch)
     monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.2)
+    config = make_config(tmp_path)
+    hooks = make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"])
     started = time.monotonic()
     try:
-        outcome = execute_plan(
-            plan,
-            item,
-            make_config(tmp_path),
-            make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
-        )
+        outcome = execute_plan(plan, item, config, hooks)
         elapsed = time.monotonic() - started
         assert not cleanups  # the waiter is still live, nothing to clean yet
+        run_post_session(plan, item, outcome, config, hooks)
+        assert len(cleanups) == 1  # post-session cleanup, waiter still blocked
     finally:
         release.set()
     assert outcome.exit_code == 0
     assert outcome.ack_result_json == ""
     assert elapsed < 5
     # An ack the abandoned waiter posts late is still cleaned up.
-    assert cleaned.wait(5)
+    deadline = time.monotonic() + 5
+    while len(cleanups) < 2 and time.monotonic() < deadline:
+        threading.Event().wait(0.05)
+    assert len(cleanups) == 2
 
 
 def test_waiter_finishing_at_timeout_preserves_result_and_cleanup_order(
@@ -469,6 +469,191 @@ def test_waiter_finishing_at_timeout_preserves_result_and_cleanup_order(
     assert events == [], "cleanup must not precede the delivery check"
     run_post_session(plan, item, outcome, config, hooks)
     assert events == ["delivery", "cleanup"]
+
+
+def test_abandoned_callback_does_not_cleanup_before_delivery_check(
+    tmp_path, monkeypatch
+):
+    """done() false after a timed join still must not clean up before delivery.
+
+    Completing between done() and add_done_callback runs the callback
+    synchronously during registration (advisory P1 3228b270 on #3179).
+    """
+    from concurrent.futures import Future
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    original_result = Future.result
+    original_done = Future.done
+    timed_out = []
+    events = []
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def result(self, timeout=None):
+        if timeout is not None and not timed_out:
+            original_result(self, timeout=5)
+            timed_out.append(True)
+            raise FuturesTimeoutError
+        return original_result(self, timeout=timeout)
+
+    def done(self):
+        if timed_out:
+            return False
+        return original_done(self)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            if "--cleanup" in argv:
+                events.append("cleanup")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        if argv[0] == "delivery-hook":
+            events.append("delivery")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"outcome":"handled"}')
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(Future, "result", result)
+    monkeypatch.setattr(Future, "done", done)
+    hooks = make_hooks(
+        run_cmd=run_cmd,
+        assigned_issue_ack=["ack-hook"],
+        delivery_check=["delivery-hook"],
+    )
+    outcome = execute_plan(plan, item, config, hooks)
+    assert timed_out == [True]
+    assert outcome.ack_result_json == ""
+    assert events == [], "abandon callback must not clean up before delivery"
+    run_post_session(plan, item, outcome, config, hooks)
+    assert events[0] == "delivery"
+    assert "cleanup" in events
+    assert events.index("delivery") < events.index("cleanup")
+
+
+def test_waiter_finishing_during_post_session_cleanup_still_cleans_up(
+    tmp_path, monkeypatch
+):
+    """A waiter that finishes during post-session --cleanup must still be replayed.
+
+    AI-review P1 f9968745a4f1 on gptme/gptme-contrib#3184: release() used to
+    only set the Event, so a skip-then-never-replay left a late ack.
+    """
+    from gptme_runloops import run_item
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    events = []
+    release_waiter = threading.Event()
+    waiter_returned = threading.Event()
+    holder: dict = {}
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            events.append("cleanup")
+            if not release_waiter.is_set():
+                release_waiter.set()
+                assert waiter_returned.wait(2)
+                # Wait until the executor marks the future done, so the bound
+                # callback runs (and is skipped) while the gate is still closed.
+                for _ in range(200):
+                    if holder["outcome"].late_ack_cleanup._future.done():
+                        break
+                    threading.Event().wait(0.01)
+                assert holder["outcome"].late_ack_cleanup._future.done()
+            return subprocess.CompletedProcess(argv, 0)
+        if argv[0] == "ack-hook":
+            release_waiter.wait(10)
+            waiter_returned.set()
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        if argv[0] == "delivery-hook":
+            events.append("delivery")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"outcome":"handled"}')
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.2)
+    hooks = make_hooks(
+        run_cmd=run_cmd,
+        assigned_issue_ack=["ack-hook"],
+        delivery_check=["delivery-hook"],
+    )
+    outcome = execute_plan(plan, item, config, hooks)
+    holder["outcome"] = outcome
+    assert events == []
+    run_post_session(plan, item, outcome, config, hooks)
+    assert events[0] == "delivery"
+    for _ in range(200):
+        if events.count("cleanup") >= 2:
+            break
+        threading.Event().wait(0.01)
+    assert events.count("cleanup") >= 2
+
+
+def test_waiter_done_before_post_session_cleanup_cleans_up_once(tmp_path, monkeypatch):
+    """An already-finished waiter is covered by the caller's --cleanup.
+
+    AI-review P2 5e7ad80b66c2 on gptme/gptme-contrib#3184: release() replayed a
+    second blocking cleanup (up to 25s) on the interruption path.
+    """
+    from gptme_runloops import run_item
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    events = []
+    release_waiter = threading.Event()
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            events.append("cleanup")
+            return subprocess.CompletedProcess(argv, 0)
+        if argv[0] == "ack-hook":
+            release_waiter.wait(10)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        if argv[0] == "delivery-hook":
+            events.append("delivery")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"outcome":"handled"}')
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.2)
+    hooks = make_hooks(
+        run_cmd=run_cmd,
+        assigned_issue_ack=["ack-hook"],
+        delivery_check=["delivery-hook"],
+    )
+    outcome = execute_plan(plan, item, config, hooks)
+    release_waiter.set()
+    future = outcome.late_ack_cleanup._future
+    for _ in range(200):
+        if future.done():
+            break
+        threading.Event().wait(0.01)
+    assert future.done()
+    run_post_session(plan, item, outcome, config, hooks)
+    assert events.count("cleanup") == 1
 
 
 def test_interruption_while_collecting_ack_still_cleans_up(tmp_path, monkeypatch):
@@ -636,3 +821,151 @@ def test_interruption_during_submit_signals_before_join(tmp_path, monkeypatch):
     calls = fake.find("ack-hook")
     assert len(calls) == 2
     assert "--cleanup" in calls[1]["argv"]
+
+
+def test_interruption_before_post_session_releases_late_ack_gate(tmp_path, monkeypatch):
+    """The outer lifecycle must release a gate whose post-session never starts."""
+    from gptme_runloops import run_item
+
+    item = make_item(types=["assigned_issue"])
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    release_waiter = threading.Event()
+    cleaned = threading.Event()
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            if "--cleanup" in argv:
+                cleaned.set()
+            else:
+                assert release_waiter.wait(5)
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        return fake(argv, **kwargs)
+
+    def interrupted_post_session(*args, **kwargs):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.01)
+    monkeypatch.setattr(run_item, "run_post_session", interrupted_post_session)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            run_work_file(
+                _write_work_file(tmp_path, item),
+                config,
+                make_hooks(
+                    run_cmd=run_cmd,
+                    assigned_issue_ack=["ack-hook"],
+                    claim_tool=["claim-hook"],
+                ),
+                backend="codex",
+            )
+        assert exc.value.code == 143
+        assert fake.find("work-abandon")
+    finally:
+        release_waiter.set()
+    assert cleaned.wait(2), "post-session interruption left the late-ack gate closed"
+
+
+@pytest.mark.parametrize("first_cleanup_seconds", [20, 25])
+def test_waiter_finishing_during_cleanup_shares_stop_budget(
+    tmp_path, monkeypatch, first_cleanup_seconds
+):
+    """Replay must not spend a second 25s before claim release on interruption."""
+    from concurrent.futures import Future
+
+    from gptme_runloops import assigned_issue_ack, run_item
+
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    item = make_item(types=["assigned_issue"])
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    future = Future()
+    timeouts = []
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            timeouts.append(kwargs["timeout"])
+            clock[0] += kwargs["timeout"] if future.done() else first_cleanup_seconds
+            if not future.done():
+                future.set_result("{}")
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return fake(argv, **kwargs)
+
+    def interrupted_execute(plan, item, config, hooks, **kwargs):
+        gate = kwargs["late_ack_cleanup"]
+        gate.bind(
+            future,
+            lambda deadline: assigned_issue_ack.run_assigned_issue_ack(
+                item, plan, config, hooks, cleanup_deadline=deadline
+            ),
+        )
+        raise SystemExit(143)
+
+    monkeypatch.setattr(run_item, "_execute_plan", interrupted_execute)
+    with pytest.raises(SystemExit) as exc:
+        run_work_file(
+            _write_work_file(tmp_path, item),
+            config,
+            make_hooks(
+                run_cmd=run_cmd,
+                assigned_issue_ack=["ack-hook"],
+                claim_tool=["claim-hook"],
+            ),
+            backend="codex",
+        )
+    assert exc.value.code == 143
+    assert fake.find("work-abandon")
+    assert clock[0] - 100 <= 25, "serial cleanup exhausted the service stop budget"
+    assert timeouts == ([25, 5] if first_cleanup_seconds == 20 else [25])
+
+
+@pytest.mark.parametrize("first_cleanup_seconds", [20, 25])
+def test_normal_post_session_replays_late_ack_after_cleanup_timeout(
+    tmp_path, monkeypatch, first_cleanup_seconds
+):
+    """Normal completion has no service-stop deadline to drop a late ack for."""
+    from concurrent.futures import Future
+
+    from gptme_runloops import assigned_issue_ack
+
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    outcome = execute_plan(plan, item, config, make_hooks(run_cmd=fake))
+    future = Future()
+    timeouts = []
+    ack_present = [False]
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            timeouts.append(kwargs["timeout"])
+            if not future.done():
+                clock[0] += first_cleanup_seconds
+                ack_present[0] = True
+                future.set_result("{}")
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            ack_present[0] = False
+            return subprocess.CompletedProcess(argv, 0)
+        return fake(argv, **kwargs)
+
+    hooks = make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"])
+    outcome.late_ack_cleanup.bind(
+        future,
+        lambda deadline: assigned_issue_ack.run_assigned_issue_ack(
+            item, plan, config, hooks, cleanup_deadline=deadline
+        ),
+    )
+    run_post_session(plan, item, outcome, config, hooks)
+    assert timeouts == [25, 25], "normal replay must get its own bounded attempt"
+    assert not ack_present[0], "late acknowledgement was dropped after timeout"
