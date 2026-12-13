@@ -357,7 +357,7 @@ _COMMAND_START = (
 _SILENCE_REQUEST = re.compile(
     _COMMAND_START
     + r"(?:(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)\b"
-    r"(?=\s*(?:$|[,!.?;…]|(?:me|yet|now|until|unless|right\s+now|"
+    r"(?:\s+me)?(?=\s*(?:$|[,!.?;…]|(?:yet|now|until|unless|right\s+now|"
     r"for\s+(?:now|a\s+(?:moment|minute|second)))\b))"
     r"|(?:stay|be|keep)\s+(?:completely\s+|totally\s+|really\s+)?"
     r"(?:silent|quiet)"
@@ -993,6 +993,8 @@ class OpenAIRealtimeClient:
             on_delivered()
         await self._update_quiet(text, text_turn=True)
         if self._quiet:
+            if before_reply is not None:
+                await before_reply()
             return interrupted
         # A reply can start while the item is sent (e.g. for an injected
         # lookup result); check again right before response.create, with no

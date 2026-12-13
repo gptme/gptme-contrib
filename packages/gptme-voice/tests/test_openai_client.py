@@ -1819,6 +1819,7 @@ def test_release_before_reply_starts_does_not_double_respond() -> None:
         ("They said go ahead.", None),
         ("Don't speak too fast. Explain the result.", None),
         ("Don't answer in French.", None),
+        ("Don't answer me in French. Explain in English.", None),
         ("Don't talk about work.", None),
         ("Don’t reply.", True),
         ("I’m ready.", False),
@@ -1920,5 +1921,23 @@ def test_connect_clears_cancelled_response_mute_but_keeps_caller_hold() -> None:
             assert not client._quiet_cancelled_response
             assert not client._quiet_cancelled_turn
             await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_typed_silence_runs_transport_clear_callback() -> None:
+    async def _exercise() -> None:
+        client, _, _, _ = _quiet_client()
+        client.on_speech_started = None
+        client._session_settled = asyncio.Event()
+        client._session_settled.set()
+        cleared: list[str] = []
+
+        async def _clear() -> None:
+            cleared.append("clear")
+
+        await client.send_typed_message("Don't reply.", before_reply=_clear)
+        assert client._quiet
+        assert cleared == ["clear"]
 
     asyncio.run(_exercise())
