@@ -356,6 +356,33 @@ def test_wrapper_error_result_is_an_error(tmp_path: Path) -> None:
     assert result["error_count"] == 2
 
 
+def test_wrapper_stream_missing_step_index_counts_each_terminal(tmp_path: Path) -> None:
+    """Dedup must not collapse distinct tool steps that lack ``step_index``."""
+
+    def terminal(name: str, path: str) -> dict:
+        update = {
+            "state": "DONE",
+            "step_type": "tool",
+            "tool_name": name,
+            "tool_info": {"name": name, "parameters": {"Path": path}},
+        }
+        return {"type": "stream_event", "event": {"event": "step_update", "step_update": update}}
+
+    records = [
+        {"type": "session_meta", "harness": "agy", "session_id": "run-1234", "model": MODEL},
+        {"type": "user", "content": "fix it"},
+        terminal("write_file", "/w/a.py"),
+        terminal("write_file", "/w/b.py"),
+        {"type": "result", "status": "SUCCESS", "response": "done", "usage": {}},
+    ]
+    path = tmp_path / "agy-wrapper-no-step-index.jsonl"
+    _write_jsonl(path, records)
+    result = extract_from_path(path)
+    assert result["tool_calls"] == {"write_file": 2}
+    assert result["steps"] == 2
+    assert result["file_writes"] == ["/w/a.py", "/w/b.py"]
+
+
 @pytest.mark.parametrize("shape,expected", [("native", 7), ("wrapper", 5)])
 def test_agy_duration_from_recorded_timestamps(tmp_path: Path, shape: str, expected: int) -> None:
     path = _native_session(tmp_path) if shape == "native" else _wrapper_session(tmp_path)
