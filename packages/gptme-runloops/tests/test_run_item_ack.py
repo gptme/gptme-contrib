@@ -417,6 +417,60 @@ def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
     assert cleaned.wait(5)
 
 
+def test_waiter_finishing_at_timeout_preserves_result_and_cleanup_order(
+    tmp_path, monkeypatch
+):
+    from concurrent.futures import Future
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    original_touch = Path.touch
+    original_result = Future.result
+    timed_out = []
+    events = []
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def result(self, timeout=None):
+        if timeout is not None and not timed_out:
+            # Model completion just after result() decides to time out, before
+            # its caller can handle the exception. No scheduling sleeps needed.
+            original_result(self, timeout=5)
+            timed_out.append(True)
+            raise FuturesTimeoutError
+        return original_result(self, timeout=timeout)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook":
+            if "--cleanup" in argv:
+                events.append("cleanup")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        if argv[0] == "delivery-hook":
+            events.append("delivery")
+            return subprocess.CompletedProcess(argv, 0, stdout='{"outcome":"handled"}')
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(Future, "result", result)
+    hooks = make_hooks(
+        run_cmd=run_cmd,
+        assigned_issue_ack=["ack-hook"],
+        delivery_check=["delivery-hook"],
+    )
+    outcome = execute_plan(plan, item, config, hooks)
+    assert timed_out == [True]
+    assert json.loads(outcome.ack_result_json) == {"acked": True}
+    assert events == [], "cleanup must not precede the delivery check"
+    run_post_session(plan, item, outcome, config, hooks)
+    assert events == ["delivery", "cleanup"]
+
+
 def test_interruption_while_collecting_ack_still_cleans_up(tmp_path, monkeypatch):
     from concurrent.futures import Future
 

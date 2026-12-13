@@ -262,8 +262,9 @@ COMMENT_DELIVERABLE_TYPES: frozenset[str] = frozenset(
 
 # CC stream-json trajectory floor (worker.sh:205) and grok floor (worker.sh:218).
 # A failed stop signal leaves the ack waiter running until its own
-# --max-wait-seconds (the whole session budget). Bound the join instead, so the
-# slot, the claim and the next items are not held for it.
+# --max-wait-seconds (the whole session budget). Bound the join so item
+# finalization and claim release can proceed. The live executor thread still
+# delays interpreter exit (and process-scoped slot release) until it finishes.
 ACK_UNSIGNALLED_JOIN_SECONDS = 30.0
 
 CC_TRAJECTORY_MIN_BYTES = 5000
@@ -2130,19 +2131,24 @@ def _execute_plan(
                         timeout=None if signalled else ACK_UNSIGNALLED_JOIN_SECONDS
                     )
                 except FuturesTimeoutError:
-                    ack_abandoned = True
-                    # The waiter may still post its ack after the post-run
-                    # cleanup has already run. Clean up again once it ends.
-                    ack_future.add_done_callback(
-                        lambda _f: _run_assigned_issue_ack(
-                            item, plan, config, hooks, started_iso=started_iso
+                    if ack_future.done():
+                        # Completion can race the timed wait. Keep its result
+                        # and the normal delivery-check-before-cleanup order.
+                        ack_result_json = ack_future.result()
+                    else:
+                        ack_abandoned = True
+                        # The waiter may still post its ack after the post-run
+                        # cleanup has already run. Clean up again once it ends.
+                        ack_future.add_done_callback(
+                            lambda _f: _run_assigned_issue_ack(
+                                item, plan, config, hooks, started_iso=started_iso
+                            )
                         )
-                    )
-                    _log(
-                        "WARN: assigned-issue ack waiter still running "
-                        f"{ACK_UNSIGNALLED_JOIN_SECONDS:g}s after a failed shutdown "
-                        "signal; continuing without its result"
-                    )
+                        _log(
+                            "WARN: assigned-issue ack waiter still running "
+                            f"{ACK_UNSIGNALLED_JOIN_SECONDS:g}s after a failed shutdown "
+                            "signal; continuing without its result"
+                        )
 
     duration = int(time.time()) - started_epoch
 
