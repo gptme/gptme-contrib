@@ -2562,19 +2562,10 @@ def main():
     # Strip system-reminder blocks from match text — these contain previously
     # injected lesson content whose keywords would self-referentially re-match
     # (gptme-contrib#341). Filtering here covers both event types.
-    match_text = re.sub(
-        r"<system-reminder>.*?</system-reminder>",
-        "",
-        match_text,
-        flags=re.DOTALL,
-    )
+    reminder_re = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+    match_text = reminder_re.sub("", match_text)
     if lesson_bm25_text is not None:
-        lesson_bm25_text = re.sub(
-            r"<system-reminder>.*?</system-reminder>",
-            "",
-            lesson_bm25_text,
-            flags=re.DOTALL,
-        )
+        lesson_bm25_text = reminder_re.sub("", lesson_bm25_text)
 
     if not match_text.strip():
         emit_empty(event_type, session_id, "empty_match_text")
