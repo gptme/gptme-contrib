@@ -871,3 +871,57 @@ def test_interruption_before_post_session_releases_late_ack_gate(tmp_path, monke
     finally:
         release_waiter.set()
     assert cleaned.wait(2), "post-session interruption left the late-ack gate closed"
+
+
+@pytest.mark.parametrize("first_cleanup_seconds", [20, 25])
+def test_waiter_finishing_during_cleanup_shares_stop_budget(
+    tmp_path, monkeypatch, first_cleanup_seconds
+):
+    """Replay must not spend a second 25s before claim release on interruption."""
+    from concurrent.futures import Future
+
+    from gptme_runloops import assigned_issue_ack, run_item
+
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    item = make_item(types=["assigned_issue"])
+    config = make_config(tmp_path)
+    fake = FakeRunCmd()
+    future = Future()
+    timeouts = []
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" in argv:
+            timeouts.append(kwargs["timeout"])
+            clock[0] += kwargs["timeout"] if future.done() else first_cleanup_seconds
+            if not future.done():
+                future.set_result("{}")
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return fake(argv, **kwargs)
+
+    def interrupted_execute(plan, item, config, hooks, **kwargs):
+        gate = kwargs["late_ack_cleanup"]
+        gate.bind(
+            future,
+            lambda deadline: assigned_issue_ack.run_assigned_issue_ack(
+                item, plan, config, hooks, cleanup_deadline=deadline
+            ),
+        )
+        raise SystemExit(143)
+
+    monkeypatch.setattr(run_item, "_execute_plan", interrupted_execute)
+    with pytest.raises(SystemExit) as exc:
+        run_work_file(
+            _write_work_file(tmp_path, item),
+            config,
+            make_hooks(
+                run_cmd=run_cmd,
+                assigned_issue_ack=["ack-hook"],
+                claim_tool=["claim-hook"],
+            ),
+            backend="codex",
+        )
+    assert exc.value.code == 143
+    assert fake.find("work-abandon")
+    assert clock[0] - 100 <= 25, "serial cleanup exhausted the service stop budget"
+    assert timeouts == ([25, 5] if first_cleanup_seconds == 20 else [25])

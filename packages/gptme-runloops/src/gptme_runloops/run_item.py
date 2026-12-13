@@ -1844,8 +1844,7 @@ class RunItemOutcome:
     #: retry budget (gptme/gptme#3531, 2026-08-17: three auth deaths in 50min
     #: burned the budget and each restart began from scratch).
     infra_failure: str | None = None
-    #: Gate for abandoned-waiter ack cleanup (unbound if none was abandoned).
-    #: Compare/repr excluded: it is a live Event, not observed state.
+    #: Live abandoned-waiter cleanup gate, not comparable observed state.
     late_ack_cleanup: LateAckCleanup | None = field(
         default=None, repr=False, compare=False
     )
@@ -1980,15 +1979,11 @@ def execute_plan(
 ) -> RunItemOutcome:
     """Run the session for one planned item (worker.sh:41-96 + 100-190).
 
-    Runs the session, records confirmed rate-limit rejections (never inferred
-    from 401 alone), and resolves the backend trajectory.
-    ``runner_base_env=None`` preserves the legacy merge of ``os.environ`` and
-    ``ambient_env``. An explicit mapping replaces both for the runner only;
-    plan metadata and occupancy identity are overlaid without mutating it.
-    Callers must include required credentials and execution settings.
-    The optional ack hook waits for the first response alongside the runner.
-    Callers must release ``outcome.late_ack_cleanup`` after checking delivery,
-    including on interruption (``run_post_session``/``run_work_file`` do this).
+    ``runner_base_env=None`` merges ``os.environ`` and ``ambient_env``; explicit
+    mappings replace both for the runner only (include credentials/settings).
+    Plan metadata and occupancy identity are overlaid without mutating inputs.
+    The ack hook waits alongside the runner. Release ``outcome.late_ack_cleanup``
+    after checking delivery, even on interruption, as run_post_session/work_file do.
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
@@ -2149,8 +2144,13 @@ def _execute_plan(
                         # check. A done callback can run synchronously here.
                         late_ack_cleanup.bind(
                             ack_future,
-                            lambda: _run_assigned_issue_ack(
-                                item, plan, config, hooks, started_iso=started_iso
+                            lambda deadline: _run_assigned_issue_ack(
+                                item,
+                                plan,
+                                config,
+                                hooks,
+                                started_iso=started_iso,
+                                cleanup_deadline=deadline,
                             ),
                         )
                         _log(
