@@ -828,19 +828,18 @@ def score_lessons(
 
 
 def score_pretool_lessons(lessons: list, tool_text: str, match_text: str, **kw) -> list:
-    """BM25 on the tool input only; the previous output admits routed lessons only.
-
-    Labeled replay (2026-12-13): output-side BM25 carried 14 of 15 noise hits.
-    """
+    """Input-only lesson BM25; preserve combined-query scoring for skills."""
+    max_results, kw = kw["max_results"], {**kw, "max_results": len(lessons)}
     found = score_lessons(lessons, tool_text, **kw) if tool_text.strip() else []
-    routed = score_lessons(
-        lessons, match_text, use_bm25=False, **{**kw, "max_results": len(lessons)}
-    )
+    routed = score_lessons(lessons, match_text, use_bm25=False, **kw)
     found += [m for m in routed if _has_routing_match(m.get("matched_by", []))]
+    found = [m for m in found if not m.get("is_skill")]
+    combined = score_lessons(lessons, match_text, **kw)
+    found += [m for m in combined if m.get("is_skill")]
     best: dict[str, dict] = {}
     for match in sorted(found, key=lambda m: -m["score"]):
         best.setdefault(match["path"], match)
-    return list(best.values())[: kw["max_results"]]
+    return list(best.values())[:max_results]
 
 
 def score_memories(

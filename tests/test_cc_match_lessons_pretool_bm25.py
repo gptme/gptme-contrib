@@ -7,7 +7,7 @@ import pytest
 from tests.test_cc_match_lessons import HOOK_PATH, load_hook
 
 
-def test_output_routing_filters_before_top_k(monkeypatch, tmp_path):
+def test_pretool_preserves_exempt_skill_scores(monkeypatch, tmp_path):
     hook = load_hook(HOOK_PATH)
     lesson_dir = tmp_path / "lessons"
     lesson_dir.mkdir()
@@ -16,8 +16,7 @@ def test_output_routing_filters_before_top_k(monkeypatch, tmp_path):
         "# Conflict\n\nResolve the conflict.\n"
     )
     skills_dir = tmp_path / "skills"
-    # Exempt descriptor hits survive score_lessons' skill-routing filter but
-    # must not crowd a routed lesson out of score_pretool_lessons' output pass.
+    # Exempt skills retain the complete combined-query score and reasons.
     words = "zebrafish telemetry calibration drift"
     for i in range(3):
         skill = skills_dir / f"guard-{i}"
@@ -38,8 +37,16 @@ def test_output_routing_filters_before_top_k(monkeypatch, tmp_path):
     candidates = hook.score_lessons(lessons, output, use_bm25=False, **kwargs)
     assert len(candidates) == 3
     assert all(not hook._has_routing_match(m["matched_by"]) for m in candidates)
-    result = hook.score_pretool_lessons(lessons, "", output, **kwargs)
-    assert [m["title"] for m in result] == ["Conflict"]
+    # Keep one slot for the keyword-routed lesson after the exempt skills.
+    kwargs["max_results"] = 4
+    expected = hook.score_lessons(lessons, output, **kwargs)
+    assert sum(bool(match.get("is_skill")) for match in expected) == 3
+    for tool_text in ("", "git status"):
+        result = hook.score_pretool_lessons(lessons, tool_text, output, **kwargs)
+        assert [m for m in result if m.get("is_skill")] == [
+            m for m in expected if m.get("is_skill")
+        ]
+        assert result[-1]["title"] == "Conflict"
 
 
 def test_main_strips_reminders_from_both_pretool_queries(monkeypatch, tmp_path):
