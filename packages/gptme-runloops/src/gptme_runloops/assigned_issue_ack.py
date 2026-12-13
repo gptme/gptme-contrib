@@ -34,6 +34,7 @@ class LateAckCleanup:
         self._ran = False
         self._cleanup: Callable[[], object] | None = None
         self._future: Future[Any] | None = None
+        self._done_before_caller_cleanup = False
 
     def bind(self, future: Future[Any], cleanup: Callable[[], object]) -> None:
         self._future = future
@@ -53,15 +54,41 @@ class LateAckCleanup:
             cleanup = self._cleanup
         cleanup()
 
+    def note_caller_cleanup_start(self) -> None:
+        """Record whether the waiter had finished before the caller's cleanup.
+
+        A waiter that was already done is covered by that cleanup, so
+        :meth:`release` must not run a second, redundant blocking cleanup.
+        """
+        self._done_before_caller_cleanup = (
+            self._future is not None and self._future.done()
+        )
+
     def release(self) -> None:
         self._enable.set()
-        if self._future is not None and self._future.done():
+        if (
+            self._future is not None
+            and self._future.done()
+            and not self._done_before_caller_cleanup
+        ):
             self._run_once()
 
 
 def release_late_ack_cleanup(holder: LateAckCleanup | None) -> None:
     if holder is not None:
         holder.release()
+
+
+def cleanup_then_release(
+    holder: LateAckCleanup | None, cleanup: Callable[[], object]
+) -> None:
+    """Run the caller's ``--cleanup`` and always release the late-ack gate."""
+    if holder is not None:
+        holder.note_caller_cleanup_start()
+    try:
+        cleanup()
+    finally:
+        release_late_ack_cleanup(holder)
 
 
 # ``--cleanup`` only reads and removes the acknowledgement reaction, and it is

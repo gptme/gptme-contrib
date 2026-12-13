@@ -150,7 +150,7 @@ from gptme_runloops.worker_records import (
 )
 
 from .assigned_issue_ack import LateAckCleanup
-from .assigned_issue_ack import release_late_ack_cleanup as _release_late_ack_cleanup
+from .assigned_issue_ack import cleanup_then_release as _cleanup_then_release
 from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
@@ -1993,6 +1993,12 @@ def execute_plan(
 
     After the caller acquires coordination, the optional ack hook waits for the
     first response alongside the runner and supplies ``ack_result_json`` telemetry.
+
+    If the ack waiter is abandoned after a failed stop signal, its late cleanup
+    stays gated until the outcome's ``late_ack_cleanup`` is released. Callers
+    that run their own post-session must call ``release_late_ack_cleanup`` (or
+    go through ``run_post_session``); otherwise a late ack reaction is never
+    removed.
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
@@ -2014,10 +2020,12 @@ def execute_plan(
     except BaseException:
         # The inner ExitStack has joined the waiter before this cleanup, even
         # if trajectory resolution or backend inspection failed afterwards.
-        try:
-            _run_assigned_issue_ack(item, plan, config, hooks, started_iso=started_iso)
-        finally:
-            late_ack_cleanup.release()
+        _cleanup_then_release(
+            late_ack_cleanup,
+            lambda: _run_assigned_issue_ack(
+                item, plan, config, hooks, started_iso=started_iso
+            ),
+        )
         raise
 
 
@@ -2764,12 +2772,12 @@ def run_post_session(
     finally:
         # Includes interruption in record writes, trajectory reads and delivery
         # checks. The hook verifies fresh substantive delivery before removal.
-        try:
-            _run_assigned_issue_ack(
+        _cleanup_then_release(
+            outcome.late_ack_cleanup,
+            lambda: _run_assigned_issue_ack(
                 item, plan, config, hooks, started_iso=outcome.started_iso
-            )
-        finally:
-            _release_late_ack_cleanup(outcome.late_ack_cleanup)
+            ),
+        )
 
 
 def _run_post_session(
@@ -4019,16 +4027,16 @@ def run_work_file(
                 ):
                     overall_exit = item_outcome.exit_code
                 if item_outcome.deferred:
-                    try:
-                        _run_assigned_issue_ack(
+                    _cleanup_then_release(
+                        item_outcome.late_ack_cleanup,
+                        lambda: _run_assigned_issue_ack(
                             item,
                             plan,
                             config,
                             hooks,
                             started_iso=item_outcome.started_iso,
-                        )
-                    finally:
-                        _release_late_ack_cleanup(item_outcome.late_ack_cleanup)
+                        ),
+                    )
                     deferred_items += 1
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)
