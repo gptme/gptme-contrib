@@ -555,7 +555,11 @@ def test_waiter_finishing_during_post_session_cleanup_still_cleans_up(
     events = []
     release_waiter = threading.Event()
     waiter_returned = threading.Event()
-    holder: dict = {}
+    # Registered after the gate's _on_done, so it fires once _on_done has run.
+    callbacks_ran = threading.Event()
+    # run_assigned_issue_ack swallows exceptions from run_cmd, so asserts in
+    # the fake would only log. Record preconditions and assert them below.
+    preconditions: list[bool] = []
 
     def touch(path, *args, **kwargs):
         if path.name == "stop":
@@ -567,14 +571,10 @@ def test_waiter_finishing_during_post_session_cleanup_still_cleans_up(
             events.append("cleanup")
             if not release_waiter.is_set():
                 release_waiter.set()
-                assert waiter_returned.wait(2)
-                # Wait until the executor marks the future done, so the bound
-                # callback runs (and is skipped) while the gate is still closed.
-                for _ in range(200):
-                    if holder["outcome"].late_ack_cleanup._future.done():
-                        break
-                    threading.Event().wait(0.01)
-                assert holder["outcome"].late_ack_cleanup._future.done()
+                # The bound callback must run (and be skipped) while the gate
+                # is still closed, so only release() can replay the cleanup.
+                preconditions.append(waiter_returned.wait(2))
+                preconditions.append(callbacks_ran.wait(2))
             return subprocess.CompletedProcess(argv, 0)
         if argv[0] == "ack-hook":
             release_waiter.wait(10)
@@ -593,15 +593,14 @@ def test_waiter_finishing_during_post_session_cleanup_still_cleans_up(
         delivery_check=["delivery-hook"],
     )
     outcome = execute_plan(plan, item, config, hooks)
-    holder["outcome"] = outcome
+    future = outcome.late_ack_cleanup._future
+    assert not future.done()
+    future.add_done_callback(lambda _f: callbacks_ran.set())
     assert events == []
     run_post_session(plan, item, outcome, config, hooks)
-    assert events[0] == "delivery"
-    for _ in range(200):
-        if events.count("cleanup") >= 2:
-            break
-        threading.Event().wait(0.01)
-    assert events.count("cleanup") >= 2
+    assert preconditions == [True, True]
+    # release() replays synchronously; no later executor callback can add it.
+    assert events == ["delivery", "cleanup", "cleanup"]
 
 
 def test_waiter_done_before_post_session_cleanup_cleans_up_once(tmp_path, monkeypatch):
