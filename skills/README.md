@@ -38,6 +38,9 @@ Skills extend gptme's lesson system by providing executable components alongside
 - **[hold-to-talk](hold-to-talk/SKILL.md)** — experimental one-turn voice input.
   [Reproducible demo](hold-to-talk/demo.md) with local transcription and an
   offline gptme response; desktop device verification remains separate.
+- **[agent-consortium](agent-consortium/SKILL.md)** — have several agent harnesses
+  (Codex, agy, Claude Code, gptme) review a plan independently, critique each
+  other, then synthesize; the agentic sibling of the `gptme-consortium` plugin.
 
 ### 1. template-skill
 

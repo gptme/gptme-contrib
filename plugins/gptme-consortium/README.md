@@ -19,6 +19,12 @@ It uses whatever providers your gptme installation is configured for (API keys
 via environment or gptme config); models without working credentials fail
 individually and are excluded from the synthesis.
 
+When the answer depends on evidence the models have to gather themselves (logs,
+metrics, configs), use the agentic sibling instead: the
+[`agent-consortium` skill](../../skills/agent-consortium/SKILL.md) runs full agent
+harnesses through an independent round and a cross-critique round before the
+synthesis.
+
 ## Install
 
 There is no package entry point; load it as a folder plugin from a
