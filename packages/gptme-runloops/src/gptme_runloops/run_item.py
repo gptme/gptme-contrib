@@ -81,6 +81,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -258,6 +259,10 @@ COMMENT_DELIVERABLE_TYPES: frozenset[str] = frozenset(
         "pr_never_checked",
     }
 )
+
+# Bounds the ack-waiter join after a failed stop signal (else the whole session
+# budget); the live executor thread still delays interpreter exit.
+ACK_UNSIGNALLED_JOIN_SECONDS = 10.0
 
 # CC stream-json trajectory floor (worker.sh:205) and grok floor (worker.sh:218).
 CC_TRAJECTORY_MIN_BYTES = 5000
@@ -2066,11 +2071,13 @@ def _execute_plan(
     with ExitStack() as stack:
         ack_future = None
         stop_file = None
+        ack_abandoned = False
         if plan.ack_intent and hooks.assigned_issue_ack is not None:
             try:
                 ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
                 stop_file = Path(ack_dir) / "stop"
-                executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                executor = ThreadPoolExecutor(max_workers=1)
+                stack.callback(lambda: executor.shutdown(wait=not ack_abandoned))
 
                 def stop_waiter():
                     try:
@@ -2108,13 +2115,36 @@ def _execute_plan(
             _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
             exit_code = 1
         finally:
+            signalled = True
             if stop_file is not None:
                 try:
                     stop_file.touch()
                 except OSError as exc:
+                    signalled = False
                     _log(f"WARN: could not signal assigned-issue ack shutdown: {exc}")
             if ack_future is not None:
-                ack_result_json = ack_future.result()
+                try:
+                    ack_result_json = ack_future.result(
+                        timeout=None if signalled else ACK_UNSIGNALLED_JOIN_SECONDS
+                    )
+                except FuturesTimeoutError:
+                    if ack_future.done():
+                        # Completion can race the timed wait. Keep its result
+                        # and the normal delivery-check-before-cleanup order.
+                        ack_result_json = ack_future.result()
+                    else:
+                        ack_abandoned = True
+                        # The waiter may still post its ack after the post-run
+                        # cleanup has already run. Clean up again once it ends.
+                        ack_future.add_done_callback(
+                            lambda _f: _run_assigned_issue_ack(
+                                item, plan, config, hooks, started_iso=started_iso
+                            )
+                        )
+                        _log(
+                            "WARN: ack waiter still running after a failed stop "
+                            "signal; continuing without its result"
+                        )
 
     duration = int(time.time()) - started_epoch
 
