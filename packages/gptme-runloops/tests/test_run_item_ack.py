@@ -366,6 +366,48 @@ def test_stop_signal_failure_does_not_discard_runner_result(tmp_path, monkeypatc
     assert outcome.exit_code == 0
 
 
+def test_failed_stop_signal_bounds_the_waiter_join(tmp_path, monkeypatch):
+    """A waiter that never sees the stop file must not hold the item for its
+    whole --max-wait-seconds (gptme/gptme-contrib#2932 review finding)."""
+    import time
+
+    from gptme_runloops import run_item
+
+    item = make_item(types=["assigned_issue"])
+    plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
+    original_touch = Path.touch
+    release = threading.Event()
+    fake = FakeRunCmd()
+
+    def touch(path, *args, **kwargs):
+        if path.name == "stop":
+            raise OSError("temporary filesystem full")
+        return original_touch(path, *args, **kwargs)
+
+    def run_cmd(argv, **kwargs):
+        if argv[0] == "ack-hook" and "--cleanup" not in argv:
+            release.wait(10)  # models a waiter blocked until its own max-wait
+            return subprocess.CompletedProcess(argv, 0, stdout='{"acked":true}')
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", touch)
+    monkeypatch.setattr(run_item, "ACK_UNSIGNALLED_JOIN_SECONDS", 0.2)
+    started = time.monotonic()
+    try:
+        outcome = execute_plan(
+            plan,
+            item,
+            make_config(tmp_path),
+            make_hooks(run_cmd=run_cmd, assigned_issue_ack=["ack-hook"]),
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert outcome.exit_code == 0
+    assert outcome.ack_result_json == ""
+    assert elapsed < 5
+
+
 def test_interruption_while_collecting_ack_still_cleans_up(tmp_path, monkeypatch):
     from concurrent.futures import Future
 

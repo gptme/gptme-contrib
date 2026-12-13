@@ -81,6 +81,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -260,6 +261,11 @@ COMMENT_DELIVERABLE_TYPES: frozenset[str] = frozenset(
 )
 
 # CC stream-json trajectory floor (worker.sh:205) and grok floor (worker.sh:218).
+# A failed stop signal leaves the ack waiter running until its own
+# --max-wait-seconds (the whole session budget). Bound the join instead, so the
+# slot, the claim and the next items are not held for it.
+ACK_UNSIGNALLED_JOIN_SECONDS = 30.0
+
 CC_TRAJECTORY_MIN_BYTES = 5000
 GROK_TRAJECTORY_MIN_BYTES = 1000
 
@@ -2066,11 +2072,14 @@ def _execute_plan(
     with ExitStack() as stack:
         ack_future = None
         stop_file = None
+        ack_abandoned = False
         if plan.ack_intent and hooks.assigned_issue_ack is not None:
             try:
                 ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
                 stop_file = Path(ack_dir) / "stop"
-                executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                executor = ThreadPoolExecutor(max_workers=1)
+                # Joins the waiter on exit unless the bounded join below gave up.
+                stack.callback(lambda: executor.shutdown(wait=not ack_abandoned))
 
                 def stop_waiter():
                     try:
@@ -2108,13 +2117,25 @@ def _execute_plan(
             _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
             exit_code = 1
         finally:
+            signalled = True
             if stop_file is not None:
                 try:
                     stop_file.touch()
                 except OSError as exc:
+                    signalled = False
                     _log(f"WARN: could not signal assigned-issue ack shutdown: {exc}")
             if ack_future is not None:
-                ack_result_json = ack_future.result()
+                try:
+                    ack_result_json = ack_future.result(
+                        timeout=None if signalled else ACK_UNSIGNALLED_JOIN_SECONDS
+                    )
+                except FuturesTimeoutError:
+                    ack_abandoned = True
+                    _log(
+                        "WARN: assigned-issue ack waiter still running "
+                        f"{ACK_UNSIGNALLED_JOIN_SECONDS:g}s after a failed shutdown "
+                        "signal; continuing without its result"
+                    )
 
     duration = int(time.time()) - started_epoch
 
