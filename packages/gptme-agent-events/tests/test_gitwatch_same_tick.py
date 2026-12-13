@@ -135,3 +135,56 @@ def test_packed_push_before_a_late_first_poll_is_reported_by_full_sweep(repo, tm
     now[0] += 300  # first poll lands well after registration
     assert [e.kind for e in w.poll()] == ["commit"]  # loose-dir pass misses the push
     assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s1")]
+
+
+@pytest.mark.parametrize("failure", ["open", "stat", "walk"])
+def test_full_sweep_retries_remote_reflog_after_transient_error(
+    repo, tmp_path, monkeypatch, failure
+):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    now = [time.time()]
+    w = GitWatcher(slack=120, clock=lambda: now[0])
+    common = w.watch(str(repo))
+    assert common is not None
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("pack-refs", "--all", "--prune", cwd=repo)
+    rd = common / "refs" / "remotes" / "origin"
+    if rd.exists():
+        rd.rmdir()
+    log_root = common / "logs" / "refs" / "remotes"
+    log = log_root / "origin" / "main"
+    assert [e.kind for e in w.poll()] == ["commit"]
+    now[0] += 300
+    with monkeypatch.context() as patch:
+        if failure == "walk":
+            original_walk = os.walk
+
+            def fail_walk(top, *args, **kwargs):
+                if Path(top) == log_root:
+                    onerror = kwargs.get("onerror")
+                    if onerror is not None:
+                        onerror(PermissionError("transient directory failure"))
+                    return
+                yield from original_walk(top, *args, **kwargs)
+
+            patch.setattr(os, "walk", fail_walk)
+        else:
+            import builtins
+
+            target, name = (builtins, "open") if failure == "open" else (os, "stat")
+            original = getattr(target, name)
+
+            def fail_log(path, *args, **kwargs):
+                if Path(path) == log:
+                    raise PermissionError("transient reflog failure")
+                return original(path, *args, **kwargs)
+
+            patch.setattr(target, name, fail_log)
+        assert w.poll(rediscover=True) == []
+    # The next sweep must retry even after the failed sweep's slack expires.
+    now[0] += 300
+    assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s1")]
+    assert w.poll(rediscover=True) == []
