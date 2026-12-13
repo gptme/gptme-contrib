@@ -351,7 +351,9 @@ def _typed_response_tag(event: dict) -> str | None:
 # interruption the caller asked to avoid. Match commands at clause boundaries,
 # not phrases embedded in ordinary statements ("I don't speak French"). This
 # deliberately conservative phrase list is not a general intent classifier.
-_COMMAND_START = r"(?:^|[.!?;…])\s*(?:(?:please|actually|wait|okay|ok|i meant)[,\s]+)*"
+_COMMAND_START = (
+    r"(?:^|[.!?;…])\s*(?:(?:please|actually|wait|okay|ok|alright|i meant)[,\s]+)*"
+)
 _SILENCE_REQUEST = re.compile(
     _COMMAND_START
     + r"(?:(?:do not|don'?t)\s+(?:reply|respond|answer|talk|speak|interrupt)"
@@ -361,12 +363,13 @@ _SILENCE_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _SILENCE_RELEASE = re.compile(
-    r"\bgo\s+ahead\b|\byou\s+can\s+(?:talk|speak|reply|respond|answer)\b"
-    r"|\bwhat\s+do\s+you\s+think\b"
-    r"|\bare\s+you\s+(?:still\s+)?there\b|\bi'?m\s+(?:done|back|ready)\b"
-    r"|\byour\s+turn\b|\bover\s+to\s+you\b"
-    r"|\b(?:good)?bye\b|\bgood\s+night\b|\btalk\s+(?:to\s+you\s+)?later\b"
-    r"|\bhang\s+up\b|\bend\s+(?:the\s+)?call\b",
+    _COMMAND_START + r"(?:(?:okay|ok|hey)\s+\w+,\s*)?"
+    r"(?:go\s+ahead|you\s+can\s+(?:talk|speak|reply|respond|answer)"
+    r"|what\s+do\s+you\s+think"
+    r"|are\s+you\s+(?:still\s+)?there|i'?m\s+(?:done|back|ready)"
+    r"|your\s+turn|over\s+to\s+you"
+    r"|(?:good)?bye|good\s+night|talk\s+(?:to\s+you\s+)?later"
+    r"|hang\s+up|end\s+(?:the\s+)?call)\b",
     re.IGNORECASE,
 )
 
@@ -555,6 +558,8 @@ class OpenAIRealtimeClient:
         # A response cancelled by the hold since the caller last spoke; the
         # releasing turn's own response is usually among them.
         self._quiet_cancelled_turn = False
+        # Keep draining a cancelled response silently, even after a release.
+        self._quiet_cancelled_response = False
         # Set between response.done and the next response.created.
         self._response_idle = asyncio.Event()
         self._response_idle.set()
@@ -1557,12 +1562,18 @@ class OpenAIRealtimeClient:
         self._quiet = transition
         if not transition:
             logger.info("Caller released the quiet hold")
-            if not text_turn and self._quiet_cancelled_turn and not self._responding:
+            if (
+                not text_turn
+                and self._quiet_cancelled_turn
+                and not self._responding
+                and not self._closing
+            ):
                 self._quiet_cancelled_turn = False
                 await self._send_event("response.create", {})
             return
         logger.info("Caller asked for quiet: holding speech")
         if self._responding or self._response_requested:
+            self._quiet_cancelled_response = True
             await self._send_event("response.cancel", {})
         if self.on_speech_started:
             await self._call_callback(self.on_speech_started)
@@ -1579,7 +1590,7 @@ class OpenAIRealtimeClient:
 
         # Audio output chunk (handle both old and new event names)
         if event_type in ("response.audio.delta", "response.output_audio.delta"):
-            if self.on_audio and not self._quiet:
+            if self.on_audio and not self._quiet and not self._quiet_cancelled_response:
                 audio_b64 = event.get("delta", "")
                 audio_data = base64.b64decode(audio_b64)
                 await self._call_callback(self.on_audio, audio_data)
@@ -1645,6 +1656,7 @@ class OpenAIRealtimeClient:
         # Response lifecycle — mute mic while responding
         elif event_type == "response.created":
             if self._quiet:
+                self._quiet_cancelled_response = True
                 await self._send_event("response.cancel", {})
                 self._quiet_cancelled_turn = True
             self._responding = True
@@ -1670,7 +1682,8 @@ class OpenAIRealtimeClient:
                 await self._call_callback(self.on_response_usage, response)
             status = event.get("response", {}).get("status", "")
             logger.debug(f"Response done: {status} (mic unmuted)")
-            if self._quiet_cancelled_turn and not self._quiet:
+            self._quiet_cancelled_response = False
+            if self._quiet_cancelled_turn and not self._quiet and not self._closing:
                 self._quiet_cancelled_turn = False
                 await self._send_event("response.create", {})
 

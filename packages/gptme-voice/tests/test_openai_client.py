@@ -1813,6 +1813,10 @@ def test_release_before_reply_starts_does_not_double_respond() -> None:
         ("Okay Bob", None),
         ("Okay Alice", None),
         ("Okay Alice, go ahead", False),
+        ("Don't reply until I'm ready.", True),
+        ("Don't reply unless I say go ahead.", True),
+        ("I'm not ready to say goodbye.", None),
+        ("They said go ahead.", None),
     ],
 )
 def test_silence_transition_phrases(text: str, expected: bool | None) -> None:
@@ -1829,6 +1833,8 @@ def test_quiet_release_waits_for_cancelled_response_done() -> None:
         await client._handle_event({"type": "response.created", "response": {}})
         await client._handle_event(_user_said("Go ahead."))
         assert sent == ["response.cancel"]
+        await client._handle_event(_DELTA)
+        assert audio == []  # Cancelled audio stays muted after the release.
         await client._handle_event({"type": "response.done", "response": {}})
         assert sent == ["response.cancel", "response.create"]
         await client._handle_event({"type": "response.created", "response": {}})
@@ -1872,5 +1878,18 @@ def test_injected_result_does_not_break_quiet_hold() -> None:
         await client.inject_message("Go ahead, the result is ready.")
         assert client._quiet
         assert sent == ["conversation.item.create"]
+
+    asyncio.run(_exercise())
+
+
+def test_quiet_release_does_not_restart_response_during_close() -> None:
+    async def _exercise() -> None:
+        client, sent, _, _ = _quiet_client()
+        client._quiet = True
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event(_user_said("Go ahead."))
+        client._closing = True
+        await client._handle_event({"type": "response.done", "response": {}})
+        assert sent == ["response.cancel"]
 
     asyncio.run(_exercise())
