@@ -827,6 +827,21 @@ def score_lessons(
     return results[:max_results]
 
 
+def score_pretool_lessons(lessons: list, tool_text: str, match_text: str, **kw) -> list:
+    """Input-only lesson BM25; preserve combined-query scoring for skills."""
+    max_results, kw = kw["max_results"], {**kw, "max_results": len(lessons)}
+    found = score_lessons(lessons, tool_text, **kw) if tool_text.strip() else []
+    routed = score_lessons(lessons, match_text, use_bm25=False, **kw)
+    found += [m for m in routed if _has_routing_match(m.get("matched_by", []))]
+    found = [m for m in found if not m.get("is_skill")]
+    combined = score_lessons(lessons, match_text, **kw)
+    found += [m for m in combined if m.get("is_skill")]
+    best: dict[str, dict] = {}
+    for match in sorted(found, key=lambda m: -m["score"]):
+        best.setdefault(match["path"], match)
+    return list(best.values())[:max_results]
+
+
 def score_memories(
     workspace: Path,
     text: str,
@@ -2490,6 +2505,7 @@ def main():
             pass  # Missing private evidence never changes matching/output.
 
     # --- Build match text based on event type ---
+    lesson_bm25_text: str | None = None  # PreToolUse: tool input only
     if event_type == "UserPromptSubmit":
         match_text = hook_input.get("prompt", "")
         if not isinstance(match_text, str):
@@ -2530,6 +2546,7 @@ def main():
         # so lessons fire on *what just happened* (e.g. merge conflict in
         # last Bash output → inject conflict lesson for next tool call).
         transcript_text = extract_recent_transcript_text(transcript_path)
+        lesson_bm25_text = tool_match_text
         match_text = (
             f"{tool_match_text}\n{transcript_text}"
             if transcript_text
@@ -2544,12 +2561,10 @@ def main():
     # Strip system-reminder blocks from match text — these contain previously
     # injected lesson content whose keywords would self-referentially re-match
     # (gptme-contrib#341). Filtering here covers both event types.
-    match_text = re.sub(
-        r"<system-reminder>.*?</system-reminder>",
-        "",
-        match_text,
-        flags=re.DOTALL,
-    )
+    reminder_re = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+    match_text = reminder_re.sub("", match_text)
+    if lesson_bm25_text is not None:
+        lesson_bm25_text = reminder_re.sub("", lesson_bm25_text)
 
     if not match_text.strip():
         emit_empty(event_type, session_id, "empty_match_text")
@@ -2611,6 +2626,7 @@ def main():
                 current_repo,
                 harness,
                 holdout_lessons,
+                lesson_bm25_text=lesson_bm25_text,
             )
     sys.exit(0)
 
@@ -2628,6 +2644,7 @@ def _match_and_emit(
     current_repo,
     harness,
     holdout_lessons,
+    lesson_bm25_text=None,
 ):
     # --- Scan and match lessons and keyworded memories ---
     import uuid
@@ -2645,8 +2662,16 @@ def _match_and_emit(
     # Tool events carry no user intent, so descriptor/BM25 overlap alone
     # must not inject a skill pointer there; prompt-time matching is unchanged.
     score_kwargs["routed_skills_only"] = event_type == "PreToolUse"
-    raw_matches = score_lessons(
-        lessons, match_text, max_results=max_results, **score_kwargs
+    raw_matches = (
+        score_lessons(lessons, match_text, max_results=max_results, **score_kwargs)
+        if lesson_bm25_text is None
+        else score_pretool_lessons(
+            lessons,
+            lesson_bm25_text,
+            match_text,
+            max_results=max_results,
+            **score_kwargs,
+        )
     )
     raw_matches.extend(
         score_memories(

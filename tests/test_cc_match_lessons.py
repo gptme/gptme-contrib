@@ -189,6 +189,38 @@ def test_score_lessons_no_match(hook, lesson_dir):
     assert results == []
 
 
+def test_score_pretool_lessons_bm25_only_on_tool_input(hook, tmp_path):
+    """Previous output routes keyword lessons, but BM25 overlap alone needs the input."""
+    lessons_dir = tmp_path / "lessons"
+    lessons_dir.mkdir()
+    (lessons_dir / "routed.md").write_text(
+        '---\nmatch:\n  keywords:\n    - "merge conflict"\nstatus: active\n---\n'
+        "# Routed\n\nResolve it.\n"
+    )
+    (lessons_dir / "bm25.md").write_text(
+        '---\nmatch:\n  keywords:\n    - "never present phrase"\n'
+        'description: "zebrafish telemetry calibration drift"\nstatus: active\n---\n'
+        "# Zebrafish telemetry\n\nZebrafish telemetry calibration drift.\n"
+    )
+    lessons = hook.scan_lessons([lessons_dir])
+    output = "CONFLICT: merge conflict in a.py\nzebrafish telemetry calibration drift"
+    kwargs = {"bm25_min_z": 6.0, "max_results": 3}
+
+    def titles(matches):
+        return sorted(m["title"] for m in matches)
+
+    # Precondition: scoring the combined text admits the lesson via BM25 alone.
+    assert "Zebrafish telemetry" in titles(
+        hook.score_lessons(lessons, output, **kwargs)
+    )
+    got = hook.score_pretool_lessons(lessons, "git status", output, **kwargs)
+    assert titles(got) == ["Routed"]
+    got = hook.score_pretool_lessons(
+        lessons, "cat zebrafish_telemetry_calibration_drift.log", output, **kwargs
+    )
+    assert "Zebrafish telemetry" in titles(got)
+
+
 def test_score_lessons_respects_max(hook, tmp_path):
     lessons_dir = tmp_path / "lessons"
     lessons_dir.mkdir()
