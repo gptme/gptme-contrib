@@ -321,15 +321,13 @@ class Follower:
         # overwrite the other's and re-warm unchanged subdirectories. Only non-empty
         # sets are stored so tens of thousands of leaf/project dirs don't hold empty
         # sets in memory.
-        self._children: dict[tuple[Path, tuple[str, ...]], set[str]] = {}
-        self._warm: set[Path] = set()  # directories quick scans descend into
-        self._warm_str: set[str] = set()  # str mirror of _warm for zero-Path hot walk
+        self._children: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+        self._warm_str: set[str] = set()  # directories quick scans descend into
         self._warm_by_parent: dict[str, set[str]] = {}  # parent str -> warm child strs
         # directory mtime at its last listing, per remaining pattern (roots + warm dirs only)
-        self._listed_mtime: dict[tuple[Path, tuple[str, ...]], float] = {}
         self._listed_mtime_str: dict[tuple[str, tuple[str, ...]], float] = {}
         self._full_listed: set[str] | None = None  # dir strs listed by the running full scan
-        self._root_strs: set[str] = set()  # source roots (kept in _listed_mtime)
+        self._root_strs: set[str] = set()  # source roots (kept in _listed_mtime_str)
         # Pre-compiled merged pattern trie per source so sibling patterns share
         # one scandir per directory and literal segments use direct stat().
         self._compiled_sources: list[tuple[str, str, _TrieNode]] = [
@@ -341,13 +339,11 @@ class Follower:
     def _add_warm(self, sub_str: str, parent_str: str) -> None:
         if sub_str not in self._warm_str:
             self._warm_str.add(sub_str)
-            self._warm.add(Path(sub_str))
             self._warm_by_parent.setdefault(parent_str, set()).add(sub_str)
 
     def _discard_warm(self, sub_str: str, parent_str: str) -> None:
         if sub_str in self._warm_str:
             self._warm_str.discard(sub_str)
-            self._warm.discard(Path(sub_str))
             siblings = self._warm_by_parent.get(parent_str)
             if siblings is not None:
                 siblings.discard(sub_str)
@@ -366,7 +362,6 @@ class Follower:
         # retaining mtime entries for tens of thousands of cold dirs wastes RAM.
         if is_root or dir_str in self._warm_str:
             self._listed_mtime_str[(dir_str, node_key)] = mtime
-            self._listed_mtime[(Path(dir_str), node_key)] = mtime
 
     # -- discovery ---------------------------------------------------------
 
@@ -421,7 +416,7 @@ class Follower:
             if node.dir_literals:
                 found_sub_names: set[str] = set()
                 children_key = (
-                    (Path(dir_str), node.key) if (is_root or dir_str in self._warm_str) else None
+                    (dir_str, node.key) if (is_root or dir_str in self._warm_str) else None
                 )
                 known = self._children.get(children_key) if children_key is not None else None
                 warm_cutoff = now - self.warm_horizon
@@ -487,7 +482,7 @@ class Follower:
         if not node.has_subdirs:
             return
 
-        children_key = (Path(dir_str), node.key) if (is_root or dir_str in self._warm_str) else None
+        children_key = (dir_str, node.key) if (is_root or dir_str in self._warm_str) else None
         known = self._children.get(children_key) if children_key is not None else None
         if children_key is not None:
             if matched_subdirs:
@@ -539,18 +534,13 @@ class Follower:
             self._full_listed = None
         if listed is not None:
             # A full scan lists every directory it can reach; forget deleted or
-            # cold directories from _listed_mtime/_children/_warm instead of
+            # cold directories from _listed_mtime_str/_children/_warm_str instead of
             # keeping them forever.
             keep_dirs = listed & (self._warm_str | self._root_strs)
             self._listed_mtime_str = {
                 k: m for k, m in self._listed_mtime_str.items() if k[0] in keep_dirs
             }
-            self._listed_mtime = {
-                (Path(d), parts): m for (d, parts), m in self._listed_mtime_str.items()
-            }
-            self._children = {
-                k: c for k, c in self._children.items() if os.fspath(k[0]) in keep_dirs
-            }
+            self._children = {k: c for k, c in self._children.items() if k[0] in keep_dirs}
             gone_warm = self._warm_str - listed
             if gone_warm:
                 for sub_str in gone_warm:
