@@ -8,9 +8,11 @@ Two on-disk shapes exist:
   ``SYSTEM_MESSAGE``) keyed by ``step_index``. Long fields are cut in the
   compact log and listed in ``truncated_fields``; the untruncated event sits on
   the same ``step_index`` in ``transcript_full.jsonl`` beside it.
-* **Wrapper** summaries written by a headless runner: a ``session_meta`` row with
-  ``harness: "agy"``, then ``user`` and ``result`` rows. They carry the prompt
-  and final response only, never the tool steps.
+* **Wrapper** logs written by a headless runner: a ``session_meta`` row with
+  ``harness: "agy"``, then ``user`` and ``result`` rows. Newer runners also
+  mirror the live stream as ``stream_event`` rows whose ``step_update`` carries
+  each tool step (``tool_name``, ``tool_info.parameters``, ``state``); older
+  wrappers carry the prompt and final response only.
 
 Native planner tool calls carry ``{name, args}`` and no call ID, and ``GENERIC``
 results carry no reference back to a call. This module does not invent links
@@ -648,9 +650,10 @@ def extract_usage_agy(msgs: list[dict]) -> dict[str, Any]:
 def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
     """Extract productivity signals from an agy trajectory.
 
-    Counts tool calls and file writes from planner ``tool_calls`` and errors
-    from ``GENERIC`` results with ``status == "ERROR"``. Git commits are not
-    inferred: results are not linked to the command that produced them.
+    Counts tool calls and file writes from native planner ``tool_calls`` or
+    wrapper ``stream_event`` tool steps, and errors from ``GENERIC`` results
+    with ``status == "ERROR"``, failed wrapper tool steps and a non-success
+    runner ``result``. Git commits are not inferred.
     """
     from .signals import _parse_timestamp
 
@@ -669,9 +672,37 @@ def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
     journal_paths: list[str] = []
     steps = 0
     error_count = 0
+    # Wrapper stream: one terminal (DONE/ERROR) step_update per tool step.
+    wrapper_tool_steps: set[object] = set()
     for record in msgs:
         rec_type = record.get("type")
-        if rec_type == "PLANNER_RESPONSE":
+        if rec_type == "stream_event":
+            event = record.get("event")
+            update = event.get("step_update") if isinstance(event, dict) else None
+            if not isinstance(update, dict) or update.get("step_type") != "tool":
+                continue
+            state = update.get("state")
+            if state not in ("DONE", "ERROR"):
+                continue
+            key = (update.get("conversation_id"), update.get("step_index"))
+            if key in wrapper_tool_steps:
+                continue
+            wrapper_tool_steps.add(key)
+            steps += 1
+            if state == "ERROR":
+                error_count += 1
+            info = update.get("tool_info")
+            info = info if isinstance(info, dict) else {}
+            name = update.get("tool_name") or info.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            tool_calls[name] = tool_calls.get(name, 0) + 1
+            params = info.get("parameters")
+            if name in AGY_WRITE_TOOLS and state == "DONE" and isinstance(params, dict):
+                target = _unquote_agy_arg(params.get("Path"))
+                if target:
+                    (journal_paths if "/journal/" in target else file_writes).append(target)
+        elif rec_type == "PLANNER_RESPONSE":
             calls = record.get("tool_calls")
             if not isinstance(calls, list) or not calls:
                 continue
@@ -690,8 +721,11 @@ def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
                         (journal_paths if "/journal/" in target else file_writes).append(target)
         elif rec_type == "GENERIC" and record.get("status") == "ERROR":
             error_count += 1
-        elif rec_type == "result" and record.get("status") not in (None, "success", "DONE"):
-            error_count += 1
+        elif rec_type == "result":
+            status = record.get("status")
+            # Runners write "SUCCESS"/"ERROR"; a successful run is not an error.
+            if isinstance(status, str) and status.upper() not in ("SUCCESS", "DONE"):
+                error_count += 1
     file_writes = list(dict.fromkeys(file_writes))
     return {
         "tool_calls": tool_calls,

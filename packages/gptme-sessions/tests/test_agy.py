@@ -290,6 +290,72 @@ def test_wrapper_usage_is_terminal_totals_only(tmp_path: Path) -> None:
     }
 
 
+def _wrapper_stream_session(tmp_path: Path, *, status: str = "SUCCESS") -> Path:
+    """Wrapper shape the runner writes today: live ``stream_event`` tool steps."""
+
+    def step(index: int, state: str, name: str, params: dict) -> dict:
+        update = {
+            "conversation_id": UUID,
+            "step_index": index,
+            "state": state,
+            "step_type": "tool",
+            "tool_name": name,
+            "tool_info": {"name": name, "parameters": params},
+        }
+        return {"type": "stream_event", "event": {"event": "step_update", "step_update": update}}
+
+    agent = {
+        "type": "stream_event",
+        "event": {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": UUID,
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "agent_response",
+            },
+        },
+    }
+    records = [
+        {"type": "session_meta", "harness": "agy", "session_id": "run-1234", "model": MODEL},
+        {"type": "user", "content": "fix it"},
+        agent,
+        step(2, "ACTIVE", "read_file", {"Path": "/w/a.py"}),
+        step(2, "DONE", "read_file", {"Path": "/w/a.py"}),
+        step(3, "ACTIVE", "edit_file", {"Path": "/w/a.py"}),
+        step(3, "DONE", "edit_file", {"Path": "/w/a.py"}),
+        step(4, "ERROR", "edit_file", {"Path": "/w/b.py"}),
+        step(5, "DONE", "write_file", {"Path": "/w/journal/2026-12-10/s.md"}),
+        step(6, "DONE", "run_command", {"CommandLine": "pytest"}),
+        {"type": "result", "status": status, "response": "done", "usage": {}},
+    ]
+    path = tmp_path / "agy-wrapper-stream.jsonl"
+    _write_jsonl(path, records)
+    return path
+
+
+def test_wrapper_stream_tool_steps_are_counted(tmp_path: Path) -> None:
+    result = extract_from_path(_wrapper_stream_session(tmp_path))
+    assert result["format"] == "agy"
+    # ACTIVE updates are not counted; each step counts once at DONE/ERROR.
+    assert result["tool_calls"] == {
+        "read_file": 1,
+        "edit_file": 2,
+        "write_file": 1,
+        "run_command": 1,
+    }
+    assert result["steps"] == 5
+    # A failed edit is an error but not a write; SUCCESS is not an error.
+    assert result["file_writes"] == ["/w/a.py"]
+    assert result["journal_paths"] == ["/w/journal/2026-12-10/s.md"]
+    assert result["error_count"] == 1
+
+
+def test_wrapper_error_result_is_an_error(tmp_path: Path) -> None:
+    result = extract_from_path(_wrapper_stream_session(tmp_path, status="ERROR"))
+    assert result["error_count"] == 2
+
+
 @pytest.mark.parametrize("shape,expected", [("native", 7), ("wrapper", 5)])
 def test_agy_duration_from_recorded_timestamps(tmp_path: Path, shape: str, expected: int) -> None:
     path = _native_session(tmp_path) if shape == "native" else _wrapper_session(tmp_path)
