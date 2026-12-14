@@ -73,6 +73,38 @@ def _extract_traj_sha_prefixes(traj_deliverables: list[str]) -> set[str]:
     return shas
 
 
+def _foreign_trailer_traj_deliverables(
+    traj_deliverables: list[str],
+    *,
+    session_id: str | None,
+    commit_trailers: Mapping[str, Sequence[str]] | None,
+) -> set[str]:
+    """Trajectory commit entries whose Git-Session-Id names only other sessions.
+
+    A transcript can print another session's commit (a shared-checkout
+    rebase-replay, a serialized commit line from a sibling). An explicit
+    foreign trailer outranks having seen the SHA: the commit is that other
+    session's work even when replayed under a new SHA (gptme/gptme-contrib#3218).
+    Untagged commits and commits without trailer data keep trajectory credit.
+    """
+    if not session_id or not commit_trailers:
+        return set()
+    own = session_id.strip().lower()
+    foreign: set[str] = set()
+    for entry in traj_deliverables:
+        for prefix in _extract_traj_sha_prefixes([entry]):
+            ids = {
+                str(v).strip().lower()
+                for full, values in commit_trailers.items()
+                if full.lower().startswith(prefix)
+                for v in values or []
+                if str(v).strip()
+            }
+            if ids and own not in ids:
+                foreign.add(entry)
+    return foreign
+
+
 _SHALESS_PLACEHOLDER_PREFIX = "(commit output truncated) ["
 
 
@@ -812,6 +844,21 @@ def post_session(
     caller_deliverables: list[str] = list(deliverables) if deliverables else []
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
+    foreign_traj = _foreign_trailer_traj_deliverables(
+        traj_deliverables, session_id=session_id, commit_trailers=commit_trailers
+    )
+    if foreign_traj:
+        logger.warning(
+            "Dropping %d trajectory commit(s) whose Git-Session-Id names another session: %s",
+            len(foreign_traj),
+            sorted(foreign_traj)[:5],
+        )
+        traj_deliverables = [d for d in traj_deliverables if d not in foreign_traj]
+        traj_deliverable_details = [
+            d
+            for d in traj_deliverable_details
+            if not (isinstance(d, dict) and d.get("value") in foreign_traj)
+        ]
     extra_deliverable_details: list[dict[str, Any]] = []
     # Caller SHAs whose Git-Session-Id trailer proves this session made them
     # but which the trajectory extractor did not see (e.g. commit output piped
