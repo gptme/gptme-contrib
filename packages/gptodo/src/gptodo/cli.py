@@ -2737,8 +2737,7 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
 @click.option("--force", is_flag=True, help="Ignore --event-interval for this run.")
 @click.option("--json", "output_json", is_flag=True, help="Print the receipts as JSON.")
 def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: bool) -> None:
-    """Evaluate every waiting task's gate once; with --apply, act on the result.
-
+    """Evaluate waiting gates once; --apply acts. Unknown checks never time out.
     pr/issue gates resolve through one batched GraphQL query, time gates at
     the deadline, task gates on their dependencies, event gates through the
     authored probe (rate-limited per task). A resolved gate releases the task
@@ -2746,8 +2745,7 @@ def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: b
     only) releases with the default as next_action, ``escalate`` reports once
     and stamps gate.escalated, ``drop`` cancels with a notice in the body.
 
-    Every evaluation writes a receipt to state/gate-receipts.json (shown by
-    show/explain/check-waiting). Run it on a timer with --apply.
+    Receipts in state/gate-receipts.json appear in show/explain/check-waiting.
     """
     import dataclasses
     from datetime import timedelta
