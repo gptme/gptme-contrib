@@ -35,6 +35,7 @@ from .deliverables import (
     build_deliverable_detail,
     classify_commit_ownership,
     looks_like_sha,
+    own_session_ids,
     project_deliverable_details,
 )
 from .discovery import extract_project, extract_session_name
@@ -78,6 +79,7 @@ def _foreign_trailer_traj_deliverables(
     *,
     session_id: str | None,
     commit_trailers: Mapping[str, Sequence[str]] | None,
+    session_aliases: Sequence[str | None] = (),
 ) -> set[str]:
     """Trajectory commit entries whose Git-Session-Id names only other sessions.
 
@@ -89,7 +91,7 @@ def _foreign_trailer_traj_deliverables(
     """
     if not session_id or not commit_trailers:
         return set()
-    own = session_id.strip().lower()
+    own = own_session_ids(session_id, session_aliases)
     foreign: set[str] = set()
     for entry in traj_deliverables:
         for prefix in _extract_traj_sha_prefixes([entry]):
@@ -100,7 +102,7 @@ def _foreign_trailer_traj_deliverables(
                 for v in values or []
                 if str(v).strip()
             }
-            if ids and own not in ids:
+            if ids and not (own & ids):
                 foreign.add(entry)
     return foreign
 
@@ -822,6 +824,9 @@ def post_session(
     # sessions on the same branch — using them as-is causes cross-session
     # attribution inflation.
     #
+    # The commit hook writes the harness-native id when no agent id was mapped
+    # (interactive sessions, a launcher mapping not yet written): own it too.
+    own_aliases = (harness_session_id, cc_session_uuid)
     # Capture caller-supplied deliverables *before* any merge so the outcome
     # override below (no-trajectory fallback) sees only pre-trajectory items.
     caller_deliverables: list[str] = list(deliverables) if deliverables else []
@@ -837,6 +842,7 @@ def post_session(
             and classify_commit_ownership(
                 d,
                 session_id=session_id,
+                session_aliases=own_aliases,
                 trailer_ids=_trailer_ids_for(d, commit_trailers),
             )
             == "explicitly_foreign"
@@ -865,7 +871,10 @@ def post_session(
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
     foreign_traj = _foreign_trailer_traj_deliverables(
-        traj_deliverables, session_id=session_id, commit_trailers=commit_trailers
+        traj_deliverables,
+        session_id=session_id,
+        commit_trailers=commit_trailers,
+        session_aliases=own_aliases,
     )
     if foreign_traj:
         logger.warning(
@@ -915,6 +924,7 @@ def post_session(
                     verdict = classify_commit_ownership(
                         d,
                         session_id=session_id,
+                        session_aliases=own_aliases,
                         trailer_ids=_trailer_ids_for(d, commit_trailers),
                         traj_sha_prefixes=traj_sha_prefixes,
                     )
@@ -970,6 +980,7 @@ def post_session(
                         verdict = classify_commit_ownership(
                             item,
                             session_id=session_id,
+                            session_aliases=own_aliases,
                             trailer_ids=_trailer_ids_for(item, commit_trailers),
                         )
                         if verdict == "session_trailer_owned":
@@ -1019,6 +1030,7 @@ def post_session(
                         classify_commit_ownership(
                             item,
                             session_id=session_id,
+                            session_aliases=own_aliases,
                             trailer_ids=_trailer_ids_for(item, commit_trailers),
                         )
                         == "session_trailer_owned"

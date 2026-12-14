@@ -72,9 +72,12 @@ URLs. Ref deletions and tags pointing to trees or blobs pass the history check.
 - **Git-Session-Id trailer**: Appends `Git-Session-Id: <id>` from
   `GIT_COMMITTER_SESSION_ID`, then `AGENT_SESSION_ID` /
   `GIT_SAFE_COMMIT_SESSION_ID` / `BOB_SESSION_ID` (compatibility). If those are
-  absent it maps `CC_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` through
-  `$TMPDIR/agent-provenance-state/<id>.json` (`agent_session_id` or
-  `bob_session_id`), and if the environment was scrubbed it walks same-cgroup
+  absent it maps `CC_SESSION_ID` / `CLAUDE_CODE_SESSION_ID` / `CODEX_THREAD_ID`
+  through `$TMPDIR/agent-provenance-state/<id>.json` (`agent_session_id` or
+  `bob_session_id`). With no mapping (interactive sessions, hosts without a
+  launcher) the harness-native id itself is the trailer: globally unique, and
+  it names the transcript, so gptme-sessions resolves it on any host that has
+  the session (`cc_session_uuid`). If the environment was scrubbed it walks same-cgroup
   ancestors. Existing singular or plural trailers are left alone. Opt out with
   `AGENT_SESSION_TRAILER=0`.
 

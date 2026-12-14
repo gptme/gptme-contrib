@@ -823,3 +823,32 @@ def test_enrich_with_trajectory_backfills_window_metadata(tmp_path: Path):
     enrich_with_trajectory(att, "foo.py", "/home/bob/bob/foo.py", [window], [src_dir])
     assert att.category == "code"
     assert att.productivity == 0.9
+
+
+def test_attribute_native_id_trailer_resolves_to_record():
+    """A harness-native trailer (hook fallback) resolves via cc_session_uuid."""
+    w = _window(session_id="bob-21e9")
+    w.harness_session_id = "0f2c9a1e-1111-4222-8333-944455556666"
+    a = _att("2026-06-01T08:00:00+00:00")
+    a.trailer_session_id = "0f2c9a1e-1111-4222-8333-944455556666"
+    attribute(a, [_window(session_id="other"), w])
+    assert a.session_id == "bob-21e9"
+    assert a.method == "trailer"
+    assert a.model == "claude-sonnet-4-6"
+
+
+def test_load_windows_reads_cc_session_uuid(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "bob-21e9",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "cc_session_uuid": "native-1",
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id == "native-1"

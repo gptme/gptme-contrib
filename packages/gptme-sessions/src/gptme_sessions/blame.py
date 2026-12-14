@@ -83,6 +83,9 @@ class SessionWindow:
     productivity: float | None
     journal_path: str | None
     model: str | None = None
+    # Harness-native id (Claude Code session UUID): the commit hook's trailer
+    # when no agent session id was mapped.
+    harness_session_id: str | None = None
 
     def distance(self, when: datetime) -> timedelta:
         """Zero if ``when`` is inside the window, else distance to the nearest edge."""
@@ -401,6 +404,7 @@ def load_windows(records_path: Path) -> list[SessionWindow]:
                         productivity=grades.get("productivity"),
                         journal_path=rec.get("journal_path"),
                         model=rec.get("model"),
+                        harness_session_id=rec.get("cc_session_uuid") or None,
                     )
                 )
     return windows
@@ -426,8 +430,10 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
 
     Priority:
     1. ``Git-Session-Id`` trailer (``att.trailer_session_id``): strongest evidence;
-       beats any window match.  When the trailer names a session not present in
-       ``windows`` the metadata fields are left None but ``session_id`` is still set.
+       beats any window match.  A trailer may also be a record's harness-native
+       id (``cc_session_uuid``); it then resolves to that record's session_id.
+       When the trailer names a session not present in ``windows`` the metadata
+       fields are left None but ``session_id`` is still set.
     2. Exact window match (distance == 0):
        - Exactly one window → ``exact`` / ``commit-window`` (unchanged behaviour).
        - Two or more windows → ``ambiguous`` / ``commit-window``; ``session_id``
@@ -438,7 +444,11 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
     """
     # --- Step 1: trailer-first (strongest evidence) ---------------------------
     if att.trailer_session_id:
-        matching = next((w for w in windows if w.session_id == att.trailer_session_id), None)
+        trailer = att.trailer_session_id
+        matching = next((w for w in windows if w.session_id == trailer), None) or next(
+            (w for w in windows if w.harness_session_id and w.harness_session_id == trailer),
+            None,
+        )
         att.method = "trailer"
         att.confidence = "exact"
         att.session_id = att.trailer_session_id

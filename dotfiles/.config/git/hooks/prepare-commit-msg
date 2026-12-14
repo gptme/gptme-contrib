@@ -4,6 +4,12 @@
 Replaces the env-only bash hook. Subagents, worktrees, and systemd-run
 children often lose GIT_COMMITTER_SESSION_ID; walking same-cgroup ancestors
 recovers it. Agent-neutral: AGENT_* first, BOB_* kept as compatibility.
+
+When no agent session id resolves (interactive sessions, hosts without a
+launcher), the harness-native id is the trailer: Claude Code's session UUID or
+Codex's thread id. Those are globally unique and name the transcript file, so
+any host's session index can resolve them; an explicit or launcher-mapped id
+still wins, including one recovered from an ancestor.
 """
 
 from __future__ import annotations
@@ -22,7 +28,7 @@ DIRECT_KEYS = (
     "GIT_SAFE_COMMIT_SESSION_ID",
     "BOB_SESSION_ID",
 )
-HARNESS_KEYS = ("CC_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+HARNESS_KEYS = ("CC_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
 SESSION_FIELDS = ("agent_session_id", "bob_session_id")
 IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}")
 
@@ -58,6 +64,15 @@ def identity_from_env(
     return None
 
 
+def harness_id_from_env(env: dict[str, str]) -> str | None:
+    """The harness-native session id, used only when nothing maps it."""
+    for key in HARNESS_KEYS:
+        value = env.get(key, "").strip()
+        if IDENTITY_RE.fullmatch(value):
+            return value
+    return None
+
+
 def resolve_session_id(
     env: dict[str, str],
     proc_root: Path = Path("/proc"),
@@ -68,15 +83,27 @@ def resolve_session_id(
     identity = identity_from_env(env, state_dirs)
     if identity:
         return identity
+    fallback = harness_id_from_env(env)
+    identity, ancestor_fallback = _from_ancestors(proc_root, state_dir, pid)
+    return identity or fallback or ancestor_fallback
+
+
+def _from_ancestors(
+    proc_root: Path,
+    state_dir: Path | None,
+    pid: int | None,
+) -> tuple[str | None, str | None]:
+    """(agent id, nearest harness-native id) from same-cgroup ancestors."""
+    fallback: str | None = None
     # Unit names identify reusable lanes, not sessions. Only inspect ancestors
     # in the same cgroup; never infer authorship from another process in the lane.
     pid = os.getpid() if pid is None else pid
     try:
         cgroup = (proc_root / str(pid) / "cgroup").read_text()
     except OSError:
-        return None
+        return None, fallback
     if not cgroup.strip():
-        return None
+        return None, fallback
     seen: set[int] = set()
     for _ in range(64):
         if pid <= 1 or pid in seen:
@@ -103,8 +130,9 @@ def resolve_session_id(
         )
         identity = identity_from_env(parent_env, parent_state_dirs)
         if identity:
-            return identity
-    return None
+            return identity, fallback
+        fallback = fallback or harness_id_from_env(parent_env)
+    return None, fallback
 
 
 def _opted_out(env: dict[str, str]) -> bool:
