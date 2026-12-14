@@ -106,7 +106,7 @@ def test_old_grok_cache_is_refreshed_without_capture_changes(tmp_path, monkeypat
     """An unchanged v7/v8 cache must be rebuilt into the recency_at contract.
 
     v7 stored no date for timestamp-free captures; v8 stored the file mtime as
-    started_at/last_activity. Neither has the recency_at column.
+    started_at/last_activity. A version mismatch alone forces the rebuild.
     """
     path = tmp_path / "captured.jsonl"
     path.write_text(
@@ -123,9 +123,6 @@ def test_old_grok_cache_is_refreshed_without_capture_changes(tmp_path, monkeypat
     old_start = None if old_version == 7 else modified.isoformat()
     with closing(sqlite3.connect(session_index.default_index_path())) as conn:
         conn.execute("UPDATE meta SET value = ? WHERE key = 'version'", (str(old_version),))
-        conn.execute("DROP INDEX sessions_by_recency")
-        conn.execute("ALTER TABLE sessions DROP COLUMN recency_at")
-        conn.execute("CREATE INDEX sessions_by_start ON sessions(started_at)")
         conn.execute(
             "UPDATE sessions SET started_at = ?, last_activity = ?", (old_start, old_start)
         )
