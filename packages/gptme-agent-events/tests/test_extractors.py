@@ -393,6 +393,20 @@ class TestLandingDetail:
         assert detail["ref"] == "origin/main"
         assert "synthetic-password" not in str(detail)
 
+    @pytest.mark.parametrize("remote", ["aaa-backup", "zzz-backup"])
+    def test_push_ref_ignores_malformed_unused_remote(self, tmp_path, remote):
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        for name, url in [("origin", "/remote.git"), (remote, "https://[broken/repo")]:
+            subprocess.run(["git", "-C", str(tmp_path), "remote", "add", name, url], check=True)
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == "origin/main"
+        assert detail["sha"] == "abcdef123"
+
     def test_pr_url_from_output(self):
         ex = GptmeExtractor("c")
         ex.feed(gptme_msg("assistant", '\n@shell(call_1): {"command": "gh pr create --fill"}'))

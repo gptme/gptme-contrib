@@ -140,7 +140,11 @@ def _without_userinfo(url: str) -> str:
         if separator and "/" not in host:
             return f"{host.rsplit('@', 1)[-1]}:{path}"
         return url
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        # Git accepts malformed unused remote URLs; they cannot identify a push.
+        return ""
     return urlunsplit(parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]))
 
 
