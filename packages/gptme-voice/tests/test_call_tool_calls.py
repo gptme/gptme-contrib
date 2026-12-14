@@ -263,3 +263,42 @@ def test_delayed_transcripts_use_provider_turn_start_times(
         assert transcript[-1].at == "2026-12-14T19:00:02+00:00"
 
     asyncio.run(exercise())
+
+
+def test_reconnect_does_not_reuse_prior_connection_turn_start(monkeypatch) -> None:
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    async def exercise():
+        transcript = []
+        _, user, _ = VoiceServer()._make_transcript_callbacks(
+            transcript=transcript, websocket=AsyncMock(), source="local", call_sid=None
+        )
+        client = OpenAIRealtimeClient(api_key="test-key", on_user_transcript=user)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.call_record.utc_now_iso", lambda: "old-session"
+        )
+        await client._handle_event(
+            {"type": "input_audio_buffer.speech_started", "item_id": "reused"}
+        )
+
+        async def offline_connect(*args, **kwargs):
+            raise OSError("offline test transport")
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", offline_connect
+        )
+        with pytest.raises(OSError, match="offline test transport"):
+            await client.connect()
+        monkeypatch.setattr(
+            "gptme_voice.realtime.call_record.utc_now_iso", lambda: "new-session"
+        )
+        await client._handle_event(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "reused",
+                "transcript": "A new connection",
+            }
+        )
+        assert transcript[0].at == "new-session"
+
+    asyncio.run(exercise())

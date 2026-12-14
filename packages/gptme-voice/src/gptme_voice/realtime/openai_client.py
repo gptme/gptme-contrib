@@ -824,6 +824,7 @@ class OpenAIRealtimeClient:
         # this connection. Allows the client to be re-connected after disconnect.
         self._session_ready = asyncio.Event()
         self._session_settled = asyncio.Event()
+        self._turn_starts.clear()
         # A previous connection may have closed before response.done arrived.
         # Its reply state must not keep the new session busy or extend its drain.
         self._responding = False
