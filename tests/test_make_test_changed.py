@@ -55,14 +55,24 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _run_changed(repo: Path, *paths: str, make_command: str = "echo") -> str:
+def _run_changed(
+    repo: Path, *paths: str, make_command: str = "echo", **make_vars: str
+) -> str:
     for p in paths:
         (repo / p).write_text("changed\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "change")
     # MAKE=echo prints the recursive invocations instead of running real tests.
+    cmd = [
+        "make",
+        "-s",
+        "test-changed-packages",
+        "BASE=HEAD~1",
+        f"MAKE={make_command}",
+    ]
+    cmd.extend(f"{name.upper()}={value}" for name, value in make_vars.items())
     out = subprocess.run(
-        ["make", "-s", "test-changed-packages", "BASE=HEAD~1", f"MAKE={make_command}"],
+        cmd,
         cwd=repo,
         env=_git_env(),
         check=True,
@@ -124,6 +134,26 @@ def test_fallback_runs_plugins_even_when_packages_fail(
         "test-packages",
         "test-plugins",
     ]
+
+
+def test_changed_plugin_respects_exclude_plugins(repo: Path) -> None:
+    # A plugin in EXCLUDE_PLUGINS is not CI-ready, so the changed-path branch
+    # must skip it just like `make test-plugins` and the CI matrix do (#3200).
+    out = _run_changed(repo, "plugins/plug-a/tests/test_x.py", exclude_plugins="plug-a")
+    assert "test-plugin PLUGIN=plug-a" not in out
+    assert "Skipping plug-a (listed in EXCLUDE_PLUGINS)" in out
+
+
+def test_changed_plugin_not_excluded_still_runs(repo: Path) -> None:
+    out = _run_changed(repo, "plugins/plug-b/tests/test_x.py", exclude_plugins="plug-a")
+    assert "test-plugin PLUGIN=plug-b" in out
+
+
+def test_changed_package_respects_exclude_packages(repo: Path) -> None:
+    # EXCLUDE_PACKAGES has the same semantics as EXCLUDE_PLUGINS for packages.
+    out = _run_changed(repo, "packages/pkg-a/tests/test_x.py", exclude_packages="pkg-a")
+    assert "test-package PKG=pkg-a" not in out
+    assert "Skipping pkg-a (listed in EXCLUDE_PACKAGES)" in out
 
 
 def test_test_plugins_skips_excluded_plugins(repo: Path) -> None:
