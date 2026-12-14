@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream the events on a GitHub PR that should wake an agent: reviews, comments, CI results, pushes, merge/close.
+"""Stream the events on a GitHub PR or issue that should wake an agent: reviews, comments, CI results, pushes, linked PRs, merge/close.
 
 Watching CI alone hides review comments that land while CI runs: the session
 waits on a CI-only loop while a Greptile or human finding sits unread. This polls
@@ -11,6 +11,7 @@ interval costs nothing while idle.
     scripts/pr-watch.py gptme/gptme#1 gptme/gptme#2            # several PRs, lines prefixed with the ref
     scripts/pr-watch.py OWNER/REPO#N --once                    # exit after the first event
     scripts/pr-watch.py OWNER/REPO#N --status                  # print current state, exit
+    scripts/pr-watch.py https://github.com/OWNER/REPO/issues/N # an issue works too
 
 Streaming mode is meant for an event-source tool that wakes the session per line:
 gptme's `watch` tool (stream kind) or Claude Code's Monitor tool. --once suits a
@@ -21,7 +22,9 @@ plain background command that wakes the session when it exits. Lines are prefixe
   CI-DONE                     every check on the head finished, same set on two polls
   THREAD                      an unresolved review thread: every one at start,
                               then any new one a slower sweep finds
-  PUSH / STATE                head commit moved; PR merged or closed (stream ends)
+  PUSH / STATE                head commit moved; PR merged or closed, issue closed (stream ends)
+  LINKED-PR                   (issues) a PR referenced the issue, or a linked PR's
+                              state changed (open -> merged/closed)
   ERROR                       the watch itself failed and stopped (exit 1)
 Your own and codecov's comments are ignored, and so are pushes of commits you
 committed (see --include-self, --ignore): each line wakes the watching session,
@@ -37,6 +40,14 @@ that never goes quiet; --settle 0 prints each poll's lines at once. Edits of the
 same comment within one batch collapse to the last. Comments that only ask a bot
 for a review (`@greptileai review`, `@TimeToBuildBob review`) are not reported:
 the review they ask for is.
+
+Issues. A ref whose pulls endpoint answers 404 is looked up as an issue once at
+start, then watched for comments, PRs that reference it (the timeline's
+cross-referenced events, with each PR's open/merged/closed state) and its own
+state; it has no CI, pushes or review threads. Whoever handles the issue
+(e.g. an agent it is assigned to) usually answers with a comment or a PR, so
+those are the lines that wake. A PR you linked yourself is skipped like your
+own comments, but its later merge or close is still reported.
 
 Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
 line (so the watcher wakes) and exits 1.
@@ -312,7 +323,85 @@ def sweep_failed(repo: str, num: int, e: Exception, retry_in: float) -> None:
     )
 
 
-def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
+def ref_kind(gh: GitHub, repo: str, num: int) -> str:
+    """ "pr" or "issue": the pulls endpoint 404s for an issue number."""
+    try:
+        gh.get(f"repos/{repo}/pulls/{num}")
+        return "pr"
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    issue = gh.get(f"repos/{repo}/issues/{num}")
+    if issue.get("pull_request"):
+        raise RuntimeError(f"{repo}#{num} is a PR but its pulls endpoint 404s")
+    return "issue"
+
+
+def linked_pr_state(src: dict) -> str:
+    """open / merged / closed for a PR seen as a timeline cross-reference source."""
+    if (src.get("pull_request") or {}).get("merged_at"):
+        return "merged"
+    return src.get("state") or "unknown"
+
+
+def issue_snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
+    """An issue's comments, linked PRs and state, in snapshot()'s shape."""
+    issue = gh.get(f"repos/{repo}/issues/{num}")
+    items: dict[str, dict] = {}
+    for c in gh.get_all(f"repos/{repo}/issues/{num}/comments"):
+        login = (c.get("user") or {}).get("login", "?")
+        if login in ignore:
+            continue
+        items[f"c{c['id']}"] = {
+            "kind": "COMMENT",
+            "login": login,
+            "updated": c["updated_at"],
+            "where": "",
+            "text": excerpt(c.get("body")),
+            "url": c.get("html_url", ""),
+        }
+    for ev in gh.get_all(f"repos/{repo}/issues/{num}/timeline"):
+        src = (ev.get("source") or {}).get("issue") or {}
+        if ev.get("event") != "cross-referenced" or not src.get("pull_request"):
+            continue
+        src_repo = (src.get("repository") or {}).get("full_name") or repo
+        ref = f"{src_repo}#{src['number']}"
+        actor = (ev.get("actor") or {}).get("login", "?")
+        prev = items.get(f"x{ref}")
+        # A PR can cross-reference the issue several times (its body, then a
+        # comment). It is yours only if every reference is yours; otherwise name
+        # the first one that is not, so your later mention can't hide their PR.
+        mine = actor in ignore and (prev is None or prev["self"])
+        if prev is not None and not prev["self"]:
+            actor = prev["login"]
+        items[f"x{ref}"] = {
+            "kind": "LINKED-PR",
+            "login": actor,
+            # Your own link is no news, but its merge or close later is.
+            "self": mine,
+            "updated": linked_pr_state(src),
+            "where": ref,
+            "text": excerpt(src.get("title")),
+            "url": src.get("html_url", ""),
+        }
+    state = issue["state"]
+    if state != "open" and issue.get("state_reason"):
+        state = f"{state} ({issue['state_reason']})"
+    return {
+        "kind": "issue",
+        "state": state,
+        "sha": "",
+        "items": items,
+        "checks": {},
+        "check_ids": {},
+    }
+
+
+def snapshot(
+    gh: GitHub, repo: str, num: int, ignore: set[str], kind: str = "pr"
+) -> dict:
+    if kind == "issue":
+        return issue_snapshot(gh, repo, num, ignore)
     pr = gh.get(f"repos/{repo}/pulls/{num}")
     sha = pr["head"]["sha"]
     items: dict[str, dict] = {}
@@ -379,6 +468,7 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
 
     state = "merged" if pr.get("merged") else pr["state"]
     return {
+        "kind": "pr",
         "state": state,
         "sha": sha[:7],
         "items": items,
@@ -429,6 +519,21 @@ def events(old: dict, new: dict) -> list[str]:
         prev = old["items"].get(key)
         if it["kind"] == "COMMENT" and TRIGGER_RE.match(it["text"].strip()):
             continue
+        if it["kind"] == "LINKED-PR":
+            if prev is None and not it.get("self"):
+                out.append(
+                    f"LINKED-PR {it['where']} {it['updated']} by {it['login']}: "
+                    f"{it['text']}  {it['url']}"
+                )
+            elif (prev is not None and prev["updated"] != it["updated"]) or (
+                # Your own link, first seen already merged/closed: report the end.
+                prev is None and it["updated"] != "open"
+            ):
+                out.append(
+                    f"LINKED-PR {it['where']} is now {it['updated']}: "
+                    f"{it['text']}  {it['url']}"
+                )
+            continue
         if prev is None or prev["updated"] != it["updated"]:
             verb = "new" if prev is None else "edited"
             where = f" [{it['where']}]" if it["where"] else ""
@@ -478,13 +583,17 @@ def events(old: dict, new: dict) -> list[str]:
         out.append(f"CI-DONE {ci_summary(new)}")
         new["ci_reported"] = True
     if new["state"] != old["state"]:
-        out.append(f"STATE PR is now {new['state']}")
+        noun = "issue" if new.get("kind") == "issue" else "PR"
+        out.append(f"STATE {noun} is now {new['state']}")
     return out
 
 
 # The verb of a COMMENT/REVIEW/INLINE line, after an optional "OWNER/REPO#N " tag.
 VERB_RE = re.compile(r"^((?:\S+#\d+ )?(?:COMMENT|REVIEW|INLINE) )(new|edited) by ")
 CANCELLED_RE = re.compile(r"^(.*?)CI-CANCELLED (\d+) check\(s\) on (\S+)$")
+# LINKED-PR lines end in the linked PR's URL, which is shared by every watched issue
+# it references and by its own successive transitions, so they are never deduped.
+LINKED_RE = re.compile(r"^(?:\S+#\d+ )?LINKED-PR ")
 
 
 def coalesce(lines: list[str]) -> list[str]:
@@ -496,6 +605,8 @@ def coalesce(lines: list[str]) -> list[str]:
     last: dict[str, int] = {}
     cancelled: dict[tuple[str, str], int] = {}
     for i, line in enumerate(lines):
+        if LINKED_RE.match(line):
+            continue
         if m := re.search(r"\s(https://\S+)$", line):
             last[m.group(1)] = i
         elif m := CANCELLED_RE.match(line):
@@ -511,7 +622,9 @@ def coalesce(lines: list[str]) -> list[str]:
     }
     out = []
     for i, line in enumerate(lines):
-        if m := re.search(r"\s(https://\S+)$", line):
+        if LINKED_RE.match(line):
+            out.append(line)
+        elif m := re.search(r"\s(https://\S+)$", line):
             if last[m.group(1)] == i:
                 # Created and then edited in one batch: it is still new to the reader.
                 if m.group(1) in created:
@@ -545,7 +658,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("prs", nargs="+", help="one or more OWNER/REPO#N or PR URLs")
+    ap.add_argument("prs", nargs="+", help="one or more OWNER/REPO#N, PR or issue URLs")
     ap.add_argument(
         "--interval",
         type=int,
@@ -604,7 +717,7 @@ def main() -> int:
 
     refs = []
     for ref in a.prs:
-        m = re.search(r"([\w.-]+/[\w.-]+)(?:#|/pull/)(\d+)", ref)
+        m = re.search(r"([\w.-]+/[\w.-]+)(?:#|/pull/|/issues/)(\d+)", ref)
         if not m:
             print(f"can't parse PR ref: {ref}", file=sys.stderr)
             return 1
@@ -644,6 +757,7 @@ def main() -> int:
     tag = len(refs) > 1
 
     state = {}
+    kinds: dict[tuple[str, int], str] = {}
     # (repo, num) -> thread ids reported or deliberately skipped this run
     seen: dict[tuple[str, int], set[str]] = {}
     # (repo, num) -> INLINE keys reported live, whose threads need no THREAD line
@@ -657,7 +771,10 @@ def main() -> int:
     startup_out: list[str] = []
     for repo, num in refs:
         try:
-            cur = with_backoff(lambda: snapshot(gh, repo, num, ignore), deadline)
+            kinds[(repo, num)] = with_backoff(lambda: ref_kind(gh, repo, num), deadline)
+            cur = with_backoff(
+                lambda: snapshot(gh, repo, num, ignore, kinds[(repo, num)]), deadline
+            )
         except Exception as e:
             print(f"ERROR can't watch {repo}#{num}: {e}", flush=True)
             return 1
@@ -667,7 +784,8 @@ def main() -> int:
         live_inline[(repo, num)] = set()
         next_sweep[(repo, num)] = time.time() + a.threads_interval
         lines: list[str] = []
-        if sweeping and cur["state"] == "open":
+        is_pr = kinds[(repo, num)] == "pr"
+        if sweeping and is_pr and cur["state"] == "open":
             try:
                 threads = unresolved_threads(gh, repo, num)
                 lines = report_threads(threads, seen[(repo, num)], start_ignore)
@@ -681,14 +799,26 @@ def main() -> int:
             if lines
             else ""
         )
-        watch_line = (
-            f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; "
-            f"{len(cur['items'])} comments/reviews so far{threads_note}"
-        )
+        if is_pr:
+            watch_line = (
+                f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; "
+                f"{len(cur['items'])} comments/reviews so far{threads_note}"
+            )
+        else:
+            linked = sum(1 for it in cur["items"].values() if it["kind"] == "LINKED-PR")
+            watch_line = (
+                f"WATCH {repo}#{num} issue {cur['state']}; "
+                f"{len(cur['items']) - linked} comments, {linked} linked PRs so far"
+            )
         if a.status:
             print(watch_line, flush=True)
             for it in cur["items"].values():
-                print(f"  {it['kind']} by {it['login']}: {it['text']}")
+                where = (
+                    f" {it['where']} {it['updated']}"
+                    if it["kind"] == "LINKED-PR"
+                    else ""
+                )
+                print(f"  {it['kind']}{where} by {it['login']}: {it['text']}")
             for line in lines:
                 print(f"  {line}")
             continue
@@ -729,7 +859,7 @@ def main() -> int:
             if cur["state"] != "open":
                 continue
             try:
-                new = snapshot(gh, repo, num, ignore)
+                new = snapshot(gh, repo, num, ignore, kinds[(repo, num)])
             except Exception as e:
                 limited = rate_limit_wait(e)
                 if limited is not None:
@@ -772,6 +902,7 @@ def main() -> int:
             }
             if (
                 sweeping
+                and kinds[(repo, num)] == "pr"
                 and new["state"] == "open"
                 and time.time() >= next_sweep[(repo, num)]
             ):
