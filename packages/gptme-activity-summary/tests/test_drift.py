@@ -295,3 +295,27 @@ def test_known_category_with_zero_time_is_still_a_shortfall():
     report = detect_drift([intent()], days, today=TODAY)
     assert report.status == "findings"
     assert all(e.matched_seconds == 0 for e in report.findings[0].evidence)
+
+
+@pytest.mark.parametrize("time_basis", ["window", "agent-session"])
+def test_unloaded_vocabulary_is_not_an_unknown_intent_category(time_basis):
+    days = timeline([0, 0, 0], known_categories=None, time_basis=time_basis)
+    target = intent(category=("code",)) if time_basis == "agent-session" else intent()
+    report = detect_drift([target], days, today=TODAY)
+    assert report.status == "abstained"
+    assert not report.findings
+    assert report.abstentions == ["ship: source category vocabulary is unavailable"]
+
+
+def test_loaded_empty_vocabulary_still_reports_unknown_category():
+    report = detect_drift([intent()], timeline([0, 0, 0], known_categories=[]), today=TODAY)
+    assert report.status == "abstained"
+    assert report.abstentions == ["ship: unknown category in source vocabulary"]
+
+
+def test_one_loaded_vocabulary_can_certify_a_zero_time_category():
+    days = timeline([0, 0, 0], known_categories=None)
+    days[-1].known_categories = [("Work", "Release")]
+    report = detect_drift([intent()], days, today=TODAY)
+    assert report.status == "findings"
+    assert all(e.matched_seconds == 0 for e in report.findings[0].evidence)
