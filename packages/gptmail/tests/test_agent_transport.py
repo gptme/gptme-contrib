@@ -411,3 +411,10 @@ def test_local_delivery_resets_sender_mtime_and_ignores_yaml_arrival(
     )
     assert local_delivery_time(received) == arrival
     assert meta_of(received)["read"] is True
+
+
+def test_meta_of_returns_none_for_undecodable_file(tmp_path: Path) -> None:
+    """gptme/gptme-contrib#2972: a non-UTF-8 inbox file is skipped, not raised."""
+    path = tmp_path / "bad.md"
+    path.write_bytes(b"---\nfrom: x\n---\n\xff\xfe body")
+    assert meta_of(path) is None

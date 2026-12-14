@@ -109,6 +109,11 @@ def main(ctx: click.Context, db: str) -> None:
 @click.option(
     "--min-chunk-tokens", default=50, show_default=True, help="Minimum chunk size (drop smaller)."
 )
+@click.option(
+    "--append",
+    is_flag=True,
+    help="Keep existing source chunks and add this file (default: replace the source).",
+)
 @click.pass_context
 def ingest(
     ctx: click.Context,
@@ -120,8 +125,11 @@ def ingest(
     target_tokens: int,
     overlap_tokens: int,
     min_chunk_tokens: int,
+    append: bool,
 ) -> None:
-    """Ingest a book text file into the wisdom index.
+    """Ingest a book text file, replacing all existing chunks for its source.
+
+    Use --append to add another part of a book without removing earlier parts.
 
     Curated source slugs (sicp, ostep, rl-intro, thinkpython, mml-book,
     pro-git, eloquentjs) autofill title/url/license. Pass --title to use an
@@ -147,28 +155,33 @@ def ingest(
         sys.exit(1)
 
     text = Path(file).read_text(encoding="utf-8", errors="replace")
-    docs = parse_book_text(
-        text,
-        source=source,
-        title=effective_title,
-        url=effective_url,
-        license=effective_license,
-        target_tokens=target_tokens,
-        overlap_tokens=overlap_tokens,
-        min_chunk_tokens=min_chunk_tokens,
-    )
+    try:
+        docs = parse_book_text(
+            text,
+            source=source,
+            title=effective_title,
+            url=effective_url,
+            license=effective_license,
+            target_tokens=target_tokens,
+            overlap_tokens=overlap_tokens,
+            min_chunk_tokens=min_chunk_tokens,
+        )
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--overlap-tokens") from e
     if not docs:
         click.echo("warning: no chunks produced (empty file or too short?)", err=True)
         sys.exit(1)
 
     with BookIndex(db_path=db) as idx:
-        added = idx.add_many(iter(docs))
-        total = idx.count(source=source)
+        if append:
+            added = idx.add_many(iter(docs))
+            stored = f"{added} new ({idx.count(source=source)} total for source)"
+        else:
+            removed, added = idx.replace_source(source, iter(docs))
+            replaced = f", replacing {removed} existing" if removed else ""
+            stored = f"{added} stored{replaced}"
 
-    click.echo(
-        f"ingested {source}: {len(docs)} chunks parsed, {added} new "
-        f"({total} total for source) → {db}"
-    )
+    click.echo(f"ingested {source}: {len(docs)} chunks parsed, {stored} → {db}")
 
 
 def _context_command(db: Path, *, limit: int, source: str | None) -> str:

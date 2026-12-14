@@ -213,11 +213,12 @@ class BaseRunLoop(ABC):
         return True
 
     def has_work(self) -> bool:
-        """Check if there is work to do BEFORE acquiring lock.
+        """Check if there is work to do before the run is recorded.
 
         Override in subclasses to check for actionable work.
-        This runs before lock acquisition to avoid creating calendar
-        entries for runs that don't actually do anything.
+        ``run()`` calls this while holding the run lock quietly, so it may
+        commit discovery state; the calendar entry is only written by
+        ``setup()`` once work is found.
 
         If work is found, set self._work_description to describe what was found.
 
@@ -356,8 +357,17 @@ class BaseRunLoop(ABC):
             Exit code (0 for success, non-zero for failure)
         """
         try:
-            # Check if there's work to do BEFORE acquiring lock
-            # This prevents noisy calendar entries for check-only runs
+            # Take the run lock BEFORE checking for work: has_work() may commit
+            # discovery state (project monitoring writes "seen" watermarks), so
+            # a run that would lose the lock must not run it (#3055). The lock is
+            # held quietly; setup() records the calendar entry once work is found,
+            # so check-only runs still leave no calendar noise.
+            if not self.lock.acquire(wait=self.lock_wait, record=False):
+                self.logger.warning(
+                    f"Failed to acquire lock (another {self.run_type} session running)"
+                )
+                return 1
+
             self.logger.info(f"Checking if {self.run_type} run has work to do...")
             if not self.has_work():
                 self.logger.info(f"No work found for {self.run_type} run, skipping")

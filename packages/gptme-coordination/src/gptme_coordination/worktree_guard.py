@@ -591,7 +591,10 @@ def run_push_guard(
     #     ``fork`` the fork — there is no ``upstream`` remote.
     # Prefer the explicit ``upstream`` relationship. Without it, only alias
     # ``origin`` for a push to the configured ``fork`` remote, not an arbitrary
-    # destination (offline; remote names declare the relationship).
+    # destination. Remote names alone are not a fork relationship: a checkout
+    # can have an unrelated ``upstream`` convenience remote. Keep this offline
+    # and require matching repository names for either layout. Renamed forks
+    # retain their destination claim but do not infer a base alias.
     def _remote_slugs(remote: str, *, push: bool = False) -> list[str]:
         import subprocess
 
@@ -618,14 +621,26 @@ def run_push_guard(
         if upstream_url is None
         else origin_slug(upstream_url or "")
     )
-    base_slug = upstream_slug
+    # Reject unrelated upstreams before selection so they cannot suppress the
+    # genuine fork/origin fallback in a worktree-create checkout.
+    base_slug = (
+        upstream_slug
+        if upstream_slug and upstream_slug.rsplit("/", 1)[-1] == slug.rsplit("/", 1)[-1]
+        else None
+    )
     if not base_slug and slug in _remote_slugs("fork", push=True):
         base_slug = (
             next(iter(_remote_slugs("origin")), None)
             if origin_url is None
             else origin_slug(origin_url or "")
         )
-    alias_slugs = [base_slug] if base_slug and base_slug != slug else []
+    alias_slugs = (
+        [base_slug]
+        if base_slug
+        and base_slug != slug
+        and base_slug.rsplit("/", 1)[-1] == slug.rsplit("/", 1)[-1]
+        else []
+    )
 
     should_deny = deny if deny is not None else _env_flag(*_PUSH_GUARD_DENY_ENV)
     try:
@@ -638,9 +653,11 @@ def run_push_guard(
         resolved_db = db_path or resolve_coordination_db_path(_brain_root)
         with CoordinationDB(resolved_db) as db:
             work = WorkClaimManager(db)
-            # Per push, not per branch: a deny on a later branch must also
-            # release the keys newly claimed for earlier branches of this push.
-            newly_claimed: list[str] = []
+            # Keep the whole push atomic: denial must restore prior completed
+            # records and live grants, not replace them with abandoned rows.
+            # Initialize the manager first (its schema setup uses executescript).
+            db.conn.execute("BEGIN IMMEDIATE")
+            claim_events: list[dict[str, str]] = []
             for branch in pushed_branches(refspec_lines):
                 key = f"pr-branch:{slug}#{branch}"
                 legacy_key = legacy_pr_branch_key(key)
@@ -685,13 +702,19 @@ def run_push_guard(
                     claim = work.claim(aid, claim_key, ttl_minutes=60)
                     now = datetime.now(UTC).isoformat()
                     if claim:
-                        if existing_before and existing_before.claimer == aid:
+                        # The serialized DB decision is authoritative: a
+                        # renewal keeps its epoch; any re-take increments it.
+                        # Rechecking expiry here races the decision's clock.
+                        if (
+                            existing_before
+                            and existing_before.claimer == aid
+                            and existing_before.status == "claimed"
+                            and claim.epoch == existing_before.epoch
+                        ):
                             event = "push_renew"
                         else:
                             event = "push_auto_claim"
-                            newly_claimed.append(claim_key)
-                        append_ledger(
-                            _brain_root,
+                        claim_events.append(
                             {
                                 "type": event,
                                 "session_id": sid,
@@ -720,13 +743,11 @@ def run_push_guard(
                     )
                     print(_push_deny_message(claim_key, holder), file=sys.stderr)
                     if should_deny:
-                        # A refused push must not leave this agent holding the
-                        # sibling keys it claimed earlier in this loop: the
-                        # push never happened, and the leftover claim would
-                        # block the real owner of the fork branch for the TTL.
-                        for acquired in newly_claimed:
-                            work.abandon(aid, acquired, "push denied on alias key")
+                        db.conn.execute("ROLLBACK")
                         return 1
+            db.conn.execute("COMMIT")
+            for claim_event in claim_events:
+                append_ledger(_brain_root, claim_event)
     except Exception as exc:  # noqa: BLE001 - availability beats push enforcement
         try:
             append_ledger(

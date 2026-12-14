@@ -1,4 +1,4 @@
-"""Regressions for gptme-contrib#2312 (items 7, 8 and 11)."""
+"""Regressions for gptme-contrib#2312 (items 8 and 11; item 7 left with pr_review)."""
 
 import errno
 import os
@@ -6,20 +6,8 @@ import re
 from pathlib import Path
 
 import pytest
-from gptme_runloops.pr_review.github_adapter import _iter_range_lines
 from gptme_runloops.team import TeamRun
 from gptme_runloops.utils.lock import RunLoopLock
-
-
-def test_reversed_line_range_still_yields_lines() -> None:
-    """No lines meant `raise None`, which aborted publication of the review.
-
-    The declared start stays first: post_inline_finding anchors on it and only
-    falls back to the rest of the range.
-    """
-    assert list(_iter_range_lines("49-47")) == [49, 48, 47]
-    assert list(_iter_range_lines("47-49")) == [47, 48, 49]
-    assert list(_iter_range_lines("42")) == [42]
 
 
 def test_failed_pid_write_does_not_leak_the_lock(

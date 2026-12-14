@@ -78,6 +78,7 @@ from gptodo.lib import (
     generate_task_content,
     generate_task_filename,
     map_priority_from_labels,
+    yaml_inline,
 )
 
 # Import subagent functionality (Issue #255: Multi-Agent Collaboration)
@@ -101,6 +102,7 @@ from gptodo.gate import parse_gate
 # Import utilities directly from utils
 # Using absolute imports (not relative) for uv script compatibility
 from gptodo.stores import (
+    caller_repo_root,
     check_all_stores,
     get_task_stores_or_usage_error,
     is_claimed,
@@ -122,6 +124,7 @@ from gptodo.utils import (
     compute_effective_state,
     # URLs
     extract_external_urls,
+    extract_tracking_urls,
     fetch_github_issue_details,
     fetch_github_issue_state,
     fetch_linear_issue_state,
@@ -141,6 +144,7 @@ from gptodo.utils import (
     has_new_activity,
     is_task_ready,
     is_valid_recur_value,
+    parse_recur_interval,
     KNOWN_FRONTMATTER_FIELDS,
     lint_frontmatter_fields,
     resolve_known_frontmatter_fields,
@@ -1872,13 +1876,19 @@ def _show_github_issues(
             )
             return
 
-    # Load existing tasks to find already-tracked issue URLs
-    tasks_dir = repo_root / "tasks"
-    existing_tasks = load_tasks(tasks_dir) if tasks_dir.exists() else []
+    # Load existing tasks to find already-tracked issue URLs. With
+    # GPTODO_TASKS_PATH, an issue tracked in any store counts (#3075).
+    stores = get_task_stores_or_usage_error()
+    if stores:
+        existing_tasks = load_store_tasks(stores)
+    else:
+        tasks_dir = repo_root / "tasks"
+        existing_tasks = load_tasks(tasks_dir) if tasks_dir.exists() else []
+    # Only `tracking` owns an issue; a related/blocks reference does not, so
+    # status and import agree on what is untracked (gptme-contrib#3155).
     tracked_urls: Set[str] = set()
     for task in existing_tasks:
-        for url in extract_external_urls(task):
-            tracked_urls.add(url)
+        tracked_urls.update(extract_tracking_urls(task))
 
     # Fetch open issues from GitHub
     gh_issues = fetch_github_issues(
@@ -3147,7 +3157,12 @@ def edit(
     if not changes:
         refuse("No changes specified. Use --set, --add, or --remove.")
 
-    from gptodo.lifecycle import mutate_task, resolve_subtask_lines, TransitionError
+    from gptodo.lifecycle import (
+        TransitionError,
+        mutate_task,
+        resolve_subtask_lines,
+        set_subtask_line_state,
+    )
 
     # Resolve the whole checklist batch against every target before writing any
     # of them; mutate_task re-resolves under its lock against the fresh body.
@@ -3163,8 +3178,10 @@ def edit(
     # pre-edit body; set_subtask edits were validated above and mutate_task
     # re-resolves under the lock.
     def _projected_content(post) -> str:
-        # Project same-command subtask completions onto the body so a task
-        # whose last pending checkbox is ticked by this edit counts as resolved.
+        # Project same-command subtask edits onto the body with the exact
+        # toggle mutate_task applies, so a task whose last pending (or skipped,
+        # or blockquoted) checkbox is ticked by this edit counts as resolved,
+        # and one unticked by this edit counts as pending.
         content = str(post.content)
         if not subtask_edits:
             return content
@@ -3174,11 +3191,22 @@ def edit(
             return content
         lines = content.split("\n")
         for text, value in subtask_edits:
-            if value != "done" or text not in selection:
-                continue
-            line = lines[selection[text]]
-            lines[selection[text]] = re.sub(r"^(\s*)- \[ \]", r"\1- [x]", line, count=1)
+            if text in selection:
+                lines[selection[text]] = set_subtask_line_state(lines[selection[text]], value)
         return "\n".join(lines)
+
+    def _will_reset_to_waiting(meta: dict, changes: list) -> bool:
+        """Whether marking done resets the task to waiting instead of closing it.
+
+        Judged on the post-edit recur value, with the same parse that gates the
+        reset in mutate_task: a cron or malformed recur, or one cleared in this
+        edit, leaves the task in done, so the done gates apply to it.
+        """
+        recur = meta.get("recur")
+        for op, field, value in changes:
+            if op == "set" and field == "recur":
+                recur = value
+        return bool(recur) and parse_recur_interval(str(recur)) is not None
 
     pending_done = []
     pending_ids = []
@@ -3195,14 +3223,11 @@ def edit(
         pending = count_subtasks(projected, checklist_only=True).pending
         # A recurring task keeps its skipped items across the reset, so the
         # dropped work does not vanish with the cycle; only one-shot tasks must
-        # account for it. Use the final recurrence value, including same-edit
-        # additions/removals, just as mutate_task does when applying the edit.
-        recur = next(
-            (value for op, field, value in reversed(changes) if op == "set" and field == "recur"),
-            post.metadata.get("recur"),
-        )
+        # account for it.
         unowned = (
-            [] if recur else [title for title, ok in skipped_subtask_items(projected) if not ok]
+            []
+            if _will_reset_to_waiting(post.metadata, changes)
+            else [title for title, ok in skipped_subtask_items(projected) if not ok]
         )
         problems = []
         if pending:
@@ -3227,7 +3252,7 @@ def edit(
         for task in target_tasks:
             meta = frontmatter.load(task.path).metadata
             prior = normalize_state(str(meta.get("state", "backlog") or "backlog"), warn=False)
-            if prior == "done" or meta.get("recur"):
+            if prior == "done" or _will_reset_to_waiting(meta, changes):
                 continue
             # Evidence as it will be on disk: apply this command's verified edits
             # in order, so `--set verified none` clears rather than supplies it.
@@ -3480,7 +3505,7 @@ def claim(task_id: str, agent_override: str | None, force: bool):
         sys.exit(1)
 
     task = target_tasks[0]
-    agent = _resolve_agent_name(repo_root, agent_override)
+    agent = _resolve_agent_name(caller_repo_root(repo_root), agent_override)
 
     from gptodo.lifecycle import mutate_task, TransitionError
 
@@ -5822,6 +5847,12 @@ def fetch(fetch_all: bool, max_age: int, output_json: bool, urls: tuple[str, ...
     is_flag=True,
     help="Output as JSON for machine consumption",
 )
+@click.option(
+    "--store",
+    "store_name",
+    default=None,
+    help="With GPTODO_TASKS_PATH: the store to import into (default: the first).",
+)
 def import_issues(
     source: str,
     repo: str | None,
@@ -5832,6 +5863,7 @@ def import_issues(
     limit: int,
     dry_run: bool,
     output_json: bool,
+    store_name: str | None,
 ):
     """Import issues from GitHub or Linear as placeholder tasks.
 
@@ -5849,6 +5881,9 @@ def import_issues(
         # Import from Linear (requires LINEAR_API_KEY)
         gptodo import --source linear --team ENG
     """
+    # Capture the read overlay before routing writes to one store.
+    stores = get_task_stores_or_usage_error()
+    use_named_store(store_name)
     console = Console()
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
@@ -5868,16 +5903,11 @@ def import_issues(
     # Ensure tasks directory exists
     tasks_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load existing tasks to check for duplicates
-    existing_tasks = load_tasks(tasks_dir)
+    # Check every configured store for duplicates, matching status --github.
+    existing_tasks = load_store_tasks(stores) if stores is not None else load_tasks(tasks_dir)
     existing_tracking: Set[str] = set()
     for task in existing_tasks:
-        tracking = task.metadata.get("tracking")
-        if tracking:
-            if isinstance(tracking, list):
-                existing_tracking.update(tracking)
-            else:
-                existing_tracking.add(tracking)
+        existing_tracking.update(extract_tracking_urls(task))
 
     # Fetch issues based on source
     if source == "github":
@@ -6167,7 +6197,7 @@ def add(
     console = Console(stderr=True)
     repo_root = find_repo_root(Path.cwd())
     tasks_dir = repo_root / "tasks"
-    assigned_to = _resolve_agent_name(repo_root, assigned_to)
+    assigned_to = _resolve_agent_name(caller_repo_root(repo_root), assigned_to)
 
     # Ensure tasks directory exists
     tasks_dir.mkdir(parents=True, exist_ok=True)
@@ -6236,10 +6266,10 @@ def add(
         ).rstrip("\n")
     lines.append(f"assigned_to: {assigned_yaml}")
     if "tags" in frontmatter_data:
-        lines.append(f"tags: {json.dumps(frontmatter_data['tags'])}")
+        lines.append(f"tags: {yaml_inline(frontmatter_data['tags'])}")
     stamp = now.isoformat()
     if state == "waiting":
-        lines.append(f"waiting_for: {json.dumps(waiting_for.strip() if waiting_for else '')}")
+        lines.append(f"waiting_for: {yaml_inline(waiting_for.strip() if waiting_for else '')}")
         lines.append(f"waiting_since: {stamp}")
         lines.append(f"first_waiting_since: {stamp}")
         lines.append("waiting_spell_count: 1")
@@ -7287,7 +7317,18 @@ def subtask_cmd(
         return
 
     # Update parent task's spawned_tasks and coordination_mode
-    _update_parent_task(parent_task.path, created_tasks, mode)
+    from gptodo.lifecycle import TransitionError
+    from yaml import YAMLError
+
+    try:
+        _update_parent_task(parent_task.path, created_tasks, mode)
+    except (TransitionError, OSError, YAMLError) as exc:
+        raise click.ClickException(
+            f"Could not update parent {parent_task.id}: {exc}. "
+            f"Created child files retained: {', '.join(created_tasks)}. "
+            "Repair the parent and add these IDs to spawned_tasks manually; "
+            "rerunning subtask skips existing child files."
+        ) from exc
 
     console.print(f"\n[bold green]Created {len(created_tasks)} subtasks from {parent_task.id}[/]")
     console.print(f"  Coordination mode: {mode}")
@@ -7295,45 +7336,27 @@ def subtask_cmd(
 
 
 def _update_parent_task(parent_path: Path, new_subtasks: list[str], coordination_mode: str):
-    """Update parent task with spawned_tasks and coordination_mode."""
-    import re
+    """Update parent task with spawned_tasks and coordination_mode.
 
-    content = parent_path.read_text()
+    Goes through the locked lifecycle writer instead of line regexes, so a
+    block-style ``spawned_tasks`` list (what yaml.dump writes) and names with
+    commas round-trip, and no other key changes (gptme-contrib#3067).
+    """
+    from gptodo.lifecycle import TransitionError, mutate_task
 
-    # Find the frontmatter section
-    match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
-    if not match:
-        return
+    def prepare(post):
+        existing = post.metadata.get("spawned_tasks") or []
+        if isinstance(existing, str):
+            existing = [existing]
+        elif not isinstance(existing, list):
+            raise TransitionError("spawned_tasks must be a list or a task ID string")
+        merged = list(dict.fromkeys([*(str(t) for t in existing), *new_subtasks]))
+        return [
+            ("set", "spawned_tasks", merged),
+            ("set", "coordination_mode", coordination_mode),
+        ]
 
-    frontmatter_text = match.group(1)
-    rest = content[match.end() :]
-
-    # Parse existing spawned_tasks if any
-    existing_spawned = []
-    spawned_match = re.search(r"^spawned_tasks:\s*\[(.*?)\]", frontmatter_text, re.MULTILINE)
-    if spawned_match:
-        existing = spawned_match.group(1)
-        if existing.strip():
-            existing_spawned = [t.strip().strip("'\"") for t in existing.split(",")]
-
-    # Combine with new tasks (avoid duplicates)
-    all_subtasks = list(dict.fromkeys(existing_spawned + new_subtasks))
-
-    # Update frontmatter
-    # Remove old spawned_tasks line if exists
-    frontmatter_text = re.sub(r"^spawned_tasks:.*\n?", "", frontmatter_text, flags=re.MULTILINE)
-    # Remove old coordination_mode line if exists
-    frontmatter_text = re.sub(r"^coordination_mode:.*\n?", "", frontmatter_text, flags=re.MULTILINE)
-
-    # Add new fields
-    subtasks_str = ", ".join(all_subtasks)
-    frontmatter_text = frontmatter_text.rstrip() + "\n"
-    frontmatter_text += f"spawned_tasks: [{subtasks_str}]\n"
-    frontmatter_text += f"coordination_mode: {coordination_mode}\n"
-
-    # Reconstruct file
-    new_content = f"---\n{frontmatter_text}---{rest}"
-    parent_path.write_text(new_content)
+    mutate_task(parent_path, prepare=prepare, completion_effects=False)
 
 
 # ============================================================================

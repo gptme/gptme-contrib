@@ -1,0 +1,88 @@
+"""Normalize agy trajectories into :class:`NormalizedMessage` lists.
+
+Kept apart from :mod:`gptme_sessions.agy` because :mod:`transcript` imports that
+module for identity and model lookups, and this one needs ``NormalizedMessage``.
+"""
+
+from __future__ import annotations
+
+from .agy import is_agy_wrapper_meta
+from .transcript import NormalizedMessage
+
+
+def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
+    """Normalize native agy step events or a runner-wrapper summary.
+
+    Native planner tool calls and ``GENERIC`` results carry no call IDs, so
+    ``tool_call_id`` stays ``None`` instead of a guessed pairing. A wrapper
+    summary only carries the prompt and final response.
+    """
+    messages: list[NormalizedMessage] = []
+    if msgs and is_agy_wrapper_meta(msgs[0]):
+        for record in msgs[1:]:
+            ts = record.get("recorded_at") if isinstance(record.get("recorded_at"), str) else None
+            if record.get("type") == "user":
+                content = record.get("content")
+                if isinstance(content, str) and content:
+                    messages.append(NormalizedMessage(role="user", content=content, timestamp=ts))
+            elif record.get("type") == "result":
+                response = record.get("response")
+                if isinstance(response, str) and response:
+                    messages.append(
+                        NormalizedMessage(role="assistant", content=response, timestamp=ts)
+                    )
+                error = record.get("error_message")
+                if isinstance(error, str) and error:
+                    messages.append(
+                        NormalizedMessage(role="system", content=error, is_error=True, timestamp=ts)
+                    )
+        return messages
+
+    for record in msgs:
+        rec_type = record.get("type")
+        ts = record.get("created_at") if isinstance(record.get("created_at"), str) else None
+        content = record.get("content") if isinstance(record.get("content"), str) else ""
+        if rec_type == "USER_INPUT":
+            if content:
+                messages.append(NormalizedMessage(role="user", content=content, timestamp=ts))
+        elif rec_type == "SYSTEM_MESSAGE":
+            if content:
+                messages.append(NormalizedMessage(role="system", content=content, timestamp=ts))
+        elif rec_type == "PLANNER_RESPONSE":
+            thinking = record.get("thinking")
+            if isinstance(thinking, str) and thinking:
+                messages.append(
+                    NormalizedMessage(
+                        role="assistant", content=thinking, is_reasoning=True, timestamp=ts
+                    )
+                )
+            if content:
+                messages.append(NormalizedMessage(role="assistant", content=content, timestamp=ts))
+            for call in record.get("tool_calls") or []:
+                if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                    continue
+                args = call.get("args")
+                messages.append(
+                    NormalizedMessage(
+                        role="assistant",
+                        content="",
+                        tool_name=call["name"],
+                        tool_input=args if isinstance(args, dict) else None,
+                        timestamp=ts,
+                    )
+                )
+        elif rec_type == "GENERIC":
+            error = record.get("error")
+            is_error = record.get("status") == "ERROR"
+            text = content or (error if isinstance(error, str) else "")
+            if text or is_error:
+                messages.append(
+                    NormalizedMessage(
+                        role="tool_result",
+                        content=text,
+                        tool_result=text,
+                        is_error=is_error,
+                        timestamp=ts,
+                    )
+                )
+    return messages

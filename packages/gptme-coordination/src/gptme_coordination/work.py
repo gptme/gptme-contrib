@@ -264,17 +264,29 @@ class WorkClaimManager:
         When ``dry_run`` is true, validates the claim path and returns the
         predicted claim without persisting it.
         Uses CAS to ensure exactly one winner under concurrent access.
+        Inside an existing transaction, a savepoint isolates this call; the
+        caller owns the final commit/rollback for the surrounding batch.
         """
         self.last_denial = None
         ttl = ttl_minutes or self.default_ttl_minutes
         conn = self.db.conn
 
-        conn.execute("BEGIN IMMEDIATE")
+        nested = conn.in_transaction
+        conn.execute("SAVEPOINT work_claim" if nested else "BEGIN IMMEDIATE")
+
+        def finish(commit: bool) -> None:
+            if nested:
+                if not commit:
+                    conn.execute("ROLLBACK TO work_claim")
+                conn.execute("RELEASE work_claim")
+            else:
+                conn.execute("COMMIT" if commit else "ROLLBACK")
+
         try:
             denial = self._claim_admission(agent_id, task_id)
             if denial is not None:
                 self.last_denial = denial
-                conn.execute("ROLLBACK")
+                finish(False)
                 return None
             # Compute the expiry once and reuse it for both the HMAC and the
             # stored expires_at column. Previously these were two separate clock
@@ -318,7 +330,7 @@ class WorkClaimManager:
                     self.last_denial = WorkClaimDenial(
                         "completed-check", agent_id, _row_to_work_claim(row)
                     )
-                    conn.execute("ROLLBACK")
+                    finish(False)
                     return None
 
                 # Recompute expiry after the callback so the TTL starts from
@@ -351,7 +363,7 @@ class WorkClaimManager:
                     (agent_id, expires_str, metadata, hmac_val, task_id),
                 )
                 if conn.execute("SELECT changes()").fetchone()[0] == 0:
-                    conn.execute("ROLLBACK")
+                    finish(False)
                     return None
             elif row["status"] in ("available", "abandoned") or (
                 row["status"] == "claimed"
@@ -396,7 +408,7 @@ class WorkClaimManager:
                     self.last_denial = WorkClaimDenial(
                         "contention", agent_id, _row_to_work_claim(row)
                     )
-                    conn.execute("ROLLBACK")
+                    finish(False)
                     return None
             elif row["status"] == "claimed" and row["claimer"] == agent_id:
                 # We already hold it — extend the claim
@@ -432,15 +444,15 @@ class WorkClaimManager:
                 self.last_denial = WorkClaimDenial(
                     "contention", agent_id, _row_to_work_claim(row)
                 )
-                conn.execute("ROLLBACK")
+                finish(False)
                 return None
 
             preview = self.get(task_id)
-            conn.execute("ROLLBACK" if dry_run else "COMMIT")
+            finish(not dry_run)
             return preview
 
         except Exception:
-            conn.execute("ROLLBACK")
+            finish(False)
             raise
 
     def complete(
@@ -449,8 +461,12 @@ class WorkClaimManager:
         task_id: str,
         result: str | None = None,
         dry_run: bool = False,
+        *,
+        expected_epoch: int | None = None,
     ) -> bool:
         """Mark a claimed task as completed. Returns True if successful.
+
+        ``expected_epoch`` fences the mutation against a newer grant atomically.
 
         An expired claim (``expires_at < now``) cannot be completed — without
         this guard a session that outlives its TTL can ghost-complete a task in
@@ -466,8 +482,9 @@ class WorkClaimManager:
                 """UPDATE work SET status = 'completed', result = ?,
                     completed_at = datetime('now')
                 WHERE task_id = ? AND claimer = ? AND status = 'claimed'
-                  AND expires_at >= datetime('now')""",
-                (result, task_id, agent_id),
+                  AND expires_at >= datetime('now')
+                  AND (? IS NULL OR epoch = ?)""",
+                (result, task_id, agent_id, expected_epoch, expected_epoch),
             )
             ok = bool(rows.rowcount > 0)
             conn.execute("ROLLBACK" if dry_run else "COMMIT")
@@ -476,14 +493,22 @@ class WorkClaimManager:
             conn.execute("ROLLBACK")
             raise
 
-    def abandon(self, agent_id: str, task_id: str, reason: str | None = None) -> bool:
-        """Abandon a claimed task, making it available again. Returns True if successful."""
+    def abandon(
+        self,
+        agent_id: str,
+        task_id: str,
+        reason: str | None = None,
+        *,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Abandon a claimed task, optionally fencing against a newer epoch."""
         rows = self.db.conn.execute(
             """UPDATE work SET status = 'abandoned', claimer = NULL,
                 expires_at = NULL, completed_at = NULL, hmac = NULL, result = ?,
                 abandoned_at = datetime('now')
-            WHERE task_id = ? AND claimer = ? AND status = 'claimed'""",
-            (reason, task_id, agent_id),
+            WHERE task_id = ? AND claimer = ? AND status = 'claimed'
+              AND (? IS NULL OR epoch = ?)""",
+            (reason, task_id, agent_id, expected_epoch, expected_epoch),
         )
         return bool(rows.rowcount > 0)
 
@@ -494,6 +519,7 @@ class WorkClaimManager:
     ) -> dict[str, int]:
         """Delete old completed and abandoned work claims.
 
+        Completed reply keys are permanent deduplication records, not leases.
         Returns counts of deleted rows per status.
         """
         counts: dict[str, int] = {}
@@ -504,7 +530,8 @@ class WorkClaimManager:
                 """DELETE FROM work
                 WHERE status = 'completed'
                   AND completed_at IS NOT NULL
-                  AND completed_at < datetime('now', ? || ' hours')""",
+                  AND completed_at < datetime('now', ? || ' hours')
+                  AND task_id NOT GLOB 'agent-msg:reply:*'""",
                 (str(-completed_age_hours),),
             )
             counts[f"completed_older_than_{completed_age_hours}h"] = result.rowcount

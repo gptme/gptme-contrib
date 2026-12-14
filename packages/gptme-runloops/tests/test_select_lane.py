@@ -18,7 +18,7 @@ import pytest
 from click.testing import CliRunner
 from gptme_runloops import select_usage
 from gptme_runloops.cli import main
-from gptme_runloops.select_lane import select_lane, validate_policy
+from gptme_runloops.select_lane import _load_raw, select_lane, validate_policy
 from gptme_runloops.select_policy import (
     LaneRow,
     PoolPolicy,
@@ -211,6 +211,33 @@ def test_expired_row_still_used(tmp_path, reading, env):
 # ---------------------------------------------------------------------------
 # Fallback, exclusions, no_capacity
 # ---------------------------------------------------------------------------
+
+
+SINGLE_TABLE_FALLBACK = """
+[routing]
+schema_version = 1
+[lanes.autonomous]
+arm = "claude-code:claude-opus-4-6"
+effort = "high"
+[lanes.autonomous.fallback]
+arm = "gptme:gemini/gemini-flash-latest"
+scope = "lights-on"
+"""
+
+
+def test_single_table_fallback_is_rejected_not_a_class(tmp_path):
+    """gptme/gptme-contrib#3065: `[lanes.X.fallback]` (single brackets) must
+    not be read as a class named "fallback" that leaves the lane with no
+    failover while --validate reports ok."""
+    cfg = write_config(tmp_path, SINGLE_TABLE_FALLBACK)
+    policy = parse_routing(_load_raw(cfg), date(2026, 12, 11))
+    errors = policy.errors_for("autonomous")
+    assert any("[[lanes.autonomous.fallback]]" in str(e) for e in errors), errors
+    assert ("autonomous", "fallback") not in policy.rows
+
+    lines, code = validate_policy(cfg, today=date(2026, 12, 11))
+    assert code != 0
+    assert any("lanes.autonomous.fallback" in ln for ln in lines), lines
 
 
 def test_fallback_on_block(tmp_path, reading, env):

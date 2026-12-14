@@ -483,12 +483,17 @@ _CACHE_PRICING_PROVIDER: dict[tuple[str, str], str] = {
     ("codex", "gpt-5.6-sol"): "openai",
     ("codex", "gpt-5.6-terra"): "openai",
     ("codex", "gpt-5.6-luna"): "openai",
+    ("codex", "gpt-6-astra"): "openai",
+    ("codex", "gpt-6.1-sol"): "openai",
+    ("codex", "gpt-6.2-sol"): "openai",
     ("copilot-cli", "gpt-5.4"): "openai",
     ("gptme", "gpt-5.4"): "openai",
     ("gptme", "gpt-5.5"): "openai",
     ("gptme", "gpt-5.6-sol"): "openai",
     ("gptme", "gpt-5.6-terra"): "openai",
     ("gptme", "gpt-5.6-luna"): "openai",
+    ("gptme", "gpt-6.1-sol"): "openai",
+    ("gptme", "gpt-6.2-sol"): "openai",
     # Other models use explicit config rates or the regular-input fallback.
 }
 
@@ -643,11 +648,18 @@ SUBSCRIPTION_BACKED_MODELS: set[tuple[str, str]] = {
     ("claude-code", "fable-5-1"),
     ("claude-code", "fable-5-2"),
     ("grok-build", "grok-build"),
+    # The grok CLI runs on the SuperGrok subscription whichever model it picks.
+    ("grok-build", "grok-4.5"),
+    ("grok-build", "grok-4.6"),
     ("codex", "gpt-5.4"),
     ("codex", "gpt-5.5"),
     ("codex", "gpt-5.6-sol"),
     ("codex", "gpt-5.6-terra"),
     ("codex", "gpt-5.6-luna"),
+    # GPT-6 family: same ChatGPT subscription pool as gpt-5.x.
+    ("codex", "gpt-6-astra"),
+    ("codex", "gpt-6.1-sol"),
+    ("codex", "gpt-6.2-sol"),
     # copilot-cli: both full model name (for pricing-table lookups from existing
     # session records, where model="claude-sonnet-4.6") and short alias (to match
     # HARNESS_TIERS canonical keys after the 2026-08-01 naming alignment). Once
@@ -663,6 +675,8 @@ SUBSCRIPTION_BACKED_MODELS: set[tuple[str, str]] = {
     ("gptme", "gpt-5.6-sol"),
     ("gptme", "gpt-5.6-terra"),
     ("gptme", "gpt-5.6-luna"),
+    ("gptme", "gpt-6.1-sol"),
+    ("gptme", "gpt-6.2-sol"),
 }
 
 # Tier ordering for scoring
@@ -705,11 +719,15 @@ def estimate_tokens_from_duration(
         if (config is not None and config.tps_table)
         else TOKENS_PER_SECOND
     )
-    key = pricing_key_for_model(harness, model, config)
-    tps = tps_table.get(key)
-    if tps is None and harness == "claude-code":
-        # A versioned price row may exist without a versioned TPS row.
-        tps = tps_table.get((harness, _cc_family(resolve_cc_version(model))))
+    if harness == "claude-code":
+        # Throughput rows are independent of prices: prefer the configured
+        # explicit version, then fall back to its family.
+        resolved = resolve_cc_version(model)
+        tps = tps_table.get((harness, resolved))
+        if tps is None:
+            tps = tps_table.get((harness, _cc_family(resolved)))
+    else:
+        tps = tps_table.get(pricing_key_for_model(harness, model, config))
     if tps is None:
         tps = tps_table.get((harness, model))
     if tps is None:

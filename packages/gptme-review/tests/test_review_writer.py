@@ -1967,3 +1967,30 @@ def test_publish_review_omits_the_anchor_key_when_the_read_fails(alice_io):
     assert w.publish_review(**kwargs) is True
     state = w.marker_state(calls[2][6])
     assert "finding_comment_ids" not in state
+
+
+@pytest.mark.parametrize("same_head", [False, True])
+@pytest.mark.parametrize(
+    "source_key", ["findings", "advisories", "non_blocking_findings"]
+)
+def test_publish_review_retains_only_same_head_demotions(
+    alice_io, same_head, source_key
+):
+    fake_run, calls = _scripted_run(
+        {
+            ("gh", "api", "repos/o/r/issues/7/comments"): (0, "123\n"),
+            ("gh", "api", "repos/o/r/pulls/7/reviews"): (0, ""),
+            ("gh", "api", "--method", "PATCH"): (0, "https://x/1\n"),
+        }
+    )
+    w, _ = _publish_io(alice_io, fake_run)
+    demotion = {"fp": "abcdef123456", "severity": "P2", "non_blocking": True}
+    previous = {"sha": ("a" if same_head else "b") * 12, source_key: [demotion]}
+    final = {"sha": "a" * 12, "score": 5, "findings": []}
+    assert w.publish_review(
+        **_publish_kwargs(previous_state=previous, final_state=final)
+    )
+    published = w.marker_state(calls[2][6])
+    assert published.get("non_blocking_findings", []) == (
+        [demotion] if same_head else []
+    )

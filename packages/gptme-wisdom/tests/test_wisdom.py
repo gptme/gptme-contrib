@@ -636,3 +636,79 @@ def test_unclosed_fence_is_literal_text(separator):
     assert [d.chapter for d in docs] == ["Chapter 1", "Chapter 2", "Chapter 3"]
     assert "Body of chapter three." in docs[2].content
     assert not any("exercise must" in d.content for d in docs)
+
+
+def test_paired_decorative_tilde_breaks_do_not_hide_headings():
+    """gptme/gptme-contrib#2984: two blank-separated ``~~~`` scene breaks are
+    separators, not a code fence, so the heading between them is found and the
+    Exercises skip ends there."""
+    w = lambda t, n: " ".join(f"{t}{i}" for i in range(n))  # noqa: E731
+    text = (
+        f"# Chapter One\n{w('one', 100)}\n\n# Exercises\n{w('ex', 50)}\n\n"
+        f"~~~\n\n# Chapter Two\n{w('two', 100)}\n\n~~~\n\n{w('more', 100)}\n"
+    )
+    docs = parse_book_text(text, source="s", title="t", url="")
+    assert {d.chapter for d in docs} == {"Chapter One", "Chapter Two"}
+    contents = " ".join(d.content for d in docs)
+    assert "two0" in contents and "more0" in contents
+    assert "ex0" not in contents
+
+
+def test_decorative_pair_does_not_reopen_at_second_break():
+    text = "\n".join(
+        [
+            "",
+            "~~~",
+            "",
+            "# Chapter 2",
+            "Body two.",
+            "```python",
+            "# comment in code",
+            "```",
+            "",
+            "~~~",
+            "",
+            "# Chapter 3",
+            "Body three.",
+            "~~~python",
+            "x = 1",
+            "~~~",
+        ]
+    )
+    docs = parse_book_text(text, source="t", title="T", url="u", min_chunk_tokens=1)
+    assert {d.chapter for d in docs if d.chapter} == {"Chapter 2", "Chapter 3"}
+    assert any("x = 1" in d.content for d in docs if d.chapter == "Chapter 3")
+
+
+@pytest.mark.parametrize("later_break", ["", "~~~"])
+def test_blank_first_code_line_does_not_orphan_tilde_close(later_break):
+    text = "\n".join(
+        [
+            "# Chapter 1",
+            "Body of chapter one.",
+            "# Exercises",
+            "",
+            "~~~",
+            "",
+            "# comment in code",
+            "x = 1",
+            "~~~",
+            "# Chapter 3",
+            "Body of chapter three.",
+            later_break,
+        ]
+    )
+    docs = parse_book_text(text, source="t", title="T", url="u", min_chunk_tokens=1)
+    assert [d.chapter for d in docs] == ["Chapter 1", "Chapter 3"]
+    assert docs[1].content.startswith("Body of chapter three.")
+
+
+def test_tilde_fence_with_code_on_next_line_still_hides_comments():
+    body = " ".join(["word"] * 80)
+    text = "\n".join(
+        ["# Chapter 1", body, "", "~~~", "# comment in code", "x = 1", "~~~", "", body]
+    )
+    docs = parse_book_text(
+        text, source="t", title="T", url="u", target_tokens=5000, min_chunk_tokens=10
+    )
+    assert {d.chapter for d in docs} == {"Chapter 1"}

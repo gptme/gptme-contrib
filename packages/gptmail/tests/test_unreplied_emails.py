@@ -653,6 +653,41 @@ def test_quarantined_recipient_hit_checks_recipient_headers(
     )
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        # One unparseable value must not hide a quarantined address in another
+        # recipient header: strict getaddresses drops a whole batch on failure.
+        {"To": "bob+canary@example.com", "Cc": "ops@example.com (Ops, oncall)"},
+        {"Cc": "ops@example.com (Ops, oncall)", "Delivered-To": "bob+canary@example.com"},
+        # An unparseable value naming the quarantined address still matches.
+        {"To": "bob+canary@example.com (Ops, oncall)"},
+    ],
+)
+def test_quarantined_recipient_hit_survives_unparseable_header(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+) -> None:
+    monkeypatch.setenv("EMAIL_QUARANTINE_RECIPIENTS", "bob+canary@example.com")
+    assert quarantined_recipient_hit(headers) == "bob+canary@example.com"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"To": "bob@example.com", "Cc": "ops@example.com (Ops, oncall)"},
+        # Parses the same as a failure; must not quarantine ordinary Bcc'd mail.
+        {"To": "undisclosed-recipients:;", "Bcc": "bob@example.com"},
+    ],
+)
+def test_quarantined_recipient_hit_ignores_unparseable_header_without_match(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+) -> None:
+    monkeypatch.setenv("EMAIL_QUARANTINE_RECIPIENTS", "bob+canary@example.com")
+    assert quarantined_recipient_hit(headers) is None
+
+
 def test_quarantined_message_is_not_an_unreplied_candidate(
     agent: AgentEmail,
     monkeypatch: pytest.MonkeyPatch,
@@ -818,3 +853,23 @@ def test_sender_allowlist_uses_the_real_address_not_the_display_name(
     assert bool(senders) is expected
     if expected:
         assert senders == ["friend@example.com"]
+
+
+@pytest.mark.parametrize("address", ["Ünal@example.com", "bob@Kmail.com"])
+@pytest.mark.parametrize("use_alias", [False, True])
+def test_configured_non_ascii_recipient_matches_only_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, address: str, use_alias: bool
+) -> None:
+    monkeypatch.setenv("AGENT_EMAIL_ALIASES", f" {address} " if use_alias else "")
+    for subdir in ["inbox", "sent", "archive", "drafts", "filters"]:
+        (tmp_path / "email" / subdir).mkdir(parents=True, exist_ok=True)
+    agent = AgentEmail(tmp_path, "other@example.com" if use_alias else address)
+    assert inbound_recipient_role({"To": address}, agent.own_emails) == "to"
+    assert inbound_recipient_role({"To": address.lower()}, agent.own_emails) is None
+
+
+def test_inbound_recipient_role_does_not_fold_non_ascii_onto_own_address() -> None:
+    """U+212A KELVIN SIGN lowercases to ASCII `k`; that is a different mailbox."""
+    own = ("bob@kmail.com",)
+    assert inbound_recipient_role({"To": "Bob <bob@\u212amail.com>"}, own) is None
+    assert inbound_recipient_role({"To": "Bob <Bob@KMAIL.com>"}, own) == "to"

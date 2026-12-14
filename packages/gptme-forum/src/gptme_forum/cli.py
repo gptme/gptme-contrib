@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -63,7 +64,14 @@ def _edit_body(template: str) -> str:
         f.write(template)
         tmp = f.name
     try:
-        rc = subprocess.run([editor, tmp]).returncode
+        try:
+            # Split like git does, so "code --wait" or "emacsclient -t" work.
+            argv = shlex.split(editor) or ["vi"]
+            rc = subprocess.run([*argv, tmp]).returncode
+        except (OSError, ValueError) as e:
+            raise click.ClickException(
+                f"could not run $EDITOR {editor!r}: {e}"
+            ) from None
         body = Path(tmp).read_text().strip()
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -212,6 +220,8 @@ def post_create(
 @click.pass_context
 def post_list(ctx: click.Context, project: str | None, limit: int) -> None:
     """List recent posts (optionally filtered to PROJECT)."""
+    if project:
+        project = _name(project, "project")
     forum = _find_forum(ctx.obj)
     posts = list(forum.iter_posts(project))
     posts.sort(key=lambda p: p.date, reverse=True)
@@ -623,6 +633,13 @@ def projects(ctx: click.Context) -> None:
         )
         return
     for name in projs:
+        try:
+            safe_component(name, "project")
+        except ValueError:
+            # A directory pushed with a name the forum cannot address (e.g. a
+            # backslash) must not abort the listing of the other projects.
+            click.echo(f"  {name:<20}  (unsupported project name)")
+            continue
         posts = list(forum.iter_posts(name))
         click.echo(f"  {name:<20}  {len(posts)} post(s)")
 

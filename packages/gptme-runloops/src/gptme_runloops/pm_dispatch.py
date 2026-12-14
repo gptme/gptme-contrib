@@ -120,23 +120,6 @@ def _repo_is_excluded(repo: str, patterns: tuple[str, ...] | None = None) -> boo
     return any(fnmatch.fnmatch(repo_lower, pat.lower()) for pat in patterns)
 
 
-# Repositories that receive automated shadow PR reviews (no Greptile free tier).
-# Override at runtime via AUTOMATED_PR_REVIEW_REPOS=owner/repo1,owner/repo2.
-_AUTOMATED_PR_REVIEW_REPOS_DEFAULT: frozenset[str] = frozenset()
-
-
-def _automated_pr_review_allowlist() -> frozenset[str]:
-    """Return the set of repos that get automated shadow PR reviews.
-
-    Populated from the AUTOMATED_PR_REVIEW_REPOS env var (comma-separated
-    ``owner/repo`` values). Empty by default so the feature is opt-in.
-    """
-    raw = os.environ.get("AUTOMATED_PR_REVIEW_REPOS", "")
-    if not raw.strip():
-        return _AUTOMATED_PR_REVIEW_REPOS_DEFAULT
-    return frozenset(r.strip() for r in raw.split(",") if r.strip())
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -190,11 +173,13 @@ def is_erik_agent_message(detail: str) -> bool:
     direct mention, so it gets the same timeout floor: a 900 s fast-lane session
     was cut while its commit was still running (2026-11-12, mail
     20261112-112321).
+
+    Only the first ``sender=`` field counts: the detail is
+    ``file=... sender=<actual> subject=...``, so a later ``sender=erik`` in a
+    peer's subject must not take over the classification (gptme-contrib#2504).
     """
-    return any(
-        is_principal_sender(sender)
-        for sender in re.findall(r"(?:^|[\s;])sender=([^\s;]+)", detail, re.IGNORECASE)
-    )
+    match = re.search(r"(?:^|[\s;])sender=([^\s;]+)", detail, re.IGNORECASE)
+    return match is not None and is_principal_sender(match.group(1))
 
 
 # --- Data classes ---
@@ -612,17 +597,12 @@ def classify_lane(types: list[str]) -> str:
     return "fast"
 
 
-def classify_item_work_type(types: list[str], repo: str | None = None) -> str:
+def classify_item_work_type(types: list[str]) -> str:
     """Map SlotItem.types to a PM bandit work type string.
 
     Priority order is significant: ci-fix and greptile-fix take precedence over
     pr-review since a PR with a CI failure should route to the CI-fix arm, not
     the generic PR-review arm.
-
-    ``repo`` (optional) is the ``owner/repo`` string for the item. When provided
-    and the repo is in the automated-review allowlist, ``pr_update`` items route
-    to ``automated-pr-review`` instead of ``pr-review``. The allowlist is
-    populated from the ``AUTOMATED_PR_REVIEW_REPOS`` environment variable.
 
     Returns one of the PM_WORK_TYPES strings defined in pm_bandit.
     """
@@ -647,15 +627,6 @@ def classify_item_work_type(types: list[str], repo: str | None = None) -> str:
     if "merge_conflict" in types_set:
         return "merge-conflict"
     if types_set & {"pr_update", "pr_never_checked", "contributor_ci_failure"}:
-        # pr_never_checked never routes to automated-pr-review: approving a held
-        # workflow run requires a human click, which an automated review pass cannot do.
-        if (
-            "pr_update" in types_set
-            and not {"pr_never_checked", "contributor_ci_failure"} & types_set
-            and repo
-            and repo in _automated_pr_review_allowlist()
-        ):
-            return "automated-pr-review"
         return "pr-review"
     # Producers emit "assigned_issue" (activity-gate, check_assigned_issues);
     # bare "assigned" is kept for older callers.
@@ -712,7 +683,7 @@ def _resolve_model_with_bandit(
 
     if bandit is None:
         return resolve_lane_model(lane, model, fast_model)
-    work_type = classify_item_work_type(item_types, repo=repo)
+    work_type = classify_item_work_type(item_types)
     available = [m for m in [model, fast_model] if m]
     if not available:
         available = ["sonnet"]
@@ -906,10 +877,18 @@ class LaneDispatcher:
                 prefix = self.slot_manager.unit_prefix
                 unit_name = _derive_unit_name(slot_key, lane, prefix)
                 legacy_name = _derive_legacy_unit_name(slot_key, prefix)
+                other_lane = "slow" if lane == "fast" else "fast"
 
-                # Dedupe: skip if slot is already busy for this key
-                if self.slot_manager._is_busy(unit_name) or self.slot_manager._is_busy(
-                    legacy_name
+                # Dedupe: skip if a worker for this key is busy in either lane.
+                # The same item can change lanes while its previous worker
+                # runs (gptme-contrib#3056).
+                if any(
+                    self.slot_manager._is_busy(name)
+                    for name in (
+                        unit_name,
+                        _derive_unit_name(slot_key, other_lane, prefix),
+                        legacy_name,
+                    )
                 ):
                     deferred += 1
                     continue
@@ -920,7 +899,7 @@ class LaneDispatcher:
                     continue
 
                 # Launch — bandit-driven model selection when observations ≥ threshold
-                work_type = classify_item_work_type(item.types, repo=item.repo)
+                work_type = classify_item_work_type(item.types)
                 success = self._launch_unit(
                     unit_name=unit_name,
                     legacy_name=legacy_name,
@@ -1848,6 +1827,10 @@ def _record_bandit_outcome_main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     from gptme_runloops.pm_bandit import PM_WORK_TYPES
+
+    # Slots launched before the retirement still report the old label.
+    if args.work_type == "automated-pr-review":
+        args.work_type = "pr-review"
 
     if args.work_type not in PM_WORK_TYPES:
         parser.error(

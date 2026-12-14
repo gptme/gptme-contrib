@@ -80,13 +80,18 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from gptme_runloops.merge_lifecycle import (
     ConvergenceVerdict,
+    InstructionKind,
     LifecycleConfig,
     LifecycleResult,
     MergeLifecycleIO,
@@ -105,20 +110,6 @@ from gptme_runloops.pm_dispatch import (
     derive_slot_key,
     is_direct_mention,
     is_erik_agent_message,
-)
-from gptme_runloops.pr_resume import (
-    ACTION_DEFER,
-    ACTION_DELIVERED,
-    ACTION_FRESH,
-    ACTION_RESUME,
-    Routing,
-    log_route,
-    policy_from,
-    resume_gptme,
-    route_item,
-    transcript_uuids,
-    with_prompt,
-    write_delta,
 )
 from gptme_runloops.prompt_templates import (
     ItemPromptParams,
@@ -157,6 +148,11 @@ from gptme_runloops.worker_records import (
     write_post_session_record,
     write_worker_result_manifest,
 )
+
+from .assigned_issue_ack import LateAckCleanup
+from .assigned_issue_ack import cleanup_then_release as _cleanup_then_release
+from .assigned_issue_ack import release_late_ack_cleanup as _release_late_ack_cleanup
+from .assigned_issue_ack import run_assigned_issue_ack as _run_assigned_issue_ack
 
 # Item types that enable the PR-state diff / wait-merge / pr-before snapshot
 # steps (worker.sh:72,379,555 — `grep -qwE "pr_update|merge_ready"`).
@@ -266,6 +262,10 @@ COMMENT_DELIVERABLE_TYPES: frozenset[str] = frozenset(
         "pr_never_checked",
     }
 )
+
+# Bounds the ack-waiter join after a failed stop signal (else the whole session
+# budget); the live executor thread still delays interpreter exit.
+ACK_UNSIGNALLED_JOIN_SECONDS = 10.0
 
 # CC stream-json trajectory floor (worker.sh:205) and grok floor (worker.sh:218).
 CC_TRAJECTORY_MIN_BYTES = 5000
@@ -474,27 +474,11 @@ class RunItemConfig:
     poll_budget_sec: int = 1800
     claim_ttl_minutes: int = 60
 
-    # Route PR events to the session that owns the PR (:mod:`.pr_resume`).
-    # "off" = always fresh; "shadow" = log the decision only; "on" = act, for
-    # items whose types are all listed in ``pr_owner_event_types``.
-    pr_owner_mode: str = "off"
-    pr_owner_event_types: str = ""
-    pr_owner_cache_ttl_sec: int = 300
-    # 0 = only resume a cache-warm owner (no measured threshold).
-    pr_owner_cold_max_context_tokens: int = 0
-    # 0 = never message a running owner. Set only with the inbox hook installed.
-    pr_owner_message_wait_sec: int = 0
-    pr_owner_state_dir: Path | None = None  # None → workspace/state/pr-owner
-
     def resolved(self, name: str, default_rel: str) -> Path:
         value = getattr(self, name)
         if value is not None:
             return Path(value)
         return self.workspace / default_rel
-
-    @property
-    def resolved_pr_owner_state_dir(self) -> Path:
-        return self.resolved("pr_owner_state_dir", "state/pr-owner")
 
     @property
     def resolved_dispatch_ledger(self) -> Path:
@@ -616,8 +600,6 @@ class RunItemHooks:
     append_latency_records: Callable[..., Any] | None = None
     upgrade_outcome: Callable[[dict[str, Any]], Any] | None = None
     capture_latency_context: Callable[..., Any] | None = None
-    # ``(ref, ResumePolicy) -> RouteDecision``; None disables owner routing.
-    resolve_pr_owner: Callable[[str, Any], Any] | None = None
     fetch_pr_snapshot: Callable[[str, int], dict[str, str]] | None = None
 
     # Subprocess seam (tests replace with a fake dispatcher)
@@ -682,7 +664,7 @@ def timeout_tier(
     if (
         "contributor_unreviewed" in types
         or "greptile_convergence_adjudication" in types
-        or instruction_kind == "GREPTILE_CONVERGENCE"
+        or instruction_kind == InstructionKind.GREPTILE_CONVERGENCE.value
     ):
         return config.adjudication_timeout, config.adjudication_time_desc
     if "reviewer_needs_fix" in types or ("pr_update" in types and has_greptile_fix):
@@ -1620,6 +1602,14 @@ class ExecutionPlan:
         return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
 
 
+def executor_agent_id() -> str:
+    """The executor's coordination owner: item claims and the runner's env.
+
+    Backend-free so sequential items refresh one occupancy-marker holder.
+    """
+    return f"project-monitoring-{os.getpid()}"
+
+
 def plan_item(
     item: RunItem,
     *,
@@ -1675,10 +1665,13 @@ def plan_item(
     session_id = derive_session_id(slug, run_salt)
     # The supervisor acquires the claim before launching the runner and retains
     # it through post-session processing. Neither the outer session nor the
-    # runner child spans that lifetime. Use coordination's existing
-    # *-preselect-PID contract: this process already exists at acquisition and
-    # stays alive until _abandon_claim(), including when the runner has exited.
-    claim_agent = f"project-monitoring-{backend or 'unknown'}-preselect-{os.getpid()}"
+    # runner child spans that lifetime. This process already exists at
+    # acquisition and stays alive until _abandon_claim(), including when the
+    # runner has exited, and coordination proves ``project-monitoring-<PID>``
+    # dead from /proc. Use the same id the runner gets as
+    # BOB_AUTONOMOUS_AGENT_ID: a distinct ``-preselect-`` owner made every
+    # worker's own claims on this item deny against its parent.
+    claim_agent = executor_agent_id()
     # agent_msg has no github: claim_key, so plan.claim_agent stays None; the
     # in-prompt claim still needs this supervisor id interpolated now. Leaving
     # ``pm-agent-msg-$$`` for the LLM to expand uses a PID that dies immediately.
@@ -1771,10 +1764,7 @@ def plan_item(
         claim_mode=claim_mode,
         claim_key=claim_key,
         claim_agent=claim_agent if claim_key else None,
-        ack_intent=(
-            "assigned_issue" in item.types
-            and "pending_reply_followup" not in item.detail
-        ),
+        ack_intent="assigned_issue" in item.types,
         arc_id=arc.arc_id if arc else None,
         runner_argv=runner_argv,
         runner_env=runner_env,
@@ -1854,6 +1844,10 @@ class RunItemOutcome:
     #: retry budget (gptme/gptme#3531, 2026-08-17: three auth deaths in 50min
     #: burned the budget and each restart began from scratch).
     infra_failure: str | None = None
+    #: Live abandoned-waiter cleanup gate, not comparable observed state.
+    late_ack_cleanup: LateAckCleanup | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 def _find_arc(
@@ -1906,45 +1900,6 @@ def _capture_latency_context(
         return json.dumps(context, ensure_ascii=False)
     except Exception:
         return "[]"
-
-
-def _run_assigned_issue_ack(
-    item: RunItem,
-    plan: ItemPlan,
-    config: RunItemConfig,
-    hooks: RunItemHooks,
-    latency_context_json: str,
-) -> str:
-    """p-m.sh:645-665 — early ack for assigned issues; failures tolerated."""
-    if not plan.ack_intent or hooks.assigned_issue_ack is None:
-        return ""
-    try:
-        proc = hooks.run_cmd(
-            [
-                *hooks.assigned_issue_ack,
-                "--repo-root",
-                str(config.workspace),
-                "--repo",
-                item.repo,
-                "--number",
-                item.number_str,
-                "--title",
-                item.title,
-                "--author",
-                config.author,
-                "--latency-context-json",
-                latency_context_json,
-            ],
-            capture_output=True,
-            text=True,
-            cwd=str(config.workspace),
-        )
-        result = (proc.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        result = ""
-    if result:
-        _log(f"Assigned-issue ack: {result}")
-    return result
 
 
 def _acquire_claim(plan: ItemPlan, config: RunItemConfig, hooks: RunItemHooks) -> bool:
@@ -2024,25 +1979,55 @@ def execute_plan(
 ) -> RunItemOutcome:
     """Run the session for one planned item (worker.sh:41-96 + 100-190).
 
-    Executes the runner subprocess, interprets the exit code, parses a
-    confirmed rate-limit rejection (writing the per-sub block file only on a
-    confirmed *rejected* event — the 2026-06-14 401-misclassification guard),
-    and resolves the backend trajectory.
-
-    ``runner_base_env=None`` preserves the legacy merge of ``os.environ`` and
-    ``ambient_env``. A supplied mapping (including an empty one) replaces both
-    for the runner subprocess. Plan metadata is then overlaid, followed by the
-    executor-owned occupancy identity. The supplied mapping is not mutated;
-    callers must explicitly include needed credentials and execution settings.
-    Other hooks and subprocesses are outside this runner-only boundary.
-
-    ``latency_context_json`` / ``ack_result_json`` are captured by the caller
-    BEFORE the coordination claim, preserving the bash ordering
-    (p-m.sh:614-676: latency capture → ack → claim → worker).
+    ``runner_base_env=None`` merges ``os.environ`` and ``ambient_env``; explicit
+    mappings replace both for the runner only (include credentials/settings).
+    Plan metadata and occupancy identity are overlaid without mutating inputs.
+    The ack hook waits alongside the runner. Release ``outcome.late_ack_cleanup``
+    after checking delivery, even on interruption, as run_post_session/work_file do.
     """
     started_epoch = int(time.time())
     started_iso = _local_iso_seconds(datetime.now())
+    late_ack_cleanup = LateAckCleanup()
+    try:
+        return _execute_plan(
+            plan,
+            item,
+            config,
+            hooks,
+            ambient_env=ambient_env,
+            runner_base_env=runner_base_env,
+            latency_context_json=latency_context_json,
+            ack_result_json=ack_result_json,
+            started_epoch=started_epoch,
+            started_iso=started_iso,
+            late_ack_cleanup=late_ack_cleanup,
+        )
+    except BaseException:
+        # Normally ExitStack joined the waiter; an abandoned waiter is still
+        # running, so the gate replays cleanup if it finishes after this call.
+        _cleanup_then_release(
+            late_ack_cleanup,
+            lambda: _run_assigned_issue_ack(
+                item, plan, config, hooks, started_iso=started_iso
+            ),
+        )
+        raise
 
+
+def _execute_plan(
+    plan: ItemPlan,
+    item: RunItem,
+    config: RunItemConfig,
+    hooks: RunItemHooks,
+    *,
+    ambient_env: dict[str, str] | None,
+    runner_base_env: Mapping[str, str] | None,
+    latency_context_json: str,
+    ack_result_json: str,
+    started_epoch: int,
+    started_iso: str,
+    late_ack_cleanup: LateAckCleanup,
+) -> RunItemOutcome:
     copilot_pre = None
     codex_pre = None
     cc_predicted_pre = None
@@ -2086,20 +2071,92 @@ def execute_plan(
     # (AGENT_SESSION_ID / BOB_SESSION_ID) used by trajectories and receipts.
     # Sequential items therefore refresh the same marker holder instead of
     # seeing a live foreign holder.
-    env["BOB_AUTONOMOUS_AGENT_ID"] = f"project-monitoring-{os.getpid()}"
+    env["BOB_AUTONOMOUS_AGENT_ID"] = executor_agent_id()
     env["BOB_SESSION_PID"] = str(os.getpid())
     exit_code = 0
-    try:
-        proc = hooks.run_cmd(
-            plan.runner_argv,
-            cwd=str(config.workspace),
-            env=env,
-            stdin=subprocess.DEVNULL,
-        )
-        exit_code = proc.returncode
-    except (OSError, subprocess.SubprocessError) as exc:
-        _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
-        exit_code = 1
+    with ExitStack() as stack:
+        ack_future = None
+        stop_file = None
+        ack_abandoned = False
+        if plan.ack_intent and hooks.assigned_issue_ack is not None:
+            try:
+                ack_dir = stack.enter_context(TemporaryDirectory(prefix="pm-ack-"))
+                stop_file = Path(ack_dir) / "stop"
+                executor = ThreadPoolExecutor(max_workers=1)
+                stack.callback(lambda: executor.shutdown(wait=not ack_abandoned))
+
+                def stop_waiter():
+                    try:
+                        (Path(ack_dir) / "stop").touch()
+                    except OSError as exc:
+                        _log(
+                            f"WARN: could not signal assigned-issue ack shutdown: {exc}"
+                        )
+
+                # Also signal on interruption during submit, before shutdown joins.
+                stack.callback(stop_waiter)
+                # Keep hooks.run_cmd as the side-effect seam (including test fakes).
+                ack_future = executor.submit(
+                    _run_assigned_issue_ack,
+                    item,
+                    plan,
+                    config,
+                    hooks,
+                    latency_context_json,
+                    stop_file,
+                    started_iso,
+                )
+            except Exception as exc:
+                _log(f"WARN: assigned-issue ack setup failed: {exc}")
+                stop_file = None
+        try:
+            proc = hooks.run_cmd(
+                plan.runner_argv,
+                cwd=str(config.workspace),
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+            exit_code = proc.returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log(f"WARN: runner invocation failed for item {plan.index}: {exc}")
+            exit_code = 1
+        finally:
+            signalled = True
+            if stop_file is not None:
+                try:
+                    stop_file.touch()
+                except OSError as exc:
+                    signalled = False
+                    _log(f"WARN: could not signal assigned-issue ack shutdown: {exc}")
+            if ack_future is not None:
+                try:
+                    ack_result_json = ack_future.result(
+                        timeout=None if signalled else ACK_UNSIGNALLED_JOIN_SECONDS
+                    )
+                except FuturesTimeoutError:
+                    if ack_future.done():
+                        # Completion can race the timed wait. Keep its result
+                        # and the normal delivery-check-before-cleanup order.
+                        ack_result_json = ack_future.result()
+                    else:
+                        ack_abandoned = True
+                        # Late-ack cleanup must wait until after the delivery
+                        # check. A done callback can run synchronously here.
+                        late_ack_cleanup.bind(
+                            ack_future,
+                            lambda deadline: _run_assigned_issue_ack(
+                                item,
+                                plan,
+                                config,
+                                hooks,
+                                started_iso=started_iso,
+                                cleanup_deadline=deadline,
+                            ),
+                        )
+                        _log(
+                            "WARN: ack waiter still running after a failed stop "
+                            "signal; continuing without its result"
+                        )
 
     duration = int(time.time()) - started_epoch
 
@@ -2193,6 +2250,7 @@ def execute_plan(
         session_ran=session_ran,
         timed_out=timed_out,
         infra_failure=infra_failure,
+        late_ack_cleanup=late_ack_cleanup,
     )
 
 
@@ -2699,6 +2757,26 @@ def run_post_session(
     Returns the observable-effect signal for this item (``observed`` /
     ``none`` / ``unknown``) — see :func:`derive_effect_signal`.
     """
+    try:
+        return _run_post_session(plan, item, outcome, config, hooks)
+    finally:
+        # Includes interruption in record writes, trajectory reads and delivery
+        # checks. The hook verifies fresh substantive delivery before removal.
+        _cleanup_then_release(
+            outcome.late_ack_cleanup,
+            lambda: _run_assigned_issue_ack(
+                item, plan, config, hooks, started_iso=outcome.started_iso
+            ),
+        )
+
+
+def _run_post_session(
+    plan: ItemPlan,
+    item: RunItem,
+    outcome: RunItemOutcome,
+    config: RunItemConfig,
+    hooks: RunItemHooks,
+) -> str:
     record_file = Path(plan.record_file)
     exit_code = outcome.exit_code
     duration = outcome.duration_seconds
@@ -3175,7 +3253,11 @@ def run_post_session(
         and item.number_str != "0"
         and THREAD_DELIVERABLE_TYPES & set(item.types)
         and set(item.types) != {"merge_ready"}
-        and not (delivery_verified and delivery_outcome == "handled")
+        # A verified no_action_needed is the checker's deliberate "nothing to
+        # reply" verdict; rolling it back re-dispatches a settled thread.
+        and not (
+            delivery_verified and delivery_outcome in {"handled", "no_action_needed"}
+        )
     ):
         # The delivery check did not verify a reply. Count this through the
         # same bounded rollback as orphan_no_delivery so a permanently broken
@@ -3557,7 +3639,7 @@ def _log_shadow_bandit_choice(
 ) -> None:
     """Log what the bandit would pick. Does not override the dispatched model."""
     try:
-        work_type = classify_item_work_type(list(item_types), repo=repo)
+        work_type = classify_item_work_type(list(item_types))
         available = [
             m for m in (model, os.environ.get("BOB_PM_FAST_LANE_MODEL", "")) if m
         ]
@@ -3586,7 +3668,7 @@ def _record_shadow_bandit_outcome(
     types (e.g. master_ci_failure) where observability is structurally absent.
     """
     try:
-        work_type = classify_item_work_type(list(item_types), repo=repo)
+        work_type = classify_item_work_type(list(item_types))
         if item_effect == EFFECT_UNKNOWN:
             _log(
                 "AGENT_PM_BANDIT_SHADOW: outcome skipped (unknown effect): "
@@ -3685,117 +3767,6 @@ def _config_for_runner_home(
         codex_sessions_dir=config.codex_sessions_dir or home / ".codex/sessions",
         gptme_log_root=config.gptme_log_root or home / "data/trajectories/gptme-runs",
     )
-
-
-def _route_to_owner(
-    item: RunItem,
-    plan: ItemPlan,
-    config: RunItemConfig,
-    hooks: RunItemHooks,
-    runner_base_env: Mapping[str, str] | None,
-) -> Routing:
-    """Ask :mod:`.pr_resume` whether this PR event belongs to an existing session."""
-    if (
-        config.pr_owner_mode == "off"
-        or hooks.resolve_pr_owner is None
-        or not PR_OBSERVE_TYPES & set(item.types)
-        or not plan.number.isdigit()
-    ):
-        return Routing(ACTION_FRESH, "not-routable")
-    env = os.environ if runner_base_env is None else runner_base_env
-    transcript_dir = None
-    if plan.trajectory_path:
-        transcript_dir = Path(plan.trajectory_path).parent
-        if env.get("CLAUDE_CONFIG_DIR"):
-            transcript_dir = (
-                Path(env["CLAUDE_CONFIG_DIR"]) / "projects" / transcript_dir.name
-            )
-    ref = f"{item.repo}#{plan.number}"
-    return route_item(
-        ref=ref,
-        types=item.types,
-        mode=config.pr_owner_mode,
-        event_types=config.pr_owner_event_types,
-        state_dir=config.resolved_pr_owner_state_dir,
-        policy=policy_from(
-            config.pr_owner_cache_ttl_sec, config.pr_owner_cold_max_context_tokens
-        ),
-        message_wait_sec=config.pr_owner_message_wait_sec,
-        backend=plan.backend,
-        session_id=plan.session_id,
-        transcript_dir=transcript_dir,
-        message=(
-            f"PR: {ref} - {item.title}\nEvent: {', '.join(item.types)}\n{item.detail}"
-        ),
-        resolve=hooks.resolve_pr_owner,
-    )
-
-
-def _execute_routed(
-    routing: Routing,
-    plan: ItemPlan,
-    item: RunItem,
-    config: RunItemConfig,
-    hooks: RunItemHooks,
-    **kwargs: Any,
-) -> tuple[ItemPlan, RunItemOutcome]:
-    """:func:`execute_plan`, resuming the owner when ``routing`` says so.
-
-    Returns the plan that actually ran. A resume that never started a session
-    (no forked transcript) falls back to the fresh plan in the same dispatch.
-    """
-    owner = routing.decision.owner if routing.decision else None
-    if routing.action != ACTION_RESUME or owner is None or not owner.resume_id:
-        return plan, execute_plan(plan, item, config, hooks, **kwargs)
-    if owner.harness == "gptme":
-        return resume_gptme(
-            owner,
-            plan,
-            config.resolved_pr_owner_state_dir,
-            lambda p: execute_plan(p, item, config, hooks, **kwargs),
-        )
-    fork = Path(plan.trajectory_path)
-    source = fork.parent / f"{owner.resume_id}.jsonl"
-    runner_env = kwargs.get("runner_base_env")
-    config_dir = (os.environ if runner_env is None else runner_env).get(
-        "CLAUDE_CONFIG_DIR"
-    )
-    if config_dir:
-        source = Path(config_dir) / "projects" / fork.parent.name / source.name
-        fork = source.parent / fork.name
-    try:
-        inherited = transcript_uuids(source)
-    except OSError as exc:
-        _log(f"WARN: owner transcript unreadable ({exc}); starting fresh")
-        return plan, execute_plan(plan, item, config, hooks, **kwargs)
-    resumed = with_prompt(plan, owner.resume_id, f"{plan.repo}#{plan.number}")
-    fork_pre = snapshot_cc_predicted(str(fork))
-    outcome = execute_plan(resumed, item, config, hooks, **kwargs)
-    state_dir = config.resolved_pr_owner_state_dir
-    fork_post = snapshot_cc_predicted(str(fork))
-    started = fork_post is not None and fork_post != fork_pre
-    log_route(
-        state_dir,
-        {
-            "phase": "resume-result",
-            "session_id": plan.session_id,
-            "owner_session_id": owner.session_id,
-            "started": started,
-            "exit_code": outcome.exit_code,
-            "duration_seconds": outcome.duration_seconds,
-        },
-    )
-    if started:
-        try:
-            delta = write_delta(fork, inherited, state_dir / "trajectories" / fork.name)
-            outcome.trajectory_path = str(delta)
-        except OSError as exc:
-            _log(f"WARN: could not separate resumed transcript: {exc}")
-        return resumed, outcome
-    if outcome.counted_failure and not (outcome.rate_limited or outcome.infra_failure):
-        _log("WARN: resume did not start a session; falling back to a fresh one")
-        return plan, execute_plan(plan, item, config, hooks, **kwargs)
-    return resumed, outcome
 
 
 def run_work_file(
@@ -4007,71 +3978,7 @@ def run_work_file(
                 _log(f"Rate-limited: skipping item {index} and remaining items")
                 break
 
-            # Before the claim: a running owner may itself hold it, and handing
-            # it the event launches nothing.
-            # Freeze this item's gate snapshot before waiting for a hook. The
-            # parent sweep may replace pending_state_dir while delivery waits;
-            # acknowledging this payload must not consume a later event.
-            with tempfile.TemporaryDirectory(prefix="pr-owner-state.") as snapshot:
-                snapshot_dir = Path(snapshot)
-                try:
-                    if config.pr_owner_mode == "on":
-                        promote_item_state(
-                            replace(config, state_dir=snapshot_dir),
-                            item.repo,
-                            item.number,
-                            reset_redelivery_counter=False,
-                            include_notifications=not bool(item.notification_states),
-                        )
-                except OSError as exc:
-                    _log(f"WARN: owner gate snapshot failed ({exc}); starting fresh")
-                    routing = Routing(ACTION_FRESH, "snapshot-error")
-                else:
-                    routing = _route_to_owner(
-                        item, plan, config, hooks, item_runner_env
-                    )
-                if routing.action == ACTION_DELIVERED:
-                    promote_item_state(
-                        replace(config, pending_state_dir=snapshot_dir),
-                        item.repo,
-                        item.number,
-                    )
-                    promote_carried_notification_states(config, item)
-            if routing.action == ACTION_DELIVERED:
-                # The owner's hook acknowledged taking this exact payload. It
-                # now owns the work: consume only this item's watermarks so the
-                # gate does not redeliver it after the event marker expires.
-                # This is an observed handoff, not a claim that the owner has
-                # already pushed a fix. Recovery must not grade delivery as an
-                # ineffective fresh session merely because none was launched.
-                item_effects.append(EFFECT_OBSERVED)
-                _append_ledger(
-                    config,
-                    "delivered_to_owner",
-                    lane,
-                    dispatch_id,
-                    str(work_file),
-                    f"pr_owner_message:{item.repo}#{item.number_str}",
-                )
-                continue
-            if routing.action == ACTION_DEFER:
-                # Queue behind the in-flight resume: re-emit next cycle, with
-                # the same lock-busy exit signal as a runner-level defer.
-                deferred_items += 1
-                if _exit_severity(overall_exit) < _exit_severity(75):
-                    overall_exit = 75
-                clear_slot_event_markers(
-                    config, resolve_slot_key(config, item, fallback=slot_key)
-                )
-                purge_pending_notif_state(config, item.repo, item.number)
-                continue
-
-            # Bash ordering (p-m.sh:614-676): latency capture and the
-            # assigned-issue ack happen BEFORE the coordination claim.
             latency_context_json = _capture_latency_context(item, config, hooks)
-            ack_result_json = _run_assigned_issue_ack(
-                item, plan, config, hooks, latency_context_json
-            )
 
             if not _acquire_claim(plan, config, hooks):
                 _append_ledger(
@@ -4082,13 +3989,12 @@ def run_work_file(
                     str(work_file),
                     f"coordination_claim_denied:{item.repo}#{item.number_str}",
                 )
-                routing.release()
                 continue
 
+            item_outcome = None
             try:
                 _log(f"Dispatching item {index}/{group_count}")
-                plan, item_outcome = _execute_routed(
-                    routing,
+                item_outcome = execute_plan(
                     plan,
                     item,
                     config,
@@ -4096,7 +4002,6 @@ def run_work_file(
                     ambient_env=ambient,
                     runner_base_env=item_runner_env,
                     latency_context_json=latency_context_json,
-                    ack_result_json=ack_result_json,
                 )
                 if item_outcome.counted_failure:
                     failures += 1
@@ -4113,6 +4018,16 @@ def run_work_file(
                 ):
                     overall_exit = item_outcome.exit_code
                 if item_outcome.deferred:
+                    _cleanup_then_release(
+                        item_outcome.late_ack_cleanup,
+                        lambda: _run_assigned_issue_ack(
+                            item,
+                            plan,
+                            config,
+                            hooks,
+                            started_iso=item_outcome.started_iso,
+                        ),
+                    )
                     deferred_items += 1
                     clear_slot_event_markers(
                         config, resolve_slot_key(config, item, fallback=slot_key)
@@ -4145,10 +4060,13 @@ def run_work_file(
                 # bash EXIT-trap parity: the claim is abandoned on every exit
                 # path, including SIGTERM (the CLI converts it to SystemExit
                 # so this finally fires on RuntimeMaxSec kills).
-                _abandon_claim(plan, config, hooks)
-                # Held through post-session: the record that makes the fork
-                # resolvable as the next owner is written there.
-                routing.release()
+                try:
+                    # Covers interruption before run_post_session's try.
+                    _release_late_ack_cleanup(
+                        item_outcome.late_ack_cleanup if item_outcome else None
+                    )
+                finally:
+                    _abandon_claim(plan, config, hooks)
 
         promote_notification_states(config)
 

@@ -243,6 +243,7 @@ def _run_gate(
     comment_author: str = "test-author",
     ghost_activity: str = "0",
     malformed_bot_body: str = "0",
+    output_format: str = "jsonl",
 ) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp / "gh"
     fake_gh.write_text(FAKE_GH)
@@ -288,7 +289,7 @@ def _run_gate(
             "--state-dir",
             str(state_dir),
             "--format",
-            "jsonl",
+            output_format,
         ],
         capture_output=True,
         text=True,
@@ -639,3 +640,59 @@ def test_jq_filter_error_emits_and_warns() -> None:
             f"maintainer-waiting check failed for {NOTIF_REPO}#{NOTIF_NUMBER}"
             in result.stderr
         ), result.stderr
+
+
+def _run_issue_comment(
+    human: bool, output_format: str = "jsonl", prior: bool = True
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """An open-issue `comment` bump after the watermark (gptme-cloud#1506)."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        state_file = state_dir / f"notif-{NOTIF_ID}.state"
+        if prior:
+            state_file.write_text("2026-08-26T16:10:00Z")
+        result = _run_gate(
+            tmp,
+            state_dir,
+            reason="comment",
+            subject_type="Issue",
+            bot_after_waiting="1",
+            human_after_waiting="1" if human else "0",
+            output_format=output_format,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        return result, state_file.read_text().strip()
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+def test_bot_only_issue_comment_is_consumed(output_format: str) -> None:
+    result, watermark = _run_issue_comment(human=False, output_format=output_format)
+    assert result.returncode == 1, result.stdout
+    assert _emitted_notifications(result.stdout) == []
+    assert "1 actionable" not in result.stdout
+    assert watermark == "2026-08-26T17:15:04Z"
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+def test_human_issue_comment_still_emits(output_format: str) -> None:
+    result, _ = _run_issue_comment(human=True, output_format=output_format)
+    assert result.returncode == 0, result.stdout
+    if output_format == "jsonl":
+        assert len(_emitted_notifications(result.stdout)) == 1
+    else:
+        assert "1 actionable" in result.stdout
+
+
+@pytest.mark.parametrize("output_format", ["jsonl", "markdown"])
+def test_first_sight_issue_comment_still_emits(output_format: str) -> None:
+    result, watermark = _run_issue_comment(
+        human=False, output_format=output_format, prior=False
+    )
+    assert result.returncode == 0, result.stdout
+    if output_format == "jsonl":
+        assert len(_emitted_notifications(result.stdout)) == 1
+    else:
+        assert "1 actionable" in result.stdout
+    assert watermark == "2026-08-26T17:15:04Z"

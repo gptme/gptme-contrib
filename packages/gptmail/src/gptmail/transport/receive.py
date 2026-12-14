@@ -33,6 +33,13 @@ Security properties enforced here (the receiver is the trust boundary):
   staging file in the inbox and hard-linked into place, so a reader never sees a
   partial file and a concurrent publication cannot overwrite an existing
   message. Arrival time is receiver-stamped (the sender's mtime is discarded).
+- **Reply fencing.** A reply may carry ``reply_fence``, the epoch of the
+  sender's cross-host ``agent-msg:reply:`` claim (gptme-contrib#2797). Per
+  (sender, ``in_reply_to``) the inbox records the highest fence it accepted and
+  refuses a lower one, so a holder that slept past its lease cannot deliver
+  after the new holder's reply has landed. It cannot stop a late holder that
+  delivers *first*; that window belongs to the claim lease. Replies without a
+  fence are accepted as before.
 
 Email-stack-free, like the rest of ``gptmail.transport.agent``: no
 ``imaplib``/``smtplib`` imports, so it runs in an isolated LXC.
@@ -40,19 +47,31 @@ Email-stack-free, like the rest of ``gptmail.transport.agent``: no
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import json
 import os
 import re
 import tempfile
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 
+from gptmail.communication_utils.private_io import ensure_private_dir
 from gptmail.transport.agent import _FM_DELIM, meta_of, split_frontmatter
 
 #: A single message, not a bulk import. Guards the receiver against a stream.
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+
+#: Claim epochs are SQLite integers; anything larger is not a real fence.
+MAX_REPLY_FENCE = 2**63 - 1
+
+#: Per-inbox ledger of the highest accepted reply fence. Dot-prefixed, so
+#: readers that glob ``*.md`` never see it.
+REPLY_FENCES_FILE = ".reply-fences.json"
 
 #: Client commands accepted when ``SSH_ORIGINAL_COMMAND`` is set. Under a forced
 #: command sshd runs the forced command anyway; this only decides whether the
@@ -149,6 +168,10 @@ def validate_message(
     """
     if "\x00" in raw:
         raise ReceiveError("refused: message contains a NUL byte")
+    # Readers open stored messages with universal newlines, which turn a CR into
+    # a line break. Validate exactly the text they will parse.
+    if "\r" in raw:
+        raise ReceiveError("refused: message contains a carriage return")
     # Reject aliases before construction, including aliases in optional/unknown
     # fields and YAML merge keys. Otherwise a bounded document can expand during
     # parsing or later when a mailbox consumer stringifies its metadata.
@@ -182,6 +205,15 @@ def validate_message(
     parent = meta.get("in_reply_to")
     if parent is not None and not isinstance(parent, str):
         raise ReceiveError("refused: 'in_reply_to' must be a string")
+    fence = meta.get("reply_fence")
+    if fence is not None:
+        # bool is an int subclass; YAML ``true`` is not a fence.
+        if isinstance(fence, bool) or not isinstance(fence, int):
+            raise ReceiveError("refused: 'reply_fence' must be an integer")
+        if not 1 <= fence <= MAX_REPLY_FENCE:
+            raise ReceiveError("refused: 'reply_fence' is out of range")
+        if not parent:
+            raise ReceiveError("refused: 'reply_fence' requires 'in_reply_to'")
     sender = meta["from"].lower()
     recipient = meta["to"].lower()
     subject = meta["subject"].strip()
@@ -233,22 +265,50 @@ def publish_message(
     Returns the published path. Readers glob ``*.md``, so the dot-prefixed
     staging file is invisible until the link makes it a complete message.
     """
+    # Match readers' universal-newline handling before both validation and
+    # storage. Older senders can still deliver CRLF or lone-CR messages safely.
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
     meta = validate_message(raw, expected_sender=expected_sender, self_name=self_name)
-    # A legacy pull or previous push may already have delivered this logical
-    # message. Keep its local read/replied stamps rather than publishing again.
-    logical_id = meta.get("message_id")
-    if isinstance(logical_id, str) and logical_id:
-        for existing in sorted(inbox.glob("*.md")):
-            prior = meta_of(existing) or {}
-            prior_sender = prior.get("from")
-            if (
-                prior.get("message_id", existing.name) == logical_id
-                and isinstance(prior_sender, str)
-                and prior_sender.lower() == meta["from"].lower()
-            ):
+    raw_id = meta.get("message_id")
+    logical_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    fence = meta.get("reply_fence")
+    ensure_private_dir(inbox, tighten_existing=False)
+    if logical_id is None and fence is None:
+        return _stage_and_link(raw, inbox, meta)
+    # The message-id dedupe scan and the link must be one step, like fence
+    # admission: two concurrent retries of the same push would otherwise both
+    # miss each other in the scan and both publish (the second as ``-2.md``).
+    with _inbox_publish_lock(inbox):
+        if logical_id is not None:
+            existing = _find_delivered(inbox, logical_id, meta["from"])
+            if existing is not None:
+                # A legacy pull or previous push already delivered this logical
+                # message. Keep its local read/replied stamps; do not republish.
                 return existing
+        if fence is not None:
+            # Admitting fence 2 and linking it must also be one step, or a
+            # concurrent fence 1 could be admitted after the ledger moved on
+            # yet link into the inbox before fence 2 does.
+            _admit_reply_fence(inbox, meta["from"].lower(), meta["in_reply_to"], fence)
+        return _stage_and_link(raw, inbox, meta)
+
+
+def _find_delivered(inbox: Path, logical_id: str, sender: str) -> Path | None:
+    """Return the inbox file already holding ``logical_id`` from ``sender``."""
+    for existing in sorted(inbox.glob("*.md")):
+        prior = meta_of(existing) or {}
+        prior_sender = prior.get("from")
+        if (
+            prior.get("message_id", existing.name) == logical_id
+            and isinstance(prior_sender, str)
+            and prior_sender.lower() == sender.lower()
+        ):
+            return existing
+    return None
+
+
+def _stage_and_link(raw: str, inbox: Path, meta: dict) -> Path:
     filename = message_filename(meta)
-    inbox.mkdir(parents=True, exist_ok=True)
     fd, staged_name = tempfile.mkstemp(prefix=".receive-", dir=inbox)
     staged = Path(staged_name)
     try:
@@ -259,6 +319,56 @@ def publish_message(
         return _link_no_clobber(staged, inbox, filename)
     finally:
         staged.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _inbox_publish_lock(inbox: Path) -> Iterator[None]:
+    """Serialize dedupe/fence checks and inbox publication for one inbox.
+
+    The lock file keeps its historical reply-fence name so receivers running
+    an older gptmail still exclude each other during an upgrade.
+    """
+    with open(inbox / (REPLY_FENCES_FILE + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _admit_reply_fence(inbox: Path, sender: str, parent: str, fence: int) -> None:
+    """Refuse ``fence`` if a higher one was accepted for this reply, else record it.
+
+    The sender is bound by ``--expect-sender``, so one peer cannot raise the
+    fence on another peer's replies. Equal fences pass: the same holder may
+    retry or send a follow-up. The caller holds :func:`_inbox_publish_lock`.
+    """
+    ledger = inbox / REPLY_FENCES_FILE
+    key = f"{sender}\n{parent}"
+    try:
+        fences = json.loads(ledger.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        fences = {}
+    except (OSError, ValueError) as exc:
+        # Fail closed: a lost ledger would re-admit every stale reply.
+        raise ReceiveError(f"refused: reply-fence ledger unreadable: {exc}") from exc
+    if not isinstance(fences, dict):
+        raise ReceiveError("refused: reply-fence ledger is not a mapping")
+    accepted = fences.get(key)
+    if accepted is not None and (isinstance(accepted, bool) or not isinstance(accepted, int)):
+        raise ReceiveError(f"refused: reply-fence ledger entry for {parent!r} is corrupt")
+    if accepted is not None and fence < accepted:
+        raise ReceiveError(
+            f"refused: stale reply fence {fence} for {parent!r}; "
+            f"fence {accepted} was already accepted"
+        )
+    if accepted != fence:
+        fences[key] = fence
+        fd, staged = tempfile.mkstemp(prefix=".reply-fences-", dir=inbox)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(fences, output, sort_keys=True)
+            os.replace(staged, ledger)
+        except BaseException:
+            Path(staged).unlink(missing_ok=True)
+            raise
 
 
 def mailbox_inbox(messages_dir: Path, mailbox: str) -> Path:

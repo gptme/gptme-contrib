@@ -68,10 +68,55 @@ python3 -m http.server -d _site 8000
 | `--sessions-days N` | How many days back to scan for sessions (default 30) |
 | `--base-url URL` | Base URL for `sitemap.xml` and Atom `feed.xml`. Auto-derived from the GitHub remote (`https://<owner>.github.io/<repo>/`); pass `-` to suppress both |
 | `--include-terminal-tasks` | Include done/cancelled tasks in the index listing (their detail pages are always generated) |
+| `--task-stores-from-env` | Opt into named stores from `GPTODO_TASKS_PATH` instead of workspace tasks (default off) |
 
 ```bash
 gptme-dashboard generate --workspace . --json | jq '.stats'
 ```
+
+### Multiple task stores
+
+By default, generation reads only `<workspace>/tasks`, regardless of the shell's
+`GPTODO_TASKS_PATH`. To render an overlay, explicitly opt in:
+
+```bash
+GPTODO_TASKS_PATH='work=~/work/tasks:personal=~/notes/tasks' gptme-dashboard generate --workspace . --task-stores-from-env
+```
+
+This includes **all configured stores**, potentially private tasks outside the workspace.
+Check the selected stores before publishing the output. `GPTODO_TASKS_DIR` suppresses the
+named overlay; the dashboard then keeps its usual workspace-local single-store layout.
+
+The tasks index offers a store filter (`?store=work`), and detail pages use
+`tasks/<store>/<id>.html`. Store names must use ASCII letters, digits, `_`, `-` or
+`.` (not `.`, `..`, a trailing `.`, the reserved listing name `index.html`,
+or a Win32 device stem such as `CON`/`NUL`/`COM0`–`COM9`/`LPT0`–`LPT9`,
+case-insensitive, including with an extension like `nul.x`), so they are
+safe as both URL and filesystem components.
+Names that differ only by case are also rejected: `tasks/<store>/` would
+collide on APFS and NTFS. Names that end in `.` are rejected because Win32
+strips trailing dots, so `work.` and `work` are the same directory on NTFS.
+All configured names are validated before scanning, even for empty or missing
+directories; invalid configuration produces a CLI usage error rather than a
+traceback.
+Task ids in the same store that differ only by case (`Deploy` and `deploy`)
+or by Unicode normalization (NFC vs NFD `café`) are rejected at generation
+time: they would write pages that are the same file on APFS and NTFS.
+Rename one id to proceed. A `Deploy` in `work` and a `deploy` in `personal`
+still generate as separate pages.
+Plain dependencies resolve only in their owning store;
+use `store:id` for cross-store dependencies. Named-store dependencies link only to
+emitted task pages; archive source-link fallback remains single-store-only, including
+when a named store points at the workspace tasks directory. This avoids applying the
+workspace's archive map to the wrong store.
+In the named overlay, external stores have no workspace-repository
+source URL: their GitHub source link is omitted and body links are left as authored,
+not rewritten into fabricated workspace URLs. Stores inside nested repositories or
+submodules also omit parent-repository source links. Other workspace-local stores retain
+source links. Default single-store generation preserves its legacy logical
+`tasks/<file>.md` source paths, including when `tasks/` is a symlink or submodule.
+Python callers opt in with `task_stores_from_env=True` on `generate`, `generate_json`,
+`collect_workspace_data` or `scan_tasks`.
 
 ## What it shows
 

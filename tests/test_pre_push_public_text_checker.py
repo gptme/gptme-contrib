@@ -1,0 +1,331 @@
+"""The opt-in `pre-push.publicTextChecker` hook: a push to a public GitHub repo
+feeds the pushed commit messages and added diff lines to the configured checker,
+and a checker exit 2 blocks the push."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOK = ROOT / "dotfiles" / ".config" / "git" / "hooks" / "pre-push"
+ZERO = "0" * 40
+URL = "git@github.com:Some/Repo.git"
+
+
+def _git_version() -> tuple[int, ...]:
+    out = subprocess.run(
+        ["git", "--version"], check=True, capture_output=True, text=True
+    ).stdout
+    # "git version 2.43.0" / "git version 2.39.3 (Apple Git-146)"
+    parts = out.split()[2].split(".")
+    return tuple(int(p) for p in parts[:2] if p.isdigit())
+
+
+def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, env=env
+    ).stdout.strip()
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "feature")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    _git(repo, "config", "core.hooksPath", "/dev/null")
+    (repo / "base.txt").write_text("base\n")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-q", "-m", "chore: base")
+    return repo
+
+
+def _commit(repo: Path, body: str, message: str) -> str:
+    (repo / "f.txt").write_text(body)
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _checker(tmp_path: Path) -> Path:
+    """Exits 2 when stdin contains BADWORD; records its argv and stdin."""
+    script = tmp_path / "checker.sh"
+    script.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" > "$CHECK_LOG"\n'
+        'cat > "$CHECK_LOG.in"\n'
+        'grep -q BADWORD "$CHECK_LOG.in" && exit 2\nexit 0\n'
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _push(
+    tmp_path: Path,
+    repo: Path,
+    sha: str,
+    *,
+    configure: bool = True,
+    url: str = URL,
+    **extra: str,
+) -> subprocess.CompletedProcess[str]:
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=str(gitconfig),
+        CHECK_LOG=str(tmp_path / "check.log"),
+        BOB_SKIP_GLOBAL_PREPUSH="1",
+        BOB_SKIP_PREPUSH_TESTS="1",
+        # The worktree push guard would otherwise claim the fake branch in the
+        # live coordination database.
+        COORDINATION_DB=str(tmp_path / "coord.db"),
+    )
+    env.update(extra)
+    if configure:
+        subprocess.run(
+            [
+                "git",
+                "config",
+                "--file",
+                str(gitconfig),
+                "pre-push.publicTextChecker",
+                str(_checker(tmp_path)),
+            ],
+            check=True,
+        )
+    return subprocess.run(
+        [str(HOOK), "origin", url],
+        cwd=repo,
+        env=env,
+        input=f"refs/heads/feature {sha} refs/heads/feature {ZERO}\n",
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_checker_exit_2_on_commit_message_blocks(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD in message")
+    result = _push(tmp_path, repo, sha)
+    assert result.returncode == 1, result.stderr
+    assert "PUSH BLOCKED" in result.stderr
+    assert (tmp_path / "check.log").read_text().strip() == "--repo Some/Repo"
+
+
+def test_checker_sees_added_diff_lines(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    assert _push(tmp_path, repo, sha).returncode == 1
+
+
+def test_removed_and_context_lines_are_not_scanned(tmp_path: Path):
+    repo = _repo(tmp_path)
+    (repo / "f.txt").write_text("BADWORD\nkeep\n")
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-q", "-m", "seed")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "f.txt").write_text("keep\nnew\n")
+    _git(repo, "commit", "-q", "-am", "chore: drop it")
+    sha = _git(repo, "rev-parse", "HEAD")
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("")
+    _git(
+        repo,
+        "config",
+        "--file",
+        str(gitconfig),
+        "pre-push.publicTextChecker",
+        str(_checker(tmp_path)),
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=str(gitconfig),
+        CHECK_LOG=str(tmp_path / "check.log"),
+        BOB_SKIP_GLOBAL_PREPUSH="1",
+        BOB_SKIP_PREPUSH_TESTS="1",
+        # The worktree push guard would otherwise claim the fake branch in the
+        # live coordination database.
+        COORDINATION_DB=str(tmp_path / "coord.db"),
+    )
+    result = subprocess.run(
+        [str(HOOK), "origin", URL],
+        cwd=repo,
+        env=env,
+        input=f"refs/heads/feature {sha} refs/heads/feature {base}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    scanned = (tmp_path / "check.log.in").read_text()
+    assert "new" in scanned and "BADWORD" not in scanned
+
+
+@pytest.mark.skipif(
+    _git_version() < (2, 36),
+    reason="--diff-merges=remerge needs git >= 2.36; older git falls back to "
+    "the plain patch, which omits conflict resolutions",
+)
+def test_merge_conflict_resolution_is_scanned(tmp_path: Path):
+    """Both parents and every message are clean; only the conflict
+    resolution adds BADWORD. `git log -p` alone omits merge diffs."""
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "other")
+    _commit(repo, "theirs\n", "chore: theirs")
+    _git(repo, "checkout", "-q", "feature")
+    _commit(repo, "ours\n", "chore: ours")
+    merge = subprocess.run(
+        ["git", "merge", "-q", "other"], cwd=repo, capture_output=True, text=True
+    )
+    assert merge.returncode != 0  # conflict on f.txt
+    (repo / "f.txt").write_text("ours\ntheirs\nBADWORD\n")
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-q", "--no-edit", "-m", "Merge branch 'other'")
+    sha = _git(repo, "rev-parse", "HEAD")
+    result = _push(tmp_path, repo, sha)
+    assert result.returncode == 1, result.stderr
+    assert "PUSH BLOCKED" in result.stderr
+
+
+def test_new_branch_scans_commits_only_other_remotes_have(tmp_path: Path):
+    """Commits on a different remote's tracking ref are not published to the
+    destination, so they must still be scanned."""
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    bad = _commit(repo, "x\n", "fix: BADWORD")
+    sha = _commit(repo, "y\n", "fix: fine")
+    _git(repo, "update-ref", "refs/remotes/private/feature", bad)
+    _git(repo, "update-ref", "refs/remotes/origin/main", base)
+    assert _push(tmp_path, repo, sha).returncode == 1
+
+
+def test_new_branch_skips_commits_the_destination_already_has(tmp_path: Path):
+    repo = _repo(tmp_path)
+    bad = _commit(repo, "x\n", "fix: BADWORD")
+    sha = _commit(repo, "y\n", "fix: fine")
+    _git(repo, "update-ref", "refs/remotes/origin/main", bad)
+    assert _push(tmp_path, repo, sha).returncode == 0
+
+
+def test_clean_push_passes(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "hello\n", "fix: fine")
+    assert _push(tmp_path, repo, sha).returncode == 0
+
+
+def test_unset_config_is_a_noop(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD")
+    assert _push(tmp_path, repo, sha, configure=False).returncode == 0
+    assert not (tmp_path / "check.log").exists()
+
+
+def test_skip_env_bypasses(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD")
+    assert _push(tmp_path, repo, sha, SKIP_PUBLIC_TEXT_CHECK="1").returncode == 0
+
+
+def test_non_github_url_is_not_checked(tmp_path: Path):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD")
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("")
+    _git(
+        repo,
+        "config",
+        "--file",
+        str(gitconfig),
+        "pre-push.publicTextChecker",
+        str(_checker(tmp_path)),
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=str(gitconfig),
+        CHECK_LOG=str(tmp_path / "check.log"),
+        BOB_SKIP_GLOBAL_PREPUSH="1",
+        BOB_SKIP_PREPUSH_TESTS="1",
+        # The worktree push guard would otherwise claim the fake branch in the
+        # live coordination database.
+        COORDINATION_DB=str(tmp_path / "coord.db"),
+    )
+    result = subprocess.run(
+        [str(HOOK), "origin", "https://example.com/r.git"],
+        cwd=repo,
+        env=env,
+        input=f"refs/heads/feature {sha} refs/heads/feature {ZERO}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "check.log").exists()
+
+
+@pytest.mark.parametrize(
+    ("url", "slug"),
+    [
+        ("git@github.com:Some/Repo.git", "Some/Repo"),
+        ("https://github.com/Some/Repo.git", "Some/Repo"),
+        ("https://GitHub.com/Some/Repo", "Some/Repo"),
+        ("ssh://git@ssh.github.com:443/Some/Repo.git", "Some/Repo"),
+        ("ssh://git@github.com:22/Some/Repo.git", "Some/Repo"),
+        ("git@GITHUB.COM:Some/Repo.git", "Some/Repo"),
+        ("https://user:tok@github.com/Some/Repo/", "Some/Repo"),
+    ],
+)
+def test_remote_url_forms_resolve_to_owner_repo(tmp_path: Path, url: str, slug: str):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD in message")
+    result = _push(tmp_path, repo, sha, url=url)
+    assert result.returncode == 1, result.stderr
+    assert (tmp_path / "check.log").read_text().strip() == f"--repo {slug}"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "git@gitlab.com:Some/Repo.git",
+        "https://git.internal.example/vendor/mirror.github.com/repo.git",
+        "ssh://git@git.internal.example/vendor/git@github.com:Some/Repo.git",
+        "https://github.com.evil.example/Some/Repo.git",
+        "https://github.com@evil.example/Some/Repo.git",
+        "git@git.internal.example:vendor/git@github.com:Some/Repo.git",
+        "/tmp/mirror.github.com:Some/Repo.git",
+    ],
+)
+def test_non_github_remote_skips_checker(tmp_path: Path, url: str):
+    repo = _repo(tmp_path)
+    sha = _commit(repo, "x\n", "fix: BADWORD in message")
+    result = _push(tmp_path, repo, sha, url=url)
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "check.log").exists()
+
+
+def test_color_config_does_not_hide_added_lines(tmp_path: Path):
+    repo = _repo(tmp_path)
+    _git(repo, "config", "color.ui", "always")
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    assert _push(tmp_path, repo, sha).returncode == 1
+
+
+def test_textconv_cannot_hide_raw_added_lines(tmp_path: Path):
+    repo = _repo(tmp_path)
+    converter = tmp_path / "textconv.sh"
+    marker = tmp_path / "textconv-ran"
+    converter.write_text(f'#!/bin/sh\ntouch "{marker}"\nprintf "clean\\n"\n')
+    converter.chmod(0o755)
+    _git(repo, "config", "diff.hidden.textconv", str(converter))
+    (repo / ".gitattributes").write_text("f.txt diff=hidden\n")
+    _git(repo, "add", ".gitattributes")
+    sha = _commit(repo, "BADWORD\n", "fix: clean message")
+    # Prove this driver really runs under git log's default and hides the text.
+    converted = _git(repo, "log", "-1", "--format=", "-p", "--", "f.txt")
+    assert marker.exists() and "BADWORD" not in converted
+    marker.unlink()
+    result = _push(tmp_path, repo, sha)
+    assert result.returncode == 1, result.stderr
+    assert "BADWORD" in (tmp_path / "check.log.in").read_text()
+    assert not marker.exists()

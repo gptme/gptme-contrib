@@ -14,8 +14,27 @@ cli.py imports from both lib.py and utils.py as needed.
 import json
 import logging
 import subprocess
+import sys
 from datetime import date
 from typing import Any, Dict, List
+
+import yaml  # type: ignore[import-untyped]
+
+
+def yaml_inline(value: Any) -> str:
+    """Render ``value`` as a one-line double-quoted YAML flow value.
+
+    Not ``json.dumps``: it writes non-BMP characters (emoji) as surrogate-pair
+    escapes, which libyaml rejects and pure PyYAML loads as lone surrogates.
+    ASCII strings and lists render the same as ``json.dumps`` would.
+    """
+    return yaml.safe_dump(
+        value,
+        default_style='"',
+        default_flow_style=True,
+        allow_unicode=True,
+        width=sys.maxsize,
+    ).rstrip("\n")
 
 
 def fetch_github_issues(
@@ -247,7 +266,7 @@ def generate_task_content(issue: Dict[str, Any], source: str, priority: str | No
         "---",
         "state: new",
         f"created: {date.today().isoformat()}",
-        f"tracking: {json.dumps([issue['tracking_ref']])}",
+        f"tracking: {yaml_inline([issue['tracking_ref']])}",
     ]
 
     if priority:
@@ -257,7 +276,7 @@ def generate_task_content(issue: Dict[str, Any], source: str, priority: str | No
     if issue.get("labels"):
         tags = [lbl.lower().replace(" ", "-") for lbl in issue["labels"][:5]]
         tags.append(source)  # Add source as tag
-        frontmatter_lines.append(f"tags: {json.dumps(tags)}")
+        frontmatter_lines.append(f"tags: {yaml_inline(tags)}")
 
     frontmatter_lines.append("---")
 

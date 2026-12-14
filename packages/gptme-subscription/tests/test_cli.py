@@ -166,6 +166,40 @@ def test_cmd_evaluate_json_execute_runs_post_switch_verification(
     assert payload["post_switch_usage"]["seven_day"]["utilization"] == 0.10
 
 
+def test_cmd_evaluate_text_shows_reset_windows_as_unknown(capsys) -> None:
+    """gptme-contrib#2649 made reset windows None; the CLI must not show 0%."""
+    decision = Decision(
+        active="bob",
+        action="stay",
+        target=None,
+        reason="utilization unknown",
+        weekly_utilization=None,
+        five_hour_utilization=0.4,
+        sonnet_weekly_utilization=None,
+    )
+    sm = FakeManager(decision=decision)
+    args = argparse.Namespace(json=False, execute=False, dry_run=False)
+
+    assert _cmd_evaluate(args, cast(SubscriptionManager, sm)) == 0
+    out = capsys.readouterr().out
+    assert "Usage:    ? weekly, 40% 5h, ? Sonnet" in out
+    assert "0%" not in out.replace("40%", "")
+
+
+def test_execute_switch_decision_prints_unknown_post_switch_windows(capsys) -> None:
+    sm = FakeManager(
+        post_switch_usage={
+            "seven_day": {"utilization": None},
+            "five_hour": {"utilization": 0.05},
+            "seven_day_sonnet": {"utilization": None},
+        }
+    )
+    args = argparse.Namespace(json=False, execute=True, dry_run=False)
+
+    assert _cmd_evaluate(args, cast(SubscriptionManager, sm)) == 0
+    assert "New usage: ? weekly, 5% 5h, ? Sonnet" in capsys.readouterr().out
+
+
 def test_cmd_evaluate_json_execute_returns_failure_on_switch_error(capsys) -> None:
     sm = FakeManager(switch_results=[(False, False)])
     args = argparse.Namespace(json=True, execute=True, dry_run=False)

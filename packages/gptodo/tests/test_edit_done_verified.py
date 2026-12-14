@@ -130,3 +130,35 @@ def test_last_verified_assignment_wins(tmp_path, monkeypatch):
         ],
     )
     assert result.exit_code == 0, result.output
+
+
+def test_cron_recur_is_not_exempt(tmp_path, monkeypatch):
+    # A cron recur is valid but never resets the task to waiting, so done is
+    # terminal and the criterion must be verified (gptme-contrib#3072).
+    path = make_task(tmp_path, monkeypatch, CRITERION + "recur: '0 9 * * 1'\n")
+    before = path.read_bytes()
+    result = CliRunner().invoke(cli, ["edit", "task", "--set", "state", "done"])
+    assert result.exit_code != 0, result.output
+    assert "verified" in result.output
+    assert path.read_bytes() == before
+
+
+def test_recur_cleared_in_same_edit_is_not_exempt(tmp_path, monkeypatch):
+    path = make_task(tmp_path, monkeypatch, CRITERION + "recur: 7d\n")
+    before = path.read_bytes()
+    result = CliRunner().invoke(
+        cli, ["edit", "task", "--set", "recur", "none", "--set", "state", "done"]
+    )
+    assert result.exit_code != 0, result.output
+    assert path.read_bytes() == before
+
+
+def test_recur_added_in_same_edit_is_exempt(tmp_path, monkeypatch):
+    path = make_task(tmp_path, monkeypatch, CRITERION)
+    result = CliRunner().invoke(
+        cli, ["edit", "task", "--set", "recur", "7d", "--set", "state", "done"]
+    )
+    assert result.exit_code == 0, result.output
+    meta = frontmatter.load(path).metadata
+    assert meta["state"] == "waiting"
+    assert meta["recur"] == "7d"

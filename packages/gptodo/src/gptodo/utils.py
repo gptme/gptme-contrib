@@ -1635,12 +1635,16 @@ TASKS_PATH_ENV = "GPTODO_TASKS_PATH"
 def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
     """Parse ``name1=dir1:name2=dir2`` (``os.pathsep``-separated) into named stores.
 
-    Raises ValueError on a malformed entry or a duplicate store name.
+    Raises ValueError on a malformed entry, a duplicate store name, or a
+    directory listed twice (by resolved path or filesystem identity), or a
+    directory that cannot be resolved. A duplicate directory would list every
+    task twice and make each id ambiguous against itself.
     """
     import os
 
     stores: List[Tuple[str, Path]] = []
     seen: set[str] = set()
+    seen_dirs: dict[Path | tuple[int, int], str] = {}
     for entry in value.split(os.pathsep):
         entry = entry.strip()
         if not entry:
@@ -1654,7 +1658,27 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
         if name in seen:
             raise ValueError(f"{TASKS_PATH_ENV} store name {name!r} is listed twice")
         seen.add(name)
-        stores.append((name, Path(directory).expanduser()))
+        path = Path(directory).expanduser()
+        try:
+            resolved = path.resolve()
+            try:
+                info = resolved.stat()
+            except OSError:
+                info = None
+        except (OSError, RuntimeError) as e:
+            raise ValueError(
+                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} "
+                f"cannot be resolved: {e}"
+            ) from e
+        # Unavailable stat identity (including missing directories) uses realpaths.
+        key = (info.st_dev, info.st_ino) if info and info.st_ino else resolved
+        if key in seen_dirs:
+            raise ValueError(
+                f"{TASKS_PATH_ENV} stores {seen_dirs[key]!r} and {name!r} "
+                f"name the same directory {str(resolved)!r}"
+            )
+        seen_dirs[key] = name
+        stores.append((name, path))
     return stores
 
 
@@ -2266,9 +2290,13 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
             paths_to_try = [
                 task_path,  # As-is
                 tasks_dir / task_path,  # Relative to tasks dir
-                tasks_dir / task_path.name,  # Just the filename
                 repo_root / task_path,  # Relative to repo root
             ]
+            # Match by filename only for a bare filename. A path with a
+            # directory (tasks/archive/x.md) names one file; matching the
+            # live task of the same name would edit a different file.
+            if task_path.parent == Path("."):
+                paths_to_try.append(tasks_dir / task_path.name)
             # Try to find task by any of the paths
             task = None
             for path in paths_to_try:
@@ -2587,11 +2615,15 @@ def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
         logger.warning("Could not save cache: %s", e)
 
 
-def extract_external_urls(task: TaskInfo) -> List[str]:
-    """Extract external URLs from task's requires, related, and tracking fields."""
-    urls = []
+def extract_tracking_urls(task: TaskInfo) -> List[str]:
+    """Extract the external URLs a task *owns* through its ``tracking`` field.
 
-    # Check tracking field (full URLs)
+    Ownership is what ``status --github`` and ``import`` use to decide whether
+    an issue already has a task. A ``related`` or ``blocks`` URL is only a
+    reference: a task that mentions issue #7 does not track it, so #7 still
+    needs its own task.
+    """
+    urls = []
     tracking = task.metadata.get("tracking")
     if tracking:
         if isinstance(tracking, list):
@@ -2600,6 +2632,12 @@ def extract_external_urls(task: TaskInfo) -> List[str]:
                     urls.append(item)
         elif isinstance(tracking, str) and tracking.startswith(("http://", "https://")):
             urls.append(tracking)
+    return urls
+
+
+def extract_external_urls(task: TaskInfo) -> List[str]:
+    """Extract external URLs from task's tracking, blocks, and related fields."""
+    urls = extract_tracking_urls(task)
 
     # Check blocks field
     blocks = task.metadata.get("blocks")

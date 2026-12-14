@@ -33,6 +33,7 @@ Example:
 """
 
 import email.charset
+import errno
 import hashlib
 import html
 import inspect
@@ -63,11 +64,19 @@ from typing import Any, Dict, NamedTuple, Tuple
 
 import markdown
 
+from gptmail.body_parts import body_parts, mime_digest
 from gptmail.communication_utils.outbound_redact import guard_outbound
 from gptmail.communication_utils.private_io import open_private, write_private_text
 from gptmail.communication_utils.rate_limiting.limiters import RateLimiter
 from gptmail.communication_utils.state.locks import FileLock, LockError
 from gptmail.communication_utils.state.tracking import ConversationTracker, MessageState
+from gptmail.dedup import (
+    _SAME_THREAD_DUP_WINDOW_S,
+    _body_dedup_snippet,
+    _dedup_date,
+    _strip_send_audit,
+)
+from gptmail.maildir_headers import imported_from_headers
 
 logger = logging.getLogger(__name__)
 
@@ -81,18 +90,6 @@ _utf8_qp.body_encoding = email.charset.QP
 
 # Sidecar record of filenames sent by this instance (see _record_local_send).
 _LOCAL_SENT_RECORD = ".local-sent"
-
-
-def _body_dedup_snippet(body: str, *, local_sent: bool = False) -> str:
-    """Ignore local send-audit metadata, never arbitrary incoming content."""
-    if local_sent:
-        body = re.sub(
-            r"\n<!-- send-audit: allowlist=(?:default|wildcard|\d+) "
-            r"sent_at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z -->\s*\Z",
-            "",
-            body,
-        )
-    return "".join(body[:200].split())
 
 
 class _HTMLTextCollector(HTMLParser):
@@ -171,6 +168,7 @@ _SYNC_HEADERS = (
 # Headers added to _SYNC_HEADERS after mail had already been stored. A copy
 # written by an older version lacks them, so their absence there is no conflict.
 _LATE_SYNC_HEADERS = (
+    "X-Gptmail-Mime-Digest",
     "Reply-To",
     "Cc",
     "Bcc",
@@ -304,8 +302,12 @@ def _single_line_header(value: object) -> str:
     ``To:`` naming the agent) or end the block early, pushing Message-ID and
     In-Reply-To into the body. Read-back uses universal newlines, so a lone CR
     is a line break too.
+
+    The result is also stripped: a folded header (``Message-ID:\r\n <id>``,
+    common from Exchange/Outlook) unfolds to a value with leading whitespace,
+    which would otherwise end up in the stored filename and Subject.
     """
-    return _HEADER_LINE_BREAK_RE.sub(" ", str(value))
+    return _HEADER_LINE_BREAK_RE.sub(" ", str(value)).strip()
 
 
 def _header_values_ci(headers: dict[str, str], names: tuple[str, ...]) -> list[str]:
@@ -320,10 +322,12 @@ def _header_mentions_agent(values: list[str], own_emails: tuple[str, ...]) -> bo
     """True if any address in ``values`` is one of the agent's own addresses."""
     if not values or not own_emails:
         return False
-    addrs = {addr.lower() for _, addr in getaddresses(values) if addr}
+    # ASCII-only fold, as for the sender allowlist: `str.lower()` maps e.g.
+    # U+212A KELVIN SIGN onto `k`, so a different mailbox would match.
+    addrs = {_ascii_lower(addr) for _, addr in getaddresses(values) if addr}
     if addrs:
         return bool(addrs.intersection(own_emails))
-    blob = " ".join(values).lower()
+    blob = _ascii_lower(" ".join(values))
     return any(own in blob for own in own_emails)
 
 
@@ -370,10 +374,20 @@ def quarantined_recipient_hit(headers: dict[str, str]) -> str | None:
     if not quarantine:
         return None
     names = ("To", "Cc", "Bcc") + _ENVELOPE_RECIPIENT_HEADERS
-    for _name, address in getaddresses(_header_values_ci(headers, names)):
-        normalized = address.strip().lower()
-        if normalized in quarantine:
-            return normalized
+    # Parse one value at a time: strict getaddresses returns [("", "")] for the
+    # whole batch when any value miscounts commas, so a malformed Cc would hide
+    # a quarantined To.
+    for value in _header_values_ci(headers, names):
+        addresses = {addr.strip().lower() for _, addr in getaddresses([value]) if addr}
+        if not addresses:
+            # Unparseable value: match its raw text instead, so quarantine sees
+            # at least what inbound_recipient_role's raw-text fallback sees.
+            # Not a blanket quarantine: "undisclosed-recipients:;" parses the
+            # same way and is ordinary Bcc'd mail.
+            addresses = {entry for entry in quarantine if entry in value.lower()}
+        hits = addresses & quarantine
+        if hits:
+            return min(hits)
     return None
 
 
@@ -480,12 +494,19 @@ def fix_list_spacing(markdown_text: str) -> str:
 
 
 def _part_text(part: EmailMessage) -> str:
-    """Text of a MIME part; an unknown charset decodes as UTF-8 with replacement.
+    """Text of a MIME part; an unknown or missing charset decodes as UTF-8.
 
     ``get_content()`` raises ``LookupError`` for e.g. ``charset=unknown-8bit``,
     and returns ``bytes`` for a non-text part, which must decode rather than
-    become its ``b'...'`` repr.
+    become its ``b'...'`` repr. A text part with no charset (or no
+    Content-Type at all, as cron/sendmail scripts send) is decoded by
+    ``get_content()`` as us-ascii, turning every 8-bit byte into U+FFFD;
+    UTF-8 is a superset of ASCII, so decode those as UTF-8 too.
     """
+    if part.get_content_maintype() == "text" and not part.get_param("charset"):
+        payload = part.get_payload(decode=True)
+        if isinstance(payload, bytes):
+            return payload.decode("utf-8", errors="replace")
     try:
         content = part.get_content()
         if isinstance(content, bytes):
@@ -517,11 +538,41 @@ class UnrepliedEmail(NamedTuple):
     folder: str
 
 
+def _decoded_text(part: Message) -> str:
+    """Decoded text of one leaf part (``_part_text`` for modern parts)."""
+    if isinstance(part, EmailMessage):
+        return _part_text(part)
+    payload = part.get_payload(decode=True)
+    if isinstance(payload, bytes):
+        return payload.decode("utf-8", errors="replace")
+    return str(payload or "")
+
+
+def _body_text(msg: Message) -> str | None:
+    """Inline body text in MIME order; ``None`` when no body text exists."""
+    parts = body_parts(msg)
+    if not parts:
+        return None
+    return "\n".join(_decoded_text(part) for part in parts)
+
+
 def _bare_address(header: str) -> str:
     """Lower-cased address part of a From/To header ("" when none)."""
     from email.utils import parseaddr
 
     return parseaddr(header or "")[1].strip().lower()
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_lower(address: str) -> str:
+    """Lowercase ASCII letters only.
+
+    ``str.lower()`` maps some non-ASCII code points onto ASCII letters, so two
+    distinct mailboxes could compare equal. Non-ASCII characters are kept as-is.
+    """
+    return address.translate(_ASCII_LOWER)
 
 
 class AgentEmail:
@@ -576,11 +627,13 @@ class AgentEmail:
                 "own_email must be provided or AGENT_EMAIL environment variable must be set"
             )
         aliases = [
-            alias.strip().lower()
+            _ascii_lower(alias.strip())
             for alias in os.getenv("AGENT_EMAIL_ALIASES", "").split(",")
             if alias.strip()
         ]
-        self.own_emails: tuple[str, ...] = tuple(dict.fromkeys([self.own_email.lower(), *aliases]))
+        self.own_emails: tuple[str, ...] = tuple(
+            dict.fromkeys([_ascii_lower(self.own_email), *aliases])
+        )
         # Optional display name for the agent's email
         self.own_email_name: str | None = (
             own_email_name if own_email_name is not None else os.getenv("AGENT_EMAIL_NAME")
@@ -753,7 +806,9 @@ class AgentEmail:
                     ).strip()
                     subject = (headers.get("Subject") or "").strip()
                     from_line = (headers.get("From") or "").strip()
-                    if not (message_id and subject and from_line):
+                    # A missing or empty Subject is legitimate mail, not a
+                    # reason to drop it from the reply queue.
+                    if not (message_id and from_line):
                         continue
 
                     # Skip if we've already seen this message in another folder
@@ -878,7 +933,7 @@ class AgentEmail:
             ]
 
         # Remove +tag from email address for comparison
-        clean_sender = sender.lower()
+        clean_sender = _ascii_lower(sender)
         if "+" in clean_sender and "@" in clean_sender:
             local, domain = clean_sender.split("@", 1)
             if "+" in local:
@@ -886,7 +941,7 @@ class AgentEmail:
                 clean_sender = f"{local}@{domain}"
 
         # Don't reply to emails from ourselves
-        clean_own_email = self.own_email.lower()
+        clean_own_email = _ascii_lower(self.own_email)
         if "+" in clean_own_email and "@" in clean_own_email:
             local, domain = clean_own_email.split("@", 1)
             if "+" in local:
@@ -903,7 +958,7 @@ class AgentEmail:
         # Check if sender's domain matches any allowlisted domain
         sender_domain = clean_sender.split("@")[-1] if "@" in clean_sender else ""
         for allowed in allowlisted:
-            allowed_lower = allowed.lower()
+            allowed_lower = _ascii_lower(allowed)
             # Match full email OR domain
             if clean_sender == allowed_lower or sender_domain == allowed_lower:
                 return True
@@ -961,13 +1016,13 @@ class AgentEmail:
                 "rickard@example.com",
             ]
             if self.own_email:
-                allowlisted.append(self.own_email.lower())
+                allowlisted.append(_ascii_lower(self.own_email))
 
         # Every address in a list must be allowlisted on its own.
-        allowed_lower = [allowed.lower() for allowed in allowlisted]
+        allowed_lower = [_ascii_lower(allowed) for allowed in allowlisted]
 
         def _allowed(address: str) -> bool:
-            clean = address.lower()
+            clean = _ascii_lower(address)
             if "+" in clean and "@" in clean:
                 local, domain = clean.split("@", 1)
                 if "+" in local:
@@ -1074,13 +1129,19 @@ class AgentEmail:
         callback_func(*legacy_args, **extra_kwargs)
 
     def _generate_message_id(self) -> str:
-        """Generate a unique message ID.
+        """Generate a unique, RFC 5322-valid message ID: ``<uuid@sender-domain>``.
 
-        Returns:
-            A unique message ID in the format <uuid>.
+        A msg-id needs an ``@``. A bare ``<uuid>`` is invalid, and Gmail replaced
+        it on send, so recipients replied to an ID that was never stored and no
+        reply could be joined back to the sent message. The domain comes from
+        the agent's own address, never the host name.
         """
-        unique_id = str(uuid.uuid4())
-        return f"<{unique_id}>"
+        _, at, domain = self.own_email.rpartition("@")
+        domain = domain.strip().lower()
+        label = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+        if not at or not re.fullmatch(rf"{label}(?:\.{label})*", domain):
+            domain = "localhost"
+        return f"<{uuid.uuid4()}@{domain}>"
 
     def _preserve_edited_draft(self, content: str) -> Path | None:
         """Save a draft edit that missed delivery as a new, sendable draft.
@@ -1379,12 +1440,19 @@ class AgentEmail:
                 # Build a simple text/html message with raw UTF-8 body.
                 # No multipart, no Content-Transfer-Encoding header.
                 # This is the format that reliably passes spam filters.
+                # Headers must still be 7-bit: RFC 2047-encode a non-ASCII
+                # Subject like the multipart path does, folding with CRLF to
+                # match the header block below.
+                if subject.isascii():
+                    subject_value = subject
+                else:
+                    subject_value = Header(subject, "utf-8").encode(linesep="\r\n")
                 header_lines = [
                     "MIME-Version: 1.0",
                     f"From: {from_value}",
                     f"To: {to_value}",
                     f"Date: {date_value}",
-                    f"Subject: {subject}",
+                    f"Subject: {subject_value}",
                     f"Message-ID: {message_id}",
                     "Content-Type: text/html; charset=utf-8",
                 ]
@@ -1608,8 +1676,6 @@ class AgentEmail:
                             pending_path,
                             e,
                         )
-        self._record_local_send(sent_path)
-
         # Append send audit metadata so allowlist bypasses leave a forensic trace.
         # Records the allowlist state at send time — "wildcard" if EMAIL_SEND_ALLOWLIST=*,
         # the entry count if explicit, or "default" if env var was unset.
@@ -1630,6 +1696,8 @@ class AgentEmail:
         except OSError as e:
             # Delivery already succeeded; preserve reply bookkeeping even if auditing fails.
             logger.warning("Failed to write send-audit for %s: %s", sent_path, e)
+        # Bind provenance to the final stored body, including the audit trailer.
+        self._record_local_send(sent_path)
 
         # If this is a reply, mark the original message as replied to
         headers, _ = self._markdown_to_email(content)
@@ -1736,7 +1804,8 @@ class AgentEmail:
             digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
             record = self.email_dir / _LOCAL_SENT_RECORD
             record.parent.mkdir(parents=True, exist_ok=True)
-            with open(record, "a", encoding="utf-8") as f:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            with os.fdopen(open_private(record, flags), "a", encoding="utf-8") as f:
                 f.write(f"{filename} {digest}\n")
         except Exception as e:
             # The send itself already succeeded; a failed provenance record only
@@ -1773,15 +1842,25 @@ class AgentEmail:
         for file_path in folder_path.glob("*.md"):
             content = file_path.read_text()
 
-            # Extract headers
-            subject_match = re.search(r"Subject: (.+)", content)
-            date_match = re.search(r"Date: (.+)", content)
-            id_match = re.search(r"Message-ID: (<[^>]+>)", content)
+            # Read the header block only: a "Subject:" or "Date:" line in the
+            # body is not this message's header.
+            try:
+                headers, _body = self._markdown_to_email(content)
+            except ValueError:
+                continue
+            message_id = (headers.get("Message-ID") or headers.get("Message-Id") or "").strip()
+            if not message_id:
+                continue
 
-            if subject_match and date_match and id_match:
-                # Parse date, looks like: Fri, 07 Feb 2025 16:14:03 -0800
-                date = self._parse_email_date(date_match.group(1))
-                messages.append((id_match.group(1), subject_match.group(1), date))
+            # A missing Subject or Date must not hide the message. An empty
+            # subject is listed as ""; a missing Date sorts first.
+            subject = (headers.get("Subject") or "").strip()
+            # Parse date, looks like: Fri, 07 Feb 2025 16:14:03 -0800
+            date = self._parse_email_date((headers.get("Date") or "").strip())
+            if date.tzinfo is None:
+                # "-0000" parses naive; keep the sort key comparable.
+                date = date.replace(tzinfo=timezone.utc)
+            messages.append((message_id, subject, date))
 
         return sorted(messages, key=lambda m: m[2])  # Sort by date
 
@@ -1961,11 +2040,14 @@ class AgentEmail:
             invalid_default = datetime.now(timezone.utc)
 
         try:
-            # Try parsing RFC 2822 format
-
-            return parsedate_to_datetime(date_str)
+            parsed = parsedate_to_datetime(date_str)
         except Exception:
             return invalid_default
+        # A zone-less or "-0000" Date parses naive; RFC 5322 reads -0000 as
+        # UTC, and every caller compares against aware datetimes.
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
 
     def _format_thread_display(self, message_id: str) -> str:
         """Format a complete thread for display."""
@@ -2159,20 +2241,18 @@ class AgentEmail:
                 from_addr = headers.get("From", "").strip()
                 date_str = headers.get("Date", "").strip()
 
-                # Parse date
-                try:
-                    msg_date = self._parse_email_date(date_str)
-                except Exception:
-                    msg_date = None
+                # Missing/invalid dates cannot establish a dedup time window.
+                msg_date = _dedup_date(date_str)
 
                 # Only bodies recorded as locally sent can carry our send-audit
                 # trailer; folder and From headers do not establish provenance.
-                # The record binds the filename to the recorded body digest, so a
-                # different message reusing the filename is never granted stripping.
-                is_recorded_local_send = (
-                    existing_file.name in locally_sent
-                    and locally_sent[existing_file.name]
-                    == hashlib.sha256(existing_body.encode("utf-8")).hexdigest()
+                # Old senders recorded before appending the trailer. Accept that
+                # exact pre-audit digest too, never a normalized body or prefix.
+                # Both formats still bind the filename to the complete message body.
+                recorded_digest = locally_sent.get(existing_file.name)
+                is_recorded_local_send = recorded_digest is not None and recorded_digest in (
+                    hashlib.sha256(existing_body.encode("utf-8")).hexdigest(),
+                    hashlib.sha256(_strip_send_audit(existing_body).encode("utf-8")).hexdigest(),
                 )
                 body_snippet = (
                     _body_dedup_snippet(existing_body, local_sent=is_recorded_local_send)
@@ -2200,6 +2280,7 @@ class AgentEmail:
                     "date": msg_date,
                     "body_snippet": body_snippet,
                     "body_snippet_raw": body_snippet_raw,
+                    "mime_digest": headers.get("X-Gptmail-Mime-Digest", ""),
                     "file": existing_file,
                 }
                 index.setdefault(key, []).append(entry)
@@ -2265,26 +2346,13 @@ class AgentEmail:
         from_addr = email_msg.get("From", "").strip()
         date_str = email_msg.get("Date", "").strip()
 
-        # Parse date for comparison (allow 2 minute window for clock differences)
-        try:
-            msg_date = self._parse_email_date(date_str)
-        except Exception:
-            msg_date = None
+        # Parse date for comparison (allow 2 minute window for clock differences).
+        msg_date = _dedup_date(date_str)
 
         # Get message body for content comparison
         if email_msg.is_multipart():
-            body = ""
-            for part in email_msg.walk():
-                if part.get_content_type() == "text/plain":
-                    content = (
-                        _part_text(part)
-                        if isinstance(part, EmailMessage)
-                        else part.get_payload(decode=True)
-                    )
-                    if isinstance(content, bytes):
-                        content = content.decode("utf-8", errors="replace")
-                    body = content
-                    break
+            # Same extraction as the stored body, so a resynced copy compares equal.
+            body = _body_text(email_msg) or ""
         else:
             body = (
                 _part_text(email_msg)
@@ -2294,7 +2362,7 @@ class AgentEmail:
             if isinstance(body, bytes):
                 body = body.decode("utf-8", errors="replace")
 
-        # Get first 200 chars of body for comparison (ignore whitespace differences)
+        # Fingerprint the whole body for comparison (ignore whitespace differences)
         body_snippet = _body_dedup_snippet(body) if body else ""
 
         # Check index for potential duplicates using keys
@@ -2310,8 +2378,15 @@ class AgentEmail:
                     seen_files.add(entry["file"])
                     candidates.append(entry)
 
+        digest = mime_digest(email_msg)
         # Check each candidate for actual duplicate
         for existing in candidates:
+            # Body-only comparison cannot distinguish different attachments.
+            if folder != "sent" or existing.get("mime_digest"):
+                if (digest or existing.get("mime_digest")) and digest != existing.get(
+                    "mime_digest"
+                ):
+                    continue
             # Compare key fields
             matches = []
 
@@ -2343,12 +2418,13 @@ class AgentEmail:
                 matches.append("from")
 
             # Date match (within 2 minutes)
+            time_diff = None
             if msg_date and existing["date"]:
                 time_diff = abs((msg_date - existing["date"]).total_seconds())
                 if time_diff < 120:  # 2 minutes
                     matches.append("date")
 
-            # Body content match (first 200 chars, normalized)
+            # Body content match (whole body, whitespace-normalized)
             if (
                 body_snippet
                 and existing["body_snippet"]
@@ -2357,10 +2433,15 @@ class AgentEmail:
                 matches.append("body")
 
             # Consider it a duplicate if we have strong matches
-            # For sent emails: In-Reply-To + Subject + To + Date is very strong indicator
-            #                  (body may differ due to Gmail processing)
+            # For sent emails: In-Reply-To + Subject + To + Date, with the same body
             # For inbox emails: need stricter matching including body
             if folder == "sent":
+                # A different body is a different message ("CORRECTION: ..."
+                # a minute later), not a copy (gptme/gptme-contrib#3092). The
+                # Sent copy of a local send still matches: its body is the
+                # stored one, minus the recorded send-audit trailer.
+                if body_snippet not in (existing["body_snippet"], existing["body_snippet_raw"]):
+                    continue
                 # Strong match: In-Reply-To + Date + (Subject or Body)
                 if (
                     "in_reply_to" in matches
@@ -2373,8 +2454,15 @@ class AgentEmail:
                     return True
             else:  # inbox
                 # Same thread and text from a *different* sender is a separate
-                # reply ("Sounds good!" from two people), not a copy.
-                if "in_reply_to" in matches and "body" in matches and "from" in matches:
+                # reply ("Sounds good!" from two people), not a copy. The same
+                # text from the same sender long after the stored copy is a
+                # new message too, so bound the window when both dates parse.
+                if (
+                    "in_reply_to" in matches
+                    and "body" in matches
+                    and "from" in matches
+                    and (time_diff is None or time_diff <= _SAME_THREAD_DUP_WINDOW_S)
+                ):
                     return True
                 if (
                     "subject" in matches
@@ -2529,7 +2617,8 @@ class AgentEmail:
                     email_msg = message_from_bytes(msg_bytes, policy=default)
 
                     # Get Message-ID
-                    message_id = email_msg["Message-ID"]
+                    raw_message_id = email_msg["Message-ID"]
+                    message_id = _single_line_header(raw_message_id) if raw_message_id else ""
                     if not message_id:
                         print(f"Warning: No Message-ID in {msg_path}")
                         failed += 1
@@ -2570,39 +2659,23 @@ class AgentEmail:
                             values = _receiver_auth_results(
                                 [_single_line_header(v) for v in email_msg.get_all(key, [])]
                             )
+                        elif key == "From":
+                            headers.extend(imported_from_headers(email_msg))
+                            continue
                         else:
                             values = [_single_line_header(email_msg[key])]
                         headers.extend(f"{key}: {value}" for value in values)
 
+                    # Locally computed, never copied from an incoming header.
+                    if digest := mime_digest(email_msg):
+                        headers.append(f"X-Gptmail-Mime-Digest: {digest}")
                     # Handle multipart messages
                     if email_msg.is_multipart():
-                        # Try to find text/plain part first
-                        text_part: Message | None = None
-                        for part in email_msg.walk():
-                            if part.get_content_type() == "text/plain":
-                                text_part = part
-                                break
-
-                        # If no text/plain, try text/html
-                        if not text_part:
-                            for part in email_msg.walk():
-                                if part.get_content_type() == "text/html":
-                                    text_part = part
-                                    break
-
-                        if text_part:
-                            if isinstance(text_part, EmailMessage):
-                                body = _part_text(text_part)
-                            else:
-                                payload = text_part.get_payload(decode=True)
-                                body = (
-                                    payload.decode("utf-8", errors="replace")
-                                    if isinstance(payload, bytes)
-                                    else str(payload or "")
-                                )
-                        else:
+                        multipart_body = _body_text(email_msg)
+                        if multipart_body is None:
                             print(f"Warning: No text content found in {message_id}")
-                            body = ""
+                            multipart_body = ""
+                        body = multipart_body
                     else:
                         # Single part message
                         if isinstance(email_msg, EmailMessage):
@@ -2654,11 +2727,23 @@ class AgentEmail:
 
                     # For sent emails, extract In-Reply-To to mark original as replied
                     if folder == "sent" and "In-Reply-To" in email_msg:
-                        in_reply_to = email_msg["In-Reply-To"]
+                        raw_in_reply_to = email_msg["In-Reply-To"]
+                        in_reply_to = (
+                            _single_line_header(raw_in_reply_to) if raw_in_reply_to else ""
+                        )
                         if in_reply_to:
                             self._mark_replied(in_reply_to, message_id)
                             print(f"Marked {in_reply_to} as replied by {message_id}")
 
+                except OSError as e:
+                    print(f"Error processing {msg_path}: {e}")
+                    failed += 1
+                    # An overlong Message-ID cannot become a valid filename on
+                    # retry. Other I/O failures (including permissions) may be
+                    # repaired without changing the message.
+                    if e.errno == errno.ENAMETOOLONG:
+                        processed_files.add(maildir_filename)
+                    continue
                 except Exception as e:
                     print(f"Error processing {msg_path}: {e}")
                     failed += 1

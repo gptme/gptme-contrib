@@ -489,27 +489,29 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         if probe or not same_workspace:
             # Probes leave no trace; a call about another workspace must not
             # land in this server workspace's call history or post-call runs.
+            # No `return` here: inside `finally` it would discard an error or
+            # cancellation already in flight.
             _srv.logger.info(
                 "%s call ended (%d turns); no call record",
                 "Probe" if probe else "Other-workspace",
                 len(transcript),
             )
-            return
-        await server._on_call_end(
-            caller_id,
-            "browser",
-            transcript,
-            {
-                "caller_id": caller_id,
-                "provider": server.provider,
-                **({"handoff_id": handoff_id} if handoff_id else {}),
-                # Already posted turn by turn to the real conversation; the
-                # end-of-call promotion (keyed by caller id) must not repost.
-                **({"transcript_posted_live": "1"} if live_sink else {}),
-            },
-            tool_bridge=tool_bridge,
-            started_at=started_at,
-        )
+        else:
+            await server._on_call_end(
+                caller_id,
+                "browser",
+                transcript,
+                {
+                    "caller_id": caller_id,
+                    "provider": server.provider,
+                    **({"handoff_id": handoff_id} if handoff_id else {}),
+                    # Already posted turn by turn to the real conversation; the
+                    # end-of-call promotion (keyed by caller id) must not repost.
+                    **({"transcript_posted_live": "1"} if live_sink else {}),
+                },
+                tool_bridge=tool_bridge,
+                started_at=started_at,
+            )
 
 
 def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:
@@ -526,21 +528,29 @@ def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:
 
 async def _rejoin(server: VoiceServer, websocket, token: str) -> None:
     """Put *websocket* under the call *token* was issued for, until it ends."""
-    # Taking the token out first is what makes it single-use.
+    # Consume both aliases before yielding: fallback and current tokens must
+    # not start competing handshakes for the same call.
     call = server.gateway_resumes.pop(token, None)
+    previous_token, generation = (
+        call.reserve_rejoin() if call is not None else (None, 0)
+    )
     # Accept even to refuse: a browser cannot tell a refused handshake from a
     # network failure, and would keep retrying.
-    await websocket.accept()
-    if call is None or call.ended:
-        await _close_quietly(websocket, 1008)
-        return
-    # Before attaching, so the browser hears this ahead of any call audio.
     try:
+        await websocket.accept()
+        if call is None or call.ended:
+            await _close_quietly(websocket, 1008)
+            return
+        # Before attaching, so the browser hears this ahead of any call audio.
         await websocket.send_text(json.dumps({**_ready_message(call), "resumed": True}))
     except (RuntimeError, WebSocketDisconnect):
-        return  # lost again before it could take over
-    link = call.attach(websocket)
-    if link is None:  # the call ended while we were accepting
+        # Lost again before it could take over; the browser never got the
+        # next token, so the one it holds must still bring it back.
+        if call is not None:
+            call.restore_rejoin(previous_token, token, generation)
+        return
+    link = call.attach(websocket, rejoined_with=token, generation=generation)
+    if link is None:  # the call ended or a newer handshake superseded this one
         await _close_quietly(websocket, 1008)
         return
     _srv.logger.info("Gateway call: browser rejoined")

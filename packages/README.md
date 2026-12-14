@@ -16,7 +16,6 @@ Python packages for gptme agents.
 | **gptme-block-registry** | Shared state-dir block-file contract and registry for gptme agent arm dispatch (credential-survival sublayer) | `uv pip install -e packages/gptme-block-registry` |
 | **gptme-body-protocol** | Versioned, transport-neutral wire models for gptme body nodes | `uv pip install -e packages/gptme-body-protocol` |
 | **gptme-browser-semantic** | Semantic browser primitives (observe/act/extract) for gptme computer-use — Path A: ARIA-snapshot scoring over gptme | `uv pip install -e packages/gptme-browser-semantic` |
-| **gptme-cc-memory** | Typed, git-tracked, hook-injected session memory for Claude Code — memory types, retention scoring, behavioral correction semantics, and prompt injection | `uv pip install -e packages/gptme-cc-memory` |
 | **gptme-codegraph** | Structural code retrieval for gptme via tree-sitter (callers, callees, blast radius) | `uv pip install -e packages/gptme-codegraph` |
 | **gptme-coordination** | Generic inter-agent coordination via SQLite: work claims, message bus | `uv pip install -e packages/gptme-coordination` |
 | **gptme-daily-briefing** | Generic daily-briefing bundle schema and collectors for gptme agents | `uv pip install -e packages/gptme-daily-briefing` |

@@ -173,10 +173,62 @@ def test_execute_diagnostics_python_file(tmp_path):
     assert "Diagnostics" in result.content
 
 
-def test_hooks_module_exists():
-    """Test that hooks module can be imported."""
-    # Just test that registration function exists and is callable
-    assert callable(register)
+def test_register_attaches_post_edit_hooks(tmp_path):
+    """register() must target a HookType that exists in gptme.
+
+    gptme's plugin loader logs and swallows exceptions from register(), so a
+    wrong enum member silently disables the post-save diagnostics hook.
+    """
+    from gptme.hooks import (
+        HookRegistry,
+        HookType,
+        get_registry,
+        set_registry,
+        trigger_hook,
+    )
+
+    old = get_registry()
+    registry = HookRegistry()
+    set_registry(registry)
+    try:
+        register()
+        names = [h.name for h in registry.get_hooks(HookType.FILE_SAVE_POST)]
+        assert names == ["lsp.post_save_diagnostics"]
+        names = [h.name for h in registry.get_hooks(HookType.FILE_PATCH_POST)]
+        assert names == ["lsp.post_patch_diagnostics"]
+
+        # Dispatch with the kwargs gptme's save and patch tools pass. The
+        # diagnostics call is stubbed so no language server starts. A yielded
+        # sentinel proves the hook ran: gptme drops kwargs a hook does not
+        # declare, but a required parameter the tool does not pass raises a
+        # TypeError that the dispatcher swallows, leaving an empty result.
+        saved = tmp_path / "mod.py"
+        saved.write_text("x = 1\n")
+        with patch(
+            "gptme_lsp.hooks.post_save._get_quick_lsp_diagnostics",
+            return_value="SENTINEL-DIAG",
+        ) as diag:
+            for hook_type, created in (
+                (HookType.FILE_SAVE_POST, True),
+                (HookType.FILE_PATCH_POST, False),
+            ):
+                msgs = list(
+                    trigger_hook(
+                        hook_type,
+                        log=None,
+                        workspace=None,
+                        path=saved,
+                        content="x = 1\n",
+                        created=created,
+                    )
+                    or []
+                )
+                assert len(msgs) == 1, (hook_type, msgs)
+                assert "SENTINEL-DIAG" in msgs[0].content
+                assert "`lsp diagnostics mod.py`" in msgs[0].content
+        assert diag.call_count == 2
+    finally:
+        set_registry(old)
 
 
 def test_tools_module_exists():

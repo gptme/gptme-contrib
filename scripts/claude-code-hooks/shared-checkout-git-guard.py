@@ -5,14 +5,19 @@ When several agent sessions share one checkout, a few common git commands can
 silently stash, revert, unstage or sweep up *other* sessions' uncommitted
 changes. Lessons and docs say not to run them; this hook makes the rule hold.
 
-Two scopes:
+Three scopes:
 
 * **Shared checkouts** (opt-in per repo with ``git config safety.sharedCheckout
   true``; ``scripts/git/setup-shared-checkout.sh`` sets it): deny whole-tree
   operations (stash writes other than ``create``/``apply <sha>``, ``reset
   --hard``, a ``reset`` without paths, ``--autostash``, forced ``clean``,
-  ``checkout``/``restore`` of ``.``, forced ``checkout``/``switch``) and broad
-  staging (``add -A``/``-u``/``.``, ``commit -a``).
+  ``checkout``/``restore`` of ``.``, forced ``checkout``/``switch``).
+* **Any repo**: deny broad staging (``add``/``stage`` with ``-A``/``-u``/``.``,
+  ``commit -a``, ``commit .``).
+  It sweeps up whatever else is in the tree (another session's edits,
+  generated files, stray secrets), and naming the paths costs nothing. Two
+  exceptions: a repo with no commits yet (the initial import), and a repo that
+  opts out with ``git config safety.allowBroadStaging true``.
 * **Any repo with linked worktrees**: deny writes to the stash stack, because
   all worktrees of a repo share one ``refs/stash`` and "stash, check, pop" can
   pop a sibling's entry. ``stash list|show|create`` and ``stash apply <sha>``
@@ -44,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -74,6 +80,51 @@ def _git_dir_marker(start: Path) -> Path | None:
         if dot_git.exists():
             return dot_git
     return None
+
+
+def _repo_relposix(base: Path | None) -> str | None:
+    """Posix path of *base* relative to its repo root (``""`` at the root).
+
+    ``None`` if the repository cannot be determined.
+    """
+    if base is None or base == UNKNOWN_DIR:
+        return None
+    marker = _git_dir_marker(base)
+    if marker is None:
+        return None
+    try:
+        rel = base.resolve().relative_to(marker.parent.resolve())
+    except (ValueError, OSError):
+        return None
+    return "" if rel == Path(".") else rel.as_posix()
+
+
+def _pathspec_prefix(
+    cwd: Path | None,
+    work_tree: Path | None = None,
+    git_dir_set: bool = False,
+) -> str | None:
+    """Git's ``--show-prefix`` (no trailing slash), or ``None`` if unknown.
+
+    Pathspecs are relative to *cwd* (after ``-C``) against the work tree.
+    ``--git-dir`` is not a prefix. With ``GIT_DIR`` and no ``GIT_WORK_TREE``,
+    Git defaults the work tree to cwd, so the prefix is empty.
+    """
+    if cwd is None or cwd == UNKNOWN_DIR:
+        return None
+    if work_tree is not None:
+        if work_tree == UNKNOWN_DIR:
+            return None
+        try:
+            rel = cwd.resolve().relative_to(work_tree.resolve())
+        except ValueError:
+            return ""  # cwd is outside the work tree: Git's prefix is empty
+        except OSError:
+            return None
+        return "" if rel == Path(".") else rel.as_posix()
+    if git_dir_set:
+        return ""
+    return _repo_relposix(cwd)
 
 
 def _existing(path: Path) -> Path:
@@ -120,6 +171,38 @@ def is_shared_checkout(cwd: Path) -> bool:
     if result.returncode == 1:  # the key is unset
         return False
     return result.returncode != 0 or result.stdout.strip() == "true"
+
+
+def broad_staging_guarded(cwd: Path) -> bool:
+    """True when broad staging at *cwd* should be denied.
+
+    That is any repo, except one with no commits yet (``git init && git add .``
+    is the initial import) or one that set ``safety.allowBroadStaging true``.
+    """
+    if _git_dir_marker(cwd) is None:
+        return False
+    where = str(_existing(cwd))
+    try:
+        opt_out = subprocess.run(
+            ["git", "-C", where, "config", "--bool", "safety.allowBroadStaging"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        # Any commit reachable from any ref (HEAD included)? A corrupt or
+        # dangling ref makes this fail, which must not read as "no commits".
+        commits = subprocess.run(
+            ["git", "-C", where, "rev-list", "-n", "1", "--all"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True  # inside a repo but can't ask git: fail closed
+    if opt_out.returncode == 0 and opt_out.stdout.strip() == "true":
+        return False
+    no_commits = commits.returncode == 0 and not commits.stdout.strip()
+    return not no_commits
 
 
 def autostash_enabled(cwd: Path, subcommand: str) -> bool:
@@ -465,10 +548,14 @@ def _git_invocation(
     dirs: list[Path],
     env: Mapping[str, str] | None = None,
     seen: set[Path] | None = None,
-) -> tuple[list[Path], str | None, list[str], tuple[str, ...]]:
-    """Target directories, subcommand, its arguments and ``-c`` settings.
+) -> tuple[list[Path], str | None, list[str], tuple[str, ...], tuple[str, ...]]:
+    """Target directories, subcommand, args, ``-c`` settings, pathspec prefixes.
 
     Each known directory a ``-C`` chain passes through is added to *seen*.
+    Pathspecs are relative to cwd after ``-C``, not to ``--git-dir``.
+    One prefix per candidate cwd (a fallible ``cd`` keeps several). An
+    unknown cwd or work tree contributes the empty prefix (cwd may be the
+    work-tree root) and, when known, the repo-relative prefix.
     """
     c_paths: list[str] = []
     configs: list[str] = []
@@ -506,6 +593,8 @@ def _git_invocation(
     sub = argv[i] if i < len(argv) else None
     args = argv[i + 1 :]
     targets: list[Path] = []
+    prefixes: list[str] = []
+    git_dir_set = git_dir is not None
     for base in dirs:
         repo = base
         for c_path in c_paths:  # -C options chain, as in git
@@ -514,13 +603,25 @@ def _git_invocation(
                 seen.add(repo)
         # --git-dir picks the repository (the predicates find a repo from
         # inside its .git too); --work-tree only adds the tree it touches.
+        # Pathspecs stay relative to cwd after -C against the work tree.
+        resolved_wt = _resolve(work_tree, repo) if work_tree is not None else None
+        prefix = _pathspec_prefix(repo, work_tree=resolved_wt, git_dir_set=git_dir_set)
+        if prefix is None:
+            # Unknown cwd / work tree: the add may run at the work-tree
+            # root (empty prefix) or at the known repo-relative cwd.
+            prefixes.append("")
+            inferred = _repo_relposix(repo)
+            if inferred:
+                prefixes.append(inferred)
+        else:
+            prefixes.append(prefix)
         if git_dir is not None:
             targets.append(_resolve(git_dir, repo))
         else:
             targets.append(repo)
         if work_tree is not None:
             targets.append(_resolve(work_tree, repo))
-    return targets, sub, args, tuple(configs)
+    return targets, sub, args, tuple(configs), tuple(dict.fromkeys(prefixes))
 
 
 def _split_args(
@@ -528,12 +629,14 @@ def _split_args(
     short_with_value: str = "",
     long_with_value: tuple = (),
     short_attached_value: str = "",
+    ordered_short_flags: str = "",
 ) -> tuple[list[str], list[str], str]:
     """``(long flags, positionals incl. after --, short option letters)``.
 
     ``short_with_value`` letters take a value (the rest of the cluster or the
     next token); ``short_attached_value`` letters take an optional value only
-    in the same cluster (``commit -S<key>``, ``-u<mode>``).
+    in the same cluster (``commit -S<key>``, ``-u<mode>``). Letters in
+    ``ordered_short_flags`` also enter the long-flag list in parse order.
     """
     longs: list[str] = []
     positionals: list[str] = []
@@ -558,17 +661,79 @@ def _split_args(
                         i += 1  # the value is the next token
                     break  # the rest of the cluster is the value
                 shorts += letter
+                if letter in ordered_short_flags:
+                    longs.append(f"-{letter}")
         else:
             positionals.append(arg)
         i += 1
     return longs, positionals, shorts
 
 
-def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
+def _whole_tree(
+    paths: list[str],
+    base: Path | None = None,
+    cwd_prefix: str | None = None,
+) -> bool:
     """Whether a pathspec covers the whole tree: `.`, `:/`, ..., or (from
     *base*) a path that resolves to the repository root or above it."""
     if any(path in _WHOLE_TREE for path in paths):
         return True
+
+    # With no positive pathspec, Git starts from the implicit whole tree.
+    def excluded(path: str) -> bool:
+        if path.startswith((":!", ":^", ":/!", ":/^")):
+            return True
+        if path.startswith(":("):
+            signature, sep, _pattern = path[2:].partition(")")
+            return bool(sep) and "exclude" in signature.split(",")
+        return False
+
+    if paths and all(excluded(path) for path in paths):
+        return True
+    if cwd_prefix is None:
+        cwd_prefix = _repo_relposix(base)
+    for path in paths:
+        pattern = path
+        magic: set[str] = set()
+        top = False
+        if path.startswith(":("):
+            signature, sep, pattern = path[2:].partition(")")
+            if not sep:
+                continue
+            magic = set(signature.split(","))
+            # Exclusions narrow the selection; literal '*' is a filename.
+            # Attribute predicates and unknown magic may also narrow it.
+            if magic - {"top", "glob", "icase", "literal"}:
+                continue
+            top = "top" in magic
+        elif path.startswith(":/"):
+            pattern = path[2:]
+            top = True
+        # Git prefix_path + normalize_path_copy: collapse '.' / '..' and
+        # resolve against the cwd prefix. `:(top)` / `:/` skip the prefix.
+        if not top and cwd_prefix:
+            pattern = posixpath.join(cwd_prefix, pattern) if pattern else cwd_prefix
+        pattern = posixpath.normpath(pattern)
+        # normpath('') and normpath('./') both become '.'. Empty still means
+        # the whole tree (`:/`, `:(top)`, `:/./`).
+        if pattern == ".":
+            pattern = ""
+        if cwd_prefix is not None and (pattern == ".." or pattern.startswith("../")):
+            return True
+        # Ordinary wildcards cross '/', but '**/*' still requires a slash.
+        # Only glob magic makes its leading '**/' match zero directories.
+        if "glob" in magic:
+            # Repeated recursive components still allow zero directories.
+            components = pattern.split("/")
+            broad_pattern = pattern == "**" or (
+                len(components) > 1
+                and all(part == "**" for part in components[:-1])
+                and components[-1] in {"*", "**"}
+            )
+        else:
+            broad_pattern = pattern in {"*", "**"}
+        if pattern == "" or ("literal" not in magic and broad_pattern):
+            return True
     dot_git = (
         _git_dir_marker(base) if base is not None and base != UNKNOWN_DIR else None
     )
@@ -584,6 +749,18 @@ def _whole_tree(paths: list[str], base: Path | None = None) -> bool:
     return False
 
 
+# Rules that apply in every repo (see broad_staging_guarded), not only in
+# shared checkouts.
+_BROAD_STAGING_ADD = "git add -A / -u / . (broad staging)"
+_BROAD_STAGING_COMMIT = "git commit -a (broad staging)"
+_BROAD_STAGING_COMMIT_PATHS = "git commit . (broad staging)"
+_BROAD_STAGING = {
+    _BROAD_STAGING_ADD,
+    _BROAD_STAGING_COMMIT,
+    _BROAD_STAGING_COMMIT_PATHS,
+}
+
+
 _AUTOSTASH_CONFIG_RE = re.compile(
     r"^(?:rebase|merge)\.autostash(?:=(?:true|yes|on|1))?$", re.IGNORECASE
 )
@@ -594,6 +771,7 @@ def _classify(
     args: list[str],
     configs: tuple[str, ...] = (),
     base: Path | None = None,
+    cwd_prefix: str | None = None,
 ) -> tuple[str | None, bool]:
     """``(shared-checkout rule it breaks, whether it writes the stash stack)``."""
     if sub == "stash":
@@ -619,7 +797,7 @@ def _classify(
             paths = args[args.index("--") + 1 :]
         else:
             paths = positionals[1:]
-        if _whole_tree(paths, base):
+        if _whole_tree(paths, base, cwd_prefix):
             return "git reset -- . (whole index)", False
         if paths:
             return None, False
@@ -640,7 +818,7 @@ def _classify(
             return "git checkout/switch -f", False
         explicit = "--" in args
         paths = positionals if explicit else positionals
-        if _whole_tree(paths, base):
+        if _whole_tree(paths, base, cwd_prefix):
             return "git checkout .", False
         return None, False
     if sub == "switch":
@@ -652,20 +830,24 @@ def _classify(
         _l, positionals, _s = _split_args(
             args, "s", ("--source", "--pathspec-from-file")
         )
-        return ("git restore ." if _whole_tree(positionals, base) else None), False
-    if sub == "add":
+        return (
+            "git restore ." if _whole_tree(positionals, base, cwd_prefix) else None
+        ), False
+    if sub in ("add", "stage"):  # `git stage` is a built-in synonym for add
         longs, paths, shorts = _split_args(
             args, "", ("--chmod", "--pathspec-from-file")
         )
+        if "--dry-run" in longs or "n" in shorts:
+            return None, False
         if (("--all" in longs or "A" in shorts) and not paths) or _whole_tree(
-            paths, base
+            paths, base, cwd_prefix
         ):
-            return "git add -A / -u / . (broad staging)", False
+            return _BROAD_STAGING_ADD, False
         if ("--update" in longs or "u" in shorts) and not paths:
-            return "git add -A / -u / . (broad staging)", False
+            return _BROAD_STAGING_ADD, False
         return None, False
     if sub == "commit":
-        longs, _paths, shorts = _split_args(
+        longs, paths, shorts = _split_args(
             args,
             "mFcCt",
             (
@@ -683,9 +865,47 @@ def _classify(
                 "--pathspec-from-file",
             ),
             short_attached_value="Su",
+            ordered_short_flags="z",
         )
+        # `commit -n` is --no-verify. Status formats imply a dry run, but
+        # their negations reset the format; honor the last format option.
+        dry_run = False
+        status_format = False
+        null_terminated = False
+        for flag in longs:
+            # Git accepts abbreviated negations. Never retain a preview
+            # exemption when an unrecognized --no-* may have disabled it.
+            if flag.startswith("--no-"):
+                negatives = {
+                    "--no-dry-run",
+                    "--no-short",
+                    "--no-porcelain",
+                    "--no-long",
+                    "--no-null",
+                }
+                matches = [option for option in negatives if option.startswith(flag)]
+                # An ambiguous abbreviation may negate a preview option; a
+                # --no-* matching none of them (--no-verify) cannot.
+                if len(matches) == 1:
+                    flag = matches[0]
+                elif len(matches) > 1:
+                    dry_run = status_format = null_terminated = False
+            if flag in {"--dry-run", "--no-dry-run"}:
+                dry_run = flag == "--dry-run"
+            elif flag in {"--short", "--porcelain", "--long"}:
+                status_format = True
+            elif flag in {"--no-short", "--no-porcelain", "--no-long"}:
+                status_format = False
+            elif flag in {"-z", "--null", "--no-null"}:
+                null_terminated = flag != "--no-null"
+        if dry_run or status_format or null_terminated:
+            return None, False
         if "--all" in longs or "a" in shorts:
-            return "git commit -a (broad staging)", False
+            return _BROAD_STAGING_COMMIT, False
+        # `commit <pathspec>` commits the working-tree state of every tracked
+        # file it matches, so `.` sweeps the tree just like `-a`.
+        if _whole_tree(paths, base, cwd_prefix):
+            return _BROAD_STAGING_COMMIT_PATHS, False
         return None, False
     if sub in ("pull", "rebase", "merge"):
         longs, _p, _s = _split_args(args)
@@ -710,6 +930,15 @@ def _shared_reason(rule: str, target: Path) -> str:
     )
 
 
+def _staging_reason(rule: str, target: Path) -> str:
+    return (
+        f"Blocked `{rule}` in {target}: it stages everything in the tree, "
+        "including other sessions' edits, generated files and anything "
+        "secret that isn't ignored. Stage the paths you changed "
+        "(`git add <paths>`, `git commit <paths>`)."
+    )
+
+
 def _stack_reason(target: Path) -> str:
     return (
         f"Blocked `git stash` in a repo with linked worktrees ({target}): all "
@@ -724,14 +953,14 @@ def _stack_reason(target: Path) -> str:
 def _unknown_reason(rule: str) -> str:
     return (
         f"Blocked `{rule}`: it runs in a directory given by a shell variable or "
-        "substitution, so the guard cannot tell whether that is a shared "
-        "checkout (fail closed). Use a literal path (`cd /path/to/repo && ...` "
+        "substitution, so the guard cannot tell which repository it targets "
+        "or whether the rule applies there (fail closed). Use a literal path (`cd /path/to/repo && ...` "
         "or `git -C /path/to/repo ...`)."
     )
 
 
 _DESTRUCTIVE_WORDS = re.compile(
-    r"\bgit\b.*\b(stash|reset|clean|checkout|switch|restore|add|commit|pull|rebase|merge)\b",
+    r"\bgit\b.*\b(stash|reset|clean|checkout|switch|restore|add|stage|commit|pull|rebase|merge)\b",
     re.DOTALL,
 )
 
@@ -743,6 +972,7 @@ def detect(
     shared_checkout: Callable[[Path], bool] = is_shared_checkout,
     stash_stack_shared: Callable[[Path], bool] = shares_stash_stack,
     autostash: Callable[[Path, str], bool] = autostash_enabled,
+    broad_staging: Callable[[Path], bool] = broad_staging_guarded,
 ) -> str | None:
     """Return why *command* (run in *cwd*) must be denied, or None.
 
@@ -768,6 +998,9 @@ def detect(
     # Every known directory the command passes through: an unresolvable
     # path reached from any of them may be inside it.
     seen: set[Path] = {cwd}
+    # Repos created by `git init` earlier in this command (only when the init
+    # ran in a single known directory): their initial import may stage broadly.
+    fresh: set[Path] = set()
     for kind, argv, separator in _split_commands(tokens):
         if kind == "(":  # a subshell: its cd's end with it
             scopes.append((list(dirs), list(fallback)))
@@ -800,11 +1033,53 @@ def detect(
             elif word == "popd":
                 dirs = dir_stack.pop() if dir_stack else dirs + [UNKNOWN_DIR]
             elif os.path.basename(word) == "git":
-                targets, sub, args, configs = _git_invocation(
+                targets, sub, args, configs, prefixes = _git_invocation(
                     argv, dirs, {**exported, **env}, seen
                 )
                 base = next((t for t in targets if t != UNKNOWN_DIR), None)
-                rule, stack_write = _classify(sub, args, configs, base)
+                if sub == "init" and len(targets) == 1 and base is not None:
+                    init_longs, init_dirs, init_shorts = _split_args(
+                        args,
+                        "b",
+                        (
+                            "--initial-branch",
+                            "--template",
+                            "--separate-git-dir",
+                            "--object-format",
+                            "--ref-format",
+                        ),
+                    )
+                    created = _resolve(init_dirs[0], base) if init_dirs else base
+                    # Re-running init in an existing repo is a harmless no-op,
+                    # so only a directory without a `.git` yet becomes fresh.
+                    # An existing directory inside a guarded repo doesn't
+                    # either: the init may never run (`git rev-parse ||
+                    # git init`), and then the add goes to the outer repo.
+                    if (
+                        created != UNKNOWN_DIR
+                        and "--help" not in init_longs
+                        and "h" not in init_shorts
+                        and not os.path.lexists(created / ".git")
+                        and not (
+                            created.is_dir()
+                            and (shared_checkout(created) or broad_staging(created))
+                        )
+                    ):
+                        fresh.add(created)
+                # `base` is the first known target (repo or work tree) so
+                # the git-dir-marker fallback still finds the root when cwd
+                # is outside the repository. Prefixes are per candidate cwd;
+                # --git-dir is never a prefix.
+                rule: str | None = None
+                stack_write = False
+                for prefix in prefixes or ("",):
+                    candidate, writes = _classify(sub, args, configs, base, prefix)
+                    stack_write = stack_write or writes
+                    if candidate:
+                        rule = candidate
+                        break
+                if rule in _BROAD_STAGING and targets and set(targets) <= fresh:
+                    rule = None
                 if (
                     rule is None
                     and sub in ("pull", "rebase", "merge")
@@ -819,12 +1094,15 @@ def detect(
                             )
                 if rule or stack_write:
                     name = rule or "git stash"
+                    staging = rule in _BROAD_STAGING
                     if UNKNOWN_DIR in targets:
                         # Fail closed where the guard applies (from any
                         # directory it was reached from); an unmarked repo
                         # keeps its contract (`cd "$X"` idioms work).
                         if any(
-                            shared_checkout(d) or stash_stack_shared(d)
+                            shared_checkout(d)
+                            or stash_stack_shared(d)
+                            or (staging and broad_staging(d))
                             for d in sorted(seen)
                         ):
                             return _unknown_reason(name)
@@ -833,6 +1111,8 @@ def detect(
                         for target in targets:
                             if shared_checkout(target):
                                 return _shared_reason(rule, target)
+                            if staging and broad_staging(target):
+                                return _staging_reason(rule, target)
                     if stack_write:
                         for target in targets:
                             if stash_stack_shared(target):

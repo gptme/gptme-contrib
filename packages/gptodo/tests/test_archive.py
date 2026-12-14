@@ -634,6 +634,31 @@ def test_successive_runs_keep_links_from_archived_referrers(repo: Path, monkeypa
     assert check.exit_code == 0, check.output
 
 
+def test_non_utf8_archived_file_is_reported_not_raised(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An undecodable file in archive/ lands in errors; the run still reports what moved."""
+    tasks = repo / "tasks"
+    (tasks / "archive").mkdir()
+    legacy = tasks / "archive" / "legacy-notes.md"
+    raw = b"# notes \xe9t\xe9 (latin-1)\nsee old-done.md\n"
+    legacy.write_bytes(raw)
+    _write(tasks, "old-done", "done", f"completed: '{_ago(30)}'", body="See [o](other.md)\n")
+    _write(tasks, "other", "todo")
+
+    result = _run(repo, monkeypatch, "archive", "--json")
+    assert result.exit_code == 1, result.output
+    data = json.loads(result.output)
+    assert [r["id"] for r in data["archived"]] == ["old-done"]
+    assert (tasks / "archive" / "old-done.md").exists()
+    assert data["relinked"] == []
+    assert len(data["errors"]) == 1
+    error = data["errors"][0]
+    assert error["id"] == "legacy-notes"
+    assert "archive/legacy-notes.md" in error["error"]
+    assert legacy.read_bytes() == raw
+
+
 def test_batched_commit_times_match_per_file_log(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

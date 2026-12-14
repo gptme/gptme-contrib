@@ -17,6 +17,68 @@ def work(db: CoordinationDB) -> WorkClaimManager:
     return WorkClaimManager(db, default_ttl_minutes=60)
 
 
+@pytest.mark.parametrize("commit", [False, True])
+def test_nested_claim_waits_for_outer_transaction(
+    work: WorkClaimManager, commit: bool
+) -> None:
+    import sqlite3
+
+    conn = work.db.conn
+    conn.execute("BEGIN IMMEDIATE")
+    assert work.claim("agent", "pending")
+    assert conn.in_transaction
+    with sqlite3.connect(work.db.db_path) as observer:
+        assert (
+            observer.execute("SELECT * FROM work WHERE task_id='pending'").fetchone()
+            is None
+        )
+        conn.execute("COMMIT" if commit else "ROLLBACK")
+        row = observer.execute("SELECT * FROM work WHERE task_id='pending'").fetchone()
+        assert (row is not None) == commit
+
+
+def test_nested_dry_run_and_denial_preserve_outer_writes(
+    work: WorkClaimManager,
+) -> None:
+    assert work.claim("sibling", "held")
+    conn = work.db.conn
+    conn.execute("BEGIN IMMEDIATE")
+    assert work.claim("agent", "pending")
+    assert work.claim("agent", "held") is None
+    assert conn.in_transaction
+    assert work.claim("agent", "preview", dry_run=True)
+    assert conn.in_transaction
+    assert work.get("pending") is not None
+    assert work.get("preview") is None
+    conn.execute("COMMIT")
+    assert work.get("pending") is not None
+    assert work.get("held").claimer == "sibling"
+
+
+def test_nested_callback_error_preserves_outer_transaction(
+    work: WorkClaimManager,
+) -> None:
+    assert work.claim("agent", "completed")
+    assert work.complete("agent", "completed", result="retain me")
+    before = work.get("completed")
+
+    def broken_check(task_id, db_path):
+        raise RuntimeError("callback failed")
+
+    work.on_completed_check = broken_check
+    conn = work.db.conn
+    conn.execute("BEGIN IMMEDIATE")
+    assert work.claim("agent", "pending")
+    with pytest.raises(RuntimeError, match="callback failed"):
+        work.claim("agent", "completed")
+    assert conn.in_transaction
+    assert work.get("pending") is not None
+    assert work.get("completed") == before
+    conn.execute("ROLLBACK")
+    assert work.get("pending") is None
+    assert work.get("completed") == before
+
+
 class TestSubmit:
     def test_submit_new_task(self, work: WorkClaimManager) -> None:
         claim = work.submit("task-1")

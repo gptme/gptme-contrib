@@ -9,8 +9,8 @@ from gptme.hooks import HookType, register_hook
 from gptme.message import Message
 
 if TYPE_CHECKING:
-    from gptme.logmanager import Log, LogManager
-    from gptme.tools.base import ToolUse
+    from gptme.hooks.types import ToolExecutePreData
+    from gptme.logmanager import LogManager
 
 logger = logging.getLogger(__name__)
 
@@ -44,31 +44,30 @@ def session_start_hook(
 
 
 def tool_pre_execute_hook(
-    log: "Log",
-    workspace: Path | None,
-    tool_use: "ToolUse",
+    data: "ToolExecutePreData",
 ) -> Generator[Message, None, None]:
     """Hook that runs before any tool executes.
 
     Demonstrates:
-    - TOOL_EXECUTE_PRE hook type
-    - Accessing tool information
-    - Validating or logging tool usage
+    - TOOL_EXECUTE_PRE hook type (called with a single ToolExecutePreData)
+    - Accessing tool information via data.tool_use
+    - Validating, logging or denying tool usage
 
     Args:
-        log: The conversation log
-        workspace: Optional workspace directory path
-        tool_use: The tool about to be executed
+        data: Carries .log, .workspace and .tool_use; call data.deny(reason)
+            to prevent the tool from running.
     """
+    tool_use = data.tool_use
+    if tool_use is None:
+        return
     logger.info(f"Example hooks plugin: Tool about to execute - {tool_use.tool}")
 
     # Example: Log tool usage
     yield Message("system", f"🔧 About to execute tool: {tool_use.tool}")
 
     # Example: You could add validation here
-    # if tool_use.tool == "shell" and "rm -rf" in tool_use.content:
-    #     yield Message("system", "❌ Dangerous command blocked!")
-    #     yield StopPropagation()  # Prevent tool execution
+    # if tool_use.tool == "shell" and "rm -rf" in (tool_use.content or ""):
+    #     data.deny("Dangerous command blocked!")  # prevents tool execution
 
 
 def message_post_process_hook(

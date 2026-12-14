@@ -9,7 +9,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=7.0"]
+test = ["pytest>=7.0", "hatchling"]
 
 [project.scripts]
 gptme-whatsapp-setup = "gptme_whatsapp.setup:main"
@@ -20,3 +20,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gptme_whatsapp"]
+
+# Ship only runtime sources: force-include bypasses VCS ignores, so including
+# node/ wholesale would also bundle local node_modules and WhatsApp login state.
+[tool.hatch.build.targets.wheel.force-include]
+"node/index.js" = "gptme_whatsapp/node/index.js"
+"node/claude-session.js" = "gptme_whatsapp/node/claude-session.js"
+"node/gptme-reply.js" = "gptme_whatsapp/node/gptme-reply.js"
+"node/serial-queue.js" = "gptme_whatsapp/node/serial-queue.js"
+"node/package.json" = "gptme_whatsapp/node/package.json"

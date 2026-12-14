@@ -256,14 +256,31 @@ class DeferOnce:
         return question
 
 
-def planned_call_guidance(plans: list[dict]) -> str:
+# Shared by the outbound standup guidance and the early-inbound planned-call
+# guidance. Live call time is for the brief and decisions;
+# feedback and new investigations belong after the call. Automatic follow-up
+# depends on the deployment's post-call hook.
+LIVE_FEEDBACK_DEFERRAL = (
+    "If the caller gives feedback on the call or the brief, or asks for something "
+    "to be investigated, fixed or changed, acknowledge it in one sentence, note "
+    "that it belongs after the call, ask the caller to record the request in their usual follow-up channel "
+    "afterwards, and move on. Do not promise automatic follow-up. Do not investigate it during "
+    "the call. Use the subagent tool for it only when a single quick lookup answers "
+    "a question the caller is waiting on."
+)
+
+
+def planned_call_guidance(
+    plans: list[dict], *, defer_live_feedback: bool = True
+) -> str:
     return (
         "PREPARED UPCOMING CALLS:\n"
         "The caller called before these planned calls. Their prepared context is below. "
         "Answer brief-covered questions directly from it, at a high level focused on "
         "outcomes and decisions. Do not recite detailed in-progress PR status. "
         "Offer the relevant brief naturally and follow the caller's lead. "
-        "These calls remain scheduled unless their purpose is actually completed. "
+        + (LIVE_FEEDBACK_DEFERRAL + " " if defer_live_feedback else "")
+        + "These calls remain scheduled unless their purpose is actually completed. "
         "Once you have delivered a plan's brief and the caller is done with it, ask "
         "exactly one combined question, naming the purpose, such as: "
         + " / ".join(f"'{skip_question(plan)}'" for plan in plans)
@@ -374,7 +391,9 @@ def fulfill_planned_call(
     # Accept only complete affirmative clauses. Unknown trailing speech requires
     # reconfirmation rather than trusting an ever-growing retraction blacklist.
     assent_clause = r"(?:yes|yeah|yep|correct|exactly|that['’]s right)"
-    purpose_clause = r"\s+".join(re.escape(word) for word in purpose_words)
+    # purpose_words drops punctuation, so rejoin the words with the separators
+    # a caller speaks: "check-in" and "weekly team's review" must match their purpose.
+    purpose_clause = r"[\s'’-]+".join(re.escape(word) for word in purpose_words)
     coverage_clause = (
         r"(?:that|this) (?:covers|completes|fulfills) "
         rf"(?:it|everything|(?:the )?{purpose_clause})"
@@ -390,7 +409,7 @@ def fulfill_planned_call(
         r"(?:it|that|(?:the |that )?(?:(?:later|scheduled|planned) )?call)"
         r"(?: please)?|you can|please do|go ahead|sounds good|that['’]s fine)"
     )
-    soft_assent = r"(?:sure|absolutely|definitely|of course)"
+    soft_assent = r"(?:sure|absolutely|definitely|indeed|of course)"
     # Speech padding that neither confirms nor retracts. A bare "okay" is often
     # just an acknowledgement, so it is not enough to drop a scheduled call.
     courtesy = r"(?:ok|okay|please|thanks|thank you|bye|goodbye|uh|um)"

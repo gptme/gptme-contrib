@@ -49,6 +49,9 @@ from pathlib import Path
 import click
 import yaml
 
+from gptmail.agent_answers import attach_answer_command
+from gptmail.agent_sessions import attach_session_commands
+from gptmail.pull_validation import safe_pull_filename
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
     ConversationTracker,
@@ -60,11 +63,13 @@ from gptmail.transport.agent import (
     Deliver,
     local_delivery_time,
     meta_of,
+    split_frontmatter,
     stamp_frontmatter_flags,
     write_inbox_metadata,
 )
 from gptmail.transport.receive import (
     MAX_MESSAGE_BYTES,
+    MAX_REPLY_FENCE,
     ReceiveError,
     check_original_command,
     mailbox_inbox,
@@ -663,7 +668,9 @@ def _pending_messages(
                 delivered_ok = m.get("delivered") is not False
                 if delivered_ok or not _is_push_reachable(recipient, agents):
                     replied_to.add((recipient.strip().lower(), str(m["in_reply_to"])))
-            my_outbox_ids.add(f.name)
+            my_outbox_ids.add(normalize_message_id(f.name))
+            if m and m.get("message_id"):
+                my_outbox_ids.add(normalize_message_id(m["message_id"]))
 
     pending: list[dict] = []
     if not inbox.exists():
@@ -685,7 +692,7 @@ def _pending_messages(
             continue
         in_reply_to = m.get("in_reply_to")
         thread_ids = in_reply_to if isinstance(in_reply_to, list) else [in_reply_to]
-        if any(str(thread_id) in my_outbox_ids for thread_id in thread_ids):
+        if any(normalize_message_id(thread_id) in my_outbox_ids for thread_id in thread_ids):
             continue
         if window > 0:
             age = _age_days(m, now)
@@ -721,11 +728,12 @@ def _message_id_candidates(message_id: str) -> list[str]:
     Callers routinely have a message *stem* or a timestamp prefix in hand (from a
     journal, a task file, or an agent mail notification) rather than the exact
     inbox filename, so a bare stem must resolve to its ``.md`` file.
+    Only ``.md`` files are messages (``list`` and ``pending`` glob ``*.md``), so
+    a suffix-less file never resolves.
     """
-    candidates = [message_id]
-    if Path(message_id).suffix != ".md":
-        candidates.append(f"{message_id}.md")
-    return candidates
+    if Path(message_id).suffix == ".md":
+        return [message_id]
+    return [f"{message_id}.md"]
 
 
 def _prefix_matches(base: Path, message_id: str) -> list[Path]:
@@ -762,8 +770,9 @@ def _message_matches(
     if not message_id:
         return []
     mailboxes = [_normalize_mailbox(mailbox)] if mailbox is not None else _known_mailboxes()
-    # Exhaust exact filenames (then stems) across the whole scope before trying
-    # prefixes. A prefix in default must not shadow an exact id in a named mailbox.
+    # An explicit ``name.md`` names one file in any mailbox and never falls back
+    # to prefixes. A bare id resolves by stem and prefix together across the
+    # whole scope, and is ambiguous when both hit different messages.
     for candidate in _message_id_candidates(message_id):
         matches = []
         for mailbox_name in mailboxes:
@@ -771,8 +780,19 @@ def _message_matches(
             if path is not None and path.is_file():
                 matches.append((mailbox_name, path))
         if matches:
+            if allow_prefix and candidate != message_id:
+                # A bare id that names one file and prefixes others is ambiguous:
+                # pulled filenames are peer-chosen, so an exact stem hit must not
+                # shadow the message the prefix was meant to select.
+                seen = {(mailbox_name, path.name) for mailbox_name, path in matches}
+                matches += [
+                    (mailbox_name, path)
+                    for mailbox_name in mailboxes
+                    for path in _prefix_matches(_mailbox_root(mailbox_name) / folder, message_id)
+                    if (mailbox_name, path.name) not in seen
+                ]
             return matches
-    if not allow_prefix:
+    if not allow_prefix or Path(message_id).suffix == ".md":
         return []
     return [
         (mailbox_name, path)
@@ -1073,6 +1093,17 @@ def _thread_key(value: object) -> str:
     """
     key = str(value).strip().strip("<>")
     return key[:-3] if key.endswith(".md") else key
+
+
+def normalize_message_id(value: object) -> str:
+    """Correlate generated filename IDs with bare timestamp-microsecond receipts.
+
+    Reuse watch's wrapper/suffix normalization, but keep its full local handles
+    unchanged: watch output must still name a readable inbox file.
+    """
+    key = _thread_key(value) if value else ""
+    generated = re.fullmatch(r"(\d{8}-\d{6}-\d{6})(?:-.+)?", key)
+    return generated.group(1) if generated else key
 
 
 def _parent_keys(meta: dict) -> list[str]:
@@ -1531,7 +1562,17 @@ def ack(message_id: str, mailbox: str | None) -> None:
 @click.argument("message_id")
 @click.argument("content", required=False)
 @click.option("--mailbox", default=None, help="Restrict lookup to a specific mailbox.")
-def reply(message_id: str, content: str | None, mailbox: str | None) -> None:
+@click.option(
+    "--fence",
+    type=click.IntRange(min=1, max=MAX_REPLY_FENCE),
+    default=None,
+    help=(
+        "Cross-host reply-claim fence (the grant's epoch from "
+        "'gptme-coordination remote-claim'). The receiver refuses a reply to the "
+        "same message carrying a lower fence than one it already accepted."
+    ),
+)
+def reply(message_id: str, content: str | None, mailbox: str | None, fence: int | None) -> None:
     """Reply to an inbox message, threading via in_reply_to."""
     resolved = _resolve_message(message_id, folder="inbox", mailbox=mailbox)
     if resolved is None:
@@ -1571,7 +1612,7 @@ def reply(message_id: str, content: str | None, mailbox: str | None) -> None:
         # The inbox filename is local; receive-only peers retain the sender's
         # original ID in frontmatter for reply links across the wire.
         parent_id = str(original.get("message_id") or local_id)
-        reply_id = transport.send(recipient, subject, body, reply_to=parent_id)
+        reply_id = transport.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
         if _delivery_failed(reply_id, mailbox=mailbox_name):
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "
@@ -1695,9 +1736,7 @@ def pending(
 def _pull_destination(row: dict, *, fallback_mailbox: str) -> Path | None:
     """Return a contained local inbox path for a remote pending row."""
     filename = str(row.get("file") or "")
-    # Pending rows originate on another host. Requiring a basename protects
-    # both the local destination and the separately constructed remote source.
-    if not filename or Path(filename).name != filename:
+    if not safe_pull_filename(filename):
         return None
     row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
     inbox = _mailbox_root(row_mailbox) / "inbox"
@@ -1712,9 +1751,11 @@ def _pulled_binding_error(path: Path, *, peer: str, recipient: str) -> str | Non
     is checked against the fetched file, not the peer-supplied listing row.
     """
     try:
-        meta = meta_of(path)
-    except ValueError:  # UnicodeDecodeError: undecodable bytes refuse this file only
+        meta = split_frontmatter(path.read_text())[0]
+    except UnicodeDecodeError:  # undecodable bytes refuse this file only
         return "not valid UTF-8 text"
+    except OSError:
+        meta = None
     if meta is None:
         return "no parseable frontmatter"
     sender = str(meta.get("from") or "").strip().lower()
@@ -1794,28 +1835,29 @@ def _fetch_from_agent(
                     err=True,
                 )
             continue
-        already_received = any(
-            meta.get("message_id") == filename
-            and str(meta.get("from", "")).lower() == agent_name.lower()
-            for path in dest.parent.glob("*.md")
-            if (meta := meta_of(path))
-        )
-        if dest.exists() or already_received:
-            # Skip-if-exists is load-bearing: local inbox copies carry
-            # read/replied stamps that the sender's outbox never has.
-            # Recopying would silently reset tracking (gptme/gptme-contrib#1476).
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # The row's mailbox field tells us which remote outbox subfolder to look in.
-        row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
-        if row_mailbox == "default":
-            remote_path = f"{workspace}/messages/outbox/{filename}"
-        else:
-            remote_path = f"{workspace}/messages/mailboxes/{row_mailbox}/outbox/{filename}"
-        fd, temp_name = tempfile.mkstemp(prefix=".delivery-", dir=dest.parent)
-        os.close(fd)
-        temp_dest = Path(temp_name)
+        temp_dest = None
         try:
+            already_received = any(
+                meta.get("message_id") == filename
+                and str(meta.get("from", "")).lower() == agent_name.lower()
+                for path in dest.parent.glob("*.md")
+                if (meta := meta_of(path))
+            )
+            if dest.exists() or already_received:
+                # Skip-if-exists is load-bearing: local inbox copies carry
+                # read/replied stamps that the sender's outbox never has.
+                # Recopying would silently reset tracking (gptme/gptme-contrib#1476).
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            # The row's mailbox field tells us which remote outbox subfolder to look in.
+            row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
+            if row_mailbox == "default":
+                remote_path = f"{workspace}/messages/outbox/{filename}"
+            else:
+                remote_path = f"{workspace}/messages/mailboxes/{row_mailbox}/outbox/{filename}"
+            fd, temp_name = tempfile.mkstemp(prefix=".delivery-", dir=dest.parent)
+            temp_dest = Path(temp_name)
+            os.close(fd)
             subprocess.run(
                 [
                     "scp",
@@ -1839,11 +1881,16 @@ def _fetch_from_agent(
             except FileExistsError:
                 continue  # A concurrent pull published this message first.
             new_files.append(dest)
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             click.echo(f"Warning: failed to fetch {filename} from {agent_name}: {e}", err=True)
             any_scp_failure = True
         finally:
-            temp_dest.unlink(missing_ok=True)
+            if temp_dest is not None:
+                try:
+                    temp_dest.unlink(missing_ok=True)
+                except OSError as e:
+                    click.echo(f"Warning: failed to clean up {temp_dest}: {e}", err=True)
+                    any_scp_failure = True
     return new_files, any_scp_failure, False
 
 
@@ -1942,13 +1989,18 @@ def pull(
             continue
 
         if dry_run:
-            _dry_rows = _remote_pending_rows(
-                agent_name,
-                agent_cfg,
-                recipient=self_name,
-                mailboxes=remote_mailboxes,
-                all_mailboxes=all_mailboxes,
-            )
+            try:
+                _dry_rows = _remote_pending_rows(
+                    agent_name,
+                    agent_cfg,
+                    recipient=self_name,
+                    mailboxes=remote_mailboxes,
+                    all_mailboxes=all_mailboxes,
+                )
+            except (OSError, ValueError) as e:
+                # One peer's malformed data must not stop the others being polled.
+                click.echo(f"Warning: pull from {agent_name} failed: {e}", err=True)
+                _dry_rows = None
             if _dry_rows is None:
                 failed_agents.append(agent_name)
                 continue
@@ -1979,13 +2031,19 @@ def pull(
                         )
             continue
 
-        fetched, had_failure, was_unreachable = _fetch_from_agent(
-            agent_name,
-            agent_cfg,
-            self_name=self_name,
-            mailboxes=remote_mailboxes,
-            all_mailboxes=all_mailboxes,
-        )
+        try:
+            fetched, had_failure, was_unreachable = _fetch_from_agent(
+                agent_name,
+                agent_cfg,
+                self_name=self_name,
+                mailboxes=remote_mailboxes,
+                all_mailboxes=all_mailboxes,
+            )
+        except (OSError, ValueError) as e:
+            # One peer's malformed data must not stop the others being polled.
+            click.echo(f"Warning: pull from {agent_name} failed: {e}", err=True)
+            failed_agents.append(agent_name)
+            continue
         new_files.extend(fetched)
         if was_unreachable:
             failed_agents.append(agent_name)
@@ -2450,6 +2508,16 @@ def watch(
                     return
     except KeyboardInterrupt:
         click.echo("\nWatch stopped.", err=True)
+
+
+attach_answer_command(agent)
+attach_session_commands(
+    agent,
+    get_messages_dir=lambda: _messages_dir(),
+    get_self_name=lambda: _self_name(),
+    parse_duration=_parse_duration,
+    timeout_exit=WATCH_TIMEOUT_EXIT,
+)
 
 
 if __name__ == "__main__":

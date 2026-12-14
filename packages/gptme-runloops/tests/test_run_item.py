@@ -31,6 +31,8 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 from gptme_runloops.merge_lifecycle import (
+    ConvergenceVerdict,
+    InstructionKind,
     LifecycleResult,
     SelfMergeCheckResult,
     run_merge_lifecycle,
@@ -461,7 +463,7 @@ def test_plan_assigned_issue_tier_claim_and_ack(tmp_path, monkeypatch) -> None:
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
     assert plan.timeout == 1500 and plan.time_desc == "~20 minutes"
     assert plan.claim_key == "github:gptme/gptme-contrib#1234"
-    assert plan.claim_agent == f"project-monitoring-claude-code-preselect-{os.getpid()}"
+    assert plan.claim_agent == f"project-monitoring-{os.getpid()}"
     assert plan.ack_intent is True
 
 
@@ -469,16 +471,13 @@ def test_plan_assigned_issue_tier_claim_and_ack(tmp_path, monkeypatch) -> None:
 def test_plan_claim_agent_uses_supervisor_pid(tmp_path, monkeypatch, backend) -> None:
     """The run-item supervisor owns the claim, not its parent or runner child.
 
-    The existing coordination ``*-preselect-PID`` contract probes /proc for a
-    process that already exists at acquisition and outlives claim release.
+    Coordination proves ``project-monitoring-<PID>`` dead from /proc; the
+    process exists at acquisition and outlives claim release.
     run_work_file satisfies that contract even while no runner is present.
     """
     monkeypatch.setenv("BOB_SESSION_LABEL", "0081")
     plan, _, _ = _plan_for(tmp_path, make_item(), FakeLifecycleIO(), backend=backend)
-    assert (
-        plan.claim_agent
-        == f"project-monitoring-{backend or 'unknown'}-preselect-{os.getpid()}"
-    )
+    assert plan.claim_agent == f"project-monitoring-{os.getpid()}"
     assert "BOB_SESSION_LABEL" not in plan.runner_env
 
 
@@ -504,17 +503,17 @@ def test_plan_agent_msg_prompt_uses_supervisor_claimer(tmp_path, monkeypatch) ->
     )
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
     assert plan.claim_agent is None
-    claimer = f"project-monitoring-claude-code-preselect-{os.getpid()}"
+    claimer = f"project-monitoring-{os.getpid()}"
     assert claimer in plan.prompt
     assert "pm-agent-msg-$$" not in plan.prompt
 
 
-def test_plan_pending_reply_followup_skips_ack(tmp_path) -> None:
+def test_plan_pending_reply_followup_acks(tmp_path) -> None:
     item = make_item(
         types=["assigned_issue"], detail="pending_reply_followup; updated: x"
     )
     plan, _, _ = _plan_for(tmp_path, item, FakeLifecycleIO())
-    assert plan.ack_intent is False
+    assert plan.ack_intent is True
 
 
 def test_plan_notification_has_no_claim(tmp_path) -> None:
@@ -757,7 +756,7 @@ def test_run_work_file_claim_owner_spans_entire_lifecycle(
     owner = None
 
     def assert_owner_alive(phase):
-        assert owner == f"project-monitoring-claude-code-preselect-{os.getpid()}"
+        assert owner == f"project-monitoring-{os.getpid()}"
         # No sentinel or runner child is needed to prove this owner's liveness.
         os.kill(int(owner.rsplit("-", 1)[1]), 0)
         phases.append(phase)
@@ -2408,6 +2407,36 @@ def test_post_session_unverified_delivery_honors_redelivery_cap(
     assert (config.state_dir / "notif-555.state").exists()
 
 
+def test_post_session_verified_no_action_needed_is_not_rolled_back(
+    tmp_path, cooldown_dir, monkeypatch
+) -> None:
+    """#3057: a verified no_action_needed must not roll back and re-dispatch."""
+    monkeypatch.delenv("PM_SLOT_KEY", raising=False)
+    monkeypatch.delenv("PM_MAX_REDELIVERY_ATTEMPTS", raising=False)
+    config, item, plan, outcome, hooks, run_cmd, _ = _post_session_fixture(
+        tmp_path, exit_code=0, types=("notification",)
+    )
+    run_cmd.on(
+        "/fake/check-delivery.py",
+        stdout=(
+            '{"delivered": false, "outcome": "no_action_needed", '
+            '"needs_fallback_reply": false, "no_action": true}'
+        ),
+    )
+    config.pending_state_dir.mkdir(parents=True)
+    (config.pending_state_dir / "notif-555.map").write_text("gptme/gptme-contrib#1234")
+    (config.pending_state_dir / "notif-555.state").write_text("2026-12-11T09:00:00Z")
+    marker = cooldown_dir / "gptme-gptme-contrib-1234.event"
+    marker.write_text("fingerprint")
+
+    run_post_session(plan, item, outcome, config, hooks)
+    promote_notification_states(config)
+    attempts = redelivery_attempts_file(config, item.repo, item.number)
+    assert (config.state_dir / "notif-555.state").exists(), "notification purged"
+    assert marker.exists(), "launch fingerprint cleared"
+    assert attempts is None or not attempts.exists(), "redelivery budget charged"
+
+
 def test_post_session_failed_exit_with_verified_delivery_still_promotes(
     tmp_path, cooldown_dir
 ) -> None:
@@ -3181,7 +3210,7 @@ def test_timeout_tier_instruction_kind_routes_to_adjudication(tmp_path) -> None:
         ["reviewer_needs_improvement"],
         False,
         config,
-        instruction_kind="GREPTILE_CONVERGENCE",
+        instruction_kind=InstructionKind.GREPTILE_CONVERGENCE.value,
     )
     assert timeout == config.adjudication_timeout == 1500
     assert desc == config.adjudication_time_desc == "~20 minutes"
@@ -3191,6 +3220,29 @@ def test_timeout_tier_instruction_kind_routes_to_adjudication(tmp_path) -> None:
         ["reviewer_needs_improvement"], False, config, instruction_kind="OTHER"
     )
     assert timeout == config.default_timeout == 900
+
+
+@dataclass
+class _BackoffLifecycleIO(FakeLifecycleIO):
+    status: str = "backoff"
+
+    def convergence_verdict(self, repo, number):
+        return ConvergenceVerdict(verdict="stable", should_request_review=False)
+
+
+def test_plan_backoff_adjudication_gets_adjudication_timeout(tmp_path) -> None:
+    """gptme/gptme-contrib#3058: plan_item passes the enum *value* as
+    ``instruction_kind``; the backoff-spawned adjudication session must land
+    on the 1500s tier, not the 900s default."""
+    item = make_item(types=["reviewer_needs_improvement"])
+    plan, lifecycle, _ = _plan_for(tmp_path, item, _BackoffLifecycleIO())
+    assert lifecycle.instructions is InstructionKind.GREPTILE_CONVERGENCE
+    assert plan.instruction_kind == InstructionKind.GREPTILE_CONVERGENCE.value
+    config = make_config(tmp_path)
+    assert (plan.timeout, plan.time_desc) == (
+        config.adjudication_timeout,
+        config.adjudication_time_desc,
+    )
 
 
 def test_timeout_tier_direct_mention_gets_assigned_issue_budget(tmp_path) -> None:
@@ -4995,3 +5047,12 @@ def test_erik_agent_message_floors_at_assigned_issue_tier(tmp_path, sender) -> N
     assert timeout_tier(
         ["agent_msg_reply"], False, config, is_mention=is_erik_agent_message(detail)
     ) == (1500, "~20 minutes")
+
+
+def test_claim_owner_is_the_runner_exported_agent_id(tmp_path, monkeypatch) -> None:
+    """The worker's own claims must not deny against its parent's item claim."""
+    plan, _, _ = _plan_for(tmp_path, make_item(), FakeLifecycleIO(), backend="gptme")
+    from gptme_runloops.run_item import executor_agent_id
+
+    assert plan.claim_agent == executor_agent_id()
+    assert "preselect" not in plan.claim_agent

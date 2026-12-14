@@ -17,7 +17,7 @@ a thin adapter over the existing ``lib.AgentEmail`` IMAP/SMTP stack. A future
 from datetime import datetime
 from typing import Protocol, runtime_checkable
 
-__all__ = ["Transport", "EmailTransport", "AgentTransport"]
+__all__ = ["Transport", "EmailTransport", "AgentTransport", "PlatformMailTransport"]
 
 
 @runtime_checkable
@@ -97,4 +97,8 @@ def __getattr__(name: str):  # noqa: D401
         from .agent import AgentTransport
 
         return AgentTransport
+    if name == "PlatformMailTransport":
+        from .platform import PlatformMailTransport
+
+        return PlatformMailTransport
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

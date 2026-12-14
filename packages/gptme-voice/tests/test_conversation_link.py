@@ -543,6 +543,90 @@ def test_lookup_runs_as_a_step_and_returns_the_last_assistant_reply() -> None:
     assert step == {"session_id": "s1", "auto_confirm": LOOKUP_MAX_TOOL_CALLS}
 
 
+def test_answer_mentioning_think_tag_is_not_truncated() -> None:
+    answer = "Wrap the model's reasoning in a <think> tag; the parser strips it before display."
+    server = _LookupServer(
+        [
+            {"type": "connected", "session_id": "s1", "generating": False},
+            {"type": "generation_started"},
+            _msg("assistant", answer),
+            {"type": "generation_complete"},
+            {"type": "step_complete"},
+        ]
+    )
+    result = _run_lookup(server, task="how does gptme hide reasoning?")
+    assert result.success, result.error
+    assert result.output == answer
+
+
+def test_lookup_does_not_speak_truncated_reasoning_after_closed_block() -> None:
+    progress: list[str] = []
+    server = _LookupServer(
+        [
+            {"type": "connected", "session_id": "s1", "generating": False},
+            {"type": "generation_started"},
+            _msg("assistant", "<think>first</think>\n<think>\nstill reasoning"),
+            {"type": "generation_complete"},
+            {"type": "step_complete"},
+        ]
+    )
+
+    async def run():
+        transport = httpx.MockTransport(server.handler)
+        async with httpx.AsyncClient(transport=transport) as c:
+            return await server.lookup(c)(
+                "star count?",
+                mode="fast",
+                on_progress=lambda text, _at: progress.append(text),
+            )
+
+    result = asyncio.run(run())
+    assert progress == []
+    assert "still reasoning" not in result.output
+    assert not result.success
+
+
+@pytest.mark.parametrize(
+    ("content", "spoken"),
+    [
+        ("<think>\nreport it\n</think>\n\n4321 stars.", "4321 stars."),
+        ("<thinking>a</thinking>4321 <think>b</think>stars.", "4321 stars."),
+        # A reasoning turn cut off before its closing tag says nothing.
+        ("<think>\nstill reasoning", ""),
+        ("\n  <thinking>\r\nstill reasoning", ""),
+        ("<think>", ""),
+        # A mention is part of the answer, even as its first word.
+        ("Use a <think> tag.", "Use a <think> tag."),
+        ("<think> tags wrap reasoning.", "<think> tags wrap reasoning."),
+        ("  <thinking> is Gemini's tag.", "<thinking> is Gemini's tag."),
+        ("<think>r</think>Use a <think> tag.", "Use a <think> tag."),
+        # A closed block before a cut-off one: the cut-off one is still reasoning.
+        ("<think>first</think>\n<think>\nstill reasoning", ""),
+        ("<thinking>a</thinking><think>\nstill reasoning", ""),
+        ("<think>a</think>\r\n<thinking>\r\nstill reasoning", ""),
+        ("<thinking>a</thinking>\n  <think>\nstill reasoning", ""),
+        ("<think>r</think>  <think>", ""),
+        # ...and a mention after a closed block is still part of the answer.
+        (
+            "<think>r</think>\n<think> tags wrap reasoning.",
+            "<think> tags wrap reasoning.",
+        ),
+        ("<think>r</think>\nUse a <think> tag.", "Use a <think> tag."),
+        (
+            "<think>r</think>\r\n  <thinking> is Gemini's tag.",
+            "<thinking> is Gemini's tag.",
+        ),
+    ],
+)
+def test_think_blocks_are_stripped_but_mentions_are_kept(
+    content: str, spoken: str
+) -> None:
+    # Two stages, in the order the lookup applies them.
+    closed = conversation_link._THINK_CLOSED_RE.sub("", content)
+    unclosed = conversation_link._THINK_UNCLOSED_RE.sub("", closed)
+    assert unclosed.strip() == spoken
+
+
 def test_lookup_waits_for_a_running_reply_before_adding_to_the_chat() -> None:
     server = _LookupServer(
         [

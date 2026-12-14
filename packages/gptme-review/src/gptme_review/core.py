@@ -396,8 +396,9 @@ def confidence_score(
 
     3. Every surviving finding is ``non_blocking`` (round-cap downgraded to
        informational). The merge gate is disposition-based
-       (``AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1}`` since contrib#1405), so P2s
-       already never block. Emit ``4`` — the honest score for "P2 findings only"
+       (contrib#1405; since 2026-12-07 it also requires disposition of P2s, but
+       exempts reviewer-demoted ``non_blocking`` ones), so a round-capped P2 does
+       not need a disposition. Emit ``4`` — the honest score for "P2 findings only"
        — rather than ``None``: ``None`` reads as "no verdict" and deadlocks the
        gate exactly as hiding the findings did (the #1168 shape).
 
@@ -427,7 +428,7 @@ def confidence_score(
     # ``informational`` is intentionally not an abstention condition. These
     # findings are still rendered in full, outside the changed-file verdict.
     # Round-cap downgraded findings: informational but still P2s on the head.
-    # The gate only blocks P0/P1, so a 4/5 is gate-acceptable here and avoids
+    # The gate exempts explicit demotions, so a 4/5 is acceptable here and avoids
     # the deadlock that returning None causes (null → "abstained" → refused).
     blocking = [f for f in findings if not f.get("non_blocking")]
     if findings and not blocking:
@@ -555,9 +556,9 @@ def merge_verdict(score: int | None, findings: Sequence[Mapping[str, object]]) -
     verdict headline is different: it is allowed to say "safe to merge"
     exactly when that is true of the current gate (``score == 5``, zero
     findings), and it says "needs a look" rather than "safe" for a P2-only
-    head (``score == 4``) even though ``AI_REVIEW_BLOCKING_SEVERITIES``
-    already lets a 4/5 merge — Erik's own wording for that tier, and the
-    conservative read: a P2 the gate ignores can still be worth a look.
+    head (``score == 4``) — Erik's own wording for that tier. The gate requires
+    each such P2 to be disposed unless the reviewer demoted it to
+    ``non_blocking``, and a demoted P2 can still be worth a look.
 
     Wording only. The self-merge gate reads the ``<!-- bob-ai-review -->``
     JSON marker, never this line, and ``score``'s own meaning is unchanged.
@@ -597,7 +598,7 @@ def disposition_verdict(rows: Sequence[FindingRow]) -> str:
     gate therefore apply the same reply-or-resolution, severity, disposition,
     and supersession policy.
     """
-    shortfalls = blocking_shortfall(rows)
+    shortfalls = blocking_shortfall(rows, block_p2=True)
     if shortfalls:
         counts: dict[str, int] = {}
         for shortfall in shortfalls:
@@ -605,17 +606,12 @@ def disposition_verdict(rows: Sequence[FindingRow]) -> str:
             counts[sev] = counts.get(sev, 0) + 1
         if counts.get("P0"):
             return f"Not safe to merge — {counts['P0']} P0 open"
-        return f"Not safe to merge — {counts.get('P1', 0)} P1 open"
+        severity = min(counts, key=lambda sev: int(sev[1:]) if sev[1:].isdigit() else 1)
+        return f"Not safe to merge — {counts[severity]} {severity} open"
 
-    disposed = [
-        r
-        for r in rows
-        if str(r.get("severity") or "") in ("P0", "P1")
-        and r.get("disposition")
-        and not r.get("superseded")
-    ]
+    disposed = [r for r in rows if r.get("disposition") and not r.get("superseded")]
     if not disposed:
-        return "Safe to merge — no P0/P1 findings on latest review"
+        return "Safe to merge — no undisposed blocking findings on latest review"
 
     parts: list[str] = []
     for r in disposed:
@@ -922,9 +918,9 @@ def build_review_prompt(
         "  a test would answer: a test-coverage finding that satisfies all three",
         "  clauses above is `P2` unless the wrong behaviour you named is itself",
         "  a P0/P1 defect, in which case report the defect at its own severity",
-        "  and stop asking for the test.  P2 does not block the merge gate —",
-        "  it informs without spawning a fix round, which is exactly the weight",
-        "  an observation should carry.",
+        "  and stop asking for the test.  P2 requires a fix or a reasoned disposition",
+        "  before merge, just like other thread-worthy findings. Explicitly",
+        "  policy-demoted advisories remain non-blocking.",
         "There is no lower tier than P2 — if something is not worth a P2, do not",
         "report it at all.  Control noise by finding FEWER things, never by",
         "labelling a nit as low-severity.",
@@ -5064,7 +5060,8 @@ def repo_family(repo: str) -> tuple[str, str, frozenset[str]] | None:
 
 
 #: T2c-i: duplication and wrong-repo placement across the gptme ecosystem.
-#: Inform-only — placement is a design opinion, not a blocker.
+#: Reported as P2: placement is a design opinion. These are ordinary P2s, so
+#: the merge gate still requires each one to be disposed.
 _CROSS_REPO_PLACEMENT_INSTRUCTION = (
     "Focus ONLY on cross-repo placement and code duplication in the gptme ecosystem. "
     "The placement rules for this family: "
@@ -5080,13 +5077,13 @@ _CROSS_REPO_PLACEMENT_INSTRUCTION = (
     "rather than a brain repo; "
     "(3) logic that reimplements part of gptme core's public API instead of calling it. "
     "If you find a likely duplicate, cite the sibling path and symbol. "
-    "Report findings as P2 — placement is a design opinion and must never block merge. "
+    "Report findings as P2 — placement is a design opinion, not a correctness defect. "
     "Do NOT report correctness, security, or test-coverage findings — "
     "those are covered by dedicated parallel passes."
 )
 
 #: T2c-ii: REST contract consistency across the ActivityWatch component system.
-#: Inform-only to start; arguable gate later once yield is measured.
+#: Reported as P1: a contract break blocks merge until disposed.
 _CROSS_REPO_CONTRACT_INSTRUCTION = (
     "Focus ONLY on REST API and data-contract consistency across the ActivityWatch "
     "component system. "
@@ -5484,7 +5481,7 @@ class ReviewResult:
     """
 
     blocking: bool
-    """True when at least one P0/P1 finding is not non_blocking (merge gate).
+    """True when a finding of any severity still requires disposition.
 
     This is an engine-level assessment, not publication/merge authorization:
     adapters still apply exact-head coverage, soundness and disposition policy.
@@ -5645,7 +5642,7 @@ def finalize_review(
             if out_of_scope_policy == "informational"
             else 0,
         ),
-        shortfalls=[dict(row) for row in blocking_shortfall(posted)],
+        shortfalls=[dict(row) for row in blocking_shortfall(posted, block_p2=True)],
     )
 
 
@@ -5764,7 +5761,7 @@ def review(
         )
 
     findings, summary_only = partition_posting_findings(review_findings)
-    shortfalls = blocking_shortfall(findings)
+    shortfalls = blocking_shortfall(findings, block_p2=True)
     raw_output = usage.get("raw_output")
     answered_passes = usage.get("consensus_passes")
     _cs = usage.get("change_summary")

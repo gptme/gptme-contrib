@@ -44,33 +44,13 @@ under workspace/state/ and created automatically on first use.
 
 from __future__ import annotations
 
-import hashlib
-import inspect
-import json
-import math
 import os
-import random
-import re
-import selectors
-import signal
-import subprocess
 import sys
-import tempfile
-import time
-import uuid
-from collections import deque
-from collections.abc import Collection
-from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]  # Unavailable on native Windows.
-
-# Re-exec under the workspace venv BEFORE importing gptme-rag. Claude Code
-# invokes this hook as system `python3`, which does not have gptme-rag.
+# Re-exec under the workspace venv BEFORE any other import. Claude Code invokes
+# this hook as system `python3`, which does not have gptme-rag, and every import
+# paid before the execv is paid twice.
 # Tests import this module (not as __main__) and already run under the venv.
 if __name__ == "__main__":
     _reexec_flag = "MATCH_LESSONS_VENV_REEXEC"
@@ -103,6 +83,22 @@ if __name__ == "__main__":
         ):
             os.environ[_reexec_flag] = "1"
             os.execv(str(_venv_py), [str(_venv_py), *sys.argv])
+
+import json
+import math
+import re
+import signal
+import time
+from collections import deque
+from collections.abc import Collection
+from contextlib import contextmanager, nullcontext
+from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]  # Unavailable on native Windows.
+
 
 TRIVIAL_PROBE_PROMPTS = {"hello", "hi", "ping", "pong", "test"}
 _STDIN_CACHE: str | None = None
@@ -159,6 +155,8 @@ def _write_emission_receipt(
     event_id: str | None = None,
 ) -> dict | None:
     """Append one receipt. Fail-open: a logging failure never affects the hook."""
+    import uuid
+
     try:
         record = {
             "record_type": "emission_receipt",
@@ -190,6 +188,8 @@ def _emit_context(
     intent: str = "",
 ) -> None:
     """Write the additionalContext payload, then receipt its exact byte size."""
+    import uuid
+
     result = {
         "hookSpecificOutput": {
             "hookEventName": event_type,
@@ -251,6 +251,21 @@ def _session_id_of(raw: str) -> str | None:
 
 
 try:
+    # Copied hooks need the sibling helper too; check before the probe shortcut.
+    _HOOK_DIR = str(Path(__file__).resolve().parent)
+    if _HOOK_DIR not in sys.path:
+        sys.path.insert(0, _HOOK_DIR)
+    from shell_match_text import strip_quoted_spans as _strip_quoted_spans
+    from transcript_window import message_tool_results as _message_tool_results
+    from transcript_window import select_window as _select_window
+
+    _SHELL_MATCH_AVAILABLE = True
+except ImportError:
+    _SHELL_MATCH_AVAILABLE = False
+
+try:
+    if not _SHELL_MATCH_AVAILABLE:
+        raise ImportError("copy shell_match_text.py and transcript_window.py alongside")
     from gptme_rag.lesson_matcher import (
         BM25_MIN_RAW as _BM25_MIN_RAW,
     )
@@ -320,9 +335,11 @@ except ImportError as exc:
 
 def _warn_dependency_missing() -> None:
     print(
-        "Warning: dependency_missing: cannot import gptme_rag.lesson_matcher "
-        f"with {sys.executable}: {_GPTME_RAG_IMPORT_ERROR}. "
-        "Install gptme-rag in the workspace venv and use its interpreter.",
+        "Warning: dependency_missing: cannot import hook dependencies "
+        f"(shell_match_text, transcript_window, gptme_rag.lesson_matcher) with "
+        f"{sys.executable}: "
+        f"{_GPTME_RAG_IMPORT_ERROR}. Install gptme-rag in the workspace venv, "
+        "use its interpreter, and copy the hook's helper modules alongside it.",
         file=sys.stderr,
     )
 
@@ -343,8 +360,11 @@ if __name__ == "__main__" and "--self-check" not in sys.argv[1:]:
 
 # PreToolUse throttle: minimum seconds between lesson matches
 PRETOOL_COOLDOWN_SECONDS = 15
-# Thompson sampling: weight of posterior mean in final score (additive)
-TS_WEIGHT = 1.0
+# Thompson sampling: weight of posterior mean in final score (additive).
+# Retired to 0 (ErikBjare/bob#2057): the lesson posterior is trained on an
+# unvalidated session grade and penalises lessons that fire in hard sessions.
+# ts_score is still recorded per result for audit; it no longer moves ranking.
+TS_WEIGHT = 0.0
 # Maximum lessons to inject per PreToolUse event
 MAX_PRETOOL_LESSONS = 3
 # Maximum lessons to inject per UserPromptSubmit event
@@ -393,6 +413,8 @@ SKILL_BM25_MIN_Z = 5.0
 
 def _skill_bm25_supported() -> bool:
     """Only pass skill thresholds when the shared matcher supports exemptions."""
+    import inspect
+
     return _GPTME_RAG_AVAILABLE and {
         "skill_bm25_min_z",
         "skill_bm25_exempt_paths",
@@ -401,6 +423,8 @@ def _skill_bm25_supported() -> bool:
 
 def _bm25_min_z_supported() -> bool:
     """Whether the upstream score_lessons accepts the bm25_min_z override."""
+    import inspect
+
     return (
         _GPTME_RAG_AVAILABLE
         and "bm25_min_z" in inspect.signature(_upstream_score_lessons).parameters
@@ -803,6 +827,21 @@ def score_lessons(
     return results[:max_results]
 
 
+def score_pretool_lessons(lessons: list, tool_text: str, match_text: str, **kw) -> list:
+    """Input-only lesson BM25; preserve combined-query scoring for skills."""
+    max_results, kw = kw["max_results"], {**kw, "max_results": len(lessons)}
+    found = score_lessons(lessons, tool_text, **kw) if tool_text.strip() else []
+    routed = score_lessons(lessons, match_text, use_bm25=False, **kw)
+    found += [m for m in routed if _has_routing_match(m.get("matched_by", []))]
+    found = [m for m in found if not m.get("is_skill")]
+    combined = score_lessons(lessons, match_text, **kw)
+    found += [m for m in combined if m.get("is_skill")]
+    best: dict[str, dict] = {}
+    for match in sorted(found, key=lambda m: -m["score"]):
+        best.setdefault(match["path"], match)
+    return list(best.values())[:max_results]
+
+
 def score_memories(
     workspace: Path,
     text: str,
@@ -1016,6 +1055,8 @@ def _log_dropout(
     Both arms are logged here, before formatting/dedup. Extra fields are
     additive so legacy withheld-only readers keep working.
     """
+    import uuid
+
     try:
         log_dir = _get_dropout_log_dir(workspace)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -1067,6 +1108,9 @@ def _apply_lesson_dropout(
     - validated_core: LESSON_DROPOUT_EPSILON_VALIDATED_CORE (default 0.05)
     - holdout / unknown: LESSON_DROPOUT_EPSILON (global epsilon)
     """
+    import random
+    import uuid
+
     epsilon = _get_dropout_epsilon()
 
     # Always log when epsilon>0, even if there are no matches, so
@@ -1273,6 +1317,8 @@ def _prompt_window_file(workspace: Path, state_dir: Path | None = None) -> Path:
     on the box; a prompt repeat is only meaningful inside one workspace. Linked
     worktrees of one repository count as the same workspace.
     """
+    import hashlib
+
     root = STATE_DIR if state_dir is None else state_dir
     resolved = str(_window_workspace(Path(workspace)).resolve()).encode("utf-8")
     digest = hashlib.sha256(resolved).hexdigest()[:16]
@@ -1285,8 +1331,14 @@ _CLOCK_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)")
 # (``bob-autonomous-claude-code-4107``), journal names (``session-883d.md``),
 # dated paths. Labels are often all digits, so a "mixed hex" rule alone misses
 # them.
-_JOINED_ID_RE = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)+")
-_JOINED_SEGMENT_RE = re.compile(r"[A-Za-z0-9]*\d[A-Za-z0-9]*")
+# The lookbehind anchors each match at a run start. Without it, a long
+# separator-free run (pasted hex/bytecode) is rescanned from every offset, which
+# is O(n^2) and pushes the hook past its budget (#3061). Output is unchanged:
+# a match can never begin mid-run, because the run start would match first.
+_JOINED_ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)+")
+# Anchored for the same reason as _JOINED_ID_RE: a long digit-free segment
+# would otherwise be rescanned from every offset looking for a digit.
+_JOINED_SEGMENT_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]*\d[A-Za-z0-9]*")
 # Standalone short hashes (``883d``, ``2f8387ce``): hex with a digit and a letter.
 _MIXED_HEX_RE = re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{4,}\b")
 
@@ -1307,6 +1359,8 @@ def _normalize_prompt_line(line: str) -> str:
 
 def _prompt_line_keys(prompt_text: str, scope: tuple) -> dict[str, list[str]]:
     """Map each scoped normalized-line digest to its original prompt lines."""
+    import hashlib
+
     keys: dict[str, list[str]] = {}
     for raw in prompt_text.splitlines():
         normalized = _normalize_prompt_line(raw)
@@ -1483,6 +1537,8 @@ def check_prompt_repeat(
     for a short deadline and skips the commit (fail-open) rather than hanging
     after SIGALRM is disarmed.
     """
+    import hashlib
+
     # Surrounding whitespace is transport noise, not user intent: strip so a
     # prompt that differs only by a trailing newline counts as the same prompt.
     digest = hashlib.sha256(
@@ -1634,34 +1690,6 @@ def get_already_injected(
 # --- Match text extraction ---
 
 
-_HEREDOC_RE = re.compile(
-    r"(?P<head>(?<!<)<<-?(?!<)\s*(?P<q>['\"]?)(?P<word>[A-Za-z_]\w*)(?P=q)[^\n]*)\n"
-    r"(?:.*?^[ \t]*(?P=word)[ \t]*$|.*\Z)",
-    re.DOTALL | re.MULTILINE,
-)
-
-
-def _strip_quoted_spans(text: str) -> str:
-    """Remove single/double-quoted string literals and heredoc bodies from shell text.
-
-    Quoted spans in bash commands are data (grep patterns, python strings, etc.),
-    not intent. Stripping them prevents false lesson matches triggered by literals
-    inside commands like ``grep 'SKILL\\|skill'`` or ``python -c "import foo"``.
-
-    Heredoc bodies (``<< 'EOF' ... EOF``) are also stripped for the same reason.
-    The unquoted command tokens (paths, subcommands) are preserved.
-    """
-    # Heredoc bodies: <<[-]['"]WORD['"] ... up to a line that is exactly WORD.
-    # The operator line itself is kept (it holds the real command); only the body
-    # and terminator go. An unterminated heredoc drops everything after its line.
-    text = _HEREDOC_RE.sub(r"\g<head>", text)
-    # Double-quoted spans (handle backslash escapes inside them)
-    text = re.sub(r'"(?:[^"\\]|\\.)*"', " ", text)
-    # Single-quoted spans (no escapes inside single quotes in POSIX shell)
-    text = re.sub(r"'[^']*'", " ", text)
-    return text
-
-
 def build_pretool_match_text(tool_name: str, tool_input: dict) -> str:
     """Build match text from PreToolUse tool name and input fields."""
     parts = []
@@ -1696,7 +1724,7 @@ def extract_recent_transcript_text(
     max_chars_per_message: int = 800,
     max_total_chars: int = 1500,
 ) -> str:
-    """Extract text from the most recent tool result in the transcript.
+    """Extract text from the most recent tool-result message in the transcript.
 
     Broadens lesson matching beyond tool input — lessons can be triggered by
     keywords appearing in tool outputs (e.g. "merge conflicts" in a Bash
@@ -1714,12 +1742,16 @@ def extract_recent_transcript_text(
     happened" lesson triggers.
 
     Skips: system prompt, assistant text blocks, tool_use inputs.
-    Includes: tool_result content strings only (most recent).
+    Includes: tool_result content (string, or the text blocks of a list),
+    most recent message only. Parallel results in one message share a window
+    entry; an all-empty result message still replaces the window. Each sibling
+    gets its own character budget. The total cap prioritizes newer results'
+    prefixes, then returns the retained text in transcript order.
     """
     if not transcript_path or max_messages <= 0:
         return ""
     try:
-        recent: deque[str] = deque(maxlen=max_messages)
+        recent: deque[list[str]] = deque(maxlen=max_messages)
         with open(transcript_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -1735,31 +1767,15 @@ def extract_recent_transcript_text(
                 role = message.get("role", "")
                 content = message.get("content", "")
 
-                # Tool result content only (skip assistant text — too noisy)
+                # Tool result content only (skip assistant text — too noisy).
+                # Parallel siblings share one window entry: an empty/image
+                # sibling must not evict useful text, but an all-empty message
+                # still clears stale output from the previous message (#3063).
                 if entry_type == "user" and role == "user":
-                    if isinstance(content, list):
-                        for block in content:
-                            if (
-                                isinstance(block, dict)
-                                and block.get("type") == "tool_result"
-                            ):
-                                tool_content = block.get("content", "")
-                                if (
-                                    isinstance(tool_content, str)
-                                    and tool_content[:max_chars_per_message].strip()
-                                ):
-                                    recent.append(tool_content)
+                    if results := _message_tool_results(content):
+                        recent.append(results)
 
-        # Strip complete reminders from each selected result before slicing:
-        # otherwise the slice can remove the closing tag and leave injected
-        # lesson text in the next match query (gptme-contrib#341, #2515).
-        combined = "\n".join(
-            re.sub(
-                r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL
-            )[:max_chars_per_message]
-            for text in recent
-        )
-        return combined[:max_total_chars]
+        return _select_window(recent, max_chars_per_message, max_total_chars)
     except TimeoutError:
         raise  # hook budget alarm: must reach the top-level handler
     except Exception:
@@ -1929,6 +1945,27 @@ def reserve_lesson_budget(
             state["budget_bytes"] = used
             save_session_state(session_id, state, strict=True)
     return kept, {"budget_dropped": len(dropped), "session_bytes": used}
+
+
+def refund_lesson_budget(session_id, reserved, kept, event_type) -> None:
+    """Return the bytes reserved for lessons this hook lost the claim on."""
+    refund = _context_bytes(reserved, event_type) - (
+        _context_bytes(kept, event_type) if kept else 0
+    )
+    if refund <= 0:
+        return
+
+    def _refund(state: dict) -> None:
+        try:
+            used = max(int(state.get("budget_bytes", 0)), 0)
+        except (TypeError, ValueError):
+            return
+        state["budget_bytes"] = max(used - refund, 0)
+
+    update_session_state(session_id, _refund)
+    _RECEIPT_FIELDS["session_bytes"] = max(
+        int(_RECEIPT_FIELDS["session_bytes"]) - refund, 0
+    )
 
 
 def claim_inflight_lessons(
@@ -2150,8 +2187,40 @@ def _disarm_hook_budget() -> None:
         signal.setitimer(signal.ITIMER_REAL, 0.0)
 
 
+# Prefix, not COMMAND: the precision path reads LESSONS_SELECTOR_GUARDS on its own.
+_SELECTOR_KEY = b"LESSONS_SELECTOR_"
+# tomlkit/tomllib decode ``"LESSONS\u005fSELECTOR_COMMAND"`` to the real key.
+# A literal scan of LESSONS_SELECTOR_ would miss it and skip a configured selector.
+_TOML_UNICODE_ESCAPE_RE = re.compile(rb"\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8}")
+
+
+def _selector_possibly_configured() -> bool:
+    """Byte-scan the user config layers so absent ``LESSONS_SELECTOR_*`` keys skip
+    the ~90 ms ``gptme.config`` import. Anything unusual answers True (real loader)."""
+    try:
+        # gptme's loader hardcodes ~/.config (ignores XDG_CONFIG_HOME); match it.
+        cfg_dir = os.path.expanduser("~/.config/gptme")
+        if not os.path.isabs(cfg_dir) or not os.path.exists(
+            os.path.join(cfg_dir, "config.toml")
+        ):
+            return True
+        for name in ("config.runtime.toml", "config.toml", "config.local.toml"):
+            try:
+                with open(os.path.join(cfg_dir, name), "rb") as fh:
+                    data = fh.read()
+                if _SELECTOR_KEY in data or _TOML_UNICODE_ESCAPE_RE.search(data):
+                    return True
+            except FileNotFoundError:
+                continue
+        return False
+    except Exception:
+        return True
+
+
 def _selector_settings() -> dict:
     """Only global user configuration may authorize selector execution/spend."""
+    if not _selector_possibly_configured():
+        return {}
     try:
         from gptme.config import load_user_config
 
@@ -2189,6 +2258,8 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
     settings are configured.  Reads two immutable files written by
     shared_lesson_enrollment.py; never modifies state.
     """
+    import uuid
+
     try:
         if str(uuid.UUID(run_id)) != run_id:
             return False
@@ -2219,6 +2290,10 @@ def _check_enrollment_admission(enrollment_dir: str, run_id: str) -> bool:
 
 def select_advisory_lessons(matches: list[dict], hook_input: dict) -> list[dict]:
     """Opt-in transport to the shared selector; preserve guards and memories."""
+    import selectors
+    import subprocess
+    import tempfile
+
     settings = _selector_settings()
     command_json = settings.get("LESSONS_SELECTOR_COMMAND", "")
     guards = {
@@ -2414,6 +2489,9 @@ def main():
         transcript_path = None
     if not _GPTME_RAG_AVAILABLE:
         _warn_dependency_missing()
+        if not _SHELL_MATCH_AVAILABLE:
+            emit_empty(event_type, session_id, "dependency_missing")
+            sys.exit(0)
         # The lesson fallback is empty, but keyword memories use an independent
         # matcher. Continue through that path and annotate the final receipt.
     # Preserve user intent before all early returns (including no-match).
@@ -2427,6 +2505,7 @@ def main():
             pass  # Missing private evidence never changes matching/output.
 
     # --- Build match text based on event type ---
+    lesson_bm25_text: str | None = None  # PreToolUse: tool input only
     if event_type == "UserPromptSubmit":
         match_text = hook_input.get("prompt", "")
         if not isinstance(match_text, str):
@@ -2467,6 +2546,7 @@ def main():
         # so lessons fire on *what just happened* (e.g. merge conflict in
         # last Bash output → inject conflict lesson for next tool call).
         transcript_text = extract_recent_transcript_text(transcript_path)
+        lesson_bm25_text = tool_match_text
         match_text = (
             f"{tool_match_text}\n{transcript_text}"
             if transcript_text
@@ -2481,12 +2561,10 @@ def main():
     # Strip system-reminder blocks from match text — these contain previously
     # injected lesson content whose keywords would self-referentially re-match
     # (gptme-contrib#341). Filtering here covers both event types.
-    match_text = re.sub(
-        r"<system-reminder>.*?</system-reminder>",
-        "",
-        match_text,
-        flags=re.DOTALL,
-    )
+    reminder_re = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+    match_text = reminder_re.sub("", match_text)
+    if lesson_bm25_text is not None:
+        lesson_bm25_text = reminder_re.sub("", lesson_bm25_text)
 
     if not match_text.strip():
         emit_empty(event_type, session_id, "empty_match_text")
@@ -2548,6 +2626,7 @@ def main():
                 current_repo,
                 harness,
                 holdout_lessons,
+                lesson_bm25_text=lesson_bm25_text,
             )
     sys.exit(0)
 
@@ -2565,8 +2644,11 @@ def _match_and_emit(
     current_repo,
     harness,
     holdout_lessons,
+    lesson_bm25_text=None,
 ):
     # --- Scan and match lessons and keyworded memories ---
+    import uuid
+
     lesson_dirs = load_lesson_dirs(workspace)
     lessons = scan_lessons(lesson_dirs)
     lessons = filter_by_harness(lessons, harness)
@@ -2580,8 +2662,16 @@ def _match_and_emit(
     # Tool events carry no user intent, so descriptor/BM25 overlap alone
     # must not inject a skill pointer there; prompt-time matching is unchanged.
     score_kwargs["routed_skills_only"] = event_type == "PreToolUse"
-    raw_matches = score_lessons(
-        lessons, match_text, max_results=max_results, **score_kwargs
+    raw_matches = (
+        score_lessons(lessons, match_text, max_results=max_results, **score_kwargs)
+        if lesson_bm25_text is None
+        else score_pretool_lessons(
+            lessons,
+            lesson_bm25_text,
+            match_text,
+            max_results=max_results,
+            **score_kwargs,
+        )
     )
     raw_matches.extend(
         score_memories(
@@ -2653,6 +2743,10 @@ def _match_and_emit(
         claim_inflight_lessons(
             session_id, candidates, event_type, claimed=matches, owner=owner
         )
+        if "session_bytes" in _RECEIPT_FIELDS and len(matches) < len(candidates):
+            # The budget was debited before the claim; lessons a parallel hook
+            # won are emitted there, not here, so refund them (#3064).
+            refund_lesson_budget(session_id, candidates, matches, event_type)
         # Phase 1a efficacy events.
         _log_lesson_events(session_id, event_type, matches, already_injected)
         context = format_lessons(matches, already_injected, event_type=event_type)

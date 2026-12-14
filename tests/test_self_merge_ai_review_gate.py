@@ -348,13 +348,11 @@ def test_p0p1_scores_are_rejected_when_no_thread_proves_disposition(
     assert "disposed" in (status["detail"] or "")
 
 
-def test_p2_only_score_does_not_block(gh_comments: Any) -> None:
-    """A 4/5 means only P2 findings survive. Those demonstrably regenerate on
-    unchanged code (a frozen head scored 4,5,4,5,4 across six passes with zero
-    code changes), so they must not block — this is the core of replacing the
-    literal 5/5 score floor with a disposition check."""
+def test_p2_only_score_requires_a_disposition(gh_comments: Any) -> None:
+    """A legacy 4/5 reports a P2; an empty thread list cannot dispose it."""
     status = _status(gh_comments, [_comment(_marker(score=4))])
-    assert status["accepted"] is True
+    assert status["accepted"] is False
+    assert "disposed P2" in (status["detail"] or "")
 
 
 def test_marker_from_another_account_is_ignored(gh_comments: Any) -> None:
@@ -1258,7 +1256,7 @@ def test_resolved_without_reply_but_auto_resolved_is_accepted(
     evidence of a fix, so no reply is owed. Retirement on unchanged lines is
     not: see `test_retired_p1_on_unchanged_lines_blocks_the_1430_replay`.
 
-    Scored 4, not 3, because those are the states that can actually coexist: the
+    Scored 5, not 3, because those are the states that can actually coexist: the
     retirement and the score are written by the same reviewer run, so a run that
     retired the P1 no longer reports one. A score of 3 alongside nothing but
     auto-resolved threads is a contradiction, and the recall guard blocks it —
@@ -1277,7 +1275,7 @@ def test_resolved_without_reply_but_auto_resolved_is_accepted(
             "nodes": [{"author": {"login": AUTHOR}, "body": body}],
         },
     }
-    marker = _marker(score=4, auto_resolved=[fp])
+    marker = _marker(score=5, auto_resolved=[fp])
     status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
     assert status["accepted"] is True
 
@@ -1415,30 +1413,6 @@ def test_retired_p1_with_a_bare_second_comment_still_blocks(
         assert "not disposed" in (status["detail"] or "")
 
 
-def test_retired_p2_on_unchanged_lines_still_does_not_block(
-    gh_comments: Any,
-) -> None:
-    """P2 behaviour is unchanged: a surviving or retired P2 never blocks."""
-    fp = "cf0fa961d63c"
-    thread = _retired_p1_thread(fp, isOutdated=False)
-    node = thread["comments"]["nodes"][0]
-    node["body"] = node["body"].replace("**P1**", "**P2**")
-    marker = _marker(score=5, findings=[], auto_resolved=[fp])
-    status = _status(gh_comments, [_comment(marker)], review_data=([], [thread]))
-    assert status["accepted"] is True
-
-
-def test_surviving_p2_never_blocks(gh_comments: Any) -> None:
-    """Even an OPEN P2 finding thread must not block — P2s regenerate on
-    unchanged code, so gating on them is the treadmill failure mode."""
-    status = _status(
-        gh_comments,
-        [_comment(_marker(score=4))],
-        review_data=([], [_finding_thread("P2", resolved=False, total=1)]),
-    )
-    assert status["accepted"] is True
-
-
 def test_unanchored_p0p1_fails_closed(gh_comments: Any) -> None:
     """A score <= 3 with no P0/P1 finding thread at all is unverifiable. The
     finding may be unanchored (only in the summary body) or the reviewer may
@@ -1536,13 +1510,13 @@ def test_finding_without_severity_text_can_still_be_disposed(
     assert status["accepted"] is True
 
 
-def test_severity_below_p1_still_never_blocks(gh_comments: Any) -> None:
-    """A readable severity outside P0/P1 (P2 today, P3 if the rubric grows) is
-    non-blocking. The fail-closed rule above applies only to severities we
+def test_severity_below_p2_still_never_blocks(gh_comments: Any) -> None:
+    """A readable severity below P2 (P3 if the rubric grows) is non-blocking.
+    The fail-closed rule above applies only to severities we
     cannot read at all, so widening the rubric does not wedge the gate."""
     status = _status(
         gh_comments,
-        [_comment(_marker(score=4))],
+        [_comment(_marker(score=5))],
         review_data=(
             [],
             [_finding_thread_body("⚠️ **P3** — nit", resolved=False, total=1)],

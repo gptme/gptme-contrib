@@ -22,10 +22,17 @@ from uuid import uuid4
 
 # Import from existing modules
 try:
-    from lessons import review as review_module
+    from gptme_lessons_extras import review as review_module
 except ImportError:
     # Allow running from package directory
     import review as review_module  # type: ignore[import-not-found, no-redef]
+
+try:
+    from gptme_lessons_extras.network_schema import local_path_from_network_file
+except ImportError:
+    from network_schema import (  # type: ignore[import-not-found, no-redef]
+        local_path_from_network_file,
+    )
 
 
 def _target_mode(path: Path) -> int:
@@ -95,23 +102,32 @@ def adopt_lesson(
         if not lesson_id:
             return False, "Missing lesson_id in metadata"
 
-        # Get source file
-        lesson_file = network_dir / lesson_metadata["_file"]
+        # Get source file. Path comes from the network walk (`_file`), not
+        # from lesson_id: "{agent}-{category}-{slug}" cannot be split on "-"
+        # when the agent or category is hyphenated (gptme-contrib#2992).
+        network_file = lesson_metadata.get("_file")
+        if not network_file:
+            return False, "Missing _file in metadata"
+        lesson_file = network_dir / network_file
+        if not lesson_file.resolve().is_relative_to(network_dir.resolve()):
+            return (
+                False,
+                f"Unsafe network file path (escapes network dir): {network_file}",
+            )
         if not lesson_file.exists():
             return False, f"Source file not found: {lesson_file}"
 
-        # Determine local path from lesson_id
-        # Format: agent-category-slug
-        parts = lesson_id.split("-", 2)
-        if len(parts) < 3:
-            return False, f"Invalid lesson_id format: {lesson_id}"
-
-        _, category, slug = parts
-        local_path = lessons_dir / category / f"{slug}.md"
-        # lesson_id comes from untrusted network frontmatter: keep the write
-        # inside lessons_dir.
+        try:
+            local_path = local_path_from_network_file(network_file, lessons_dir)
+        except ValueError as e:
+            return False, str(e)
+        # `_file` is still attacker-controlled if metadata is constructed by
+        # hand; keep the write inside lessons_dir.
         if not local_path.resolve().is_relative_to(lessons_dir.resolve()):
-            return False, f"Unsafe lesson_id (escapes lessons dir): {lesson_id}"
+            return (
+                False,
+                f"Unsafe network file path (escapes lessons dir): {network_file}",
+            )
 
         # Check for conflicts
         if local_path.exists() and not force:

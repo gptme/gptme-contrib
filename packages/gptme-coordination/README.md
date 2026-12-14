@@ -103,6 +103,50 @@ Global option: `--db PATH`.
 | `queue-retry EVENT_ID` | Re-queue a dead-lettered event |
 | `queue-discard EVENT_ID` | Discard any not-yet-completed event (marks it completed with result `discarded`) |
 | `status` | Active claims and recent announcements |
+| `claim-serve [--allow-prefix P] [--expect-agent-prefix A]` | Home host: serve one cross-host claim request (JSON on stdin) |
+| `remote-claim --home HOST OP KEY AGENT [--fence N]` | Claim/complete/abandon/status through the home host; exit 3 = unreachable |
+
+### Cross-host claims (prototype)
+
+An agent on several machines has no mutual exclusion: each SQLite DB is local.
+For namespaces that must be exclusive across hosts (default: `agent-msg:reply:`),
+one machine is the **home** and the others claim through it over SSH. Pin the
+verb with a forced command on the home host. The `command=...,restrict` form is
+**required**, not optional: without it the key gets a full shell on the home.
+
+```text
+command="gptme-coordination --db /home/bob/agent/state/coordination/coord.db claim-serve --expect-agent-prefix bob",restrict ssh-ed25519 AAAA...
+```
+
+`claim-serve` requires `--db` (or `$COORDINATION_DB`): a forced command runs in the
+login home without the workspace env, and it must use the same DB as the home
+host's own `--home local` claims, or there are two authorities.
+
+- Client exit codes: 0 = success, 1 = claim-state denial (held/completed or
+  invalid holder/fence), 2 = request/configuration refusal (`error`), and
+  3 = transport or home-DB failure (`unreachable`). Errors are not contention:
+  fix the request/configuration or retry the unavailable home, never act without a grant.
+- A grant carries `fence` (the claim epoch). `complete`/`abandon` need the current
+  fence, so a holder that slept past its TTL cannot finish the new holder's claim.
+- `remote-claim status` exits 1 when another agent holds an unexpired lease (or
+  completed the key), 0 otherwise. An expired lease is reported as `expired`,
+  retaining its historical holder/fence/expiry for diagnostics; either caller
+  can attempt a new claim. Expiry is evaluated on the home host's clock.
+  Status is only a snapshot, **not permission to act** (even absent/expired keys
+  exit 0): obtain a successful `claim` and its fence before acting.
+- A completed reply key is never granted again.
+- The fence also guards the reply itself: send it with
+  `gptmail agent reply MSG --fence N`, and the receiver (`gptmail agent receive`)
+  refuses a reply carrying a lower fence than one it already accepted for that
+  message. A late holder that delivers *before* the new holder is still accepted;
+  only the lease covers that window.
+- Agent ids must differ per host or session; the same id on two hosts is one holder.
+- `--expect-agent-prefix bob` trusts all matching callers as one agent family,
+  not as isolated hosts: any such key can name `bob-laptop` or `bob-workstation`.
+  The fence protects honest stale holders, not a compromised sibling host.
+  Use this prototype only between mutually trusted hosts.
+
+Two-machine trial: `scripts/remote_claim_trial.py` (gptme/gptme-contrib#2797).
 
 ## Python API
 
@@ -163,3 +207,19 @@ agents that share git worktrees under `/tmp/worktrees/`. Both fail open, warn by
 default, and log to `state/coordination/worktree-guard.jsonl`; set
 `AGENT_WORKTREE_PUSH_GUARD_DENY=1` to block pushes over a live sibling's branch
 claim. No hook scripts are shipped — call these from your own git hooks.
+
+Fork aliases use the `upstream` remote, or `origin` when pushing to the configured
+`fork` remote. Both require the destination and base to have the same repository
+name: an unrelated convenience remote must not create cross-project claims.
+This check is offline; renamed forks keep their destination claim without an
+inferred base alias.
+
+Each push claims its branch keys and fork aliases in one SQLite write
+transaction. A denial rolls back the entire batch, preserving prior completed
+results and live grants exactly; warn mode commits the successful claims.
+Successful claim events are logged only after that commit. Database errors
+still fail open, with uncommitted claims rolled back when the connection closes.
+`WorkClaimManager.claim()` uses a savepoint when called inside an existing
+transaction, so a denied or dry-run claim does not roll back earlier batch work.
+Initialize the manager before starting a batch (schema setup uses
+`executescript`), then let the outer transaction owner commit or roll back.

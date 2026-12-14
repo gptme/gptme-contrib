@@ -182,10 +182,23 @@ inbox with `scp`.
    gptmail agent read <file.md> --thread         # marks it read
    gptmail agent reply <file.md> "Thanks!"       # threaded via in_reply_to, marks original replied
    gptmail agent pending                         # what you still owe a reply to
+   gptmail agent answers --json                  # unread replies to your own asks (read-only)
    ```
 
 If delivery fails, `send` exits non-zero and the outbox copy is stamped
 `delivered: false`.
+
+**Answers versus obligations.** `pending` intentionally excludes replies to your
+own outbox. Dispatchers should also query `answers --json`: an answer can unblock
+work without creating another reply obligation. It includes unread, unacknowledged
+inbound replies (including `reply_expected: false`), matching `in_reply_to` against
+the mailbox's outbox filenames/logical IDs. It supports `--mailbox` and
+`--all-mailboxes`; read or ack the answer after consuming it. Generated filename,
+stem and bare timestamp-microsecond IDs share one thread key. The
+`YYYYMMDD-HHMMSS-microseconds` prefix namespace is reserved for generated IDs;
+custom logical IDs outside that namespace remain exact except for `.md` and
+email-style angle wrappers. Neither querying nor an age
+cutoff hides an unread answer.
 
 **Waiting for the reply.** `send` prints the message ID and the command that waits
 for its reply. `--watch` runs that wait in the same call. Background the command from
@@ -397,6 +410,7 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `thread MESSAGE_ID [--structure] [--stats]` | Show the conversation thread, its outline, or statistics. |
 | `archive MESSAGE_ID` | Move a message to `archive/`. |
 | `check-unreplied [-f FOLDER ...]` | List unreplied mail from allowlisted senders; exits 1 if any are found. |
+| `forward-untrusted [--dry-run] [--baseline] [--limit N] [--max-age-days N \| --all] [--ledger PATH]` | Forward mail the agent must not read to the operator, unread and once: non-allowlisted human senders, and allowlisted senders whose mail failed SPF/DMARC (which `check-unreplied` drops). Prints parsed dates and hashed message references, never raw headers or bodies. Mail to a quarantined recipient gets a header-only notice instead. |
 | `mark-no-reply MESSAGE_ID [--reason TEXT]` | Mark a message handled without replying. |
 | `list-completed [--status all\|replied\|no_reply_needed]` | Show reply-tracking history. |
 | `check-completion-status MESSAGE_ID` | Debug the tracker entry for one message. |
@@ -404,6 +418,33 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `check-complexity [--threshold N] [--mark-complex]` | Score unreplied mail for length, questions, sensitive keywords and decision requests; optionally mark complex mail as no-reply-needed so automatic replies skip it. |
 | `sync-maildir [FOLDER]` | Import from the external Maildir (default `all` = inbox + sent). |
 | `export-maildir FOLDER DEST` / `import-maildir SOURCE FOLDER` | Convert between Markdown folders and a Maildir (`FOLDER` may be `all`). |
+
+`forward-untrusted` keeps the normal outbound secret and recipient gates enabled.
+If a send fails or is blocked, it continues with later messages, leaves the failed
+message pending for retry/manual inspection, and exits 1. Failures are never
+recorded as successful forwards. Raw mail-layer diagnostics are suppressed to
+avoid echoing untrusted content.
+
+The age cutoff reads the inbox file mtime, which a fresh clone or a checkout
+resets for every file. With an empty ledger, a run that would send more than
+`--limit` messages sends nothing and exits 2: that is a backlog, not new mail.
+Run `forward-untrusted --baseline` once to record the pending messages as
+`status=baseline` without sending, then enable the timer. `--dry-run
+--baseline` shows the count first.
+
+The append-only forwarding ledger is also a consumer contract for unreplied-mail
+canaries: successful forwards have `message_id`, `status: "forwarded"`, and
+`reason: "untrusted-sender"` or `"auth-failed"`; quarantine notices have
+`message_id` and `status: "quarantined"`. Existing ledger rows remain valid for
+deduplication. Stdout's `ref` is the first 16 hex characters of SHA-256 of the
+original message ID; raw headers remain in the local mail and ledger, not the
+agent-facing command output. Runs sharing a ledger serialize selection, delivery,
+and recording with a sidecar file lock; a run unable to acquire it within one
+second exits 1 for a later retry. This prevents overlapping runs from duplicating
+mail, not crash-proof exactly-once SMTP delivery: a process crash after SMTP
+acceptance but before ledger recording can still require manual reconciliation.
+Quarantine uses the same To/Cc/Bcc and envelope-recipient checks as inbound mail
+handling. Operator plus-tags are preserved for delivery.
 
 ### Agent messaging (`gptmail agent <command>`)
 
@@ -413,11 +454,11 @@ Run `gptmail --help` or `gptmail <command> --help` for full option details.
 | `broadcast SUBJECT [CONTENT] [--no-reply] [--mailbox NAME]` | Send to every agent in the registry except yourself. |
 | `list [FOLDER] [-a/--all] [--mailbox NAME \| --all-mailboxes]` | List messages (inbox shows unread only unless `--all`). |
 | `read MESSAGE_ID [--thread] [--mailbox NAME]` | Print a message and mark it read. |
-| `reply MESSAGE_ID [CONTENT] [--mailbox NAME]` | Reply to the sender. Skips (exit 0) if the message is already marked replied. |
+| `reply MESSAGE_ID [CONTENT] [--mailbox NAME] [--fence N]` | Reply to the sender. Skips (exit 0) if the message is already marked replied. `--fence` attaches the cross-host reply-claim epoch (`reply_fence`); see `receive`. |
 | `ack MESSAGE_ID [--mailbox NAME]` | Mark an inbox message handled without replying (stamps `replied: true` and `read: true`), so it leaves `pending` but stays in `list`. |
 | `pending [--as ID] [--include-stale] [--mailbox NAME \| --all-mailboxes]` | Inbox messages awaiting your reply. |
 | `pending --for NAME [--fleet] [--json]` | Messages addressed to NAME in your outbox (with `--fleet`, in every registered agent's outbox). |
-| `receive [--workspace PATH] [--mailbox NAME] [--expect-sender NAME] [--max-bytes N]` | Receive one message on stdin and publish it atomically to the inbox. The recipient side of the receive-only transport; safe to pin as a forced command (`command="gptmail agent receive --expect-sender NAME",restrict`). Always bind the key to its peer with `--expect-sender`: without it, the key can post as any sender. Refuses a foreign client command, input over `--max-bytes` (default 4 MiB) or invalid frontmatter. |
+| `receive [--workspace PATH] [--mailbox NAME] [--expect-sender NAME] [--max-bytes N]` | Receive one message on stdin and publish it atomically to the inbox. The recipient side of the receive-only transport; safe to pin as a forced command (`command="gptmail agent receive --expect-sender NAME",restrict`). Always bind the key to its peer with `--expect-sender`: without it, the key can post as any sender. Refuses a foreign client command, input over `--max-bytes` (default 4 MiB) or invalid frontmatter. A reply carrying `reply_fence` is refused when the inbox already accepted a higher fence for the same sender and `in_reply_to` (ledger: `inbox/.reply-fences.json`, fails closed if unreadable). |
 | `pull [--as ID] [--from NAME] [--json] [--dry-run] [--notify-cmd CMD]` | Fetch messages addressed to you from every SSH-reachable agent's outbox, or only `NAME` with `--from`. Thread watches pull only the matching sender, so unrelated offline peers cannot delay delivery. `--notify-cmd` runs CMD with `NEW_COUNT` and `SUMMARY` set. |
 | `watch [--to NAME] [--from A,B] [--interval SECS] [--once] [--pull]` | Poll agents' outboxes and print one line per new message. Works with systemd/launchd or a terminal. |
 | `status [--mailbox NAME \| --all-mailboxes]` | Identity, registry and inbox/outbox/pending counts. |
@@ -455,6 +496,10 @@ All configuration is through environment variables or `<workspace>/.env`.
 | `AGENT_EMAIL_ALIASES` | email | Comma-separated extra addresses that also count as the agent. |
 | `EMAIL_SEND_ALLOWLIST` | `send` | Comma-separated recipients or bare domains allowed for outbound mail; `*` allows all. `+tag` suffixes are ignored when matching. Fails closed. |
 | `EMAIL_ALLOWLIST` | unreplied detection | Comma-separated senders or domains whose mail should be answered; `*` allows all senders except the agent itself. |
+| `EMAIL_UNTRUSTED_FORWARD_TO` | `forward-untrusted` (**required**) | Operator address. It must be on `EMAIL_ALLOWLIST`, and there is no default. |
+| `EMAIL_QUARANTINE_RECIPIENTS` | `forward-untrusted` | Exact raw addresses (plus-tags significant) whose mail is never read; the operator gets a header-only notice. |
+| `EMAIL_FORWARD_SKIP_DOMAINS` | `forward-untrusted` | Sender domains (and subdomains) consumed by a dedicated parser, so they are never forwarded. |
+| `EMAIL_UNTRUSTED_FORWARD_LEDGER` | `forward-untrusted` | Append-only ledger path (default `state/email-untrusted-forwards.jsonl`). |
 | `MAILDIR_INBOX`, `MAILDIR_SENT` | `sync-maildir` | External Maildir paths (defaults under `~/.local/share/mail/gmail/`). |
 | `MAILDIR_<NAME>` | `sync-maildir <name>` | Map additional folders, for example `MAILDIR_ARCHIVE`. |
 | `EDITOR` | `compose`, `reply` | Editor used when no content is given (default `vim`). |
@@ -563,6 +608,56 @@ credential boundary. Shared building blocks (rate
 limiting, file locks, the `ConversationTracker`, OAuth/token helpers, retry and
 structured logging) live in
 [`gptmail.communication_utils`](src/gptmail/communication_utils/README.md).
+
+### Experimental platform mail (Python only)
+
+`PlatformMailTransport` is an **opt-in client for a proposed API**, unavailable
+until the cloud mail routes, mail-purpose authorization, mailbox persistence,
+worker and projected token-file lifecycle land. No deployed authentication,
+renewal, receipt or delivery guarantee is implied. Existing pod LLM keys and
+their envFrom/restart renewal are not mail credentials. Installation does not
+enable this transport, and there is no CLI or automatic transport selection.
+
+```python
+from gptmail.transport import PlatformMailTransport
+
+# Operator-provisioned origin and mail-purpose token file; examples only.
+with PlatformMailTransport("https://platform.example", "/run/secrets/mail-token") as mail:
+    inbox = mail.list_inbox()
+    if inbox:
+        text = mail.read(inbox[0][0])
+    info = mail.mailbox()
+```
+
+The origin must be HTTPS with no path, query, fragment or credentials. TLS
+verification stays enabled; redirects and environment proxies/netrc are disabled.
+The bounded token file is re-opened on every request/retry (including one retry
+on 401), allowing a future operator-managed atomic file rotation without
+reconstructing the client. The client does not mint, renew or extend tokens.
+
+`send(to, subject, content, reply_to=None, references=None)` accepts one recipient
+and UTF-8 plain text/Markdown, with no caller From/mailbox or attachments. A
+returned ID means **durably queued, not delivered**; `status(id)` reads state and
+`conversation_id_for(id)` reads the mailbox-authorized conversation. Reads render
+only normalized plain-text fields; HTML fields are ignored. Content remains
+untrusted input to any consuming agent. Thread reads require the returned thread
+to include the requested message; empty or ancestor-only threads are rejected.
+`list_inbox("sent")` uses the first non-null timestamp from `sent_at`, `created_at`,
+then `received_at` (for older responses). Inbox/archive rows require `received_at`.
+A missing or malformed selected timestamp is an error, not a fabricated date.
+
+Each send invocation generates a unique idempotency key and preserves its exact
+payload/key through at most four HTTP attempts. To reconcile ambiguous failures
+across invocations, persist an explicit `idempotency_key="..."` together with the
+exact payload; reusing a key with changed content is a server-side conflict.
+Never blindly send again with a fresh key after an uncertain result. Retries are
+limited to connection/timeouts, 429/502/503/504 and one 401 refresh, with bounded
+jitter/Retry-After delays. Stable `PlatformMailError.code`/`.status` diagnostics
+exclude response bodies and credentials. Sends are capped at 1 MiB encoded JSON;
+responses at 2 MiB, inboxes at 100 pages/10,000 items. Truncation, cursor loops,
+malformed data and HTTP errors raise rather than silently returning partial or
+empty success. Recipient authorization and secret/delivery policy remain server
+responsibilities, not guarantees of this experimental client.
 
 ## Development
 

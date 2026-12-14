@@ -169,3 +169,179 @@ def test_evaluate_pr_applies_the_exemption() -> None:
 
     assert result.category == "gptme-core-diff-shape-eligible", result.reasons
     assert f"Release notes identical to tag: {PAGE}" in result.warnings
+
+
+# --- Release-docs follow-up: README News + version bump (gptme/gptme#5761) ---
+#
+# Erik approved (2026-12-07): the follow-up may self-merge when every file has
+# the exact release-docs shape for the verified version. README.md otherwise
+# trips the spec-like-doc stop, which held every such PR.
+
+V = "0.39.0"
+SPEC_REASON = "Touches spec-like documentation requiring human review"
+LINK = f"https://github.com/gptme/gptme/releases/tag/v{V}"
+README = (
+    "@@ -101,6 +101,7 @@ development.\n \n ## 📢 News\n \n"
+    f"+- **2026-12-02** - [v{V}]({LINK}): MCP tools and fixes\n"
+    " - **2026-09** - [v0.34.0](https://github.com/gptme/gptme/releases/tag/"
+    "v0.34.0): older\n"
+)
+PYPROJECT = (
+    '@@ -1,6 +1,6 @@\n [project]\n name = "gptme"\n-version = "0.35.1"\n'
+    f'+version = "{V}"\n description = "x"\n'
+)
+LOCK = (
+    '@@ -2128,7 +2128,7 @@ wheels = [\n \n [[package]]\n name = "gptme"\n'
+    f'-version = "0.35.1"\n+version = "{V}"\n source = {{ editable = "." }}\n'
+)
+
+
+def _followup_shapes(**overrides: str) -> list[dict[str, Any]]:
+    patches = {
+        "docs/changelog.rst": f"@@ -10,0 +11 @@\n+   releases/v{V}.md\n",
+        "README.md": README,
+        "pyproject.toml": PYPROJECT,
+        "packages/gptme-acp/pyproject.toml": PYPROJECT.replace(
+            '"gptme"', '"gptme-acp"'
+        ),
+        "uv.lock": LOCK,
+        **overrides,
+    }
+    shapes: list[dict[str, Any]] = [
+        {"path": PAGE, "status": "added", "patch": "@@ -0,0 +1 @@\n+x\n"}
+    ]
+    shapes += [
+        {"path": path, "status": "modified", "patch": patch}
+        for path, patch in patches.items()
+    ]
+    for shape in shapes:
+        shape["additions"] = shape["patch"].count("\n+")
+    return shapes
+
+
+def _evaluate(
+    shapes: list[dict[str, Any]],
+    *,
+    head_notes: bytes = NOTES,
+    totals: dict[str, int] | None | bool = True,
+) -> Any:
+    files = [{"path": shape["path"]} for shape in shapes]
+    pr = {
+        "title": f"docs(changelog): add v{V} release notes",
+        "body": "",
+        "files": files,
+        "headRefOid": HEAD,
+        "author": {"login": "TimeToBuildBob"},
+        "url": "https://github.com/gptme/gptme/pull/999",
+    }
+    if totals is True:
+        totals = {
+            "changed_files": len(shapes),
+            "additions": sum(shape.get("additions") or 0 for shape in shapes),
+        }
+    with (
+        patch.object(smc, "fetch_pr", return_value=pr),
+        patch.object(smc, "get_gh_user", return_value="TimeToBuildBob"),
+        patch.object(smc, "merge_permission", return_value=True),
+        patch.object(smc, "_fetch_greptile_review_data", return_value=([], [])),
+        patch.object(
+            smc,
+            "fetch_greptile_status",
+            return_value={"has_review": False, "unresolved": 0, "total": 0},
+        ),
+        patch.object(smc, "greptile_summary_score", return_value=None),
+        patch.object(
+            smc,
+            "fetch_unresolved_human_threads",
+            return_value={"unresolved": 0, "total": 0, "authors": []},
+        ),
+        patch.object(smc, "ai_review_abstained", return_value=False),
+        patch.object(
+            smc,
+            "fetch_ai_review_status",
+            return_value={"accepted": True, "detail": "clean"},
+        ),
+        patch.object(smc, "_fetch_pr_file_shapes", return_value=shapes) as fetch,
+        patch.object(smc, "_fetch_pr_file_totals", return_value=totals),
+        patch.object(
+            smc, "run_gh_checked", return_value=f"{_blob_sha(head_notes)} {PAGE}"
+        ),
+        patch.object(smc, "run_gh_bytes", return_value=NOTES),
+    ):
+        result = smc.evaluate_pr(REPO, 999, workspace_repos=[REPO])
+    result.shapes_fetched = fetch.called
+    return result
+
+
+def test_release_docs_followup_is_eligible() -> None:
+    result = _evaluate(_followup_shapes())
+    assert result.category == "gptme-core-diff-shape-eligible", result.reasons
+    assert SPEC_REASON not in result.reasons
+    assert f"Release notes identical to tag: {PAGE}" in result.warnings
+    assert any(
+        w.startswith(f"Release-docs follow-up for v{V}:") for w in result.warnings
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param(
+            {"README.md": README + "-- **2026-08** - removed entry\n"},
+            id="readme-removal",
+        ),
+        pytest.param(
+            {"README.md": README.replace(" ## 📢 News\n", " ## Install\n")},
+            id="readme-outside-news",
+        ),
+        pytest.param(
+            {"pyproject.toml": PYPROJECT.replace(f'"{V}"', '"0.40.0"')},
+            id="pyproject-wrong-version",
+        ),
+        pytest.param(
+            {
+                "pyproject.toml": PYPROJECT
+                + '@@ -40,2 +40,3 @@\n     "click",\n+    "evil",\n     "rich",\n'
+            },
+            id="pyproject-dependency-added",
+        ),
+        pytest.param(
+            {"uv.lock": LOCK.replace('name = "gptme"', 'name = "anthropic"')},
+            id="lock-other-package",
+        ),
+    ],
+)
+def test_tampered_followup_stays_held(overrides: dict[str, str]) -> None:
+    result = _evaluate(_followup_shapes(**overrides))
+    assert result.category is None
+    assert SPEC_REASON in result.reasons
+    assert any(
+        w.startswith("Release-docs follow-up not proven:") for w in result.warnings
+    )
+
+
+def test_followup_with_unverified_page_stays_held() -> None:
+    result = _evaluate(_followup_shapes(), head_notes=NOTES + b"edited\n")
+    assert result.category is None
+    assert SPEC_REASON in result.reasons
+    assert any("New docs page" in r for r in result.reasons)
+
+
+@pytest.mark.parametrize("extra", ["docs/index.rst", "gptme/util.py", "AGENTS.md"])
+def test_second_unrelated_file_is_held_without_reading_shapes(extra: str) -> None:
+    shapes = _followup_shapes()
+    shapes.append(
+        {"path": extra, "status": "modified", "patch": "@@ -1 +1,2 @@\n x\n+y\n"}
+    )
+    shapes[-1]["additions"] = 1
+    result = _evaluate(shapes)
+    assert result.category is None
+    assert SPEC_REASON in result.reasons
+    assert not result.shapes_fetched
+
+
+def test_incomplete_read_keeps_the_readme_hold() -> None:
+    result = _evaluate(_followup_shapes(), totals=None)
+    assert result.category is None
+    assert SPEC_REASON in result.reasons
+    assert any(r.startswith("Could not read the complete") for r in result.reasons)

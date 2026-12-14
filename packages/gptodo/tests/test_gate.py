@@ -310,6 +310,31 @@ def test_new_gate_identity_is_not_a_push() -> None:
     assert check_gate_change({}, after) == []
 
 
+@pytest.mark.parametrize("kind", ["decision", "time", "event"])
+def test_unused_ref_does_not_reset_deadline_push_history(tmp_path: Path, kind: str) -> None:
+    """ref has no meaning for these kinds, so toggling it is not a new gate (#3086)."""
+    gate = dict(DECISION) if kind == "decision" else {"kind": kind}
+    gate.update(deadline="2026-12-20T18:00:00+00:00", original_deadline="2026-12-10T18:00:00+00:00")
+    path = _write(tmp_path, gate)
+    # Adding a ref while erasing the push stamp and pushing again.
+    with pytest.raises(TransitionError):
+        mutate_task(
+            path,
+            patch={
+                "gate": {
+                    **{k: v for k, v in gate.items() if k != "original_deadline"},
+                    "ref": "x",
+                    "deadline": "2027-03-01T18:00:00+00:00",
+                }
+            },
+        )
+    assert frontmatter.load(path).metadata["gate"] == gate
+    # A pure ref change on such a gate is still a same-identity edit.
+    before = {"gate": dict(gate, ref="x")}
+    assert check_gate_change(before, {"gate": dict(gate, deadline="2027-06-01")})
+    assert check_gate_change({"gate": gate}, {"gate": dict(gate, ref="y")}) == []
+
+
 @pytest.mark.parametrize("prior_has_null", [False, True])
 def test_null_original_deadline_allows_exactly_one_push(
     tmp_path: Path, prior_has_null: bool

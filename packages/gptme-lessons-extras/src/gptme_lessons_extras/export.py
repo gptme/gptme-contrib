@@ -20,6 +20,7 @@ from gptme_agent_utils.frontmatter import split_frontmatter
 
 from gptme_lessons_extras.network_schema import (
     NetworkMetadata,
+    encode_lesson_category,
     validate_network_metadata,
 )
 
@@ -134,13 +135,11 @@ def _export_lesson(
             )
             return "skipped"
 
-        # Escape category separators (and literal percent signs), so tools/shell
-        # cannot collide with tools-shell or tools%2Fshell. Nothing else is
-        # encoded, so other single-level category ids stay unchanged.
+        # Escape separators, ID delimiters and literal percent signs, so nested,
+        # dashed and percent-named categories remain distinct after ID splitting.
         id_path = lesson_path
         if relative_path.parent != Path("."):
-            category = relative_path.parent.as_posix()
-            category = category.replace("%", "%25").replace("/", "%2F")
+            category = encode_lesson_category(relative_path.parent.as_posix())
             id_path = Path(category) / relative_path.name
 
         # Add network metadata

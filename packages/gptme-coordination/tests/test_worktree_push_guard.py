@@ -869,6 +869,51 @@ def test_guard_force_via_agent_neutral_flag(tmp_path: Path, monkeypatch) -> None
     assert [row["type"] for row in rows] == ["adopt", "would_deny", "force"]
 
 
+@pytest.mark.parametrize("via_fork_remote", [False, True])
+def test_push_guard_does_not_alias_unrelated_upstream(
+    tmp_path: Path, via_fork_remote: bool
+) -> None:
+    """An upstream convenience remote is not necessarily a fork parent."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    if via_fork_remote:
+        subprocess.run(
+            ["git", "remote", "add", "fork", "git@github.com:agent/workspace.git"],
+            check=True,
+        )
+    db_path = tmp_path / "coord.db"
+    unrelated_key = "pr-branch:library/tools#feat"
+    with CoordinationDB(db_path) as db:
+        assert WorkClaimManager(db).claim("other-agent", unrelated_key)
+
+    assert (
+        run_push_guard(
+            ["refs/heads/feat abc123 refs/heads/feat def456"],
+            worktree_root=tmp_path / "wt",
+            brain_root=tmp_path / "brain",
+            remote_url="git@github.com:agent/workspace.git",
+            origin_url="git@github.com:agent/workspace.git"
+            if not via_fork_remote
+            else "git@github.com:library/tools.git",
+            upstream_url="git@github.com:library/tools.git"
+            if not via_fork_remote
+            else "",
+            session_id="sess-1",
+            agent_id="agent-b",
+            deny=True,
+            db_path=db_path,
+        )
+        == 0
+    )
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.get(unrelated_key).claimer == "other-agent"
+        assert work.get("pr-branch:agent/workspace#feat").claimer == "agent-b"
+
+
 def test_push_guard_aliases_fork_destination_to_upstream_slug(tmp_path: Path) -> None:
     """A fork push collides with a claim held under the upstream repo slug.
 
@@ -1023,6 +1068,58 @@ def test_push_guard_does_not_alias_unrelated_origin(
         if upstream_url:
             upstream = work.get("pr-branch:base/backend#feat")
             assert upstream and upstream.claimer == "agent-b"
+
+
+@pytest.mark.parametrize("origin_claimed", [False, True])
+def test_push_guard_unrelated_upstream_preserves_fork_origin_alias(
+    tmp_path: Path, origin_claimed: bool
+) -> None:
+    """An unrelated upstream must not suppress the genuine fork/origin alias."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for remote, slug in (
+        ("origin", "ActivityWatch/aw-server"),
+        ("fork", "TimeToBuildBob/aw-server"),
+        ("upstream", "library/tools"),
+    ):
+        subprocess.run(
+            ["git", "remote", "add", remote, f"git@github.com:{slug}.git"],
+            check=True,
+        )
+    db_path = tmp_path / "coord.db"
+    origin_key = "pr-branch:activitywatch/aw-server#feat"
+    fork_key = "pr-branch:timetobuildbob/aw-server#feat"
+    unrelated_key = "pr-branch:library/tools#feat"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("other-agent", unrelated_key)
+        if origin_claimed:
+            assert work.claim("holder-agent", origin_key)
+
+    rc = run_push_guard(
+        ["refs/heads/feat abc123 refs/heads/feat def456"],
+        worktree_root=tmp_path / "wt",
+        brain_root=tmp_path / "brain",
+        remote_url="git@github.com:TimeToBuildBob/aw-server.git",
+        session_id="sess-1",
+        agent_id="agent-b",
+        deny=True,
+        db_path=db_path,
+    )
+    assert rc == (1 if origin_claimed else 0)
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.get(unrelated_key).claimer == "other-agent"
+        assert work.get(origin_key).claimer == (
+            "holder-agent" if origin_claimed else "agent-b"
+        )
+        if origin_claimed:
+            assert work.get(fork_key) is None  # denial rolls back the fork claim
+        else:
+            assert work.get(fork_key).claimer == "agent-b"
 
 
 def test_push_guard_aliases_origin_when_no_upstream_remote(tmp_path: Path) -> None:
@@ -1216,3 +1313,226 @@ def test_denied_multi_branch_push_releases_earlier_branch_claims(
     assert (
         a is None or a.status != "claimed"
     ), f"refused push left claim on branch a held by {a.claimer}"
+
+
+def _push_a_then_denied_b(tmp_path: Path, db_path: Path) -> int:
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    return run_push_guard(
+        [
+            "refs/heads/a 1111111 refs/heads/a 2222222",
+            "refs/heads/b 3333333 refs/heads/b 4444444",
+        ],
+        deny=True,
+        worktree_root=tmp_path / "wt",
+        brain_root=tmp_path / "brain",
+        remote_url="git@github.com:org/repo.git",
+        upstream_url="",
+        session_id="sess-1",
+        agent_id="agent-b",
+        db_path=db_path,
+    )
+
+
+@pytest.mark.parametrize("prior", ["expired", "completed"])
+def test_denied_push_releases_lapsed_own_claim_reacquired(
+    tmp_path: Path, prior: str
+) -> None:
+    """gptme/gptme-contrib#2871: re-taking this agent's own *lapsed* grant is a
+    fresh claim (new epoch), not a renew — a refused push must release it."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    with CoordinationDB(db_path) as db:
+        w = WorkClaimManager(db)
+        assert w.claim("agent-b", "pr-branch:org/repo#a", ttl_minutes=60)
+        if prior == "expired":
+            db.conn.execute(
+                "UPDATE work SET expires_at = datetime('now', '-5 minutes') "
+                "WHERE task_id = 'pr-branch:org/repo#a'"
+            )
+        else:
+            assert w.complete("agent-b", "pr-branch:org/repo#a", result="merged")
+        before = w.get("pr-branch:org/repo#a")
+        assert before is not None
+        assert w.claim("holder-agent", "pr-branch:org/repo#b", ttl_minutes=60)
+
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        a = WorkClaimManager(db).get("pr-branch:org/repo#a")
+    assert a is not None
+    assert not (a.status == "claimed" and a.epoch > before.epoch), (
+        f"refused push left a new grant on branch a: status={a.status} "
+        f"claimer={a.claimer} epoch {before.epoch}->{a.epoch}"
+    )
+
+
+def test_denied_push_keeps_live_own_claim_it_renewed(tmp_path: Path) -> None:
+    """A live own grant that the push only renewed predates the push and must
+    survive the deny (only grants taken by this push are released)."""
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    with CoordinationDB(db_path) as db:
+        w = WorkClaimManager(db)
+        assert w.claim("agent-b", "pr-branch:org/repo#a", ttl_minutes=60)
+        before = w.get("pr-branch:org/repo#a")
+        assert before is not None
+        assert w.claim("holder-agent", "pr-branch:org/repo#b", ttl_minutes=60)
+
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        a = WorkClaimManager(db).get("pr-branch:org/repo#a")
+    assert a is not None
+    assert a.status == "claimed"
+    assert a.claimer == "agent-b"
+    assert a.epoch == before.epoch
+
+
+@pytest.mark.parametrize("previous_owner", ["agent-b", "previous-agent"])
+def test_denied_push_restores_completed_record(
+    tmp_path: Path, previous_owner: str
+) -> None:
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    key = "pr-branch:org/repo#a"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim(previous_owner, key, metadata="history", secret=b"test")
+        assert work.complete(previous_owner, key, result="merged at abc123")
+        before = dict(
+            db.conn.execute("SELECT * FROM work WHERE task_id=?", (key,)).fetchone()
+        )
+        assert work.claim("holder-agent", "pr-branch:org/repo#b")
+
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        after = dict(
+            db.conn.execute("SELECT * FROM work WHERE task_id=?", (key,)).fetchone()
+        )
+    assert after == before
+
+
+def test_denied_push_preserves_renewal_crossing_clock_boundary(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from gptme_coordination import worktree_guard
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    key = "pr-branch:org/repo#a"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("agent-b", key)
+        before = work.get(key)
+        assert work.claim("holder-agent", "pr-branch:org/repo#b")
+
+    class LaterClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(timezone.utc) + timedelta(hours=2)
+
+    # The DB renews under its real clock; the guard observes a later instant.
+    # A same-epoch renewal must never turn into a newly acquired grant.
+    monkeypatch.setattr(worktree_guard, "datetime", LaterClock)
+    assert _push_a_then_denied_b(tmp_path, db_path) == 1
+
+    with CoordinationDB(db_path) as db:
+        after = WorkClaimManager(db).get(key)
+    assert after == before
+
+
+def test_allowed_push_classifies_renewal_crossing_clock_boundary_as_renew(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The denied variant above cannot see the classification: a denied push
+    rolls back and never writes its claim events. Allow the push and assert the
+    same-epoch renewal is ledgered as ``push_renew`` even when the guard's clock
+    already sees the prior grant as expired (gptme/gptme-contrib#2898)."""
+    from datetime import datetime, timedelta, timezone
+
+    from gptme_coordination import worktree_guard
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+    from gptme_coordination.worktree_guard import run_push_guard
+
+    db_path = tmp_path / "coord.db"
+    key = "pr-branch:org/repo#a"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("agent-b", key, ttl_minutes=60)
+        before = work.get(key)
+        assert before is not None
+
+    class LaterClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(timezone.utc) + timedelta(hours=2)
+
+    monkeypatch.setattr(worktree_guard, "datetime", LaterClock)
+    rc = run_push_guard(
+        ["refs/heads/a 1111111 refs/heads/a 2222222"],
+        deny=False,
+        worktree_root=tmp_path / "wt",
+        brain_root=tmp_path / "brain",
+        remote_url="git@github.com:org/repo.git",
+        upstream_url="",
+        session_id="sess-1",
+        agent_id="agent-b",
+        db_path=db_path,
+    )
+    assert rc == 0
+
+    with CoordinationDB(db_path) as db:
+        after = WorkClaimManager(db).get(key)
+    assert after is not None
+    assert after.claimer == "agent-b"
+    assert after.epoch == before.epoch
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "brain/state/coordination/worktree-guard.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    claim_rows = [r for r in rows if r.get("key") == key]
+    assert [r["type"] for r in claim_rows] == ["push_renew"]
+
+
+def test_push_claim_error_rolls_back_whole_batch(tmp_path: Path, monkeypatch) -> None:
+    from gptme_coordination.db import CoordinationDB
+    from gptme_coordination.work import WorkClaimManager
+
+    db_path = tmp_path / "coord.db"
+    with CoordinationDB(db_path) as db:
+        work = WorkClaimManager(db)
+        assert work.claim("agent-b", "pr-branch:org/repo#a")
+        assert work.complete("agent-b", "pr-branch:org/repo#a", result="retain me")
+        before = work.get("pr-branch:org/repo#a")
+
+    def broken_admission(self, agent_id, task_id):
+        if task_id.endswith("#b"):
+            raise RuntimeError("admission unavailable")
+        return None
+
+    monkeypatch.setattr(WorkClaimManager, "_claim_admission", broken_admission)
+    assert _push_a_then_denied_b(tmp_path, db_path) == 0  # existing fail-open policy
+    with CoordinationDB(db_path) as db:
+        after = WorkClaimManager(db).get("pr-branch:org/repo#a")
+    assert after == before
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "brain/state/coordination/worktree-guard.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [event["type"] for event in events] == ["push_warning"]

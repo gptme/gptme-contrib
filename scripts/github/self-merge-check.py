@@ -166,16 +166,20 @@ if TYPE_CHECKING:
     # Types only: the runtime modules are loaded by path above to avoid the
     # heavy gptme_review/__init__. mypy resolves annotations from the package.
     from gptme_review import merge_policy  # noqa: F401
+    from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
-    from gptme_review.policy import blocking_shortfall  # noqa: F401
+    from gptme_review.policy import (  # noqa: F401
+        blocking_shortfall,
+        non_blocking_finding_fps,
+    )
     from gptme_review.release_notes_exemption import verbatim_release_notes
 else:
     blocking_shortfall = _load_review_module("policy").blocking_shortfall
+    non_blocking_finding_fps = _load_review_module("policy").non_blocking_finding_fps
     merge_policy = _load_review_module("merge_policy")
     latest_checks = _load_review_module("check_runs").latest_checks
-    verbatim_release_notes = _load_review_module(
-        "release_notes_exemption"
-    ).verbatim_release_notes
+    _release_notes = _load_review_module("release_notes_exemption")
+    verbatim_release_notes = _release_notes.verbatim_release_notes
 
 MAX_GRAPHQL_PAGE_SIZE = 100
 DEFAULT_MIN_GREPTILE_SCORE = 5
@@ -191,9 +195,13 @@ AI_REVIEW_CLEAN_SCORE = 5
 # check and be read as "a very bad review we can still tolerate", when it is
 # in fact a marker the rubric cannot have produced.
 AI_REVIEW_MIN_SCORE = 1
-# Only P0/P1 participate in the disposition recall guard. Lower severities do
-# not block self-merge, and the gate must never guess them into existence.
-AI_REVIEW_BLOCKING_SEVERITIES = frozenset({"P0", "P1"})
+# Severities that participate in the disposition recall guard. Operator decision
+# 2026-12-07 (`clean-is-no-literal-5of5`, the P2 half): an undisposed finding of
+# any severity at head blocks self-merge. Findings the reviewer marks
+# `non_blocking` (round cap, round-2+ test-file demotion) and late-pass advisory
+# findings stay exempt: they have no thread to dispose. The gate must never guess
+# a severity into existence.
+AI_REVIEW_BLOCKING_SEVERITIES = frozenset({"P0", "P1", "P2"})
 # GitHub labels that record an operator hold. An exact case-insensitive match
 # on any of these makes the PR permanently ineligible until the label is removed.
 _HOLD_LABELS = frozenset({"do-not-merge", "hold", "on-hold"})
@@ -745,7 +753,7 @@ def _fetch_pr_files(repo: str, number: int) -> list[dict[str, Any]]:
                 f"repos/{repo}/pulls/{number}/files",
                 "--paginate",
                 "--jq",
-                ".[] | {path: .filename, previous_path: .previous_filename}",
+                ".[] | {path: .filename, previous_path: .previous_filename, status: .status}",
             ],
             capture_output=True,
             text=True,
@@ -1338,6 +1346,7 @@ def _ai_review_disposition_shortfall(
     score: int | None = None,
     expected_author: str | None = None,
     head_sha: str = "",
+    marker_current: bool = False,
 ) -> str | None:
     """Why the AI-review path should not satisfy the gate, or None if it may.
 
@@ -1355,8 +1364,9 @@ def _ai_review_disposition_shortfall(
       the thread outdated, i.e. the flagged lines changed after it was posted.
       Retirement alone only means a later pass omitted the finding, which is
       not evidence of a fix (ErikBjare/bob#1810, gptme/gptme-cloud#1430);
-    - **surviving P2s do not block** — they regenerate on unchanged code, so
-      gating on them is the treadmill failure mode on file;
+    - **open P2s block too** — the self-merge gate requires a disposition,
+      except for current-head reviewer demotions (round cap or test-file
+      advisory); a demotion never exempts a P0/P1 thread;
     - **an unreadable severity is not a P2** — a thread carrying our finding
       marker whose ``**P0**``/``**P1**``/``**P2**`` text does not parse blocks
       and must be disposed like a P0/P1. Defaulting it to P2 would be a
@@ -1419,8 +1429,11 @@ def _ai_review_disposition_shortfall(
     # NOT `... or []`: that reads a present-but-empty list as an absent key and
     # silently drops to the weaker score-only guard. Presence is the signal.
     current_findings = (marker or {}).get("findings")
+    non_blocking_fps = non_blocking_finding_fps(
+        marker or {}, review_current=marker_current
+    )
     _, threads = review_data
-    disposed: dict[str, int] = {"P0": 0, "P1": 0}
+    disposed: dict[str, int] = {sev: 0 for sev in AI_REVIEW_BLOCKING_SEVERITIES}
     disposed_fps: set[tuple[str, str]] = set()
     policy_rows: list[dict[str, object]] = []
     for thread in threads:
@@ -1455,7 +1468,7 @@ def _ai_review_disposition_shortfall(
         # cleared the same way a P0/P1 is: resolved, with a reply.
         severity = m.group(1) if m else None
         if severity is not None and severity not in AI_REVIEW_BLOCKING_SEVERITIES:
-            continue  # surviving P2s never block
+            continue  # below P2: never blocks
         fp = _ai_review_fp_from_body(body)
         if severity is not None and fp and fp in advisory_fps:
             # Advisory, not a merge blocker: only a late pass raised it and
@@ -1492,6 +1505,9 @@ def _ai_review_disposition_shortfall(
             {
                 "fp": fp or "",
                 "severity": severity,
+                "non_blocking": bool(
+                    severity == "P2" and fp and fp in non_blocking_fps
+                ),
                 "isResolved": bool(thread.get("isResolved")),
                 "replied": replied,
                 "superseded": superseded,
@@ -1501,20 +1517,19 @@ def _ai_review_disposition_shortfall(
                 "disposition": None,
             }
         )
-        if fp and fp in auto_resolved:
-            # Never counted as a disposition for the recall guard below: a
-            # retired thread is the reviewer's bookkeeping, not this head's
-            # P0/P1. Whether it still blocks was decided by `superseded` above.
+        if (
+            fp
+            and fp in auto_resolved
+            and not (
+                thread.get("isResolved") and _ai_review_thread_disposed_fp(thread, fp)
+            )
+        ):
+            # Retirement alone is bookkeeping, not a disposition. A later
+            # explicit stamped disposition can settle a republished hold.
             continue
-        # Counted only here — after the thread proved disposed — and only for a
-        # severity we could actually read. Two exclusions, both fail-closed:
-        #   * `auto_resolved` is the reviewer's own record that this finding
-        #     stopped reproducing and it retired the thread as bookkeeping, so
-        #     by construction it is not a finding on this head and must not
-        #     stand in for a real disposition;
-        #   * an unreadable severity could be anything, so crediting it against
-        #     a P0 the score reports would be guessing in the merge direction.
-        if severity in disposed and not (fp and fp in auto_resolved):
+        # Only explicit disposition can credit a retired thread (above).
+        # An unreadable severity cannot satisfy a severity-specific recall.
+        if severity in disposed:
             disposed[severity] += 1
             if fp:
                 # Keyed by (fp, severity), not fp alone. A fingerprint outlives
@@ -1527,7 +1542,7 @@ def _ai_review_disposition_shortfall(
                 # guard is the only thing left checking.
                 disposed_fps.add((fp, severity))
 
-    shortfalls = blocking_shortfall(policy_rows)
+    shortfalls = blocking_shortfall(policy_rows, block_p2=True)
     if shortfalls:
         return str(shortfalls[0]["reason"])
 
@@ -1554,6 +1569,10 @@ def _ai_review_disposition_shortfall(
                 continue
             if severity not in AI_REVIEW_BLOCKING_SEVERITIES:
                 continue
+            if severity == "P2" and item.get("non_blocking") and fp in non_blocking_fps:
+                # Reviewer demotion: the finding may be unanchored, or its
+                # earlier inline thread may survive. Neither needs disposal.
+                continue
             out.append((fp, severity))
         return out, malformed
 
@@ -1579,12 +1598,12 @@ def _ai_review_disposition_shortfall(
             if (fp, severity) not in disposed_fps and fp not in advisory_fps
         ]
         if missing:
-            counts: dict[str, int] = {"P0": 0, "P1": 0}
+            counts: dict[str, int] = {sev: 0 for sev in AI_REVIEW_BLOCKING_SEVERITIES}
             for _, severity in missing:
                 counts[severity] += 1
             parts = [
                 f"{counts[severity]} {severity}"
-                for severity in ("P0", "P1")
+                for severity in ("P0", "P1", "P2")
                 if counts[severity]
             ]
             return "current marker findings lack disposed threads for: " + ", ".join(
@@ -1593,10 +1612,15 @@ def _ai_review_disposition_shortfall(
         # The list must also account for the score. `confidence_score` is
         # arithmetic over the same findings, so a score claiming a P0 with no
         # P0 entry published is a self-contradictory marker, not a clean head.
-        claimed = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1)}.get(score or 0)
+        claimed = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1), 4: ("P2", 1)}.get(
+            score or 0
+        )
         if claimed:
             need_severity, need_count = claimed
             published = sum(1 for _, sev in blocking_findings if sev == need_severity)
+            if need_severity == "P2":
+                # Explicit reviewer demotions legitimately still score 4/5.
+                published += len(non_blocking_fps)
             if published < need_count:
                 return (
                     f"marker scores {score}/5 but publishes {published} "
@@ -1606,7 +1630,7 @@ def _ai_review_disposition_shortfall(
 
     # Legacy fallback for markers that predate the `findings` key: bind the
     # recall guard to what the score claims by severity/count only.
-    required = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1)}.get(score or 0)
+    required = {1: ("P0", 1), 2: ("P1", 2), 3: ("P1", 1), 4: ("P2", 1)}.get(score or 0)
     if required:
         need_severity, need_count = required
         have = disposed[need_severity]
@@ -1976,9 +2000,13 @@ def fetch_ai_review_status(
 
     The AI-review acceptance is **disposition-based, not score-based**: instead
     of demanding a literal 5/5 (a per-round sample that passes or fails the
-    same commit depending on which pass the gate reads), it requires that no
-    P0/P1 finding is open and every P0/P1 finding is disposed against real
-    thread state, while surviving P2s do not block. See
+    same commit depending on which pass the gate reads), it requires that every
+    P0/P1/P2 finding published for the head is disposed against real thread
+    state (operator decision 2026-12-07). Only findings the reviewer marked
+    ``non_blocking`` (round cap, round-2+ test files) and late-pass advisories
+    are exempt from that disposition requirement. The reviewer's *verdict*
+    (``Confidence N/5``: 4 means "P2s only") is distinct from this gate's
+    disposition *policy*. See
     ``_ai_review_disposition_shortfall`` for the exact predicate and the
     measured evidence behind it. ``review_data`` (the ``(reviews, threads)``
     tuple) supplies the thread state; pass it to avoid a duplicate GraphQL
@@ -2025,6 +2053,7 @@ def fetch_ai_review_status(
             score=raw_score if type(raw_score) is int else None,
             expected_author=expected_author,
             head_sha=head_sha,
+            marker_current=marker_current,
         )
         if disposition:
             return {
@@ -2086,10 +2115,11 @@ def fetch_ai_review_status(
             "refusal": "stale",
         }
 
-    # Disposition, not score. A score of 4 (surviving P2s) or even 3 (a P1 that
-    # was argued down and closed) is acceptable when the finding threads prove
-    # it: no open P0/P1, and every P0/P1 finding addressed (replied) AND
-    # disposed (resolved) against real thread state. The only scores that still
+    # Disposition, not score. A score of 4 (P2-only verdict) or even 3 (a P1
+    # that was argued down and closed) is acceptable when the finding threads
+    # prove it: every published P0/P1/P2 finding is addressed (replied) AND
+    # disposed (resolved) against real thread state, except reviewer-demoted
+    # ``non_blocking`` P2s. A score of 4 does not itself exempt anything. The only scores that still
     # categorically fail here are abstain (above), corruption (>5, above), and
     # a marker whose thread state we cannot read (fail-closed below).
     if review_data is _UNSET:
@@ -2103,6 +2133,7 @@ def fetch_ai_review_status(
         score=score,
         expected_author=expected_author,
         head_sha=head_sha,
+        marker_current=marker_current,
     )
     if disposition:
         return {
@@ -2858,6 +2889,7 @@ def classify_category(
 # regardless of which directory it touches. Every other repo's
 # classify_category call is untouched by this block.
 _GPTME_CORE_REPO = "gptme/gptme"
+_SPEC_LIKE_DOC_REASON = "Touches spec-like documentation requiring human review"
 
 # A newly *added* .py file at most one subdirectory below gptme/ — deep
 # enough to catch a new subpackage module (gptme/hooks/guardrails.py,
@@ -3438,7 +3470,9 @@ def _contrib_state_writes(paths: list[str]) -> list[str]:
 
 
 def _contrib_basename_collisions(
-    paths: list[str], previous_paths: Sequence[str] = ()
+    paths: list[str],
+    previous_paths: Sequence[str] = (),
+    modified_paths: Collection[str] = (),
 ) -> dict[str, frozenset[str]]:
     """basename -> OTHER packages already using it, for new files this PR adds.
 
@@ -3460,8 +3494,15 @@ def _contrib_basename_collisions(
     renamed away by this PR (contrib#2655 moving merge_policy.py from
     gptme-contrib-lib to gptme-review). A remaining copy in any other package
     still collides.
+
+    ``modified_paths`` are files the PR lists with status modified/changed.
+    The PR's own file list is authoritative: the checker's checkout can lag
+    master, so a file added by an already-merged PR (contrib#2836's
+    remote.py, edited again by #2839) is absent from the checkout and would
+    read as new. A modified file is maintenance, never a new module.
     """
     existing = _contrib_existing_src_basenames()
+    modified = {_contrib_normalize(p) for p in modified_paths}
     root = _contrib_repo_root()
     removed_pkgs_by_basename: dict[str, set[str]] = {}
     for raw in previous_paths:
@@ -3488,7 +3529,7 @@ def _contrib_basename_collisions(
         if basename in _CONTRIB_COLLISION_BASENAME_DENYLIST:
             continue
         # Existing same-package file = modification, not a new module.
-        if (root / normalized).is_file():
+        if normalized in modified or (root / normalized).is_file():
             continue
         pkg_name = parts[1]
         other_pkgs = (
@@ -3521,7 +3562,9 @@ def _contrib_spec_doc_waived(doc_path: str, all_paths: list[str]) -> bool:
 
 
 def _contrib_placement_route_reasons(
-    paths: list[str], previous_paths: Sequence[str] = ()
+    paths: list[str],
+    previous_paths: Sequence[str] = (),
+    modified_paths: Collection[str] = (),
 ) -> list[str]:
     """Path-shape checks that route a gptme-contrib PR to Erik.
 
@@ -3561,7 +3604,7 @@ def _contrib_placement_route_reasons(
             "(auto-merge-analysis §3 cluster 2, contrib#1250)"
         )
 
-    collisions = _contrib_basename_collisions(paths, previous_paths)
+    collisions = _contrib_basename_collisions(paths, previous_paths, modified_paths)
     if collisions:
         detail = "; ".join(
             f"{basename} also in {', '.join(sorted(pkgs))}"
@@ -3680,7 +3723,10 @@ def contrib_agent_literal_reasons(file_shapes: list[dict[str, Any]]) -> list[str
 
 
 def contrib_classify_category(
-    paths: list[str], repo: str, previous_paths: Sequence[str] = ()
+    paths: list[str],
+    repo: str,
+    previous_paths: Sequence[str] = (),
+    modified_paths: Collection[str] = (),
 ) -> tuple[str | None, list[str]]:
     """gptme-contrib override: classify_category's hard stops plus placement.
 
@@ -3715,7 +3761,9 @@ def contrib_classify_category(
     if any(is_bot_config(p) for p in touched):
         return None, ["Bot/CI config changes require human review under current policy"]
 
-    placement_reasons = _contrib_placement_route_reasons(paths, previous_paths)
+    placement_reasons = _contrib_placement_route_reasons(
+        paths, previous_paths, modified_paths
+    )
     if placement_reasons:
         return None, placement_reasons
 
@@ -4665,6 +4713,13 @@ def evaluate_pr(
     ]
     # Every path the PR touches: a rename changes its source as well.
     touched = files + previous_files
+    # Paths GitHub lists as modified in place (not added/renamed): the
+    # authoritative "not a new module" signal for the placement rule.
+    modified_files = [
+        f["path"]
+        for f in pr.get("files", [])
+        if f.get("path") and f.get("status") in ("modified", "changed")
+    ]
 
     result = CheckResult(
         eligible=False,
@@ -5149,11 +5204,13 @@ def evaluate_pr(
 
     category_reasons: list[str] = []
     if repo == _GPTME_CORE_REPO:
+        spec_docs = [p for p in touched if is_doc_file(p) and is_spec_like_doc(p)]
         # gptme/gptme: diff shape, not path category (see the block above
         # classify_category's definition). The sensitive/bot-config/spec-
         # like-doc hard stops classify_category also enforces still apply
         # here; only the "must fall into an allowed category" requirement is
-        # replaced, and only for this repo.
+        # replaced, and only for this repo. Except README.md in a proven
+        # release-docs follow-up (gptme/gptme#5761): release_docs_waiver.
         if any(is_sensitive_path(path) for path in touched):
             result.category = None
             category_reasons.append("Touches sensitive/security/infra paths")
@@ -5162,12 +5219,14 @@ def evaluate_pr(
             category_reasons.append(
                 "Bot/CI config changes require human review under current policy"
             )
-        elif any(is_doc_file(path) and is_spec_like_doc(path) for path in touched):
+        elif spec_docs and not all(
+            map(_release_notes.is_release_docs_followup_path, touched)
+        ):
             result.category = None
-            category_reasons.append(
-                "Touches spec-like documentation requiring human review"
-            )
+            category_reasons.append(_SPEC_LIKE_DOC_REASON)
         else:
+            if spec_docs:  # README.md; only a proven follow-up removes the hold
+                category_reasons.append(_SPEC_LIKE_DOC_REASON)
             file_shapes = _fetch_pr_file_shapes(repo, number)
             totals = _fetch_pr_file_totals(repo, number)
             if not _gptme_core_shapes_cover_files(file_shapes, files, totals):
@@ -5196,12 +5255,19 @@ def evaluate_pr(
                 if verbatim:
                     pages = ", ".join(sorted(verbatim))
                     result.warnings.append(f"Release notes identical to tag: {pages}")
+                if spec_docs:
+                    waived, note = _release_notes.release_docs_waiver(
+                        file_shapes, verbatim
+                    )
+                    result.warnings.append(note)
+                    if waived:
+                        category_reasons.remove(_SPEC_LIKE_DOC_REASON)
                 shape_reasons = gptme_core_route_to_erik_reasons(
                     title, cast("str", pr.get("body") or ""), file_shapes, verbatim
                 )
-                if shape_reasons:
+                category_reasons.extend(shape_reasons)
+                if category_reasons:
                     result.category = None
-                    category_reasons.extend(shape_reasons)
                 else:
                     result.category = "gptme-core-diff-shape-eligible"
     elif repo == _GPTME_CONTRIB_REPO:
@@ -5211,7 +5277,10 @@ def evaluate_pr(
         # fetched lazily and only once the cheaper path-only checks above
         # have already left the PR eligible.
         category, category_reasons = contrib_classify_category(
-            files, repo=repo, previous_paths=previous_files
+            files,
+            repo=repo,
+            previous_paths=previous_files,
+            modified_paths=modified_files,
         )
         result.category = category
         if category is not None:

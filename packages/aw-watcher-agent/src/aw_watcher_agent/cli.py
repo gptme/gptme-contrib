@@ -98,8 +98,9 @@ def cmd_emit_end(args: argparse.Namespace) -> int:
         duration = (_parse_iso(end) - _parse_iso(start)).total_seconds()
     else:
         # No recorded start (crash / hook gap): fall back to provided duration.
-        start = end
+        # The block ends now, so it starts `duration` seconds earlier.
         duration = float(args.duration or 0.0)
+        start = (_parse_iso(end) - timedelta(seconds=max(duration, 0.0))).isoformat()
 
     # Merge saved start metadata with any fields supplied at emit-end time.
     # CLI args at emit-end take precedence (allows corrections), outcome appended.
@@ -202,6 +203,26 @@ def cmd_tail_claude_code(args: argparse.Namespace) -> int:
     return int(failed and args.strict)
 
 
+def _checked_span(value: float, unit: str) -> None:
+    """Reject a span that cannot be subtracted from now (inf, nan, huge)."""
+    try:
+        datetime.now(timezone.utc) - timedelta(**{unit: max(value, 0)})
+    except (OverflowError, ValueError):
+        raise argparse.ArgumentTypeError(f"duration out of range: {value!r}") from None
+
+
+def _duration_seconds(text: str) -> float:
+    value = float(text)
+    _checked_span(value, "seconds")
+    return value
+
+
+def _duration_ms(text: str) -> int:
+    value = int(text)
+    _checked_span(value, "milliseconds")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aw-watcher-agent", description=__doc__)
     parser.add_argument("--strict", action="store_true", help="exit non-zero on errors")
@@ -219,7 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_end = sub.add_parser("emit-end", help="record session end with outcome")
     _add_session_args(p_end)
     p_end.add_argument("--outcome", help="productive / blocked / noop")
-    p_end.add_argument("--duration", type=float, help="fallback duration (s) if no start state")
+    p_end.add_argument(
+        "--duration", type=_duration_seconds, help="fallback duration (s) if no start state"
+    )
     p_end.set_defaults(func=cmd_emit_end)
 
     p_activity = sub.add_parser("emit-activity", help="record one tool activity heartbeat")
@@ -233,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_activity.add_argument(
         "--duration-ms",
         dest="duration_ms",
-        type=int,
+        type=_duration_ms,
         default=0,
         help="tool duration in milliseconds",
     )

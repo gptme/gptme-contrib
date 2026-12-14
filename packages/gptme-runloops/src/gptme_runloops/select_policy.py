@@ -482,6 +482,24 @@ def parse_routing(raw: Mapping[str, Any], today: date) -> RoutingPolicy:
         if row is not None:
             policy.rows[(lane, None)] = row
         for cls, cls_raw in lane_raw.items():
+            if isinstance(cls_raw, dict) and cls in _ROW_KEYS:
+                # `[lanes.X.fallback]` (single brackets) is a TOML table, not the
+                # documented array; reading it as a class named "fallback" would
+                # silently leave the lane without its declared failover.
+                hint = (
+                    f" (use [[lanes.{lane}.fallback]] or fallback = [{{...}}])"
+                    if cls == "fallback"
+                    else ""
+                )
+                issues.append(
+                    Issue(
+                        "error",
+                        f"lanes.{lane}.{cls}",
+                        f"{cls!r} is a row key, not a class table{hint}",
+                        lane,
+                    )
+                )
+                continue
             if isinstance(cls_raw, dict):
                 row = _parse_row(
                     lane, cls, {**base, **cls_raw}, policy.pools, issues, today

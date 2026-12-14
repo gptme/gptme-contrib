@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 from .lesson_matcher import (
     filter_by_session_category,
     keyword_to_regex,
@@ -5,13 +7,19 @@ from .lesson_matcher import (
     scan_lessons,
     score_lessons,
 )
-from .observability import (
-    IndexHealth,
-    InjectionStats,
-    assess_index_health,
-    log_injection,
-    summarize_injections,
-)
+
+# Observability names are lazy-loaded via __getattr__ below: importing them
+# eagerly cost ~10 ms in every fresh process that only needs lesson_matcher
+# (the Claude Code lesson hook runs one per tool call). Type checkers still
+# see the real types.
+if TYPE_CHECKING:
+    from .observability import (
+        IndexHealth,
+        InjectionStats,
+        assess_index_health,
+        log_injection,
+        summarize_injections,
+    )
 
 # Note: Indexer and ContextAssembler are lazy-loaded via __getattr__ below.
 # They require the full install (gptme-rag[full]) with chromadb + sentence_transformers.
@@ -33,7 +41,24 @@ __all__ = [
 ]
 
 
+_OBSERVABILITY_NAMES = frozenset(
+    {
+        "IndexHealth",
+        "InjectionStats",
+        "assess_index_health",
+        "log_injection",
+        "summarize_injections",
+    }
+)
+
+
 def __getattr__(name: str) -> object:
+    if name in _OBSERVABILITY_NAMES:
+        from . import observability
+
+        value = getattr(observability, name)
+        globals()[name] = value
+        return value
     if name == "Indexer":
         try:
             from .indexing.indexer import Indexer

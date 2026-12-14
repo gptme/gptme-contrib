@@ -173,3 +173,128 @@ def test_replacement_granted_exactly_at_abandoned_grant_stays_stale(
         state_file=sf, slot="bob", verdict=PRODUCTIVE, verdict_started_at=grant
     )
     assert state == "HALF_OPEN", "an equal-stamp verdict must not settle the probe"
+
+
+def _close_via_replacement_after_rollback(
+    sf: Path, now: list[float], threshold: int
+) -> float:
+    """Open the slot, abandon its probe via a big backward clock step, and let
+    the replacement probe close it. Return the abandoned probe's grant."""
+    for _ in range(threshold):
+        decide_respawn(
+            state_file=sf, slot="bob", verdict=AUTH_DEATH, threshold=threshold
+        )
+    now[0] += DEFAULT_COOLDOWN
+    grant = now[0]
+    assert decide_respawn(state_file=sf, slot="bob", threshold=threshold) == (
+        False,
+        "HALF_OPEN",
+    )
+    now[0] = 0.0
+    assert decide_respawn(state_file=sf, slot="bob", threshold=threshold) == (
+        True,
+        "HALF_OPEN",
+    )
+    now[0] = DEFAULT_PROBE_TIMEOUT
+    repl = now[0]
+    assert decide_respawn(state_file=sf, slot="bob", threshold=threshold) == (
+        False,
+        "HALF_OPEN",
+    )
+    now[0] = repl + 10
+    assert decide_respawn(
+        state_file=sf,
+        slot="bob",
+        verdict=PRODUCTIVE,
+        verdict_started_at=repl,
+        threshold=threshold,
+    ) == (False, "CLOSED")
+    return grant
+
+
+@pytest.mark.parametrize("stamp_offset", [0.0, 5.0])
+def test_abandoned_probe_late_failure_cannot_reopen_recovered_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamp_offset: float
+) -> None:
+    """gptme/gptme-contrib#2849: once the replacement closes the breaker, the
+    abandoned probe's late AUTH_DEATH is still old-epoch evidence. A real caller
+    stamps its own start just after the grant, hence the offset."""
+    now = [100_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    sf = tmp_path / "breaker.json"
+    grant = _close_via_replacement_after_rollback(sf, now, threshold=1)
+    now[0] = grant + stamp_offset + 1
+    assert decide_respawn(
+        state_file=sf,
+        slot="bob",
+        verdict=AUTH_DEATH,
+        verdict_started_at=grant + stamp_offset,
+        threshold=1,
+    ) == (False, "CLOSED")
+    assert json.loads(sf.read_text())["bob"]["failure_count"] == 0
+
+
+def test_abandoned_probe_late_failure_does_not_count_toward_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [100_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    sf = tmp_path / "breaker.json"
+    grant = _close_via_replacement_after_rollback(sf, now, threshold=3)
+    now[0] = grant + 1
+    assert decide_respawn(
+        state_file=sf, slot="bob", verdict=AUTH_DEATH, verdict_started_at=grant
+    ) == (False, "CLOSED")
+    assert json.loads(sf.read_text())["bob"]["failure_count"] == 0
+
+
+def test_failures_past_the_abandoned_window_still_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stale window is bounded, so new-epoch attempts that start once the
+    clock is well past the abandoned grant still open the breaker."""
+    now = [100_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    sf = tmp_path / "breaker.json"
+    grant = _close_via_replacement_after_rollback(sf, now, threshold=1)
+    started = grant + DEFAULT_PROBE_TIMEOUT
+    now[0] = started + 1
+    assert decide_respawn(
+        state_file=sf,
+        slot="bob",
+        verdict=AUTH_DEATH,
+        verdict_started_at=started,
+        threshold=1,
+    ) == (True, "OPEN")
+
+
+def test_abandoned_probe_cannot_settle_probe_after_replacement_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sibling path: the replacement fails and re-opens the breaker. The next
+    probe is granted in the new epoch, still below the abandoned grant, so the
+    abandoned probe's late verdict must not settle it either."""
+    now = [100_000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    sf = tmp_path / "breaker.json"
+    decide_respawn(state_file=sf, slot="bob", verdict=AUTH_DEATH, threshold=1)
+    now[0] += DEFAULT_COOLDOWN
+    grant = now[0]
+    assert decide_respawn(state_file=sf, slot="bob") == (False, "HALF_OPEN")
+    now[0] = 0.0
+    assert decide_respawn(state_file=sf, slot="bob") == (True, "HALF_OPEN")
+    now[0] = DEFAULT_PROBE_TIMEOUT
+    repl = now[0]
+    assert decide_respawn(state_file=sf, slot="bob") == (False, "HALF_OPEN")
+    now[0] = repl + 10
+    assert decide_respawn(
+        state_file=sf, slot="bob", verdict=AUTH_DEATH, verdict_started_at=repl
+    ) == (True, "OPEN")
+    now[0] += DEFAULT_COOLDOWN
+    assert decide_respawn(state_file=sf, slot="bob") == (False, "HALF_OPEN")
+    assert now[0] < grant
+    now[0] = grant + 1
+    _, state = decide_respawn(
+        state_file=sf, slot="bob", verdict=PRODUCTIVE, verdict_started_at=grant
+    )
+    assert state == "HALF_OPEN", "the abandoned probe's verdict must not close it"

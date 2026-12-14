@@ -542,6 +542,19 @@ def test_discover_cc_sessions(tmp_path: Path) -> None:
     assert "session3" in names
 
 
+def test_discover_cc_sessions_unbounded_date_range(tmp_path: Path) -> None:
+    """An all-history scan must not underflow while computing the mtime cutoff."""
+    project = tmp_path / "project"
+    project.mkdir()
+    earliest = _make_cc_session(project, "earliest", "0001-01-01T00:00:00Z")
+    recent = _make_cc_session(project, "recent", "2026-03-05T12:00:00Z")
+
+    assert discover_cc_sessions(date.min, date.max, cc_dir=tmp_path, min_size=0, extra_dirs=[]) == [
+        earliest,
+        recent,
+    ]
+
+
 def test_discover_cc_sessions_multi_project(tmp_path: Path) -> None:
     """Test scanning across multiple CC project directories."""
     proj_a = tmp_path / "-home-bob-proj-a"
@@ -1542,36 +1555,36 @@ class TestExtractProject:
         jsonl.write_text(json.dumps(event) + "\n")
         assert extract_project("codex", jsonl) == "/home/bob/bob"
 
-    def test_codex_large_first_line_uses_bounded_read(
+    def test_codex_realistic_session_meta_extracts_cwd(self, tmp_path: Path) -> None:
+        """codex: session_meta embeds base instructions (~30 KiB in practice)."""
+        jsonl = tmp_path / "session.jsonl"
+        event = {
+            "type": "session_meta",
+            "payload": {"cwd": "/home/bob/bob", "base_instructions": "x" * 30_000},
+        }
+        jsonl.write_text(json.dumps(event) + "\n" + json.dumps({"type": "x"}) + "\n")
+        assert extract_project("codex", jsonl) == "/home/bob/bob"
+
+    @pytest.mark.parametrize("invalid_bytes", [b"\xe2\x82", b"\xff"])
+    def test_codex_invalid_utf8_header_returns_none(
+        self, tmp_path: Path, invalid_bytes: bytes
+    ) -> None:
+        """codex: partial or invalid UTF-8 beyond 8 KiB must not abort discovery."""
+        jsonl = tmp_path / "session.jsonl"
+        prefix = b'{"type":"session_meta","payload":{"base_instructions":"' + b"x" * 30_000
+        jsonl.write_bytes(prefix + invalid_bytes)
+        assert extract_project("codex", jsonl) is None
+
+    def test_codex_first_line_over_limit_returns_none(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """codex: uses a bounded read instead of readline() for huge first lines."""
+        """codex: a first line past the bound is not parsed (no unbounded read)."""
+        import gptme_sessions.discovery as discovery
+
+        monkeypatch.setattr(discovery, "_CODEX_FIRST_LINE_LIMIT", 1024)
         jsonl = tmp_path / "session.jsonl"
-        oversized_event = json.dumps(
-            {"type": "session_meta", "payload": {"cwd": "/home/bob/bob", "blob": "x" * 9000}}
-        )
-
-        class FakeFile:
-            def __enter__(self) -> FakeFile:
-                return self
-
-            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
-                return False
-
-            def read(self, size: int = -1) -> str:
-                assert size == 8192
-                return oversized_event[:size]
-
-            def readline(self) -> str:
-                raise AssertionError("_first_event_cwd should not call readline()")
-
-        def fake_open(path: Path, encoding: str = "utf-8") -> FakeFile:
-            assert path == jsonl
-            assert encoding == "utf-8"
-            return FakeFile()
-
-        monkeypatch.setattr(Path, "open", fake_open)
-
+        event = {"type": "session_meta", "payload": {"cwd": "/x", "blob": "x" * 2048}}
+        jsonl.write_text(json.dumps(event) + "\n")
         assert _first_event_cwd(jsonl) is None
 
     def test_codex_non_dict_first_event_returns_none(self, tmp_path: Path) -> None:
@@ -1818,3 +1831,26 @@ def test_discover_cc_sessions_dangling_symlink_hides_nothing_else(tmp_path: Path
     )
 
     assert found == [sibling, later]
+
+
+def test_discover_cc_sessions_skips_files_last_written_before_range(tmp_path: Path) -> None:
+    """A transcript last written before the range cannot start in it, so it is not opened."""
+    import os
+
+    project = tmp_path / "-home-bob-bob"
+    project.mkdir()
+    fresh = _make_cc_session(project, "fresh", "2026-03-05T10:00:00Z")
+    fresh_mtime = datetime(2026, 3, 5, 10, tzinfo=timezone.utc).timestamp()
+    os.utime(fresh, (fresh_mtime, fresh_mtime))
+    stale = _make_cc_session(project, "stale", "2026-03-05T11:00:00Z")
+    # Content claims an in-range start, but the file was last written well before
+    # the range: the prefilter trusts mtime (start <= mtime) and skips it.
+    old = datetime(2026, 2, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(stale, (old, old))
+    # One day of clock-skew slack: last written the day before the range still counts.
+    skew = _make_cc_session(project, "skew", "2026-03-05T00:30:00Z")
+    edge = datetime(2026, 3, 4, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(skew, (edge, edge))
+
+    result = discover_cc_sessions(date(2026, 3, 5), date(2026, 3, 5), cc_dir=tmp_path, min_size=0)
+    assert sorted(p.stem for p in result) == ["fresh", "skew"]

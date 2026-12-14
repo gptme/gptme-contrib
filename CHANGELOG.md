@@ -43,6 +43,16 @@ or footers between entries or after the last one.
 
 ## Entries
 
+## 2026-12-06 - gptme-user-memories plugin retired
+
+- **Action:** required
+- **Do:** If you use `gptme-user-memories`, uninstall it from gptme's Python environment (`pip uninstall gptme-user-memories`, or `pipx uninject gptme gptme-user-memories` for a pipx-installed gptme); installed entry-point plugins can still auto-load after their source is removed. Remove `gptme_user_memories` / `user_memories` from `[plugins] enabled` and its directory from `[plugins] paths` in your `gptme.toml` or `~/.config/gptme/config.toml`, and drop any scheduled `gptme-user-memories` backfill job. Stop reinstalling/upgrading its removed git-subdirectory install target. Your existing `~/.config/gptme/user-memories/*.md` files are left alone and can still be included through user-config `[prompt] files`. Save new user facts through gptme's built-in memory (`memory` tool or `gptme-util memory save`); configure each harness to read the same memory directory.
+
+## 2026-12-06 - gptme-cc-memory retired
+
+- **Action:** required
+- **Do:** If you use `gptme-cc-memory`, remove calls to `gptme-cc-memory-prompt-submit`, `gptme-cc-memory-stop-hook` and `gptme-cc-memory-extract` from your Claude Code `UserPromptSubmit`/`Stop` hooks (including `.claude/settings.json` and `.claude/settings.local.json`) and any scheduled jobs. The package and its git-subdirectory install target have been removed; stop reinstalling/upgrading that target, or pin the install to a pre-removal commit if you still need it. Keep your existing memory files; this retirement does not require deleting them.
+
 ## 2026-12-03 - bobutils import alias removed
 
 - **Action:** required

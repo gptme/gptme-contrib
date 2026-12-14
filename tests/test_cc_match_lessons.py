@@ -189,6 +189,38 @@ def test_score_lessons_no_match(hook, lesson_dir):
     assert results == []
 
 
+def test_score_pretool_lessons_bm25_only_on_tool_input(hook, tmp_path):
+    """Previous output routes keyword lessons, but BM25 overlap alone needs the input."""
+    lessons_dir = tmp_path / "lessons"
+    lessons_dir.mkdir()
+    (lessons_dir / "routed.md").write_text(
+        '---\nmatch:\n  keywords:\n    - "merge conflict"\nstatus: active\n---\n'
+        "# Routed\n\nResolve it.\n"
+    )
+    (lessons_dir / "bm25.md").write_text(
+        '---\nmatch:\n  keywords:\n    - "never present phrase"\n'
+        'description: "zebrafish telemetry calibration drift"\nstatus: active\n---\n'
+        "# Zebrafish telemetry\n\nZebrafish telemetry calibration drift.\n"
+    )
+    lessons = hook.scan_lessons([lessons_dir])
+    output = "CONFLICT: merge conflict in a.py\nzebrafish telemetry calibration drift"
+    kwargs = {"bm25_min_z": 6.0, "max_results": 3}
+
+    def titles(matches):
+        return sorted(m["title"] for m in matches)
+
+    # Precondition: scoring the combined text admits the lesson via BM25 alone.
+    assert "Zebrafish telemetry" in titles(
+        hook.score_lessons(lessons, output, **kwargs)
+    )
+    got = hook.score_pretool_lessons(lessons, "git status", output, **kwargs)
+    assert titles(got) == ["Routed"]
+    got = hook.score_pretool_lessons(
+        lessons, "cat zebrafish_telemetry_calibration_drift.log", output, **kwargs
+    )
+    assert "Zebrafish telemetry" in titles(got)
+
+
 def test_score_lessons_respects_max(hook, tmp_path):
     lessons_dir = tmp_path / "lessons"
     lessons_dir.mkdir()
@@ -2374,6 +2406,15 @@ def test_normalize_prompt_line_keeps_plain_numbers_and_words(hook, first, second
     assert hook._normalize_prompt_line(first) != hook._normalize_prompt_line(second)
 
 
+def test_normalize_prompt_line_is_linear_on_long_hex_run(hook):
+    """gptme/gptme-contrib#3061: a pasted separator-free blob must not be
+    rescanned from every offset (master took ~3 s on 20k chars)."""
+    for line in ("0x" + "6080" * 5000, "a" * 20000 + "-b"):
+        start = time.monotonic()
+        hook._normalize_prompt_line(line)
+        assert time.monotonic() - start < 0.5, line[:12]
+
+
 def test_launcher_prompt_with_varying_ids_is_a_repeat(hook, tmp_path):
     """Two runs differing only in label, UUID and deadline repeat (#2170 gap)."""
     first = _launcher_prompt(
@@ -2840,6 +2881,27 @@ def test_main_budget_per_event_and_per_session(hook, tmp_path, monkeypatch, caps
     assert receipts[-1]["budget_dropped"] == 3
 
 
+def test_claim_loser_does_not_spend_session_budget(hook, tmp_path, monkeypatch, capsys):
+    """#3064: a hook that loses the in-flight claim must refund its reservation."""
+    lessons = [_budget_lesson(0), _budget_lesson(1)]
+    _patch_main_for_budget(hook, tmp_path, monkeypatch, lessons)
+    size = hook._context_bytes([lessons[0]], "UserPromptSubmit")
+    monkeypatch.setenv(hook.SESSION_BYTE_BUDGET_ENV, str(2 * size + 100))
+    l0 = lessons[0]["path"]
+    hook.update_session_state(  # the winner reserved l0 and holds its claim
+        "s",
+        lambda st: st.update(
+            budget_bytes=size, inflight={l0: time.time()}, inflight_owners={l0: "w"}
+        ),
+    )
+    assert _run_prompt(hook, monkeypatch, capsys, "s", "k0") == ""
+    hook.update_session_state(
+        "s", lambda st: st.update(injected=[l0], inflight={}, inflight_owners={})
+    )
+    assert hook.load_session_state("s")["budget_bytes"] == size
+    assert "### l1\n" in _run_prompt(hook, monkeypatch, capsys, "s", "k1")
+
+
 def test_main_marks_only_kept_lessons_injected(hook, tmp_path, monkeypatch, capsys):
     lessons = [_budget_lesson(i) for i in range(5)]
     _patch_main_for_budget(hook, tmp_path, monkeypatch, lessons)
@@ -3043,12 +3105,13 @@ def test_recent_transcript_strips_reminders_before_limiting(
     ]
     transcript.write_text("\n".join(map(json.dumps, entries)) + "\n")
 
-    expected = first[:800] + "\n" + latest.replace(reminder, "")[:800]
+    latest_prefix = latest.replace(reminder, "")[:800]
+    expected = first[: max_total_chars - len(latest_prefix) - 1] + "\n" + latest_prefix
     assert (
         hook.extract_recent_transcript_text(
             str(transcript), max_messages=2, max_total_chars=max_total_chars
         )
-        == expected[:max_total_chars]
+        == expected
     )
 
 

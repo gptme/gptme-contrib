@@ -304,3 +304,49 @@ def test_emit_end_keeps_final_event_merged_into_placeholder(tmp_path, monkeypatc
     assert cli.main(["emit-start", "--hostname", "h1", "--session-id", "s1"]) == 0
     assert cli.main(["emit-end", "--hostname", "h1", "--session-id", "s1"]) == 0
     assert deleted == []
+
+
+def test_emit_end_fallback_duration_ends_now_not_in_the_future(tmp_path, monkeypatch):
+    """With no saved start, `--duration D` is the session length: the block ends now."""
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(core, "state_dir", lambda: tmp_path / "state")
+    sent: list = []
+
+    class _Stub(AWClient):
+        def ensure_bucket(self, *a, **k):
+            return False
+
+        def heartbeat(self, bucket_id, event, pulsetime):
+            sent.append(event)
+            return 1
+
+    monkeypatch.setattr(cli, "AWClient", _Stub)
+    assert cli.main(["emit-end", "--hostname", "h", "--duration", "600"]) == 0
+    event = sent[0]
+    start = datetime.fromisoformat(str(event.timestamp).replace("Z", "+00:00"))
+    end_offset = start.timestamp() + event.duration - datetime.now(timezone.utc).timestamp()
+    assert event.duration == 600
+    assert abs(end_offset) < 5, f"event ends {end_offset:.0f}s from now"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["emit-end", "--duration", "inf"],
+        ["emit-end", "--duration", "nan"],
+        ["emit-end", "--duration", "1e20"],
+        ["emit-activity", "--tool", "t", "--duration-ms", "100000000000000000000"],
+    ],
+)
+def test_unrepresentable_durations_are_usage_errors(argv):
+    """gptme/gptme-contrib#2972: no OverflowError traceback for a bad duration."""
+    with pytest.raises(SystemExit) as exc:
+        cli.build_parser().parse_args(argv)
+    assert exc.value.code == 2
+
+
+def test_representable_durations_still_parse():
+    assert cli.build_parser().parse_args(["emit-end", "--duration", "90.5"]).duration == 90.5
+    args = cli.build_parser().parse_args(["emit-activity", "--tool", "t", "--duration-ms", "1500"])
+    assert args.duration_ms == 1500

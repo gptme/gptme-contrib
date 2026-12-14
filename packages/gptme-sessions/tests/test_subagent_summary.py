@@ -1499,3 +1499,55 @@ def test_codex_unreadable_child_keeps_healthy_siblings(tmp_path, monkeypatch, ca
     assert summary["subagents_total"] == 1
     assert summary["spawns_total"] == 1
     assert str(bad) in caplog.text
+
+
+@pytest.mark.parametrize("corrupt_name", ["agent-aaa.jsonl", "agent-zzz.jsonl"])
+def test_cc_undecodable_subagent_does_not_abort_tree(tmp_path, corrupt_name) -> None:
+    """A child still being appended (partial UTF-8 tail) is skipped, not fatal."""
+    from gptme_sessions.subagent_summary import summarize_session_tree
+
+    parent = _write_jsonl(
+        tmp_path / "sess.jsonl",
+        [_cc_user("2026-01-01T00:00:00Z", "go"), _cc_assistant("2026-01-01T00:00:01Z", text="ok")],
+    )
+    sub_dir = tmp_path / "sess" / "subagents"
+    _write_jsonl(
+        sub_dir / "agent-good.jsonl",
+        [
+            _cc_user("2026-01-01T00:00:02Z", "child"),
+            _cc_assistant("2026-01-01T00:00:03Z", text="done"),
+        ],
+    )
+    (sub_dir / corrupt_name).write_bytes(b'{"type":"user","message":"\xe2\x82')
+
+    tree = read_session_tree(parent)
+    assert [Path(n.trajectory_path).name for n in tree.subagents] == ["agent-good.jsonl"]
+    # Same answer as the extract_from_path path, which already skipped the child.
+    assert summarize_session_tree(tree) == extract_from_path(parent)["subagent_summary"]
+    assert summarize_session_tree(tree)["subagents_total"] == 1
+
+
+@pytest.mark.parametrize("corrupt_name", ["agent-aaa", "agent-zzz"])
+@pytest.mark.parametrize("bad_depth", [1, "unknown"])
+def test_cc_undecodable_parent_keeps_mapped_descendants(tmp_path, corrupt_name, bad_depth) -> None:
+    """Unreadable spawn records must not hide independently discoverable children."""
+    from gptme_sessions.subagent_summary import summarize_session_tree
+
+    parent = _write_jsonl(
+        tmp_path / "sess.jsonl",
+        [_cc_assistant("2026-01-01T00:00:01Z", tool_name="Agent", tool_id="bad")],
+    )
+    sub = tmp_path / "sess" / "subagents"
+    sub.mkdir(parents=True)
+    (sub / f"{corrupt_name}.jsonl").write_bytes(b'{"type":"user","message":"\xe2\x82')
+    _write_jsonl(sub / f"{corrupt_name}.meta.json", [_meta("bad", "Explore", bad_depth, "bad")])
+    _write_jsonl(
+        sub / "agent-grandchild.jsonl",
+        [_cc_assistant("2026-01-01T00:00:03Z", text="healthy descendant")],
+    )
+    _write_jsonl(sub / "agent-grandchild.meta.json", [_meta("nested", "Explore", 2, "nested")])
+
+    tree = read_session_tree(parent)
+    assert [Path(n.trajectory_path).stem for n in tree.subagents] == ["agent-grandchild"]
+    assert tree.subagents[0].spawn_depth == 2
+    assert summarize_session_tree(tree) == extract_from_path(parent)["subagent_summary"]

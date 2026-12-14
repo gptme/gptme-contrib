@@ -17,6 +17,24 @@ existing different hook is kept as `pre-commit.bak.<timestamp>`; `--check`
 reports what is missing and exits 1. All four helpers need `flock`
 (macOS: `brew install flock`). See `lessons/workflow/shared-checkout-git-safety.md`.
 
+Both setup and `--check` refuse a `core.worktree` entry in a conventional main
+checkout's shared `.git/config`, before changing config or installing hooks.
+Run `--check` at session startup, **before** pull, status-based cleanup or restore:
+a leaked value can make the main checkout show another worktree's files as its
+own dirty changes, even when the target no longer exists. The warning names the
+common config and prints a shell-quoted, file-anchored repair command. Preserve
+that config and coordinate with other sessions before deciding to unset the
+value; do not restore the apparent dirty files or bypass hooks with `--no-verify`.
+This check never repairs automatically and does not identify the writer.
+Submodule configs, separate Git directories not named `.git`, and per-worktree
+`config.worktree` entries are not flagged. The `.git` basename is a heuristic:
+a separate Git directory itself named `.git` is also refused, even when its
+`core.worktree` is intentional. A self-pointing shared value is refused too.
+For these intentional layouts, preserve the value and configure the safety
+settings/hooks manually; do not blindly run the suggested repair command.
+It is an explicit setup/startup check, not a periodic monitor or a new
+commit-hook check; existing installations must invoke `--check` to use it.
+
 ## Committing from a dirty shared checkout
 
 `git-safe-commit` refuses to run pre-commit while other files have unstaged
@@ -37,6 +55,15 @@ paths instead of waiting for the other sessions:
   `--pathspec-from-file` and exclusion pathspecs are refused.
 
 Paths are committed whole: check that nobody else is editing the same file.
+
+## Committing a file under an ignored directory
+
+`git-safe-commit --force-add <files> -m "..."` (or `-f`) stages the named files
+with `git add -f`, for the odd tracked file inside an ignored directory, such as
+a script in an ignored `bin/`. It works with `--scope-only`. It takes existing
+files only and refuses directories, globs, pathspec magic, `--all-staged` and
+`--pathspec-from-file`: force-adding a directory would stage everything ignored
+beneath it. If a whole directory belongs in git, unignore it in `.gitignore`.
 
 ## Safe-push publication and local materialization
 

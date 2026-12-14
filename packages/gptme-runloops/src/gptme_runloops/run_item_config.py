@@ -53,7 +53,6 @@ from pathlib import Path
 from typing import Any
 
 from gptme_runloops.merge_lifecycle import SubprocessMergeLifecycleIO
-from gptme_runloops.pr_owner import ResumePolicy, RouteDecision, route_pr_event
 from gptme_runloops.run_item import RunItemConfig, RunItemHooks, promote_item_state
 from gptme_runloops.utils.git import git_pull_with_retry
 
@@ -79,7 +78,6 @@ _PATH_FIELDS = {
     "copilot_state_dir",
     "codex_sessions_dir",
     "gptme_log_root",
-    "pr_owner_state_dir",
 }
 
 # Env vars that override config fields (bash `${VAR:-default}` parity).
@@ -238,15 +236,6 @@ def _default_if_exists(argv: list[str], probe: Path) -> list[str] | None:
     return argv if probe.exists() else None
 
 
-def _resolve_pr_owner(
-    author: str, store: Any, ref: str, policy: ResumePolicy
-) -> RouteDecision:
-    """Owner routing trusts only PRs opened by the configured agent login."""
-    return route_pr_event(
-        ref, trusted_authors=(author,), load_records=store.load_all, policy=policy
-    )
-
-
 def assemble_hooks(config: RunItemConfig, raw: dict[str, Any]) -> RunItemHooks:
     """Assemble the default hook set from workspace conventions + TOML.
 
@@ -367,11 +356,6 @@ def assemble_hooks(config: RunItemConfig, raw: dict[str, Any]) -> RunItemHooks:
             "metaproductivity.pr_outcome", "upgrade_outcome_from_pr_state"
         ),
     )
-
-    if make_store is not None:
-        hooks.resolve_pr_owner = partial(
-            _resolve_pr_owner, config.author, make_store(ws / "state" / "sessions")
-        )
 
     # Merge-lifecycle I/O (step 1's subprocess adapter, lib.sh:530-539 paths)
     self_merge_check = ws / "scripts/github/self-merge-check.py"

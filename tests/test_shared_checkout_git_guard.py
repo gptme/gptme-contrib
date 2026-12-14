@@ -26,13 +26,20 @@ SHARED = Path("/repo/shared")
 OTHER = Path("/repo/other")
 
 
-def detect(command: str, cwd: Path = SHARED, *, worktrees: bool = False):
+def detect(
+    command: str,
+    cwd: Path = SHARED,
+    *,
+    worktrees: bool = False,
+    broad_staging: bool = False,
+):
     return guard.detect(
         command,
         cwd,
         shared_checkout=lambda p: SHARED in (p, *p.parents),
         stash_stack_shared=lambda p: worktrees,
         autostash=lambda p, sub: False,
+        broad_staging=lambda p: broad_staging,
     )
 
 
@@ -112,6 +119,9 @@ def detect(command: str, cwd: Path = SHARED, *, worktrees: bool = False):
         "git --no-pager reset --hard",
         "git -c color.ui=never add -A",
         "git --git-dir=.git --work-tree=. clean -fd",
+        "git --git-dir=.git --work-tree=. add './*'",
+        "git --git-dir=.git add 'src/../*'",
+        "git --git-dir=.git add '**'",
         "git --no-pager -c x=y -p restore .",
         "git restore -- .",
         "git restore --staged -- .",
@@ -183,6 +193,441 @@ def test_shared_checkout_allows_scoped_operations(command):
 def test_unmarked_repo_is_not_guarded():
     assert detect("git reset --hard", cwd=OTHER) is None
     assert detect("git add -A", cwd=OTHER) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git add -A",
+        "git add .",
+        "git add --all",
+        "git add -u",
+        "git commit -am wip",
+        # `git stage` is a built-in synonym for `git add`.
+        "git stage -A",
+        "git stage .",
+        # A whole-tree pathspec commits every modified tracked file, like -a.
+        "git commit -m x .",
+        "git commit -m x -- .",
+        "git commit -m x :/",
+    ],
+)
+def test_broad_staging_is_denied_in_any_repo(command):
+    reason = detect(command, cwd=OTHER, broad_staging=True)
+    assert reason is not None and "stages everything" in reason
+    # Whole-tree rules other than staging stay scoped to shared checkouts.
+    assert detect("git reset --hard", cwd=OTHER, broad_staging=True) is None
+    assert detect("git add src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert detect("git commit -m x -- src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert detect("git stage src/a.py", cwd=OTHER, broad_staging=True) is None
+    assert (
+        detect('git commit -m "fix ." src/a.py', cwd=OTHER, broad_staging=True) is None
+    )
+
+
+@pytest.mark.parametrize("subcommand", ["add", "stage", "commit -m x"])
+@pytest.mark.parametrize(
+    "pathspec",
+    [
+        "**",
+        ":(top)",
+        ":(glob)**",
+        ":(glob)**/*",
+        ":(glob)**/**/*",
+        ":(top,glob)**",
+        ":(top,icase)*",
+        ":/*",
+        "./*",
+        "./**",
+        ".//*",
+        ":/./*",
+        "src/../*",
+        "a/./../*",
+        ":/src/../*",
+        ":(top)src/../*",
+        ":/.",
+        ":(top).",
+        ":/./",
+        ":(top)./",
+    ],
+)
+def test_whole_tree_magic_pathspecs_are_denied(subcommand, pathspec):
+    command = f"git {subcommand} '{pathspec}'"
+    assert detect(command, cwd=OTHER, broad_staging=True) is not None
+    assert detect(command, cwd=SHARED) is not None
+
+
+@pytest.mark.parametrize(
+    "pathspec",
+    [
+        ":(top)src/a.py",
+        ":/src/a.py",
+        ":(glob)src/**",
+        ":(literal)*",
+        "**/*",
+        ":(top)**/*",
+        ":/**/*",
+        "src/**",
+        ":(glob)*",
+        ":(top,glob)*",
+        "./src/*",
+        "./src/a.py",
+        "src/../src/*",
+        "src/./a.py",
+    ],
+)
+def test_scoped_magic_pathspecs_stay_allowed(pathspec):
+    for subcommand in ("add", "stage", "commit -m x"):
+        assert (
+            detect(f"git {subcommand} '{pathspec}'", cwd=OTHER, broad_staging=True)
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    "pathspec",
+    [
+        "**",
+        ":(top)",
+        ":(glob)**",
+        ":(glob)**/*",
+        ":(glob)**/**/*",
+        ":(top,glob)**",
+        ":/*",
+        ":(exclude)missing",
+    ],
+)
+def test_git_confirms_magic_commit_sweeps_tracked_files(
+    tmp_path, monkeypatch, pathspec
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    names = ("a.txt", "src/b.txt")
+    for name in names:
+        (repo / name).write_text("before\n")
+    _git("add", *names, cwd=repo)
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    _git(*identity, "commit", "-qm", "tracked files", cwd=repo)
+    for name in names:
+        (repo / name).write_text("after\n")
+    _git(*identity, "commit", "-qm", "sweep", pathspec, cwd=repo)
+    for name in names:
+        content = subprocess.check_output(
+            ["git", "show", f"HEAD:{name}"], cwd=repo, text=True
+        )
+        assert content == "after\n"
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is not None
+
+
+@pytest.mark.parametrize("pathspec", [":(glob)*", ":(top,glob)*"])
+def test_glob_single_star_selects_only_root_files(tmp_path, monkeypatch, pathspec):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "a.txt").write_text("root\n")
+    (repo / "src/b.txt").write_text("nested\n")
+    _git("add", "a.txt", "src/b.txt", cwd=repo)
+    selected = subprocess.check_output(
+        ["git", "ls-files", "--", pathspec], cwd=repo, text=True
+    ).splitlines()
+    assert selected == ["a.txt"]
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is None
+
+
+@pytest.mark.parametrize("pathspec", ["**/*", ":(top)**/*", ":/**/*"])
+def test_non_glob_double_star_slash_requires_a_directory(
+    tmp_path, monkeypatch, pathspec
+):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "src").mkdir()
+    (repo / "a.txt").write_text("root\n")
+    (repo / "src/b.txt").write_text("nested\n")
+    _git("add", "a.txt", "src/b.txt", cwd=repo)
+    selected = subprocess.check_output(
+        ["git", "ls-files", "--", pathspec], cwd=repo, text=True
+    ).splitlines()
+    assert selected == ["src/b.txt"]
+    assert guard.detect(f"git commit -m x '{pathspec}'", repo) is None
+
+
+@pytest.mark.parametrize("pathspec", [":/.", ":(top)."])
+def test_magic_dot_does_not_restore_the_tree(tmp_path, monkeypatch, pathspec):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    file = repo / "a.txt"
+    file.write_text("before\n")
+    _git("add", "a.txt", cwd=repo)
+    _git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "tracked file",
+        cwd=repo,
+    )
+    file.write_text("after\n")
+    result = subprocess.run(["git", "restore", pathspec], cwd=repo, capture_output=True)
+    assert result.returncode != 0
+    assert file.read_text() == "after\n"
+
+
+@pytest.mark.parametrize("subcommand", ["add", "stage", "commit -m x"])
+@pytest.mark.parametrize("pathspec", [":(exclude)missing", ":!missing", ":^missing"])
+def test_exclusion_only_pathspecs_are_broad(subcommand, pathspec):
+    assert detect(f"git {subcommand} '{pathspec}'", cwd=OTHER, broad_staging=True)
+    assert (
+        detect(f"git {subcommand} src/a.py '{pathspec}'", cwd=OTHER, broad_staging=True)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "flags,preview",
+    [
+        (["-z"], True),
+        (["--null"], True),
+        (["-z", "--no-null"], False),
+        (["--null", "--no-null"], False),
+        (["--no-null", "-z"], True),
+        (["--null", "--no-short"], True),
+        (["--null", "--no-dry-run"], True),
+        (["--short", "--no-sh"], False),
+        (["--porcelain", "--no-porc"], False),
+        (["--long", "--no-lo"], False),
+        (["--dry-run", "--no-dry"], False),
+        (["--null", "--no-nul"], False),
+        # A --no-* that names no preview option leaves the preview intact,
+        # whatever its position.
+        (["--dry-run", "--no-verify"], True),
+        (["--no-verify", "--dry-run"], True),
+        (["--porcelain", "--no-edit"], True),
+    ],
+)
+def test_commit_null_preview_matches_git(tmp_path, monkeypatch, flags, preview):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / "a.txt").write_text("before\n")
+    _git("add", "a.txt", cwd=repo)
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    _git(*identity, "commit", "-qm", "tracked file", cwd=repo)
+    old_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    (repo / "a.txt").write_text("after\n")
+    _git(*identity, "commit", *flags, "-qm", "update", "--", ".", cwd=repo)
+    new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo)
+    assert (old_head == new_head) is preview
+    command = "git commit " + " ".join(flags) + " -m update -- ."
+    assert (guard.detect(command, repo) is None) is preview
+
+
+@pytest.mark.parametrize("option", ["short", "porcelain", "long"])
+def test_negated_commit_format_does_not_exempt_broad_staging(option):
+    assert (
+        detect(
+            f"git commit --{option} --no-{option} -am x", cwd=OTHER, broad_staging=True
+        )
+        is not None
+    )
+    assert (
+        detect(
+            f"git commit --no-{option} --{option} -am x", cwd=OTHER, broad_staging=True
+        )
+        is None
+    )
+
+
+def test_broad_staging_in_an_unknown_dir_fails_closed_from_a_repo():
+    reason = detect('cd "$X" && git add -A', cwd=OTHER, broad_staging=True)
+    assert reason is not None and "cannot tell" in reason
+    assert detect('cd "$X" && git add -A', cwd=OTHER) is None
+
+
+def test_broad_staging_predicate(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    assert guard.broad_staging_guarded(tmp_path) is False  # not a repo
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    # No commits yet: `git init && git add .` is the initial import.
+    assert guard.broad_staging_guarded(repo) is False
+    assert guard.detect("git add .", repo) is None
+    _git(
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+        cwd=repo,
+    )
+    assert guard.broad_staging_guarded(repo) is True
+    assert guard.broad_staging_guarded(repo / "not-yet-created") is True
+    assert guard.detect("git add -A", repo) is not None
+    _git("config", "safety.allowBroadStaging", "true", cwd=repo)
+    assert guard.broad_staging_guarded(repo) is False
+    assert guard.detect("git add -A", repo) is None
+
+
+def _repo_with_history(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    _git(
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+        cwd=repo,
+    )
+    return repo
+
+
+def test_orphan_branch_in_a_repo_with_history_is_guarded(tmp_path, monkeypatch):
+    # HEAD is unborn, but the repo has history: not an initial import.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    _git("checkout", "-q", "--orphan", "x", cwd=repo)
+    assert guard.broad_staging_guarded(repo) is True
+
+
+def test_corrupt_ref_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    (repo / ".git" / "refs" / "heads" / "main").write_text("")
+    assert guard.broad_staging_guarded(repo) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git init && git add -A",
+        "git init; git add -u",
+        "git init && git commit -a -m x",
+        "git init --help && git add -A",
+    ],
+)
+@pytest.mark.parametrize("shared", [False, True])
+def test_git_init_in_an_existing_repo_is_not_fresh(
+    tmp_path, monkeypatch, command, shared
+):
+    # Re-initializing an existing repo must not switch the rule off.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    if shared:
+        _git("config", "safety.sharedCheckout", "true", cwd=repo)
+    assert guard.detect(command, repo) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git rev-parse --git-dir || git init; git add -A",
+        "git status || git init; git commit -am x",
+        "if ! git rev-parse; then git init; fi; git add -A",
+        "git init --separate-git-dir=../.git && git add -A",
+        "git init && git add -A",
+    ],
+)
+def test_init_in_an_existing_subdir_of_a_repo_is_not_fresh(
+    tmp_path, monkeypatch, command
+):
+    # The init may never run, and then the add stages the outer repo.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    sub = repo / "sub"
+    sub.mkdir()
+    assert guard.detect(command, sub) is not None
+
+
+def test_git_init_of_a_new_dir_from_a_real_repo_is_fresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = _repo_with_history(tmp_path)
+    new = tmp_path / "new"
+    assert (
+        guard.detect(f"mkdir {new} && cd {new} && git init && git add .", repo) is None
+    )
+    assert guard.detect(f"git init {new} && git -C {new} add -A", repo) is None
+    # A nested repo created by this same command, inside the outer one.
+    nested = repo / "nested"
+    assert (
+        guard.detect(f"mkdir {nested} && cd {nested} && git init && git add -A", repo)
+        is None
+    )
+
+
+def test_commit_dash_n_is_no_verify_not_dry_run():
+    assert detect("git commit -n -a -m x", cwd=OTHER, broad_staging=True) is not None
+
+
+def test_deny_message_does_not_advertise_the_opt_out():
+    reason = detect("git add -A", cwd=OTHER, broad_staging=True)
+    assert reason is not None and "allowBroadStaging" not in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git add -n .",
+        "git add --dry-run -A",
+        "git commit --dry-run -a",
+        "git commit --dry-run -m x .",
+        "git commit --short -- .",
+        "git commit --porcelain -- .",
+        "git commit --long -- .",
+    ],
+)
+def test_dry_run_add_is_allowed(command):
+    assert detect(command, cwd=OTHER, broad_staging=True) is None
+
+
+def test_git_init_in_the_same_command_allows_the_initial_import():
+    new = OTHER / "new"
+    assert (
+        detect(
+            f"mkdir {new} && cd {new} && git init && git add .",
+            cwd=OTHER,
+            broad_staging=True,
+        )
+        is None
+    )
+    assert (
+        detect(
+            f"git init {new} && cd {new} && git add -A", cwd=OTHER, broad_staging=True
+        )
+        is None
+    )
+    # With `;` the add may run in the starting repo too (if the cd failed).
+    assert (
+        detect(f"cd {new}; git init; git add .", cwd=OTHER, broad_staging=True)
+        is not None
+    )
+    # A fresh repo elsewhere doesn't exempt this one.
+    assert (
+        detect(f"git init {new} && git add -A", cwd=OTHER, broad_staging=True)
+        is not None
+    )
 
 
 def test_git_dash_c_targets_the_named_repo():
@@ -395,11 +840,72 @@ def test_paths_resolving_to_the_repo_root_are_whole_tree(tmp_path):
         "git restore ..",
         "git add ..",
         "git reset -- ..",
+        "git add '../*'",
+        "git commit -m x '../*'",
+        "git add 'nested/../../*'",
     ):
         assert check(command, root / "src") is not None, command
+    assert check("git add 'src/../*'", root) is not None
+    assert check("git add 'a/./../*'", root) is not None
     assert check(f"git restore {root}", root / "src") is not None
     assert check("git restore ./.", root) is not None
     assert check("git restore ../src/a.py", root / "src") is None
+    assert check("git add './src/*'", root) is None
+    assert check("git add './*'", root / "src") is None
+    assert check("git add 'nested/../*'", root / "src") is None
+    # --git-dir is not a pathspec prefix. Git uses cwd / --work-tree.
+    for command in (
+        "git --git-dir=.git --work-tree=. add './*'",
+        "git --git-dir=.git add './*'",
+        "git --git-dir=.git add 'src/../*'",
+        "git --git-dir=.git add '**'",
+        "GIT_DIR=.git git add './*'",
+    ):
+        assert check(command, root) is not None, command
+    # GIT_DIR without GIT_WORK_TREE defaults the work tree to cwd, so
+    # prefix is empty and './*' from src sweeps the index.
+    assert check("git --git-dir=../.git add './*'", root / "src") is not None
+    assert check("git --git-dir=../.git --work-tree=.. add './*'", root / "src") is None
+    assert (
+        check("git --git-dir=../.git --work-tree=.. add '../*'", root / "src")
+        is not None
+    )
+
+
+def test_fallible_cd_and_unknown_work_tree_keep_whole_tree_denied(tmp_path):
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    (root / "src").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def check(command: str, cwd: Path):
+        return guard.detect(
+            command,
+            cwd,
+            shared_checkout=lambda p: True,
+            stash_stack_shared=lambda p: False,
+            autostash=lambda p, sub: False,
+        )
+
+    # Fallible `cd X;`: if X is missing, git runs in cwd. Check both prefixes.
+    assert check("cd lib; git add '../*'", root / "src") is not None
+    assert check("cd src; git add './*'", root) is not None
+    # `&&` only runs git if the cd succeeded, so `./*` from src stays scoped.
+    assert check("cd src && git add './*'", root) is None
+    # Unknown cd target plus `..` used to skip fail-closed (no rule).
+    assert check('cd "$X"; git add ..', root / "src") is not None
+    # Unknown --work-tree: `./*` is whole-tree if TREE is cwd.
+    assert check("git --work-tree=\"$TREE\" restore './*'", root / "src") is not None
+    assert check('git --work-tree="$TREE" add src/a.py', root / "src") is None
+    # cwd outside the repo: absolute root path still matches via git-dir marker.
+    assert (
+        check(
+            f"git --git-dir={root / '.git'} --work-tree={root} add {root}",
+            outside,
+        )
+        is not None
+    )
 
 
 def test_cd_with_semicolon_checks_both_directories():

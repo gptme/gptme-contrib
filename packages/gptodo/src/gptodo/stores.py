@@ -19,6 +19,7 @@ from gptodo.utils import (
     TaskInfo,
     _LazyArchiveTasks,
     build_dependency_universe,
+    find_repo_root,
     get_task_stores,
     load_store_tasks,
     load_tasks,
@@ -26,6 +27,7 @@ from gptodo.utils import (
 
 
 _OWNING_STORE = "gptodo.owning_store"
+_CALLER_ROOT = "gptodo.caller_root"
 
 
 def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str, Path]:
@@ -42,17 +44,19 @@ def select_store(stores: List[Tuple[str, Path]], name: str | None) -> Tuple[str,
     raise ValueError(f"unknown store {name!r} (known: {known})")
 
 
-def _is_bare_filename(task_id: str) -> bool:
+def _is_bare_filename(task_id: str, stores: List[Tuple[str, Path]]) -> bool:
     """True for ``deploy.md`` typed as a name rather than as a path to a file.
 
     Only a name that names no existing file is rewritten. A real file outside
     every store stays a path, so it is refused instead of silently editing a
-    same-named task in a store. A numeric ``<n>.md`` is never rewritten: a
-    ``.md`` suffix marks a file, not a ``list`` row number.
+    same-named task in a store. A numeric ``<n>.md`` is rewritten only when
+    a store holds that task, so a missing filename cannot select a list row.
     """
     if not task_id.endswith(".md") or Path(task_id).name != task_id:
         return False
-    if task_id.removesuffix(".md").isdigit():
+    if task_id.removesuffix(".md").isdigit() and not any(
+        (directory / task_id).exists() for _, directory in stores
+    ):
         return False
     return not Path(task_id).expanduser().exists()
 
@@ -63,7 +67,8 @@ def route_task_ids(
     """Find the one store that owns ``task_ids`` and return it with bare ids.
 
     ``store:id`` names the store explicitly. A plain id resolves to the store
-    whose directory holds ``<id>.md``; an id in several stores is ambiguous.
+    whose directory holds ``<id>.md``, else to the store whose archive holds it;
+    an id in several stores is ambiguous.
     A plain id found nowhere routes to the default (first) store, so the
     command reports it as not found there. A numeric id is the number ``list``
     shows over the merged stores; it resolves to that task's store and name. A ``.md`` path routes to the store
@@ -78,10 +83,12 @@ def route_task_ids(
     bare_ids: List[str] = []
     by_date: List[TaskInfo] | None = None
     for task_id in task_ids:
-        if _is_bare_filename(task_id):
+        if _is_bare_filename(task_id, stores):
             task_id = task_id.removesuffix(".md")
         name, sep, rest = task_id.partition(":")
-        if task_id.isdigit():
+        # A task named like a number (2.md) wins over row numbering, as in
+        # single-store commands, so an all-digit name is never misrouted.
+        if task_id.isdigit() and not any((s[1] / f"{task_id}.md").exists() for s in stores):
             # ``list`` numbers the merged tasks of every store by creation date,
             # so resolve the number the same way and route to its owner.
             if by_date is None:
@@ -105,10 +112,19 @@ def route_task_ids(
                 # act on, so a default-store fallback would edit a same-named
                 # task there instead of the file that was named.
                 raise ValueError(f"{task_id} is not inside any store in GPTODO_TASKS_PATH")
-            store = matches[0]
+            # Nested stores both contain the path; the innermost one owns it.
+            store = max(matches, key=lambda s: len(s[1].expanduser().resolve().parts))
             bare_ids.append(task_id)
         else:
             matches = [s for s in stores if (s[1] / f"{task_id}.md").exists()]
+            if not matches:
+                # Not live anywhere: route to the store that archived it, as
+                # single-store ``show`` finds ``archive/**/<id>.md`` (#3074).
+                matches = [
+                    s
+                    for s in stores
+                    if _LazyArchiveTasks({}, s[1] / "archive").has_archived(task_id)
+                ]
             if len(matches) > 1:
                 options = ", ".join(f"{n}:{task_id}" for n, _ in matches)
                 raise ValueError(
@@ -135,6 +151,10 @@ def set_tasks_dir_for_command(directory: Path) -> None:
             f"store directory {directory} must be named 'tasks' to be written to"
         )
     old = os.environ.get("GPTODO_TASKS_DIR")
+    # Routing repoints find_repo_root() at the store; keep the caller's own
+    # workspace so the agent name is not read from another agent's gptme.toml.
+    meta = click.get_current_context().meta
+    meta.setdefault(_CALLER_ROOT, find_repo_root(Path.cwd()))
     os.environ["GPTODO_TASKS_DIR"] = str(directory)
 
     def restore() -> None:
@@ -144,6 +164,12 @@ def set_tasks_dir_for_command(directory: Path) -> None:
             os.environ["GPTODO_TASKS_DIR"] = old
 
     click.get_current_context().call_on_close(restore)
+
+
+def caller_repo_root(routed_root: Path) -> Path:
+    """The workspace the user invoked gptodo from, before store routing."""
+    root: Path = click.get_current_context().meta.get(_CALLER_ROOT, routed_root)
+    return root
 
 
 def use_owning_store(task_ids: list[str]) -> list[str]:

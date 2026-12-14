@@ -19,6 +19,7 @@ from click.testing import CliRunner
 
 from gptmail import agent_cli
 from gptmail.agent_cli import agent
+from gptmail.transport.agent import AgentTransport
 from gptmail.transport.receive import (
     ReceiveError,
     check_original_command,
@@ -58,6 +59,46 @@ def test_publish_writes_valid_message_atomically(tmp_path: Path) -> None:
     assert published.read_text() == _message()
     # No staging file may survive a successful publication.
     assert not [p for p in inbox.iterdir() if p.name.startswith(".receive-")]
+
+
+@pytest.mark.parametrize("newline", ["\r", "\r\n"])
+@pytest.mark.parametrize("body_only", [True, False])
+def test_publish_normalizes_legacy_line_endings(
+    tmp_path: Path, newline: str, body_only: bool
+) -> None:
+    canonical = _message(body="one\ntwo\nthree")
+    raw = (
+        _message(body=newline.join(["one", "two", "three"]))
+        if body_only
+        else canonical.replace("\n", newline)
+    )
+    published = publish_message(raw, tmp_path / "inbox", expected_sender="alice", self_name="bob")
+    # Check stored bytes, not read_text(): universal newlines could hide a
+    # validate/store mismatch by normalizing the output a second time.
+    assert published.read_bytes() == canonical.encode("utf-8")
+
+
+@pytest.mark.parametrize("newline", ["\r", "\r\n"])
+def test_publish_checks_sender_after_normalizing_line_endings(tmp_path: Path, newline: str) -> None:
+    # Readers parse stored messages with universal newlines, so a CR changes
+    # which frontmatter they see; the validator must judge the same text.
+    decoy = newline.join(["---", "from: alice", "to: bob", "subject: Hi", "---", ""])
+    raw = decoy + _message(sender="mallory")
+    inbox = tmp_path / "inbox"
+    with pytest.raises(ReceiveError, match="bound to sender 'mallory', message claims 'alice'"):
+        publish_message(raw, inbox, expected_sender="mallory")
+    assert not inbox.exists() or not list(inbox.iterdir())
+
+
+def test_sender_normalizes_carriage_returns_to_deliverable_text(tmp_path: Path) -> None:
+    # A body pasted with CRLF or a lone CR is emitted as the same LF-only text
+    # that the receiver stores and readers see.
+    rendered = AgentTransport._format("alice", "bob", "Sub\rject", "one\r\ntwo\rthree")
+    assert "\r" not in rendered
+    assert "one\ntwo\nthree" in rendered
+    inbox = tmp_path / "inbox"
+    publish_message(rendered, inbox, expected_sender="alice")
+    assert len(list(inbox.iterdir())) == 1
 
 
 @pytest.mark.parametrize(
@@ -253,6 +294,57 @@ def test_receive_redelivery_sender_case_preserves_acknowledgment(tmp_path: Path)
         raw.replace("from: Alice", "from: carol"), inbox, expected_sender="carol"
     )
     assert different != original
+
+
+def test_concurrent_redelivery_of_one_message_id_publishes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two retries of one push racing each other must not both publish.
+
+    The message-id dedupe scan and the link are one step: if retry 2 could
+    scan while retry 1 sits between its scan and its link, both would miss each
+    other and the inbox would hold the message twice (gptme/gptme-contrib#2972).
+    """
+    import threading
+
+    from gptmail.transport import receive
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    raw = _message().replace("from: alice", "message_id: original.md\nfrom: alice")
+    real_link = receive._link_no_clobber
+    in_link = threading.Event()
+    release = threading.Event()
+    links: list[str] = []
+
+    def gated_link(staged: Path, dest: Path, filename: str) -> Path:
+        links.append(filename)
+        if len(links) == 1:  # retry 1 passed its dedupe scan, paused before linking
+            in_link.set()
+            assert release.wait(10)
+        return real_link(staged, dest, filename)
+
+    monkeypatch.setattr(receive, "_link_no_clobber", gated_link)
+    results: list[Path] = []
+    first = threading.Thread(target=lambda: results.append(publish_message(raw, inbox)))
+    second_done = threading.Event()
+
+    def publish_second() -> None:
+        results.append(publish_message(raw, inbox))
+        second_done.set()
+
+    second = threading.Thread(target=publish_second)
+    first.start()
+    assert in_link.wait(10)
+    second.start()
+    assert not second_done.wait(0.5), "retry 2 scanned for duplicates mid-publication"
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert second_done.is_set()
+    assert len(links) == 1
+    assert len(set(results)) == 1
+    assert list(inbox.glob("*.md")) == results[:1]
 
 
 # -- CLI surface -------------------------------------------------------------
@@ -759,3 +851,167 @@ def test_receive_allows_alias_syntax_in_body(tmp_path: Path) -> None:
 def test_absolute_receive_request_still_refuses_other_commands(original: str) -> None:
     with pytest.raises(ReceiveError, match="refused command"):
         check_original_command(original)
+
+
+# -- reply fencing (gptme-contrib#2797) --------------------------------------
+
+
+def _fenced_reply(fence: object, *, parent: str | None = "orig.md", body: str = "Answer") -> str:
+    lines = ["---", "from: alice", "to: bob", "subject: 'Re: Question'"]
+    if parent is not None:
+        lines.append(f"in_reply_to: {parent}")
+    lines.append(f"reply_fence: {fence}")
+    return "\n".join(lines) + f"\n---\n\n{body}\n"
+
+
+def test_stale_reply_fence_is_refused_after_newer_holder(tmp_path: Path) -> None:
+    """The laptop that slept past its lease (fence 1) cannot reply after the
+    workstation's takeover reply (fence 2) has landed."""
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(2, body="Workstation answer"), inbox)
+    with pytest.raises(ReceiveError, match="stale reply fence 1"):
+        publish_message(_fenced_reply(1, body="Late laptop answer"), inbox)
+    assert [p.read_text().count("Workstation") for p in inbox.glob("*.md")] == [1]
+
+
+def test_reply_fence_is_held_through_inbox_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A higher fence cannot be admitted while a lower one is mid-publication.
+
+    Otherwise fence 2 could land in the inbox before fence 1, so the reader
+    sees the superseded holder's reply as the newest one.
+    """
+    import threading
+
+    from gptmail.transport import receive
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    real_link = receive._link_no_clobber
+    in_link = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def gated_link(staged: Path, dest: Path, filename: str) -> Path:
+        calls.append(staged.read_text())
+        if len(calls) == 1:  # fence 1 is admitted and paused before linking
+            in_link.set()
+            assert release.wait(10)
+        return real_link(staged, dest, filename)
+
+    monkeypatch.setattr(receive, "_link_no_clobber", gated_link)
+    first = threading.Thread(target=publish_message, args=(_fenced_reply(1, body="One"), inbox))
+    second_done = threading.Event()
+
+    def publish_second() -> None:
+        publish_message(_fenced_reply(2, body="Two"), inbox)
+        second_done.set()
+
+    second = threading.Thread(target=publish_second)
+    first.start()
+    assert in_link.wait(10)
+    second.start()
+    assert not second_done.wait(0.5), "fence 2 was admitted mid-publication of fence 1"
+    release.set()
+    first.join(10)
+    second.join(10)
+    assert second_done.is_set()
+    assert ["One" in c for c in calls] == [True, False]
+
+
+def test_reply_fence_equal_or_higher_passes(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(1, body="First"), inbox)
+    publish_message(_fenced_reply(1, body="Follow-up from same holder"), inbox)
+    publish_message(_fenced_reply(3, body="Newer holder"), inbox)
+    assert len(list(inbox.glob("*.md"))) == 3
+
+
+def test_reply_fence_is_scoped_per_parent_and_sender(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(5, parent="a.md"), inbox)
+    publish_message(_fenced_reply(1, parent="b.md"), inbox)
+    carol = _fenced_reply(1, parent="a.md").replace("from: alice", "from: carol")
+    publish_message(carol, inbox)
+    assert len(list(inbox.glob("*.md"))) == 3
+
+
+def test_unfenced_reply_is_unaffected_by_the_ledger(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    publish_message(_fenced_reply(4), inbox)
+    unfenced = _fenced_reply(4).replace("reply_fence: 4\n", "")
+    publish_message(unfenced, inbox)
+    assert len(list(inbox.glob("*.md"))) == 2
+
+
+@pytest.mark.parametrize(
+    ("fence", "parent", "match"),
+    [
+        ("true", "orig.md", "must be an integer"),
+        ("'2'", "orig.md", "must be an integer"),
+        ("1.5", "orig.md", "must be an integer"),
+        ("0", "orig.md", "out of range"),
+        (str(2**63), "orig.md", "out of range"),
+        ("1", None, "requires 'in_reply_to'"),
+    ],
+)
+def test_malformed_reply_fence_is_refused(
+    tmp_path: Path, fence: str, parent: str | None, match: str
+) -> None:
+    inbox = tmp_path / "inbox"
+    with pytest.raises(ReceiveError, match=match):
+        publish_message(_fenced_reply(fence, parent=parent), inbox)
+    assert not inbox.exists() or not list(inbox.glob("*.md"))
+
+
+def test_unreadable_reply_fence_ledger_fails_closed(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / ".reply-fences.json").write_text("{not json")
+    with pytest.raises(ReceiveError, match="ledger unreadable"):
+        publish_message(_fenced_reply(1), inbox)
+    assert not list(inbox.glob("*.md"))
+
+
+def test_reply_cli_carries_fence_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_agent_scanner: None
+) -> None:
+    """``agent reply --fence N`` renders a fence the real receiver enforces."""
+    from gptmail.transport.agent import AgentTransport, meta_of
+
+    alice_root = tmp_path / "alice"
+    bob_root = tmp_path / "bob"
+    alice = AgentTransport(alice_root / "messages", "alice")
+    original_id = alice.send("bob", "Question", "Original question")
+    original = publish_message(
+        (alice.outbox / original_id).read_text(), bob_root / "messages" / "inbox"
+    )
+    monkeypatch.setenv("AGENT_NAME", "bob")
+    monkeypatch.setattr(agent_cli, "_repo_root", lambda: bob_root)
+    monkeypatch.setattr(agent_cli, "_load_agents", lambda **kw: {})
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda *a, **kw: lambda *a: True)
+    result = CliRunner().invoke(agent, ["reply", original.name, "Answer", "--fence", "2"])
+    assert result.exit_code == 0, result.output
+    reply_path = next((bob_root / "messages" / "outbox").glob("*.md"))
+    assert meta_of(reply_path)["reply_fence"] == 2
+    publish_message(reply_path.read_text(), alice.inbox)
+    stale = reply_path.read_text().replace("reply_fence: 2", "reply_fence: 1")
+    stale = stale.replace(meta_of(reply_path)["message_id"], "stale-copy.md")
+    with pytest.raises(ReceiveError, match="stale reply fence 1"):
+        publish_message(stale, alice.inbox)
+
+
+def test_reply_cli_rejects_non_positive_fence(workspace: Path) -> None:
+    result = CliRunner().invoke(agent, ["reply", "whatever.md", "Answer", "--fence", "0"])
+    assert result.exit_code == 2
+    assert "--fence" in result.output
+
+
+def test_corrupt_reply_fence_entry_fails_closed(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / ".reply-fences.json").write_text('{"alice\\norig.md": "9"}')
+    with pytest.raises(ReceiveError, match="corrupt"):
+        publish_message(_fenced_reply(1), inbox)
+    assert not list(inbox.glob("*.md"))

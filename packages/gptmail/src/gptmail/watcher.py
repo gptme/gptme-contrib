@@ -16,8 +16,10 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from email.parser import HeaderParser
 from pathlib import Path
 
+from gptmail.communication_utils.private_io import open_private
 from gptmail.communication_utils.state.locks import FileLock, LockError
 from gptmail.lib import AgentEmail
 
@@ -64,10 +66,13 @@ def _setup_logging() -> None:
     directory that may not exist.
     """
     EMAIL_DIR.mkdir(parents=True, exist_ok=True)
+    # The log records senders and subjects: create it owner-only.
+    log_path = EMAIL_DIR / "watcher.log"
+    os.close(open_private(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(levelname)s - %(message)s",
-        handlers=[logging.FileHandler(EMAIL_DIR / "watcher.log"), logging.StreamHandler()],
+        handlers=[logging.FileHandler(log_path), logging.StreamHandler()],
     )
 
 
@@ -113,9 +118,19 @@ def sync_emails():
 
 
 def find_email_file(message_id: str) -> Path | None:
-    """Find email file by message ID."""
+    """Find the inbox file whose own ``Message-ID`` header is ``message_id``.
+
+    Replies cite the ID in ``In-Reply-To``/``References`` and bodies can quote
+    it, so searching the whole file would pick whichever came first.
+
+    A file can carry several ``Message-ID`` headers (e.g. an imported message
+    that had a duplicate). ``AgentEmail`` lets the last one win while
+    ``HeaderParser.get`` returns the first, so accept any of them.
+    """
     for f in INBOX_DIR.glob("*.md"):
-        if message_id in f.read_text():
+        # Parses the header block only, up to the first blank line.
+        own_ids = HeaderParser().parsestr(f.read_text()).get_all("Message-ID", [])
+        if any(str(own_id).strip() == message_id for own_id in own_ids):
             return f
     return None
 

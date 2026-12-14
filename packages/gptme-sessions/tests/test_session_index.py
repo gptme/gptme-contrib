@@ -259,6 +259,19 @@ def test_session_record_fields_are_joined_and_refreshed(corpus: list[Path]) -> N
     assert read_turns("rec1")[0] == "2026-03-01-alpha"
 
 
+def test_indexed_fingerprints_track_source_changes(corpus: list[Path]) -> None:
+    build_index(paths=corpus)
+    indexed = session_index.indexed_fingerprints()
+    assert set(indexed) == {str(p.resolve()) for p in corpus}
+    assert indexed[str(corpus[1].resolve())] == session_index.source_fingerprint(corpus[1])
+
+    with corpus[1].open("a") as f:
+        f.write(json.dumps({"role": "assistant", "content": "later"}) + "\n")
+    assert session_index.indexed_fingerprints()[str(corpus[1].resolve())] != (
+        session_index.source_fingerprint(corpus[1])
+    )
+
+
 # -- permissions -------------------------------------------------------------
 
 

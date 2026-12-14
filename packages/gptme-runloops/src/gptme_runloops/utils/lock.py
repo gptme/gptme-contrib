@@ -32,6 +32,7 @@ class RunLoopLock:
         self.lock_file = self.lock_dir / f"gptme-{lock_name}.lock"
         self.lock_fd: int | None = None
         self._work_description: str | None = None  # Description of work for calendar
+        self._recorded = False  # Whether ACQUIRED was written to the history log
 
         # Ensure lock directory exists
         self.lock_dir.mkdir(parents=True, exist_ok=True)
@@ -76,18 +77,26 @@ class RunLoopLock:
             # Don't fail lock operation if history logging fails
             print(f"Warning: Failed to log lock history: {e}")
 
-    def acquire(self, wait: bool = False, timeout: int = 60) -> bool:
+    def acquire(
+        self, wait: bool = False, timeout: int = 60, record: bool = True
+    ) -> bool:
         """Acquire the lock.
 
         Args:
             wait: If True, retry for up to timeout seconds. If False, try once.
             timeout: Maximum seconds to wait for lock (only if wait=True)
+            record: If False, hold the lock without a history (calendar) entry.
+                A later ``acquire()`` with ``record=True`` on the held lock
+                writes the deferred ACQUIRED entry.
 
         Returns:
             True if lock acquired, False otherwise
         """
         if self.lock_fd is not None:
-            # Already have lock
+            # Already have lock; record it now if an earlier acquire was quiet.
+            if record and not self._recorded:
+                self._log_history("ACQUIRED")
+                self._recorded = True
             return True
 
         # Open lock file (create if doesn't exist)
@@ -116,7 +125,9 @@ class RunLoopLock:
                 self.lock_fd = fd
 
                 # Log to history for calendar generation
-                self._log_history("ACQUIRED")
+                if record:
+                    self._log_history("ACQUIRED")
+                    self._recorded = True
 
                 return True
 
@@ -143,8 +154,9 @@ class RunLoopLock:
             return
 
         try:
-            # Log to history before releasing
-            self._log_history("RELEASED")
+            # Log to history before releasing (only if ACQUIRED was logged)
+            if self._recorded:
+                self._log_history("RELEASED")
 
             # Truncate lockfile contents BEFORE releasing flock — keeps the file
             # honest for diagnostic readers ("cat lockfile" returns empty when no
@@ -160,6 +172,7 @@ class RunLoopLock:
             os.close(self.lock_fd)
         finally:
             self.lock_fd = None
+            self._recorded = False
 
     def __enter__(self) -> "RunLoopLock":
         """Context manager entry."""

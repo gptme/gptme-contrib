@@ -3539,6 +3539,31 @@ def test_contrib_basename_collision_ignores_rename_source(
         assert "gptme-other" in collision[0] and "gptme-contrib-lib" not in collision[0]
 
 
+@pytest.mark.parametrize("modified,expect_collision", [(True, False), (False, True)])
+def test_contrib_basename_collision_uses_pr_file_status(
+    tmp_path: Path, modified: bool, expect_collision: bool
+) -> None:
+    """contrib#2839: remote.py was added by #2836, so a lagging checker
+    checkout lacks it. A file the PR lists as modified is maintenance and must
+    not route as a basename collision; an added one still does."""
+    path = "packages/gptme-coordination/src/gptme_coordination/remote.py"
+    with (
+        patch.object(
+            self_merge_check,
+            "_contrib_existing_src_basenames",
+            return_value={"remote.py": frozenset({"gptme-agent-events"})},
+        ),
+        patch.object(self_merge_check, "_contrib_repo_root", return_value=tmp_path),
+    ):
+        _category, reasons = self_merge_check.contrib_classify_category(
+            [path],
+            "gptme/gptme-contrib",
+            modified_paths=[path] if modified else [],
+        )
+    collision = [r for r in reasons if "basename collides" in r]
+    assert bool(collision) is expect_collision, reasons
+
+
 def test_contrib_basename_collision_new_file_in_existing_package_routes() -> None:
     """A brand-new src file inside an already-allowed package still routes
     when its basename exists in another package — the skip is existence,

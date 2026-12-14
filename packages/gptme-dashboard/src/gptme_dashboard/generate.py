@@ -20,6 +20,8 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections import Counter
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
@@ -33,6 +35,15 @@ from markdown_it import MarkdownIt
 from pygments import highlight  # type: ignore[import-untyped]
 from pygments.formatters import HtmlFormatter  # type: ignore[import-untyped]
 from pygments.lexers import TextLexer, get_lexer_by_name  # type: ignore[import-untyped]
+
+from .task_stores import (
+    build_dependency_maps,
+    get_task_stores as _get_task_stores,
+    reject_casefolded_task_id_collisions,
+    resolve_dependency_links,
+    task_source_path as _task_source_path,
+    validate_store_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -336,11 +347,15 @@ def plugin_page_path(plugin_path: str) -> str:
     return (Path(plugin_path) / "index.html").as_posix()
 
 
-def task_page_path(task_id: str) -> str:
-    """Convert a task ID to its detail page URL path.
+def task_page_path(task_id: str, store: str = "") -> str:
+    """Convert a task ID (and optional store name) to its detail page URL path.
 
     E.g. task_id='my-task' -> 'tasks/my-task.html'
+         task_id='my-task', store='work' -> 'tasks/work/my-task.html'
     """
+    if store:
+        validate_store_name(store)
+        return f"tasks/{store}/{task_id}.html"
     return f"tasks/{task_id}.html"
 
 
@@ -783,7 +798,7 @@ def _format_age(days: int | None) -> str:
     return f"{days // 365}y"
 
 
-def _task_to_dict(md_file: Path) -> dict | None:
+def _task_to_dict(md_file: Path, store: str = "", workspace: Path | None = None) -> dict | None:
     """Parse a single task file into a dashboard dict (manual fallback)."""
     fm, body = parse_frontmatter(md_file)
     if not fm:
@@ -797,7 +812,7 @@ def _task_to_dict(md_file: Path) -> dict | None:
         tags = [tags]
     elif not isinstance(tags, list):
         tags = []
-    tags = [str(t) for t in tags]
+    tags = [str(t) for t in tags]  # full list; templates cap what they display
     assigned_to = str(fm.get("assigned_to", "") or "")
     next_action = str(fm.get("next_action", "") or "")
     waiting_for = str(fm.get("waiting_for", "") or "")
@@ -812,12 +827,18 @@ def _task_to_dict(md_file: Path) -> dict | None:
     depends = [str(d) for d in raw_depends]
 
     age_days = _age_days(created)
+    source_path = (
+        _task_source_path(md_file, workspace, store=store)
+        if workspace is not None
+        else (f"tasks/{store}/{md_file.name}" if store else f"tasks/{md_file.name}")
+    )
     return {
         "id": md_file.stem,
+        "store": store,
         "title": title,
         "state": state,
         "priority": priority,
-        "tags": tags[:5],
+        "tags": tags,
         "assigned_to": assigned_to,
         "next_action": next_action,
         "waiting_for": waiting_for,
@@ -827,27 +848,39 @@ def _task_to_dict(md_file: Path) -> dict | None:
         "depends": depends,
         "age_days": age_days,
         "age_label": _format_age(age_days),
-        "path": f"tasks/{md_file.name}",
+        "path": source_path,
         "body": body,
-        "page_url": task_page_path(md_file.stem),
+        "page_url": task_page_path(md_file.stem, store=store),
     }
 
 
-def scan_tasks(workspace: Path) -> list[dict]:
-    """Scan task files from the workspace tasks directory.
+def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[dict]:
+    """Scan task files from the workspace tasks directory or configured task stores.
+
+    Only when ``task_stores_from_env=True`` and ``GPTODO_TASKS_PATH`` configures
+    named stores (and ``GPTODO_TASKS_DIR`` is unset), merges every store,
+    tagging each task with ``store`` and routing
+    detail pages to ``tasks/<store>/<id>.html``.  In the single-store case,
+    reads ``workspace / "tasks"`` with ``store == ""`` and ``tasks/<id>.html``.
 
     Uses ``gptodo.utils.load_tasks`` when available for proper type coercion and
     state normalisation (e.g. deprecated ``new`` → ``backlog``).  Falls back to
     manual YAML parsing when gptodo is not installed.
 
-    Returns a list of dicts with ``id``, ``title``, ``state``, ``priority``,
-    ``tags``, ``assigned_to``, ``next_action``, ``waiting_for``, ``created``,
-    ``waiting_since``, ``task_type``, ``depends``, ``age_days``, ``age_label``,
-    ``path``, ``body``, and ``page_url`` keys, sorted by state priority then title.
+    Returns a list of dicts with ``id``, ``store``, ``title``, ``state``,
+    ``priority``, ``tags``, ``assigned_to``, ``next_action``, ``waiting_for``,
+    ``created``, ``waiting_since``, ``task_type``, ``depends``, ``age_days``,
+    ``age_label``, ``path``, ``body``, and ``page_url`` keys, sorted by state
+    priority then title.
     """
-    tasks_dir = workspace / "tasks"
-    if not tasks_dir.is_dir():
-        return []
+    stores = _get_task_stores() if task_stores_from_env else None
+    if stores is not None:
+        store_dirs: list[tuple[str, Path]] = [(name, d) for name, d in stores if d.is_dir()]
+    else:
+        tasks_dir = workspace / "tasks"
+        if not tasks_dir.is_dir():
+            return []
+        store_dirs = [("", tasks_dir)]
 
     tasks: list[dict] = []
 
@@ -857,65 +890,68 @@ def scan_tasks(workspace: Path) -> list[dict]:
     except ImportError:
         pass
 
-    if _gptodo_load_tasks is not None:
-        for t in _gptodo_load_tasks(tasks_dir):
-            if t.path.name.lower() in ("readme.md", "index.md"):
-                continue
-            if not t.metadata:
-                continue  # Skip files without YAML frontmatter
-            # Title lives in the markdown body, not in TaskInfo.
-            # Read the file once to avoid a second parse_frontmatter call.
-            content = t.path.read_text(errors="replace")
-            try:
-                body = split_frontmatter(content)[1]
-            except ValueError:
-                body = ""
-            title = extract_title(body, t.name.replace("-", " ").title())
-            raw_tags = t.tags or []
-            if isinstance(raw_tags, str):
-                raw_tags = [raw_tags]
-            tags = [str(tag) for tag in raw_tags][:5]
-            meta = t.metadata or {}
-            created = _parse_date_field(meta.get("created"))
-            waiting_since = _parse_date_field(meta.get("waiting_since"))
-            task_type = str(meta.get("task_type", "") or "").lower()
-            raw_depends = meta.get("depends", [])
-            if isinstance(raw_depends, str):
-                raw_depends = [raw_depends]
-            elif not isinstance(raw_depends, list):
-                raw_depends = []
-            depends = [str(d) for d in raw_depends]
-            age_days = _age_days(created)
-            tasks.append(
-                {
-                    "id": t.name,
-                    "title": title,
-                    "state": (t.state or "backlog").lower(),
-                    "priority": (t.priority or "").lower(),
-                    "tags": tags,
-                    "assigned_to": t.assigned_to or "",
-                    "next_action": str(meta.get("next_action", "") or ""),
-                    "waiting_for": str(meta.get("waiting_for", "") or ""),
-                    "created": created,
-                    "waiting_since": waiting_since,
-                    "task_type": task_type,
-                    "depends": depends,
-                    "age_days": age_days,
-                    "age_label": _format_age(age_days),
-                    "path": f"tasks/{t.path.name}",
-                    "body": body,
-                    "page_url": task_page_path(t.name),
-                }
-            )
-    else:
-        # gptodo not installed — fall back to manual frontmatter parsing
-        for md_file in sorted(tasks_dir.glob("*.md")):
-            if md_file.name.lower() in ("readme.md", "index.md"):
-                continue
-            entry = _task_to_dict(md_file)
-            if entry is not None:
-                tasks.append(entry)
+    for store_name, tasks_dir in store_dirs:
+        if _gptodo_load_tasks is not None:
+            for t in _gptodo_load_tasks(tasks_dir):
+                if t.path.name.lower() in ("readme.md", "index.md"):
+                    continue
+                if not t.metadata:
+                    continue  # Skip files without YAML frontmatter
+                # Title lives in the markdown body, not in TaskInfo.
+                # Read the file once to avoid a second parse_frontmatter call.
+                content = t.path.read_text(errors="replace")
+                try:
+                    body = split_frontmatter(content)[1]
+                except ValueError:
+                    body = ""
+                title = extract_title(body, t.name.replace("-", " ").title())
+                raw_tags = t.tags or []
+                if isinstance(raw_tags, str):
+                    raw_tags = [raw_tags]
+                tags = [str(tag) for tag in raw_tags]  # full list; templates cap display
+                meta = t.metadata or {}
+                created = _parse_date_field(meta.get("created"))
+                waiting_since = _parse_date_field(meta.get("waiting_since"))
+                task_type = str(meta.get("task_type", "") or "").lower()
+                raw_depends = meta.get("depends", [])
+                if isinstance(raw_depends, str):
+                    raw_depends = [raw_depends]
+                elif not isinstance(raw_depends, list):
+                    raw_depends = []
+                depends = [str(d) for d in raw_depends]
+                age_days = _age_days(created)
+                tasks.append(
+                    {
+                        "id": t.name,
+                        "store": store_name,
+                        "title": title,
+                        "state": (t.state or "backlog").lower(),
+                        "priority": (t.priority or "").lower(),
+                        "tags": tags,
+                        "assigned_to": t.assigned_to or "",
+                        "next_action": str(meta.get("next_action", "") or ""),
+                        "waiting_for": str(meta.get("waiting_for", "") or ""),
+                        "created": created,
+                        "waiting_since": waiting_since,
+                        "task_type": task_type,
+                        "depends": depends,
+                        "age_days": age_days,
+                        "age_label": _format_age(age_days),
+                        "path": _task_source_path(t.path, workspace, store=store_name),
+                        "body": body,
+                        "page_url": task_page_path(t.name, store=store_name),
+                    }
+                )
+        else:
+            # gptodo not installed — fall back to manual frontmatter parsing
+            for md_file in sorted(tasks_dir.glob("*.md")):
+                if md_file.name.lower() in ("readme.md", "index.md"):
+                    continue
+                entry = _task_to_dict(md_file, store=store_name, workspace=workspace)
+                if entry is not None:
+                    tasks.append(entry)
 
+    reject_casefolded_task_id_collisions(tasks)
     tasks.sort(key=lambda t: (_STATE_ORDER.get(t["state"], 99), t["title"]))
     return tasks
 
@@ -1297,7 +1333,20 @@ def scan_community_plugins(workspace: Path) -> list[dict]:
         return []
     try:
         data = json.loads(json_path.read_text())
-        return list(data.get("entries", []))
+        entries = list(data.get("entries", []))
+        for entry in entries:
+            if not isinstance(entry, dict) or "url" not in entry:
+                continue
+            value = entry["url"]
+            url = value.strip() if isinstance(value, str) else ""
+            try:
+                parsed = urlparse(url)
+                valid = parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+            except ValueError:
+                valid = False
+            # Keep extension metadata visible even when its link is unusable.
+            entry["url"] = url if valid else ""
+        return entries
     except Exception as exc:
         logger.warning("Failed to load %s: %s", json_path, exc)
         return []
@@ -1807,6 +1856,8 @@ def collect_workspace_data(
     include_sessions: bool = False,
     sessions_days: int = 30,
     omit_terminal_tasks: bool = True,
+    *,
+    task_stores_from_env: bool = False,
 ) -> dict:
     """Collect all workspace data into a dict suitable for JSON export or rendering.
 
@@ -1931,10 +1982,11 @@ def collect_workspace_data(
             journal["gh_url"] = github_blob_url(gh_repo_url, journal["path"])
 
     # Scan tasks
-    tasks = scan_tasks(workspace)
+    tasks = scan_tasks(workspace, task_stores_from_env=task_stores_from_env)
     if gh_repo_url:
         for task in tasks:
-            task["gh_url"] = github_blob_url(gh_repo_url, task["path"])
+            if task["path"]:
+                task["gh_url"] = github_blob_url(gh_repo_url, task["path"])
 
     # Filter terminal tasks to bound payload size.
     # done/cancelled tasks are the vast majority in mature workspaces; they are
@@ -2016,6 +2068,24 @@ def collect_workspace_data(
     }
 
 
+_KNOWN_PRIORITIES = ("high", "medium", "low")
+
+
+def _priority_options(priorities: Iterable[str]) -> list[str]:
+    """Priority chips for the task index, in sort order.
+
+    Known priorities come first, then any other value present (e.g. ``urgent``)
+    alphabetically, then ``""`` (no priority) last. Every present value gets a
+    chip, so pressing a chip never hides a task that no chip can bring back.
+    A literal ``none`` priority is no priority: the URL already uses ``none``
+    as the token for ``""``, so a separate chip could not round-trip.
+    """
+    present = {"" if p == "none" else p for p in priorities}
+    known = [p for p in _KNOWN_PRIORITIES if p in present]
+    other = sorted(present - set(_KNOWN_PRIORITIES) - {""})
+    return known + other + ([""] if "" in present else [])
+
+
 def generate(
     workspace: Path,
     output: Path,
@@ -2026,6 +2096,7 @@ def generate(
     omit_terminal_tasks: bool = True,
     *,
     codesize: dict | None = None,
+    task_stores_from_env: bool = False,
 ) -> dict:
     """Generate static HTML dashboard from workspace.
 
@@ -2051,6 +2122,7 @@ def generate(
         include_sessions=include_sessions,
         sessions_days=sessions_days,
         omit_terminal_tasks=omit_terminal_tasks,
+        task_stores_from_env=task_stores_from_env,
     )
 
     if codesize is not None:
@@ -2126,9 +2198,9 @@ def generate(
 
     # Dependency IDs are not necessarily generated pages: archived tasks are
     # omitted by the scanner. Prefer emitted pages, then existing source files.
-    dependency_urls = {task["id"]: task["page_url"] for task in data["tasks"]}
+    dependency_urls, dependency_urls_by_store = build_dependency_maps(data["tasks"])
     dependency_sources: dict[str, str] = {}
-    if gh_repo_url:
+    if gh_repo_url and (workspace / "tasks").is_dir():
         for path in sorted((workspace / "tasks").rglob("*.md")):
             dependency_sources.setdefault(
                 path.stem, github_blob_url(gh_repo_url, path.relative_to(workspace).as_posix())
@@ -2137,20 +2209,14 @@ def generate(
     # Generate per-task detail pages
     task_template = env.get_template("task.html")
     for task in data["tasks"]:
-        # page_url is e.g. "tasks/my-task.html" (depth=1) → root_prefix="../"
         depth = len(Path(task["page_url"]).parts) - 1
         root_prefix = "../" * depth
         task_html = task_template.render(
             workspace_name=data["workspace_name"],
             task=task,
-            dependency_links={
-                dep: (
-                    root_prefix + dependency_urls[dep]
-                    if dep in dependency_urls
-                    else dependency_sources.get(dep, "")
-                )
-                for dep in task["depends"]
-            },
+            dependency_links=resolve_dependency_links(
+                task, root_prefix, dependency_urls, dependency_urls_by_store, dependency_sources
+            ),
             body_html=render_body_html(
                 task["body"],
                 source_path=task.get("path", ""),
@@ -2190,10 +2256,18 @@ def generate(
                 duplicate_index += 1
             used_state_slugs.add(state_slug)
             task_groups.append({"state": state, "state_slug": state_slug, "tasks": list(group)})
+        tag_counts = Counter(tag for task in data["tasks"] for tag in task["tags"])
         tasks_index_html = tasks_index_template.render(
             workspace_name=data["workspace_name"],
             tasks=data["tasks"],
             task_groups=task_groups,
+            # Filter-control options for the client-side filter/sort toolbar.
+            tag_counts=sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])),
+            assignees=sorted(
+                {task["assigned_to"] for task in data["tasks"] if task["assigned_to"]}
+            ),
+            priorities=_priority_options(task["priority"] for task in data["tasks"]),
+            stores=sorted({task["store"] for task in data["tasks"] if task.get("store")}),
             root_prefix="../",
         )
         tasks_index_path = output / "tasks" / "index.html"
@@ -2338,6 +2412,7 @@ def generate_json(
     _data: dict | None = None,
     *,
     codesize: dict | None = None,
+    task_stores_from_env: bool = False,
 ) -> str:
     """Generate JSON data dump from workspace.
 
@@ -2354,6 +2429,7 @@ def generate_json(
             include_sessions=include_sessions,
             sessions_days=sessions_days,
             omit_terminal_tasks=omit_terminal_tasks,
+            task_stores_from_env=task_stores_from_env,
         )
     )
     # Exclude large fields (body, all_keywords) from JSON export — they are only

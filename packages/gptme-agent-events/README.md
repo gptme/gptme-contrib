@@ -88,6 +88,14 @@ cwd or commit directory, plus `--repo DIR`):
   `commit` events;
 - `update by push` entries under `logs/refs/remotes/` become `push` events.
 
+Full rediscovery also checks a bounded tail of old, untracked remote reflogs:
+filesystem mtimes can lag the event timestamps. Recent pushes are recovered even
+without a saved offset; genuinely historical logs do not acquire retained
+cursors. This adds cold-tail I/O on full sweeps, not on ordinary hot polls.
+If both a log's cursor and replay guard have been discarded (for example after
+removal), recovery may replay earlier pushes within the registration window;
+subsequent sweeps do not replay them again.
+
 Commits are attributed to sessions through their `Git-Session-Id` trailer, and a
 push through the trailer of the commit it pushed. When the trailer names a
 session the follower has seen, the event takes that session's harness;

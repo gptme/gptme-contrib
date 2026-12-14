@@ -24,6 +24,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import click
 
+from .drift_cli import drift
+
 from .cc_session_data import fetch_cc_session_stats_range
 from .generator import (
     JOURNAL_DIR,
@@ -1247,6 +1249,9 @@ def stats() -> None:
             click.echo(f"  {level}: {count}")
         else:
             click.echo(f"  {level}: 0")
+
+
+cli.add_command(drift)
 
 
 def main() -> None:

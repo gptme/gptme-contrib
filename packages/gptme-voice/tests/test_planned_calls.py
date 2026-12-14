@@ -410,6 +410,7 @@ def say(role, text):
         "Okay, please cancel the call.",
         "Yes please.",
         "Uh, yeah, sounds good. Thanks.",
+        "Yes, indeed.",
     ],
 )
 def test_direct_answers_to_the_skip_question_are_accepted(tmp_path, quote):
@@ -461,6 +462,33 @@ def test_guidance_quotes_a_question_that_fulfillment_accepts(tmp_path):
         ]
         == "fulfilled"
     )
+
+
+@pytest.mark.parametrize(
+    "purpose,spoken",
+    [
+        ("Morning check-in", "morning check-in"),
+        ("Morning check-in", "morning check in"),
+        ("Erik's weekly review", "erik's weekly review"),
+        ("Erik's weekly review", "erik’s weekly review"),
+    ],
+)
+def test_naming_a_punctuated_purpose_answers_the_skip_question(
+    tmp_path, purpose, spoken
+):
+    plan = register(tmp_path, purpose=purpose)
+    quote = f"Yes, that covers the {spoken}."
+    transcript = [say("assistant", skip_question(plan)), say("user", quote)]
+    result = fulfill(tmp_path, plan, transcript=transcript, caller_confirmation=quote)
+    assert result.get("status") == "fulfilled", result
+
+
+def test_explicit_coverage_and_cancellation_with_a_hyphenated_purpose(tmp_path):
+    plan = register(tmp_path, purpose="Morning check-in")
+    quote = "That covers the morning check-in. No need for the later call."
+    transcript = [say("assistant", "Here is the brief."), say("user", quote)]
+    result = fulfill(tmp_path, plan, transcript=transcript, caller_confirmation=quote)
+    assert result.get("status") == "fulfilled", result
 
 
 def test_skip_question_is_owed_only_for_a_delivered_unasked_unfulfilled_plan(tmp_path):
@@ -593,3 +621,18 @@ async def test_transcript_fallback_waits_for_an_owed_question_but_still_ends(
         on_user("Wait, one more thing.", "item-2")
     await asyncio.sleep(0.15)
     assert ended == (["twilio:transcript-fallback"] if ends else [])
+
+
+def test_planned_call_guidance_defers_live_feedback(tmp_path):
+    """Early inbound standups defer feedback and new investigations to after the call."""
+    from gptme_voice.realtime.planned_calls import LIVE_FEEDBACK_DEFERRAL
+
+    guidance = planned_call_guidance([register(tmp_path)])
+    assert LIVE_FEEDBACK_DEFERRAL in guidance
+    assert "after the call" in guidance
+    assert "Do not promise automatic follow-up." in guidance
+    assert (
+        "ask the caller to record the request in their usual follow-up channel"
+        in guidance
+    )
+    assert "unless a post-call workflow is configured" not in guidance

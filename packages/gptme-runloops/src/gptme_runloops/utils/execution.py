@@ -160,10 +160,11 @@ def execute_gptme(
         # Must be set after caller env merge so it cannot be clobbered.
         run_env["GPTME_LOGS_HOME"] = str(gptme_logs_dir)
 
-        # Use tee to stream output to both terminal and log file
+        # Use tee to stream output to both terminal and log file (-a: keep the
+        # header written below; plain tee truncates it)
         # This gives us real-time journald logging AND complete log file
         # Use shlex.join for proper escaping to prevent command injection
-        cmd_with_tee = f"{shlex.join(cmd)} 2>&1 | tee {shlex.quote(str(log_file))}"
+        cmd_with_tee = f"{shlex.join(cmd)} 2>&1 | tee -a {shlex.quote(str(log_file))}"
 
         # Write header to log file first
         with log_file.open("w") as f:

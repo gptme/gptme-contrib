@@ -2941,12 +2941,11 @@ def test_prefix_ambiguity_spans_mailboxes(workspace: Path, default_count: int) -
     assert resolved is not None and resolved[1].name == "shared-ops.md"
 
 
-@pytest.mark.parametrize("reference", ["target", "target.md"])
-def test_exact_message_beats_other_mailbox_prefix(workspace: Path, reference: str) -> None:
-    _write_local(workspace / "messages" / "inbox", f"{reference}-followup.md", {})
+def test_full_filename_beats_other_mailbox_prefix(workspace: Path) -> None:
+    _write_local(workspace / "messages" / "inbox", "target.md-followup.md", {})
     inbox = agent_cli._mailbox_root("ops") / "inbox"
     _write_local(inbox, "target.md", {})
-    assert agent_cli._resolve_message(reference) == ("ops", inbox / "target.md")
+    assert agent_cli._resolve_message("target.md") == ("ops", inbox / "target.md")
 
 
 @pytest.mark.parametrize("short_form", ["stem", "prefix"])
@@ -3095,8 +3094,9 @@ def test_nested_message_keeps_relative_id(workspace: Path, use_symlink: bool) ->
     assert state is not None and state.state == MessageState.COMPLETED
 
 
-def test_exact_filename_precedes_stem_expansion(workspace: Path) -> None:
+def test_suffixless_file_does_not_precede_stem_expansion(workspace: Path) -> None:
     inbox = workspace / "messages" / "inbox"
-    _write_local(inbox, "target", {"subject": "exact"})
-    _write_local(agent_cli._mailbox_root("ops") / "inbox", "target.md", {"subject": "stem"})
-    assert agent_cli._resolve_message("target") == ("default", inbox / "target")
+    _write_local(inbox, "target", {"subject": "not a message"})
+    ops_inbox = agent_cli._mailbox_root("ops") / "inbox"
+    _write_local(ops_inbox, "target.md", {"subject": "stem"})
+    assert agent_cli._resolve_message("target") == ("ops", ops_inbox / "target.md")

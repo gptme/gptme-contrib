@@ -75,6 +75,27 @@ if window:
 now + 24 h (those windows are relative to the key, so there is no calendar
 boundary to target), and `credits` to now + 4 h.
 
+### Symlinks, locking, and trusted paths
+
+Block writers and the circuit breaker resolve symlinks before deriving the
+sibling `.lock` file and atomic-replace target. Writing through an alias keeps
+the symlink intact; clearing a block through it removes the target, leaving a
+dangling link. A later write recreates the target. `write_block` returns the
+caller-supplied path, not the resolved target.
+
+Paths, their parent directories, and their symlink targets must be trusted by
+the caller. These APIs are not a sandbox: a write can replace, and a clear can
+delete, any resolved target writable by the process. Do not use state paths in
+directories where untrusted users can create or retarget symlinks. Targets are
+not confined to the state directory, so intentional cross-directory aliases
+remain supported.
+
+The never-shorten concurrency guarantee requires all writers to cooperate.
+An external writer must resolve the target and hold an exclusive POSIX lock on
+`<resolved-target>.lock` for the entire read-compare-write operation, using an
+atomic replacement for the write. This package provides no shell writer; a
+legacy shell writer that bypasses this protocol is not serialized with it.
+
 ## Block files
 
 All files live in one state directory chosen by the caller (conventionally

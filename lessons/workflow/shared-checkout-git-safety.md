@@ -47,7 +47,7 @@ git show origin/master:path/to/file.py
 ```
 
 ## Setup
-Run `scripts/git/setup-shared-checkout.sh [REPO]` once per shared checkout (`--check` to verify). It sets `safety.sharedCheckout`, `pull.ff=only` and local `rebase/merge.autoStash=false`, and installs a pre-commit hook that serializes commits and runs hooks on staged files only, so it never stashes. For Claude Code, add `scripts/claude-code-hooks/shared-checkout-git-guard.py` as a PreToolUse Bash hook: it denies the commands above in marked checkouts and stash-stack writes in any repo with linked worktrees.
+Run `scripts/git/setup-shared-checkout.sh [REPO]` once per shared checkout (`--check` to verify). It sets `safety.sharedCheckout`, `pull.ff=only` and local `rebase/merge.autoStash=false`, and installs a pre-commit hook that serializes commits and runs hooks on staged files only, so it never stashes. For Claude Code, add `scripts/claude-code-hooks/shared-checkout-git-guard.py` as a PreToolUse Bash hook: it denies the commands above in marked checkouts, broad staging in any repo, and stash-stack writes in any repo with linked worktrees.
 
 ## Recovery
 If work went missing, look before acting: `git stash list`, `git fsck --unreachable | grep commit` (dangling stash commits), and `git show <stash>^3` for the untracked part of a `stash -u`. Apply with `git stash apply <sha>`, never `pop`, and only after checking the entry is yours.

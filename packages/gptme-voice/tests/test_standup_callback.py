@@ -509,6 +509,28 @@ def test_placed_at_anchor_does_not_revive_expired_callback(
     )
 
 
+def test_callback_with_pending_plan_does_not_defer_live_feedback(callback_case):
+    from gptme_voice.realtime.planned_calls import (
+        LIVE_FEEDBACK_DEFERRAL,
+        register_planned_call,
+    )
+
+    run, _, _, _, state, _, brief = callback_case
+    register_planned_call(
+        str(state.parent),
+        "early-test",
+        PHONE,
+        (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        "Daily standup",
+        brief,
+    )
+    cfg = run()
+    assert "attempted to reach" in cfg.instructions.lower()
+    assert "early-test" in cfg.instructions
+    assert any(tool.get("name") == "fulfill_planned_call" for tool in cfg.extra_tools)
+    assert LIVE_FEEDBACK_DEFERRAL not in cfg.instructions
+
+
 def test_early_inbound_receives_pending_brief_without_outbound_call(callback_case):
     run, _, _, requests, state, _, brief = callback_case
     (state / "voice-calls/last-standup-call-sid.txt").unlink()
@@ -531,6 +553,7 @@ def test_early_inbound_receives_pending_brief_without_outbound_call(callback_cas
     assert MARKER in cfg.instructions
     assert "standup-test" in cfg.instructions
     assert "attempted to reach" not in cfg.instructions.lower()
+    assert server_mod.LIVE_FEEDBACK_DEFERRAL in cfg.instructions
     assert any(tool.get("name") == "fulfill_planned_call" for tool in cfg.extra_tools)
     assert not requests
 

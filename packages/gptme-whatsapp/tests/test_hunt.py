@@ -4,6 +4,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -115,3 +117,81 @@ def test_percent_in_bridge_path_is_escaped_as_specifier(monkeypatch, tmp_path):
         assert "100%%" in value, f"{key} did not escape the percent: {value}"
         # No lone '%' left for systemd to expand as a specifier.
         assert not re.search(r"(?<!%)%(?!%)", value), value
+
+
+def _load_setup_copy(tmp_path, with_bundled_node):
+    """Import a copy of setup.py laid out like site-packages (no sibling node/)."""
+    import importlib.util
+    import shutil
+
+    pkg = tmp_path / "site-packages" / "gptme_whatsapp"
+    pkg.mkdir(parents=True)
+    shutil.copy(wa_setup.__file__, pkg / "setup.py")
+    if with_bundled_node:
+        (pkg / "node").mkdir()
+        (pkg / "node" / "index.js").write_text("")
+    spec = importlib.util.spec_from_file_location("_wa_setup_copy", pkg / "setup.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, pkg
+
+
+def test_node_dir_prefers_bundled_copy_in_installed_package(tmp_path):
+    mod, pkg = _load_setup_copy(tmp_path, with_bundled_node=True)
+    assert mod.NODE_DIR == (pkg / "node").resolve()
+    assert (mod.NODE_DIR / "index.js").is_file()
+
+
+def test_node_dir_falls_back_to_source_checkout_layout(tmp_path):
+    mod, pkg = _load_setup_copy(tmp_path, with_bundled_node=False)
+    assert mod.NODE_DIR == (pkg.resolve().parents[1] / "node")
+
+
+def test_wheel_only_ships_bridge_sources(tmp_path):
+    """Building from a used checkout must not ship dependencies or login state."""
+    root = Path(__file__).resolve().parents[1]
+    project = tmp_path / "project"
+    shutil.copytree(
+        root, project, ignore=shutil.ignore_patterns("node", ".venv", "dist")
+    )
+    # Copy tracked source inputs only, never real login state from the checkout.
+    node = project / "node"
+    node.mkdir()
+    for source in (root / "node").iterdir():
+        if source.is_file() and (
+            source.suffix == ".js" or source.name == "package.json"
+        ):
+            shutil.copyfile(source, node / source.name)
+    for name in (
+        "node_modules/dependency/index.js",
+        ".wwebjs_auth/session/credentials.json",
+        ".wwebjs_cache/cache.html",
+        ".env",
+        "unexpected.js",
+    ):
+        artifact = node / name
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text("synthetic local state; must not be distributed")
+
+    subprocess.run(
+        [sys.executable, "-m", "hatchling", "build", "-t", "wheel"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    with zipfile.ZipFile(next((project / "dist").glob("*.whl"))) as wheel:
+        bridge_files = {
+            name.removeprefix("gptme_whatsapp/node/")
+            for name in wheel.namelist()
+            if name.startswith("gptme_whatsapp/node/")
+        }
+        assert bridge_files == {
+            "index.js",
+            "claude-session.js",
+            "gptme-reply.js",
+            "serial-queue.js",
+            "package.json",
+        }

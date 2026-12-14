@@ -109,3 +109,76 @@ def test_merge_gate_imports_the_shared_predicate() -> None:
     )
     assert gate.__name__ == blocking_shortfall.__name__
     assert gate.__code__.co_code == blocking_shortfall.__code__.co_code
+
+
+def test_block_p2_makes_an_open_p2_block_until_disposed() -> None:
+    # Operator decision 2026-12-07: the self-merge gate blocks on any open finding.
+    assert blocking_shortfall([_row(severity="P2")], block_p2=True)[0]["reason"] == (
+        "P2 finding is not resolved"
+    )
+    assert blocking_shortfall([_row(severity="P3")], block_p2=True)
+    assert (
+        blocking_shortfall(
+            [_row(severity="P2", isResolved=True, replied=True)], block_p2=True
+        )
+        == []
+    )
+    assert (
+        blocking_shortfall(
+            [_row(severity="P2", disposition={"reason": "won't fix"})], block_p2=True
+        )
+        == []
+    )
+
+
+def test_block_p2_exempts_reviewer_demoted_non_blocking_rows() -> None:
+    # Round-cap and round-2+ test-file demotions have no thread to reply on.
+    assert (
+        blocking_shortfall([_row(severity="P2", non_blocking=True)], block_p2=True)
+        == []
+    )
+    # The exemption never reaches P0/P1 or an unreadable severity.
+    assert blocking_shortfall([_row(severity="P1", non_blocking=True)], block_p2=True)
+    assert blocking_shortfall([_row(severity=None, non_blocking=True)], block_p2=True)
+
+
+def test_fresh_blocking_finding_overrides_carried_demotion() -> None:
+    from gptme_review.policy import carried_non_blocking_findings
+
+    fp = "abcdef123456"
+    previous = {
+        "sha": "a" * 12,
+        "non_blocking_findings": [
+            {"fp": fp, "severity": "P2", "non_blocking": True},
+        ],
+    }
+    final = {"sha": "a" * 12, "findings": [{"fp": fp, "severity": "P2"}]}
+    assert carried_non_blocking_findings(previous, final, "a" * 40) == []
+
+
+def test_reopened_retired_p2_overrides_demotion_at_gate() -> None:
+    row = _row(severity="P2", non_blocking=True, retired_unchanged=True)
+    assert blocking_shortfall([row], block_p2=True)[0]["reason"] == (
+        "P2 finding is not resolved"
+    )
+    row["isResolved"] = True
+    assert blocking_shortfall([row], block_p2=True) == []
+    # Other consumers retain the existing P0/P1-only contract.
+    row["isResolved"] = False
+    assert blocking_shortfall([row]) == []
+
+
+def test_gate_demotion_selection_shares_writer_override_contract() -> None:
+    from gptme_review.policy import non_blocking_finding_fps
+
+    fp = "abcdef123456"
+    marker = {
+        "findings": [{"fp": fp, "severity": "P2"}],
+        "non_blocking_findings": [
+            {"fp": fp, "severity": "P2", "non_blocking": True},
+        ],
+    }
+    assert non_blocking_finding_fps(marker, review_current=True) == set()
+    marker["findings"] = []
+    assert non_blocking_finding_fps(marker, review_current=True) == {fp}
+    assert non_blocking_finding_fps(marker, review_current=False) == set()

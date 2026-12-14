@@ -21,7 +21,6 @@ Plugins that add tools and hooks to [gptme](https://github.com/gptme/gptme): age
 | Plugin | What it does | Package | Entry point |
 |--------|--------------|---------|-------------|
 | [gptme-retrieval](./gptme-retrieval/README.md) | Automatic RAG: before each step, queries qmd, [gptme-rag](../packages/gptme-rag/README.md), grep or a custom command and injects new, deduplicated matches | `gptme_retrieval` | yes |
-| [gptme-user-memories](./gptme-user-memories/README.md) | ChatGPT-style long-term memory: extracts facts about the user at session end into a local Markdown file (plus a backfill CLI) | `gptme_user_memories` | yes |
 | [gptme-ace](./gptme-ace/README.md) | Agentic Context Engineering for lessons: hybrid keyword + semantic retrieval, embedding dedup, and a pipeline that turns session logs into reviewable lesson deltas | `gptme_ace` | yes |
 | [gptme-attention-tracker](./gptme-attention-tracker/README.md) | Keyword-activated HOT/WARM/COLD attention scores with decay for workspace files, plus per-turn context-usage history | `gptme_attention_tracker` | no |
 
@@ -76,7 +75,7 @@ paths = ["path/to/gptme-contrib/plugins/gptme-lsp"]
 enabled = ["gptme_lsp"]   # optional allowlist; omit or leave empty to enable everything discovered
 ```
 
-Pointing `paths` at the whole `plugins/` directory also discovers the tool plugins, but the allowlist then matches directory names (`gptme-lsp`) rather than package names.
+Pointing `paths` at the whole `plugins/` directory also discovers every plugin with its tools, hooks and commands (gptme after gptme/gptme#5884; gptme 0.39.x and earlier load only the tools in this mode, so `gptme-lsp`'s post-save hook needs the per-plugin path above). The allowlist then matches directory names (`gptme-lsp`) rather than package names.
 
 Plugin dependencies, extras and config keys differ. Each plugin's README has its exact install line and settings.
 

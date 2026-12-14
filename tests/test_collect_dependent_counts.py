@@ -221,3 +221,45 @@ def test_a_repeated_workspace_is_counted_once(tmp_path: Path) -> None:
     out = json.loads((tmp_path / "out.json").read_text())
     assert out["repos_scanned"] == 1
     assert out["counts"] == {"gptodo": 1}
+
+
+def test_publishes_dev_only_dependents_from_whole_manifests(tmp_path: Path) -> None:
+    """The publishing script uses the same manifest contract as the dashboard."""
+    module = _load_script()
+    workspace = tmp_path / "workspace"
+    _write(
+        workspace / "pyproject.toml",
+        "[dependency-groups]\n"
+        'dev = ["gptodo", "third-party-thing", {include-group = "lint"}]\n'
+        'lint = ["gptme_rag>=1"]\n'
+        '[tool.uv]\ndev-dependencies = ["gptme-dashboard"]\n',
+    )
+    _write(
+        workspace / "packages/a/pyproject.toml",
+        '[project]\nname = "a"\ndependencies = ["gptodo"]\n',
+    )
+    checkout = tmp_path / "checkout"
+    for name in ("gptodo", "gptme-rag", "gptme-dashboard"):
+        _write(
+            checkout / f"packages/{name}/pyproject.toml",
+            f'[project]\nname = "{name}"\n',
+        )
+    output = tmp_path / "out.json"
+
+    assert (
+        module.main(
+            [
+                "--workspace",
+                str(workspace),
+                "--filter-to",
+                str(checkout),
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(output.read_text()) == {
+        "repos_scanned": 1,
+        "counts": {"gptodo": 1, "gptme-rag": 1, "gptme-dashboard": 1},
+    }

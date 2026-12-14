@@ -42,17 +42,17 @@ def test_gptme_input_excludes_cache_reads_unchanged() -> None:
 
 
 def test_codex_unknown_cache_provider_bills_cached_at_input_rate_once() -> None:
-    # gpt-6-astra has no verified cache multiplier: cached input is charged at
+    # An unrecognized model has no cache multiplier: cached input is charged at
     # the full input rate exactly once (no double count, no invented discount).
     # Non-vacuous: without the input-includes-cache adjustment the same inputs
     # bill 1_000_000*5 + 800_000*5 = $9.0; the $5.0 here requires the fix.
     cost = estimate_session_cost(
         "codex",
-        "gpt-6-astra",
+        "unknown-model",
         input_tokens=1_000_000,
         cache_read_tokens=800_000,
         output_tokens=0,
-        config=_config("codex", "gpt-6-astra"),
+        config=_config("codex", "unknown-model"),
     )
     assert cost == pytest.approx(5.0)
 

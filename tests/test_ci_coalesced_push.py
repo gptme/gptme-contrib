@@ -144,13 +144,9 @@ def test_discovery_retains_uncovered_changes(tmp_path, kind, scenario, expected)
         else "push"
     )
     script = step["run"]
-    for key, value in {
-        "github.event_name": event,
-        "github.repository": "example/repo",
-        "github.ref_name": "master",
-        "github.run_id": "100",
-    }.items():
-        script = script.replace("${{ " + key + " }}", value)
+    # Context values come from the runner env, never ${{ }} expansion inside
+    # run: (zizmor template-injection).
+    assert "${{" not in script, "discover script expands an expression inline"
     # Run from the private tmp_path, so relative names isolate both shell
     # redirects and Python open() calls without interpolating paths into code.
     script = script.replace("/tmp/all_", "all_")
@@ -165,6 +161,10 @@ def test_discovery_retains_uncovered_changes(tmp_path, kind, scenario, expected)
             "BEFORE": before,
             "MERGE_GROUP_BASE": base,
             "GITHUB_OUTPUT": "output",
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_REPOSITORY": "example/repo",
+            "GITHUB_REF_NAME": "master",
+            "GITHUB_RUN_ID": "100",
             "SCENARIO": scenario,
             "RUNS": json.dumps(runs),
         },

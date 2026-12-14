@@ -92,6 +92,7 @@ from gptme_review.core import (
     summary_disclaims_coverage,
     suppression_entry,
 )
+from gptme_review.demotions import demoted_thread_identities
 from gptme_review.file_level_threads import post_file_level_comments
 from gptme_review.finding_anchors import (
     published_finding_comment_ids as _anchor_finding_comments,
@@ -104,6 +105,7 @@ from gptme_review.lockfile_diff import (
     condense_lockfile_section,
     is_lockfile,
 )
+from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
     EXIT_DEFERRED,
@@ -470,7 +472,10 @@ def build_marker_state(
             # fingerprint override.
             fp = str(kept_identity or suppression_entry(f)["fp"])
             severity = normalize_severity(f.get("severity"))
-        posted_entries.append({"fp": fp, "severity": severity})
+        entry: dict[str, object] = {"fp": fp, "severity": severity}
+        if f.get("non_blocking") and severity == "P2":
+            entry["non_blocking"] = True
+        posted_entries.append(entry)
     state: dict = {
         "sha": head_sha,
         "score": score,
@@ -508,6 +513,7 @@ def build_marker_state(
                 "severity": normalize_severity(f.get("severity")),
                 "class": normalize_finding_class(f.get("class")),
                 "source": str(f.get("aspect") or "model"),
+                **({"non_blocking": True} if f.get("non_blocking") else {}),
             }
             for f in all_advisories
         ]
@@ -644,6 +650,7 @@ def provisional_marker_state(
         "auto_resolved": (
             list(auto_resolved) if isinstance(auto_resolved, list) else []
         ),
+        "non_blocking_findings": final.get("non_blocking_findings") or [],
     }
     served = previous.get("served_through")
     if isinstance(served, str) and served:
@@ -914,6 +921,29 @@ def publish_review(
     if host is None:
         host = _bound_host()
     head_sha = full_sha[:12]
+    # A same-head re-review can omit a previously demoted finding. Preserve
+    # that decision separately from the fresh findings; omission must not
+    # turn a round-capped thread back into a blocker on unchanged lines.
+    final_state = dict(final_state)
+    advisories = final_state.get("advisories")
+    if isinstance(advisories, list) and any(
+        isinstance(entry, dict) and entry.get("non_blocking") is True
+        for entry in advisories
+    ):
+        aliases = demoted_thread_identities(
+            final_state,
+            _io.fetch_review_threads(repo, number),
+            reviewer_login=_io.REVIEWER_IDENTITY.login,
+            marker_namespace=_io.MARKER_NAMESPACE,
+        )
+        prior_demotions = final_state.get("non_blocking_findings")
+        final_state["non_blocking_findings"] = [
+            *(prior_demotions if isinstance(prior_demotions, list) else []),
+            *aliases,
+        ]
+    demotions = carried_non_blocking_findings(previous_state, final_state, full_sha)
+    if demotions or "non_blocking_findings" in final_state:
+        final_state["non_blocking_findings"] = demotions
     prior_publication_id = previous_state.get("publication_id")
     prior_publishing_sha = str(previous_state.get("publishing_sha") or "")
     # A receipt proves only the payload from that publication, not a fresh
@@ -2206,13 +2236,26 @@ def apply_kept_identities(
     that same severity — otherwise the score claims a P1 that ``findings``
     never publishes, and the self-merge gate refuses the contradictory marker.
 
+    A P2-only demotion (``non_blocking``: round cap, round-2+ test files) does
+    not survive being raised to P0/P1. ``apply_round_cap`` never demotes P0/P1,
+    and ``build_marker_state`` only serializes the flag on P2 entries, so a
+    P1 that kept it would be scored 4/5 (non-blocking) while the marker
+    published a plain P1 — the gate then refuses ``marker scores 4/5 but
+    publishes 0 P2 finding(s)`` on a fully disposed head. Clearing the flag
+    keeps score, verdict and marker on one severity, and the retained P1
+    thread still has to be disposed (it is a real P1 by identity).
+
     Mutated in place: ``render`` identifies inline-posted findings by object
     id (``anchored``), so replacing the dicts would silently reclassify them.
     """
     for index, finding in enumerate(findings):
         identity = kept.get(index)
         if isinstance(identity, Mapping) and identity.get("severity"):
+            severity = normalize_severity(identity["severity"])
             finding["severity"] = str(identity["severity"])
+            if severity != "P2" and finding.get("non_blocking"):
+                finding.pop("non_blocking", None)
+                finding.pop("non_blocking_reason", None)
 
 
 _RESOLVE_MUTATION = (
@@ -2336,6 +2379,7 @@ def build_disposition_rows(
     *,
     auto_resolved: Collection[str] = (),
     expected_author: str | None = None,
+    non_blocking_findings: Sequence[Mapping[str, object]] = (),
 ) -> list[dict]:
     """One row per our own finding thread, current head or not.
 
@@ -2365,6 +2409,17 @@ def build_disposition_rows(
         }
         if current_findings is not None
         else None
+    )
+    # These are projections of one review marker, not merge authorization.
+    # Hosts must pass demotions from that same marker, never an older review.
+    non_blocking_fps = non_blocking_finding_fps(
+        {
+            "findings": [
+                dict(f) for f in current_findings or () if isinstance(f, Mapping)
+            ],
+            "non_blocking_findings": [dict(f) for f in non_blocking_findings],
+        },
+        review_current=True,
     )
     rows: list[dict] = []
     for t in threads:
@@ -2397,8 +2452,9 @@ def build_disposition_rows(
             "superseded": superseded,
             "retired_unchanged": bool(fp in auto_resolved and not outdated),
             "disposition": disp,
+            "non_blocking": fp in non_blocking_fps,
         }
-        shortfalls = blocking_shortfall([row])
+        shortfalls = blocking_shortfall([row], block_p2=True)
         row["blocking"] = bool(shortfalls)
         row["shortfall"] = shortfalls[0]["reason"] if shortfalls else None
         rows.append(row)
@@ -2428,8 +2484,9 @@ def build_disposition_rows(
             "superseded": False,
             "disposition": dispositions.get(fp),
             "unanchored": True,
+            "non_blocking": fp in non_blocking_fps,
         }
-        shortfalls = blocking_shortfall([row])
+        shortfalls = blocking_shortfall([row], block_p2=True)
         row["blocking"] = bool(shortfalls)
         row["shortfall"] = (
             f"{row['severity']} finding has no inline thread (not disposed)"
@@ -3002,11 +3059,11 @@ def apply_round_cap(
     """Downgrade P2+ findings to informational once the round cap is reached.
 
     The hard round cap stops endless re-review cycles: after ``max_rounds``
-    rounds on one PR, P2+ findings no longer *block* the merge. That is a
-    merge-gating fact, and the self-merge gate already owns it
-    (``AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1}``, contrib#1405) — so the
-    reviewer must NOT suppress the findings, only stop escalating them. A P2
-    that no longer blocks is still worth reading.
+    rounds on one PR, P2+ findings no longer *block* the merge. An ordinary P2
+    does block until disposed (``blocking_shortfall(..., block_p2=True)``), so
+    the exemption comes from the ``non_blocking`` flag set here. The reviewer
+    must NOT suppress the findings, only stop escalating them: a P2 that no
+    longer blocks is still worth reading.
 
     Mutates ``findings`` in place: each P2+ finding gets ``non_blocking=True``
     so it is reported as an informational note rather than dropped into the
@@ -3423,8 +3480,10 @@ def render(
         # as a P1". That was true of a score-based gate and stopped being true
         # the same day it was written — contrib#1405 (`f440b61d`, 2026-08-11)
         # made the self-merge gate disposition-based, with
-        # AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1} and "surviving P2s never
-        # block". A 4/5 is now an acceptable head. Telling an author their P2
+        # AI_REVIEW_BLOCKING_SEVERITIES = {P0, P1}. (Since 2026-12-07 the gate
+        # also demands disposition of P2s, except reviewer-demoted
+        # ``non_blocking`` ones — that is gate policy, separate from this
+        # verdict line, which only states what was found.) Telling an author their P2
         # is merge-blocking manufactures the fix round + CI run + re-review
         # that P2 exists to avoid, which is the whole cost the test-coverage
         # rule in `build_review_prompt` is calibrated against.

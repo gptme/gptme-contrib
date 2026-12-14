@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .agy import native_full_companion
 from .deliverables import looks_like_sha
 
 # Harm category taxonomy (idea #191 — ESRRSim-inspired, 7×~3 subcategories).
@@ -153,13 +154,24 @@ def trajectory_revision_for(path: Path) -> str | None:
     """Return a cheap revision for append-only trajectory change detection.
 
     Encodes device, inode, size, and mtime so an append or rewrite is visible
-    without hashing file contents. ``None`` if ``path`` cannot be stat'd.
+    without hashing file contents. Includes agy's full companion when present.
+    ``None`` if ``path`` cannot be stat'd.
     """
     try:
         stat = path.stat()
     except OSError:
         return None
-    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+    revision = f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+    companion = native_full_companion(path)
+    if companion is not None:
+        try:
+            full_stat = companion.stat()
+        except OSError:
+            return revision
+        revision += (
+            f"|{full_stat.st_dev}:{full_stat.st_ino}:{full_stat.st_size}:{full_stat.st_mtime_ns}"
+        )
+    return revision
 
 
 # Normalize model names to short canonical forms

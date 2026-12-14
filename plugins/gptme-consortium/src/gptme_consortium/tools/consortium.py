@@ -136,7 +136,7 @@ def query_consortium(
     Args:
         question: The question or prompt to ask
         models: List of model IDs to query (defaults to frontier models)
-        arbiter: Model to use for synthesis (defaults to Claude Sonnet 4.5)
+        arbiter: Model to use for synthesis (defaults to Claude Sonnet 5.5)
         confidence_threshold: Minimum confidence for consensus (0-1)
         query_delay: Delay in seconds between model queries (default 0.5)
 
@@ -156,7 +156,7 @@ def query_consortium(
         ]
 
     if arbiter is None:
-        arbiter = "anthropic/claude-sonnet-4-5"
+        arbiter = "anthropic/claude-sonnet-5-5"
 
     # Get responses from each model with rate limiting awareness
     responses = {}
@@ -209,7 +209,7 @@ def _query_single_model(model: str, prompt: str) -> str:
     Query a single model using gptme's infrastructure.
 
     Args:
-        model: Fully qualified model name (e.g., "anthropic/claude-sonnet-4-5")
+        model: Fully qualified model name (e.g., "anthropic/claude-sonnet-5-5")
         prompt: The prompt to send to the model
 
     Returns:
@@ -394,7 +394,7 @@ Models without valid keys will gracefully fail and be excluded from consensus.
 Arguments:
 - question: The question or prompt (required)
 - models: List of model IDs to query (optional, defaults to frontier models above)
-- arbiter: Model for synthesis (optional, defaults to Claude Sonnet 4.5)
+- arbiter: Model for synthesis (optional, defaults to Claude Sonnet 5.5)
 - confidence_threshold: Minimum confidence (optional, default 0.8)
 - query_delay: Delay between queries in seconds (optional, default 0.5)
     """,

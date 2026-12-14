@@ -36,6 +36,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar, cast
 
+if __package__:
+    from . import cache_metadata
+else:
+    import cache_metadata  # type: ignore[no-redef,import-not-found]
+
 # ---------------------------------------------------------------------------
 # Language mapping
 # ---------------------------------------------------------------------------
@@ -306,6 +311,7 @@ class SymbolIndex:
 
     entries: dict[str, list[IndexEntry]] = field(default_factory=dict)
     imports: dict[str, list[ImportInfo]] = field(default_factory=dict)
+    started_at: str = field(default_factory=cache_metadata.generation_time)
 
     def lookup(self, name: str) -> list[IndexEntry]:
         """Return all definitions of ``name`` across the index."""
@@ -411,6 +417,10 @@ def _db_path(directory: str) -> str:
     except UnicodeEncodeError:
         name = "fsbytes"
     return str(_ensure_state_dir() / f"index_{name}_{h}.db")
+
+
+# See SqliteIndexCache.is_fresh: git-style racily-clean window.
+_RACY_WINDOW_S = 2.0
 
 
 def _file_mtime(path: Path) -> float:
@@ -538,6 +548,10 @@ class SqliteIndexCache:
         Returns True if:
         - The database has entries for this directory
         - All indexed files still exist and have the same mtime
+        - No indexed file is "racily clean" (mtime within ``_RACY_WINDOW_S``
+          of, or after, the last save): an edit in the same timestamp tick as
+          the previous write keeps the mtime, and files are edited in place or
+          by atomic replace, so neither size nor inode alone would catch it.
         - The discovered source set still matches the cached file set
         """
         conn = self._connect()
@@ -560,11 +574,18 @@ class SqliteIndexCache:
         ).fetchall()
         tracked = {_from_db_text(row[0]): row[1] for row in rows}
 
+        saved_at = cache_metadata.index_started_at(conn)
+        if saved_at is None:
+            return False
+        racy_threshold = saved_at - _RACY_WINDOW_S
         for filepath, cached_mtime in tracked.items():
             fp = Path(filepath)
             if not fp.exists():
                 return False
-            if _file_mtime(fp) != cached_mtime:
+            mtime = _file_mtime(fp)
+            if mtime != cached_mtime:
+                return False
+            if _RACY_WINDOW_S > 0 and mtime >= racy_threshold:
                 return False
 
         # Detect additions and removals, including files newly excluded by gitignore.
@@ -659,6 +680,10 @@ class SqliteIndexCache:
                     (_db_text(fp_str), _file_mtime(fp), self._directory),
                 )
 
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("index_started_at", index.started_at),
+        )
         last_updated = datetime.now(timezone.utc).isoformat()
         conn.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
@@ -718,7 +743,11 @@ class SqliteIndexCache:
             )
             imports.setdefault(str(file), []).append(imp)
 
-        return SymbolIndex(entries=entries, imports=imports)
+        return SymbolIndex(
+            entries=entries,
+            imports=imports,
+            started_at=cache_metadata.require_started_at(conn),
+        )
 
     def close(self) -> None:
         """Close the SQLite connection."""

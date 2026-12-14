@@ -72,7 +72,7 @@ Positions use `file:line:col` or `file:line` (1-based). The workspace root is th
 
 ### Post-save hook
 
-After gptme saves a file with a supported extension, the plugin runs a quick diagnostics pass and reports any errors in the conversation.
+After gptme saves or patches a file with a supported extension, the plugin runs a quick diagnostics pass and reports any errors in the conversation.
 
 ## Configuration
 

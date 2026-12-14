@@ -38,12 +38,12 @@ import math
 import os
 import re
 import tempfile
+import time
 from functools import lru_cache
 from pathlib import Path
 from collections.abc import Collection, Sequence
 from typing import Any
 
-import regex
 
 # ---------------------------------------------------------------------------
 # BM25 constants (calibrated on 9,025 real injections, 2026-08-05)
@@ -863,7 +863,15 @@ def _score_skill_descriptor(lesson: dict[str, Any], prompt_lower: str) -> tuple[
 # ---------------------------------------------------------------------------
 
 #: On-disk cache schema. Bump when the lesson dict shape or parsing semantics change.
-_CACHE_VERSION = 3
+_CACHE_VERSION = 4
+
+#: A file whose mtime is this close to (or after) the moment we observed it is
+#: "racily clean", as git calls it: a later write inside the same filesystem
+#: timestamp tick could keep mtime_ns and size unchanged. Such entries are parsed
+#: but never cached. 2 s covers the coarsest common granularity (FAT). This
+#: assumes the filesystem and observer clocks agree: a filesystem clock behind
+#: the observer can make a fresh file look old enough to cache.
+_RACY_WINDOW_NS = 2_000_000_000
 
 # resolved path -> (mtime_ns, size, lesson_or_None). None means parsed-but-skipped.
 _parse_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
@@ -1095,7 +1103,32 @@ def _parse_lesson_file(path: Path) -> dict[str, Any] | None:
     }
 
 
-def _cached_parse_lesson_file(path: Path) -> tuple[bool, dict[str, Any] | None]:
+class _DirRealpath:
+    """Path.resolve() for many files: a non-symlink resolves to realpath(parent)/name.
+
+    Per scan_lessons dir, so a re-pointed directory symlink is never stale.
+    """
+
+    def __init__(self) -> None:
+        self._dirs: dict[str, str] = {}
+
+    def __call__(self, path: Path) -> str:
+        p = os.fspath(path)
+        try:
+            if os.path.islink(p):
+                return str(path.resolve())
+            head, tail = os.path.split(p)
+            resolved = self._dirs.get(head)
+            if resolved is None:
+                resolved = self._dirs[head] = os.path.realpath(head)
+            return os.path.join(resolved, tail)
+        except OSError:
+            return p
+
+
+def _cached_parse_lesson_file(
+    path: Path, resolved: str | None = None
+) -> tuple[bool, dict[str, Any] | None]:
     """Return ``(readable, lesson_or_none)`` using the mtime+size cache.
 
     ``readable=False`` means the file could not be stat'd or read — the caller
@@ -1104,10 +1137,12 @@ def _cached_parse_lesson_file(path: Path) -> tuple[bool, dict[str, Any] | None]:
     """
     global _disk_dirty
     _load_disk_cache()
-    try:
-        resolved = str(path.resolve())
-    except OSError:
-        return False, None
+    if resolved is None:
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            return False, None
+    observed_ns = time.time_ns()
     key = _stat_key(path)
     if key is None:
         return False, None
@@ -1125,8 +1160,13 @@ def _cached_parse_lesson_file(path: Path) -> tuple[bool, dict[str, Any] | None]:
     except Exception:
         return False, None
     stored = _clone_lesson(lesson) if lesson is not None else None
-    _parse_cache[resolved] = (mtime_ns, size, stored)
-    _disk_dirty = True
+    if observed_ns - mtime_ns < _RACY_WINDOW_NS:
+        # Racily clean: an edit in the same tick would be invisible to the key.
+        if _parse_cache.pop(resolved, None) is not None:
+            _disk_dirty = True
+    else:
+        _parse_cache[resolved] = (mtime_ns, size, stored)
+        _disk_dirty = True
     return True, _clone_lesson(stored) if stored is not None else None
 
 
@@ -1188,7 +1228,12 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
     ``match-lessons`` hook is a fresh process per tool call, so the on-disk
     layer is what actually avoids re-running ``yaml.safe_load`` across 800+
     unchanged lesson files. A lesson written mid-session still matches on the
-    next call because its mtime/size miss the cache.
+    next call because its mtime/size miss the cache. A file modified within
+    ``_RACY_WINDOW_NS`` of being observed is parsed but not cached, so an
+    equal-size edit landing in the same timestamp tick is not served stale.
+    This assumes filesystem mtimes and the local clock agree; it does not detect
+    same-tick edits on a filesystem whose clock lags by the window or more, or
+    edits that deliberately preserve an older mtime.
     """
     lessons: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
@@ -1197,20 +1242,29 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
     for lesson_dir in lesson_dirs:
         if not lesson_dir.exists():
             continue
-        for f in sorted(lesson_dir.rglob("*.md")):
+        files = sorted(lesson_dir.rglob("*.md"))
+        # Path parts below lesson_dir, computed once per file: relative_to()
+        # three times per file was ~55% of a warm scan over ~1,200 lessons.
+        base = len(lesson_dir.parts)
+        rel_parts = [f.parts[base:] for f in files]
+        # Names with a non-archived copy anywhere in this dir. Built once per
+        # dir from the same walk: re-walking the tree per archived file was
+        # O(archived x tree) and dominated the scan on large corpora.
+        active_names = {f.name for f, parts in zip(files, rel_parts) if "archive" not in parts}
+        realpath = _DirRealpath()
+        for f, parts in zip(files, rel_parts):
             if f.name == "README.md":
                 continue
             # Skip tool/cache directories
-            if _SKIP_DIR_PARTS & set(f.relative_to(lesson_dir).parts):
+            if _SKIP_DIR_PARTS.intersection(parts):
                 continue
 
-            resolved = str(f.resolve())
+            resolved = realpath(f)
             if resolved in seen_paths:
                 continue
 
-            relative_path = f.relative_to(lesson_dir)
             is_skill_file = f.name == "SKILL.md"
-            if "archive" in relative_path.parts:
+            if "archive" in parts:
                 # Keep the archived target in path dedup so a differently named
                 # symlink from a later root cannot resurrect it.
                 seen_paths.add(resolved)
@@ -1218,10 +1272,7 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
                 # carries an active (non-archived) lesson with the same name.
                 # rglob sorts ``archive/foo.md`` before ``foo.md`` so the
                 # active sibling has to be looked up explicitly.
-                if not is_skill_file and not any(
-                    "archive" not in p.relative_to(lesson_dir).parts
-                    for p in lesson_dir.rglob(f.name)
-                ):
+                if not is_skill_file and f.name not in active_names:
                     seen_names.add(f.name)
                 continue
 
@@ -1229,7 +1280,7 @@ def scan_lessons(lesson_dirs: list[Path]) -> list[dict[str, Any]]:
                 continue
 
             seen_paths.add(resolved)
-            readable, lesson = _cached_parse_lesson_file(f)
+            readable, lesson = _cached_parse_lesson_file(f, resolved)
             if not readable:
                 continue
 
@@ -1508,6 +1559,17 @@ def _bm25_zscores(scores: list[float]) -> list[float]:
 # ---------------------------------------------------------------------------
 
 
+def _regex() -> Any:
+    """The third-party regex module (supports match timeouts), imported on first use.
+
+    Most lesson corpora have no regex patterns; importing it eagerly cost ~6 ms in
+    every fresh hook process.
+    """
+    import regex
+
+    return regex
+
+
 def score_lessons(
     lessons: list[dict[str, Any]],
     prompt: str,
@@ -1601,6 +1663,7 @@ def score_lessons(
         #    uppercase chars like "GitHub" or "[A-Z].*" match prompt_lower).
         #    Lessons can come from shared repositories, so bound each search.
         for pat in lesson["patterns"]:
+            regex = _regex()
             try:
                 if regex.search(
                     pat,

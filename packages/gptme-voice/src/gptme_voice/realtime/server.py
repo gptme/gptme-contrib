@@ -71,6 +71,7 @@ from .openai_client import (
     _load_project_instructions,
 )
 from .planned_calls import (
+    LIVE_FEEDBACK_DEFERRAL,
     DeferOnce,
     fulfill_planned_call,
     fulfillment_tool_schema,
@@ -548,6 +549,7 @@ def _build_standup_instructions_guidance() -> str:
         "changed since generation. Frame pending items as 'as of ~30 minutes ago' "
         "rather than definitely pending. Do NOT volunteer stale queue state that "
         "is not mentioned in the brief.\n"
+        f"- {LIVE_FEEDBACK_DEFERRAL}\n"
     )
 
 
@@ -1907,13 +1909,18 @@ class VoiceServer:
             )
 
         recent_call = await self._consume_recent_call(caller_id, consume=consume_recent)
-        if recent_call:
+        instructions = _build_resume_instructions(
+            instructions,
+            recent_call,
+            self.resume_window_seconds,
+        )
+        # A caller who never spoke still needs a greeting on redial, but keep
+        # the prior assistant speech so a partially delivered brief isn't lost.
+        if recent_call and any(
+            turn.role == "user" and turn.text.strip() for turn in recent_call.transcript
+        ):
             return SessionBootstrap(
-                instructions=_build_resume_instructions(
-                    instructions,
-                    recent_call,
-                    self.resume_window_seconds,
-                ),
+                instructions=instructions,
                 should_greet_first=False,
             )
 
@@ -3062,7 +3069,10 @@ class VoiceServer:
                         instructions = bootstrap.instructions
                         if pending_plans:
                             instructions = (
-                                planned_call_guidance(pending_plans)
+                                planned_call_guidance(
+                                    pending_plans,
+                                    defer_live_feedback=not bool(callback_brief),
+                                )
                                 + "\n\n"
                                 + instructions
                             )
@@ -3574,22 +3584,24 @@ class VoiceServer:
             if realtime_client:
                 await self._disconnect_realtime_client(realtime_client)
             if probe:
+                # No `return` here: inside `finally` it would discard an error
+                # or cancellation already in flight.
                 logger.info(
                     "Probe call ended (%d turns); no call record", len(transcript)
                 )
-                return
-            await self._on_call_end(
-                caller_id,
-                "local",
-                transcript,
-                {
-                    "caller_id": caller_id,
-                    "provider": self.provider,
-                    **({"handoff_id": handoff_id} if handoff_id else {}),
-                },
-                tool_bridge=tool_bridge,
-                started_at=started_at,
-            )
+            else:
+                await self._on_call_end(
+                    caller_id,
+                    "local",
+                    transcript,
+                    {
+                        "caller_id": caller_id,
+                        "provider": self.provider,
+                        **({"handoff_id": handoff_id} if handoff_id else {}),
+                    },
+                    tool_bridge=tool_bridge,
+                    started_at=started_at,
+                )
 
     async def _schedule_hangup(
         self,

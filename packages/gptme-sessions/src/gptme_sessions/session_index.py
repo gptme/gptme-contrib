@@ -20,20 +20,24 @@ import json
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .agy import native_full_companion
+from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
     discover_copilot_sessions,
     discover_gptme_sessions,
+    discover_agy_sessions,
     discover_pi_sessions,
 )
 from .record import SessionRecord
@@ -45,7 +49,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 2
+INDEX_VERSION = 7  # Identity-bound fingerprints and files.file_id detect atomic rewrites.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -82,7 +86,8 @@ CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
-    error TEXT
+    error TEXT,
+    file_id TEXT
 );
 CREATE TABLE turn_rows (
     id INTEGER PRIMARY KEY,
@@ -112,10 +117,25 @@ END;
 CREATE TRIGGER turn_rows_ad AFTER DELETE ON turn_rows BEGIN
     INSERT INTO turns_fts(turns_fts, rowid, text) VALUES ('delete', old.id, old.text);
 END;
+CREATE TABLE session_refs (
+    session_key INTEGER NOT NULL,
+    repo TEXT,
+    number INTEGER,
+    branch TEXT,
+    head_repo TEXT,
+    kind TEXT NOT NULL,
+    action TEXT NOT NULL,
+    ok INTEGER,
+    seq INTEGER NOT NULL,
+    ts TEXT
+);
+CREATE INDEX session_refs_by_ref ON session_refs(repo, number);
+CREATE INDEX session_refs_by_branch ON session_refs(repo, branch);
+CREATE INDEX session_refs_by_session ON session_refs(session_key);
 """
 
 # What `schema` documents; the remaining objects are FTS and bookkeeping internals.
-PUBLIC_TABLES = ("sessions", "turns", "turns_fts")
+PUBLIC_TABLES = ("sessions", "turns", "turns_fts", "session_refs")
 
 
 class SessionIndexError(Exception):
@@ -267,6 +287,29 @@ def open_reader(path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def indexed_fingerprints(path: Path | None = None) -> dict[str, tuple[int, int]]:
+    """``{source path: (size, metadata_token)}`` for successfully indexed sources.
+
+    Compare with :func:`source_fingerprint` to tell which sources the index
+    snapshot covers, which changed since the last build, and which are missing.
+    Sources whose file identity changed (including atomic rewrites with the
+    same size and timestamp) are omitted so callers schedule a rebuild without
+    changing the public fingerprint tuple. Missing sources are omitted too.
+    Raises :class:`IndexMissing` if the index is unusable.
+    """
+    with closing(open_reader(path)) as conn:
+        fingerprints = {}
+        for source, size, mtime_ns, file_id in conn.execute(
+            "SELECT path, size, mtime_ns, file_id FROM files WHERE error IS NULL"
+        ):
+            try:
+                if _source_identity(Path(source)) == file_id:
+                    fingerprints[source] = (size, mtime_ns)
+            except OSError:
+                continue
+        return fingerprints
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -305,7 +348,68 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "codex": lambda start, end: discover_codex_sessions(start, end),
     "copilot": lambda start, end: discover_copilot_sessions(start, end),
     "pi": lambda start, end: discover_pi_sessions(start, end),
+    "agy": lambda start, end: discover_agy_sessions(start, end),
 }
+
+
+def source_fingerprint(source: Path) -> tuple[int, int]:
+    """Return ``(size, metadata_token)``, including native log companions.
+
+    The token includes timestamps and file identities; it is not an mtime.
+    Compare for equality only and retain the whole tuple as a read receipt.
+
+    Call only after authorizing the source path; companion detection may inspect
+    the source. Filesystem errors propagate to the caller.
+    """
+    return _source_fingerprint(source)
+
+
+def _source_fingerprint(source: Path) -> tuple[int, int]:
+    """Size and opaque metadata token, including atomic-replacement identity.
+
+    A native agy log is read together with its full companion, so a rewrite of
+    the companion alone must invalidate the indexed transcript.
+    """
+    st = source.stat()
+    size = st.st_size
+    stamp = f"{st.st_mtime_ns}:{_stat_id(st)}"
+    companion = native_full_companion(source)
+    if companion is not None:
+        try:
+            cst = companion.stat()
+        except OSError:
+            pass
+        else:
+            size += cst.st_size
+            stamp += f":{cst.st_mtime_ns}:{_stat_id(cst)}"
+    # Keep the two-integer receipt shape, but bind it to file identity too.
+    # Otherwise an old receipt becomes valid again after an atomic rewrite and
+    # rebuild with the same size/mtime, silently changing citation coordinates.
+    token = int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
+    return size, token
+
+
+def _stat_id(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def _source_identity(source: Path) -> str:
+    """Device and inode of the source (and its agy companion), as ``dev:ino[|dev:ino]``.
+
+    Trajectories are appended in place, which keeps the inode, but gptme
+    rewrites conversation.jsonl on undo, edit and fork through a temp file and
+    ``os.replace``, which installs a new inode. A same-size rewrite in the same
+    timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
+    Fingerprint receipts also include this identity in their metadata token.
+    """
+    ident = _stat_id(source.stat())
+    companion = native_full_companion(source)
+    if companion is not None:
+        try:
+            ident += "|" + _stat_id(companion.stat())
+        except OSError:
+            pass
+    return ident
 
 
 def discover_paths(days: int | None = None) -> list[Path]:
@@ -334,17 +438,32 @@ class BuildStats:
 def _delete_session(conn: sqlite3.Connection, path: str) -> None:
     row = conn.execute("SELECT key FROM sessions WHERE path = ?", (path,)).fetchone()
     if row:
+        conn.execute("DELETE FROM session_refs WHERE session_key = ?", row)
         conn.execute("DELETE FROM turn_rows WHERE session_key = ?", row)
         conn.execute("DELETE FROM sessions WHERE key = ?", row)
 
 
-def _index_file(conn: sqlite3.Connection, path: Path, size: int, mtime_ns: int) -> bool:
-    """(Re)index one trajectory. Returns False when it could not be parsed."""
+def _index_file(
+    conn: sqlite3.Connection,
+    path: Path,
+    size: int,
+    mtime_ns: int,
+    repo_cache: dict[str, str | None] | None = None,
+    file_id: str | None = None,
+) -> bool:
+    """(Re)index one trajectory. Returns False when it could not be parsed.
+
+    ``file_id`` comes from :func:`_source_identity`, taken by the caller before
+    the read along with (size, mtime_ns), so a rewrite during the read shows up
+    as a change on the next build.
+    """
     error = None
     transcript = None
+    refs = []
     try:
         transcript = read_transcript(path)
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
+        refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)
@@ -374,10 +493,31 @@ def _index_file(conn: sqlite3.Connection, path: Path, size: int, mtime_ns: int) 
                 for seq, m, text in rendered
             ],
         )
+        if refs:
+            conn.executemany(
+                "INSERT INTO session_refs"
+                " (session_key, repo, number, branch, head_repo, kind, action, ok, seq, ts)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        cur.lastrowid,
+                        r.repo,
+                        r.number,
+                        r.branch,
+                        r.head_repo,
+                        r.kind,
+                        r.action,
+                        r.ok,
+                        r.seq,
+                        r.ts,
+                    )
+                    for r in refs
+                ],
+            )
     # Failures are remembered too, so a broken file is retried only when it changes.
     conn.execute(
-        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error) VALUES (?,?,?,?)",
-        (str(path), size, mtime_ns, error),
+        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id) VALUES (?,?,?,?,?)",
+        (str(path), size, mtime_ns, error, file_id),
     )
     return error is None
 
@@ -457,8 +597,8 @@ def build_index(
         found = discover_paths(days) if paths is None else sorted({p.resolve() for p in paths})
         stats.discovered = len(found)
         known = {
-            row[0]: (row[1], row[2])
-            for row in conn.execute("SELECT path, size, mtime_ns FROM files")
+            row[0]: (row[1], row[2], row[3])
+            for row in conn.execute("SELECT path, size, mtime_ns, file_id FROM files")
         }
         for known_path in known:
             if not os.path.lexists(known_path):
@@ -470,14 +610,18 @@ def build_index(
             try:
                 # Stat before reading: a write during the read looks like a
                 # change next time instead of being missed.
-                st = source.stat()
+                size, mtime_ns = _source_fingerprint(source)
             except OSError:
                 stats.failed += 1
                 continue
-            if known.get(str(source)) == (st.st_size, st.st_mtime_ns):
+            try:
+                file_id: str | None = _source_identity(source)
+            except OSError:
+                file_id = None
+            if known.get(str(source)) == (size, mtime_ns, file_id):
                 stats.unchanged += 1
             else:
-                if _index_file(conn, source, st.st_size, st.st_mtime_ns):
+                if _index_file(conn, source, size, mtime_ns, file_id=file_id):
                     stats.indexed += 1
                 else:
                     stats.failed += 1
@@ -507,6 +651,9 @@ def content_digest(conn: sqlite3.Connection) -> str:
         " cost_usd, deliverables FROM sessions ORDER BY path",
         "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
         " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
+        "SELECT s.path, r.seq, r.repo, r.number, r.branch, r.head_repo, r.kind, r.action, r.ok, r.ts"
+        " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
+        " ORDER BY s.path, r.seq, r.repo, r.number, r.branch, r.action",
     ):
         for row in conn.execute(query):
             digest.update(repr(row).encode())
@@ -544,6 +691,60 @@ class IndexSearch:
     results: list[SearchResult] = field(default_factory=list)
     partial: bool = False  # no turn matched every term; ranked by any-term match
     updated_at: str | None = None
+    source_fingerprints: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+
+# The caller owns authorization (logs root, harness, symlinks, test exclusions).
+# Values bind that allowlist to the indexed source generation. None preserves
+# the CLI's unscoped snapshot behavior; an empty mapping permits no sources.
+SourceScope = Mapping[Path, tuple[int, int]]
+
+
+def _prepare_scope(conn: sqlite3.Connection, sources: SourceScope) -> None:
+    """Use a temp relation, not one SQL parameter per allowed transcript."""
+    conn.execute(
+        "CREATE TEMP TABLE allowed_sources"
+        " (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, file_id TEXT)"
+    )
+    rows = []
+    for source, expected in sources.items():
+        source = Path(source)
+        canonical = source.resolve()
+        if source != canonical:
+            raise SessionIndexError("source scope requires exact canonical absolute paths")
+        if len(expected) != 2 or any(type(value) is not int or value < 0 for value in expected):
+            raise SessionIndexError("invalid source fingerprint")
+        try:
+            file_id = _source_identity(source)
+            if _source_fingerprint(source) != expected:
+                continue
+        except OSError:
+            continue
+        rows.append((str(source), *expected, file_id))
+    conn.executemany("INSERT INTO allowed_sources VALUES (?, ?, ?, ?)", rows)
+
+
+def _scope_fingerprint(conn: sqlite3.Connection, source: str) -> tuple[int, int]:
+    row = conn.execute(
+        "SELECT f.size, f.mtime_ns, f.file_id FROM files f JOIN allowed_sources a"
+        " ON a.path = f.path AND a.size = f.size AND a.mtime_ns = f.mtime_ns"
+        " AND a.file_id = f.file_id"
+        " WHERE f.path = ? AND f.error IS NULL",
+        (source,),
+    ).fetchone()
+    if row is None:
+        raise SessionIndexError("stale indexed source; rebuild the index and search again")
+    expected = (row[0], row[1])
+    try:
+        if Path(source).resolve() != Path(source):
+            raise SessionIndexError("stale source path changed; search again")
+        file_id = _source_identity(Path(source))
+        current = _source_fingerprint(Path(source))
+    except OSError as exc:
+        raise SessionIndexError("stale indexed source; search again") from exc
+    if current != expected or file_id != row[2]:
+        raise SessionIndexError("stale indexed source; search again")
+    return expected
 
 
 def _ranked_turns(
@@ -554,6 +755,8 @@ def _ranked_turns(
     role: str | None,
     file_path: str | None,
     max_results: int,
+    scoped: bool = False,
+    exclude_roles: tuple[str, ...] = (),
 ) -> list[tuple[Any, ...]]:
     """The best turns of the best sessions, ranked by each session's best turn.
 
@@ -562,6 +765,15 @@ def _ranked_turns(
     """
     where = ["turns_fts MATCH ?"]
     params: list[Any] = [match]
+    if scoped:
+        where.append(
+            "EXISTS (SELECT 1 FROM allowed_sources a JOIN files f ON f.path = a.path"
+            " AND f.size = a.size AND f.mtime_ns = a.mtime_ns AND f.file_id = a.file_id"
+            " WHERE a.path = s.path AND f.error IS NULL)"
+        )
+    if exclude_roles:
+        where.append("t.role NOT IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(exclude_roles))
     if harness:
         where.append("s.harness = ?")
         params.append(harness)
@@ -575,9 +787,10 @@ def _ranked_turns(
     if file_path:
         touched = (
             " AND EXISTS (SELECT 1 FROM turn_rows f WHERE f.session_key = r.key"
-            " AND instr(lower(f.text), lower(?)))"
+            " AND instr(lower(f.text), lower(?))"
+            " AND f.role NOT IN (SELECT value FROM json_each(?)))"
         )
-        params.append(file_path)
+        params.extend((file_path, json.dumps(exclude_roles)))
     sql = f"""
         WITH m AS MATERIALIZED (
             SELECT s.key AS key, s.path AS path, t.id AS id, t.seq AS seq, t.role AS role,
@@ -610,11 +823,16 @@ def _snippet(conn: sqlite3.Connection, match: str, turn_id: int) -> str:
     return text if len(text) <= SNIPPET_CHARS else text[:SNIPPET_CHARS] + "…"
 
 
-def _summary(conn: sqlite3.Connection, session_key: int) -> str | None:
+def _summary(
+    conn: sqlite3.Connection,
+    session_key: int,
+    exclude_roles: tuple[str, ...] = (),
+) -> str | None:
     rows = conn.execute(
         "SELECT role, substr(text, 1, 2000) FROM turn_rows WHERE session_key = ?"
-        " AND role IN ('user', 'assistant') AND tool_name IS NULL ORDER BY seq LIMIT 10",
-        (session_key,),
+        " AND role IN ('user', 'assistant') AND tool_name IS NULL"
+        " AND role NOT IN (SELECT value FROM json_each(?)) ORDER BY seq LIMIT 10",
+        (session_key, json.dumps(exclude_roles)),
     )
     return _extract_summary([NormalizedMessage(role=r, content=t) for r, t in rows])
 
@@ -628,11 +846,18 @@ def search_index(
     max_results: int = 10,
     role: str | None = None,
     file_path: str | None = None,
+    sources: SourceScope | None = None,
+    exclude_roles: tuple[str, ...] = (),
 ) -> IndexSearch:
     """Ranked full-text search, best sessions first.
 
     Every term must occur in the same turn; when nothing does, falls back to
-    any-term matching and says so through ``partial``.
+    any-term matching and says so through ``partial``. ``sources`` is an optional
+    canonical-path allowlist with expected (size, metadata_token) receipts; only
+    unchanged indexed sources participate, before ranking/LIMIT. Scoped results
+    always cite exact source paths and include their snapshot fingerprints.
+    The caller owns root/harness authorization; metadata checks are best-effort
+    mutation detection, not an atomic snapshot of source files and SQLite.
     """
     terms = query_terms(query)
     with closing(open_reader(path)) as conn:
@@ -640,13 +865,35 @@ def search_index(
         # replaces sessions (SQLite may reuse their integer keys).
         conn.execute("BEGIN")
         out = IndexSearch(updated_at=updated_at(conn))
+        if sources is not None:
+            _prepare_scope(conn, sources)
         if not terms:
             return out
         match = " ".join(terms)
-        rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
+        rows = _ranked_turns(
+            conn,
+            match,
+            harness,
+            days,
+            role,
+            file_path,
+            max_results,
+            sources is not None,
+            exclude_roles,
+        )
         if not rows and len(terms) > 1:
             match = " OR ".join(terms)
-            rows = _ranked_turns(conn, match, harness, days, role, file_path, max_results)
+            rows = _ranked_turns(
+                conn,
+                match,
+                harness,
+                days,
+                role,
+                file_path,
+                max_results,
+                sources is not None,
+                exclude_roles,
+            )
             out.partial = bool(rows)
         grouped: dict[int, SearchResult] = {}
         for key, session_id, h, p, started_at, seq, turn_role, turn_id, hits, same_id in rows:
@@ -664,10 +911,10 @@ def search_index(
                     path=p,
                     hit_count=hits,
                     started_at=started,
-                    summary=_summary(conn, key),
+                    summary=_summary(conn, key, exclude_roles),
                 )
             # Copies of a session share its id; only the path tells them apart.
-            cited = session_id if same_id == 1 else p
+            cited = session_id if sources is None and same_id == 1 else p
             result.snippets.append(
                 Snippet(
                     role=turn_role,
@@ -676,6 +923,10 @@ def search_index(
                 )
             )
         out.results = list(grouped.values())
+        if sources is not None:
+            out.source_fingerprints = {
+                result.path: _scope_fingerprint(conn, result.path) for result in out.results
+            }
         return out
 
 
@@ -735,24 +986,50 @@ def read_turns(
     offset: int = 0,
     find: str | None = None,
     path: Path | None = None,
+    sources: SourceScope | None = None,
+    exclude_roles: tuple[str, ...] = (),
 ) -> tuple[str, int, list[Turn]]:
     """Verbatim turns around ``seq``: (session_id, session turn count, turns).
 
     ``offset`` skips characters in the turn at ``around``, to page through one
     that is longer than ``max_chars``; ``find`` picks the offset so that the
-    first case-insensitive occurrence of a string is shown.
+    first case-insensitive occurrence of a string is shown. With ``sources``,
+    only exact canonical source paths are resolved, fingerprints are checked in
+    the same SQLite snapshot as turns and against the live source before/after
+    fetching, and stale receipts fail instead of silently changing coordinates.
+    ``exclude_roles`` omits roles without renumbering seq; an excluded center
+    turn is refused. Unscoped CLI reads retain their cached-snapshot behavior.
     """
     session_ref, cited = parse_citation(ref)
+    if sources is not None and Path(ref) in sources:
+        session_ref, cited = ref, None
     with closing(open_reader(path)) as conn:
         conn.execute("BEGIN")
-        try:
-            key, session_id, total = _resolve_session(conn, session_ref)
-        except SessionIndexError:
-            # A session id may itself end in ":<digits>".
-            if cited is None:
-                raise
-            key, session_id, total = _resolve_session(conn, ref)
-            cited = None
+        if sources is not None:
+            # Scoped callers must cite the exact source, never an id/prefix that
+            # could resolve to a different root after another copy is indexed.
+            if Path(session_ref) not in sources:
+                raise SessionIndexError(
+                    "citation is outside the source scope; use an exact source path"
+                )
+            _prepare_scope(conn, {Path(session_ref): sources[Path(session_ref)]})
+            _scope_fingerprint(conn, session_ref)
+            row = conn.execute(
+                "SELECT key, session_id, turn_count FROM sessions WHERE path = ?",
+                (session_ref,),
+            ).fetchone()
+            if row is None:
+                raise SessionIndexError("no indexed session in source scope")
+            key, session_id, total = row
+        else:
+            try:
+                key, session_id, total = _resolve_session(conn, session_ref)
+            except SessionIndexError:
+                # A session id may itself end in ":<digits>".
+                if cited is None:
+                    raise
+                key, session_id, total = _resolve_session(conn, ref)
+                cited = None
         center = around if around is not None else cited
         if center is None:
             center = 0
@@ -760,6 +1037,13 @@ def read_turns(
             raise SessionIndexError(
                 f"{session_id} has turns 0..{total - 1}; there is no turn {center}"
             )
+        if exclude_roles:
+            row = conn.execute(
+                "SELECT role FROM turn_rows WHERE session_key = ? AND seq = ?",
+                (key, center),
+            ).fetchone()
+            if row is not None and row[0] in exclude_roles:
+                raise SessionIndexError("cited turn has an excluded role")
         if find:
             # lower() maps only ASCII in SQLite, so positions match the stored text.
             hit = conn.execute(
@@ -775,12 +1059,25 @@ def read_turns(
             " THEN session_id ELSE path END FROM sessions WHERE key = ?",
             (session_id, key),
         ).fetchone()[0]
+        if sources is not None:
+            citation_ref = session_ref
         rows = conn.execute(
             "SELECT seq, ts, role, tool_name, is_error,"
             " substr(text, CASE WHEN seq = ? THEN ? ELSE 1 END, ?), length(text)"
-            " FROM turn_rows WHERE session_key = ? AND seq BETWEEN ? AND ? ORDER BY seq",
-            (center, offset + 1, max_chars, key, center - window, center + window),
+            " FROM turn_rows WHERE session_key = ? AND seq BETWEEN ? AND ?"
+            " AND role NOT IN (SELECT value FROM json_each(?)) ORDER BY seq",
+            (
+                center,
+                offset + 1,
+                max_chars,
+                key,
+                center - window,
+                center + window,
+                json.dumps(exclude_roles),
+            ),
         ).fetchall()
+        if sources is not None:
+            _scope_fingerprint(conn, session_ref)
     turns = [
         Turn(
             f"{citation_ref}:{seq}",
@@ -896,3 +1193,285 @@ def describe(path: Path | None = None, samples: int = 2) -> list[dict[str, Any]]
                 entry["samples"] = [dict(zip(names, row)) for row in cur]
             out.append(entry)
     return out
+
+
+# ---------------------------------------------------------------------------
+# GitHub refs reverse lookup (refs_for / refs_of)
+# ---------------------------------------------------------------------------
+
+
+def resume_hint(
+    harness: str,
+    session_id: str,
+    project: str | None = None,
+    session_name: str | None = None,
+) -> str | None:
+    """Human-operated resume command hint for a session, or None if unsupported."""
+    h = (harness or "").lower()
+    if h == "claude-code":
+        prefix = f"cd {shlex.quote(project)} && " if project else ""
+        return f"{prefix}claude --resume {shlex.quote(session_id)}"
+    if h == "codex":
+        return f"codex resume {shlex.quote(session_id)}"
+    if h == "gptme":
+        name = session_name or session_id
+        return f"gptme --name {shlex.quote(name)}"
+    return None
+
+
+@dataclass
+class RefSessionHit:
+    """One session that touched a GitHub PR/issue."""
+
+    session_id: str
+    harness: str
+    strongest_action: str
+    action_counts: dict[str, int]
+    first_citation: str
+    last_citation: str
+    first_ts: str | None
+    last_ts: str | None
+    outcome: str | None
+    cost_usd: float | None
+    resume: str | None
+    project: str | None = None
+    path: str | None = None
+
+
+@dataclass
+class RefsForResult:
+    """Result of ``refs_for`` including unresolved-repo coverage count."""
+
+    ref: str
+    sessions: list[RefSessionHit]
+    unresolved_count: int
+    head_branch: str | None = None
+
+
+@dataclass
+class SessionRefHit:
+    """One GitHub ref touched by a given session (reverse of ``RefSessionHit``)."""
+
+    ref: str | None  # "owner/repo#N", "owner/repo@branch", or "#N (unresolved)"
+    repo: str | None
+    number: int | None
+    branch: str | None
+    kind: str
+    strongest_action: str
+    action_counts: dict[str, int]
+    first_citation: str
+    last_citation: str
+    first_ts: str | None
+    last_ts: str | None
+
+
+def _session_citation_prefix(
+    conn: sqlite3.Connection, session_key: int, session_id: str, path: str
+) -> str:
+    cnt = conn.execute(
+        "SELECT count(*) FROM sessions WHERE session_id = ?", (session_id,)
+    ).fetchone()[0]
+    return session_id if cnt == 1 else path
+
+
+def refs_for(
+    ref: str,
+    *,
+    path: Path | None = None,
+    since: str | None = None,
+    min_action: str | None = None,
+    head_branch: str | None = None,
+    head_repo: str | None = None,
+) -> RefsForResult:
+    """Find all indexed sessions that touched *ref* (``owner/repo#N`` or GitHub URL).
+
+    Matches on ``(repo, number)`` regardless of ``kind``. Also maps ``pushed``
+    branch rows to the PR using any branch recorded on ``created``/``checked_out``
+    rows for that ref (or *head_branch* and *head_repo* supplied by ``--gh``).
+    Fork pushes match the head repository, never arbitrary same-named branches.
+    """
+    parsed = parse_ref(ref)
+    if parsed is None:
+        raise SessionIndexError(
+            f"invalid GitHub ref {ref!r} (expected owner/repo#N or a GitHub PR/issue URL)"
+        )
+    min_rank = 0
+    if min_action is not None:
+        if min_action not in ACTION_RANK:
+            valid = ", ".join(ACTION_RANK)
+            raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
+        min_rank = ACTION_RANK[min_action]
+
+    with closing(open_reader(path)) as conn:
+        # Only explicit head provenance may associate a push with this PR.
+        # Checkout output names a local branch, not its remote repository.
+        branch_repos: set[tuple[str, str]] = set()
+        if head_branch:
+            branch_repos.add(((head_repo or parsed.repo).lower(), head_branch))
+        for br, repo in conn.execute(
+            "SELECT DISTINCT branch, head_repo FROM session_refs"
+            " WHERE repo = ? AND number = ? AND branch IS NOT NULL AND head_repo IS NOT NULL",
+            (parsed.repo, parsed.number),
+        ):
+            if br:
+                branch_repos.add((repo, br))
+        branches = {br for _, br in branch_repos}
+
+        # Match the head repository AND branch; branch names alone collide across forks.
+        params: list[Any] = [parsed.repo, parsed.number]
+        where = "(r.repo = ? AND r.number = ?)"
+        for repo, br in sorted(branch_repos):
+            where = f"({where} OR (r.repo = ? AND r.action = 'pushed' AND r.branch = ?))"
+            params.extend([repo, br])
+        if since:
+            where = f"({where}) AND julianday(COALESCE(r.ts, s.started_at)) >= julianday(?)"
+            params.append(since)
+
+        rows = conn.execute(
+            "SELECT s.key, s.session_id, s.harness, s.session_name, s.project, s.path,"
+            " s.outcome, s.cost_usd, r.action, r.seq, r.ts"
+            " FROM session_refs r JOIN sessions s ON s.key = r.session_key"
+            f" WHERE {where}"  # noqa: S608
+            " ORDER BY s.key, r.seq",
+            params,
+        ).fetchall()
+
+        unresolved_count = conn.execute(
+            "SELECT count(*) FROM session_refs WHERE repo IS NULL AND number = ?",
+            (parsed.number,),
+        ).fetchone()[0]
+
+        grouped: dict[int, list[tuple[Any, ...]]] = {}
+        for row in rows:
+            grouped.setdefault(row[0], []).append(row)
+
+        hits: list[RefSessionHit] = []
+        for skey, srows in grouped.items():
+            _, sid, harness, sname, project, spath, outcome, cost_usd = srows[0][:8]
+            counts: dict[str, int] = {}
+            strongest = "referenced"
+            best_rank = -1
+            seqs: list[int] = []
+            timestamps: list[str] = []
+            for r in srows:
+                act, seq, ts = r[8], r[9], r[10]
+                counts[act] = counts.get(act, 0) + 1
+                rank = ACTION_RANK.get(act, 0)
+                if rank > best_rank:
+                    best_rank = rank
+                    strongest = act
+                seqs.append(seq)
+                if ts:
+                    timestamps.append(ts)
+            if best_rank < min_rank:
+                continue
+            prefix = _session_citation_prefix(conn, skey, sid, spath)
+            hits.append(
+                RefSessionHit(
+                    session_id=sid,
+                    harness=harness,
+                    strongest_action=strongest,
+                    action_counts=counts,
+                    first_citation=f"{prefix}:{min(seqs)}",
+                    last_citation=f"{prefix}:{max(seqs)}",
+                    first_ts=min(timestamps) if timestamps else None,
+                    last_ts=max(timestamps) if timestamps else None,
+                    outcome=outcome,
+                    cost_usd=cost_usd,
+                    resume=resume_hint(harness, sid, project, sname),
+                    project=project,
+                    path=spath,
+                )
+            )
+
+        hits.sort(
+            key=lambda h: (
+                -ACTION_RANK.get(h.strongest_action, 0),
+                h.last_ts or "",
+                h.session_id,
+            ),
+        )
+        return RefsForResult(
+            ref=parsed.canonical,
+            sessions=hits,
+            unresolved_count=unresolved_count,
+            head_branch=sorted(branches)[0] if branches else None,
+        )
+
+
+def refs_of(
+    session: str,
+    *,
+    path: Path | None = None,
+    min_action: str | None = None,
+    since: str | None = None,
+) -> list[SessionRefHit]:
+    """Return every GitHub ref touched by *session* (session_id or path)."""
+    min_rank = 0
+    if min_action is not None:
+        if min_action not in ACTION_RANK:
+            valid = ", ".join(ACTION_RANK)
+            raise SessionIndexError(f"unknown action {min_action!r} (valid: {valid})")
+        min_rank = ACTION_RANK[min_action]
+
+    with closing(open_reader(path)) as conn:
+        skey, sid, _ = _resolve_session(conn, session)
+        spath = conn.execute("SELECT path FROM sessions WHERE key = ?", (skey,)).fetchone()[0]
+        prefix = _session_citation_prefix(conn, skey, sid, spath)
+
+        query = (
+            "SELECT repo, number, branch, kind, action, seq, ts"
+            " FROM session_refs WHERE session_key = ?"
+        )
+        params: list[Any] = [skey]
+        if since is not None:
+            query += " AND julianday(ts) >= julianday(?)"
+            params.append(since)
+        rows = conn.execute(query + " ORDER BY seq", params).fetchall()
+
+        grouped: dict[tuple[str | None, int | None, str | None], list[tuple[Any, ...]]] = {}
+        for row in rows:
+            key = (row[0], row[1], None if row[1] is not None else row[2])
+            grouped.setdefault(key, []).append(row)
+
+        hits: list[SessionRefHit] = []
+        for (repo, number, branch), rrows in grouped.items():
+            counts: dict[str, int] = {}
+            strongest = "referenced"
+            best_rank = -1
+            seqs: list[int] = []
+            timestamps: list[str] = []
+            kind = rrows[0][3]
+            for r in rrows:
+                act, seq, ts = r[4], r[5], r[6]
+                counts[act] = counts.get(act, 0) + 1
+                rank = ACTION_RANK.get(act, 0)
+                if rank > best_rank:
+                    best_rank = rank
+                    strongest = act
+                seqs.append(seq)
+                if ts:
+                    timestamps.append(ts)
+            if best_rank < min_rank:
+                continue
+            if number is not None:
+                label = f"{repo}#{number}" if repo else f"#{number} (unresolved)"
+            else:
+                label = f"{repo}@{branch}" if repo else f"@{branch} (unresolved)"
+            hits.append(
+                SessionRefHit(
+                    ref=label,
+                    repo=repo,
+                    number=number,
+                    branch=branch,
+                    kind=kind,
+                    strongest_action=strongest,
+                    action_counts=counts,
+                    first_citation=f"{prefix}:{min(seqs)}",
+                    last_citation=f"{prefix}:{max(seqs)}",
+                    first_ts=min(timestamps) if timestamps else None,
+                    last_ts=max(timestamps) if timestamps else None,
+                )
+            )
+        hits.sort(key=lambda h: (-ACTION_RANK.get(h.strongest_action, 0), h.ref or ""))
+        return hits

@@ -145,3 +145,102 @@ def test_path_outside_every_store_is_refused(stores, tmp_path):
     assert "not inside any store" in result.output
     assert _state(personal / "write-report.md") == "todo"
     assert _state(outside) == "todo"
+
+
+@pytest.mark.parametrize("task_id", ["2.md", "2027.md"])
+def test_all_digit_filename_routes_by_name(stores, task_id):
+    personal, team = stores
+    named = _task(personal if task_id == "2.md" else team, task_id.removesuffix(".md"))
+    result = _run("edit", task_id, "--set", "priority", "high")
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(named).metadata["priority"] == "high"
+    for store in (personal, team):
+        for path in store.glob("*.md"):
+            if path != named:
+                assert "priority" not in frontmatter.load(path).metadata
+
+
+def test_missing_numeric_filename_does_not_edit_a_list_row(stores):
+    personal, team = stores
+    result = _run("edit", "2.md", "--set", "priority", "high")
+    assert result.exit_code == 2
+    assert "not inside any store" in result.output
+    for store in (personal, team):
+        for path in store.glob("*.md"):
+            assert "priority" not in frontmatter.load(path).metadata
+
+
+def test_existing_numeric_file_outside_stores_is_not_redirected(stores, tmp_path):
+    personal, _ = stores
+    named = _task(personal, "2")
+    outside = _task(tmp_path, "2")
+    result = _run("edit", "2.md", "--set", "priority", "high")
+    assert result.exit_code == 2
+    assert "not inside any store" in result.output
+    assert "priority" not in frontmatter.load(named).metadata
+    assert "priority" not in frontmatter.load(outside).metadata
+
+
+def test_ambiguous_numeric_filename_requires_a_store(stores):
+    personal, team = stores
+    for store in (personal, team):
+        _task(store, "2")
+    result = _run("edit", "2.md", "--set", "priority", "high")
+    assert result.exit_code == 2
+    assert "exists in several stores" in result.output
+    for store in (personal, team):
+        assert "priority" not in frontmatter.load(store / "2.md").metadata
+
+
+def test_all_digit_task_name_wins_over_row_number(stores):
+    """A task named 2.md or 2027.md resolves by name, not by list row (#3070)."""
+    personal, team = stores
+    named = _task(personal, "2")
+    team_only = _task(team, "2027")
+
+    for task_id, path in (("2", named), ("2027", team_only)):
+        result = _run("edit", task_id, "--set", "priority", "high")
+        assert result.exit_code == 0, result.output
+        assert frontmatter.load(path).metadata["priority"] == "high"
+    for other in ("write-report", "shared-name", "deploy"):
+        for store in (personal, team):
+            if (store / f"{other}.md").exists():
+                assert "priority" not in frontmatter.load(store / f"{other}.md").metadata
+
+
+def test_path_in_nested_store_routes_to_the_innermost_store(tmp_path, monkeypatch):
+    """A path inside a store nested in another edits that file (#3069)."""
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.delenv("TASKS_REPO_ROOT", raising=False)
+    monkeypatch.setenv("GPTODO_AGENT_NAME", "tester")
+    monkeypatch.chdir(tmp_path)
+    outer = tmp_path / "ws" / "tasks"
+    inner = outer / "vendor" / "team" / "tasks"
+    outer_task, inner_task = _task(outer, "deploy"), _task(inner, "deploy")
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"me={outer}{os.pathsep}team={inner}")
+
+    result = _run("edit", str(inner_task), "--set", "priority", "high")
+
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(inner_task).metadata["priority"] == "high"
+    assert "priority" not in frontmatter.load(outer_task).metadata
+
+
+def test_claim_and_add_record_the_callers_agent_not_the_stores(
+    stores, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """gptme-contrib#3066: owner comes from the caller's workspace, not the store's gptme.toml."""
+    personal, team = stores
+    monkeypatch.delenv("GPTODO_AGENT_NAME")
+    (tmp_path / "gptme.toml").write_text('[agent]\nname = "Bob"\n')
+    (team.parent / "gptme.toml").write_text('[agent]\nname = "Alice"\n')
+    monkeypatch.chdir(tmp_path)
+
+    result = _run("claim", "team:deploy")
+    assert result.exit_code == 0, result.output
+    assert frontmatter.load(team / "deploy.md").metadata["assigned_to"] == "bob"
+
+    result = _run("add", "--store", "team", "A new task")
+    assert result.exit_code == 0, result.output
+    added = next(p for p in team.glob("*.md") if "new-task" in p.name)
+    assert frontmatter.load(added).metadata["assigned_to"] == "bob"

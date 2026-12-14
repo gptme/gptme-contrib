@@ -164,6 +164,7 @@ Every expression evaluates to a value in the language.
         title="Test Book",
         url="https://example.com",
         target_tokens=50,
+        overlap_tokens=5,
         min_chunk_tokens=5,  # small to accommodate short test text
     )
     assert len(docs) >= 1

@@ -1,7 +1,7 @@
 # gptme-sessions
 
 Session tracking and analytics for AI coding agents: discover trajectories from gptme, Claude
-Code, Codex, Copilot CLI and Pi, extract productivity signals (commits, file writes, errors,
+Code, Codex, Copilot CLI, Pi and Antigravity CLI (`agy`), extract productivity signals (commits, file writes, errors,
 token usage, cost), and keep an append-only JSONL ledger you can query, grade and audit.
 
 **Status:** beta, actively developed. The `SessionRecord`/`SessionStore` API and the core CLI
@@ -144,7 +144,7 @@ gptme-sessions annotate a1b2c3d4 --outcome productive --add-deliverable pr#42
 gptme-sessions annotate a1b2 --duration 3600 --token-count 50000
 ```
 
-`post-session --harness` accepts `gptme`, `claude-code`, `codex`, `copilot-cli` and `pi`.
+`post-session --harness` accepts `gptme`, `claude-code`, `codex`, `copilot-cli`, `pi` and `agy`.
 `append` still exists but is deprecated in favour of `post-session`/`sync`.
 
 ### Querying
@@ -174,7 +174,7 @@ gptme-sessions schema                             # tables, columns, counts, sam
 gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
 ```
 
-`index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi) into a SQLite
+`index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
 FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
 Subagent transcripts that discovery does not list are not indexed.
 
@@ -193,6 +193,42 @@ Subagent transcripts that discovery does not list are not indexed.
 - **`read`**: verbatim except that long base64 runs are replaced by their length.
 - **`sql`**: one statement on a read-only connection whose authorizer denies writes, `ATTACH` and
   state-changing pragmas, with a time limit and row/value caps. `turns_fts.rowid = turns.id`.
+
+### Scoped index API for tool integrations
+
+`session_index.search_index` and `read_turns` accept optional `sources` and
+`exclude_roles` keyword arguments. `sources` maps **canonical absolute `Path`s**
+to the expected indexed `(size, mtime_ns)` fingerprints. Use the public
+`session_index.source_fingerprint(path)` helper after authorizing a source:
+it includes full-log companions for native agy logs, unlike `path.stat()`.
+Companion detection may inspect the source, so this is not an authorization
+helper. `None` keeps the CLI's
+unrestricted cached-snapshot behavior; `{}` authorizes no sources. The caller
+must enforce its own logs root, harness, symlink and test-session policy before
+building this allowlist. It is not safe to filter just the top search results.
+
+Scoped search applies the source/fingerprint and role predicates **before ranked
+session selection and LIMIT**, including partial-match fallback. A temporary
+SQLite relation supports large allowlists without one SQL placeholder per path.
+Scoped snippets always cite `<exact_source_path>:<normalized_seq>`, even for a
+currently unique session ID. `IndexSearch.source_fingerprints` carries the indexed
+fingerprint for each returned source. This does not convert normalized seq into
+an original-message offset.
+
+Scoped reads accept only exact allowed source paths, not IDs, record aliases or
+prefixes. Search/read lookups and indexed fingerprints use one SQLite read
+snapshot. Live size/mtime and canonical-path checks detect source changes before
+and after fetching; stale reads raise `SessionIndexError` rather than silently
+reading another generation. Citation reads inspect only the cited allowed source,
+not every other source in the supplied mapping. A source changing during scoped
+search aborts that query with `SessionIndexError`; retry with a refreshed scope,
+or use the caller's explicit native fallback, rather than treating it as zero
+hits or returning an incomplete ranking. These are best-effort local mutation checks, not a
+cryptographic or atomic filesystem/database snapshot guarantee. Rebuild and search
+again after a stale receipt. Excluded roles are omitted without renumbering seq;
+a citation centered on an excluded turn is refused. Character offsets still page
+the stored rendered turn. No core chats adapter or automatic reindex is installed
+by this backend API.
 
 ### Threads
 
@@ -219,7 +255,7 @@ resolve against `--journal-root` (default: the record's project dir).
 | Trajectories | `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
-| Provenance | `blame`, `threads`, `thread ID` |
+| Provenance | `blame`, `refs`, `threads`, `thread ID` |
 
 Run `gptme-sessions <command> --help` for options.
 
@@ -257,6 +293,38 @@ gptme-sessions blame src/hello.py --records /path/to/session-records.jsonl
 
 A runnable, self-contained demo lives in
 [`examples/sessions-blame/`](examples/sessions-blame/README.md).
+
+### Reverse lookup (`refs`)
+
+`refs` answers *"which local sessions touched `owner/repo#N`, how, when, and how do I jump back into one?"* offline from the transcript index (`session_refs` table). Unlike `blame`, it sees reviewers, mergers, CI fixers and readers, not only commit authors.
+
+```bash
+gptme-sessions refs gptme/gptme#123
+gptme-sessions refs https://github.com/gptme/gptme/pull/123/files --since 7d --min-action viewed
+gptme-sessions refs gptme/gptme#123 --gh     # opt-in gh call for head repository + branch (including forks)
+gptme-sessions refs --session <session-id>   # everything one session touched
+gptme-sessions refs gptme/gptme#123 --json
+```
+
+Limits: `refs` only sees trajectories on **this host** and is only as fresh as the last `gptme-sessions index` run. Bare `gh` commands whose working directory is gone or ambiguous at index time are stored with `repo IS NULL` and reported in the footer rather than guessed. Compound shell calls have no per-command output provenance: creation URLs and checkout branches are recovered only from a single command's paired result. Commands inside substitutions are indexed as attempted actions with unknown success, without borrowing the outer command's output. An implicit PR head is not inferred from a prior push destination: use an explicit `--head` in the recorded creation command, or opt into `refs --gh` to resolve the head repository and branch.
+
+Abandoned-work SQL example (sessions that acted on a PR that no indexed session ever merged):
+
+```sql
+SELECT r.repo || '#' || r.number AS ref,
+       count(DISTINCT r.session_key) AS sessions,
+       max(r.ts) AS last_ts
+FROM session_refs r
+WHERE r.repo IS NOT NULL AND r.number IS NOT NULL
+  AND r.action IN ('created', 'pushed', 'reviewed', 'commented', 'edited')
+  AND NOT EXISTS (
+    SELECT 1 FROM session_refs m
+    WHERE m.repo = r.repo AND m.number = r.number AND m.action = 'merged' AND m.ok = 1
+  )
+GROUP BY r.repo, r.number
+ORDER BY last_ts DESC
+LIMIT 20;
+```
 
 ### Journal path pre-allocation
 
@@ -371,6 +439,7 @@ gptme-sessions yield --since 14d --outcomes outcomes.jsonl [--outcomes more.json
 | Codex | `~/.codex/sessions` | `CODEX_SESSIONS_DIR` |
 | Copilot CLI | `~/.copilot/session-state` | `COPILOT_STATE_DIR` |
 | Pi (native v3) | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` in Pi's `settings.json`, else `$PI_CODING_AGENT_DIR/sessions` |
+| Antigravity CLI (`agy`, native) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `AGY_BRAIN_DIR` |
 
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
 
@@ -378,6 +447,13 @@ Discovery and sync never modify or delete trajectories: a record keeps the sourc
 `trajectory_path` but does not own the file, so keep (or back up) your trajectories. For Pi,
 print-mode streams and unsupported session versions are skipped with a warning rather than
 recorded as false no-ops, and a session Pi is still writing is read up to its last complete line.
+
+For agy, the session id is the brain directory's full UUID. Fields the compact log marks in
+`truncated_fields` are restored from the matching step in `transcript_full.jsonl`, and the index
+re-reads a session when only that companion changes. Native results carry no call IDs, so tool
+results are not paired with calls and git commits are not inferred. agy records no price, so
+cost stays unknown. A runner-wrapper log (`session_meta` with `harness: "agy"`) is read as a
+prompt/response summary when passed explicitly; it is not auto-discovered.
 
 ## Records and storage
 

@@ -61,3 +61,43 @@ def test_first_waiting_since_uses_iso_format_from_yaml_datetime() -> None:
     written = frontmatter_compat.frontmatter.dumps(post)
     assert f"waiting_since: {since.isoformat()}\n" in written
     assert f"first_waiting_since: '{since.isoformat()}'\n" in written
+
+
+@pytest.mark.parametrize("value", ["\U0001f680 launch", "plain", 'q"uote', "a b", "x\x85y"])
+def test_add_round_trips_tags_and_waiting_for(workspace: Path, value: str) -> None:
+    # gptme/gptme-contrib#3068: json.dumps wrote emoji as surrogate escapes,
+    # which libyaml refuses, so the task vanished from every reader.
+    result = CliRunner().invoke(
+        cli,
+        ["add", "Rocket task", "--tags", value, "--state", "waiting", "--waiting-for", value],
+        input="",
+    )
+    assert result.exit_code == 0, result.output
+    created = next((workspace / "tasks").glob("*.md"))
+    metadata = frontmatter.load(created).metadata
+    assert metadata["tags"] == [value]
+    assert metadata["waiting_for"] == value
+
+
+def test_add_keeps_ascii_tags_in_json_compatible_form(workspace: Path) -> None:
+    CliRunner().invoke(cli, ["add", "Plain task", "--tags", "a,b"], input="")
+    created = next((workspace / "tasks").glob("*.md"))
+    assert 'tags: ["a", "b"]\n' in created.read_text()
+
+
+def test_import_round_trips_non_bmp_labels() -> None:
+    from gptodo.lib import generate_task_content
+
+    content = generate_task_content(
+        {
+            "number": 1,
+            "title": "Bug",
+            "labels": ["\U0001f41b bug"],
+            "tracking_ref": "o/r#1",
+            "url": "u",
+            "body": "",
+        },
+        "github",
+        None,
+    )
+    assert frontmatter.loads(content).metadata["tags"] == ["\U0001f41b-bug", "github"]

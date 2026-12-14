@@ -11,8 +11,19 @@ from pathlib import Path
 
 import click
 
-# src/gptme_whatsapp/setup.py -> package root -> node/
-NODE_DIR = Path(__file__).resolve().parents[2] / "node"
+
+def _find_node_dir() -> Path:
+    """Locate the bridge sources.
+
+    An installed wheel bundles ``gptme_whatsapp/node``; a source or editable
+    checkout keeps ``node/`` beside ``src/`` (package root).
+    """
+    here = Path(__file__).resolve()
+    bundled = here.parent / "node"
+    return bundled if bundled.is_dir() else here.parents[2] / "node"
+
+
+NODE_DIR = _find_node_dir()
 
 
 def check_node():
@@ -69,15 +80,45 @@ def _env_line(key: str, value: str) -> str:
     return f'Environment="{key}={escaped}"'
 
 
+def _resolve_node(node_path: str) -> tuple[str, str]:
+    """Return ``(node_binary, bin_dir)`` for the unit's ``ExecStart``/``PATH``.
+
+    ``node_path`` is the directory containing ``node`` (the ``--node-path``
+    value). A path to the ``node`` binary itself is accepted too. Without it,
+    fall back to the absolute ``node`` found on ``PATH`` at setup time, so the
+    unit runs the same interpreter ``check_node`` accepted; ``/usr/bin/node`` is
+    only the last resort when node is not installed yet.
+    """
+    if node_path:
+        path = Path(node_path).absolute()
+        if path.name != "node" or path.is_dir():
+            path /= "node"
+    else:
+        found = shutil.which("node")
+        if not found:
+            return "/usr/bin/node", "/usr/bin"
+        path = Path(found)
+    # Resolve temporary PATH directories, but preserve argv[0]-based launchers
+    # such as /snap/bin/node -> /usr/bin/snap.
+    bin_dir = path.parent.resolve()
+    return str(bin_dir / path.name), str(bin_dir)
+
+
 def generate_systemd_service(
     agent_name: str,
     workspace: str,
     allowed_contacts: list[str],
-    node_path: str = "/usr/local/bin/node",
+    node_path: str = "",
     backend: str = "gptme",
     claude_path: str = "",
+    gptme_cmd: str = "",
 ) -> str:
-    """Generate a systemd service file for the WhatsApp bridge."""
+    """Generate a systemd service file for the WhatsApp bridge.
+
+    The unit's ``PATH`` holds only node and the system directories, so a gptme
+    installed into ``~/.local/bin`` (pipx, ``uv tool``, ``pip --user``) is
+    reachable only through ``GPTME_CMD``.
+    """
     allowed = ",".join(allowed_contacts)
     env_lines = [
         _env_line("GPTME_AGENT", agent_name),
@@ -85,7 +126,10 @@ def generate_systemd_service(
         _env_line("ALLOWED_CONTACTS", allowed),
         _env_line("BACKEND", backend),
     ]
-    path_parts = [node_path]
+    if gptme_cmd:
+        env_lines.append(_env_line("GPTME_CMD", gptme_cmd))
+    node_bin, node_bin_dir = _resolve_node(node_path)
+    path_parts = [node_bin_dir]
     if claude_path:
         path_parts.append(claude_path)
     path_parts.extend(
@@ -105,7 +149,7 @@ After=network.target
 Type=simple
 WorkingDirectory={working_directory}
 {chr(10).join(env_lines)}
-ExecStart=/usr/bin/node {_systemd_quote(NODE_DIR / "index.js")}
+ExecStart={_systemd_quote(node_bin)} {_systemd_quote(NODE_DIR / "index.js")}
 Restart=on-failure
 RestartSec=10
 
@@ -133,7 +177,11 @@ def install():
 @click.option("--agent", required=True, help="Agent name (e.g. sven)")
 @click.option("--workspace", required=True, help="Agent workspace path")
 @click.option("--contacts", multiple=True, help="Allowed phone numbers")
-@click.option("--node-path", default="/usr/local/bin", help="Node.js bin path")
+@click.option(
+    "--node-path",
+    default="",
+    help="Directory containing node (default: node found on PATH)",
+)
 @click.option(
     "--backend",
     default="gptme",
@@ -141,6 +189,11 @@ def install():
     help="Agent backend",
 )
 @click.option("--claude-path", default="", help="Claude Code bin path")
+@click.option(
+    "--gptme-cmd",
+    default="",
+    help="Path to the gptme binary (default: resolved from the current PATH)",
+)
 def service(
     agent: str,
     workspace: str,
@@ -148,8 +201,19 @@ def service(
     node_path: str,
     backend: str,
     claude_path: str,
+    gptme_cmd: str,
 ):
     """Generate systemd service."""
+    if backend == "gptme":
+        resolved = shutil.which(gptme_cmd or "gptme")
+        if not resolved:
+            print(
+                f"Error: {gptme_cmd or 'gptme'} not found. Install gptme or pass "
+                "--gptme-cmd /path/to/gptme.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        gptme_cmd = str(Path(resolved).absolute())
     service_text = generate_systemd_service(
         agent,
         workspace,
@@ -157,6 +221,7 @@ def service(
         node_path,
         backend,
         claude_path,
+        gptme_cmd,
     )
     print(service_text)
 

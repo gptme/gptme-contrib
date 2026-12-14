@@ -54,6 +54,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import math
 import os
 import tempfile
@@ -62,6 +63,8 @@ from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Three-way verdict constants
@@ -133,7 +136,10 @@ class _SlotBreaker:
         self._probe_timeout_started_at: float | None = None
         # Grant time of a probe abandoned by a backward clock step that made it
         # look timed out. Verdicts stamped at or after it belong to the old
-        # epoch and must not settle the replacement probe.
+        # epoch and must not settle the replacement probe. It outlives the
+        # replacement's settlement: the abandoned probe can still report after
+        # the replacement has closed (or re-opened) the breaker, and the
+        # replacement's recovery watermark lies below it in the new epoch.
         self._probe_abandoned_at: float | None = None
         self._probe_requires_timestamp: bool = False
         # Grant time of the probe that last closed the breaker. Verdicts from
@@ -209,7 +215,8 @@ class _SlotBreaker:
             self._opened_at = now
             self._probe_started_at = None
             self._probe_timeout_started_at = None
-            self._probe_abandoned_at = None
+            # Keep _probe_abandoned_at: the next grant clears it only once it
+            # starts past the abandoned grant (see is_open()).
             self._probe_requires_timestamp = False
         else:
             self._failure_count += 1
@@ -226,8 +233,25 @@ class _SlotBreaker:
         self._probe_pending = False
         self._probe_started_at = None
         self._probe_timeout_started_at = None
-        self._probe_abandoned_at = None
+        # Keep _probe_abandoned_at: the abandoned probe's late verdict must not
+        # count against the recovered slot (see is_abandoned_probe_verdict()).
         self._probe_requires_timestamp = False
+
+    def is_abandoned_probe_verdict(self, verdict_started_at: float) -> bool:
+        """Return True if a verdict may come from the abandoned probe.
+
+        The abandoned probe was the only attempt granted from its grant on, so
+        its start stamp lies just after the grant. A stamp more than
+        ``probe_timeout`` past the grant cannot be that probe's, so the window
+        is bounded: once the clock catches up, new-epoch attempts stamped past
+        it count again instead of being ignored forever.
+        """
+        return (
+            self._probe_abandoned_at is not None
+            and self._probe_abandoned_at
+            <= verdict_started_at
+            < self._probe_abandoned_at + self.probe_timeout
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +263,9 @@ class _SlotBreaker:
 def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
     """Yield the mutable per-slot state dict under an exclusive file lock.
 
+    The caller persists changes with :func:`_write_state` before leaving the
+    block, so it learns whether the write landed.
+
     Locking uses a sibling ``.lock`` file rather than the state file itself,
     so the state file can be replaced atomically (temp file + rename) without
     invalidating an in-progress flock — renaming over a locked fd's own inode
@@ -246,7 +273,13 @@ def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
     reader that opens the state file directly (without taking the lock) never
     observes a truncated or partially written file.
     Fail-safe: a corrupt / missing file yields an empty dict rather than raising.
+
+    The path is resolved first so a symlinked state file and its target share
+    one lock and the rename lands on the target; otherwise the first write
+    through the link replaces the link with a regular file and the two names
+    diverge.
     """
+    state_file = Path(os.path.realpath(state_file))
     state_file.parent.mkdir(parents=True, exist_ok=True)
     lock_path = state_file.with_name(state_file.name + ".lock")
     with open(lock_path, "w") as lock_file:
@@ -263,20 +296,35 @@ def _locked_state(state_file: Path) -> Iterator[dict[str, Any]]:
             except (json.JSONDecodeError, ValueError):
                 data = {}
             yield data
-            out = json.dumps(data, indent=2, sort_keys=True)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(state_file.parent), prefix=f".{state_file.name}."
-            )
-            try:
-                with os.fdopen(fd, "w") as tmp_file:
-                    tmp_file.write(out)
-                os.replace(tmp_name, state_file)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name)
-                raise
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def _write_state(state_file: Path, data: dict[str, Any]) -> bool:
+    """Atomically replace *state_file*; return whether it was written.
+
+    A filesystem error (unwritable directory, full disk) is logged rather than
+    raised so it cannot brick the spawn loop; the caller decides what an
+    unrecorded transition means.
+    """
+    out = json.dumps(data, indent=2, sort_keys=True)
+    tmp_name: str | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(state_file.parent), prefix=f".{state_file.name}."
+        )
+        with os.fdopen(fd, "w") as tmp_file:
+            tmp_file.write(out)
+        os.replace(tmp_name, state_file)
+        return True
+    except BaseException as exc:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        if not isinstance(exc, OSError):
+            raise
+        logger.warning("slot circuit breaker: cannot persist %s: %s", state_file, exc)
+        return False
 
 
 def _load_breaker(
@@ -291,7 +339,16 @@ def _load_breaker(
     """
     b = _SlotBreaker(failure_threshold=threshold, cooldown=cooldown)
     try:
-        b._failure_count = int(slot_state.get("failure_count", 0))
+        failure_count = slot_state.get("failure_count", 0)
+        # bool is an int subclass; a float would be silently truncated; a
+        # negative count would need more deaths than the threshold to trip.
+        if (
+            not isinstance(failure_count, int)
+            or isinstance(failure_count, bool)
+            or failure_count < 0
+        ):
+            raise ValueError(f"invalid failure_count: {failure_count!r}")
+        b._failure_count = failure_count
         try:
             b._state = CircuitState[str(slot_state.get("state", "CLOSED")).upper()]
         except KeyError:
@@ -420,12 +477,14 @@ def decide_respawn(
     -------
     (suppress, breaker_state):
         ``suppress`` is ``True`` when the breaker is open and the respawn
-        should be skipped.  ``breaker_state`` is the post-decision state name
+        should be skipped, or when a half-open probe grant could not be
+        persisted (a state write failure is logged, never raised).  ``breaker_state`` is the post-decision state name
         for logging.
     """
     if verdict not in _VERDICTS:
         raise ValueError(f"unknown verdict {verdict!r}; expected one of {_VERDICTS}")
 
+    state_file = Path(os.path.realpath(state_file))
     with _locked_state(state_file) as data:
         # Sample after acquiring the lock: a pre-lock timestamp could accept
         # evidence from an attempt that started while we waited for the grant.
@@ -440,6 +499,12 @@ def decide_respawn(
         suppress = _apply_verdict(b, verdict, now, verdict_started_at)
 
         data[slot] = _save_breaker(b)
+        persisted = _write_state(state_file, data)
+        if not persisted and not suppress and b.state == CircuitState.HALF_OPEN:
+            # A half-open probe grant that cannot be recorded would be granted
+            # again on every call: fail closed instead of overlapping probes.
+            # Other unrecorded transitions only lose this call's counter update.
+            suppress = True
         return suppress, b._state.name
 
 
@@ -474,6 +539,16 @@ def _apply_verdict(
         and verdict_started_at < b._recovered_at
     ):
         # The attempt started before the probe that proved the slot healthy.
+        return check_only()
+
+    if (
+        b.state == CircuitState.CLOSED
+        and verdict_started_at is not None
+        and b.is_abandoned_probe_verdict(verdict_started_at)
+    ):
+        # A probe abandoned by a backward clock step reported after its
+        # replacement closed the breaker. Its outcome is old-epoch evidence: it
+        # must neither re-open the recovered slot nor add to its failure count.
         return check_only()
 
     if b.state == CircuitState.HALF_OPEN and (

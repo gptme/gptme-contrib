@@ -17,7 +17,7 @@ import logging
 import os
 import re
 from collections.abc import Sequence
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -35,9 +35,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GPTME_LOGS_DIR = Path.home() / ".local" / "share" / "gptme" / "logs"
 DEFAULT_CC_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+DEFAULT_CC_TEAMS_DIR = Path.home() / ".claude" / "teams"
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 DEFAULT_COPILOT_STATE_DIR = Path.home() / ".copilot" / "session-state"
 DEFAULT_PI_SESSIONS_DIR = Path.home() / ".pi" / "agent" / "sessions"
+DEFAULT_AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
 # CC emits these as the assistant `model` field when no real model ran
 # (e.g. authentication failure 401 → message with model="<synthetic>"),
@@ -59,6 +61,14 @@ def _get_cc_projects_dir() -> Path:
     if env_dir:
         return Path(env_dir) / "projects"
     return DEFAULT_CC_PROJECTS_DIR
+
+
+def _get_cc_teams_dir() -> Path:
+    """Get Claude Code Agent Teams directory from env or default."""
+    env_dir = os.environ.get("CLAUDE_HOME")
+    if env_dir:
+        return Path(env_dir) / "teams"
+    return DEFAULT_CC_TEAMS_DIR
 
 
 def _get_cc_extra_projects_dirs() -> list[Path]:
@@ -129,6 +139,14 @@ def _get_codex_sessions_dir() -> Path:
     if env_dir:
         return Path(env_dir)
     return DEFAULT_CODEX_SESSIONS_DIR
+
+
+def _get_agy_brain_dir() -> Path:
+    """Get the Antigravity CLI (agy) brain directory from env or default."""
+    env_dir = os.environ.get("AGY_BRAIN_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return DEFAULT_AGY_BRAIN_DIR
 
 
 def _get_copilot_state_dir() -> Path:
@@ -239,10 +257,13 @@ def _session_in_range(session_name: str, start: date, end: date) -> bool:
         return False
 
 
-def _quick_datetime_from_jsonl(jsonl_path: Path) -> datetime | None:
+def _quick_datetime_from_jsonl(
+    jsonl_path: Path, timestamp_key: str = "timestamp"
+) -> datetime | None:
     """Extract session start datetime from the first timestamped line of a JSONL file.
 
-    Reads only until the first valid timestamp is found (fast).
+    Reads only until the first valid timestamp is found (fast). *timestamp_key*
+    names the per-line field (agy step events use ``created_at``).
     """
     try:
         with open(jsonl_path, encoding="utf-8") as f:
@@ -256,8 +277,8 @@ def _quick_datetime_from_jsonl(jsonl_path: Path) -> datetime | None:
                     continue
                 if not isinstance(entry, dict):
                     continue
-                ts_str = entry.get("timestamp")
-                if ts_str:
+                ts_str = entry.get(timestamp_key)
+                if isinstance(ts_str, str) and ts_str:
                     try:
                         return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                     except (ValueError, TypeError):
@@ -613,10 +634,21 @@ def discover_cc_sessions(
     Files smaller than *min_size* bytes are skipped — these are typically
     stub sessions that never received an assistant response.
 
+    Date filtering assumes transcript mtimes are no earlier than their embedded
+    start timestamps (with one day of slack). Archive/import tools must preserve
+    those mtimes or update them to the import time, not backdate them; otherwise
+    an in-range transcript can be skipped without reading its contents.
+
     Returns sorted list of session JSONL file paths.
     """
     sessions_with_dates: list[tuple[date, Path]] = []
     seen: set[str] = set()
+    # For normally written transcripts (or archives preserving their mtimes),
+    # mtime is no earlier than the start. Files last written before the range (with a day
+    # of slack for clock skew) cannot start in it; skipping them avoids opening
+    # every historical transcript (~110k files on a long-lived host).
+    cutoff_date = start - timedelta(days=1) if start > date.min else date.min
+    min_mtime = datetime.combine(cutoff_date, time.min, tzinfo=timezone.utc).timestamp()
     for root in _cc_roots(cc_dir, extra_dirs):
         if not root.exists():
             logger.debug("CC projects directory does not exist: %s", root)
@@ -642,10 +674,13 @@ def discover_cc_sessions(
                     continue
                 # Skip stub sessions (metadata-only, no assistant response)
                 try:
-                    if min_size > 0 and jsonl_file.stat().st_size < min_size:
-                        continue
+                    st = jsonl_file.stat()
                 except OSError as e:
                     logger.debug("Failed to stat CC session %s: %s", jsonl_file, e)
+                    continue
+                if min_size > 0 and st.st_size < min_size:
+                    continue
+                if st.st_mtime < min_mtime:
                     continue
                 session_date = _quick_date_from_jsonl(jsonl_file)
                 if session_date is None or not start <= session_date <= end:
@@ -890,6 +925,9 @@ def session_date_from_path(harness: str, path: Path) -> date | None:
             return date.fromisoformat(dir_name[:10])
         except (ValueError, AttributeError):
             return None
+    elif harness == "agy":
+        dt = _quick_datetime_from_jsonl(path, "created_at")
+        return dt.date() if dt else None
     elif harness == "codex":
         # path is at …/YYYY/MM/DD/file.jsonl
         try:
@@ -922,6 +960,8 @@ def session_datetime_from_path(harness: str, path: Path) -> datetime | None:
         if jsonl.is_file():
             return _quick_datetime_from_jsonl(jsonl)
         return None
+    elif harness == "agy":
+        return _quick_datetime_from_jsonl(path, "created_at")
     elif harness == "codex":
         # path is at …/YYYY/MM/DD/file.jsonl — read first timestamp if available
         if path.is_file():
@@ -961,6 +1001,7 @@ def extract_session_name(harness: str, path: Path) -> str | None:
     - **claude-code**: first 8 characters of the JSONL filename (UUID)
     - **codex**: JSONL filename stem
     - **copilot**: parent directory name (UUID, first 8 chars)
+    - **agy**: brain directory UUID, first 8 chars
     - **pi**: latest active-branch session name, falling back to the full header ID
 
     Returns ``None`` if no meaningful name can be extracted.
@@ -983,6 +1024,13 @@ def extract_session_name(harness: str, path: Path) -> str | None:
         return _codex_session_name(path.stem)
     elif harness == "copilot":
         return path.parent.name[:8]
+    elif harness == "agy":
+        # brain/<uuid>/.system_generated/logs/transcript.jsonl; the short prefix
+        # is display only, identity stays the full UUID. Wrapper logs and copies
+        # outside that layout have no directory-derived name.
+        if path.parent.name == "logs" and path.parent.parent.name == ".system_generated":
+            return path.parent.parent.parent.name[:8] or None
+        return None
     elif harness == "pi":
         records = _load_pi_native_records(path)
         if records is None:
@@ -1031,21 +1079,60 @@ def extract_project(harness: str, path: Path) -> str | None:
     return None
 
 
+# Codex's first event (``session_meta``) embeds the full base instructions,
+# so it is routinely tens of KiB. The bound only guards against pathological
+# single-line files; a too-small bound silently drops every session's cwd.
+_CODEX_FIRST_LINE_LIMIT = 1 << 20
+
+
 def _first_event_cwd(jsonl_path: Path) -> str | None:
     """Extract ``payload.cwd`` from the first event in a Codex JSONL file."""
     try:
         with jsonl_path.open(encoding="utf-8") as f:
-            # Read at most 8 KiB to avoid hanging on huge single-line files.
-            chunk = f.read(8192)
-        first_line = chunk.split("\n", 1)[0].strip()
+            first_line = f.readline(_CODEX_FIRST_LINE_LIMIT).strip()
         if not first_line:
             return None
         event = json.loads(first_line)
         payload: dict[str, object] = event.get("payload", {})
         cwd: object = payload.get("cwd")
         return str(cwd) if isinstance(cwd, str) else None
-    except (OSError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
         return None
+
+
+def discover_agy_sessions(
+    start: date,
+    end: date,
+    agy_dir: Path | None = None,
+) -> list[Path]:
+    """Find native Antigravity CLI (agy) transcripts within a date range.
+
+    Scans ``~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl``
+    (override with ``AGY_BRAIN_DIR``). The full-log companion beside each file is
+    read by the parser, not returned here, so each session appears once.
+
+    Returns sorted list of compact transcript paths.
+    """
+    if agy_dir is None:
+        agy_dir = _get_agy_brain_dir()
+    if not agy_dir.exists():
+        logger.debug("agy brain directory does not exist: %s", agy_dir)
+        return []
+
+    sessions_with_dates: list[tuple[date, Path]] = []
+    try:
+        for session_dir in agy_dir.iterdir():
+            transcript = session_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            if not transcript.is_file():
+                continue
+            started = _quick_datetime_from_jsonl(transcript, "created_at")
+            if started is None:
+                continue
+            if start <= started.date() <= end:
+                sessions_with_dates.append((started.date(), transcript))
+    except PermissionError:
+        logger.debug("Permission denied reading: %s", agy_dir)
+    return [path for _, path in sorted(sessions_with_dates)]
 
 
 def discover_copilot_sessions(

@@ -28,7 +28,6 @@ PM_WORK_TYPES: set[str] = {
     "greptile-fix",
     "greptile-convergence",
     "pr-review",
-    "automated-pr-review",
     "merge-conflict",
     "assigned-issue",
     "notification-triage",

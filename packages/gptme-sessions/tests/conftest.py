@@ -17,6 +17,15 @@ def isolate_native_pi_sessions(
 
 
 @pytest.fixture(autouse=True)
+def isolate_native_agy_sessions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Never let all-harness CLI tests scan a developer's real agy brain."""
+    empty_root = tmp_path_factory.getbasetemp() / "no-native-agy-sessions"
+    monkeypatch.setenv("AGY_BRAIN_DIR", str(empty_root))
+
+
+@pytest.fixture(autouse=True)
 def isolate_extra_claude_project_roots(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never let CLI tests scan a host's archived Claude Code transcripts.
 

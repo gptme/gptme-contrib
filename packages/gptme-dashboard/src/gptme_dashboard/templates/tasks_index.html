@@ -36,8 +36,52 @@ header h1 {
   color: var(--text-dim);
 }
 .state-nav a:hover { color: var(--accent); border-color: var(--accent); text-decoration: none; }
+/* The toolbar's state chips replace the anchor nav once JS runs. */
+.state-nav[hidden] { display: none; }
+
+/* Filter/sort toolbar: progressive enhancement, shown only when JS runs. */
+.task-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin: 1rem 0 1.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+.task-controls[hidden] { display: none; }
+.tc-row { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.tc-row[hidden], .tc-field[hidden] { display: none; }
+.tc-row .tc-label { color: var(--text-dim); min-width: 4.5rem; }
+.tc-field { display: inline-flex; gap: 0.4rem; align-items: center; }
+.task-controls input[type="search"], .task-controls select {
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.25em 0.5em;
+  font: inherit;
+}
+.task-controls input[type="search"] { flex: 1 1 16rem; min-width: 0; }
+.task-controls select option { background: var(--bg); color: var(--text); }
+.chip {
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.1em 0.6em;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.chip:hover { border-color: var(--accent); color: var(--accent); }
+.chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-dim); }
+.tc-count { color: var(--text-dim); margin-left: auto; }
+.tc-clear { font: inherit; background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; }
 
 .state-group { margin-bottom: 2rem; }
+.state-group[hidden] { display: none; }
 .state-group h2 {
   font-size: 1.1rem;
   font-weight: 600;
@@ -54,9 +98,15 @@ ul.task-list li {
   /* wrap rather than overflow: the 390px viewport must not scroll sideways */
   overflow-wrap: anywhere;
 }
+ul.task-list li[hidden] { display: none; }
 ul.task-list li:last-child { border-bottom: none; }
 .task-line { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: baseline; }
 .task-line .meta { font-size: 0.8rem; color: var(--text-dim); }
+.task-line .tag[data-tag] { cursor: pointer; }
+/* The state label is redundant under a state heading; show it in the flat (sorted) view. */
+.task-line .state-label { display: none; }
+.flat .task-line .state-label { display: inline; }
+.empty-note { color: var(--text-dim); }
 {% endblock %}
 
 {% block content %}
@@ -70,26 +120,281 @@ ul.task-list li:last-child { border-bottom: none; }
   <h1>All tasks <span class="count-badge">({{ tasks | length }})</span></h1>
   <p class="meta">Every task in the workspace, including completed and cancelled ones. The
     <a href="{{ root_prefix }}index.html#tasks">dashboard listing</a> shows only open tasks.</p>
-  <div class="state-nav">
+  <div class="state-nav" id="state-nav">
     {% for group in task_groups %}<a href="#state-{{ group.state_slug }}">{{ group.state }} ({{ group.tasks | length }})</a>{% endfor %}
   </div>
 </header>
 
+<div class="task-controls" id="task-controls" hidden>
+  <div class="tc-row">
+    <input type="search" id="tf-q" placeholder="Filter by title, tag, assignee…" aria-label="Filter tasks" autocomplete="off">
+    <select id="tf-sort" aria-label="Sort">
+      <option value="state">Group by state</option>
+      <option value="priority">Sort: priority</option>
+      <option value="newest">Sort: newest</option>
+      <option value="oldest">Sort: oldest</option>
+      <option value="title">Sort: title</option>
+    </select>
+    <span class="tc-count" id="tf-count"></span>
+    <button type="button" class="tc-clear" id="tf-clear">clear</button>
+  </div>
+  <div class="tc-row" id="tf-state" role="group" aria-label="State">
+    <span class="tc-label">state</span>
+    {% for group in task_groups %}<button type="button" class="chip" data-value="{{ group.state }}" aria-pressed="false">{{ group.state }}</button>{% endfor %}
+  </div>
+  <div class="tc-row" id="tf-priority" role="group" aria-label="Priority"{% if not priorities %} hidden{% endif %}>
+    <span class="tc-label">priority</span>
+    {% for p in priorities %}<button type="button" class="chip" data-value="{{ p }}" aria-pressed="false">{{ p or "none" }}</button>{% endfor %}
+  </div>
+  <div class="tc-row" id="tf-store" role="group" aria-label="Store"{% if not stores %} hidden{% endif %}>
+    <span class="tc-label">store</span>
+    {% for s in stores %}<button type="button" class="chip" data-value="{{ s }}" aria-pressed="false">{{ s }}</button>{% endfor %}
+  </div>
+  <div class="tc-row">
+    <span class="tc-field"{% if not tag_counts %} hidden{% endif %}>
+    <span class="tc-label">tag</span>
+    <select id="tf-tag" aria-label="Tag">
+      <option value="">any</option>
+      {% for tag, count in tag_counts %}<option value="{{ tag }}">{{ tag }} ({{ count }})</option>{% endfor %}
+    </select>
+    </span>
+    <span class="tc-field"{% if not assignees %} hidden{% endif %}>
+    <span class="tc-label">assignee</span>
+    <select id="tf-assignee" aria-label="Assignee">
+      <option value="">any</option>
+      {% for a in assignees %}<option value="{{ a }}">{{ a }}</option>{% endfor %}
+    </select>
+    </span>
+  </div>
+</div>
+
+<div id="task-groups">
 {% for group in task_groups %}
 <section class="state-group" id="state-{{ group.state_slug }}">
-  <h2>{{ group.state }} <span class="count-badge">({{ group.tasks | length }})</span></h2>
+  <h2>{{ group.state }} <span class="count-badge">(<span class="group-count">{{ group.tasks | length }}</span>)</span></h2>
   <ul class="task-list">
     {% for task in group.tasks %}
-    <li>
+    <li data-state="{{ task.state }}" data-priority="{{ task.priority }}" data-store="{{ task.store or '' }}" data-tags='{{ task.tags | tojson }}' data-assignee="{{ task.assigned_to }}" data-created="{{ task.created or '' }}" data-title="{{ task.title }}">
       <div class="task-line">
         <a href="{{ root_prefix }}{{ task.page_url }}">{{ task.title }}</a>
+        {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
+        <span class="tag state-label">{{ task.state }}</span>
         {% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% endif %}">{{ task.priority }}</span>{% endif %}
-        {% for t in task.tags %}<span class="tag tag-category">{{ t }}</span>{% endfor %}
+        {% for t in task.tags %}<span class="tag tag-category" data-tag="{{ t }}" title="Filter by tag">{{ t }}</span>{% endfor %}
         {% if task.assigned_to %}<span class="meta">{{ task.assigned_to }}</span>{% endif %}
+        {% if task.age_label %}<span class="meta">{{ task.age_label }}</span>{% endif %}
       </div>
     </li>
     {% endfor %}
   </ul>
 </section>
 {% endfor %}
+</div>
+<section class="flat" id="task-flat" hidden>
+  <ul class="task-list" id="task-flat-list"></ul>
+</section>
+<p class="empty-note" id="tf-empty" hidden>No tasks match these filters.</p>
+
+<script>
+(function () {
+  // Client-side filter + sort for the static task index. The grouped list above is
+  // the no-JS fallback; this only hides/reorders its <li> rows. Filters live in the
+  // URL query string (?q=&state=&priority=&tag=&assignee=&sort=) so views can be shared.
+  const controls = document.getElementById('task-controls');
+  const groups = document.getElementById('task-groups');
+  const flat = document.getElementById('task-flat');
+  const flatList = document.getElementById('task-flat-list');
+  const empty = document.getElementById('tf-empty');
+  if (!controls || !groups) return;
+  controls.hidden = false;
+  // The anchor nav targets #state-* sections, which sorting and filtering hide, and
+  // its counts don't follow the filters. The state chips replace it.
+  const stateNav = document.getElementById('state-nav');
+  if (stateNav) stateNav.hidden = true;
+
+  const q = document.getElementById('tf-q');
+  const sortSel = document.getElementById('tf-sort');
+  const tagSel = document.getElementById('tf-tag');
+  const assigneeSel = document.getElementById('tf-assignee');
+  const countEl = document.getElementById('tf-count');
+  const chipGroups = {
+    state: Array.from(document.querySelectorAll('#tf-state .chip')),
+    priority: Array.from(document.querySelectorAll('#tf-priority .chip')),
+    store: Array.from(document.querySelectorAll('#tf-store .chip')),
+  };
+  // Tag selector values and clickable tags are raw HTML attributes, which the HTML
+  // parser normalizes (CRLF/CR become LF, NUL becomes U+FFFD). Row tags come from
+  // JSON and keep the raw characters, so normalize them the same way or selecting
+  // a tag containing these characters would hide its own task.
+  function htmlValue(value) {
+    return String(value).replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD');
+  }
+  // Remember each row's home list so the grouped view can be restored after sorting.
+  const rows =Array.from(groups.querySelectorAll('li[data-state]')).map((li, i) => ({
+    li, home: li.parentElement, i,
+    // 'none' is the URL token for no priority, so a literal `priority: none` is the same.
+    state: li.dataset.state, priority: li.dataset.priority === 'none' ? '' : li.dataset.priority,
+    store: li.dataset.store || '',
+    tags: li.dataset.tags ? JSON.parse(li.dataset.tags).map(htmlValue) : [],
+    assignee: li.dataset.assignee, created: li.dataset.created,
+  })).map(r => Object.assign(r, {
+    text: [r.li.dataset.title, ...r.tags, r.assignee, r.state, r.store].join(' ').toLowerCase(),
+  }));
+  // Priority sort rank follows the server-rendered chip order: high, medium, low,
+  // any other value, then none.
+  const PRIO = Object.create(null);
+  chipGroups.priority.forEach((c, i) => { PRIO[c.dataset.value] = i; });
+  const prioRank = v => PRIO[v] ?? chipGroups.priority.length;
+  const SORTS = sortSel ? Array.from(sortSel.options).map(o => o.value) : ['state'];
+
+  function onChip(e) {
+    const c = e.currentTarget;
+    c.setAttribute('aria-pressed', String(c.getAttribute('aria-pressed') !== 'true'));
+    apply();
+  }
+
+  // A saved/shared URL can name a value this regeneration no longer has (nothing is
+  // `waiting` today). Add it as an empty chip/option so the view stays a filter that
+  // matches nothing, instead of silently widening to every task.
+  function ensureChip(name, v) {
+    if (chipGroups[name].some(c => c.dataset.value === v)) return;
+    const row = document.getElementById('tf-' + name);
+    if (!row) return;
+    const c = document.createElement('button');
+    c.type = 'button';
+    c.className = 'chip';
+    c.dataset.value = v;
+    c.textContent = v || 'none';
+    c.setAttribute('aria-pressed', 'false');
+    c.addEventListener('click', onChip);
+    row.appendChild(c);
+    row.hidden = false;
+    chipGroups[name].push(c);
+  }
+
+  function ensureOption(sel, v) {
+    if (!sel || !v || Array.from(sel.options).some(o => o.value === v)) return;
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = v + ' (0)';
+    sel.appendChild(o);
+    if (sel.parentElement) sel.parentElement.hidden = false;
+  }
+
+  function pressed(name) {
+    return new Set(chipGroups[name].filter(c => c.getAttribute('aria-pressed') === 'true').map(c => c.dataset.value));
+  }
+
+  function readUrl() {
+    const p = new URLSearchParams(location.search);
+    q.value = p.get('q') || '';
+    const sort = p.get('sort');
+    if (sortSel) sortSel.value = SORTS.includes(sort) ? sort : 'state';
+    ensureOption(tagSel, p.get('tag'));
+    ensureOption(assigneeSel, p.get('assignee'));
+    if (tagSel) tagSel.value = p.get('tag') || '';
+    if (assigneeSel) assigneeSel.value = p.get('assignee') || '';
+    for (const name of Object.keys(chipGroups)) {
+      // Keep old comma-separated links readable. Repeated name[] parameters
+      // represent literal values when a chip itself contains a comma.
+      const values = p.has(name + '[]') ? p.getAll(name + '[]') : (p.get(name) || '').split(',');
+      const want = new Set(values.filter(Boolean).map(v => name === 'priority' && v === 'none' ? '' : v));
+      want.forEach(v => ensureChip(name, v));
+      chipGroups[name].forEach(c => c.setAttribute('aria-pressed', String(want.has(c.dataset.value))));
+    }
+  }
+
+  function writeUrl() {
+    const p = new URLSearchParams();
+    if (q.value.trim()) p.set('q', q.value.trim());
+    for (const name of Object.keys(chipGroups)) {
+      const values = Array.from(pressed(name)).map(v => v || 'none');
+      if (values.some(v => v.includes(','))) {
+        values.forEach(v => p.append(name + '[]', v));
+      } else if (values.length) {
+        p.set(name, values.join(','));
+      }
+    }
+    if (tagSel && tagSel.value) p.set('tag', tagSel.value);
+    if (assigneeSel && assigneeSel.value) p.set('assignee', assigneeSel.value);
+    if (sortSel && sortSel.value !== 'state') p.set('sort', sortSel.value);
+    const qs = p.toString();
+    history.replaceState(null, '', qs ? '?' + qs + location.hash : location.pathname + location.hash);
+  }
+
+  function apply() {
+    const terms = q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const states = pressed('state');
+    const prios = pressed('priority');
+    const stores = pressed('store');
+    const tag = tagSel ? tagSel.value : '';
+    const assignee = assigneeSel ? assigneeSel.value : '';
+    let shown = 0;
+    for (const r of rows) {
+      const ok = terms.every(t => r.text.includes(t))
+        && (!states.size || states.has(r.state))
+        && (!prios.size || prios.has(r.priority))
+        && (!stores.size || stores.has(r.store))
+        && (!tag || r.tags.includes(tag))
+        && (!assignee || r.assignee === assignee);
+      r.li.hidden = !ok;
+      if (ok) shown++;
+    }
+    const sort = sortSel ? sortSel.value : 'state';
+    if (sort === 'state') {
+      rows.slice().sort((a, b) => a.i - b.i).forEach(r => r.home.appendChild(r.li));
+      flat.hidden = true;
+      groups.hidden = false;
+      groups.querySelectorAll('.state-group').forEach(sec => {
+        const n = sec.querySelectorAll('li[data-state]:not([hidden])').length;
+        sec.hidden = n === 0;
+        const c = sec.querySelector('.group-count');
+        if (c) c.textContent = n;
+      });
+    } else {
+      const cmp = {
+        priority: (a, b) => prioRank(a.priority) - prioRank(b.priority) || a.i - b.i,
+        // Missing created dates sort last in both directions.
+        newest: (a, b) => (b.created || '').localeCompare(a.created || '') || a.i - b.i,
+        oldest: (a, b) => (a.created ? 0 : 1) - (b.created ? 0 : 1) || (a.created || '').localeCompare(b.created || '') || a.i - b.i,
+        title: (a, b) => a.li.dataset.title.localeCompare(b.li.dataset.title),
+      }[sort] || ((a, b) => a.i - b.i);
+      rows.slice().sort(cmp).forEach(r => flatList.appendChild(r.li));
+      groups.hidden = true;
+      flat.hidden = false;
+    }
+    countEl.textContent = shown === rows.length ? rows.length + ' tasks' : shown + ' of ' + rows.length;
+    empty.hidden = shown !== 0;
+    writeUrl();
+  }
+
+  Object.values(chipGroups).forEach(list => list.forEach(c => c.addEventListener('click', onChip)));
+  [q].forEach(el => el.addEventListener('input', apply));
+  [sortSel, tagSel, assigneeSel].forEach(el => el && el.addEventListener('change', apply));
+  document.getElementById('tf-clear').addEventListener('click', () => {
+    q.value = '';
+    if (sortSel) sortSel.value = 'state';
+    if (tagSel) tagSel.value = '';
+    if (assigneeSel) assigneeSel.value = '';
+    Object.values(chipGroups).forEach(list => list.forEach(c => c.setAttribute('aria-pressed', 'false')));
+    apply();
+  });
+  // Clicking a tag on a row filters by it.
+  document.addEventListener('click', e => {
+    const t = e.target.closest && e.target.closest('.task-line .tag[data-tag]');
+    if (!t || !tagSel) return;
+    tagSel.value = t.dataset.tag;
+    apply();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === '/' && document.activeElement !== q && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      q.focus();
+    }
+  });
+
+  readUrl();
+  apply();
+})();
+</script>
 {% endblock %}

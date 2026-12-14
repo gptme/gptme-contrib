@@ -35,7 +35,7 @@ from pathlib import Path
 
 import yaml
 
-from gptmail.communication_utils.private_io import write_private_text
+from gptmail.communication_utils.private_io import ensure_private_dir, write_private_text
 from gptmail.communication_utils.outbound_redact import (
     SecretScannerUnavailable,
     guard_outbound,
@@ -110,7 +110,7 @@ def meta_of(path: Path) -> dict | None:
     """
     try:
         content = path.read_text()
-    except OSError:
+    except (OSError, UnicodeDecodeError):  # one bad file must not abort a scan
         return None
     return split_frontmatter(content)[0]
 
@@ -260,8 +260,9 @@ class AgentTransport:
         return self._dir / "outbox"
 
     def _ensure_dirs(self) -> None:
-        self.inbox.mkdir(parents=True, exist_ok=True)
-        self.outbox.mkdir(parents=True, exist_ok=True)
+        # Preserve explicitly configured sharing on an existing inbox.
+        ensure_private_dir(self.inbox, tighten_existing=False)
+        ensure_private_dir(self.outbox)
 
     @staticmethod
     def _make_filename(sender: str, subject: str) -> str:
@@ -282,6 +283,7 @@ class AgentTransport:
         in_reply_to: str | None = None,
         reply_expected: bool = True,
         session_id: str | None = None,
+        reply_fence: int | None = None,
     ) -> str:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         meta: dict[str, object] = {
@@ -300,9 +302,16 @@ class AgentTransport:
             meta["session_id"] = session_id
         if not reply_expected:
             meta["reply_expected"] = False
+        if reply_fence is not None:
+            # The cross-host reply-claim epoch: the receiver refuses a reply to
+            # the same parent carrying a lower fence than one it already accepted.
+            meta["reply_fence"] = reply_fence
         frontmatter = yaml.dump(
             meta, default_flow_style=False, allow_unicode=True, sort_keys=False
         ).rstrip()
+        # Emit the same LF-only body that readers and receive-only endpoints
+        # produce through universal-newline handling.
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
         return f"---\n{frontmatter}\n---\n\n{body}\n"
 
     def _meta_of(self, path: Path) -> dict | None:
@@ -335,6 +344,7 @@ class AgentTransport:
         reply_to: str | None = None,
         references: list[str] | None = None,
         reply_expected: bool = True,
+        reply_fence: int | None = None,
     ) -> str:
         """Write a message to the outbox and (optionally) deliver it.
 
@@ -342,6 +352,7 @@ class AgentTransport:
         single ``in_reply_to`` link rather than a full ancestor chain, so only
         the immediate parent (``reply_to``) is recorded. ``reply_expected=False``
         marks an informational message that receivers omit from their reply queue.
+        ``reply_fence`` (replies only) carries the cross-host reply-claim epoch.
         Returns the message ID (outbox filename). Requires the workspace secret
         scanner even for local-only sends; raises a payload-free ``ValueError``
         before publication when scanning is unavailable, fails, or blocks.
@@ -355,6 +366,7 @@ class AgentTransport:
             in_reply_to=reply_to,
             reply_expected=reply_expected,
             session_id=current_session_id(),
+            reply_fence=reply_fence,
         )
         # Local outboxes can be synced independently of the delivery callback.
         # Check the exact rendered bytes before either publication boundary.
@@ -536,13 +548,16 @@ class AgentTransport:
     def local_deliver(recipient_inbox: str | Path) -> Deliver:
         """A ``deliver`` hook that copies into a local recipient inbox.
 
-        For single-host setups and tests that want delivery without SSH. The
-        SSH/SCP delivery from ``agent-msg.py`` plugs in here as an alternative.
+        For same-user single-host setups and tests that want delivery without
+        SSH. New directories and message files are owner-only; this hook does
+        not transfer ownership to another uid. For cross-user delivery, run
+        ``gptmail agent receive`` as the recipient via the receive-only SSH
+        transport. Existing inbox permissions are left as configured.
         """
         dest = Path(recipient_inbox)
 
         def _deliver(local_path: Path, _recipient: str) -> bool:
-            dest.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(dest, tighten_existing=False)
             fd, name = tempfile.mkstemp(prefix=".delivery-", dir=dest)
             os.close(fd)
             try:

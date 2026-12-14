@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import fcntl
 import hashlib
+import math
 import os
 import re
 import tempfile
@@ -20,6 +21,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
+
+import yaml
 
 from gptodo.frontmatter_compat import frontmatter, render_update
 from gptodo.gate import check_gate_change, stamp_deadline_push
@@ -96,6 +99,26 @@ def validate_transition(
     return str(new)
 
 
+def _list_item_matches(item: Any, value: Any) -> bool:
+    """Whether a CLI string names a list item YAML may have loaded as non-str.
+
+    A hand-written ``tags: [2026, on]`` holds an int and a bool, which never
+    equal the CLI strings "2026" and "on". Compare against the value as YAML
+    reads it, by type too so True does not match 1.
+    """
+    if item == value or isinstance(item, str) or not isinstance(value, str):
+        return bool(item == value)
+    try:
+        typed = yaml.safe_load(value)
+    except (yaml.YAMLError, ValueError):
+        return False
+    if type(item) is not type(typed):
+        return False
+    if isinstance(item, float) and math.isnan(item) and math.isnan(typed):
+        return True
+    return bool(item == typed)
+
+
 def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:
     """Map each checklist selector to its unique line in ``content`` (empty if no edits).
 
@@ -124,6 +147,38 @@ def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[st
         used.add(matches[0])
         selected[text] = matches[0]
     return selected
+
+
+def set_subtask_line_state(line: str, value: str) -> str:
+    """Return a checklist ``line`` toggled to ``value`` ("done" or "todo").
+
+    The single definition of what ``--set-subtask`` writes, shared by
+    ``transform_post`` and the CLI's done-gate preview so both agree on every
+    checkbox form ``resolve_subtask_lines`` selects (bare, blockquoted, skipped).
+    """
+    import re
+
+    target = "- [x]" if value == "done" else "- [ ]"
+    # "- [-]" is the intentionally-skipped marker; recognize it so an
+    # already-skipped item can still be toggled back to done/todo.
+    # Setting an item *to* skipped is not exposed via the CLI: a skip
+    # must carry a reason (see TASKS.md, Checkbox Semantics).
+    for marker in ("- [ ]", "- [x]", "- [-]"):
+        # Anchor to line start (after optional whitespace/blockquote)
+        # so prose occurrences like "- [x] See - [ ] item" don't
+        # steal the slot before the actual leading checkbox is found.
+        if re.match(rf"^\s*(?:>\s*)?{re.escape(marker)}", line):
+            new_line = line.replace(marker, target, 1)
+            # Strikethrough forms must have their ~~ markup stripped when
+            # toggling back; otherwise count_subtasks re-classifies the
+            # result as skipped and the toggle is a silent no-op.
+            new_line = re.sub(r"([ \t]*- \[[x ]\])\s*~~(.+?)~~.*$", r"\1 \2", new_line)
+            # Bare [-] form: strip the trailing reason parenthetical via
+            # regex (one nested level, e.g. "(deferred: see (issue #5))").
+            if marker == "- [-]":
+                new_line = re.sub(r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", new_line).rstrip()
+            return new_line
+    return line
 
 
 def transform_post(
@@ -178,33 +233,9 @@ def transform_post(
             # field is subtask_text, value is state ("done" or "todo"). The target
             # line was resolved against the effective body above, so a batch is
             # order-independent and never lands on a line another selector hit.
-            import re
-
             lines = post.content.split("\n")
             i = subtask_lines[field]
-            target = "- [x]" if value == "done" else "- [ ]"
-            # "- [-]" is the intentionally-skipped marker; recognize it so an
-            # already-skipped item can still be toggled back to done/todo.
-            # Setting an item *to* skipped is not exposed via the CLI: a skip
-            # must carry a reason (see TASKS.md, Checkbox Semantics).
-            for marker in ("- [ ]", "- [x]", "- [-]"):
-                # Anchor to line start (after optional whitespace/blockquote)
-                # so prose occurrences like "- [x] See - [ ] item" don't
-                # steal the slot before the actual leading checkbox is found.
-                if re.match(rf"^\s*(?:>\s*)?{re.escape(marker)}", lines[i]):
-                    new_line = lines[i].replace(marker, target, 1)
-                    # Strikethrough forms must have their ~~ markup stripped when
-                    # toggling back; otherwise count_subtasks re-classifies the
-                    # result as skipped and the toggle is a silent no-op.
-                    new_line = re.sub(r"([ \t]*- \[[x ]\])\s*~~(.+?)~~.*$", r"\1 \2", new_line)
-                    # Bare [-] form: strip the trailing reason parenthetical via
-                    # regex (one nested level, e.g. "(deferred: see (issue #5))").
-                    if marker == "- [-]":
-                        new_line = re.sub(
-                            r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", new_line
-                        ).rstrip()
-                    lines[i] = new_line
-                    break
+            lines[i] = set_subtask_line_state(lines[i], value)
             post.content = "\n".join(lines)
         elif field in CANONICAL_LIST_FIELDS and op in ("add", "remove"):
             # Handle incremental list edits (after normalization via FIELD_ALIASES).
@@ -220,9 +251,19 @@ def transform_post(
                     f"Cannot {op} {field}: expected a list, got {type(current).__name__}"
                 )
             if op == "add":
-                post.metadata[field] = list(dict.fromkeys(current + [value]))
+                # Dedupe by equality, not hashing: hand-written items can be
+                # mappings (related: [{url: ...}]), which dict.fromkeys rejects.
+                merged: list[Any] = []
+                for item in current:
+                    if item not in merged:
+                        merged.append(item)
+                # Only the incoming CLI value is a selector; preserve distinct
+                # stored types such as 2026 and "2026" in the existing list.
+                if not any(_list_item_matches(item, value) for item in merged):
+                    merged.append(value)
+                post.metadata[field] = merged
             else:
-                post.metadata[field] = [x for x in current if x != value]
+                post.metadata[field] = [x for x in current if not _list_item_matches(x, value)]
         else:  # set operation, including replacement/clearing of list fields
             if value is None:  # Clear field with "none" value
                 post.metadata.pop(field, None)

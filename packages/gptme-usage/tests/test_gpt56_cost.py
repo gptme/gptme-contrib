@@ -1,4 +1,4 @@
-"""GPT-5.6 routes retain the existing subscription/cache cost heuristics."""
+"""GPT-5.6 and GPT-6 routes retain the subscription/cache cost heuristics."""
 
 import pytest
 from gptme_usage.harness_models import (
@@ -7,10 +7,21 @@ from gptme_usage.harness_models import (
     estimate_tokens_from_duration,
 )
 
-pytestmark = [
-    pytest.mark.parametrize("harness", ["codex", "gptme"]),
-    pytest.mark.parametrize("model", ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]),
-]
+pytestmark = pytest.mark.parametrize(
+    ("harness", "model"),
+    [
+        (harness, model)
+        for harness in ("codex", "gptme")
+        for model in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
+    ]
+    + [
+        ("codex", "gpt-6-astra"),
+        ("codex", "gpt-6.1-sol"),
+        ("codex", "gpt-6.2-sol"),
+        ("gptme", "gpt-6.1-sol"),
+        ("gptme", "gpt-6.2-sol"),
+    ],
+)
 
 
 @pytest.fixture()
