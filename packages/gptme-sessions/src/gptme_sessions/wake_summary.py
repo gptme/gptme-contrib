@@ -18,7 +18,7 @@ its event-driven wakes doing nothing. This module scores the *wakes*:
   Token counts are estimated at four characters per token.
 
 Codex, gptme and agy have no equivalent event-driven wake yet, so only Claude
-Code is supported (ErikBjare/bob#2151).
+Code is supported.
 """
 
 from __future__ import annotations
