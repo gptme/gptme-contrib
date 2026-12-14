@@ -153,6 +153,14 @@ of ActivityWatch time. It runs locally, without a model, and prints candidate
 questions with daily evidence. It does not send notifications or write files.
 The intended consumer is a daily briefing that owns delivery and feedback.
 
+Intent categories must belong to the source's known vocabulary. Window time uses
+configured AW category rules (including categories with no time in the evaluated
+window); agent-session time uses category labels from the selected host/workspace
+in the 30 complete UTC days ending at `--end`. Unknown categories produce an
+explicit abstention, never a zero-time finding. A known category with zero time
+still produces a shortfall when the other coverage requirements pass. The
+lookback supplies vocabulary only; it does not add time to the evaluated days.
+
 Create a version-1 YAML intent ledger (the order is your priority order):
 
 ```yaml

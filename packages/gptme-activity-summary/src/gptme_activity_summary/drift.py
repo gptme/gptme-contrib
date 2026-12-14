@@ -205,6 +205,10 @@ def detect_drift(
                 f"{intent.id}: agent-session intentions require a single-component category label"
             )
             continue
+        vocabulary = {path for day in eligible for path in (day.known_categories or [])}
+        if not any(path[: len(intent.category)] == intent.category for path in vocabulary):
+            report.abstentions.append(f"{intent.id}: unknown category in source vocabulary")
+            continue
         evidence = []
         for day in eligible:
             total = sum(c.duration for c in day.categories)

@@ -61,10 +61,21 @@ def drift(
     for i in range(days):
         day = start + timedelta(days=i)
         observations.append(
-            fetch_agent_activity(day, hostname=aw_host, workspace=workspace)
+            fetch_agent_activity(
+                day,
+                hostname=aw_host,
+                workspace=workspace,
+                vocabulary_days=30 if day == end_day else 0,
+            )
             if source == "agent-session" and aw_host and workspace
             else fetch_aw_activity(day, day, hostname=aw_host)
         )
+    if source == "agent-session" and aw_host and workspace:
+        # One scoped lookback supplies the known vocabulary, independently of
+        # whether a category received any time during the evaluated days.
+        latest = observations[-1]
+        for observation in observations:
+            observation.known_categories = latest.known_categories if latest.available else None
     report = detect_drift(ledger, observations, today=today, limit=limit)
     payload = {
         "status": report.status,
