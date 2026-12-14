@@ -27,8 +27,6 @@ from .remote import github_remote_slug
 
 _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
-# A git push prints "To <remote>" before its ref update. A bare exit code is
-# not evidence that a push happened.
 
 
 def github_slug(directory: str) -> str | None:
@@ -525,7 +523,7 @@ class CodexExtractor(Extractor):
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
             code, running, text, handles = _codex_decode(payload.get("output"))
-            self._poll_started.pop(call_id, None)
+            polled = self._poll_started.pop(call_id, None) is not None
             mixed = call_id in self._mixed_calls
             self._mixed_calls.discard(call_id)
             if code is not None and code != 0:
@@ -538,6 +536,13 @@ class CodexExtractor(Extractor):
                 entry = self._pending.pop(call_id, None)
                 if len(handles) == 1 and entry is not None and not mixed:
                     self._yielded[handles.pop()] = (entry, time.monotonic())
+                return []
+            if polled and not mixed and code is None:
+                # A pure poll's result stands in for the resumed command, so it
+                # needs that command's exit status. A poll error without one
+                # (e.g. an unknown session after a mixed cell drained it) proves
+                # nothing; reflogs cover the landing if it really happened.
+                self._pending.pop(call_id, None)
                 return []
             return self._result(ts, call_id, False, text)
         return []
