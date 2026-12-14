@@ -790,7 +790,16 @@ class Follower:
                 # has no hash: only use a unique result in a short polling window.
                 if e.kind == "commit" and sha:
                     git_sha = self._commit_sha(common, e)
-                    if git_sha is None or git_sha != self._commit_sha(common, shell):
+                    if git_sha is None:
+                        continue
+                    shell_sha = self._commit_sha(common, shell)
+                    if shell_sha is not None:
+                        if git_sha != shell_sha:
+                            continue
+                    elif not git_sha.startswith(sha):
+                        # The shell's hash may be unresolvable (ambiguous prefix,
+                        # transient git failure). The reflog sha is authoritative:
+                        # a prefix of it is still sound evidence of the same commit.
                         continue
                 else:
                     if e.session and shell.session != e.session:

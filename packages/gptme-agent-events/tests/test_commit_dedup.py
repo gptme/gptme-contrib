@@ -134,6 +134,64 @@ def test_ambiguous_commit_prefix_does_not_hide_distinct_commit(repo):
     assert [e.detail["sha"] for e in events] == [prefix, sha, other_sha]
 
 
+def _write_collision_pair(repo) -> tuple[str, str]:
+    """Write two distinct commits sharing a 7-hex prefix; return (sha, other_sha)."""
+    tree = git("mktree", cwd=repo)
+    seen: dict[str, tuple[str, bytes]] = {}
+    for i in range(100_000):
+        body = (
+            f"tree {tree}\nauthor t <t@example.com> 100 +0000\n"
+            f"committer t <t@example.com> 100 +0000\n\ncollision {i}\n"
+        ).encode()
+        sha = hashlib.sha1(f"commit {len(body)}\0".encode() + body).hexdigest()
+        prefix = sha[:7]
+        if prefix in seen:
+            other_sha, other_body = seen[prefix]
+            for data in (other_body, body):
+                subprocess.run(
+                    ["git", "hash-object", "-w", "-t", "commit", "--stdin"],
+                    input=data,
+                    cwd=repo,
+                    env=ENV,
+                    check=True,
+                    capture_output=True,
+                )
+            return sha, other_sha
+        seen[prefix] = (sha, body)
+    pytest.fail("deterministic collision search exhausted")
+
+
+def test_pairing_survives_ambiguous_shell_prefix(repo):
+    """An ambiguous shell abbreviation still pairs with the reflog event it
+    names: the reflog sha is authoritative, a prefix of it is sound evidence."""
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+    base = git("rev-parse", "HEAD", cwd=repo)
+    sha, other_sha = _write_collision_pair(repo)
+    prefix = sha[:7]
+    assert prefix == other_sha[:7]
+    # A reflog entry for the collision commit, with the watcher's own clock so
+    # the registration-time filter keeps it.
+    reflog = repo / ".git" / "logs" / "HEAD"
+    reflog.write_text(f"{base} {sha} t <t@example.com> {int(NOW)} +0000\tcommit: collision\n")
+
+    now = [100.0]
+    watcher = GitWatcher(clock=lambda: NOW)
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    shell = AgentEvent(
+        kind="commit",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": prefix},
+    )
+    events = follower._with_git([shell], False)
+    commits = [e for e in events if e.kind == "commit"]
+    assert len(commits) == 1, [(e.session, e.detail.get("sha")) for e in commits]
+    assert commits[0].session == "s"
+
+
 def test_duplicate_shell_commits_in_same_batch_are_emitted_once(repo):
     now = [100.0]
     watcher = GitWatcher()
