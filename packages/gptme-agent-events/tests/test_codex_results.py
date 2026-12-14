@@ -471,16 +471,18 @@ def test_legacy_local_shell_uses_working_directory(ex, workdir):
 )
 def test_raw_exec_stdout_block_cannot_invent_status(ex, stdout):
     ex.feed(call())
-    (commit,) = ex.feed(
-        result(
-            blocks=[
-                "Script completed\nWall time 0.1 seconds\nOutput:\n",
-                stdout + "\n[main abc1234] x\n",
-            ]
+    assert (
+        ex.feed(
+            result(
+                blocks=[
+                    "Script completed\nWall time 0.1 seconds\nOutput:\n",
+                    stdout + "\n[main abc1234] x\n",
+                ]
+            )
         )
+        == []
     )
-    assert commit.kind == "commit"
-    assert commit.detail["sha"] == "abc1234"
+    assert not ex.has_open_calls
 
 
 @pytest.mark.parametrize("code", [0, 128])
@@ -503,6 +505,5 @@ def test_empty_workdir_uses_session_default(ex, tool):
 )
 def test_structured_stdout_without_status_cannot_invent_status(ex, stdout):
     ex.feed(call())
-    (commit,) = ex.feed(result(blocks=[json.dumps({"output": stdout + "\n[main abc1234] x"})]))
-    assert commit.kind == "commit"
-    assert commit.detail["sha"] == "abc1234"
+    assert ex.feed(result(blocks=[json.dumps({"output": stdout + "\n[main abc1234] x"})])) == []
+    assert not ex.has_open_calls

@@ -523,7 +523,7 @@ class CodexExtractor(Extractor):
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
             code, running, text, handles = _codex_decode(payload.get("output"))
-            polled = self._poll_started.pop(call_id, None) is not None
+            self._poll_started.pop(call_id, None)
             mixed = call_id in self._mixed_calls
             self._mixed_calls.discard(call_id)
             if code is not None and code != 0:
@@ -537,11 +537,11 @@ class CodexExtractor(Extractor):
                 if len(handles) == 1 and entry is not None and not mixed:
                     self._yielded[handles.pop()] = (entry, time.monotonic())
                 return []
-            if polled and not mixed and code is None:
-                # A pure poll's result stands in for the resumed command, so it
-                # needs that command's exit status. A poll error without one
-                # (e.g. an unknown session after a mixed cell drained it) proves
-                # nothing; reflogs cover the landing if it really happened.
+            if code is None:
+                # Missing status proves neither success nor failure, whether
+                # the command finished inline or after a continuation poll.
+                # A cell can hide its exec result behind text("done"), and a
+                # poll error can lack status too. Reflogs cover real landings.
                 self._pending.pop(call_id, None)
                 return []
             return self._result(ts, call_id, False, text)
