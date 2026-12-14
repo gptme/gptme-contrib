@@ -306,6 +306,14 @@ class TestLandingDetail:
             (" * [new branch]      feat -> feat", None),
             ("Everything up-to-date", None),
             (
+                "To /remote.git\nwarning: synthetic diagnostic\n   1a2b3c4..abcdef123 main -> main",
+                "abcdef123",
+            ),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\nwarning: diagnostic\n   1a2b3c4..abcdef123 main -> release",
+                None,
+            ),
+            (
                 "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n" " - [deleted] old-branch",
                 None,
             ),
@@ -315,7 +323,7 @@ class TestLandingDetail:
             ),
             # `git push --all` updates several refs: no single identity is asserted.
             (
-                "   aaaaaaa..bbbbbbb  main -> main\n   ccccccc..ddddddd  dev -> dev",
+                "To /remote.git\n   aaaaaaa..bbbbbbb  main -> main\n   ccccccc..ddddddd  dev -> dev",
                 None,
             ),
         ],
@@ -351,6 +359,29 @@ class TestLandingDetail:
         )
         assert detail["ref"] == ""
         assert "secret" not in str(detail)
+
+    def test_push_ref_uses_anonymized_url(self, tmp_path):
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "remote",
+                "add",
+                "origin",
+                "https://synthetic-user:synthetic-password@example.com/o/r.git",
+            ],
+            check=True,
+        )
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To https://example.com/o/r.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == "origin/main"
+        assert "synthetic-password" not in str(detail)
 
     def test_pr_url_from_output(self):
         ex = GptmeExtractor("c")

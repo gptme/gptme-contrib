@@ -17,6 +17,7 @@ import re
 import subprocess
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from gptme_sessions.shell_parse import command_repo_dir
 
@@ -97,7 +98,7 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
                 in_push = True
             elif in_push and line.startswith(" ") and (" -> " in line or "[deleted]" in line):
                 updates.append((destination, line))
-            else:
+            elif line.startswith("From "):
                 in_push = False
         if len(updates) == 1:
             destination, status = updates[0]
@@ -126,11 +127,18 @@ def _push_ref(directory: str, destination: str, branch: str) -> str:
                 text=True,
                 timeout=5,
             ).stdout.splitlines()
-            if destination in urls:
+            if any(_without_userinfo(url) == destination for url in urls):
                 matches.append(remote)
         return f"{matches[0]}/{branch}" if len(matches) == 1 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
+
+
+def _without_userinfo(url: str) -> str:
+    if "://" not in url:
+        return url
+    parsed = urlsplit(url)
+    return urlunsplit(parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]))
 
 
 def result_text(content: Any) -> str:

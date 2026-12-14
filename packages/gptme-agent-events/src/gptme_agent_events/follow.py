@@ -798,12 +798,19 @@ class Follower:
                 when, repo, shell = item
                 if repo != common or shell.kind != e.kind:
                     continue
-                if e.kind == "push" and not self._same_push_destination(e, shell):
+                if (
+                    e.kind == "push"
+                    and "ref" in shell.detail
+                    and not self._same_push_destination(e, shell)
+                ):
                     continue
                 sha = str(shell.detail.get("sha") or "")
                 # A resolved hash is stronger evidence than proximity, for commits
                 # and for pushes that printed their `old..new` range.
-                if e.kind in ("commit", "push") and sha:
+                if sha and (
+                    e.kind == "commit"
+                    or (e.kind == "push" and self._same_push_destination(e, shell))
+                ):
                     git_sha = self._commit_sha(common, e)
                     shell_sha = self._commit_sha(common, shell)
                     if git_sha is not None and shell_sha is not None:
@@ -828,7 +835,11 @@ class Follower:
                         for stamp, repo, other in batch
                         if repo == common
                         and other.kind == shell.kind
-                        and (other.kind != "push" or self._same_push_destination(other, shell))
+                        and (
+                            other.kind != "push"
+                            or "ref" not in shell.detail
+                            or self._same_push_destination(other, shell)
+                        )
                         and abs(when - stamp) <= 5
                         and (not other.session or other.session == shell.session)
                     ]
