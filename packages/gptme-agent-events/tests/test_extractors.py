@@ -406,6 +406,7 @@ class TestLandingDetail:
             "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
         )
         assert "ref" not in detail
+        assert detail["refs"] == "mirror/main origin/main"
         assert detail["sha"] == "abcdef123"
 
     def test_push_ref_absent_when_git_remote_exits_nonzero(self, tmp_path, monkeypatch):
@@ -427,7 +428,7 @@ class TestLandingDetail:
             str(tmp_path),
             "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
         )
-        assert "ref" not in detail
+        assert "ref" not in detail and "refs" not in detail
         assert detail["sha"] == "abcdef123"
 
     @pytest.mark.parametrize("remote", ["aaa-backup", "zzz-backup"])

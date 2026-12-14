@@ -626,3 +626,51 @@ def test_fast_push_to_ambiguous_destination_reported_once(repo):
     now[0] += 6
     events += follower._with_git([], True)
     assert len([e for e in events if e.kind == "push"]) == 1
+
+
+def test_late_reflog_for_ambiguous_destination_reported_once(repo, monkeypatch):
+    """The shell push is emitted alone after 5 s; its reflog turns up later.
+
+    The shell event carries no single ref, but its candidate refs let the late
+    reflog consume its receipt instead of being reported a second time.
+    """
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    commit(repo, "next")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert "ref" not in shell.detail
+    assert shell.detail["refs"] == "mirror/main origin/main"
+    real_poll = watcher.poll
+    hold = [True]
+    monkeypatch.setattr(watcher, "poll", lambda **k: [] if hold[0] else real_poll(**k))
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    events = follower._with_git([shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)  # shell flushed alone
+    hold[0] = False
+    now[0] += 1
+    events += follower._with_git([], True)  # the reflog lands late
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 1
