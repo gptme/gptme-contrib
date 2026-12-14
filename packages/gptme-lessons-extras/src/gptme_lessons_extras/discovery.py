@@ -31,7 +31,7 @@ try:
     SKLEARN_AVAILABLE = True
 except ImportError:
     SKLEARN_AVAILABLE = False
-    print("Warning: scikit-learn not available. Using simpler similarity metrics.")
+    logger.debug("scikit-learn not available, using simpler similarity metrics")
 
 
 @dataclass
