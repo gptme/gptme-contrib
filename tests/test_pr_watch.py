@@ -630,3 +630,157 @@ def test_coalesce_keeps_new_with_a_repo_tag() -> None:
     assert pr_watch.coalesce(lines) == [
         "o/r#1 INLINE new by a [f:1]: final  https://x/9"
     ]
+
+
+# --- issues -------------------------------------------------------------------
+
+
+def http_404(path: str) -> Exception:
+    import urllib.error
+
+    return urllib.error.HTTPError(path, 404, "Not Found", {}, None)  # type: ignore[arg-type]
+
+
+def linked_event(
+    num: int, actor: str = "bob", state: str = "open", merged: bool = False
+) -> dict:
+    return {
+        "event": "cross-referenced",
+        "actor": {"login": actor},
+        "source": {
+            "issue": {
+                "number": num,
+                "title": f"fix {num}",
+                "state": state,
+                "html_url": f"https://github.com/o/r/pull/{num}",
+                "repository": {"full_name": "o/r"},
+                "pull_request": {
+                    "merged_at": "2026-01-01T00:00:00Z" if merged else None
+                },
+            }
+        },
+    }
+
+
+class FakeIssueGitHub:
+    """An issue: pulls/N 404s; comments and timeline change per poll."""
+
+    def __init__(self, polls: list[dict], login: str = "me") -> None:
+        self.polls = polls  # each: {"state", "reason", "comments", "timeline"}
+        self.login = login
+        self.n = 0
+        self.paths: list[str] = []
+        self.graphql_calls: list[Any] = []
+
+    def cur(self) -> dict:
+        return self.polls[min(self.n, len(self.polls)) - 1]
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> Any:
+        self.graphql_calls.append(variables)
+        raise AssertionError("no review-thread queries for an issue")
+
+    def get(self, path: str) -> Any:
+        self.paths.append(path)
+        if path == "user":
+            return {"login": self.login}
+        if path.startswith("repos/o/r/pulls/"):
+            raise http_404(path)
+        if path == "repos/o/r/issues/1":
+            self.n += 1
+            p = self.cur()
+            return {"state": p.get("state", "open"), "state_reason": p.get("reason")}
+        raise AssertionError(f"unexpected GET {path}")
+
+    def get_all(self, path: str, key: str | None = None) -> list[Any]:
+        self.paths.append(path)
+        p = self.cur()
+        if path.startswith("repos/o/r/issues/1/comments"):
+            return list(p.get("comments", []))
+        if path.startswith("repos/o/r/issues/1/timeline"):
+            return list(p.get("timeline", []))
+        raise AssertionError(f"unexpected list GET {path}")
+
+
+def issue_comment(n: int, login: str = "bob", body: str = "on it") -> dict:
+    return {
+        "id": n,
+        "user": {"login": login},
+        "updated_at": f"t{n}",
+        "body": body,
+        "html_url": f"https://github.com/o/r/issues/1#issuecomment-{n}",
+    }
+
+
+def run_issue(monkeypatch: pytest.MonkeyPatch, gh: FakeIssueGitHub, *args: str) -> int:
+    monkeypatch.setattr(pr_watch, "GitHub", lambda: gh)
+    monkeypatch.setattr(pr_watch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        sys, "argv", ["pr-watch.py", "https://github.com/o/r/issues/1", *args]
+    )
+    return int(pr_watch.main())
+
+
+def test_issue_url_is_watched_as_an_issue_without_ci_or_threads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeIssueGitHub(
+        [{"comments": [issue_comment(1)], "timeline": [linked_event(5)]}]
+    )
+    assert run_issue(monkeypatch, gh, "--status") == 0
+    out = capsys.readouterr().out
+    assert "WATCH o/r#1 issue open; 1 comments, 1 linked PRs so far" in out
+    assert "  LINKED-PR o/r#5 open by bob: fix 5" in out
+    assert gh.graphql_calls == []
+    assert not any("check-runs" in p or "/status" in p for p in gh.paths)
+
+
+def test_issue_reports_comments_linked_prs_and_close(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Startup reads the issue twice (ref_kind, then the baseline snapshot).
+    gh = FakeIssueGitHub(
+        [
+            {},
+            {},
+            {"comments": [issue_comment(1)], "timeline": [linked_event(5)]},
+            {
+                "comments": [issue_comment(1)],
+                "timeline": [linked_event(5, merged=True, state="closed")],
+            },
+            {
+                "state": "closed",
+                "reason": "completed",
+                "comments": [issue_comment(1)],
+                "timeline": [linked_event(5, merged=True, state="closed")],
+            },
+        ]
+    )
+    assert run_issue(monkeypatch, gh, "--settle", "0") == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [
+        "COMMENT new by bob: on it  https://github.com/o/r/issues/1#issuecomment-1",
+        "LINKED-PR o/r#5 open by bob: fix 5  https://github.com/o/r/pull/5",
+        "LINKED-PR o/r#5 is now merged: fix 5  https://github.com/o/r/pull/5",
+        "STATE issue is now closed (completed)",
+    ]
+
+
+def test_own_linked_pr_is_quiet_until_it_changes_state() -> None:
+    gh = FakeIssueGitHub([{"timeline": [linked_event(7, actor="me")]}])
+    gh.n = 0
+    first = pr_watch.issue_snapshot(gh, "o/r", 1, {"me"})
+    empty = {**first, "items": {}}
+    assert pr_watch.events(empty, first) == []
+    gh.polls = [{"timeline": [linked_event(7, actor="me", state="closed")]}]
+    later = pr_watch.issue_snapshot(gh, "o/r", 1, {"me"})
+    assert pr_watch.events(first, later) == [
+        "LINKED-PR o/r#7 is now closed: fix 7  https://github.com/o/r/pull/7"
+    ]
+
+
+def test_already_closed_issue_prints_state_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeIssueGitHub([{"state": "closed", "reason": "not_planned"}])
+    assert run_issue(monkeypatch, gh) == 0
+    assert "STATE o/r#1 is already closed (not_planned)" in capsys.readouterr().out
