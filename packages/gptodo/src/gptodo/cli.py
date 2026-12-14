@@ -98,6 +98,7 @@ from gptodo.sequence import SequenceStep, shortfall_note, simulate_sequence
 # Import unblocking functionality with fan-in support
 
 from gptodo.gate import parse_gate
+from gptodo.probe_receipts import last_probe_check
 
 # Import utilities directly from utils
 # Using absolute imports (not relative) for uv script compatibility
@@ -439,6 +440,10 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
     if task.success_criterion:
         table.add_row("Success Criterion", task.success_criterion)
     _add_gate_rows(table, task)
+    if task.state == "waiting":
+        last_probe = last_probe_check(repo_root, task.name)
+        if last_probe:
+            table.add_row("Last probe", last_probe)
 
     # Print metadata table
     console.print("\n[bold]Task Metadata:[/]")
