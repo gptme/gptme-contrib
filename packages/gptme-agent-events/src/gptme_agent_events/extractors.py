@@ -101,7 +101,10 @@ def landing_evidence(kind: str, output: str) -> bool:
     if kind == "commit":
         return bool(_COMMIT_LINE_RE.search(output))
     if kind == "push":
-        return bool(_PR_URL_RE.search(output) or _PUSH_EVIDENCE_RE.search(output))
+        # A GitHub PR URL is evidence of pr_open, not of a push: `gh pr
+        # create` prints one while the push it rode on may have been
+        # rejected. Only push-shaped output ("To <remote>") proves it.
+        return bool(_PUSH_EVIDENCE_RE.search(output))
     return False
 
 
@@ -449,10 +452,13 @@ class CodexExtractor(Extractor):
         # never sends the poll that would clear it, and a follower must not pin
         # the trajectory (and its state) forever on one unresumed command.
         self._yielded: dict[str, tuple[tuple[str, list[str], str | None, str | None], float]] = {}
-        # Poll call id -> (the handle it also resumes, that call's entry), when
-        # the same cell runs a command of its own: its result then has to cover
-        # both, which it can only do for the kinds it proves itself.
-        self._resumed: dict[str, tuple[str, tuple[str, list[str], str | None, str | None]]] = {}
+        # Poll call id -> (the handle it also resumes, that call's entry, the
+        # kinds the cell's own command claims by its text), when the same cell
+        # runs a command of its own: its result then has to cover both, which
+        # it can only do for the kinds it proves itself.
+        self._resumed: dict[
+            str, tuple[str, tuple[str, list[str], str | None, str | None], frozenset[str]]
+        ] = {}
 
     def _prune_yielded(self) -> None:
         cutoff = time.monotonic() - _YIELDED_TTL_S
@@ -473,10 +479,8 @@ class CodexExtractor(Extractor):
         resumed = self._resumed.pop(call_id, None)
         if resumed is None:
             return []
-        handle, entry = resumed
+        handle, entry, own_kinds = resumed
         name, kinds, command, cwd = entry
-        own = self._pending.get(call_id)
-        own_kinds = set(own[1]) if own is not None else set()
         proven = [k for k in kinds if k not in own_kinds and landing_evidence(k, output)]
         if not proven:
             self._yielded[handle] = (entry, time.monotonic())
@@ -521,6 +525,14 @@ class CodexExtractor(Extractor):
             text = raw if isinstance(raw, str) else json.dumps(raw)
             command = self._command(text)
             ev, _ = self._tool(ts, name, command, call_id)
+            # Kinds the cell's own command claims by its text, captured before
+            # workdir ambiguity may blank the pending entry: an
+            # ambiguous-workdir commit is still its own command and must stay
+            # unattributable to a resumed command.
+            if call_id is not None:
+                own_kinds = frozenset(self._pending.get(call_id, ("", [], None, None))[1])
+            else:
+                own_kinds = frozenset()
             workdir = self._workdir(text)
             if call_id in self._pending and workdir == "":
                 # Mixed/partial workdirs cannot safely borrow the session repo.
@@ -553,7 +565,7 @@ class CodexExtractor(Extractor):
                     # carry both. Keep its own entry and remember the resumed
                     # one, which lands only on evidence of its own kind.
                     handle = handles.pop()
-                    self._resumed[call_id] = (handle, self._yielded.pop(handle)[0])
+                    self._resumed[call_id] = (handle, self._yielded.pop(handle)[0], own_kinds)
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
                 if m:

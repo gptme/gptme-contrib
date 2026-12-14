@@ -282,3 +282,50 @@ def test_expired_yielded_handle_is_not_resumed():
     ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
     assert not ex.has_open_calls
+
+
+def test_ambiguous_own_workdir_does_not_prove_resumed_commit():
+    """An ambiguous-workdir own commit must not prove the resumed commit (#3202).
+
+    feed() blanks such a cell's pending kinds, so the evidence check must use
+    the kinds the own command claims by its text, captured at call time.
+    """
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "git commit -m y", workdir: "sub"});'
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    # The cell's own commit line names sha abc1234, not the resumed command's.
+    events = ex.feed(output("cell1", result(0, "[master abc1234] y\n")))
+    assert kinds(events) == []
+    assert ex.has_open_calls  # the resumed commit stays yielded, not guessed
+
+
+def test_pr_url_alone_does_not_prove_resumed_push():
+    """`gh pr create` output must not prove a resumed git push (#3202)."""
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git push origin master"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "gh pr create --fill"});'
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    events = ex.feed(output("cell1", result(0, "https://github.com/o/r/pull/42\n")))
+    # The cell's own `gh pr create` lands pr_open; the resumed push does not
+    # land from a URL it never printed.
+    assert kinds(events) == ["pr_open"]
+    assert ex.has_open_calls
