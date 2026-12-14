@@ -334,22 +334,32 @@ _CODEX_WORKDIR_RE = re.compile(
     r"""\bworkdir["']?\s*:\s*(["'])((?:\\.|(?!\1).)*)\1\s*(?=[,}])""", re.DOTALL
 )
 _CODEX_RUNNING_RE = re.compile(
-    r"^(?:Script running with cell ID|Process running with session ID)\s+\w+\b",
+    r"^(?:Script running with (cell) ID|Process running with (session) ID)\s+(\w+)\b",
     re.MULTILINE,
 )
+# A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
+_CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?(\w+)""")
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash"}
 
 
 def _codex_output(out: Any) -> tuple[int | None, bool, str]:
+    """Decode a Codex tool result into (exit code, running, stdout)."""
+    code, running, text, _ = _codex_decode(out)
+    return code, running, text
+
+
+def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
     """Decode status and stdout without hiding them inside an escaped JSON dump.
 
     An exec cell may return several text blocks containing JSON.stringify'd
     exec_command results. Any failure wins over sibling successes; any running
     command makes the cell's landing unknown, even if a sibling has finished.
+    Also returns the handles (``session:<id>``/``cell:<id>``) still running.
     """
     blocks = out if isinstance(out, list) else [out]
     code: int | None = None
     running = False
+    handles: set[str] = set()
     texts: list[str] = []
     for index, block in enumerate(blocks):
         if isinstance(block, dict) and isinstance(block.get("text"), str):
@@ -371,6 +381,8 @@ def _codex_output(out: Any) -> tuple[int | None, bool, str]:
                 text = data["output"]
             block_running = raw_code is None and data.get("session_id") is not None
             running |= block_running
+            if block_running:
+                handles.add(f"session:{data['session_id']}")
             # Structured output is stdout, not fallback status framing. Keep
             # legacy status-only dicts usable when they have no stdout field.
             status_text = "" if block_running or "output" in data else text
@@ -382,7 +394,10 @@ def _codex_output(out: Any) -> tuple[int | None, bool, str]:
                 if index == 0
                 else ""
             )
-            running |= _CODEX_RUNNING_RE.search(header.lstrip()) is not None
+            m_run = _CODEX_RUNNING_RE.search(header.lstrip())
+            if m_run:
+                running = True
+                handles.add(f"{m_run.group(1) or m_run.group(2)}:{m_run.group(3)}")
             status_text = header
         block_code = None
         if not isinstance(raw_code, bool) and isinstance(raw_code, (int, str)):
@@ -394,13 +409,22 @@ def _codex_output(out: Any) -> tuple[int | None, bool, str]:
         if block_code is not None and code in (None, 0):
             code = block_code
         texts.append(text)
-    return code, running, "\n".join(texts)
+    return code, running, "\n".join(texts), handles
 
 
 class CodexExtractor(Extractor):
     """Codex rollouts: ``~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl``."""
 
     harness = "codex"
+
+    def __init__(self, session: str, agent: str = "", subagent: bool = False) -> None:
+        super().__init__(session, agent, subagent)
+        # Running handle -> the yielded call's pending entry, until a poll resumes it.
+        self._yielded: dict[str, tuple[str, list[str], str | None, str | None]] = {}
+
+    @property
+    def has_open_calls(self) -> bool:
+        return bool(self._pending or self._yielded)
 
     def feed(self, rec: dict[str, Any]) -> list[AgentEvent]:
         rtype = rec.get("type")
@@ -448,19 +472,27 @@ class CodexExtractor(Extractor):
                 else:
                     # A relative tool directory without a turn cwd is unknown.
                     self._pending[call_id] = (name, [], None, None)
+            handles = {f"{k}:{v}" for k, v in _CODEX_HANDLE_RE.findall(text)}
+            if call_id and len(handles) == 1 and next(iter(handles)) in self._yielded:
+                # A continuation poll: its result is the yielded command's result.
+                self._pending[call_id] = self._yielded.pop(handles.pop())
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
                 if m:
                     ev.detail["path"] = m.group(1).strip()
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
-            code, running, text = _codex_output(payload.get("output"))
+            code, running, text, handles = _codex_decode(payload.get("output"))
             if code is not None and code != 0:
                 return self._result(ts, call_id, True, text)
             if running:
-                # No success evidence yet. Continuations have new call ids;
-                # leave their eventual landings to reflogs, not guessed status.
-                self._pending.pop(call_id, None)
+                # No success evidence yet. A single running handle is resumed by
+                # a later poll with a new call id; carry the command over to it.
+                # Several handles cannot be attributed to one poll: leave those
+                # landings to reflogs rather than guessing.
+                entry = self._pending.pop(call_id, None)
+                if entry is not None and len(handles) == 1:
+                    self._yielded[handles.pop()] = entry
                 return []
             return self._result(ts, call_id, code is not None and code != 0, text)
         return []
