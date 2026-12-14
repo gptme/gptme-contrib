@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from functools import lru_cache
 from typing import Any
 
@@ -26,6 +27,8 @@ from .remote import github_remote_slug
 
 _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
+# A git push prints "To <remote>" before its ref update. A bare exit code is
+# not evidence that a push happened.
 
 
 def github_slug(directory: str) -> str | None:
@@ -334,22 +337,36 @@ _CODEX_WORKDIR_RE = re.compile(
     r"""\bworkdir["']?\s*:\s*(["'])((?:\\.|(?!\1).)*)\1\s*(?=[,}])""", re.DOTALL
 )
 _CODEX_RUNNING_RE = re.compile(
-    r"^(?:Script running with cell ID|Process running with session ID)\s+\w+\b",
+    r"^(?:Script running with (cell) ID|Process running with (session) ID)\s+([\w.-]+)",
     re.MULTILINE,
 )
+# A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
+_CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)""")
+# A yielded command that is never polled again (abandoned session, interrupted
+# turn, Codex restart) stops counting as open after this long, so a cold
+# follower can evict the extractor instead of retaining it indefinitely.
+_YIELDED_TTL_S = 30 * 60
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash"}
 
 
 def _codex_output(out: Any) -> tuple[int | None, bool, str]:
+    """Decode a Codex tool result into (exit code, running, stdout)."""
+    code, running, text, _ = _codex_decode(out)
+    return code, running, text
+
+
+def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
     """Decode status and stdout without hiding them inside an escaped JSON dump.
 
     An exec cell may return several text blocks containing JSON.stringify'd
     exec_command results. Any failure wins over sibling successes; any running
     command makes the cell's landing unknown, even if a sibling has finished.
+    Also returns the handles (``session:<id>``/``cell:<id>``) still running.
     """
     blocks = out if isinstance(out, list) else [out]
     code: int | None = None
     running = False
+    handles: set[str] = set()
     texts: list[str] = []
     for index, block in enumerate(blocks):
         if isinstance(block, dict) and isinstance(block.get("text"), str):
@@ -371,6 +388,8 @@ def _codex_output(out: Any) -> tuple[int | None, bool, str]:
                 text = data["output"]
             block_running = raw_code is None and data.get("session_id") is not None
             running |= block_running
+            if block_running:
+                handles.add(f"session:{data['session_id']}")
             # Structured output is stdout, not fallback status framing. Keep
             # legacy status-only dicts usable when they have no stdout field.
             status_text = "" if block_running or "output" in data else text
@@ -382,7 +401,9 @@ def _codex_output(out: Any) -> tuple[int | None, bool, str]:
                 if index == 0
                 else ""
             )
-            running |= _CODEX_RUNNING_RE.search(header.lstrip()) is not None
+            for m_run in _CODEX_RUNNING_RE.finditer(header.lstrip()):
+                running = True
+                handles.add(f"{m_run.group(1) or m_run.group(2)}:{m_run.group(3)}")
             status_text = header
         block_code = None
         if not isinstance(raw_code, bool) and isinstance(raw_code, (int, str)):
@@ -394,13 +415,40 @@ def _codex_output(out: Any) -> tuple[int | None, bool, str]:
         if block_code is not None and code in (None, 0):
             code = block_code
         texts.append(text)
-    return code, running, "\n".join(texts)
+    return code, running, "\n".join(texts), handles
 
 
 class CodexExtractor(Extractor):
     """Codex rollouts: ``~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl``."""
 
     harness = "codex"
+
+    def __init__(self, session: str, agent: str = "", subagent: bool = False) -> None:
+        super().__init__(session, agent, subagent)
+        # Running handle -> (the yielded call's pending entry, yield time), until
+        # a poll resumes it. Entries expire: an abandoned or interrupted session
+        # never sends the poll that would clear it, and a follower must not pin
+        # the trajectory (and its state) forever on one unresumed command.
+        self._yielded: dict[str, tuple[tuple[str, list[str], str | None, str | None], float]] = {}
+        # Mixed poll-plus-command cells cannot attribute a new running handle
+        # to either command. Keep their results out of handle carryover.
+        self._mixed_calls: set[str] = set()
+        # Pure polls waiting for their result retain a bounded lifetime too.
+        self._poll_started: dict[str, float] = {}
+
+    def _prune_yielded(self) -> None:
+        cutoff = time.monotonic() - _YIELDED_TTL_S
+        for handle in [h for h, (_, at) in self._yielded.items() if at < cutoff]:
+            del self._yielded[handle]
+        for call_id in [c for c, at in self._poll_started.items() if at < cutoff]:
+            self._poll_started.pop(call_id)
+            self._pending.pop(call_id, None)
+            self._mixed_calls.discard(call_id)
+
+    @property
+    def has_open_calls(self) -> bool:
+        self._prune_yielded()
+        return bool(self._pending or self._yielded)
 
     def feed(self, rec: dict[str, Any]) -> list[AgentEvent]:
         rtype = rec.get("type")
@@ -421,6 +469,9 @@ class CodexExtractor(Extractor):
             return []
         if rtype != "response_item":
             return []
+        # A resume path must see the same TTL the retention check applies, or a
+        # poll arriving after expiry still lands an abandoned command.
+        self._prune_yielded()
 
         ptype = payload.get("type")
         call_id = payload.get("call_id") if isinstance(payload.get("call_id"), str) else None
@@ -430,7 +481,9 @@ class CodexExtractor(Extractor):
             )
             raw = payload.get("arguments", payload.get("input", payload.get("action")))
             text = raw if isinstance(raw, str) else json.dumps(raw)
-            ev, _ = self._tool(ts, name, self._command(text), call_id)
+            command = self._command(text)
+            ev, _ = self._tool(ts, name, command, call_id)
+
             workdir = self._workdir(text)
             if call_id in self._pending and workdir == "":
                 # Mixed/partial workdirs cannot safely borrow the session repo.
@@ -448,21 +501,45 @@ class CodexExtractor(Extractor):
                 else:
                     # A relative tool directory without a turn cwd is unknown.
                     self._pending[call_id] = (name, [], None, None)
+            handles = {f"{k}:{v}" for k, v in _CODEX_HANDLE_RE.findall(text)}
+            if call_id and len(handles) == 1 and next(iter(handles)) in self._yielded:
+                # "Runs no command of its own" is a property of the call text,
+                # not of its landing kinds: a non-landing command (``sleep
+                # 600``) or one whose workdir was ambiguous has empty kinds yet
+                # is still the cell's own command, and its result must not be
+                # read as the resumed handle's.
+                if command is None:
+                    # A continuation poll: its result is the yielded command's result.
+                    self._pending[call_id] = self._yielded.pop(handles.pop())[0]
+                    self._poll_started[call_id] = time.monotonic()
+                else:
+                    # No resumed attribution from aggregate mixed-cell output.
+                    # Preserve the original handle for a pure poll or expiry;
+                    # missed landings defer to the existing reflog fallback.
+                    self._mixed_calls.add(call_id)
+                    self._poll_started[call_id] = time.monotonic()
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
                 if m:
                     ev.detail["path"] = m.group(1).strip()
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
-            code, running, text = _codex_output(payload.get("output"))
+            code, running, text, handles = _codex_decode(payload.get("output"))
+            self._poll_started.pop(call_id, None)
+            mixed = call_id in self._mixed_calls
+            self._mixed_calls.discard(call_id)
             if code is not None and code != 0:
                 return self._result(ts, call_id, True, text)
             if running:
-                # No success evidence yet. Continuations have new call ids;
-                # leave their eventual landings to reflogs, not guessed status.
-                self._pending.pop(call_id, None)
+                # No success evidence yet. A single running handle is resumed by
+                # a later poll with a new call id; carry the command over to it.
+                # Several handles cannot be attributed to one poll: leave those
+                # landings to reflogs rather than guessing.
+                entry = self._pending.pop(call_id, None)
+                if len(handles) == 1 and entry is not None and not mixed:
+                    self._yielded[handles.pop()] = (entry, time.monotonic())
                 return []
-            return self._result(ts, call_id, code is not None and code != 0, text)
+            return self._result(ts, call_id, False, text)
         return []
 
     @staticmethod
