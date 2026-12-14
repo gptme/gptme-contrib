@@ -802,3 +802,20 @@ def test_coalesce_keeps_link_and_merge_in_one_batch() -> None:
         f"LINKED-PR o/r#5 is now merged: fix 5  {url}",
     ]
     assert pr_watch.coalesce(lines) == lines
+
+
+def test_own_later_mention_does_not_hide_someone_elses_linked_pr() -> None:
+    gh = FakeIssueGitHub(
+        [{"timeline": [linked_event(5, actor="bob"), linked_event(5, actor="me")]}]
+    )
+    snap_ = pr_watch.issue_snapshot(gh, "o/r", 1, {"me"})
+    assert pr_watch.events({**snap_, "items": {}}, snap_) == [
+        "LINKED-PR o/r#5 open by bob: fix 5  https://github.com/o/r/pull/5"
+    ]
+    gh.polls = [
+        {"timeline": [linked_event(5, actor="me"), linked_event(5, actor="bob")]}
+    ]
+    snap_ = pr_watch.issue_snapshot(gh, "o/r", 1, {"me"})
+    assert pr_watch.events({**snap_, "items": {}}, snap_) == [
+        "LINKED-PR o/r#5 open by bob: fix 5  https://github.com/o/r/pull/5"
+    ]

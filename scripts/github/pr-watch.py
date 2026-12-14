@@ -367,11 +367,18 @@ def issue_snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
         src_repo = (src.get("repository") or {}).get("full_name") or repo
         ref = f"{src_repo}#{src['number']}"
         actor = (ev.get("actor") or {}).get("login", "?")
+        prev = items.get(f"x{ref}")
+        # A PR can cross-reference the issue several times (its body, then a
+        # comment). It is yours only if every reference is yours; otherwise name
+        # the first one that is not, so your later mention can't hide their PR.
+        mine = actor in ignore and (prev is None or prev["self"])
+        if prev is not None and not prev["self"]:
+            actor = prev["login"]
         items[f"x{ref}"] = {
             "kind": "LINKED-PR",
             "login": actor,
             # Your own link is no news, but its merge or close later is.
-            "self": actor in ignore,
+            "self": mine,
             "updated": linked_pr_state(src),
             "where": ref,
             "text": excerpt(src.get("title")),
