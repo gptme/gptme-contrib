@@ -6,6 +6,7 @@ import ast
 import json
 import subprocess
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -236,6 +237,17 @@ def test_untrusted_review_command_does_not_spend_review_budget() -> None:
 def test_draft_prs_are_skipped() -> None:
     host = FakeHost([_pr(1, "abc123def456", draft=True)])
     assert _numbers(select_candidates("o/r", _config(), host, NOW, dry_run=True)) == []
+
+
+def test_drafts_by_a_draft_author_are_reviewed() -> None:
+    host = FakeHost(
+        [
+            _pr(1, "abc123def456", draft=True, author="Reviewer-Bot"),
+            _pr(2, "def456abc123", draft=True, author="someone-else"),
+        ]
+    )
+    config = replace(_config(authors=None), draft_authors=frozenset({"reviewer-bot"}))
+    assert _numbers(select_candidates("o/r", config, host, NOW, dry_run=True)) == [1]
 
 
 def test_very_recent_push_is_left_to_settle() -> None:
