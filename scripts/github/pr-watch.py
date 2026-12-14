@@ -16,7 +16,8 @@ Streaming mode is meant for an event-source tool that wakes the session per line
 gptme's `watch` tool (stream kind) or Claude Code's Monitor tool. --once suits a
 plain background command that wakes the session when it exits. Lines are prefixed:
   REVIEW / COMMENT / INLINE   new or edited review, PR comment, inline comment
-  CI-FAIL                     a check finished not-ok (sent right away)
+  CI-FAIL                     checks finished not-ok (one line per PR per poll)
+  CI-CANCELLED                checks were cancelled (kept apart from real failures)
   CI-DONE                     every check on the head finished, same set on two polls
   THREAD                      an unresolved review thread: every one at start,
                               then any new one a slower sweep finds
@@ -26,6 +27,17 @@ Your own and codecov's comments are ignored, and so are pushes of commits you
 committed (see --include-self, --ignore): each line wakes the watching session,
 and those only echo what it just did. The startup WATCH line goes to stderr
 when streaming, for the same reason (--status prints it to stdout).
+Settling. A burst of activity (a reviewer posting several comments, a push that
+re-triggers a dozen checks, one agent touching several watched PRs) would wake
+the session once per poll per PR, seconds apart. So lines are held until a full
+poll of every watched PR finds nothing new, re-polling every --settle seconds
+(default 10) while lines wait, and then written in one go, which event-source
+tools deliver as a single wake. --settle-max (default 60) caps the wait for a PR
+that never goes quiet; --settle 0 prints each poll's lines at once. Edits of the
+same comment within one batch collapse to the last. Comments that only ask a bot
+for a review (`@greptileai review`, `@TimeToBuildBob review`) are not reported:
+the review they ask for is.
+
 Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
 line (so the watcher wakes) and exits 1.
 
@@ -70,6 +82,14 @@ PER_PAGE = 100
 MAX_FAILURES = 5
 # Bots whose comments never need action (coverage reports are re-edited on every push).
 NOISE_BOTS = {"codecov[bot]"}
+# A comment that only asks a review bot to run: the review itself is what matters.
+TRIGGER_RE = re.compile(
+    r"^@(greptileai|greptile-apps|timetobuildbob|coderabbitai|codex|claude)\b"
+    r"[\w\s.-]{0,40}$",
+    re.IGNORECASE,
+)
+# Failing check names shown on one CI-FAIL line before "+N more".
+FAIL_NAMES = 4
 # Characters of a thread's first comment shown on its THREAD line.
 THREAD_TEXT = 150
 # Tags that review bots (Greptile, bob-ai-review, GitHub) put in comment bodies.
@@ -389,6 +409,8 @@ def events(old: dict, new: dict) -> list[str]:
         out.append(f"PUSH head {old['sha']} -> {new['sha']}")
     for key, it in new["items"].items():
         prev = old["items"].get(key)
+        if it["kind"] == "COMMENT" and TRIGGER_RE.match(it["text"].strip()):
+            continue
         if prev is None or prev["updated"] != it["updated"]:
             verb = "new" if prev is None else "edited"
             where = f" [{it['where']}]" if it["where"] else ""
@@ -401,6 +423,8 @@ def events(old: dict, new: dict) -> list[str]:
     reran = same_head and any(
         k in old_ids and old_ids[k] != v for k, v in new_ids.items()
     )
+    failed: list[str] = []
+    cancelled: list[str] = []
     for key, (name, concl, done) in new["checks"].items():
         was = old["checks"].get(key) if same_head else None
         fresh = (
@@ -410,7 +434,15 @@ def events(old: dict, new: dict) -> list[str]:
             or old_ids.get(key) != new_ids.get(key)
         )
         if done and concl not in OK and fresh:
-            out.append(f"CI-FAIL {name}={concl} on {new['sha']}")
+            (cancelled if concl == "cancelled" else failed).append(f"{name}={concl}")
+    if failed:
+        shown = ", ".join(failed[:FAIL_NAMES])
+        more = (
+            f" (+{len(failed) - FAIL_NAMES} more)" if len(failed) > FAIL_NAMES else ""
+        )
+        out.append(f"CI-FAIL {shown}{more} on {new['sha']}")
+    if cancelled:
+        out.append(f"CI-CANCELLED {len(cancelled)} check(s) on {new['sha']}")
     # CI-DONE only once the same set of checks is complete on two polls in a row:
     # producers register late (a second workflow, a workflow_run follow-up, a
     # coverage status), so one all-complete poll can be premature. A check that
@@ -430,6 +462,20 @@ def events(old: dict, new: dict) -> list[str]:
     if new["state"] != old["state"]:
         out.append(f"STATE PR is now {new['state']}")
     return out
+
+
+def coalesce(lines: list[str]) -> list[str]:
+    """Keep only the last line per comment URL (repeated edits within one batch)."""
+    last: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        m = re.search(r"\s(https://\S+)$", line)
+        if m:
+            last[m.group(1)] = i
+    return [
+        line
+        for i, line in enumerate(lines)
+        if not (m := re.search(r"\s(https://\S+)$", line)) or last[m.group(1)] == i
+    ]
 
 
 def pushed_by(gh: GitHub, repo: str, sha: str) -> str | None:
@@ -487,6 +533,21 @@ def main() -> int:
         metavar="SECONDS",
         help="list unresolved review threads at start, then sweep for new ones this "
         "often (default 300; one GraphQL query per open PR per sweep; 0 = off)",
+    )
+    ap.add_argument(
+        "--settle",
+        type=int,
+        default=10,
+        metavar="SECONDS",
+        help="hold lines until a poll of every PR finds nothing new, re-polling this "
+        "often meanwhile, then write them as one batch (default 10; 0 = off)",
+    )
+    ap.add_argument(
+        "--settle-max",
+        type=int,
+        default=60,
+        metavar="SECONDS",
+        help="write a held batch after this long even if events keep coming (default 60)",
     )
     a = ap.parse_args()
     deadline = time.time() + a.timeout
@@ -595,9 +656,18 @@ def main() -> int:
         return 0
 
     failures: dict[tuple[str, int], int] = {}
+    held: list[str] = []
+    held_since = 0.0
+
+    def flush() -> None:
+        # One write, so an event-source tool delivers the batch as one wake.
+        if held:
+            print("\n".join(coalesce(held)), flush=True)
+            held.clear()
+
     while any(s["state"] == "open" for s in state.values()) and time.time() < deadline:
-        time.sleep(a.interval)
-        fired = False
+        time.sleep(a.settle if held and a.settle > 0 else a.interval)
+        polled: list[str] = []
         for (repo, num), cur in state.items():
             if cur["state"] != "open":
                 continue
@@ -619,6 +689,7 @@ def main() -> int:
                 fatal = isinstance(e, urllib.error.HTTPError) and e.code in (401, 404)
                 if fatal or failures[(repo, num)] >= MAX_FAILURES:
                     # On stdout, so a watching agent is woken instead of left waiting.
+                    flush()
                     print(
                         f"ERROR watch on {repo}#{num} stopped after "
                         f"{failures[(repo, num)]} failed poll(s): {e}",
@@ -667,10 +738,18 @@ def main() -> int:
                 ):
                     print(ev, file=sys.stderr, flush=True)  # our own push: no wake
                     continue
-                print(f"{repo}#{num} {ev}" if tag else ev, flush=True)
-                fired = True
-        if fired and a.once:
-            return 0
+                polled.append(f"{repo}#{num} {ev}" if tag else ev)
+        if polled and not held:
+            held_since = time.time()
+        held.extend(polled)
+        # Settled: a whole poll found nothing new, or the batch has waited long enough.
+        if held and (
+            not polled or a.settle <= 0 or time.time() - held_since >= a.settle_max
+        ):
+            flush()
+            if a.once:
+                return 0
+    flush()
     if any(s["state"] == "open" for s in state.values()):
         print(f"TIMEOUT after {a.timeout}s", flush=True)
     return 0
