@@ -49,9 +49,14 @@ from pathlib import Path
 
 from .event import AgentEvent
 from .extractors import EXTRACTORS, Extractor
-from .gitwatch import GitWatcher
+from .gitwatch import GitWatcher, _git
 
 HARNESSES = tuple(EXTRACTORS)
+
+#: How long a reported commit stays deduplicated. A tool result can lag its
+#: reflog entry by a slow push or a pre-push hook running a full suite, well
+#: past two minutes; entries are tiny, so keep them long enough to cover that.
+GIT_EMITTED_RETENTION = 1800.0
 
 _GLOB_META = frozenset("*?[")
 
@@ -297,6 +302,10 @@ class Follower:
         # Tool results can arrive a poll after the corresponding reflog entry.
         self._git_shell: list[tuple[float, Path, AgentEvent]] = []
         self._git_pending: list[tuple[float, Path, AgentEvent]] = []
+        # Recently reported commits (time, common dir, full sha), from the
+        # reflog or from shell evidence alone: the other side arriving later,
+        # or a second shell report of the same commit, is a duplicate.
+        self._git_emitted: list[tuple[float, Path, str]] = []
         self.agent = agent
         self.active_window = active_window
         self.rescan_interval = rescan_interval
@@ -749,10 +758,15 @@ class Follower:
                     self.git.watch(e.detail[key])
         now = self.clock()
         self._git_shell = [item for item in self._git_shell if now - item[0] <= 120]
+        self._git_emitted = [
+            item for item in self._git_emitted if now - item[0] <= GIT_EMITTED_RETENTION
+        ]
         kept = []
         for e in events:
             directory = str(e.detail.get("dir") or e.detail.get("cwd") or "")
             common = self.git.common_dir(directory) if e.kind in ("commit", "push") else None
+            if common is not None and self._emitted(common, e):
+                continue  # this commit was already reported
             if common is not None and self.git.watches(directory):
                 self._git_shell.append((now, common, e))
             else:
@@ -764,6 +778,8 @@ class Follower:
         # consumed: proximity alone must be unique in both directions.
         batch = list(self._git_pending)
         for seen, common, e in batch:
+            if self._emitted(common, e):
+                continue  # already reported from shell evidence alone
             matches = []
             for item in self._git_shell:
                 when, repo, shell = item
@@ -773,8 +789,8 @@ class Follower:
                 # A commit hash is stronger evidence than proximity. Push output
                 # has no hash: only use a unique result in a short polling window.
                 if e.kind == "commit" and sha:
-                    git_sha = str(e.detail["sha"])
-                    if not (git_sha.startswith(sha) or sha.startswith(git_sha)):
+                    git_sha = self._commit_sha(common, e)
+                    if git_sha is None or git_sha != self._commit_sha(common, shell):
                         continue
                 else:
                     if e.session and shell.session != e.session:
@@ -803,18 +819,41 @@ class Follower:
                 pending.append((seen, common, e))
                 continue
             e.harness = self._session_harness.get(e.session, e.harness)
+            self._mark_emitted(now, common, e)
             kept.append(e)
         self._git_pending = pending
         # If no reflog exists (e.g. core.logAllRefUpdates=false), retain the
         # shell evidence rather than silently losing the event altogether.
         waiting = []
         for seen, common, e in self._git_shell:
+            if self._emitted(common, e):
+                continue  # a duplicate shell report, or the reflog already won
             if now - seen >= 5:
+                self._mark_emitted(now, common, e)
                 kept.append(e)
             else:
                 waiting.append((seen, common, e))
         self._git_shell = waiting
         return kept
+
+    def _commit_sha(self, common: Path, e: AgentEvent) -> str | None:
+        """Resolve only unambiguous commit hashes, never arbitrary revision syntax."""
+        sha = str(e.detail.get("sha") or "") if e.kind == "commit" else ""
+        if not 7 <= len(sha) <= 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
+            return None
+        return _git(["--git-dir", str(common), "rev-parse", "--verify", "-q", f"{sha}^{{commit}}"])
+
+    def _mark_emitted(self, now: float, common: Path, e: AgentEvent) -> None:
+        resolved = self._commit_sha(common, e)
+        if resolved is not None:
+            self._git_emitted.append((now, common, resolved))
+
+    def _emitted(self, common: Path, e: AgentEvent) -> bool:
+        """Whether commit ``e`` was already reported for the repo at ``common``."""
+        sha = self._commit_sha(common, e)
+        return sha is not None and any(
+            repo == common and done == sha for _, repo, done in self._git_emitted
+        )
 
     def run(self, interval: float = 0.5) -> Iterator[AgentEvent]:
         while True:
