@@ -393,6 +393,44 @@ class TestLandingDetail:
         assert detail["ref"] == "origin/main"
         assert "synthetic-password" not in str(detail)
 
+    def test_push_ref_absent_when_several_remotes_share_destination(self, tmp_path):
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        for name in ("origin", "mirror"):
+            subprocess.run(
+                ["git", "-C", str(tmp_path), "remote", "add", name, "/remote.git"], check=True
+            )
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert "ref" not in detail
+        assert detail["refs"] == "mirror/main origin/main"
+        assert detail["sha"] == "abcdef123"
+
+    def test_push_ref_absent_when_git_remote_exits_nonzero(self, tmp_path, monkeypatch):
+        # e.g. "dubious ownership": git printed no remotes, which does not mean
+        # that none pushes there, so the ref is unknown (absent), not "".
+        real = subprocess.run
+
+        def run(args, *a, **k):
+            if args[:1] == ["git"] and "remote" in args:
+                if k.get("check"):
+                    raise subprocess.CalledProcessError(128, args)
+                return subprocess.CompletedProcess(args, 128, stdout="", stderr="fatal")
+            return real(args, *a, **k)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        detail = landing_detail(
+            "push",
+            "git push",
+            str(tmp_path),
+            "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert "ref" not in detail and "refs" not in detail
+        assert detail["sha"] == "abcdef123"
+
     @pytest.mark.parametrize("remote", ["aaa-backup", "zzz-backup"])
     def test_push_ref_ignores_malformed_unused_remote(self, tmp_path, remote):
         subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)

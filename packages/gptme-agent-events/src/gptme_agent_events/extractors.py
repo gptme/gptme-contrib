@@ -107,18 +107,36 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
             if match:
                 detail["sha"] = match.group(1)
             # Keep only a remote-tracking ref, never a URL (possibly carrying
-            # credentials). Unknown/multi-ref destinations cannot deduplicate.
+            # credentials). An unconfigured URL gets "": it leaves no reflog to
+            # pair with. A destination several remotes share gets no ref, so the
+            # follower pairs it by proximity as before instead of never; its
+            # candidate refs still let a reflog that arrives late consume it.
             if directory and " -> " in status:
                 branch = status.split(" -> ", 1)[1].split()[0]
-                detail["ref"] = _push_ref(directory, destination, branch)
+                refs = _push_refs(directory, destination, branch)
+                if refs is not None and len(refs) <= 1:
+                    detail["ref"] = refs[0] if refs else ""
+                elif refs is not None:
+                    # Space-separated: git ref names cannot contain spaces.
+                    detail["refs"] = " ".join(refs)
     return detail
 
 
-def _push_ref(directory: str, destination: str, branch: str) -> str:
-    """Map git's printed destination to exactly one configured push remote."""
+def _push_refs(directory: str, destination: str, branch: str) -> list[str] | None:
+    """Map git's printed destination to the configured push remotes' refs.
+
+    Empty when no remote pushes there; several when remotes share the URL;
+    None when git failed, so nothing is known.
+    """
+    # check=True: a git that exits non-zero (e.g. dubious ownership) printed
+    # no remotes, which says nothing about whether one pushes there.
     try:
         remotes = subprocess.run(
-            ["git", "-C", directory, "remote"], capture_output=True, text=True, timeout=5
+            ["git", "-C", directory, "remote"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
         ).stdout.splitlines()
         matches = []
         for remote in remotes:
@@ -127,12 +145,13 @@ def _push_ref(directory: str, destination: str, branch: str) -> str:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                check=True,
             ).stdout.splitlines()
             if any(_without_userinfo(url) == destination for url in urls):
                 matches.append(remote)
-        return f"{matches[0]}/{branch}" if len(matches) == 1 else ""
+        return sorted(f"{remote}/{branch}" for remote in matches)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
 
 
 def _without_userinfo(url: str) -> str:

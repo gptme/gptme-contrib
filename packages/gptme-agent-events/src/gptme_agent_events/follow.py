@@ -318,7 +318,7 @@ class Follower:
         # Recently reported commits (time, common dir, full sha), from the
         # reflog or from shell evidence alone: the other side arriving later,
         # or a second shell report of the same commit, is a duplicate.
-        self._git_emitted: list[tuple[float, Path, str, str, bool, str]] = []
+        self._git_emitted: list[tuple[float, Path, str, str, bool, frozenset[str]]] = []
         self.agent = agent
         self.active_window = active_window
         self.rescan_interval = rescan_interval
@@ -897,9 +897,18 @@ class Follower:
                     e.kind,
                     resolved,
                     e.detail.get("source") == "git",
-                    str(e.detail.get("ref") or ""),
+                    self._push_refs(e),
                 )
             )
+
+    @staticmethod
+    def _push_refs(e: AgentEvent) -> frozenset[str]:
+        """The refs a push may have updated: its ref, else its candidates."""
+        ref = e.detail.get("ref")
+        if ref:
+            return frozenset([str(ref)])
+        refs = e.detail.get("refs")
+        return frozenset(refs.split()) if isinstance(refs, str) else frozenset()
 
     @staticmethod
     def _same_push_destination(a: AgentEvent, b: AgentEvent) -> bool:
@@ -917,11 +926,14 @@ class Follower:
         if sha is None:
             return False
         from_git = e.detail.get("source") == "git"
-        for i, (_, repo, kind, done, was_git, ref) in enumerate(self._git_emitted):
+        refs = self._push_refs(e)
+        for i, (_, repo, kind, done, was_git, done_refs) in enumerate(self._git_emitted):
             if repo != common or kind != e.kind or done != sha:
                 continue
             if e.kind == "push":
-                if from_git == was_git or not ref or ref != e.detail.get("ref"):
+                # One side may be a shell push to a URL several remotes share:
+                # it matches a reflog push to any one of those remotes.
+                if from_git == was_git or not refs & done_refs:
                     continue
                 del self._git_emitted[i]
             return True
