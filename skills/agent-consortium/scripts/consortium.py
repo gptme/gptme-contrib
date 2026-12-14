@@ -83,7 +83,8 @@ def cmd_send(a: argparse.Namespace) -> int:
     else:
         # A stale marker from an earlier send must not satisfy a later wait.
         state_file(a.pane).unlink(missing_ok=True)
-    tmux("send-keys", "-t", a.pane, "-l", text)
+    # "--" ends options: a prompt starting with "-" (a markdown bullet) is text.
+    tmux("send-keys", "-t", a.pane, "-l", "--", text)
     time.sleep(1)  # let the TUI ingest the paste before submitting
     tmux("send-keys", "-t", a.pane, "Enter")
     return 0
@@ -128,7 +129,9 @@ def cmd_wait(a: argparse.Namespace) -> int:
         for i in sorted(pending):
             pane, file, marker = targets[i]
             try:
-                finished = (file is None or file.exists()) and pane_done(pane, marker)
+                # Check the pane first: a dead pane must fail now, even before
+                # its output file exists, instead of waiting out the timeout.
+                finished = pane_done(pane, marker) and (file is None or file.exists())
             except PaneGone:
                 # The member's pane is gone (harness exited or window closed).
                 print(f"failed: {pane} (pane no longer exists)", flush=True)
