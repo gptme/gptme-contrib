@@ -205,7 +205,13 @@ def detect_drift(
                 f"{intent.id}: agent-session intentions require a single-component category label"
             )
             continue
-        vocabulary = {path for day in eligible for path in (day.known_categories or [])}
+        loaded_vocabularies = [
+            day.known_categories for day in eligible if day.known_categories is not None
+        ]
+        if not loaded_vocabularies:
+            report.abstentions.append(f"{intent.id}: source category vocabulary is unavailable")
+            continue
+        vocabulary = {path for paths in loaded_vocabularies for path in paths}
         if not any(path[: len(intent.category)] == intent.category for path in vocabulary):
             report.abstentions.append(f"{intent.id}: unknown category in source vocabulary")
             continue

@@ -203,9 +203,13 @@ gptme-activity-summary drift --intents intents.yaml --source agent-session \
 
 For agent sessions, categories are **single-component watcher category labels**
 (e.g. `[code]`). A hierarchical intent against this flat source explicitly
-abstains. An applicable category with no observed time still counts as zero,
-so a wholly neglected intention can fire; a typo cannot be inferred from absence
-alone. Use exact category labels from the watcher or AW settings. Time is summed **session time**, including concurrent sessions;
+abstains. A category emitted in the scoped 30-day vocabulary can have zero time
+in the evaluated days and still produce a shortfall. A label absent throughout
+that lookback causes an unknown-category abstention: this source cannot distinguish
+a typo from an intention neglected for the entire lookback. Use exact watcher
+category labels; AW window-category settings do not define this flat vocabulary.
+If the vocabulary was not loaded, the detector instead reports that the source
+category vocabulary is unavailable. Time is summed **session time**, including concurrent sessions;
 it can exceed 24 hours per day and does not measure human active time. Session
 contents, model names, window titles and URLs are not included in drift output.
 
