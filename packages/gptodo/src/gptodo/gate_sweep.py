@@ -305,7 +305,7 @@ def _evaluate(
         result = receipt("waiting", "gate:decision", f"awaiting {gate.actor}: {gate.question}")
 
     if (
-        result.result not in {"resolved", "skipped"}
+        result.result == "waiting"
         and kind is not GateKind.TIME
         and gate.deadline is not None
         and now >= gate.deadline

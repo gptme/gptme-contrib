@@ -425,3 +425,39 @@ def test_named_store_archive_uses_its_own_receipt(tmp_path: Path, monkeypatch) -
     monkeypatch.setenv("GPTODO_TASKS_PATH", f"agent={tasks}")
     [task] = load_tasks(archive)
     assert "resolved" in (_gate_receipt_line(task) or "")
+
+
+def test_unknown_remote_state_never_applies_timeout_policy(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    for policy in ("drop", "default", "escalate"):
+        _write(
+            tasks,
+            policy,
+            gate={
+                "kind": "pr",
+                "ref": "o/r#1",
+                "deadline": PAST,
+                "on_timeout": policy,
+                "reversible": True,
+                "default": "proceed",
+            },
+        )
+    results = sweep(tasks, apply=True, now=NOW, github_fetcher=lambda _: {})
+    assert len(results) == 3
+    assert all(r.result == "error" and not r.applied and r.action is None for r in results)
+    assert all(_meta(path)["state"] == "waiting" for path in tasks.glob("*.md"))
+
+
+def test_uncheckable_event_never_applies_timeout_policy(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks,
+        "no-probe",
+        gate={"kind": "event", "deadline": PAST, "on_timeout": "drop"},
+        probe="true",
+    )
+    monkeypatch.setattr("gptodo.gate_sweep.resolve_watch", lambda *args: None)
+    [result] = sweep(tasks, apply=True, now=NOW)
+    assert result.result == "uncheckable"
+    assert not result.applied
+    assert _meta(path)["state"] == "waiting"
