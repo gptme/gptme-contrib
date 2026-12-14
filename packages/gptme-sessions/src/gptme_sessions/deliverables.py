@@ -71,7 +71,7 @@ def parse_commit_deliverable(value: str) -> tuple[str | None, str | None]:
         return stripped.lower(), None
     if stripped.endswith(")") and "(" in stripped:
         open_idx = stripped.rfind("(")
-        candidate = stripped[open_idx + 1 : -1]
+        candidate = stripped[open_idx + 1 : -1].strip()
         if looks_like_sha(candidate):
             subject = stripped[:open_idx].strip()
             if subject == TRUNCATED_COMMIT_PREFIX:

@@ -104,6 +104,30 @@ def test_parse_commit_deliverable(value, expected):
     assert parse_commit_deliverable(value) == expected
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "fix: thing ( abc1234 )",
+        "fix: thing (abc1234 )",
+        "fix: thing ( abc1234)",
+        "fix: thing (\tABC1234\t)",
+    ],
+)
+@pytest.mark.parametrize("kind", [None, "commit"])
+def test_commit_detail_normalizes_parenthesized_sha(value, kind):
+    detail = build_deliverable_detail(
+        value,
+        kind=kind,
+        provenance_class="session_committed",
+        evidence={"source": "trajectory"},
+    )
+
+    assert detail["kind"] == "commit"
+    assert detail["sha"] == "abc1234"
+    assert detail["subject"] == "fix: thing"
+    assert detail["value"] == value
+
+
 def test_truncated_commit_detail_takes_subject_from_evidence():
     detail = build_deliverable_detail(
         "(commit output truncated) [odT6YrUQ]",
