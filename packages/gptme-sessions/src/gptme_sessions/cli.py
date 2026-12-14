@@ -206,6 +206,10 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
         ):
             record.subagent_summary = _subagent_summary
             changed = True
+    _wake_summary = result.get("wake_summary")
+    if isinstance(_wake_summary, dict) and record.wake_summary != _wake_summary:
+        record.wake_summary = _wake_summary
+        changed = True
 
     usage = result.get("usage")
     if isinstance(usage, dict):
@@ -338,6 +342,8 @@ def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
     _subagent_summary = result.get("subagent_summary")
     if isinstance(_subagent_summary, dict):
         record_kwargs["subagent_summary"] = _subagent_summary
+    if isinstance(result.get("wake_summary"), dict):
+        record_kwargs["wake_summary"] = result["wake_summary"]
 
     usage = result.get("usage")
     if not isinstance(usage, dict):
@@ -4431,6 +4437,11 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
 
 for _command in index_commands:
     cli.add_command(_command)
+
+
+from .wake_summary import wake_signals_cmd  # noqa: E402
+
+cli.add_command(wake_signals_cmd)
 
 
 def main() -> int:

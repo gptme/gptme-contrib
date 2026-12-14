@@ -594,6 +594,10 @@ class SessionRecord:
     # yet populated (pre-dates this field or trajectory absent).
     subagent_summary: dict[str, Any] | None = None
 
+    # Claude Code wake noise and hook re-injection (``wake_summary.summarize_wakes``,
+    # ErikBjare/bob#2151). ``None`` for other harnesses and older records.
+    wake_summary: dict[str, Any] | None = None
+
     # Why outcome is unknown. Populated by post_session() whenever no reliable
     # productivity signal exists; None for classified outcomes and old records.
     unknown_reason: str | None = None
