@@ -360,7 +360,17 @@ class TestLandingDetail:
         assert detail["ref"] == ""
         assert "secret" not in str(detail)
 
-    def test_push_ref_uses_anonymized_url(self, tmp_path):
+    @pytest.mark.parametrize(
+        "remote,destination",
+        [
+            ("git@example.com:o/r.git", "example.com:o/r.git"),
+            (
+                "https://synthetic-user:synthetic-password@example.com/o/r.git",
+                "https://example.com/o/r.git",
+            ),
+        ],
+    )
+    def test_push_ref_uses_anonymized_url(self, tmp_path, remote, destination):
         subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
         subprocess.run(
             [
@@ -370,7 +380,7 @@ class TestLandingDetail:
                 "remote",
                 "add",
                 "origin",
-                "https://synthetic-user:synthetic-password@example.com/o/r.git",
+                remote,
             ],
             check=True,
         )
@@ -378,7 +388,7 @@ class TestLandingDetail:
             "push",
             "git push origin",
             str(tmp_path),
-            "To https://example.com/o/r.git\n   1a2b3c4..abcdef123 main -> main",
+            f"To {destination}\n   1a2b3c4..abcdef123 main -> main",
         )
         assert detail["ref"] == "origin/main"
         assert "synthetic-password" not in str(detail)

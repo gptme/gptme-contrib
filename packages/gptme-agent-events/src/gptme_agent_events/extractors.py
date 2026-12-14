@@ -136,6 +136,9 @@ def _push_ref(directory: str, destination: str, branch: str) -> str:
 
 def _without_userinfo(url: str) -> str:
     if "://" not in url:
+        host, separator, path = url.partition(":")
+        if separator and "/" not in host:
+            return f"{host.rsplit('@', 1)[-1]}:{path}"
         return url
     parsed = urlsplit(url)
     return urlunsplit(parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]))
