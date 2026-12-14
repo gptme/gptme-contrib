@@ -18,7 +18,7 @@ from typing import Any
 # the call record.
 MAX_TOOL_ARGUMENTS_CHARS = 2048
 MAX_TOOL_RESULT_CHARS = 512
-SUBAGENT_RESULT_KEYS = ("task_id", "mode", "model")
+
 
 # Carry provider timing through callbacks without changing their public signatures.
 _TRANSCRIPT_START: ContextVar[str | None] = ContextVar("transcript_start", default=None)

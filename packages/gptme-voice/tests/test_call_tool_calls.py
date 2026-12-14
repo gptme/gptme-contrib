@@ -40,6 +40,51 @@ def test_tool_calls_record_name_arguments_status_and_result() -> None:
     assert bridge.get_tool_calls()[0]["name"] == "look"
 
 
+@pytest.mark.parametrize(
+    "mode,expected_mode",
+    [(None, "fast"), ("fast", "fast"), ("smart", "smart"), ("invalid", "fast")],
+)
+def test_subagent_dispatch_archives_resolved_mode_and_model(
+    monkeypatch, tmp_path, mode, expected_mode
+) -> None:
+    monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", "test/fast-model")
+    monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_SMART", "test/smart-model")
+    bridge = GptmeToolBridge(workspace="/fake/workspace", lookup_runner=AsyncMock())
+
+    async def exercise():
+        arguments = {"task": "check one thing"}
+        if mode is not None:
+            arguments["mode"] = mode
+        # Run the real dispatch/normalization, not a fabricated dispatch receipt.
+        receipt = await bridge.handle_function_call("subagent", arguments)
+        try:
+            (call,) = bridge.get_tool_calls()
+            assert call["task_id"] == receipt["task_id"]
+            assert call["mode"] == expected_mode
+            assert call["model"] == f"test/{expected_mode}-model"
+            assert "mode" not in receipt and "model" not in receipt
+            server = VoiceServer()
+            server.state_dir = tmp_path
+            record = RecentCallRecord(
+                caller_id="test",
+                source="local",
+                ended_at=1000,
+                transcript=[],
+                metadata={},
+                tool_calls=[call],
+            )
+            server._save_recent_call(record)
+            loaded = server._load_recent_call("test")
+            assert loaded is not None
+            assert loaded.tool_calls == [call]
+        finally:
+            await bridge.handle_function_call(
+                "subagent_cancel", {"task_id": receipt["task_id"]}
+            )
+
+    asyncio.run(exercise())
+
+
 def test_tool_call_that_raises_is_recorded_as_error() -> None:
     vision = AsyncMock()
     vision.look.side_effect = RuntimeError("boom")

@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence, T
 from .call_record import (
     MAX_TOOL_ARGUMENTS_CHARS,
     MAX_TOOL_RESULT_CHARS,
-    SUBAGENT_RESULT_KEYS,
     bounded_json,
     utc_now_iso,
 )
@@ -1274,9 +1273,14 @@ class GptmeToolBridge:
             MAX_TOOL_RESULT_CHARS,
         )
         if name == "subagent" and isinstance(result, dict):
-            for key in SUBAGENT_RESULT_KEYS:
-                if result.get(key) is not None:
-                    item[key] = result[key]
+            task_id = result.get("task_id")
+            if task_id is not None:
+                item["task_id"] = task_id
+                pending = self._pending_tasks.get(task_id)
+                if pending is not None:
+                    item["mode"] = pending.mode
+                    if pending.model is not None:
+                        item["model"] = pending.model
         return result
 
     def get_tool_calls(self) -> list[dict[str, object]]:
