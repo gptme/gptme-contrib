@@ -424,3 +424,209 @@ def test_statuses_are_paginated_and_unknown_state_is_not_finished() -> None:
     assert snap["checks"]["status/ci/weird"][1:] == ("queued", False)
     assert pr_watch.has_failure(snap)
     assert not pr_watch.all_done(snap)
+
+
+def snap(items: dict | None = None, checks: dict | None = None) -> dict:
+    return {
+        "state": "open",
+        "sha": "abcdef1",
+        "items": items or {},
+        "checks": checks or {},
+        "check_ids": {},
+    }
+
+
+def comment_item(text: str, updated: str = "t1", n: int = 1) -> dict:
+    return {
+        "kind": "COMMENT",
+        "login": "bob",
+        "updated": updated,
+        "where": "",
+        "text": text,
+        "url": f"https://github.com/o/r/pull/1#issuecomment-{n}",
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["@greptileai review", "@TimeToBuildBob review", "  @coderabbitai full review "],
+)
+def test_review_trigger_comments_are_not_reported(text: str) -> None:
+    new = snap({"c1": comment_item(text)})
+    assert pr_watch.events(snap(), new) == []
+    # An edit of the trigger (the helper re-uses its comment) stays quiet too.
+    edited = snap({"c1": comment_item(text, updated="t2")})
+    assert pr_watch.events(new, edited) == []
+
+
+def test_a_comment_that_says_more_than_the_trigger_is_reported() -> None:
+    text = "@greptileai review: the P1 on line 113 is fixed in 5eede41, please re-check"
+    out = pr_watch.events(snap(), snap({"c1": comment_item(text)}))
+    assert len(out) == 1 and out[0].startswith("COMMENT new by bob")
+
+
+def test_ci_failures_collapse_into_one_line_and_cancellations_stay_apart() -> None:
+    running = {f"run/1/j{i}": (f"j{i}", "in_progress", False) for i in range(7)}
+    done = {
+        "run/1/j0": ("j0", "failure", True),
+        "run/1/j1": ("j1", "timed_out", True),
+        **{f"run/1/j{i}": (f"j{i}", "failure", True) for i in range(2, 5)},
+        "run/1/j5": ("j5", "cancelled", True),
+        "run/1/j6": ("j6", "cancelled", True),
+    }
+    out = pr_watch.events(snap(checks=running), snap(checks=done))
+    assert out == [
+        "CI-FAIL j0=failure, j1=timed_out, j2=failure, j3=failure (+1 more) on abcdef1",
+        "CI-CANCELLED 2 check(s) on abcdef1",
+    ]
+
+
+def test_single_ci_failure_keeps_the_old_line_format() -> None:
+    old = snap(checks={"run/1/test": ("test", "in_progress", False)})
+    new = snap(checks={"run/1/test": ("test", "failure", True)})
+    assert pr_watch.events(old, new) == ["CI-FAIL test=failure on abcdef1"]
+
+
+def test_coalesce_keeps_only_the_last_edit_of_a_comment() -> None:
+    lines = [
+        "COMMENT new by a: first  https://x/1",
+        "PUSH head a -> b",
+        "COMMENT edited by a: second  https://x/1",
+        "INLINE new by b [f:1]: other  https://x/2",
+    ]
+    # Created in this batch, so the surviving line still says "new".
+    assert pr_watch.coalesce(lines) == [
+        "PUSH head a -> b",
+        "COMMENT new by a: second  https://x/1",
+        "INLINE new by b [f:1]: other  https://x/2",
+    ]
+
+
+def burst_run(
+    monkeypatch: pytest.MonkeyPatch, polls: list[dict], *args: str
+) -> list[str]:
+    """Run main() over scripted snapshots; return each separate stdout write."""
+    seq = iter([snap(), *polls])
+    last = snap()
+
+    def fake_snapshot(*_: Any) -> dict:
+        nonlocal last
+        last = next(seq, last)
+        return dict(last, items=dict(last["items"]))
+
+    writes: list[str] = []
+
+    def fake_print(*parts: Any, file: Any = None, **_: Any) -> None:
+        if file is None or file is sys.stdout:
+            writes.append(" ".join(str(p) for p in parts))
+
+    monkeypatch.setattr(pr_watch, "snapshot", fake_snapshot)
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    monkeypatch.setattr(pr_watch, "print", fake_print, raising=False)
+    gh = FakeGitHub([page([])])
+    run_main(monkeypatch, gh, "--threads-interval", "0", "--timeout", "120", *args)
+    return [w for w in writes if not w.startswith("WATCH")]
+
+
+def test_a_burst_over_several_polls_is_written_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    one = snap({"c1": comment_item("finding one", n=1)})
+    two = snap({"c1": comment_item("finding one", n=1), "c2": comment_item("two", n=2)})
+    writes = burst_run(monkeypatch, [one, two])
+    assert writes[0].splitlines() == [
+        "COMMENT new by bob: finding one  https://github.com/o/r/pull/1#issuecomment-1",
+        "COMMENT new by bob: two  https://github.com/o/r/pull/1#issuecomment-2",
+    ]
+    assert writes[1].startswith("TIMEOUT") and len(writes) == 2
+
+
+def test_settle_zero_writes_each_poll_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    one = snap({"c1": comment_item("finding one", n=1)})
+    two = snap({"c1": comment_item("finding one", n=1), "c2": comment_item("two", n=2)})
+    writes = burst_run(monkeypatch, [one, two], "--settle", "0")
+    assert [len(w.splitlines()) for w in writes[:2]] == [1, 1]
+
+
+def test_settle_max_flushes_a_batch_that_never_goes_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A new comment on every poll: the batch is written once it is 30 s old.
+    polls = [
+        snap({f"c{j}": comment_item(f"n{j}", n=j) for j in range(1, i + 1)})
+        for i in range(1, 9)
+    ]
+    writes = burst_run(monkeypatch, polls, "--settle-max", "30")
+    assert len(writes[0].splitlines()) == 4  # polls at +20, +30, +40, +50
+
+
+def test_coalesce_sums_cancellations_per_pr_head() -> None:
+    lines = [
+        "o/r#1 CI-CANCELLED 10 check(s) on abc1234",
+        "o/r#2 CI-CANCELLED 3 check(s) on def5678",
+        "o/r#1 CI-CANCELLED 4 check(s) on abc1234",
+    ]
+    assert pr_watch.coalesce(lines) == [
+        "o/r#2 CI-CANCELLED 3 check(s) on def5678",
+        "o/r#1 CI-CANCELLED 14 check(s) on abc1234",
+    ]
+
+
+def test_ci_summary_counts_cancellations_and_caps_names() -> None:
+    checks = {f"run/1/b{i}": (f"b{i}", "failure", True) for i in range(6)}
+    checks |= {f"run/1/c{i}": (f"c{i}", "cancelled", True) for i in range(9)}
+    out = pr_watch.ci_summary(snap(checks=checks))
+    assert out == (
+        "15 checks on abcdef1; not ok: b0=failure, b1=failure, b2=failure, "
+        "b3=failure (+2 more); 9 cancelled"
+    )
+    only_cancelled = {f"run/1/c{i}": (f"c{i}", "cancelled", True) for i in range(3)}
+    assert pr_watch.ci_summary(snap(checks=only_cancelled)) == (
+        "3 checks on abcdef1; 3 cancelled"
+    )
+
+
+def test_cancelled_checks_are_not_a_failure_to_wake_on() -> None:
+    cancelled = snap(checks={"run/1/a": ("a", "cancelled", True)})
+    assert not pr_watch.has_failure(cancelled)
+    failed = snap(checks={"run/1/a": ("a", "failure", True)})
+    assert pr_watch.has_failure(failed)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "@TimeToBuildBob fix",
+        "@TimeToBuildBob fix the flaky test please",
+        "@claude explain",
+    ],
+)
+def test_agent_commands_are_reported(text: str) -> None:
+    out = pr_watch.events(snap(), snap({"c1": comment_item(text)}))
+    assert len(out) == 1 and out[0].startswith("COMMENT new by bob")
+
+
+def test_coalesce_keeps_new_for_a_comment_created_and_edited_in_one_batch() -> None:
+    lines = [
+        "COMMENT new by a: draft  https://x/1",
+        "COMMENT edited by a: final  https://x/1",
+    ]
+    assert pr_watch.coalesce(lines) == ["COMMENT new by a: final  https://x/1"]
+
+
+def test_coalesce_ignores_new_by_inside_an_excerpt() -> None:
+    lines = [
+        "COMMENT edited by a: see the new by-law  https://x/1",
+        "COMMENT edited by a: final  https://x/1",
+    ]
+    assert pr_watch.coalesce(lines) == ["COMMENT edited by a: final  https://x/1"]
+
+
+def test_coalesce_keeps_new_with_a_repo_tag() -> None:
+    lines = [
+        "o/r#1 INLINE new by a [f:1]: draft  https://x/9",
+        "o/r#1 INLINE edited by a [f:1]: final  https://x/9",
+    ]
+    assert pr_watch.coalesce(lines) == [
+        "o/r#1 INLINE new by a [f:1]: final  https://x/9"
+    ]
