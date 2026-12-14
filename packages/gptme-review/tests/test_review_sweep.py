@@ -1047,6 +1047,41 @@ def test_cli_reaction_mode_is_explicit(
     assert seen == [expected_dry_run]
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_cli_draft_author_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    configured: bool,
+) -> None:
+    host = FakeHost(
+        [
+            _pr(1, "abc123def456", draft=True),
+            _pr(2, "def456abc123", draft=True, author="someone-else"),
+        ]
+    )
+    monkeypatch.setattr(sweep, "GhCliHost", lambda: host)
+    flags = ["--draft-authors", "REVIEWER-BOT"] if configured else []
+    assert (
+        sweep.main(
+            [
+                "--login",
+                "reviewer-bot",
+                "--marker-namespace",
+                "agent-ai-review",
+                "--repos",
+                "o/r",
+                "--dry-run",
+                *flags,
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert ("o/r#1" in output) is configured
+    assert "o/r#2" not in output
+    assert host.reactions == []
+
+
 @pytest.mark.parametrize("upgrade_repo", [False, True])
 def test_static_findings_do_not_authorize_same_head_upgrade(upgrade_repo: bool) -> None:
     config = SweepConfig(

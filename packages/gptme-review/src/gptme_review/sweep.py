@@ -1088,6 +1088,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Only these PR authors; omit or pass 'any' to disable the filter",
     )
     parser.add_argument(
+        "--draft-authors",
+        nargs="+",
+        default=[],
+        help="Review drafts by these logins too (default: skip all drafts)",
+    )
+    parser.add_argument(
         "--consensus-upgrade-repos",
         default="",
         help="Comma/whitespace list of repos allowed a same-head consensus upgrade",
@@ -1117,6 +1123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = SweepConfig(
         identity=identity,
         authors=authors,
+        draft_authors=frozenset(args.draft_authors),
         consensus_upgrade_repos=frozenset(_split_csv(args.consensus_upgrade_repos)),
         min_age_secs=args.min_age_secs,
     )
