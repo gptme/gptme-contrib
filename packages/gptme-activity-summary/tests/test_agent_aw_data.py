@@ -95,3 +95,37 @@ def test_many_unscoped_sessions_produce_one_coverage_warning(monkeypatch):
     assert activity.total_active_seconds == 3600
     assert len(activity.warnings) == 1
     assert "workspace missing" in activity.warnings[0]
+
+
+def test_vocabulary_lookback_is_workspace_scoped_and_not_daily_time(monkeypatch):
+    client = Mock()
+    client.get_buckets.return_value = BUCKETS
+    client.get_events.side_effect = [
+        [event("maintenance")],
+        [event("code"), event("research"), event("foreign", workspace="other"), event(None)],
+    ]
+    monkeypatch.setattr(agent_aw_data, "_get_client", lambda: client)
+    activity = agent_aw_data.fetch_agent_activity(
+        DAY, hostname="synthetic", workspace="fixture", vocabulary_days=30
+    )
+    assert activity.available
+    assert activity.known_categories == [("code",), ("research",)]
+    assert activity.total_active_seconds == 3600
+    assert [category.name for category in activity.categories] == ["maintenance"]
+    assert client.get_events.call_args.kwargs == {
+        "start": START - timedelta(days=29),
+        "end": START + timedelta(days=1),
+        "limit": -1,
+    }
+
+
+def test_failed_vocabulary_read_does_not_claim_known_categories(monkeypatch):
+    client = Mock()
+    client.get_buckets.return_value = BUCKETS
+    client.get_events.side_effect = [[event()], RuntimeError("unavailable")]
+    monkeypatch.setattr(agent_aw_data, "_get_client", lambda: client)
+    activity = agent_aw_data.fetch_agent_activity(
+        DAY, hostname="synthetic", workspace="fixture", vocabulary_days=30
+    )
+    assert not activity.available
+    assert activity.known_categories is None

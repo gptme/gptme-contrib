@@ -35,6 +35,7 @@ def timeline(shares, *, unknown=0, total=14400, **changes):
             afk_filtered=True,
             total_active_seconds=total,
             category_source="saved classes",
+            known_categories=[("Work", "Release", "Build"), ("Work", "Maintenance"), ("code",)],
             categories=[
                 CategoryUsage(["Work", "Release", "Build"], share * total),
                 CategoryUsage(["Work", "Maintenance"], (1 - share - unknown) * total),
@@ -158,7 +159,8 @@ def test_agent_time_is_explicit_and_never_treated_as_human_active_time():
 
 def test_category_paths_match_components_not_string_prefixes():
     report = detect_drift([intent(category=("Work", "Re"))], timeline([0.9, 0.9, 0.9]), today=TODAY)
-    assert report.findings[0].evidence[0].matched_seconds == 0
+    assert report.status == "abstained"
+    assert "unknown category" in report.abstentions[0]
 
 
 LEDGER = """version: 1
@@ -276,3 +278,20 @@ def test_declaration_day_is_not_one_of_the_three_days():
     report = detect_drift([declared_day_before], days, today=TODAY)
     assert report.status == "findings"
     assert [e.day for e in report.findings[0].evidence] == [d.start_date for d in days]
+
+
+def test_unknown_intent_category_abstains_instead_of_reporting_zero_time():
+    report = detect_drift([intent(category=("never-emitted",))], timeline([0, 0, 0]), today=TODAY)
+    assert report.status == "abstained"
+    assert not report.findings
+    assert "unknown category" in report.abstentions[0]
+
+
+def test_known_category_with_zero_time_is_still_a_shortfall():
+    days = timeline([0, 0, 0])
+    for day in days:
+        day.categories = [CategoryUsage(["Work", "Maintenance"], 14400)]
+        day.known_categories = [("Work", "Release"), ("Work", "Maintenance")]
+    report = detect_drift([intent()], days, today=TODAY)
+    assert report.status == "findings"
+    assert all(e.matched_seconds == 0 for e in report.findings[0].evidence)

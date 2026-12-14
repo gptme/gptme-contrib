@@ -86,6 +86,8 @@ class AWActivity:
     category_source: str | None = None
     # Concurrent agent sessions sum to session-seconds, not human active time.
     time_basis: Literal["window", "agent-session"] = "window"
+    # Configured vocabulary is distinct from categories with observed time.
+    known_categories: list[tuple[str, ...]] | None = None
 
     @property
     def total_active_hours(self) -> float:
@@ -656,6 +658,7 @@ def fetch_aw_activity(start: date, end: date, hostname: str | None = None) -> AW
     # category is suppressed by the meaningful_categories filter in
     # format_aw_activity_for_prompt)
     rules, activity.category_source = _fetch_category_rules_with_source()
+    activity.known_categories = [tuple(path) for path, _rule in rules]
     skipped_warning = _skipped_rules_warning(rules)
     if skipped_warning:
         activity.warnings.append(skipped_warning)

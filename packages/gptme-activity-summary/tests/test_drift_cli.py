@@ -49,6 +49,7 @@ def observation(day, *, basis="window"):
         afk_filtered=basis == "window",
         time_basis=basis,
         category_source="fixture",
+        known_categories=[("Release",), ("Maintenance",)],
         total_active_seconds=7200,
         categories=[CategoryUsage(["Maintenance"], 7200)],
     )
@@ -90,7 +91,11 @@ def test_command_produces_bounded_evidence(tmp_path, monkeypatch, source, output
     assert selected.call_count == 3
     other.assert_not_called()
     if source == "agent-session":
-        assert selected.call_args.kwargs == {"hostname": "synthetic", "workspace": "fixture"}
+        assert selected.call_args.kwargs == {
+            "hostname": "synthetic",
+            "workspace": "fixture",
+            "vocabulary_days": 30,
+        }
 
 
 @pytest.mark.parametrize(
@@ -144,3 +149,20 @@ def test_old_end_is_explicit_stale_abstention_not_a_historical_replay(tmp_path, 
     assert report["status"] == "abstained"
     assert report["findings"] == []
     assert "stale" in report["abstentions"][0]
+
+
+def test_unknown_vocabulary_abstains_in_cli(tmp_path, monkeypatch):
+    path = write_ledger(tmp_path)
+
+    def unknown(start, end, **kwargs):
+        activity = observation(start)
+        activity.known_categories = [("Maintenance",)]
+        return activity
+
+    monkeypatch.setattr(drift_cli, "fetch_aw_activity", unknown)
+    result = CliRunner().invoke(cli, ["drift", "--intents", str(path)])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["status"] == "abstained"
+    assert report["findings"] == []
+    assert "unknown category" in report["abstentions"][0]

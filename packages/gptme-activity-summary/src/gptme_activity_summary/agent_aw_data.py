@@ -4,7 +4,7 @@ Uses AW's shared transforms; overlapping sessions retain their own duration.
 Only category totals leave this adapter, never model, task or session contents.
 """
 
-from datetime import date
+from datetime import date, timedelta
 import math
 
 from aw_core import Event
@@ -13,7 +13,9 @@ from aw_transform import filter_period_intersect, merge_events_by_keys
 from .aw_data import AWActivity, CategoryUsage, _build_timeperiod, _get_client, _select_bucket
 
 
-def fetch_agent_activity(day: date, *, hostname: str, workspace: str) -> AWActivity:
+def fetch_agent_activity(
+    day: date, *, hostname: str, workspace: str, vocabulary_days: int = 0
+) -> AWActivity:
     """Sum clipped session-seconds, not wall-clock time or human active time."""
     activity = AWActivity(
         start_date=day,
@@ -68,6 +70,18 @@ def fetch_agent_activity(day: date, *, hostname: str, workspace: str) -> AWActiv
         ]
         activity.total_active_seconds = sum(c.duration for c in activity.categories)
         activity.category_source = "agent category field (summed session time)"
+        if vocabulary_days:
+            vocabulary_start, _ = _build_timeperiod(day - timedelta(days=vocabulary_days - 1), day)
+            history = client.get_events(bucket, start=vocabulary_start, end=end, limit=-1)
+            activity.known_categories = sorted(
+                {
+                    (category.strip(),)
+                    for event in history
+                    if event.data.get("workspace") == workspace
+                    and isinstance(category := event.data.get("category"), str)
+                    and category.strip() not in {"", "unknown", "unclassified", "Uncategorized"}
+                }
+            )
         activity.available = True
     except Exception:
         activity.warnings.append("Agent-session source could not be read")

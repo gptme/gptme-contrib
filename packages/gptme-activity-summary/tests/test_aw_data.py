@@ -734,3 +734,32 @@ def test_regex_containing_semicolon_runs_in_aw_query(rules, expected):
         _Client(), "aw-watcher-window_h", "aw-watcher-afk_h", timeperiod, rules=rules
     )
     assert {c.name: round(c.duration) for c in usage} == expected
+
+
+def test_known_vocabulary_includes_configured_categories_with_zero_time(monkeypatch):
+    from unittest.mock import Mock
+    from gptme_activity_summary import aw_data
+
+    client = Mock()
+    client.get_buckets.return_value = {
+        "window": {"type": "currentwindow", "hostname": "fixture"},
+        "afk": {"type": "afkstatus", "hostname": "fixture"},
+    }
+    monkeypatch.setattr(aw_data, "_get_client", lambda: client)
+    monkeypatch.setattr(
+        aw_data, "_fetch_app_usage", lambda *a, **k: ([AppUsage("editor", 7200)], 7200)
+    )
+    rules = [
+        [["Work", "Release"], {"type": "none"}],
+        [["Work", "Maintenance"], {"type": "regex", "regex": "editor"}],
+    ]
+    monkeypatch.setattr(aw_data, "_fetch_category_rules_with_source", lambda: (rules, "fixture"))
+    monkeypatch.setattr(
+        aw_data,
+        "_fetch_category_usage",
+        lambda *a, **k: [CategoryUsage(["Work", "Maintenance"], 7200)],
+    )
+    activity = fetch_aw_activity(date(2026, 12, 6), date(2026, 12, 6), hostname="fixture")
+    assert activity.available
+    assert activity.known_categories == [("Work", "Release"), ("Work", "Maintenance")]
+    assert [category.category for category in activity.categories] == [["Work", "Maintenance"]]
