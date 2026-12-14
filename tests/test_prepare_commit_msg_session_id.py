@@ -578,7 +578,34 @@ def test_own_native_id_beats_ancestor_native_id(tmp_path: Path) -> None:
     )
 
 
+def test_conflicting_native_ids_give_no_trailer(tmp_path: Path) -> None:
+    """A Codex worker inside a Claude Code shell must not get the outer UUID."""
+    nested = {"CLAUDE_CODE_SESSION_ID": "outer-cc", "CODEX_THREAD_ID": "inner-codex"}
+    assert resolve_session_id(nested, state_dir=tmp_path, proc_root=tmp_path) is None
+    nested_cc = {"CC_SESSION_ID": "launcher-cc", "CLAUDE_CODE_SESSION_ID": "inner-cc"}
+    assert resolve_session_id(nested_cc, state_dir=tmp_path, proc_root=tmp_path) is None
+    same = {"CC_SESSION_ID": "cc-1", "CLAUDE_CODE_SESSION_ID": "cc-1"}
+    assert resolve_session_id(same, state_dir=tmp_path, proc_root=tmp_path) == "cc-1"
+    # A launcher mapping still resolves the nested case explicitly.
+    (tmp_path / "outer-cc.json").write_text('{"agent_session_id": "mapped42"}')
+    assert (
+        resolve_session_id(nested, state_dir=tmp_path, proc_root=tmp_path) == "mapped42"
+    )
+
+
 def test_hook_writes_native_id_for_unmapped_interactive_session(tmp_path: Path) -> None:
+    # The real hook also walks this process's same-cgroup ancestors, where an
+    # agent session's explicit or mapped id outranks the native id by design
+    # (test_ancestor_mapped_identity_beats_own_native_id).
+    hook = runpy.run_path(str(HOOK))
+    env_now = dict(os.environ)
+    if (
+        hook["identity_from_env"](env_now, hook["_default_state_dirs"](env_now))
+        or (hook["_from_ancestors"](Path("/proc"), None, None)[0])
+    ):
+        pytest.skip(
+            "running inside a mapped agent session; unit tests cover precedence"
+        )
     message = tmp_path / "message"
     message.write_text("fix: interactive\n")
     env = _clean_env(

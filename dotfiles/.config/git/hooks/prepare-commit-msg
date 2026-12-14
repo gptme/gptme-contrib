@@ -9,7 +9,8 @@ When no agent session id resolves (interactive sessions, hosts without a
 launcher), the harness-native id is the trailer: Claude Code's session UUID or
 Codex's thread id. Those are globally unique and name the transcript file, so
 any host's session index can resolve them; an explicit or launcher-mapped id
-still wins, including one recovered from an ancestor.
+still wins, including one recovered from an ancestor. Conflicting harness ids
+(one harness nested in another) give no trailer rather than a guess.
 """
 
 from __future__ import annotations
@@ -65,12 +66,20 @@ def identity_from_env(
 
 
 def harness_id_from_env(env: dict[str, str]) -> str | None:
-    """The harness-native session id, used only when nothing maps it."""
-    for key in HARNESS_KEYS:
-        value = env.get(key, "").strip()
-        if IDENTITY_RE.fullmatch(value):
-            return value
-    return None
+    """The harness-native session id, used only when nothing maps it.
+
+    Harness ids are inherited: a Codex worker started from a Claude Code
+    shell carries the outer CLAUDE_CODE_SESSION_ID next to its own
+    CODEX_THREAD_ID, a nested Claude Code session keeps the launcher's
+    CC_SESSION_ID. Which one is innermost is not knowable from the
+    environment, so conflicting ids give no trailer rather than a guess.
+    """
+    values = {
+        value
+        for value in (env.get(key, "").strip() for key in HARNESS_KEYS)
+        if IDENTITY_RE.fullmatch(value)
+    }
+    return values.pop() if len(values) == 1 else None
 
 
 def resolve_session_id(
