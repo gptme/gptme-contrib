@@ -888,6 +888,7 @@ def test_post_session_trajectory_deliverables_take_precedence(tmp_path: Path):
             "kind": "commit",
             "provenance_class": "session_committed",
             "evidence": {"source": "caller", "validation": "trajectory_sha_prefix"},
+            "sha": "abc1234567890abcdef1234567890abcdef1234",
         },
     ]
 
@@ -951,6 +952,7 @@ def test_post_session_trajectory_commit_validation_keeps_non_sha_caller_delivera
             "kind": "commit",
             "provenance_class": "session_committed",
             "evidence": {"source": "caller", "validation": "trajectory_sha_prefix"},
+            "sha": "abc1234567890abcdef1234567890abcdef1234",
         },
         {
             "value": caller_pr,
@@ -1122,6 +1124,7 @@ def test_post_session_caller_only_deliverables_when_no_trajectory(tmp_path: Path
             "kind": "commit",
             "provenance_class": "fallback_observed",
             "evidence": {"source": "caller", "reason": "no_trajectory"},
+            "sha": "abc1234567890abcdef1234567890abcdef1234",
         }
     ]
 
@@ -1226,6 +1229,7 @@ def test_post_session_unreliable_trajectory_keeps_caller_deliverables(tmp_path: 
             "kind": "commit",
             "provenance_class": "fallback_observed",
             "evidence": {"source": "caller", "reason": "trajectory_unreliable"},
+            "sha": real_sha,
         }
     ]
 
@@ -1414,6 +1418,7 @@ def test_post_session_trajectory_empty_deliverables_keeps_caller_when_productive
             "kind": "commit",
             "provenance_class": "fallback_observed",
             "evidence": {"source": "caller", "reason": "trajectory_empty"},
+            "sha": caller_sha,
         }
     ]
     assert any(
