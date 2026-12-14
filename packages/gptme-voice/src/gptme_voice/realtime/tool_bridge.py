@@ -1247,7 +1247,11 @@ class GptmeToolBridge:
         item: dict[str, object] = {
             "at": utc_now_iso(),
             "name": name,
-            "arguments": bounded_json(arguments, MAX_TOOL_ARGUMENTS_CHARS),
+            # Search receipts deliberately exclude queries, paths and excerpts.
+            "arguments": bounded_json(
+                {"redacted": True} if name == "workspace_search" else arguments,
+                MAX_TOOL_ARGUMENTS_CHARS,
+            ),
         }
         self._tool_calls.append(item)
         try:
@@ -1260,9 +1264,15 @@ class GptmeToolBridge:
             raise
         finally:
             item["duration_s"] = round(time.monotonic() - started, 3)
-        is_error = isinstance(result, dict) and "error" in result
+        is_error = isinstance(result, dict) and (
+            "error" in result
+            or result.get("status") in ("error", "not_found", "not_supported")
+        )
         item["status"] = "error" if is_error else "ok"
-        item["result"] = bounded_json(result, MAX_TOOL_RESULT_CHARS)
+        item["result"] = bounded_json(
+            {"redacted": True} if name == "workspace_search" else result,
+            MAX_TOOL_RESULT_CHARS,
+        )
         if name == "subagent" and isinstance(result, dict):
             for key in SUBAGENT_RESULT_KEYS:
                 if result.get(key) is not None:

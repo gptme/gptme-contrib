@@ -47,7 +47,7 @@ from .browser_call import (  # noqa: F401 - re-exported: /local and tests use th
     _probe_reporting,
     _same_dir,
 )
-from .call_record import turn_payload, utc_now_iso
+from .call_record import current_transcript_start, turn_payload
 
 # Used by browser_call via this module (and patched here in tests).
 from .conversation_link import (  # noqa: F401
@@ -267,8 +267,8 @@ class TranscriptTurn:
     role: str
     text: str
     item_id: str | None = None
-    # ISO UTC time the utterance began; None for turns recorded before it was
-    # tracked. Places tool_calls between speech turns (gptme-contrib#3221).
+    # ISO UTC provider speech/response start (callback arrival if unavailable).
+    # None for legacy turns. Places tool_calls between turns (gptme-contrib#3221).
     # Metadata, not identity: two turns with the same speech compare equal.
     at: str | None = field(default=None, compare=False)
 
@@ -741,7 +741,9 @@ def _append_transcript_turn(
         )
     else:
         transcript.append(
-            TranscriptTurn(role=role, text=cleaned, item_id=item_id, at=utc_now_iso())
+            TranscriptTurn(
+                role=role, text=cleaned, item_id=item_id, at=current_transcript_start()
+            )
         )
 
 

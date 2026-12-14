@@ -115,3 +115,151 @@ def test_record_without_tool_calls_keeps_the_old_payload_shape() -> None:
         assert payload["transcript"] == [
             {"role": "user", "text": "hi", "item_id": None}
         ]
+
+
+@pytest.mark.parametrize(
+    "name,arguments",
+    [
+        ("hangup", {}),
+        ("handoff_to_agent", {"to_agent": "alice"}),
+        ("subagent_cancel", {"task_id": "missing"}),
+    ],
+)
+def test_dispatch_failure_status_is_not_archived_as_ok(name, arguments) -> None:
+    bridge = GptmeToolBridge(workspace="/fake/workspace")
+    result = asyncio.run(bridge.handle_function_call(name, arguments))
+    assert result["status"] in {"not_supported", "not_found"}
+    assert bridge.get_tool_calls()[0]["status"] == "error"
+
+
+def test_real_handoff_callback_error_is_archived_as_error() -> None:
+    server = VoiceServer()
+    server._handoff_writer = object()
+    bridge = GptmeToolBridge(workspace="/fake/workspace")
+    bridge.on_handoff = server._make_handoff_callback([None], [])
+    result = asyncio.run(
+        bridge.handle_function_call("handoff_to_agent", {"to_agent": "alice"})
+    )
+    assert result["status"] == "error"
+    assert bridge.get_tool_calls()[0]["status"] == "error"
+
+
+def test_workspace_search_archive_omits_private_arguments_and_excerpts(
+    tmp_path,
+) -> None:
+    rag = AsyncMock()
+    rag.enabled = True
+    rag.search.return_value = {"status": "ok", "results": [{"text": "PRIVATE_EXCERPT"}]}
+    bridge = GptmeToolBridge(workspace="/fake/workspace", rag=rag)
+    result = asyncio.run(
+        bridge.handle_function_call(
+            "workspace_search",
+            {
+                "query": "PRIVATE_QUERY",
+                "include_paths": ["PRIVATE_PATH"],
+                "exclude_paths": ["PRIVATE_EXCLUDE"],
+                "n_results": 5,
+            },
+        )
+    )
+    assert "PRIVATE_EXCERPT" in str(result)
+    server = VoiceServer()
+    server.state_dir = tmp_path
+    record = RecentCallRecord(
+        caller_id="test",
+        source="local",
+        ended_at=1000,
+        transcript=[],
+        metadata={},
+        tool_calls=bridge.get_tool_calls(),
+    )
+    for path in (server._save_recent_call(record), server._save_call_record(record)):
+        text = path.read_text()
+        assert "PRIVATE_" not in text
+        assert json.loads(text)["tool_calls"][0]["status"] == "ok"
+
+
+def test_large_tool_arguments_and_result_remain_parseable_json() -> None:
+    vision = AsyncMock()
+    vision.look.return_value = {"status": "ok", "description": '"\\\n雪' * 2000}
+    bridge = GptmeToolBridge(workspace="/fake/workspace", vision_bridge=vision)
+    asyncio.run(bridge.handle_function_call("look", {"prompt": '"\\\n雪' * 2000}))
+    (call,) = bridge.get_tool_calls()
+    for key, limit in (("arguments", 2048), ("result", 512)):
+        assert len(call[key]) <= limit
+        assert json.loads(call[key])["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "assistant_event",
+    ["response.audio_transcript.done", "response.output_audio_transcript.done"],
+)
+def test_delayed_transcripts_use_provider_turn_start_times(
+    monkeypatch, assistant_event
+) -> None:
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    async def exercise():
+        transcript = []
+        ai, user, _ = VoiceServer()._make_transcript_callbacks(
+            transcript=transcript, websocket=AsyncMock(), source="local", call_sid=None
+        )
+        client = OpenAIRealtimeClient(
+            api_key="test-key", on_ai_transcript=ai, on_user_transcript=user
+        )
+        monkeypatch.setattr(
+            "gptme_voice.realtime.call_record.utc_now_iso",
+            lambda: "2026-12-14T19:00:00+00:00",
+        )
+        await client._handle_event(
+            {"type": "input_audio_buffer.speech_started", "item_id": "user-1"}
+        )
+        monkeypatch.setattr(
+            "gptme_voice.realtime.call_record.utc_now_iso",
+            lambda: "2026-12-14T19:00:01+00:00",
+        )
+        await client._handle_event(
+            {"type": "response.created", "response": {"id": "response-1"}}
+        )
+        bridge = GptmeToolBridge(workspace="/fake/workspace")
+        await bridge.handle_function_call("subagent_status", {})
+        monkeypatch.setattr(
+            "gptme_voice.realtime.call_record.utc_now_iso",
+            lambda: "2026-12-14T19:00:02+00:00",
+        )
+        await client._handle_event(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "user-1",
+                "transcript": "Check it",
+            }
+        )
+        await client._handle_event(
+            {
+                "type": assistant_event,
+                "response_id": "response-1",
+                "transcript": "Checking",
+            }
+        )
+        assert transcript[0].at == "2026-12-14T19:00:00+00:00"
+        assert transcript[1].at == "2026-12-14T19:00:01+00:00"
+        await client._handle_event(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "user-1",
+                "transcript": "Check it again",
+            }
+        )
+        assert transcript[0].text == "Check it again"
+        assert transcript[0].at == "2026-12-14T19:00:00+00:00"
+        # A provider without start events falls back to arrival, not a stale turn.
+        await client._handle_event(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "user-2",
+                "transcript": "Another question",
+            }
+        )
+        assert transcript[-1].at == "2026-12-14T19:00:02+00:00"
+
+    asyncio.run(exercise())
