@@ -95,6 +95,7 @@ def test_project_deliverable_details_gap_fills_missing_entries():
         ("ABC1234567", ("abc1234567", None)),
         ("docs(voice): x (y) (ABC1234567)", ("abc1234567", "docs(voice): x (y)")),
         ("(commit output truncated) (abc1234567)", ("abc1234567", None)),
+        ("merge-commit (abc1234)", ("abc1234", None)),
         ("(commit output truncated) [odT6YrUQ]", (None, None)),
         ("src/app.py", (None, None)),
         ("", (None, None)),
@@ -126,6 +127,21 @@ def test_commit_detail_normalizes_parenthesized_sha(value, kind):
     assert detail["sha"] == "abc1234"
     assert detail["subject"] == "fix: thing"
     assert detail["value"] == value
+
+
+@pytest.mark.parametrize("kind", [None, "merge_commit"])
+@pytest.mark.parametrize("subject", [None, "Merge pull request #42"])
+def test_merge_commit_detail_uses_evidence_subject_not_label(kind, subject):
+    detail = build_deliverable_detail(
+        "merge-commit (abc1234)",
+        kind=kind,
+        provenance_class="server_generated",
+        evidence={"source": "gh_api", "action": "gh_pr_merge", "subject": subject},
+    )
+
+    assert detail["kind"] == "merge_commit"
+    assert detail["sha"] == "abc1234"
+    assert detail.get("subject") == subject
 
 
 def test_truncated_commit_detail_takes_subject_from_evidence():

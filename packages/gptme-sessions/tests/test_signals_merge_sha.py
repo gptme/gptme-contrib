@@ -253,6 +253,8 @@ def test_extract_signals_cc_includes_resolved_merge_sha():
     assert any(
         detail["value"] == f"merge-commit ({FAKE_SHA})"
         and detail["kind"] == "merge_commit"
+        and detail["sha"] == FAKE_SHA
+        and "subject" not in detail
         and detail["provenance_class"] == "server_generated"
         for detail in sigs["deliverable_details"]
     )
@@ -308,6 +310,9 @@ def test_extract_signals_cc_uses_repo_flag_from_merge_cmd():
     assert sigs["pr_merges"] == ["PR #99"]
     assert any(FAKE_SHA_2 in d for d in sigs["deliverables"])
     assert any(FAKE_SHA_2 in c for c in sigs["git_commits"])
+    detail = next(d for d in sigs["deliverable_details"] if d["kind"] == "merge_commit")
+    assert detail["sha"] == FAKE_SHA_2
+    assert "subject" not in detail
     # Verify the repo from `--repo` was used for the lookup.
     args = mock_run.call_args.args[0]
     assert "gptme/gptme-contrib" in args

@@ -61,10 +61,12 @@ def parse_commit_deliverable(value: str) -> tuple[str | None, str | None]:
     """Return ``(sha, subject)`` from a commit deliverable value.
 
     Commit deliverables come as a bare SHA, ``<subject> (<sha>)`` scraped from
-    a transcript, or ``(commit output truncated) [<id>]`` with no SHA. Either
-    part may be None; the SHA is lowercased. Consumers should prefer the
-    structured ``sha``/``subject`` fields of ``deliverable_details`` and use
-    this only for rows written before those fields existed.
+    a transcript, ``merge-commit (<sha>)`` for a server-generated merge, or
+    ``(commit output truncated) [<id>]`` with no SHA. The merge-commit label
+    is not a subject. Either part may be None; the SHA is lowercased. Consumers
+    should prefer the structured ``sha``/``subject`` fields of
+    ``deliverable_details`` and use this only for rows written before those
+    fields existed.
     """
     stripped = str(value or "").strip()
     if looks_like_sha(stripped):
@@ -74,7 +76,7 @@ def parse_commit_deliverable(value: str) -> tuple[str | None, str | None]:
         candidate = stripped[open_idx + 1 : -1].strip()
         if looks_like_sha(candidate):
             subject = stripped[:open_idx].strip()
-            if subject == TRUNCATED_COMMIT_PREFIX:
+            if subject in (TRUNCATED_COMMIT_PREFIX, "merge-commit"):
                 subject = ""
             return candidate.lower(), subject or None
     return None, None
@@ -114,7 +116,7 @@ def build_deliverable_detail(
         "provenance_class": provenance_class,
         "evidence": compact_evidence,
     }
-    if resolved_kind == "commit":
+    if resolved_kind in ("commit", "merge_commit"):
         sha, subject = parse_commit_deliverable(value)
         evidence_subject = str(compact_evidence.get("subject") or "").strip()
         if sha:
