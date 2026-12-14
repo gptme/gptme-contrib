@@ -45,7 +45,9 @@ needs_toml = pytest.mark.skipif(
 )
 def test_generic_workflow_fields_are_known_upstream(field: str) -> None:
     assert field in KNOWN_FRONTMATTER_FIELDS
-    assert lint_frontmatter_fields({"state": "waiting", field: "x"}) == []
+    # Supply a real wait condition: schema membership is independent of the
+    # waiting-stock warning for tasks with no observable blocker.
+    assert lint_frontmatter_fields({"state": "waiting", "probe": "true", field: "x"}) == []
 
 
 def test_underscore_discovered_from_is_flagged_as_deprecated() -> None:

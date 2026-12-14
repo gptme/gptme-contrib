@@ -368,6 +368,8 @@ def lint_frontmatter_fields(
     Severities:
         "warn-deprecated" — field is on the DEPRECATED_FRONTMATTER_FIELDS list
         "warn-unknown"    — field is not in the known-field set
+        "warn-waiting"    — waiting task lacks an explicit condition
+        "warn-unread"     — gate sweep does not consume this scheduling field
 
     This is a soft check: callers should surface these as warnings, not errors.
     Rejecting unknown fields at read time would break autonomous-loop task
@@ -377,6 +379,34 @@ def lint_frontmatter_fields(
     if known_fields is None:
         known_fields = KNOWN_FRONTMATTER_FIELDS
     findings: List[Tuple[str, str, str]] = []
+    if metadata.get("state") == "waiting":
+        conditions = (
+            "gate",
+            "ref",
+            "probe",
+            "deadline",
+            "wait",
+            "depends",
+            "requires",
+            "waiting_for",
+        )
+        if not any(metadata.get(field) for field in conditions):
+            findings.append(
+                (
+                    "warn-waiting",
+                    "waiting_for",
+                    "Waiting task has no gate, ref, probe, deadline or explicit wait condition.",
+                )
+            )
+        if metadata.get("review_by"):
+            findings.append(
+                (
+                    "warn-unread",
+                    "review_by",
+                    "gate sweep does not read review_by; use gate.deadline with on_timeout "
+                    "or a workspace evaluator that explicitly consumes review_by.",
+                )
+            )
     for key in metadata.keys():
         if not isinstance(key, str):
             continue

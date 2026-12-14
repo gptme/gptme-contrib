@@ -272,10 +272,9 @@ def _evaluate(
         return receipt("resolved" if ok else "waiting", watch.source, detail, nxt)
 
     if gate is None:
-        is_probe = isinstance(metadata.get("probe"), str) and metadata["probe"].strip()
-        if is_probe and (skip := throttled("probe")):
+        if skip := throttled("no gate"):
             return skip, None
-        result = run_watch("no gate", event_interval if is_probe else None)
+        result = run_watch("no gate", event_interval)
         result.detail += " (no gate: report only)"
         return result, None
 
@@ -299,7 +298,7 @@ def _evaluate(
             "deadline reached" if ok else "deadline not reached",
         )
     elif kind is GateKind.TASK:
-        result = run_watch("gate:task", None)
+        result = throttled("gate:task") or run_watch("gate:task", event_interval)
     elif kind is GateKind.EVENT:
         result = throttled("gate:event probe") or run_watch("gate:event", event_interval)
     else:  # decision: only a human answer (an edit to the task) resolves it
@@ -327,42 +326,36 @@ def _timeout_action(gate: Gate) -> str | None:
 
 
 def _apply(action: str, path: Path, gate: Gate, now: datetime, metadata: dict[str, Any]) -> None:
-    if action == "release":
-        mutate_task(path, patch={"state": "todo"}, expected_state="waiting", now=now)
-    elif action == "default":
-        mutate_task(
-            path,
-            patch={
-                "state": "todo",
-                "next_action": f"Gate timed out; apply default: {gate.default}",
-            },
-            expected_state="waiting",
-            now=now,
-        )
-    elif action == "escalate":
-        raw = dict(metadata["gate"])
-        raw["escalated"] = _iso(now)
-        mutate_task(path, patch={"gate": raw}, expected_state="waiting", now=now)
-    elif action == "drop":
-        notice = (
-            f"\n\n> **Dropped by `gptodo gate sweep` at {_iso(now)}**: the {gate.kind.value} "
-            f"gate deadline ({_iso(gate.deadline) if gate.deadline else '?'}) passed "
-            "unresolved and `on_timeout: drop` is set.\n"
-        )
+    def prepare(post: Any) -> list[tuple[str, str, Any]]:
+        # External checks were made against the snapshot, not this locked file.
+        # Abort on any metadata change rather than replaying stale evidence or
+        # running network/probe commands while holding the mutation lock.
+        if post.metadata != metadata:
+            raise StaleTaskError("Task changed during evaluation; retry next sweep")
+        if action == "release":
+            return [("set", "state", "todo")]
+        if action == "default":
+            return [
+                ("set", "state", "todo"),
+                ("set", "next_action", f"Gate timed out; apply default: {gate.default}"),
+            ]
+        if action == "escalate":
+            raw = dict(post.metadata["gate"])
+            raw["escalated"] = _iso(now)
+            return [("set", "gate", raw)]
+        if action == "drop":
+            notice = (
+                f"\n\n> **Dropped by `gptodo gate sweep` at {_iso(now)}**: the {gate.kind.value} "
+                f"gate deadline ({_iso(gate.deadline) if gate.deadline else '?'}) passed "
+                "unresolved and `on_timeout: drop` is set.\n"
+            )
+            return [
+                ("set", "state", "cancelled"),
+                ("set_body", "", post.content.rstrip("\n") + notice),
+            ]
+        raise ValueError(action)  # pragma: no cover - closed set above
 
-        def prepare(post: Any) -> list[tuple[str, str, Any]]:
-            # The fresh, locked body: the notice cannot race a concurrent edit.
-            return [("set_body", "", post.content.rstrip("\n") + notice)]
-
-        mutate_task(
-            path,
-            patch={"state": "cancelled"},
-            prepare=prepare,
-            expected_state="waiting",
-            now=now,
-        )
-    else:  # pragma: no cover - closed set above
-        raise ValueError(action)
+    mutate_task(path, prepare=prepare, expected_state="waiting", now=now)
 
 
 def sweep(
@@ -426,6 +419,7 @@ def sweep(
                     _apply(result.action, path, gate, now, metadata)
                     result.applied = True
                 except (StaleTaskError, TransitionError, OSError) as exc:
+                    result.result = "error"
                     result.detail += f"; {result.action} failed: {exc}"
         receipts.append(result)
 

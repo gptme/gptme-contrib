@@ -231,3 +231,146 @@ def test_validate_value_field() -> None:
     assert validate_value({"value": "high"})
     assert validate_value({"value": {"kind": "vibes"}})
     assert validate_value({"value": {"kind": "risk", "extra": 1}})
+
+
+def test_apply_preserves_concurrent_gate_edits(tmp_path: Path) -> None:
+    """The fetch can take minutes; a waiting-state check alone is not a CAS."""
+    from gptodo.lifecycle import mutate_task
+
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks, "d", gate={"kind": "pr", "ref": "o/r#1", "deadline": PAST, "on_timeout": "drop"}
+    )
+
+    def fetch(keys):
+        mutate_task(
+            path,
+            patch={
+                "gate": {"kind": "pr", "ref": "o/r#2", "deadline": FUTURE, "on_timeout": "escalate"}
+            },
+        )
+        return {("o", "r", 1): "CLOSED"}
+
+    [result] = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
+    assert _meta(path)["state"] == "waiting"
+    assert _meta(path)["gate"]["ref"] == "o/r#2"
+    assert not result.applied
+    assert result.result == "error"
+
+
+def test_legacy_and_task_checks_obey_minimum_interval(tmp_path: Path, monkeypatch) -> None:
+    from gptodo.gate_watch import Watch
+
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", waiting_for=[{"type": "pr_merged", "ref": "o/r#1"}])
+    _write(
+        tasks,
+        "dep",
+        gate={"kind": "task", "ref": "https://github.com/o/r/issues/2"},
+        depends=["https://github.com/o/r/issues/2"],
+    )
+    calls = []
+
+    def resolve(path, tasks_dir):
+        calls.append(path.stem)
+        return Watch(source="test", check=lambda: (False, "waiting"))
+
+    monkeypatch.setattr("gptodo.gate_sweep.resolve_watch", resolve)
+    sweep(tasks, now=NOW)
+    second = sweep(tasks, now=NOW + timedelta(minutes=1))
+    assert len(calls) == 2
+    assert all(r.result == "skipped" for r in second)
+
+
+def test_waiting_lint_warns_on_missing_condition_and_unread_review_by() -> None:
+    from gptodo.utils import lint_frontmatter_fields
+
+    findings = lint_frontmatter_fields({"state": "waiting", "review_by": "2026-12-01"})
+    assert any(
+        field == "waiting_for" and severity == "warn-waiting" for severity, field, _ in findings
+    )
+    assert any(
+        field == "review_by" and severity == "warn-unread" for severity, field, _ in findings
+    )
+    for condition in (
+        {"gate": {"kind": "time", "deadline": FUTURE}},
+        {"probe": "true"},
+        {"ref": "o/r#1"},
+        {"deadline": FUTURE},
+        {"depends": ["other"]},
+    ):
+        assert not any(
+            field == "waiting_for"
+            for _, field, _ in lint_frontmatter_fields({"state": "waiting", **condition})
+        )
+    assert not any(
+        severity in {"warn-unread", "warn-waiting"}
+        for severity, _, _ in lint_frontmatter_fields({"state": "todo", "review_by": "2026-12-01"})
+    )
+
+
+def test_concurrent_timeout_change_never_applies_old_policy(tmp_path: Path) -> None:
+    from gptodo.lifecycle import mutate_task
+
+    tasks = tmp_path / "tasks"
+    for policy in ("drop", "escalate", "default"):
+        raw = {
+            "kind": "pr",
+            "ref": "o/r#1",
+            "deadline": PAST,
+            "on_timeout": policy,
+            "reversible": True,
+            "default": "old action",
+        }
+        path = _write(tasks, policy, gate=raw)
+
+    def fetch(keys):
+        for path in tasks.glob("*.md"):
+            raw = dict(_meta(path)["gate"])
+            raw.update(ref="o/r#2", deadline=FUTURE, default="new action")
+            mutate_task(path, patch={"gate": raw})
+        return {("o", "r", 1): "OPEN"}
+
+    results = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
+    assert len(results) == 3
+    assert all(r.result == "error" and not r.applied for r in results)
+    for path in tasks.glob("*.md"):
+        meta = _meta(path)
+        assert meta["state"] == "waiting"
+        assert meta["gate"]["ref"] == "o/r#2"
+        assert meta["gate"]["default"] == "new action"
+        assert "escalated" not in meta["gate"]
+        assert "Dropped by" not in path.read_text()
+
+
+def test_drop_preserves_concurrent_body_only_edit(tmp_path: Path) -> None:
+    from gptodo.lifecycle import mutate_task
+
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks, "d", gate={"kind": "pr", "ref": "o/r#1", "deadline": PAST, "on_timeout": "drop"}
+    )
+
+    def fetch(keys):
+        mutate_task(path, changes=[("set_body", "", "Fresh human note")])
+        return {("o", "r", 1): "OPEN"}
+
+    [result] = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
+    assert result.applied
+    assert "Fresh human note" in path.read_text()
+    assert "Dropped by" in path.read_text()
+
+
+def test_triage_cli_is_report_only(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "stale", gate={"kind": "time", "deadline": PAST})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    before = path.read_bytes()
+    result = CliRunner().invoke(cli, ["triage", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)[0]["reason"] == "deadline-unevaluated"
+    assert path.read_bytes() == before
+    result = CliRunner().invoke(cli, ["triage"])
+    assert result.exit_code == 0, result.output
+    assert "report only" in result.output

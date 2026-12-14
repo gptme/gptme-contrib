@@ -2737,11 +2737,11 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
     "--event-interval",
     default="15m",
     show_default=True,
-    help="Minimum time between two probes of one event gate.",
+    help="Minimum interval for event, task-dependency and legacy checks.",
 )
 @click.option("--force", is_flag=True, help="Ignore --event-interval for this run.")
 @click.option("--json", "output_json", is_flag=True, help="Print the receipts as JSON.")
-def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: bool):
+def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: bool) -> None:
     """Evaluate every waiting task's gate once; with --apply, act on the result.
 
     pr/issue gates resolve through one batched GraphQL query, time gates at
@@ -2780,6 +2780,28 @@ def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: b
     acted = sum(1 for r in receipts if r.applied)
     pending = sum(1 for r in receipts if r.action and not r.applied)
     click.echo(f"{len(receipts)} waiting task(s); {acted} acted on; {pending} action(s) pending")
+
+
+@cli.command("triage")
+@click.option("--json", "output_json", is_flag=True, help="Print findings as JSON.")
+def triage_cmd(output_json: bool) -> None:
+    """Audit waiting tasks using local dependencies and stored sweep receipts.
+
+    Report only: no probes, network requests or task mutations. Run gate sweep
+    first to refresh remote evidence. Repeated waiting spells are a review hint,
+    not proof that someone pushed a deadline.
+    """
+    import dataclasses
+
+    from gptodo.triage import triage
+
+    findings = triage(find_repo_root(Path.cwd()) / "tasks")
+    if output_json:
+        click.echo(json.dumps([dataclasses.asdict(f) for f in findings], indent=2))
+        return
+    for finding in findings:
+        click.echo(f"{finding.task}: {finding.reason} — {finding.detail}")
+    click.echo(f"{len(findings)} finding(s); report only (no tasks changed)")
 
 
 # Add priority ranking to the top of the file, after imports
@@ -7942,6 +7964,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
                 console.print(f"  [bold red]ERROR[/] {f['message']}")
             elif f["severity"] == "warning":
                 console.print(f"  [yellow]WARN[/] schema warning: {f['message']}")
+            elif f["severity"] in ("warn-waiting", "warn-unread"):
+                console.print(f"  [yellow]WARN[/] [bold]{f['field']}[/]: {f['message']}")
             elif f["severity"] == "warn-deprecated":
                 console.print(
                     f"  [red]WARN[/] deprecated field [bold]{f['field']}[/]: {f['message']}"
