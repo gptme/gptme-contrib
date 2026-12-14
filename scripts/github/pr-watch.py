@@ -581,6 +581,9 @@ def events(old: dict, new: dict) -> list[str]:
 # The verb of a COMMENT/REVIEW/INLINE line, after an optional "OWNER/REPO#N " tag.
 VERB_RE = re.compile(r"^((?:\S+#\d+ )?(?:COMMENT|REVIEW|INLINE) )(new|edited) by ")
 CANCELLED_RE = re.compile(r"^(.*?)CI-CANCELLED (\d+) check\(s\) on (\S+)$")
+# LINKED-PR lines end in the linked PR's URL, which is shared by every watched issue
+# it references and by its own successive transitions, so they are never deduped.
+LINKED_RE = re.compile(r"^(?:\S+#\d+ )?LINKED-PR ")
 
 
 def coalesce(lines: list[str]) -> list[str]:
@@ -592,6 +595,8 @@ def coalesce(lines: list[str]) -> list[str]:
     last: dict[str, int] = {}
     cancelled: dict[tuple[str, str], int] = {}
     for i, line in enumerate(lines):
+        if LINKED_RE.match(line):
+            continue
         if m := re.search(r"\s(https://\S+)$", line):
             last[m.group(1)] = i
         elif m := CANCELLED_RE.match(line):
@@ -607,7 +612,9 @@ def coalesce(lines: list[str]) -> list[str]:
     }
     out = []
     for i, line in enumerate(lines):
-        if m := re.search(r"\s(https://\S+)$", line):
+        if LINKED_RE.match(line):
+            out.append(line)
+        elif m := re.search(r"\s(https://\S+)$", line):
             if last[m.group(1)] == i:
                 # Created and then edited in one batch: it is still new to the reader.
                 if m.group(1) in created:

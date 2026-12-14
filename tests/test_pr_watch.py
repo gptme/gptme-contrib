@@ -784,3 +784,21 @@ def test_already_closed_issue_prints_state_to_stdout(
     gh = FakeIssueGitHub([{"state": "closed", "reason": "not_planned"}])
     assert run_issue(monkeypatch, gh) == 0
     assert "STATE o/r#1 is already closed (not_planned)" in capsys.readouterr().out
+
+
+def test_coalesce_keeps_a_linked_pr_under_every_watched_issue() -> None:
+    url = "https://github.com/o/r/pull/5"
+    lines = [
+        f"o/r#1 LINKED-PR o/r#5 is now merged: fix 5  {url}",
+        f"o/r#2 LINKED-PR o/r#5 is now merged: fix 5  {url}",
+    ]
+    assert pr_watch.coalesce(lines) == lines
+
+
+def test_coalesce_keeps_link_and_merge_in_one_batch() -> None:
+    url = "https://github.com/o/r/pull/5"
+    lines = [
+        f"LINKED-PR o/r#5 open by bob: fix 5  {url}",
+        f"LINKED-PR o/r#5 is now merged: fix 5  {url}",
+    ]
+    assert pr_watch.coalesce(lines) == lines
