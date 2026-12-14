@@ -317,5 +317,8 @@ def test_full_sweep_reports_untracked_packed_reflog_with_old_mtime(repo, tmp_pat
     assert [e.kind for e in w.poll()] == ["commit"]
     assert log not in w._logs
     pushes = [(e.kind, e.session) for e in w.poll(rediscover=True)]
-    assert ("push", "s2" if lost_cursor else "s1") in pushes
+    # Dropping both the cursor and replay guard intentionally loses knowledge
+    # of s1. Recovery replays that registration-window entry along with s2;
+    # pin the exact result rather than hiding the replay in a membership check.
+    assert pushes == ([("push", "s1"), ("push", "s2")] if lost_cursor else [("push", "s1")])
     assert w.poll(rediscover=True) == []
