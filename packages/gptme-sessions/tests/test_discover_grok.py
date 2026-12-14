@@ -2,10 +2,13 @@
 
 import json
 import os
+import shutil
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 from gptme_sessions import session_index
 from gptme_sessions.discovery import discover_grok_sessions
@@ -79,14 +82,18 @@ def test_discovered_grok_is_searchable_with_recency_filters(tmp_path, monkeypatc
     stats = session_index.build_index(days=2)
     assert (stats.discovered, stats.indexed, stats.failed) == (1, 1, 0)
     transcript = read_transcript(path)
-    assert transcript.started_at == modified.isoformat()
-    assert transcript.last_activity == modified.isoformat()
+    # No message carries a time: first/last-message times are unknown, and the
+    # file mtime is exposed only as a separately named recency proxy.
+    assert transcript.started_at is None
+    assert transcript.last_activity is None
+    assert transcript.file_modified_at == modified.isoformat()
+    assert transcript.to_dict()["file_modified_at"] == modified.isoformat()
     assert all(message.timestamp is None for message in transcript.messages)
     assert session_index.search_index("discovery").results
     assert session_index.refs_for("gptme/gptme-contrib#3216").sessions
     hits = session_index.search_index("discovery", days=2).results
     assert len(hits) == 1
-    assert hits[0].started_at == modified
+    assert hits[0].started_at is None
     since = (modified - timedelta(hours=1)).isoformat()
     assert session_index.refs_for("gptme/gptme-contrib#3216", since=since).sessions
     # The fallback is a real date, not a bypass of the recency constraint.
@@ -94,8 +101,13 @@ def test_discovered_grok_is_searchable_with_recency_filters(tmp_path, monkeypatc
     assert not session_index.refs_for("gptme/gptme-contrib#3216", since=future).sessions
 
 
-def test_version_7_grok_cache_is_refreshed_without_capture_changes(tmp_path, monkeypatch):
-    """An explicit-path v7 cache must become discoverable by recency on upgrade."""
+@pytest.mark.parametrize("old_version", [7, 8])
+def test_old_grok_cache_is_refreshed_without_capture_changes(tmp_path, monkeypatch, old_version):
+    """An unchanged v7/v8 cache must be rebuilt into the recency_at contract.
+
+    v7 stored no date for timestamp-free captures; v8 stored the file mtime as
+    started_at/last_activity. Neither has the recency_at column.
+    """
     path = tmp_path / "captured.jsonl"
     path.write_text(
         '{"type":"available_commands","commands":[]}\n'
@@ -106,11 +118,17 @@ def test_version_7_grok_cache_is_refreshed_without_capture_changes(tmp_path, mon
     modified = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0)
     os.utime(path, (modified.timestamp(), modified.timestamp()))
     assert session_index.build_index(paths=[path]).indexed == 1
-    # Model the persisted v7 state: no timestamp fallback, but the same source
-    # identity, size and mtime. A normal incremental run would skip this file.
+    # Model the persisted old state with the same source identity, size and
+    # mtime. A normal incremental run would skip this file.
+    old_start = None if old_version == 7 else modified.isoformat()
     with closing(sqlite3.connect(session_index.default_index_path())) as conn:
-        conn.execute("UPDATE meta SET value = '7' WHERE key = 'version'")
-        conn.execute("UPDATE sessions SET started_at = NULL, last_activity = NULL")
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'version'", (str(old_version),))
+        conn.execute("DROP INDEX sessions_by_recency")
+        conn.execute("ALTER TABLE sessions DROP COLUMN recency_at")
+        conn.execute("CREATE INDEX sessions_by_start ON sessions(started_at)")
+        conn.execute(
+            "UPDATE sessions SET started_at = ?, last_activity = ?", (old_start, old_start)
+        )
         conn.commit()
     fingerprint = path.stat()
     monkeypatch.setenv("GROK_TRAJECTORY_DIR", str(tmp_path))
@@ -121,12 +139,37 @@ def test_version_7_grok_cache_is_refreshed_without_capture_changes(tmp_path, mon
     stats = session_index.build_index(days=2)
     assert (stats.discovered, stats.indexed, stats.unchanged, stats.failed) == (1, 1, 0, 0)
     assert path.stat() == fingerprint
+    with closing(sqlite3.connect(session_index.default_index_path())) as conn:
+        row = conn.execute("SELECT started_at, last_activity, recency_at FROM sessions").fetchone()
+    assert row == (None, None, modified.isoformat())
     hits = session_index.search_index("discovery", days=2).results
     assert len(hits) == 1
-    assert hits[0].started_at == modified
+    assert hits[0].started_at is None
     since = (modified - timedelta(hours=1)).isoformat()
     assert session_index.refs_for("gptme/gptme-contrib#3216", since=since).sessions
     assert session_index.build_index(days=2).unchanged == 1
+
+
+def test_touched_or_copied_capture_is_not_a_new_session_start(tmp_path):
+    """Moving the mtime moves only the recency proxy, never a measured start."""
+    original = tmp_path / "original.jsonl"
+    original.write_text(
+        '{"type":"available_commands","commands":[]}\n{"type":"text","content":"hi"}\n'
+    )
+    old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    os.utime(original, (old.timestamp(), old.timestamp()))
+    copy = tmp_path / "copy.jsonl"
+    shutil.copyfile(original, copy)  # copy gets a fresh mtime
+    new = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    os.utime(copy, (new.timestamp(), new.timestamp()))
+
+    before, after = read_transcript(original), read_transcript(copy)
+    assert before.file_modified_at == old.isoformat()
+    assert after.file_modified_at == new.isoformat()
+    assert before.harness == after.harness == "grok"
+    for transcript in (before, after):
+        assert transcript.started_at is None
+        assert transcript.last_activity is None
 
 
 def test_grok_recorded_timestamps_override_mtime(tmp_path):
@@ -136,6 +179,9 @@ def test_grok_recorded_timestamps_override_mtime(tmp_path):
         '{"type":"text","content":"first","timestamp":"2026-12-01T10:00:00Z"}\n'
         '{"type":"thought","content":"last","timestamp":"2026-12-01T10:01:00Z"}\n'
     )
+    later = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc).timestamp()
+    os.utime(path, (later, later))  # touching must not move recorded bounds
     transcript = read_transcript(path)
     assert transcript.started_at == "2026-12-01T10:00:00+00:00"
     assert transcript.last_activity == "2026-12-01T10:01:00+00:00"
+    assert transcript.file_modified_at is None

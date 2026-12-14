@@ -96,6 +96,8 @@ def render_replay(
         lines.append(f"Started at:    {transcript.started_at}")
     if transcript.last_activity:
         lines.append(f"Last activity: {transcript.last_activity}")
+    if transcript.file_modified_at:
+        lines.append(f"File modified: {transcript.file_modified_at} (no message timestamps)")
     lines.extend(
         [
             f"Messages:      {_format_message_count(displayed_count, len(transcript.messages))}",
