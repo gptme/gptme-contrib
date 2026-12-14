@@ -11,8 +11,8 @@ LOCK_FILE = Path("email/locks/email.json")
 
 def main(lock_file: Path = LOCK_FILE) -> None:
     # Load current data
-    with open(lock_file) as f:
-        data = json.load(f)
+    original = lock_file.read_bytes()
+    data = json.loads(original)
 
     messages = data.get("messages", {})
 
@@ -60,10 +60,10 @@ def main(lock_file: Path = LOCK_FILE) -> None:
     print(f"\nMigrated {len(migrated)} old-format entries to new format")
 
     if migrated:
-        # Create backup
+        # Preserve the exact pre-migration file; never overwrite an earlier backup.
         backup_file = lock_file.parent / "email.json.backup2"
-        with open(backup_file, "w") as f:
-            json.dump(data, f, indent=2)
+        with open(backup_file, "xb") as f:
+            f.write(original)
         print(f"Created backup: {backup_file}")
 
         # Write migrated data
