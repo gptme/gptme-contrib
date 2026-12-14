@@ -81,6 +81,9 @@ class GitWatcher:
             Path, tuple[tuple[str, int], ...] | None
         ] = {}  # sorted (name, inode)
         self._ref_dirs: dict[Path, dict[Path, int]] = {}  # common -> refs/remotes dirs -> mtime_ns
+        self._swept: dict[Path, float] = {}  # common -> clock() at the last full remote sweep
+        self._retry: set[Path] = set()  # failed remote reflogs/subtrees only
+        self._remote_root: Path | None = None  # current repo's remote reflog root
 
     # -- registration --------------------------------------------------------
 
@@ -136,13 +139,23 @@ class GitWatcher:
                 continue
         return logs
 
+    def _read_error(self, error: OSError, path: Path) -> None:
+        # HEAD logs are read every poll anyway. Retry only failed remote paths,
+        # not healthy siblings: a persistent error must not pin the repo floor.
+        if (
+            not isinstance(error, FileNotFoundError)
+            and self._remote_root is not None
+            and path.is_relative_to(self._remote_root)
+        ):
+            self._retry.add(path)
+
     def _remote_reflogs(self, common: Path, since: float, rediscover: bool = False) -> list[Path]:
         """Reflogs of remote-tracking refs whose directory changed since last poll."""
         refs_root = common / "refs" / "remotes"
         logs_root = common / "logs" / "refs" / "remotes"
         dirs = self._ref_dirs.get(common)
         if dirs is None or rediscover:
-            # Full sweep: re-read every remote reflog. A ref update renames a
+            # Full sweep: re-read recently touched remote reflogs. A ref update renames a
             # lock file into place; if that lands in the same timestamp tick as
             # the previous update of its directory, the directory mtime does not
             # change and a hot poll cannot see it. Reflogs persist, so the push
@@ -151,6 +164,10 @@ class GitWatcher:
             # First pass: remember every directory; ones touched around
             # registration count as changed (the push may precede the event).
             first = dirs is None
+            previous_sweep = self._swept.get(common, since)
+            # The first pass reads only loose-ref dirs, so packed refs pushed
+            # since registration are left for the next sweep: floor it at since.
+            self._swept[common] = since if first else self.clock()
             dirs = self._ref_dirs[common] = {}
             for root, _subdirs, _files in os.walk(refs_root):
                 try:
@@ -161,12 +178,50 @@ class GitWatcher:
                 changed = [d for d, m in dirs.items() if m >= (since - self.slack) * 1e9]
             else:
                 # Packed refs may have no loose-ref directory left, but their
-                # reflogs still carry pushes missed by hot polls.
-                return [
-                    Path(root) / name
-                    for root, _subdirs, files in os.walk(logs_root)
-                    for name in files
-                ]
+                # reflogs still carry pushes missed by hot polls. A missed push
+                # appended to its reflog after the previous sweep began, so
+                # older reflogs hold nothing new. Returning them anyway put
+                # every remote branch of every repo into ``_logs`` and
+                # ``_reported`` (34k entries, +126 MB RSS on a large agent host).
+                floor_ns = (previous_sweep - self.slack) * 1e9
+                retry = {p for p in self._retry if p.is_relative_to(logs_root)}
+                self._retry.difference_update(retry)
+                recent: list[Path] = []
+
+                def walk_error(error: OSError) -> None:
+                    self._read_error(error, Path(error.filename) if error.filename else logs_root)
+
+                for root, _subdirs, files in os.walk(logs_root, onerror=walk_error):
+                    for name in files:
+                        path = os.path.join(root, name)
+                        try:
+                            st = os.stat(path)
+                        except OSError as error:
+                            self._read_error(error, Path(path))
+                            continue
+                        tracked = self._logs.get(Path(path))
+                        if (
+                            st.st_mtime_ns >= floor_ns
+                            # mtime can come from a filesystem whose clock lags
+                            # this process (NFS/sshfs/9p, a stepped-back host
+                            # clock), so a push appended after the previous
+                            # sweep can look older than the floor. A tracked
+                            # reflog that grew past its stored offset carries
+                            # new content whatever its mtime says.
+                            or (
+                                tracked is not None
+                                and (st.st_size != tracked[0] or st.st_ino != tracked[1])
+                            )
+                            or (
+                                retry
+                                and (
+                                    Path(path) in retry
+                                    or any(parent in retry for parent in Path(path).parents)
+                                )
+                            )
+                        ):
+                            recent.append(Path(path))
+                return recent
         else:
             changed = []
             if refs_root not in dirs and refs_root.is_dir():
@@ -203,14 +258,16 @@ class GitWatcher:
             log_dir = logs_root / d.relative_to(refs_root)
             try:
                 logs += [Path(e.path) for e in os.scandir(log_dir) if e.is_file()]
-            except OSError:
+            except OSError as error:
+                self._read_error(error, log_dir)
                 continue
         return logs
 
     def _new_lines(self, log: Path, since: float) -> list[str]:
         try:
             st = log.stat()
-        except OSError:
+        except OSError as error:
+            self._read_error(error, log)
             return []
         known = self._logs.get(log)
         if known is None or known[1] != st.st_ino or st.st_size < known[0]:
@@ -228,7 +285,8 @@ class GitWatcher:
             with open(log, "rb") as fh:
                 fh.seek(start)
                 data = fh.read(st.st_size - start)
-        except OSError:
+        except OSError as error:
+            self._read_error(error, log)
             return []
         complete = data.rfind(b"\n") + 1
         self._logs[log] = (start + complete, st.st_ino)
@@ -300,7 +358,11 @@ class GitWatcher:
             # Drop offsets and replay guards for removed reflogs on the full
             # scan. The hot poll still reads only the changed remote refs.
             for log in tuple(self._logs):
-                if not log.exists():
+                try:
+                    exists = log.exists()
+                except OSError:
+                    continue  # retain cursors when temporarily unreadable, not removed
+                if not exists:
                     del self._logs[log]
                     self._reported.pop(log, None)
             for common in tuple(self._repos):
@@ -309,12 +371,15 @@ class GitWatcher:
                     self._log_lists.pop(common, None)
                     self._worktrees_sig.pop(common, None)
                     self._ref_dirs.pop(common, None)
+                    self._swept.pop(common, None)
+                    self._retry = {p for p in self._retry if not p.is_relative_to(common)}
             for directory, common in tuple(self._common.items()):
                 if not os.path.isdir(directory) or not common.is_dir():
                     del self._common[directory]
 
         events: list[AgentEvent] = []
         for common, (slug, since) in list(self._repos.items()):
+            self._remote_root = common / "logs" / "refs" / "remotes"
             if rediscover or common not in self._log_lists or self._worktrees_changed(common):
                 self._log_lists[common] = self._reflogs(common)
             for log in self._log_lists[common] + self._remote_reflogs(common, since, rediscover):
@@ -353,4 +418,5 @@ class GitWatcher:
                             detail=detail,
                         )
                     )
+        self._remote_root = None
         return events
