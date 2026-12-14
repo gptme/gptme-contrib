@@ -1775,17 +1775,16 @@ def _review_carries_to_head(
     return marker_id == _pr_diff_patch_id(repo, base_ref, head_sha)
 
 
-def _consensus_shortfall(consensus: Any) -> str | None:
+def _consensus_shortfall(consensus: Any, sharded: Any = None) -> str | None:
     """Why a review's consensus is not trustworthy evidence, or None if it is.
 
-    Mirrors the reviewer's own ``consensus_degraded`` (lost passes OR lost
-    fan-out jobs) and additionally rejects a *clamped* agreement threshold and a
-    run where nothing at all answered:
+    Rejects incomplete answered passes, a *clamped* agreement threshold and a
+    run where nothing at all answered. A wholly lost pass alone is not a refusal:
 
-    - lost passes / lost jobs: the score was reached on less evidence than was
-      requested. Job loss is the one that matters in practice -- a pass counts as
-      "answered" when any single one of its aspect jobs returns, so a wave can
-      lose two thirds of its jobs and still report every pass answered.
+    - lost jobs: a pass counts as "answered" when any single one of its aspect
+      jobs returns, so a wave can lose two thirds of its jobs and still report
+      every pass answered. Shards must each establish complete answered passes;
+      the merged min(pass counts)/sum(job counts) cannot establish that.
     - clamped agreement: the filter that ran is weaker than the filter asked for.
     - zero answered: every call failed, so there are no findings, so the score
       computes to a clean 5/5 off an empty result. That is the exact recall
@@ -1808,6 +1807,21 @@ def _consensus_shortfall(consensus: Any) -> str | None:
         return "consensus record is missing pass counts"
     if jobs_requested is None or jobs_answered is None:
         return "consensus record is missing job counts"
+
+    if (
+        isinstance(sharded, dict)
+        and type(sharded.get("shards")) is int
+        and sharded["shards"] > 1
+    ):
+        shards = sharded.get("consensus")
+        if isinstance(shards, list) and len(shards) == sharded["shards"]:
+            for index, state in enumerate(shards, 1):
+                if shortfall := _consensus_shortfall(state):
+                    return f"shard {index}: {shortfall}"
+            # min(pass counts)/sum(job counts) is not itself a fan-out run.
+            return None
+        if answered < requested:
+            return "lost pass in sharded review without per-shard consensus evidence"
 
     # A complete single pass (1/1 passes and jobs, agreement 1/1) is evidence:
     # Erik, 2026-11-24, a clean single Claude review counts wherever a DeepSeek
@@ -2154,7 +2168,7 @@ def fetch_ai_review_status(
             "refusal": "disposition_shortfall",
         }
 
-    shortfall = _consensus_shortfall(marker.get("consensus"))
+    shortfall = _consensus_shortfall(marker.get("consensus"), marker.get("sharded"))
     if shortfall:
         return {
             "accepted": False,

@@ -46,6 +46,7 @@ from .core import (
     _FANOUT_SEVERITY_ORDER,
     MAX_DIFF_CHARS,
     MAX_SUMMARY_CHARS,
+    consensus_state,
     deduplicate_findings,
 )
 
@@ -819,6 +820,9 @@ def merge_shard_usage(
     if summary is not None:
         merged["change_summary"] = summary
     merged["sharded"] = sharding_record(plan)
+    # Pass counts use min/max while job counts sum. The aggregate cannot prove
+    # that each shard's answered passes were complete after a whole pass dies.
+    merged["sharded"]["consensus"] = [consensus_state(usage) for usage in per_shard]
     return merged
 
 
