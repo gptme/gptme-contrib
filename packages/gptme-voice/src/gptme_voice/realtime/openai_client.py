@@ -367,7 +367,11 @@ _SILENCE_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _SILENCE_RELEASE = re.compile(
-    _COMMAND_START + r"(?:(?:okay|ok|hey)\s+\w+,\s*)?"
+    _COMMAND_START
+    # Spoken fillers and an optional name, with or without the comma Whisper may
+    # drop: "Yeah, go ahead", "Hey, are you there?", "Okay Alice go ahead".
+    + r"(?:(?:yeah|yes|yep|sure|so|well|hey|hi|thanks|thank\s+you)[,\s]+)*"
+    r"(?:(?:okay|ok|hey)\s+\w+[,\s]+)?"
     r"(?:go\s+ahead|you\s+can\s+(?:talk|speak|reply|respond|answer)"
     r"|what\s+do\s+you\s+think"
     r"|are\s+you\s+(?:still\s+)?there|hello|can\s+you\s+hear\s+me"
