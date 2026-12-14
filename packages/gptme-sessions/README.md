@@ -120,6 +120,16 @@ Also exported: `post_session()` (the full record-a-session pipeline), `extract_f
 `extract_signals*()` (per-harness signal extraction), `discover_*_sessions()`, and
 `normalize_model()`. Build agent-specific features (journal parsing, backfills) on top of these.
 
+For trailer-first attribution, callers may supply
+`post_session(repo_commits={"owner/repo": [full_sha, ...]})` independently of
+workspace-range `deliverables`. The caller must verify each commit's
+`Git-Session-Id` matches the immutable session ID. These discoveries recover
+SHA-less truncated output, retain `repo` and full `sha` on commit details, and
+count as `session_trailer_owned`. Explicit foreign `commit_trailers` still win.
+Pass `commit_files` and `bookkeeping_path_prefixes` to retain bookkeeping-only
+commit weighting. Excluding a foreign trajectory commit also recomputes grade
+and productivity from the remaining signals.
+
 ## CLI
 
 ### Recording sessions
