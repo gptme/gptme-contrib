@@ -409,7 +409,10 @@ def ci_summary(s: dict) -> str:
 
 
 def has_failure(s: dict) -> bool:
-    return any(d and c not in OK for _, c, d in s["checks"].values())
+    # A cancelled check is not a failure to act on: usually a newer run replaced it.
+    return any(
+        d and c not in OK and c != "cancelled" for _, c, d in s["checks"].values()
+    )
 
 
 def all_done(s: dict) -> bool:
@@ -637,6 +640,7 @@ def main() -> int:
     # A failed startup list is retried sooner than the regular sweep.
     retry_in = min(a.threads_interval, 60)
     startup_threads = False
+    startup_out: list[str] = []
     for repo, num in refs:
         try:
             cur = with_backoff(lambda: snapshot(gh, repo, num, ignore), deadline)
@@ -663,27 +667,31 @@ def main() -> int:
             if lines
             else ""
         )
-        print(
+        watch_line = (
             f"WATCH {repo}#{num} {cur['state']}; {ci_summary(cur)}; "
-            f"{len(cur['items'])} comments/reviews so far{threads_note}",
-            # Quiet unless --status, or something already needs action: that must
-            # wake the watcher.
-            file=sys.stdout if a.status or has_failure(cur) or lines else sys.stderr,
-            flush=True,
+            f"{len(cur['items'])} comments/reviews so far{threads_note}"
         )
-        if cur["state"] != "open" and not a.status:
-            # Nothing to wait for: say so on stdout so a watch stream wakes.
-            print(f"STATE {repo}#{num} is already {cur['state']}", flush=True)
         if a.status:
+            print(watch_line, flush=True)
             for it in cur["items"].values():
                 print(f"  {it['kind']} by {it['login']}: {it['text']}")
             for line in lines:
                 print(f"  {line}")
+            continue
+        # Quiet unless something already needs action, which must wake the watcher.
+        # Every PR's startup lines go out in one write after the loop (one wake).
+        if has_failure(cur) or lines:
+            startup_out.append(watch_line)
         else:
-            for line in lines:
-                print(f"{repo}#{num} {line}" if tag else line, flush=True)
+            print(watch_line, file=sys.stderr, flush=True)
+        if cur["state"] != "open":
+            # Nothing to wait for: say so on stdout so a watch stream wakes.
+            startup_out.append(f"STATE {repo}#{num} is already {cur['state']}")
+        startup_out.extend(f"{repo}#{num} {line}" if tag else line for line in lines)
     if a.status:
         return 0
+    if startup_out:
+        print("\n".join(startup_out), flush=True)
     # --once wakes its caller by exiting; a failure or thread already on stdout is that wake.
     if a.once and (startup_threads or any(has_failure(s) for s in state.values())):
         return 0

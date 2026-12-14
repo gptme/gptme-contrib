@@ -579,3 +579,10 @@ def test_ci_summary_counts_cancellations_and_caps_names() -> None:
     assert pr_watch.ci_summary(snap(checks=only_cancelled)) == (
         "3 checks on abcdef1; 3 cancelled"
     )
+
+
+def test_cancelled_checks_are_not_a_failure_to_wake_on() -> None:
+    cancelled = snap(checks={"run/1/a": ("a", "cancelled", True)})
+    assert not pr_watch.has_failure(cancelled)
+    failed = snap(checks={"run/1/a": ("a", "failure", True)})
+    assert pr_watch.has_failure(failed)
