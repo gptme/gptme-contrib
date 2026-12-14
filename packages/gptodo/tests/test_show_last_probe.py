@@ -65,3 +65,44 @@ def test_waiting_task_shows_latest_probe_receipt(
 def test_no_history_file_means_no_row(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _task(repo, "gated", "waiting")
     assert "Last probe" not in _show(repo, monkeypatch, "gated")
+
+
+@pytest.mark.parametrize("name", ["café-launch", 'quoted-"task', "back\\slash-task"])
+@pytest.mark.parametrize("ensure_ascii", [True, False])
+def test_show_matches_json_escaped_task_names(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, name: str, ensure_ascii: bool
+) -> None:
+    _task(repo, name, "waiting")
+    (repo / "state").mkdir()
+    receipt = {
+        "task_id": name,
+        "exit_code": 0,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    (repo / "state" / "probe-history.jsonl").write_text(
+        json.dumps(receipt, ensure_ascii=ensure_ascii) + "\n", encoding="utf-8"
+    )
+
+    output = _show(repo, monkeypatch, name)
+    assert "Last probe" in output
+    assert "ago: pass (shell, exit 0)" in output
+
+
+@pytest.mark.parametrize("field", ["result", "source"])
+@pytest.mark.parametrize("value", ["fail [rate-limited]", "[/x]"])
+def test_show_renders_receipt_fields_as_literal_text(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    receipt = {
+        "task_id": "gated",
+        "exit_code": 1,
+        "ts": datetime.now(timezone.utc).isoformat(),
+        field: value,
+    }
+    (repo / "state" / "probe-history.jsonl").write_text(json.dumps(receipt) + "\n")
+
+    output = _show(repo, monkeypatch, "gated")
+    assert "Last probe" in output
+    assert value in output

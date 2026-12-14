@@ -443,7 +443,7 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
     if task.state == "waiting":
         last_probe = last_probe_check(repo_root, task.name)
         if last_probe:
-            table.add_row("Last probe", last_probe)
+            table.add_row("Last probe", markup_escape(last_probe))
 
     # Print metadata table
     console.print("\n[bold]Task Metadata:[/]")

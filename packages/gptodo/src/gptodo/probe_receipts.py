@@ -21,8 +21,6 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
     try:
         with history.open(encoding="utf-8") as fh:
             for line in fh:
-                if f'"{task_name}"' not in line:
-                    continue
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
