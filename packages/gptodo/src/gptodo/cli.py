@@ -296,28 +296,9 @@ def cli(verbose, tasks_dir):
 
 def _gate_receipt_line(task: TaskInfo) -> str | None:
     """The last ``gate sweep`` receipt for *task*, or a never-checked note for a gate."""
-    from gptodo.gate_sweep import format_receipt, receipt_for
+    from gptodo.gate_sweep import task_receipt_line
 
-    # Archived tasks retain receipts in their original store, not archive/state.
-    # For named stores use the configured root; do not borrow another store's
-    # same-named receipt from the current workspace.
-    stores = get_task_stores() or []
-    roots = [root for _, root in stores]
-    roots.extend(parent for parent in task.path.parents if parent.name == "tasks")
-    root = next(
-        (
-            root
-            for root in sorted(roots, key=lambda p: len(p.parts), reverse=True)
-            if task.path.is_relative_to(root)
-        ),
-        task.path.parent,
-    )
-    receipt = receipt_for(root, task.name)
-    if receipt is not None:
-        return format_receipt(receipt)
-    if "gate" in task.metadata and task.state == "waiting":
-        return "never checked by gptodo gate sweep"
-    return None
+    return task_receipt_line(task)
 
 
 def _add_gate_rows(table: Table, task: TaskInfo) -> None:
@@ -2766,9 +2747,7 @@ def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: b
     and stamps gate.escalated, ``drop`` cancels with a notice in the body.
 
     Every evaluation writes a receipt to state/gate-receipts.json (shown by
-    show/explain/check-waiting). Run it on a timer:
-
-        gptodo gate sweep --apply
+    show/explain/check-waiting). Run it on a timer with --apply.
     """
     import dataclasses
     from datetime import timedelta
@@ -2799,12 +2778,7 @@ def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: b
 @cli.command("triage")
 @click.option("--json", "output_json", is_flag=True, help="Print findings as JSON.")
 def triage_cmd(output_json: bool) -> None:
-    """Audit waiting tasks using local dependencies and stored sweep receipts.
-
-    Report only: no probes, network requests or task mutations. Run gate sweep
-    first to refresh remote evidence. Repeated waiting spells are a review hint,
-    not proof that someone pushed a deadline.
-    """
+    """Report-only audit using local dependencies and stored sweep receipts."""
     import dataclasses
 
     from gptodo.triage import triage

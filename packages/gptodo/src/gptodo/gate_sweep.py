@@ -49,6 +49,7 @@ from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
 from gptodo.gate_watch import resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
+from gptodo.utils import get_task_stores
 
 RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
 DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
@@ -119,6 +120,26 @@ def load_receipts(path: Path) -> dict[str, dict[str, Any]]:
 
 def receipt_for(tasks_dir: Path, task_name: str) -> dict[str, Any] | None:
     return load_receipts(receipts_path(tasks_dir)).get(task_name)
+
+
+def task_receipt_line(task: Any) -> str | None:
+    """Find the original store's receipt, including for archived task files."""
+    roots = [root for _, root in (get_task_stores() or [])]
+    roots.extend(parent for parent in task.path.parents if parent.name == "tasks")
+    root = next(
+        (
+            root
+            for root in sorted(roots, key=lambda p: len(p.parts), reverse=True)
+            if task.path.is_relative_to(root)
+        ),
+        task.path.parent,
+    )
+    receipt = receipt_for(root, task.name)
+    if receipt is not None:
+        return format_receipt(receipt)
+    if "gate" in task.metadata and task.state == "waiting":
+        return "never checked by gptodo gate sweep"
+    return None
 
 
 def format_receipt(receipt: dict[str, Any]) -> str:
