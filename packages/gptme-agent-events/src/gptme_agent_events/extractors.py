@@ -124,9 +124,15 @@ def _push_ref(directory: str, destination: str, branch: str) -> str | None:
     "" when no remote pushes there; None when it is unknown which one did
     (several remotes share the URL, or git failed).
     """
+    # check=True: a git that exits non-zero (e.g. dubious ownership) printed
+    # no remotes, which says nothing about whether one pushes there.
     try:
         remotes = subprocess.run(
-            ["git", "-C", directory, "remote"], capture_output=True, text=True, timeout=5
+            ["git", "-C", directory, "remote"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
         ).stdout.splitlines()
         matches = []
         for remote in remotes:
@@ -135,6 +141,7 @@ def _push_ref(directory: str, destination: str, branch: str) -> str | None:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                check=True,
             ).stdout.splitlines()
             if any(_without_userinfo(url) == destination for url in urls):
                 matches.append(remote)

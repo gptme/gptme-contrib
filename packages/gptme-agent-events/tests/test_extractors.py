@@ -408,6 +408,28 @@ class TestLandingDetail:
         assert "ref" not in detail
         assert detail["sha"] == "abcdef123"
 
+    def test_push_ref_absent_when_git_remote_exits_nonzero(self, tmp_path, monkeypatch):
+        # e.g. "dubious ownership": git printed no remotes, which does not mean
+        # that none pushes there, so the ref is unknown (absent), not "".
+        real = subprocess.run
+
+        def run(args, *a, **k):
+            if args[:1] == ["git"] and "remote" in args:
+                if k.get("check"):
+                    raise subprocess.CalledProcessError(128, args)
+                return subprocess.CompletedProcess(args, 128, stdout="", stderr="fatal")
+            return real(args, *a, **k)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        detail = landing_detail(
+            "push",
+            "git push",
+            str(tmp_path),
+            "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert "ref" not in detail
+        assert detail["sha"] == "abcdef123"
+
     @pytest.mark.parametrize("remote", ["aaa-backup", "zzz-backup"])
     def test_push_ref_ignores_malformed_unused_remote(self, tmp_path, remote):
         subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
