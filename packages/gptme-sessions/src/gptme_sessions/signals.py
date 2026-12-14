@@ -4383,6 +4383,10 @@ def extract_from_path(jsonl_path: Path) -> dict:
         for _key in ("served_model", "served_models"):
             if parent_usage.get(_key) is not None:
                 usage[_key] = parent_usage[_key]
+        # Wakes are a parent-session property: children never get notified.
+        from .wake_summary import summarize_wakes
+
+        signals["wake_summary"] = summarize_wakes(parent_msgs)
     elif fmt == "pi":
         signals = extract_signals_pi(msgs)
         usage = extract_usage_pi(msgs)

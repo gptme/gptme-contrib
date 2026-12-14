@@ -657,6 +657,7 @@ def post_session(
     gen_ms_total: float | None = None
     tool_ms_total: float | None = None
     subagent_summary: dict[str, Any] | None = None
+    wake_summary: dict[str, Any] | None = None
     trajectory_revision: str | None = None
 
     # Bind evidence to the harness-native UUID, never the outer run UUID.
@@ -700,6 +701,8 @@ def post_session(
             _subagent_summary = result.get("subagent_summary")
             if isinstance(_subagent_summary, dict):
                 subagent_summary = _subagent_summary
+            if isinstance(result.get("wake_summary"), dict):
+                wake_summary = result["wake_summary"]
             if usage:
                 _provider = usage.get("provider")
                 _stop_reason = usage.get("stop_reason")
@@ -1357,6 +1360,8 @@ def post_session(
         record_kwargs["tool_ms_total"] = tool_ms_total
     if subagent_summary is not None:
         record_kwargs["subagent_summary"] = subagent_summary
+    if wake_summary is not None:
+        record_kwargs["wake_summary"] = wake_summary
     if git_summary is not None:
         record_kwargs["git_summary"] = dict(git_summary)
 

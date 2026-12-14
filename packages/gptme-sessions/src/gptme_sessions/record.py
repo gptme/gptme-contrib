@@ -621,6 +621,11 @@ class SessionRecord:
     # written on that decision's log row. Lets a replay join selector decisions
     # to the sessions they produced without timestamp proximity.
     selector_decision_id: str | None = None
+    # Claude Code wake noise and hook re-injection (``wake_summary.summarize_wakes``).
+    # ``None`` for other harnesses and older records.
+    # Kept at the tail so positional constructors and CSV column order of the
+    # earlier fields stay unchanged.
+    wake_summary: dict[str, Any] | None = None
     # Values ``SessionStore`` invented while loading a row that lacked them
     # (field name -> invented value). ``SessionStore.rewrite`` omits a field
     # whose value is still the invented one, so a legacy id-less row is not

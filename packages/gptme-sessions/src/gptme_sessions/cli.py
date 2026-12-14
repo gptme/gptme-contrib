@@ -206,6 +206,10 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
         ):
             record.subagent_summary = _subagent_summary
             changed = True
+    _wake_summary = result.get("wake_summary")
+    if isinstance(_wake_summary, dict) and record.wake_summary != _wake_summary:
+        record.wake_summary = _wake_summary
+        changed = True
 
     usage = result.get("usage")
     if isinstance(usage, dict):
@@ -338,6 +342,8 @@ def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
     _subagent_summary = result.get("subagent_summary")
     if isinstance(_subagent_summary, dict):
         record_kwargs["subagent_summary"] = _subagent_summary
+    if isinstance(result.get("wake_summary"), dict):
+        record_kwargs["wake_summary"] = result["wake_summary"]
 
     usage = result.get("usage")
     if not isinstance(usage, dict):
@@ -2836,6 +2842,11 @@ def sync(
                 getattr(existing, field) is None
                 for field in _usage_backfill_fields(existing.harness)
             )
+            # Pre-wake_summary CC records have a known outcome and full usage, so
+            # no other trigger would ever re-extract them.
+            wake_backfill_needed = (
+                existing.harness == "claude-code" and existing.wake_summary is None
+            )
             source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
             # Cheap backfill for non-resumable harnesses: stamp revision once
             # the source file is still readable. Pi and agy keep
@@ -2867,6 +2878,7 @@ def sync(
                 and (
                     existing.outcome == "unknown"
                     or usage_backfill_needed
+                    or wake_backfill_needed
                     or resumable_source_changed
                 )
             ):
@@ -4431,6 +4443,11 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
 
 for _command in index_commands:
     cli.add_command(_command)
+
+
+from .wake_summary import wake_signals_cmd  # noqa: E402
+
+cli.add_command(wake_signals_cmd)
 
 
 def main() -> int:
