@@ -385,13 +385,26 @@ def snapshot(gh: GitHub, repo: str, num: int, ignore: set[str]) -> dict:
     }
 
 
+def names(items: list[str]) -> str:
+    """The first FAIL_NAMES items, then how many more."""
+    more = f" (+{len(items) - FAIL_NAMES} more)" if len(items) > FAIL_NAMES else ""
+    return ", ".join(items[:FAIL_NAMES]) + more
+
+
 def ci_summary(s: dict) -> str:
-    bad = [f"{n}={c}" for n, c, d in s["checks"].values() if d and c not in OK]
+    done = [(n, c) for n, c, d in s["checks"].values() if d]
+    bad = [f"{n}={c}" for n, c in done if c not in OK and c != "cancelled"]
+    cancelled = sum(1 for _, c in done if c == "cancelled")
     pending = [n for n, _, d in s["checks"].values() if not d]
     out = f"{len(s['checks'])} checks on {s['sha']}"
     if pending:
-        out += f"; running: {', '.join(pending)}"
-    out += f"; not ok: {', '.join(bad)}" if bad else ("; all ok" if not pending else "")
+        out += f"; running: {names(pending)}"
+    if bad:
+        out += f"; not ok: {names(bad)}"
+    if cancelled:
+        out += f"; {cancelled} cancelled"
+    if not (pending or bad or cancelled):
+        out += "; all ok"
     return out
 
 
@@ -464,18 +477,38 @@ def events(old: dict, new: dict) -> list[str]:
     return out
 
 
+CANCELLED_RE = re.compile(r"^(.*?)CI-CANCELLED (\d+) check\(s\) on (\S+)$")
+
+
 def coalesce(lines: list[str]) -> list[str]:
-    """Keep only the last line per comment URL (repeated edits within one batch)."""
+    """Merge lines that repeat within one batch.
+
+    Edits of one comment keep only the last line; CI-CANCELLED lines for one PR head
+    (one per poll while a cancellation lands) become one line with the total.
+    """
     last: dict[str, int] = {}
+    cancelled: dict[tuple[str, str], int] = {}
     for i, line in enumerate(lines):
-        m = re.search(r"\s(https://\S+)$", line)
-        if m:
+        if m := re.search(r"\s(https://\S+)$", line):
             last[m.group(1)] = i
-    return [
-        line
-        for i, line in enumerate(lines)
-        if not (m := re.search(r"\s(https://\S+)$", line)) or last[m.group(1)] == i
-    ]
+        elif m := CANCELLED_RE.match(line):
+            key = (m.group(1), m.group(3))
+            cancelled[key] = cancelled.get(key, 0) + int(m.group(2))
+            last[f"cancel:{key}"] = i
+    out = []
+    for i, line in enumerate(lines):
+        if m := re.search(r"\s(https://\S+)$", line):
+            if last[m.group(1)] == i:
+                out.append(line)
+        elif m := CANCELLED_RE.match(line):
+            key = (m.group(1), m.group(3))
+            if last[f"cancel:{key}"] == i:
+                out.append(
+                    f"{key[0]}CI-CANCELLED {cancelled[key]} check(s) on {key[1]}"
+                )
+        else:
+            out.append(line)
+    return out
 
 
 def pushed_by(gh: GitHub, repo: str, sha: str) -> str | None:

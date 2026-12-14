@@ -553,3 +553,29 @@ def test_settle_max_flushes_a_batch_that_never_goes_quiet(
     ]
     writes = burst_run(monkeypatch, polls, "--settle-max", "30")
     assert len(writes[0].splitlines()) == 4  # polls at +20, +30, +40, +50
+
+
+def test_coalesce_sums_cancellations_per_pr_head() -> None:
+    lines = [
+        "o/r#1 CI-CANCELLED 10 check(s) on abc1234",
+        "o/r#2 CI-CANCELLED 3 check(s) on def5678",
+        "o/r#1 CI-CANCELLED 4 check(s) on abc1234",
+    ]
+    assert pr_watch.coalesce(lines) == [
+        "o/r#2 CI-CANCELLED 3 check(s) on def5678",
+        "o/r#1 CI-CANCELLED 14 check(s) on abc1234",
+    ]
+
+
+def test_ci_summary_counts_cancellations_and_caps_names() -> None:
+    checks = {f"run/1/b{i}": (f"b{i}", "failure", True) for i in range(6)}
+    checks |= {f"run/1/c{i}": (f"c{i}", "cancelled", True) for i in range(9)}
+    out = pr_watch.ci_summary(snap(checks=checks))
+    assert out == (
+        "15 checks on abcdef1; not ok: b0=failure, b1=failure, b2=failure, "
+        "b3=failure (+2 more); 9 cancelled"
+    )
+    only_cancelled = {f"run/1/c{i}": (f"c{i}", "cancelled", True) for i in range(3)}
+    assert pr_watch.ci_summary(snap(checks=only_cancelled)) == (
+        "3 checks on abcdef1; 3 cancelled"
+    )
