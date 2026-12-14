@@ -269,14 +269,20 @@ def _read_records(path: Path) -> list[dict[str, Any]]:
 def _transcripts(paths: tuple[Path, ...]) -> list[Path]:
     """Top-level CC transcripts only: subagent files live in session subdirs.
 
-    An archive directory may hold copies of live sessions; the first path
-    given for a session id wins.
+    An archive directory may hold copies of live sessions; the most recently
+    modified copy of a session id wins, whatever the order of ``paths``.
     """
-    found: dict[str, Path] = {}
+    found: dict[str, tuple[float, Path]] = {}
     for path in paths:
         for candidate in [path] if path.is_file() else sorted(path.glob("*.jsonl")):
-            found.setdefault(candidate.stem, candidate)
-    return list(found.values())
+            try:
+                mtime = candidate.stat().st_mtime
+            except OSError:
+                mtime = float("-inf")
+            best = found.get(candidate.stem)
+            if best is None or mtime > best[0]:
+                found[candidate.stem] = (mtime, candidate)
+    return [candidate for _, candidate in found.values()]
 
 
 @click.command("wake-signals")

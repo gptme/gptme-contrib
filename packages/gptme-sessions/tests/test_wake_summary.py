@@ -277,3 +277,43 @@ def test_malformed_nested_records_do_not_abort_the_report(tmp_path: Path) -> Non
     result = CliRunner().invoke(cli, ["wake-signals", "--path", str(proj), "--jsonl"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output.splitlines()[0])["noop_wakes"] == 1
+
+
+def test_newest_copy_of_a_session_wins_regardless_of_path_order(tmp_path: Path) -> None:
+    import os
+    import time
+
+    archive = tmp_path / "archive"
+    stale = _write(archive / "sess-1.jsonl", _session())
+    live = _write(tmp_path / "proj" / "sess-1.jsonl", _session() + [_wake(), _assistant("z")])
+    old = time.time() - 10 * 86400
+    os.utime(stale, (old, old))
+
+    # Archive path first, as in ``--path ~/archive --path ~/.claude/projects/-x``.
+    result = CliRunner().invoke(
+        cli,
+        [
+            "wake-signals",
+            "--path",
+            str(archive),
+            "--path",
+            str(live.parent),
+            "--since-days",
+            "7",
+            "--jsonl",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    rows = [json.loads(line) for line in result.output.splitlines()]
+    assert [r["path"] for r in rows] == [str(live)]
+
+
+def test_wake_summary_is_a_tail_field_of_session_record() -> None:
+    from dataclasses import fields
+
+    from gptme_sessions.record import SessionRecord
+
+    names = [f.name for f in fields(SessionRecord) if not f.name.startswith("_")]
+    assert names.index("wake_summary") > names.index("selector_decision_id")
+    assert names.index("unknown_reason") < names.index("selector_decision_id")
