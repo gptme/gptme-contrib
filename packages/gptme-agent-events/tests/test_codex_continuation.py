@@ -359,3 +359,29 @@ def test_two_text_running_handles_are_not_attributed():
     assert not ex.has_open_calls
     ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
+
+
+def test_interrupted_mixed_poll_expires(monkeypatch):
+    import gptme_agent_events.extractors as ex_mod
+
+    clock = _Clock()
+    monkeypatch.setattr(ex_mod, "time", clock)
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    ex.feed(
+        codex(
+            "response_item",
+            {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "mixed",
+                "input": 'await tools.write_stdin({session_id: 7}); await tools.exec_command({cmd: "sleep 1"});',
+            },
+        )
+    )
+    assert ex.has_open_calls
+    assert "mixed" in ex._mixed_calls
+    clock.now += ex_mod._YIELDED_TTL_S + 1
+    assert not ex.has_open_calls
+    assert not ex._mixed_calls

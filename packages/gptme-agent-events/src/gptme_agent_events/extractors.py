@@ -443,6 +443,7 @@ class CodexExtractor(Extractor):
         for call_id in [c for c, at in self._poll_started.items() if at < cutoff]:
             self._poll_started.pop(call_id)
             self._pending.pop(call_id, None)
+            self._mixed_calls.discard(call_id)
 
     @property
     def has_open_calls(self) -> bool:
@@ -516,6 +517,7 @@ class CodexExtractor(Extractor):
                     # Preserve the original handle for a pure poll or expiry;
                     # missed landings defer to the existing reflog fallback.
                     self._mixed_calls.add(call_id)
+                    self._poll_started[call_id] = time.monotonic()
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
                 if m:
