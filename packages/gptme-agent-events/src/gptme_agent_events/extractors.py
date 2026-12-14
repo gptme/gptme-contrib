@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from functools import lru_cache
 from typing import Any
 
@@ -339,6 +340,10 @@ _CODEX_RUNNING_RE = re.compile(
 )
 # A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
 _CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?(\w+)""")
+# A yielded command that is never polled again (abandoned session, interrupted
+# turn, Codex restart) stops counting as open after this long, so a cold
+# follower can evict the extractor instead of retaining it indefinitely.
+_YIELDED_TTL_S = 30 * 60
 _SHELL_WRAPPERS = {"bash", "sh", "zsh", "dash"}
 
 
@@ -419,11 +424,20 @@ class CodexExtractor(Extractor):
 
     def __init__(self, session: str, agent: str = "", subagent: bool = False) -> None:
         super().__init__(session, agent, subagent)
-        # Running handle -> the yielded call's pending entry, until a poll resumes it.
-        self._yielded: dict[str, tuple[str, list[str], str | None, str | None]] = {}
+        # Running handle -> (the yielded call's pending entry, yield time), until
+        # a poll resumes it. Entries expire: an abandoned or interrupted session
+        # never sends the poll that would clear it, and a follower must not pin
+        # the trajectory (and its state) forever on one unresumed command.
+        self._yielded: dict[str, tuple[tuple[str, list[str], str | None, str | None], float]] = {}
+
+    def _prune_yielded(self) -> None:
+        cutoff = time.monotonic() - _YIELDED_TTL_S
+        for handle in [h for h, (_, at) in self._yielded.items() if at < cutoff]:
+            del self._yielded[handle]
 
     @property
     def has_open_calls(self) -> bool:
+        self._prune_yielded()
         return bool(self._pending or self._yielded)
 
     def feed(self, rec: dict[str, Any]) -> list[AgentEvent]:
@@ -473,9 +487,18 @@ class CodexExtractor(Extractor):
                     # A relative tool directory without a turn cwd is unknown.
                     self._pending[call_id] = (name, [], None, None)
             handles = {f"{k}:{v}" for k, v in _CODEX_HANDLE_RE.findall(text)}
-            if call_id and len(handles) == 1 and next(iter(handles)) in self._yielded:
+            own_kinds = self._pending[call_id][1] if call_id in self._pending else []
+            if (
+                call_id
+                and not own_kinds
+                and len(handles) == 1
+                and next(iter(handles)) in self._yielded
+            ):
                 # A continuation poll: its result is the yielded command's result.
-                self._pending[call_id] = self._yielded.pop(handles.pop())
+                # A cell that also runs its own landing command keeps its own
+                # kinds (never overwrite them); the yielded entry stays open for
+                # a later pure poll instead of being silently discarded.
+                self._pending[call_id] = self._yielded.pop(handles.pop())[0]
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
                 if m:
@@ -492,7 +515,7 @@ class CodexExtractor(Extractor):
                 # landings to reflogs rather than guessing.
                 entry = self._pending.pop(call_id, None)
                 if entry is not None and len(handles) == 1:
-                    self._yielded[handles.pop()] = entry
+                    self._yielded[handles.pop()] = (entry, time.monotonic())
                 return []
             return self._result(ts, call_id, code is not None and code != 0, text)
         return []

@@ -86,3 +86,53 @@ def test_two_running_handles_are_not_attributed():
     assert not ex.has_open_calls
     ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
+
+
+def test_exec_cell_with_its_own_command_keeps_that_landing():
+    """A cell that polls a yielded handle *and* runs its own command keeps both.
+
+    The cell's own landing kinds must not be overwritten by the resumed entry,
+    and the yielded command stays resumable by a later pure poll.
+    """
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "git push origin master"});'
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    assert kinds(ex.feed(output("cell1", result(0, "To github.com:o/r.git\n")))) == ["push"]
+    # The yielded commit was not discarded; a later pure poll still lands it.
+    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
+    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == ["commit"]
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def test_abandoned_yielded_command_expires(monkeypatch):
+    """A yielded command that is never polled again must not pin the extractor."""
+    import gptme_agent_events.extractors as ex_mod
+
+    clock = _Clock()
+    monkeypatch.setattr(ex_mod, "time", clock)
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    assert ex.has_open_calls
+    clock.now += ex_mod._YIELDED_TTL_S + 1
+    assert not ex.has_open_calls
+    # A poll after expiry has nothing to resume and lands nothing.
+    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
+    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
