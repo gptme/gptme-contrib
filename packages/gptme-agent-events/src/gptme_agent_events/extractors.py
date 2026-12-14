@@ -18,6 +18,7 @@ import subprocess
 import time
 from functools import lru_cache
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from gptme_sessions.shell_parse import command_repo_dir
 
@@ -26,6 +27,8 @@ from .event import AgentEvent, normalize_ts
 from .remote import github_remote_slug
 
 _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
+# `git push` reports each updated ref as `old..new` (or `old...new` when forced).
+_PUSH_RANGE_RE = re.compile(r"^\s*\+?\s*[0-9a-f]{7,40}\.\.\.?([0-9a-f]{7,40})\s", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
 # A git push prints "To <remote>" before its ref update. A bare exit code is
 # not evidence that a push happened.
@@ -84,7 +87,68 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
         m = _COMMIT_LINE_RE.search(output)
         if m:
             detail["sha"] = m.group(1)
+    elif kind == "push":
+        # Read only status lines in a `To ...` push section, never ranges from
+        # `git fetch && git push`. Require exactly one ref update, including
+        # new/deleted refs in the count: one shell event cannot identify a
+        # multi-ref push even when all ranges name the same tip.
+        updates = []
+        destination = ""
+        in_push = False
+        for line in output.splitlines():
+            if line.startswith("To "):
+                destination = line[3:].strip()
+                in_push = True
+            elif in_push and line.startswith(" ") and (" -> " in line or "[deleted]" in line):
+                updates.append((destination, line))
+            elif line.startswith("From "):
+                in_push = False
+        if len(updates) == 1:
+            destination, status = updates[0]
+            match = _PUSH_RANGE_RE.match(status)
+            if match:
+                detail["sha"] = match.group(1)
+            # Keep only a remote-tracking ref, never a URL (possibly carrying
+            # credentials). Unknown/multi-ref destinations cannot deduplicate.
+            if directory and " -> " in status:
+                branch = status.split(" -> ", 1)[1].split()[0]
+                detail["ref"] = _push_ref(directory, destination, branch)
     return detail
+
+
+def _push_ref(directory: str, destination: str, branch: str) -> str:
+    """Map git's printed destination to exactly one configured push remote."""
+    try:
+        remotes = subprocess.run(
+            ["git", "-C", directory, "remote"], capture_output=True, text=True, timeout=5
+        ).stdout.splitlines()
+        matches = []
+        for remote in remotes:
+            urls = subprocess.run(
+                ["git", "-C", directory, "remote", "get-url", "--push", "--all", remote],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout.splitlines()
+            if any(_without_userinfo(url) == destination for url in urls):
+                matches.append(remote)
+        return f"{matches[0]}/{branch}" if len(matches) == 1 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _without_userinfo(url: str) -> str:
+    if "://" not in url:
+        host, separator, path = url.partition(":")
+        if separator and "/" not in host:
+            return f"{host.rsplit('@', 1)[-1]}:{path}"
+        return url
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        # Git accepts malformed unused remote URLs; they cannot identify a push.
+        return ""
+    return urlunsplit(parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]))
 
 
 def result_text(content: Any) -> str:

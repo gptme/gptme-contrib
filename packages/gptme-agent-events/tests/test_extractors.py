@@ -277,6 +277,136 @@ class TestLandingDetail:
             "sha": "abcdef1",
         }
 
+    @pytest.mark.parametrize(
+        ("output", "sha"),
+        [
+            ("To github.com:gptme/gptme.git\n   1a2b3c4..abcdef123  main -> main", "abcdef123"),
+            ("To /remote.git\n + 1a2b3c4...abcdef123 main -> main (forced update)", "abcdef123"),
+            (
+                "From /remote.git\n   1a2b3c4..9f8e7d6 main -> origin/main\n"
+                "To /remote.git\n * [new branch] feat -> feat",
+                None,
+            ),
+            (
+                "From /remote.git\n   1a2b3c4..9f8e7d6 main -> origin/main\n"
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+                "abcdef123",
+            ),
+            ("   1a2b3c4..9f8e7d6 main -> origin/main", None),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n"
+                " * [new branch] feat -> feat",
+                None,
+            ),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n"
+                "   1a2b3c4..abcdef123 main -> release",
+                None,
+            ),
+            (" * [new branch]      feat -> feat", None),
+            ("Everything up-to-date", None),
+            (
+                "To /remote.git\nwarning: synthetic diagnostic\n   1a2b3c4..abcdef123 main -> main",
+                "abcdef123",
+            ),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\nwarning: diagnostic\n   1a2b3c4..abcdef123 main -> release",
+                None,
+            ),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n" " - [deleted] old-branch",
+                None,
+            ),
+            (
+                "To /remote.git\n - [deleted] old-branch\n" "   1a2b3c4..abcdef123 main -> main",
+                None,
+            ),
+            # `git push --all` updates several refs: no single identity is asserted.
+            (
+                "To /remote.git\n   aaaaaaa..bbbbbbb  main -> main\n   ccccccc..ddddddd  dev -> dev",
+                None,
+            ),
+        ],
+    )
+    def test_push_sha_from_range(self, tmp_path, output, sha):
+        detail = landing_detail("push", "git push", str(tmp_path), output)
+        assert detail.get("sha") == sha
+
+    def test_push_ref_from_configured_destination(self, tmp_path):
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "remote", "add", "origin", "/remote.git"], check=True
+        )
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == "origin/main"
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To /remote.git\n * [new branch] feat -> feat",
+        )
+        assert detail["ref"] == "origin/feat"
+        detail = landing_detail(
+            "push",
+            "git push",
+            str(tmp_path),
+            "To https://secret@example.com/other.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == ""
+        assert "secret" not in str(detail)
+
+    @pytest.mark.parametrize(
+        "remote,destination",
+        [
+            ("git@example.com:o/r.git", "example.com:o/r.git"),
+            (
+                "https://synthetic-user:synthetic-password@example.com/o/r.git",
+                "https://example.com/o/r.git",
+            ),
+        ],
+    )
+    def test_push_ref_uses_anonymized_url(self, tmp_path, remote, destination):
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "remote",
+                "add",
+                "origin",
+                remote,
+            ],
+            check=True,
+        )
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            f"To {destination}\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == "origin/main"
+        assert "synthetic-password" not in str(detail)
+
+    @pytest.mark.parametrize("remote", ["aaa-backup", "zzz-backup"])
+    def test_push_ref_ignores_malformed_unused_remote(self, tmp_path, remote):
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        for name, url in [("origin", "/remote.git"), (remote, "https://[broken/repo")]:
+            subprocess.run(["git", "-C", str(tmp_path), "remote", "add", name, url], check=True)
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == "origin/main"
+        assert detail["sha"] == "abcdef123"
+
     def test_pr_url_from_output(self):
         ex = GptmeExtractor("c")
         ex.feed(gptme_msg("assistant", '\n@shell(call_1): {"command": "gh pr create --fill"}'))
