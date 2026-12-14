@@ -827,7 +827,14 @@ def post_session(
     #
     # The commit hook writes the harness-native id when no agent id was mapped
     # (interactive sessions, a launcher mapping not yet written): own it too.
-    own_aliases = (harness_session_id, cc_session_uuid, native_id_from_trajectory(trajectory_path))
+    # Only ids bound to this session: the explicit harness_session_id and the
+    # id its own transcript is named by. Never the CC_SESSION_ID env default,
+    # which a nested session inherits from its launcher, and never a
+    # transcript that identity validation rejected.
+    own_aliases = (
+        harness_session_id,
+        None if trajectory_rejection else native_id_from_trajectory(trajectory_path),
+    )
     # Capture caller-supplied deliverables *before* any merge so the outcome
     # override below (no-trajectory fallback) sees only pre-trajectory items.
     caller_deliverables: list[str] = list(deliverables) if deliverables else []

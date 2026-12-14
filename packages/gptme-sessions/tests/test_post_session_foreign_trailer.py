@@ -220,3 +220,24 @@ def test_codex_thread_id_trailer_is_owned_via_rollout_name(tmp_path: Path):
             commit_trailers={sha: [thread]},
         )
     assert sha[:10] in " ".join(result.record.deliverables)
+
+
+def test_inherited_cc_session_id_env_is_not_an_alias(tmp_path: Path, monkeypatch):
+    """A nested worker's inherited CC_SESSION_ID names the outer session."""
+    monkeypatch.setenv("CC_SESSION_ID", "outer-uuid")
+    store = SessionStore(sessions_dir=tmp_path)
+    fake_traj = tmp_path / "trajectory.jsonl"
+    fake_traj.write_text("")
+    sha = "abc1234567890abcdef1234567890abcdef1234"
+    with patch.object(_post_session_mod, "extract_from_path", return_value=_signals([])):
+        result = post_session(
+            store=store,
+            harness="claude-code",
+            model="claude-sonnet-5-5",
+            session_id="nested-1",
+            duration_seconds=1500,
+            trajectory_path=fake_traj,
+            deliverables=[sha],
+            commit_trailers={sha: ["outer-uuid"]},
+        )
+    assert sha[:10] not in " ".join(result.record.deliverables)

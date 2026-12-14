@@ -451,8 +451,13 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
     # --- Step 1: trailer-first (strongest evidence) ---------------------------
     if att.trailer_session_id:
         trailer = att.trailer_session_id
+        native = trailer.strip().lower()
         matching = next((w for w in windows if w.session_id == trailer), None) or next(
-            (w for w in windows if w.harness_session_id and w.harness_session_id == trailer),
+            (
+                w
+                for w in windows
+                if w.harness_session_id and w.harness_session_id.strip().lower() == native
+            ),
             None,
         )
         att.method = "trailer"

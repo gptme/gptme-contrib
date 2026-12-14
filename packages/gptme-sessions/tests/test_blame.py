@@ -830,7 +830,7 @@ def test_attribute_native_id_trailer_resolves_to_record():
     w = _window(session_id="bob-21e9")
     w.harness_session_id = "0f2c9a1e-1111-4222-8333-944455556666"
     a = _att("2026-06-01T08:00:00+00:00")
-    a.trailer_session_id = "0f2c9a1e-1111-4222-8333-944455556666"
+    a.trailer_session_id = "0F2C9A1E-1111-4222-8333-944455556666"
     attribute(a, [_window(session_id="other"), w])
     assert a.session_id == "bob-21e9"
     assert a.method == "trailer"
