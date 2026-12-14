@@ -1135,6 +1135,46 @@ def discover_agy_sessions(
     return [path for _, path in sorted(sessions_with_dates)]
 
 
+def discover_grok_sessions(
+    start: date,
+    end: date,
+    grok_dir: Path | None = None,
+) -> list[Path]:
+    """Find captured Grok Build stream-json trajectories within a date range.
+
+    Grok Build has no native transcript location; launchers capture its
+    stream-json output themselves. Scans ``*.jsonl`` directly under the
+    directory named by ``GROK_TRAJECTORY_DIR`` (or *grok_dir*). Without either,
+    nothing is discovered.
+
+    The stream lines carry no timestamps, so the file's modification date
+    (the session's last write) is used for the range filter.
+
+    Returns sorted list of trajectory paths.
+    """
+    if grok_dir is None:
+        env_dir = os.environ.get("GROK_TRAJECTORY_DIR")
+        if not env_dir:
+            return []
+        grok_dir = Path(env_dir).expanduser()
+    if not grok_dir.is_dir():
+        logger.debug("Grok trajectory directory does not exist: %s", grok_dir)
+        return []
+
+    sessions_with_dates: list[tuple[date, Path]] = []
+    try:
+        for path in grok_dir.glob("*.jsonl"):
+            try:
+                modified = datetime.fromtimestamp(path.stat().st_mtime).date()
+            except OSError:
+                continue
+            if start <= modified <= end:
+                sessions_with_dates.append((modified, path))
+    except PermissionError:
+        logger.debug("Permission denied reading: %s", grok_dir)
+    return [path for _, path in sorted(sessions_with_dates)]
+
+
 def discover_copilot_sessions(
     start: date,
     end: date,

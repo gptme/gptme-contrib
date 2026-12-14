@@ -38,6 +38,7 @@ from .discovery import (
     discover_copilot_sessions,
     discover_gptme_sessions,
     discover_agy_sessions,
+    discover_grok_sessions,
     discover_pi_sessions,
 )
 from .record import SessionRecord
@@ -349,6 +350,7 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "copilot": lambda start, end: discover_copilot_sessions(start, end),
     "pi": lambda start, end: discover_pi_sessions(start, end),
     "agy": lambda start, end: discover_agy_sessions(start, end),
+    "grok": lambda start, end: discover_grok_sessions(start, end),
 }
 
 
