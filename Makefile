@@ -143,10 +143,23 @@ test-changed-packages:  ## Run tests only for packages/plugins changed since BAS
 		echo "$$CHANGED" | sed 's/^/  /'; \
 		failed=; \
 		for dir in $$CHANGED; do \
+			name=$$(basename "$$dir"); \
+			case "$$dir" in \
+				plugins/*) excludes="$(EXCLUDE_PLUGINS)"; exclude_var=EXCLUDE_PLUGINS ;; \
+				*) excludes="$(EXCLUDE_PACKAGES)"; exclude_var=EXCLUDE_PACKAGES ;; \
+			esac; \
+			skip=false; \
+			for ex in $$excludes; do \
+				if [ "$$name" = "$$ex" ]; then skip=true; break; fi; \
+			done; \
+			if [ "$$skip" = "true" ]; then \
+				printf '\n=== Skipping %s (listed in %s) ===\n' "$$name" "$$exclude_var"; \
+				continue; \
+			fi; \
 			printf '\n=== Testing %s (changed) ===\n' "$$dir"; \
 			case "$$dir" in \
-				plugins/*) $(MAKE) test-plugin PLUGIN=$$(basename $$dir) || failed=1 ;; \
-				*) $(MAKE) test-package PKG=$$(basename $$dir) || failed=1 ;; \
+				plugins/*) $(MAKE) test-plugin PLUGIN=$$name || failed=1 ;; \
+				*) $(MAKE) test-package PKG=$$name || failed=1 ;; \
 			esac; \
 		done; \
 		if [ -n "$$failed" ]; then exit 1; fi; \
