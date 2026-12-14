@@ -35,8 +35,8 @@ _MAX_RESULTS = 5
 _MAX_SNIPPET = 400
 # A lookup that names exactly one file is a read of that file. Its query terms
 # usually describe the file ("standup brief"), not a passage in it, so a
-# 400-char anchored window lands on metadata. Prefer the head when it also
-# contains the matching window; keep later implementation passages visible.
+# 400-char anchored window lands on metadata. Always include the head, keeping
+# later implementation passages visible within the same excerpt budget.
 _MAX_PINNED_EXCERPT = 2000
 _MAX_FILES = 80
 _MAX_FILE_BYTES = 200_000
@@ -841,15 +841,19 @@ def _format_result(
             if term in offsets:
                 start = max(0, offsets[term] - 80)
                 break
+    prefix = ""
     if max_chars > _MAX_SNIPPET:
-        # Prefer the pinned file's head only if it includes the whole matching
-        # window. Otherwise retain the bounded passage, including its context.
+        # Keep the head even when descriptive terms match trailing metadata.
+        # Reserve a normal passage for a late match rather than losing either.
         if min(len(content), start + _MAX_SNIPPET) <= max_chars:
             start = 0
         else:
+            prefix = content[: max_chars - _MAX_SNIPPET] + "…"
             max_chars = _MAX_SNIPPET
     snippet = content[start : start + max_chars]
-    if start:
+    if prefix:
+        snippet = prefix + snippet
+    elif start:
         snippet = "…" + snippet
     if len(content) > start + max_chars:
         snippet = snippet.rstrip() + "…"

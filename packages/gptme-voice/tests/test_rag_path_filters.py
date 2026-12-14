@@ -736,12 +736,20 @@ BRIEF_WITH_TRAILING_METADATA = (
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("lexical")
+@pytest.mark.parametrize("filler_lines", [60, 200])
 async def test_exactly_named_file_returns_its_head_not_trailing_metadata(
     corpus: Path,
+    filler_lines: int,
 ) -> None:
     # 2026-12-14 call: the query described the file, so the anchored window
     # landed on the brief's trailing log_path and the model needed a subagent.
-    write(corpus, "state/standup-brief.json", BRIEF_WITH_TRAILING_METADATA)
+    write(
+        corpus,
+        "state/standup-brief.json",
+        BRIEF_WITH_TRAILING_METADATA.replace(
+            '  "filler": "x",\n' * 60, '  "filler": "x",\n' * filler_lines
+        ),
+    )
     result = await VoiceRag(str(corpus), enabled=True).search(
         "standup brief today items blockers",
         include_paths=["state/standup-brief.json"],
@@ -750,7 +758,7 @@ async def test_exactly_named_file_returns_its_head_not_trailing_metadata(
     snippet = result["results"][0]["snippet"]
     assert snippet.startswith('{\n  "opener"')
     assert "Tag the research release today" in snippet
-    assert len(snippet) <= 2001
+    assert len(snippet) <= 2002
 
 
 @pytest.mark.asyncio
@@ -778,8 +786,9 @@ async def test_exactly_named_file_preserves_targeted_passages(
         assert snippet.startswith(header)
         assert len(snippet) <= 2001
     else:
-        assert snippet.startswith("…")
-        assert len(snippet) <= 402
+        assert snippet.startswith(header)
+        assert "…" in snippet
+        assert len(snippet) <= 2002
 
 
 @pytest.mark.asyncio
