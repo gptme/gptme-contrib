@@ -26,6 +26,13 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
+from .call_record import (
+    MAX_TOOL_ARGUMENTS_CHARS,
+    MAX_TOOL_RESULT_CHARS,
+    SUBAGENT_RESULT_KEYS,
+    bounded_json,
+    utc_now_iso,
+)
 from .planned_calls import DeferOnce
 from .subagent_progress import (
     MAX_PROGRESS_LINES,
@@ -47,6 +54,7 @@ _T = TypeVar("_T")
 
 # Max task-description length to echo back when reporting status
 _MAX_TASK_PREVIEW = 120
+
 
 # Tools that do real work for the caller, so an attempt deserves the rising
 # activity cue. Observation/status tools stay silent (they are not attempts),
@@ -373,6 +381,7 @@ class GptmeToolBridge:
         self._pending_tasks: dict[str, PendingTask] = {}
         self._task_counter = 0
         self._completed_timings: list[dict[str, object]] = []
+        self._tool_calls: list[dict[str, object]] = []
         self._cue_tasks: set[asyncio.Task[None]] = set()
         # Short-lived buffer of recently-completed tasks so subagent_status can
         # distinguish "timed out" from "succeeded" from "never started".
@@ -1228,7 +1237,44 @@ class GptmeToolBridge:
         return {"task_id": task_id, "cancelled": entry.task.cancelled()}
 
     async def handle_function_call(self, name: str, arguments: dict) -> dict:
-        """Handle an OpenAI function call.
+        """Handle an OpenAI function call and record it for the call archive.
+
+        Each call becomes one bounded ``tool_calls`` item (time, name,
+        arguments, status, duration and a result summary), so a call record
+        shows what the agent did, not only what was said (gptme-contrib#3221).
+        """
+        started = time.monotonic()
+        item: dict[str, object] = {
+            "at": utc_now_iso(),
+            "name": name,
+            "arguments": bounded_json(arguments, MAX_TOOL_ARGUMENTS_CHARS),
+        }
+        self._tool_calls.append(item)
+        try:
+            result = await self._dispatch_function_call(name, arguments)
+        except asyncio.CancelledError:
+            item["status"] = "cancelled"
+            raise
+        except Exception:
+            item["status"] = "error"
+            raise
+        finally:
+            item["duration_s"] = round(time.monotonic() - started, 3)
+        is_error = isinstance(result, dict) and "error" in result
+        item["status"] = "error" if is_error else "ok"
+        item["result"] = bounded_json(result, MAX_TOOL_RESULT_CHARS)
+        if name == "subagent" and isinstance(result, dict):
+            for key in SUBAGENT_RESULT_KEYS:
+                if result.get(key) is not None:
+                    item[key] = result[key]
+        return result
+
+    def get_tool_calls(self) -> list[dict[str, object]]:
+        """Return a copy of this call's recorded tool-call items."""
+        return [dict(item) for item in self._tool_calls]
+
+    async def _dispatch_function_call(self, name: str, arguments: dict) -> dict:
+        """Dispatch one OpenAI function call.
 
         Dispatches subagent tasks asynchronously and returns immediately.
         """

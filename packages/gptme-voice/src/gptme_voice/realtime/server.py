@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -47,6 +47,7 @@ from .browser_call import (  # noqa: F401 - re-exported: /local and tests use th
     _probe_reporting,
     _same_dir,
 )
+from .call_record import turn_payload, utc_now_iso
 
 # Used by browser_call via this module (and patched here in tests).
 from .conversation_link import (  # noqa: F401
@@ -266,6 +267,10 @@ class TranscriptTurn:
     role: str
     text: str
     item_id: str | None = None
+    # ISO UTC time the utterance began; None for turns recorded before it was
+    # tracked. Places tool_calls between speech turns (gptme-contrib#3221).
+    # Metadata, not identity: two turns with the same speech compare equal.
+    at: str | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -276,6 +281,8 @@ class RecentCallRecord:
     transcript: list[TranscriptTurn]
     metadata: dict[str, str]
     subagent_timings: list[dict[str, object]] = field(default_factory=list)
+    # Realtime tool calls in dispatch order (gptme-contrib#3221).
+    tool_calls: list[dict[str, object]] = field(default_factory=list)
     archive_record_paths: list[str] = field(default_factory=list)
     pending_post_call_unit: str | None = None
     call_group_id: str | None = None
@@ -712,7 +719,7 @@ def _append_transcript_turn(
             if turn.role == role and turn.item_id == item_id:
                 if len(cleaned) >= len(turn.text):
                     transcript[index] = TranscriptTurn(
-                        role=role, text=cleaned, item_id=item_id
+                        role=role, text=cleaned, item_id=item_id, at=turn.at
                     )
                 return  # same item_id — never append a second entry regardless
 
@@ -729,9 +736,13 @@ def _append_transcript_turn(
     )
 
     if is_continuation:
-        transcript[-1] = TranscriptTurn(role=role, text=cleaned, item_id=item_id)
+        transcript[-1] = TranscriptTurn(
+            role=role, text=cleaned, item_id=item_id, at=transcript[-1].at
+        )
     else:
-        transcript.append(TranscriptTurn(role=role, text=cleaned, item_id=item_id))
+        transcript.append(
+            TranscriptTurn(role=role, text=cleaned, item_id=item_id, at=utc_now_iso())
+        )
 
 
 def _normalize_transcript_text(text: str) -> str:
@@ -1432,13 +1443,15 @@ class VoiceServer:
             "caller_id": record.caller_id,
             "source": record.source,
             "ended_at": record.ended_at,
-            "transcript": [asdict(turn) for turn in record.transcript],
+            "transcript": [turn_payload(turn) for turn in record.transcript],
             "metadata": record.metadata,
         }
         if record.started_at is not None:
             payload["started_at"] = record.started_at
         if record.subagent_timings:
             payload["subagent_timings"] = record.subagent_timings
+        if record.tool_calls:
+            payload["tool_calls"] = record.tool_calls
         if include_pending_state and record.archive_record_paths:
             payload["archive_record_paths"] = record.archive_record_paths
         if record.call_group_id:
@@ -1491,6 +1504,7 @@ class VoiceServer:
                         role=item["role"],
                         text=item["text"],
                         item_id=item.get("item_id"),
+                        at=item.get("at") if isinstance(item.get("at"), str) else None,
                     )
                     for item in payload.get("transcript", [])
                     if item.get("role") and item.get("text")
@@ -1498,6 +1512,10 @@ class VoiceServer:
                 raw_timings = payload.get("subagent_timings") or []
                 subagent_timings = [
                     dict(item) for item in raw_timings if isinstance(item, dict)
+                ]
+                raw_tool_calls = payload.get("tool_calls") or []
+                tool_calls = [
+                    dict(item) for item in raw_tool_calls if isinstance(item, dict)
                 ]
                 raw_archive_paths = payload.get("archive_record_paths") or []
                 raw_started_at = payload.get("started_at")
@@ -1512,6 +1530,7 @@ class VoiceServer:
                         if value is not None
                     },
                     subagent_timings=subagent_timings,
+                    tool_calls=tool_calls,
                     archive_record_paths=[
                         str(path)
                         for path in raw_archive_paths
@@ -2561,11 +2580,16 @@ class VoiceServer:
         started_at: float | None = None,
     ) -> None:
         subagent_timings: list[dict[str, object]] = []
+        tool_calls: list[dict[str, object]] = []
         if tool_bridge is not None:
             try:
                 subagent_timings = tool_bridge.get_timings()
             except Exception as exc:  # defensive: never block archival on telemetry
                 logger.warning("Failed to collect subagent timings: %s", exc)
+            try:
+                tool_calls = tool_bridge.get_tool_calls()
+            except Exception as exc:  # defensive: never block archival on telemetry
+                logger.warning("Failed to collect tool calls: %s", exc)
 
         cleaned_metadata = {k: v for k, v in metadata.items() if v}
         cleaned_metadata.setdefault("remote_party", caller_id)
@@ -2578,6 +2602,7 @@ class VoiceServer:
             transcript=transcript,
             metadata=cleaned_metadata,
             subagent_timings=subagent_timings,
+            tool_calls=tool_calls,
             started_at=started_at,
         )
         call_group_id = self._pending_call_groups.get(caller_id)
