@@ -182,7 +182,7 @@ class GitWatcher:
                 # appended to its reflog after the previous sweep began, so
                 # older reflogs hold nothing new. Returning them anyway put
                 # every remote branch of every repo into ``_logs`` and
-                # ``_reported`` (34k entries, +126 MB RSS on Bob's host).
+                # ``_reported`` (34k entries, +126 MB RSS on a large agent host).
                 floor_ns = (previous_sweep - self.slack) * 1e9
                 retry = {p for p in self._retry if p.is_relative_to(logs_root)}
                 self._retry.difference_update(retry)
