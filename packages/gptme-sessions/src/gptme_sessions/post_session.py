@@ -894,7 +894,9 @@ def post_session(
         # trajectories cannot validate caller SHAs, so untagged shared-range
         # commits are ambiguous and dropped unless a Git-Session-Id trailer
         # proves ownership.
-        if traj_deliverables:
+        # Removing foreign evidence must not turn an authoritative trajectory
+        # into an empty-trajectory fallback that trusts unobserved caller SHAs.
+        if traj_deliverables or foreign_traj:
             traj_sha_prefixes = _extract_traj_sha_prefixes(traj_deliverables)
             if traj_sha_prefixes:
                 # Trajectory has commit SHAs — validate caller SHAs against them
@@ -955,7 +957,7 @@ def post_session(
                     )
                 )
             else:
-                # Trajectory has file paths but no commit SHA. Untagged caller
+                # Trajectory has no surviving commit SHA. Untagged caller
                 # SHAs from a shared git range are ambiguous, not owned
                 # (ErikBjare/bob session 73be). Keep trajectory files and only
                 # those caller SHAs whose Git-Session-Id trailer matches.
@@ -999,7 +1001,7 @@ def post_session(
                 if dropped_ambiguous or dropped_foreign:
                     logger.warning(
                         "Dropping %d ambiguous and %d foreign git-range commit(s); "
-                        "trajectory has file edits but no commit SHA: %s",
+                        "trajectory has no surviving commit SHA: %s",
                         len(dropped_ambiguous),
                         len(dropped_foreign),
                         (dropped_ambiguous + dropped_foreign)[:5],
