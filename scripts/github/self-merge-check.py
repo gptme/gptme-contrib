@@ -63,8 +63,10 @@ falls back to requiring Greptile rather than approving:
   Deliberately not env-overridable, unlike the Greptile floor.
 - the review covers the current head (see "Review evidence and rebases"; a
   review of a different change says nothing about the code about to merge)
-- consensus is present and undegraded — no lost passes, no lost fan-out jobs, no
-  clamped agreement threshold. A complete single pass (1/1) qualifies. A degraded
+- consensus is present and undegraded — no lost fan-out jobs, no clamped
+  agreement threshold, and no lost pass unless the agreement threshold is 1 (a
+  lost pass under agreement >= 2 turns the filter into 2-of-2 and drops findings
+  that master's gate would have kept). A complete single pass (1/1) qualifies. A degraded
   run reached its score on less evidence than it asked for, which is exactly the
   recall failure. A **missing** consensus
   record means no consensus stage ran at all (the hourly sweep's single-pass
@@ -1779,7 +1781,11 @@ def _consensus_shortfall(consensus: Any, sharded: Any = None) -> str | None:
     """Why a review's consensus is not trustworthy evidence, or None if it is.
 
     Rejects incomplete answered passes, a *clamped* agreement threshold and a
-    run where nothing at all answered. A wholly lost pass alone is not a refusal:
+    run where nothing at all answered. A wholly lost pass is a refusal when the
+    agreement threshold is >= 2 (the surviving passes become a stricter
+    "2-of-N-1" filter than the one requested, so a finding seen by one surviving
+    pass is dropped); at threshold 1 no finding is filtered by agreement, so the
+    complete answered passes are evidence (Erik, 2026-11-24):
 
     - lost jobs: a pass counts as "answered" when any single one of its aspect
       jobs returns, so a wave can lose two thirds of its jobs and still report
@@ -1818,7 +1824,19 @@ def _consensus_shortfall(consensus: Any, sharded: Any = None) -> str | None:
             for index, state in enumerate(shards, 1):
                 if shortfall := _consensus_shortfall(state):
                     return f"shard {index}: {shortfall}"
-            # min(pass counts)/sum(job counts) is not itself a fan-out run.
+            # The top-level counts are min(pass counts) / sum(job counts);
+            # a record that disagrees with its own shards is incoherent.
+            for key, agg in (
+                ("answered", min),
+                ("requested", min),
+                ("jobs_answered", sum),
+                ("jobs_requested", sum),
+            ):
+                values = [st.get(key) for st in shards]
+                if any(type(v) is not int for v in values):
+                    return f"shard consensus is missing {key}"
+                if agg(values) != _int(key):
+                    return f"consensus {key} disagrees with its shards"
             return None
         if answered < requested:
             return "lost pass in sharded review without per-shard consensus evidence"
@@ -1832,11 +1850,16 @@ def _consensus_shortfall(consensus: Any, sharded: Any = None) -> str | None:
     if answered > requested:
         return f"consensus has invalid pass counts ({answered}/{requested} answered)"
     if answered < requested:
-        # Decided loosening (single-complete-review-is-evidence): a lost pass is
-        # a count, not a quality signal. Accept it when every answered pass was
-        # complete. Job counts are aggregated across passes, so expect the
-        # answered passes' share of the requested jobs; if that share cannot be
-        # derived exactly, refuse rather than guess.
+        # Narrow reading of the 2026-11-24 rule: a lost pass is accepted only
+        # when agreement filters nothing (threshold 1); at >= 2 the survivors
+        # filter 2-of-(N-1), which needs Erik's decision. Job counts aggregate
+        # across passes: expect the answered passes' share, else refuse.
+        thresholds = (_int("min_agreement"), _int("min_agreement_requested"))
+        if None in thresholds or max(t for t in thresholds if t) > 1:
+            return (
+                f"consensus degraded ({answered}/{requested} passes answered, "
+                f"agreement threshold above 1 filters findings)"
+            )
         if jobs_requested % requested != 0:
             return (
                 f"consensus degraded ({answered}/{requested} passes answered, "

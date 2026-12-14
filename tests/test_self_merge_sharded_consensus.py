@@ -23,14 +23,20 @@ __all__ = ["gh_comments"]
 
 
 @pytest.mark.parametrize(
-    ("first_jobs", "second_passes", "second_jobs", "accepted"),
-    [(6, 2, 6, False), (9, 2, 6, True), (9, 0, 0, False)],
+    ("first_jobs", "second_passes", "second_jobs", "agreement", "accepted"),
+    [
+        (6, 2, 6, 1, False),
+        (9, 2, 6, 1, True),
+        (9, 0, 0, 1, False),
+        (9, 2, 6, 2, False),
+    ],
 )
 def test_sharded_lost_pass_checks_each_shard(
     gh_comments: Any,
     first_jobs: int,
     second_passes: int,
     second_jobs: int,
+    agreement: int,
     accepted: bool,
 ) -> None:
     """Use the producer's actual mixed min/sum accounting, not hand-built counts."""
@@ -41,8 +47,8 @@ def test_sharded_lost_pass_checks_each_shard(
             "consensus_passes": passes,
             "consensus_requested_jobs": 9,
             "consensus_answered_jobs": jobs,
-            "consensus_min_agreement_requested": 2,
-            "consensus_min_agreement": 2,
+            "consensus_min_agreement_requested": agreement,
+            "consensus_min_agreement": agreement,
         }
 
     merged = merge_shard_usage(
@@ -72,3 +78,42 @@ def test_legacy_sharded_lost_pass_without_shard_evidence_is_rejected(
     )
     assert status["accepted"] is False
     assert "shard" in status["detail"]
+
+
+def test_sharded_aggregate_must_match_its_shards(gh_comments: Any) -> None:
+    """The top-level counts are min(passes)/sum(jobs); a forged total is refused."""
+    shard = {
+        "requested": 3,
+        "answered": 3,
+        "jobs_requested": 9,
+        "jobs_answered": 9,
+        "min_agreement": 2,
+        "min_agreement_requested": 2,
+    }
+    consensus = dict(FULL_CONSENSUS, jobs_requested=18, jobs_answered=18)
+    ok = _status(
+        gh_comments,
+        [
+            _comment(
+                _marker(
+                    consensus=consensus,
+                    sharded={"shards": 2, "consensus": [shard, shard]},
+                )
+            )
+        ],
+    )
+    assert ok["accepted"] is True
+    forged = dict(consensus, jobs_answered=17)
+    bad = _status(
+        gh_comments,
+        [
+            _comment(
+                _marker(
+                    consensus=forged,
+                    sharded={"shards": 2, "consensus": [shard, shard]},
+                )
+            )
+        ],
+    )
+    assert bad["accepted"] is False
+    assert "disagrees with its shards" in bad["detail"]
