@@ -1,8 +1,10 @@
 from gptme_sessions.deliverables import (
     build_deliverable_detail,
     classify_commit_ownership,
+    parse_commit_deliverable,
     project_deliverable_details,
 )
+import pytest
 
 
 def test_classify_commit_ownership_trajectory_beats_missing_trailer():
@@ -52,6 +54,8 @@ def test_build_deliverable_detail_allows_explicit_kind_override():
         "kind": "commit",
         "provenance_class": "session_committed",
         "evidence": {"source": "trajectory", "tool_name": "shell"},
+        "sha": "abc1234",
+        "subject": "fix: ship thing",
     }
 
 
@@ -80,5 +84,33 @@ def test_project_deliverable_details_gap_fills_missing_entries():
             "kind": "commit",
             "provenance_class": "fallback_observed",
             "evidence": {"source": "projection_fallback"},
+            "sha": "abc1234567890abcdef1234567890abcdef1234",
         },
     ]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("ABC1234567", ("abc1234567", None)),
+        ("docs(voice): x (y) (ABC1234567)", ("abc1234567", "docs(voice): x (y)")),
+        ("(commit output truncated) (abc1234567)", ("abc1234567", None)),
+        ("(commit output truncated) [odT6YrUQ]", (None, None)),
+        ("src/app.py", (None, None)),
+        ("", (None, None)),
+    ],
+)
+def test_parse_commit_deliverable(value, expected):
+    assert parse_commit_deliverable(value) == expected
+
+
+def test_truncated_commit_detail_takes_subject_from_evidence():
+    detail = build_deliverable_detail(
+        "(commit output truncated) [odT6YrUQ]",
+        kind="commit",
+        provenance_class="session_committed",
+        evidence={"source": "trajectory", "subject": "chore: pm note"},
+    )
+
+    assert "sha" not in detail
+    assert detail["subject"] == "chore: pm note"

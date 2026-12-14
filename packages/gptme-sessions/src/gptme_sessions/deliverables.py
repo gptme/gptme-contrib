@@ -54,6 +54,32 @@ def classify_commit_ownership(
     return "ambiguous"
 
 
+TRUNCATED_COMMIT_PREFIX = "(commit output truncated)"
+
+
+def parse_commit_deliverable(value: str) -> tuple[str | None, str | None]:
+    """Return ``(sha, subject)`` from a commit deliverable value.
+
+    Commit deliverables come as a bare SHA, ``<subject> (<sha>)`` scraped from
+    a transcript, or ``(commit output truncated) [<id>]`` with no SHA. Either
+    part may be None; the SHA is lowercased. Consumers should prefer the
+    structured ``sha``/``subject`` fields of ``deliverable_details`` and use
+    this only for rows written before those fields existed.
+    """
+    stripped = str(value or "").strip()
+    if looks_like_sha(stripped):
+        return stripped.lower(), None
+    if stripped.endswith(")") and "(" in stripped:
+        open_idx = stripped.rfind("(")
+        candidate = stripped[open_idx + 1 : -1]
+        if looks_like_sha(candidate):
+            subject = stripped[:open_idx].strip()
+            if subject == TRUNCATED_COMMIT_PREFIX:
+                subject = ""
+            return candidate.lower(), subject or None
+    return None, None
+
+
 def deliverable_kind(value: str) -> str:
     """Infer the deliverable kind for file, commit, and PR-style values."""
     stripped = value.strip()
@@ -81,12 +107,21 @@ def build_deliverable_detail(
     compact_evidence = {
         key: val for key, val in evidence.items() if val not in (None, "", [], {}, ())
     }
-    return {
+    resolved_kind = kind or deliverable_kind(value)
+    detail: dict[str, Any] = {
         "value": value,
-        "kind": kind or deliverable_kind(value),
+        "kind": resolved_kind,
         "provenance_class": provenance_class,
         "evidence": compact_evidence,
     }
+    if resolved_kind == "commit":
+        sha, subject = parse_commit_deliverable(value)
+        evidence_subject = str(compact_evidence.get("subject") or "").strip()
+        if sha:
+            detail["sha"] = sha
+        if subject or evidence_subject:
+            detail["subject"] = subject or evidence_subject
+    return detail
 
 
 def project_deliverable_details(
