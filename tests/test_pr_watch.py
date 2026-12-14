@@ -886,13 +886,18 @@ def test_startup_retries_a_503_then_watches(
 def test_startup_retries_network_errors_and_user_5xx(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import http.client
     import urllib.error
 
     gh = FakeGitHub(
         [page([])],
         errors={
             "user": [http_error(502)],
-            "repos/o/r/pulls/1": [urllib.error.URLError("boom"), TimeoutError("slow")],
+            "repos/o/r/pulls/1": [
+                urllib.error.URLError("boom"),
+                TimeoutError("slow"),
+                http.client.IncompleteRead(b'{"head'),
+            ],
         },
     )
     monkeypatch.setattr(pr_watch, "time", FakeClock())
@@ -901,6 +906,7 @@ def test_startup_retries_network_errors_and_user_5xx(
     assert cap.out.startswith("WATCH o/r#1 open")
     assert [line.split(" (")[0] for line in retry_lines(cap.err)] == [
         "reading the user failed",
+        "o/r#1 failed",
         "o/r#1 failed",
         "o/r#1 failed",
     ]

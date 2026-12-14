@@ -51,7 +51,7 @@ own comments, but its later merge or close is still reported.
 
 Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
 line (so the watcher wakes) and exits 1. At startup a transient error (5xx,
-network) is retried up to 5 times, 10 s apart doubling to 60 s, logged to stderr;
+network) is tried up to 5 times, 10 s apart doubling to 60 s, logged to stderr;
 any other startup error is an ERROR at once.
 
 Unresolved review threads. The REST polls only report what changes after the
@@ -76,6 +76,7 @@ stops the watch.
 
 import argparse
 import html
+import http.client
 import json
 import re
 import subprocess
@@ -225,10 +226,20 @@ def rate_limit_wait(e: Exception) -> float | None:
 
 
 def transient(e: Exception) -> bool:
-    """A failure a later try may not hit: HTTP 5xx, URLError, timeouts, dropped connections."""
+    """A failure a later try may not hit: HTTP 5xx, URLError, timeouts, dropped connections.
+
+    http.client.HTTPException covers a body cut off mid-read (IncompleteRead), which
+    json.load raises after urlopen has returned, outside any URLError wrapping.
+    """
     if isinstance(e, urllib.error.HTTPError):  # an HTTPError is also a URLError
         return e.code >= 500
-    return isinstance(e, urllib.error.URLError | TimeoutError | ConnectionError)
+    return isinstance(
+        e,
+        urllib.error.URLError
+        | TimeoutError
+        | ConnectionError
+        | http.client.HTTPException,
+    )
 
 
 def with_backoff(fn: Callable[[], T], deadline: float, what: str = "request") -> T:
