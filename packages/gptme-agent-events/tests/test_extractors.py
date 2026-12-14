@@ -277,6 +277,24 @@ class TestLandingDetail:
             "sha": "abcdef1",
         }
 
+    @pytest.mark.parametrize(
+        ("output", "sha"),
+        [
+            ("To github.com:gptme/gptme.git\n   1a2b3c4..abcdef123  main -> main", "abcdef123"),
+            (" + 1a2b3c4...abcdef123 main -> main (forced update)", "abcdef123"),
+            (" * [new branch]      feat -> feat", None),
+            ("Everything up-to-date", None),
+            # `git push --all` updates several refs: no single identity is asserted.
+            (
+                "   aaaaaaa..bbbbbbb  main -> main\n   ccccccc..ddddddd  dev -> dev",
+                None,
+            ),
+        ],
+    )
+    def test_push_sha_from_range(self, tmp_path, output, sha):
+        detail = landing_detail("push", "git push", str(tmp_path), output)
+        assert detail.get("sha") == sha
+
     def test_pr_url_from_output(self):
         ex = GptmeExtractor("c")
         ex.feed(gptme_msg("assistant", '\n@shell(call_1): {"command": "gh pr create --fill"}'))

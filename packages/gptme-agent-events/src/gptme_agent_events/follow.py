@@ -318,7 +318,7 @@ class Follower:
         # Recently reported commits (time, common dir, full sha), from the
         # reflog or from shell evidence alone: the other side arriving later,
         # or a second shell report of the same commit, is a duplicate.
-        self._git_emitted: list[tuple[float, Path, str]] = []
+        self._git_emitted: list[tuple[float, Path, str, str]] = []
         self.agent = agent
         self.active_window = active_window
         self.rescan_interval = rescan_interval
@@ -799,9 +799,9 @@ class Follower:
                 if repo != common or shell.kind != e.kind:
                     continue
                 sha = str(shell.detail.get("sha") or "")
-                # A commit hash is stronger evidence than proximity. Push output
-                # has no hash: only use a unique result in a short polling window.
-                if e.kind == "commit" and sha:
+                # A resolved hash is stronger evidence than proximity, for commits
+                # and for pushes that printed their `old..new` range.
+                if e.kind in ("commit", "push") and sha:
                     git_sha = self._commit_sha(common, e)
                     shell_sha = self._commit_sha(common, shell)
                     if git_sha is not None and shell_sha is not None:
@@ -861,8 +861,11 @@ class Follower:
         return kept
 
     def _commit_sha(self, common: Path, e: AgentEvent) -> str | None:
-        """Resolve only unambiguous commit hashes, never arbitrary revision syntax."""
-        sha = str(e.detail.get("sha") or "") if e.kind == "commit" else ""
+        """Resolve only unambiguous commit hashes, never arbitrary revision syntax.
+
+        A push's ``sha`` is the pushed tip, so the same resolution applies.
+        """
+        sha = str(e.detail.get("sha") or "") if e.kind in ("commit", "push") else ""
         if not 7 <= len(sha) <= 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
             return None
         return _git(["--git-dir", str(common), "rev-parse", "--verify", "-q", f"{sha}^{{commit}}"])
@@ -870,13 +873,18 @@ class Follower:
     def _mark_emitted(self, now: float, common: Path, e: AgentEvent) -> None:
         resolved = self._commit_sha(common, e)
         if resolved is not None:
-            self._git_emitted.append((now, common, resolved))
+            self._git_emitted.append((now, common, e.kind, resolved))
 
     def _emitted(self, common: Path, e: AgentEvent) -> bool:
-        """Whether commit ``e`` was already reported for the repo at ``common``."""
+        """Whether this event was already reported for the repo at ``common``.
+
+        Keyed by kind as well as sha: one commit can be both committed and
+        pushed, and the two landings are distinct events.
+        """
         sha = self._commit_sha(common, e)
         return sha is not None and any(
-            repo == common and done == sha for _, repo, done in self._git_emitted
+            repo == common and kind == e.kind and done == sha
+            for _, repo, kind, done in self._git_emitted
         )
 
     def run(self, interval: float = 0.5) -> Iterator[AgentEvent]:

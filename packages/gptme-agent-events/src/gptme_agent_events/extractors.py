@@ -25,6 +25,8 @@ from .event import AgentEvent, normalize_ts
 from .remote import github_remote_slug
 
 _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
+# `git push` reports each updated ref as `old..new` (or `old...new` when forced).
+_PUSH_RANGE_RE = re.compile(r"^\s*\+?\s*[0-9a-f]{7,40}\.\.\.?([0-9a-f]{7,40})\s", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
 
 
@@ -81,6 +83,15 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
         m = _COMMIT_LINE_RE.search(output)
         if m:
             detail["sha"] = m.group(1)
+    elif kind == "push":
+        # The pushed tip is the right-hand side of git's `old..new` line. Only a
+        # single unambiguous tip is used: `git push --all` updates several refs,
+        # and dedupe must never key on the wrong commit. No parseable range (new
+        # branch, already up to date) leaves the sha unset, so proximity pairing
+        # is unchanged.
+        tips = set(_PUSH_RANGE_RE.findall(output))
+        if len(tips) == 1:
+            detail["sha"] = tips.pop()
     return detail
 
 

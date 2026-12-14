@@ -341,3 +341,51 @@ def test_r1_5c_reflog_commit_not_repeated_when_tool_result_lags_past_two_minutes
     assert len(commits) == 1, [
         (e.session, e.detail.get("source"), e.detail.get("sha")) for e in commits
     ]
+
+
+# -- pushes -------------------------------------------------------------------
+
+
+def test_late_shell_push_not_reported_twice(repo):
+    """A push reflog flushed before the slow push's tool result is one landing."""
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    sha = commit(repo, "slow push", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)  # released from the reflog alone
+    now[0] += 150  # pre-push hook still running
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": sha[:7]},
+    )
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    pushes = [e for e in events if e.kind == "push"]
+    assert len(pushes) == 1, [
+        (e.session, e.detail.get("source"), e.detail.get("sha")) for e in pushes
+    ]
+
+
+def test_commit_and_push_of_one_sha_are_distinct_landings(repo):
+    """Dedupe is keyed by kind: a commit and its push are both reported."""
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "both", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    kinds = [e.kind for e in events]
+    assert kinds.count("commit") == 1
+    assert kinds.count("push") == 1
