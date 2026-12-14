@@ -482,6 +482,8 @@ def events(old: dict, new: dict) -> list[str]:
     return out
 
 
+# The verb of a COMMENT/REVIEW/INLINE line, after an optional "OWNER/REPO#N " tag.
+VERB_RE = re.compile(r"^((?:\S+#\d+ )?(?:COMMENT|REVIEW|INLINE) )(new|edited) by ")
 CANCELLED_RE = re.compile(r"^(.*?)CI-CANCELLED (\d+) check\(s\) on (\S+)$")
 
 
@@ -503,7 +505,9 @@ def coalesce(lines: list[str]) -> list[str]:
     created = {
         m.group(1)
         for line in lines
-        if " new by " in line and (m := re.search(r"\s(https://\S+)$", line))
+        if (v := VERB_RE.match(line))
+        and v.group(2) == "new"
+        and (m := re.search(r"\s(https://\S+)$", line))
     }
     out = []
     for i, line in enumerate(lines):
@@ -511,7 +515,7 @@ def coalesce(lines: list[str]) -> list[str]:
             if last[m.group(1)] == i:
                 # Created and then edited in one batch: it is still new to the reader.
                 if m.group(1) in created:
-                    line = line.replace(" edited by ", " new by ", 1)
+                    line = VERB_RE.sub(lambda v: f"{v.group(1)}new by ", line, count=1)
                 out.append(line)
         elif m := CANCELLED_RE.match(line):
             key = (m.group(1), m.group(3))
@@ -710,11 +714,13 @@ def main() -> int:
     held: list[str] = []
     held_since = 0.0
 
-    def flush() -> None:
+    def flush() -> bool:
         # One write, so an event-source tool delivers the batch as one wake.
-        if held:
-            print("\n".join(coalesce(held)), flush=True)
-            held.clear()
+        if not held:
+            return False
+        print("\n".join(coalesce(held)), flush=True)
+        held.clear()
+        return True
 
     while any(s["state"] == "open" for s in state.values()) and time.time() < deadline:
         time.sleep(a.settle if held and a.settle > 0 else a.interval)
@@ -729,7 +735,9 @@ def main() -> int:
                 if limited is not None:
                     # Shared token ran out of quota: back off until reset, not a failure.
                     pause = max(0.0, min(limited, deadline - time.time()))
-                    flush()  # don't hold a batch through the back-off
+                    # Don't hold a batch through the back-off; --once is done once it wrote.
+                    if flush() and a.once:
+                        return 0
                     print(
                         f"rate limited; waiting {pause:.0f}s",
                         file=sys.stderr,

@@ -612,3 +612,21 @@ def test_coalesce_keeps_new_for_a_comment_created_and_edited_in_one_batch() -> N
         "COMMENT edited by a: final  https://x/1",
     ]
     assert pr_watch.coalesce(lines) == ["COMMENT new by a: final  https://x/1"]
+
+
+def test_coalesce_ignores_new_by_inside_an_excerpt() -> None:
+    lines = [
+        "COMMENT edited by a: see the new by-law  https://x/1",
+        "COMMENT edited by a: final  https://x/1",
+    ]
+    assert pr_watch.coalesce(lines) == ["COMMENT edited by a: final  https://x/1"]
+
+
+def test_coalesce_keeps_new_with_a_repo_tag() -> None:
+    lines = [
+        "o/r#1 INLINE new by a [f:1]: draft  https://x/9",
+        "o/r#1 INLINE edited by a [f:1]: final  https://x/9",
+    ]
+    assert pr_watch.coalesce(lines) == [
+        "o/r#1 INLINE new by a [f:1]: final  https://x/9"
+    ]
