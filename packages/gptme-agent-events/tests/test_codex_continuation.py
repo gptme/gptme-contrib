@@ -136,3 +136,37 @@ def test_abandoned_yielded_command_expires(monkeypatch):
     # A poll after expiry has nothing to resume and lands nothing.
     ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
+
+
+def test_running_cell_with_two_commands_is_not_attributed_to_one_handle():
+    """A cell that resumed one command and runs another cannot pick a handle."""
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "git push origin master"});'
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    # The commit exited; the push yields a new session that owns only itself.
+    running = [json.dumps({"session_id": 9, "output": "pushing"})]
+    assert kinds(ex.feed(output("cell1", running))) == []
+    ex.feed(call("poll", "write_stdin", {"session_id": 9, "chars": ""}))
+    events = ex.feed(output("poll", result(0, "To github.com:o/r.git\n")))
+    assert kinds(events) == []
+
+
+def test_hyphenated_handle_id_matches():
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    # The structured output keeps the raw id; the poll's JS/JSON argument must
+    # tokenize it the same way or the continuation never matches.
+    running = [json.dumps({"session_id": "ab-12", "output": ""})]
+    assert kinds(ex.feed(output("start", running))) == []
+    ex.feed(call("poll", "write_stdin", {"session_id": "ab-12", "chars": ""}))
+    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == ["commit"]

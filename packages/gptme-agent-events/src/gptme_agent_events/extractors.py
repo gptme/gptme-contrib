@@ -335,11 +335,11 @@ _CODEX_WORKDIR_RE = re.compile(
     r"""\bworkdir["']?\s*:\s*(["'])((?:\\.|(?!\1).)*)\1\s*(?=[,}])""", re.DOTALL
 )
 _CODEX_RUNNING_RE = re.compile(
-    r"^(?:Script running with (cell) ID|Process running with (session) ID)\s+(\w+)\b",
+    r"^(?:Script running with (cell) ID|Process running with (session) ID)\s+([\w.-]+)",
     re.MULTILINE,
 )
 # A continuation poll names the handle it resumes: write_stdin(session_id) or wait(cell_id).
-_CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?(\w+)""")
+_CODEX_HANDLE_RE = re.compile(r"""\b(session|cell)_id["']?\s*:\s*["']?([\w.-]+)""")
 # A yielded command that is never polled again (abandoned session, interrupted
 # turn, Codex restart) stops counting as open after this long, so a cold
 # follower can evict the extractor instead of retaining it indefinitely.
@@ -527,10 +527,13 @@ class CodexExtractor(Extractor):
                 # landings to reflogs rather than guessing.
                 entry = self._pending.pop(call_id, None)
                 resumed = self._resumed.pop(call_id, None)
-                if len(handles) == 1:
-                    carried = resumed if resumed is not None else entry
-                    if carried is not None:
-                        self._yielded[handles.pop()] = (carried, time.monotonic())
+                # Only one of the two may own the handle. When a cell both
+                # resumed a command and ran one of its own, the single handle
+                # cannot be attributed to either: leave both to reflogs.
+                if len(handles) == 1 and (entry is None) != (resumed is None):
+                    carried = entry if entry is not None else resumed
+                    assert carried is not None
+                    self._yielded[handles.pop()] = (carried, time.monotonic())
                 return []
             events = self._resumed_landed(ts, call_id, text)
             return events + self._result(ts, call_id, code is not None and code != 0, text)
