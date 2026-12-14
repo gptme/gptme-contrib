@@ -586,6 +586,19 @@ def test_conflicting_native_ids_give_no_trailer(tmp_path: Path) -> None:
     assert resolve_session_id(nested_cc, state_dir=tmp_path, proc_root=tmp_path) is None
     same = {"CC_SESSION_ID": "cc-1", "CLAUDE_CODE_SESSION_ID": "cc-1"}
     assert resolve_session_id(same, state_dir=tmp_path, proc_root=tmp_path) == "cc-1"
+    # The conflict is final: an outer ancestor's single id must not win
+    # (codex's own initial environ carries only the outer Claude Code id).
+    state = tmp_path / "state"
+    state.mkdir()
+    _process(tmp_path, 30, 20)
+    _process(
+        tmp_path, 20, 10, "CLAUDE_CODE_SESSION_ID=outer-cc\0CODEX_THREAD_ID=inner\0"
+    )
+    _process(tmp_path, 10, 1, "CLAUDE_CODE_SESSION_ID=outer-cc\0")
+    assert (
+        resolve_session_id(nested, state_dir=state, proc_root=tmp_path, pid=30) is None
+    )
+    assert resolve_session_id({}, state_dir=state, proc_root=tmp_path, pid=30) is None
     # A launcher mapping still resolves the nested case explicitly.
     (tmp_path / "outer-cc.json").write_text('{"agent_session_id": "mapped42"}')
     assert (

@@ -199,3 +199,24 @@ def test_native_id_trailer_is_owned_not_foreign(tmp_path: Path):
     assert own_sha[:10] in credited
     assert missed_sha[:10] in credited
     assert foreign_sha[:10] not in credited
+
+
+def test_codex_thread_id_trailer_is_owned_via_rollout_name(tmp_path: Path):
+    """Unmapped Codex commits carry CODEX_THREAD_ID, the rollout filename's id."""
+    store = SessionStore(sessions_dir=tmp_path)
+    thread = "01a226eb-2cd4-73e2-a891-af783146e6b8"
+    rollout = tmp_path / f"rollout-2026-12-14T10-00-00-{thread}.jsonl"
+    rollout.write_text("")
+    sha = "abc1234567890abcdef1234567890abcdef1234"
+    with patch.object(_post_session_mod, "extract_from_path", return_value=_signals([])):
+        result = post_session(
+            store=store,
+            harness="codex",
+            model="gpt-6.1",
+            session_id="bob-codex-1",
+            duration_seconds=1500,
+            trajectory_path=rollout,
+            deliverables=[sha],
+            commit_trailers={sha: [thread]},
+        )
+    assert sha[:10] in " ".join(result.record.deliverables)

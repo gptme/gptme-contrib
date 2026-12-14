@@ -852,3 +852,22 @@ def test_load_windows_reads_cc_session_uuid(tmp_path: Path):
     )
     [window] = load_windows(records)
     assert window.harness_session_id == "native-1"
+
+
+def test_load_windows_reads_codex_thread_id_from_rollout(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "bob-codex-1",
+                "harness": "codex",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "trajectory_path": "/h/.codex/sessions/2026/06/01/"
+                "rollout-2026-06-01T10-20-00-01a226eb-2cd4-73e2-a891-af783146e6b8.jsonl",
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id == "01a226eb-2cd4-73e2-a891-af783146e6b8"

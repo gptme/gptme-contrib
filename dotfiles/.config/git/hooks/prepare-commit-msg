@@ -65,7 +65,7 @@ def identity_from_env(
     return None
 
 
-def harness_id_from_env(env: dict[str, str]) -> str | None:
+def harness_id_from_env(env: dict[str, str]) -> tuple[bool, str | None]:
     """The harness-native session id, used only when nothing maps it.
 
     Harness ids are inherited: a Codex worker started from a Claude Code
@@ -73,13 +73,14 @@ def harness_id_from_env(env: dict[str, str]) -> str | None:
     CODEX_THREAD_ID, a nested Claude Code session keeps the launcher's
     CC_SESSION_ID. Which one is innermost is not knowable from the
     environment, so conflicting ids give no trailer rather than a guess.
+    Returns (any harness id present, the id or None when they conflict).
     """
     values = {
         value
         for value in (env.get(key, "").strip() for key in HARNESS_KEYS)
         if IDENTITY_RE.fullmatch(value)
     }
-    return values.pop() if len(values) == 1 else None
+    return bool(values), (values.pop() if len(values) == 1 else None)
 
 
 def resolve_session_id(
@@ -92,9 +93,13 @@ def resolve_session_id(
     identity = identity_from_env(env, state_dirs)
     if identity:
         return identity
-    fallback = harness_id_from_env(env)
+    # The nearest process carrying any harness id decides the fallback: when
+    # its ids conflict there is none, never an outer session further up.
+    has_native, fallback = harness_id_from_env(env)
     identity, ancestor_fallback = _from_ancestors(proc_root, state_dir, pid)
-    return identity or fallback or ancestor_fallback
+    if identity:
+        return identity
+    return fallback if has_native else ancestor_fallback
 
 
 def _from_ancestors(
@@ -102,7 +107,12 @@ def _from_ancestors(
     state_dir: Path | None,
     pid: int | None,
 ) -> tuple[str | None, str | None]:
-    """(agent id, nearest harness-native id) from same-cgroup ancestors."""
+    """(agent id, nearest ancestor's harness-native id) from same-cgroup ancestors.
+
+    The native id comes from the nearest ancestor carrying any harness id;
+    None when that ancestor's ids conflict.
+    """
+    has_native = False
     fallback: str | None = None
     # Unit names identify reusable lanes, not sessions. Only inspect ancestors
     # in the same cgroup; never infer authorship from another process in the lane.
@@ -140,7 +150,8 @@ def _from_ancestors(
         identity = identity_from_env(parent_env, parent_state_dirs)
         if identity:
             return identity, fallback
-        fallback = fallback or harness_id_from_env(parent_env)
+        if not has_native:
+            has_native, fallback = harness_id_from_env(parent_env)
     return None, fallback
 
 

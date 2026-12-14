@@ -35,6 +35,7 @@ from .deliverables import (
     build_deliverable_detail,
     classify_commit_ownership,
     looks_like_sha,
+    native_id_from_trajectory,
     own_session_ids,
     project_deliverable_details,
 )
@@ -826,7 +827,7 @@ def post_session(
     #
     # The commit hook writes the harness-native id when no agent id was mapped
     # (interactive sessions, a launcher mapping not yet written): own it too.
-    own_aliases = (harness_session_id, cc_session_uuid)
+    own_aliases = (harness_session_id, cc_session_uuid, native_id_from_trajectory(trajectory_path))
     # Capture caller-supplied deliverables *before* any merge so the outcome
     # override below (no-trajectory fallback) sees only pre-trajectory items.
     caller_deliverables: list[str] = list(deliverables) if deliverables else []

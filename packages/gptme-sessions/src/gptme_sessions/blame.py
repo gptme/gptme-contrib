@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .deliverables import native_id_from_trajectory
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -83,8 +85,8 @@ class SessionWindow:
     productivity: float | None
     journal_path: str | None
     model: str | None = None
-    # Harness-native id (Claude Code session UUID): the commit hook's trailer
-    # when no agent session id was mapped.
+    # Harness-native id (Claude Code session UUID, Codex thread id from the
+    # rollout filename): the commit hook's trailer when no agent id was mapped.
     harness_session_id: str | None = None
 
     def distance(self, when: datetime) -> timedelta:
@@ -404,7 +406,10 @@ def load_windows(records_path: Path) -> list[SessionWindow]:
                         productivity=grades.get("productivity"),
                         journal_path=rec.get("journal_path"),
                         model=rec.get("model"),
-                        harness_session_id=rec.get("cc_session_uuid") or None,
+                        harness_session_id=(
+                            rec.get("cc_session_uuid")
+                            or native_id_from_trajectory(rec.get("trajectory_path"))
+                        ),
                     )
                 )
     return windows
@@ -431,7 +436,8 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
     Priority:
     1. ``Git-Session-Id`` trailer (``att.trailer_session_id``): strongest evidence;
        beats any window match.  A trailer may also be a record's harness-native
-       id (``cc_session_uuid``); it then resolves to that record's session_id.
+       id (``cc_session_uuid``, or the Claude Code / Codex id in its
+       ``trajectory_path``); it then resolves to that record's session_id.
        When the trailer names a session not present in ``windows`` the metadata
        fields are left None but ``session_id`` is still set.
     2. Exact window match (distance == 0):

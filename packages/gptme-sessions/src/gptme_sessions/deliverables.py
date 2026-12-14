@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -25,6 +27,24 @@ def sha_in_traj_prefixes(sha: str, traj_sha_prefixes: set[str] | None) -> bool:
         return False
     sha_lower = sha.lower().strip()
     return any(sha_lower.startswith(prefix) for prefix in traj_sha_prefixes)
+
+
+_TRAJECTORY_UUID_RE = re.compile(
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", re.IGNORECASE
+)
+
+
+def native_id_from_trajectory(path: str | os.PathLike[str] | None) -> str | None:
+    """Harness-native session id named by a transcript file, if any.
+
+    Claude Code writes ``<session-uuid>.jsonl``; Codex writes
+    ``rollout-<timestamp>-<thread-id>.jsonl``. Both are the id the commit hook
+    falls back to when no agent session id was mapped.
+    """
+    if not path:
+        return None
+    match = _TRAJECTORY_UUID_RE.search(os.fspath(path))
+    return match.group(1).lower() if match else None
 
 
 def own_session_ids(session_id: str | None, aliases: Sequence[str | None] = ()) -> set[str]:
