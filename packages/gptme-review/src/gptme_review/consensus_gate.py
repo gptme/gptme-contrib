@@ -87,7 +87,7 @@ def consensus_shortfall(consensus: Any, sharded: Any = None) -> str | None:
         # filter 2-of-(N-1), which needs Erik's decision. Job counts aggregate
         # across passes: expect the answered passes' share, else refuse.
         thresholds = (_int("min_agreement"), _int("min_agreement_requested"))
-        if None in thresholds or max(t for t in thresholds if t) > 1:
+        if None in thresholds or max((t for t in thresholds if t), default=0) > 1:
             return (
                 f"consensus degraded ({answered}/{requested} passes answered, "
                 f"agreement threshold above 1 filters findings)"
