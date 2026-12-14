@@ -89,19 +89,48 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
         # new/deleted refs in the count: one shell event cannot identify a
         # multi-ref push even when all ranges name the same tip.
         updates = []
+        destination = ""
         in_push = False
         for line in output.splitlines():
             if line.startswith("To "):
+                destination = line[3:].strip()
                 in_push = True
-            elif in_push and line.startswith(" ") and " -> " in line:
-                updates.append(line)
+            elif in_push and line.startswith(" ") and (" -> " in line or "[deleted]" in line):
+                updates.append((destination, line))
             else:
                 in_push = False
         if len(updates) == 1:
-            match = _PUSH_RANGE_RE.match(updates[0])
+            destination, status = updates[0]
+            match = _PUSH_RANGE_RE.match(status)
             if match:
                 detail["sha"] = match.group(1)
+            # Keep only a remote-tracking ref, never a URL (possibly carrying
+            # credentials). Unknown/multi-ref destinations cannot deduplicate.
+            if directory and " -> " in status:
+                branch = status.split(" -> ", 1)[1].split()[0]
+                detail["ref"] = _push_ref(directory, destination, branch)
     return detail
+
+
+def _push_ref(directory: str, destination: str, branch: str) -> str:
+    """Map git's printed destination to exactly one configured push remote."""
+    try:
+        remotes = subprocess.run(
+            ["git", "-C", directory, "remote"], capture_output=True, text=True, timeout=5
+        ).stdout.splitlines()
+        matches = []
+        for remote in remotes:
+            urls = subprocess.run(
+                ["git", "-C", directory, "remote", "get-url", "--push", "--all", remote],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout.splitlines()
+            if destination in urls:
+                matches.append(remote)
+        return f"{matches[0]}/{branch}" if len(matches) == 1 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def result_text(content: Any) -> str:

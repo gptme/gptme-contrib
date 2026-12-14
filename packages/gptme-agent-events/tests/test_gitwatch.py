@@ -384,7 +384,7 @@ def test_follower_push_without_trailer_keeps_shell_attribution(repo, tmp_path):
         harness="gptme",
         session="pusher",
         tool="shell",
-        detail={"dir": str(repo)},
+        detail={"dir": str(repo), "ref": "origin/main"},
     )
     (event,) = f._with_git([shell], True)
     assert (event.kind, event.session, event.harness, event.tool) == (

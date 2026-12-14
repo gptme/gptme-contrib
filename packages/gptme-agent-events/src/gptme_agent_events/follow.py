@@ -318,7 +318,7 @@ class Follower:
         # Recently reported commits (time, common dir, full sha), from the
         # reflog or from shell evidence alone: the other side arriving later,
         # or a second shell report of the same commit, is a duplicate.
-        self._git_emitted: list[tuple[float, Path, str, str, bool]] = []
+        self._git_emitted: list[tuple[float, Path, str, str, bool, str]] = []
         self.agent = agent
         self.active_window = active_window
         self.rescan_interval = rescan_interval
@@ -798,6 +798,8 @@ class Follower:
                 when, repo, shell = item
                 if repo != common or shell.kind != e.kind:
                     continue
+                if e.kind == "push" and not self._same_push_destination(e, shell):
+                    continue
                 sha = str(shell.detail.get("sha") or "")
                 # A resolved hash is stronger evidence than proximity, for commits
                 # and for pushes that printed their `old..new` range.
@@ -826,6 +828,7 @@ class Follower:
                         for stamp, repo, other in batch
                         if repo == common
                         and other.kind == shell.kind
+                        and (other.kind != "push" or self._same_push_destination(other, shell))
                         and abs(when - stamp) <= 5
                         and (not other.session or other.session == shell.session)
                     ]
@@ -877,8 +880,20 @@ class Follower:
         resolved = self._commit_sha(common, e)
         if resolved is not None:
             self._git_emitted.append(
-                (now, common, e.kind, resolved, e.detail.get("source") == "git")
+                (
+                    now,
+                    common,
+                    e.kind,
+                    resolved,
+                    e.detail.get("source") == "git",
+                    str(e.detail.get("ref") or ""),
+                )
             )
+
+    @staticmethod
+    def _same_push_destination(a: AgentEvent, b: AgentEvent) -> bool:
+        """Unknown destinations are not evidence of the same push."""
+        return bool(a.detail.get("ref")) and a.detail.get("ref") == b.detail.get("ref")
 
     def _emitted(self, common: Path, e: AgentEvent) -> bool:
         """Match commits by identity, pushes one-to-one across sources.
@@ -891,11 +906,11 @@ class Follower:
         if sha is None:
             return False
         from_git = e.detail.get("source") == "git"
-        for i, (_, repo, kind, done, was_git) in enumerate(self._git_emitted):
+        for i, (_, repo, kind, done, was_git, ref) in enumerate(self._git_emitted):
             if repo != common or kind != e.kind or done != sha:
                 continue
             if e.kind == "push":
-                if from_git == was_git:
+                if from_git == was_git or not ref or ref != e.detail.get("ref"):
                     continue
                 del self._git_emitted[i]
             return True

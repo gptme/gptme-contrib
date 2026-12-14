@@ -364,7 +364,7 @@ def test_late_shell_push_not_reported_twice(repo):
         harness="claude-code",
         session="s",
         tool="Bash",
-        detail={"dir": str(repo), "sha": sha[:7]},
+        detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
     )
     events += f._with_git([shell], False)
     now[0] += 6
@@ -431,7 +431,7 @@ def test_shell_push_receipt_consumed_by_only_one_reflog(repo):
         ts=iso(NOW),
         harness="claude-code",
         session="s",
-        detail={"dir": str(repo), "sha": sha[:7]},
+        detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
     )
     events = follower._with_git([shell], False)
     now[0] += 6
@@ -456,10 +456,11 @@ def test_paired_push_does_not_hide_later_push_of_same_tip(repo):
         ts=iso(NOW),
         harness="claude-code",
         session="s",
-        detail={"dir": str(repo), "sha": sha[:7]},
+        detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
     )
     events = follower._with_git([shell], True)
     git("push", "-q", "origin", "HEAD:release", cwd=repo)
+    shell.detail["ref"] = "origin/release"
     events += follower._with_git([shell], True)
     now[0] += 6
     events += follower._with_git([], True)
@@ -482,9 +483,110 @@ def test_reflog_push_receipt_consumed_by_only_one_shell(repo):
             ts=iso(NOW),
             harness="claude-code",
             session="s",
-            detail={"dir": str(repo), "sha": sha[:7]},
+            detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
         )
         events += follower._with_git([shell], False)
         now[0] += 6
         events += follower._with_git([], False)
     assert len([e for e in events if e.kind == "push"]) == 2
+
+
+@pytest.mark.parametrize("shell_first", [True, False])
+@pytest.mark.parametrize("delay", [0, 20])
+def test_push_to_untracked_url_does_not_consume_named_remote_push(
+    repo, tmp_path, shell_first, delay
+):
+    """The same tip sent to a URL and origin is two pushes, in either order."""
+    from gptme_agent_events.extractors import landing_detail
+
+    other = tmp_path / "url.git"
+    git("init", "-q", "--bare", str(other), cwd=tmp_path)
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("push", "-q", str(other), "main", cwd=repo)
+    # Ignore the initial pushes, so both later updates print a range.
+    watcher.poll()
+    commit(repo, "shared tip")
+
+    def shell_push():
+        output = subprocess.run(
+            ["git", "push", str(other), "HEAD:main"],
+            cwd=repo,
+            env=ENV,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stderr
+        return AgentEvent(
+            kind="push",
+            ts=iso(NOW),
+            harness="claude-code",
+            session="s",
+            detail=landing_detail("push", f"git push {other} HEAD:main", str(repo), output),
+        )
+
+    events = []
+    if shell_first:
+        events += follower._with_git([shell_push()], True)
+    else:
+        git("push", "-q", "origin", "main", cwd=repo)
+        events += follower._with_git([], True)
+    now[0] += delay
+    events += follower._with_git([], True)
+    if shell_first:
+        git("push", "-q", "origin", "main", cwd=repo)
+        events += follower._with_git([], True)
+    else:
+        events += follower._with_git([shell_push()], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    pushes = [e for e in events if e.kind == "push"]
+    assert len(pushes) == 2, [(e.detail, e.session) for e in pushes]
+
+
+@pytest.mark.parametrize("shell_first", [True, False])
+def test_real_push_output_pairs_with_late_reflog_for_same_destination(repo, shell_first):
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "next")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert shell.detail["ref"] == "origin/main"
+    log = repo / ".git/logs/refs/remotes/origin/main"
+    saved = log.read_bytes()
+    if shell_first:
+        log.write_bytes(b"")
+    events = follower._with_git([shell] if shell_first else [], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    now[0] += 150
+    if shell_first:
+        log.write_bytes(saved)
+    events += follower._with_git([] if shell_first else [shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 1

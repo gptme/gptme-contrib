@@ -305,6 +305,14 @@ class TestLandingDetail:
             ),
             (" * [new branch]      feat -> feat", None),
             ("Everything up-to-date", None),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n" " - [deleted] old-branch",
+                None,
+            ),
+            (
+                "To /remote.git\n - [deleted] old-branch\n" "   1a2b3c4..abcdef123 main -> main",
+                None,
+            ),
             # `git push --all` updates several refs: no single identity is asserted.
             (
                 "   aaaaaaa..bbbbbbb  main -> main\n   ccccccc..ddddddd  dev -> dev",
@@ -315,6 +323,34 @@ class TestLandingDetail:
     def test_push_sha_from_range(self, tmp_path, output, sha):
         detail = landing_detail("push", "git push", str(tmp_path), output)
         assert detail.get("sha") == sha
+
+    def test_push_ref_from_configured_destination(self, tmp_path):
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "remote", "add", "origin", "/remote.git"], check=True
+        )
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == "origin/main"
+        detail = landing_detail(
+            "push",
+            "git push origin",
+            str(tmp_path),
+            "To /remote.git\n * [new branch] feat -> feat",
+        )
+        assert detail["ref"] == "origin/feat"
+        detail = landing_detail(
+            "push",
+            "git push",
+            str(tmp_path),
+            "To https://secret@example.com/other.git\n   1a2b3c4..abcdef123 main -> main",
+        )
+        assert detail["ref"] == ""
+        assert "secret" not in str(detail)
 
     def test_pr_url_from_output(self):
         ex = GptmeExtractor("c")
