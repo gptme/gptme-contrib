@@ -590,3 +590,39 @@ def test_real_push_output_pairs_with_late_reflog_for_same_destination(repo, shel
     now[0] += 6
     events += follower._with_git([], True)
     assert len([e for e in events if e.kind == "push"]) == 1
+
+
+def test_fast_push_to_ambiguous_destination_reported_once(repo):
+    """A destination no single remote names still pairs by proximity, as before #3204."""
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    # Same URL as origin: git's printed destination maps to two remotes.
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "next")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert "ref" not in shell.detail
+    events = follower._with_git([shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 1

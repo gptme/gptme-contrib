@@ -107,15 +107,23 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
             if match:
                 detail["sha"] = match.group(1)
             # Keep only a remote-tracking ref, never a URL (possibly carrying
-            # credentials). Unknown/multi-ref destinations cannot deduplicate.
+            # credentials). An unconfigured URL gets "": it leaves no reflog to
+            # pair with. A destination several remotes share gets no ref, so the
+            # follower pairs it by proximity as before instead of never.
             if directory and " -> " in status:
                 branch = status.split(" -> ", 1)[1].split()[0]
-                detail["ref"] = _push_ref(directory, destination, branch)
+                ref = _push_ref(directory, destination, branch)
+                if ref is not None:
+                    detail["ref"] = ref
     return detail
 
 
-def _push_ref(directory: str, destination: str, branch: str) -> str:
-    """Map git's printed destination to exactly one configured push remote."""
+def _push_ref(directory: str, destination: str, branch: str) -> str | None:
+    """Map git's printed destination to exactly one configured push remote.
+
+    "" when no remote pushes there; None when it is unknown which one did
+    (several remotes share the URL, or git failed).
+    """
     try:
         remotes = subprocess.run(
             ["git", "-C", directory, "remote"], capture_output=True, text=True, timeout=5
@@ -130,9 +138,11 @@ def _push_ref(directory: str, destination: str, branch: str) -> str:
             ).stdout.splitlines()
             if any(_without_userinfo(url) == destination for url in urls):
                 matches.append(remote)
-        return f"{matches[0]}/{branch}" if len(matches) == 1 else ""
+        if len(matches) > 1:
+            return None
+        return f"{matches[0]}/{branch}" if matches else ""
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
 
 
 def _without_userinfo(url: str) -> str:
