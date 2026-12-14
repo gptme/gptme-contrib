@@ -212,6 +212,10 @@ class GitWatcher:
                                 tracked is not None
                                 and (st.st_size != tracked[0] or st.st_ino != tracked[1])
                             )
+                            # Unknown logs have no offset to compare. Check their
+                            # bounded tail using reflog event time, without
+                            # retaining a cursor for cold historical branches.
+                            or (tracked is None and self._recent_remote_tail(Path(path), since))
                             or (
                                 retry
                                 and (
@@ -262,6 +266,28 @@ class GitWatcher:
                 self._read_error(error, log_dir)
                 continue
         return logs
+
+    def _recent_remote_tail(self, log: Path, since: float) -> bool:
+        """Detect recent pushes in an untracked log despite an old filesystem mtime."""
+        try:
+            with open(log, "rb") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                start = max(0, size - self.tail_bytes)
+                fh.seek(start)
+                data = fh.read(size - start)
+        except OSError as error:
+            self._read_error(error, log)
+            return False
+        lines = data[: data.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]
+        floor = since - self.slack
+        return any(
+            match is not None
+            and int(match.group(3)) >= floor
+            and match.group(6) == "update by push"
+            for match in (_REFLOG_RE.match(line) for line in lines)
+        )
 
     def _new_lines(self, log: Path, since: float) -> list[str]:
         try:

@@ -99,7 +99,9 @@ def test_full_sweep_skips_remote_reflogs_untouched_since_last_sweep(repo, tmp_pa
     git("remote", "set-url", "origin", str(remote), cwd=repo)
     commit(repo, "c1", "s1")
     git("push", "-q", "origin", "main", "main:stale/old", cwd=repo)
-    w = GitWatcher(slack=120)
+    # Make the reflog entries genuinely historical too, not just their mtime.
+    # A recent entry with an old mtime is exactly the clock-skew recovery case.
+    w = GitWatcher(slack=120, clock=lambda: time.time() + 3600)
     common = w.watch(str(repo))
     assert common is not None
     old = common / "logs" / "refs" / "remotes" / "origin" / "stale" / "old"
@@ -281,4 +283,42 @@ def test_full_sweep_reads_tracked_reflog_whose_mtime_lags_the_clock(repo, tmp_pa
     os.utime(log, ns=(hour_ago, hour_ago))
     assert [e.kind for e in w.poll()] == ["commit"]
     assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s2")]
+    assert w.poll(rediscover=True) == []
+
+
+@pytest.mark.parametrize("lost_cursor", [False, True])
+def test_full_sweep_reports_untracked_packed_reflog_with_old_mtime(repo, tmp_path, lost_cursor):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("pack-refs", "--all", "--prune", cwd=repo)
+    rd = common / "refs" / "remotes" / "origin"
+    if rd.exists():
+        rd.rmdir()
+    log = common / "logs" / "refs" / "remotes" / "origin" / "main"
+    if lost_cursor:
+        w.poll()
+        assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s1")]
+        # A removed/recreated log has lost its offset and replay guard.
+        w._logs.pop(log)
+        w._reported.pop(log)
+        commit(repo, "c2", "s2")
+        git("push", "-q", "origin", "main", cwd=repo)
+        git("pack-refs", "--all", "--prune", cwd=repo)
+        if rd.exists():
+            rd.rmdir()
+    hour_ago = int((w.clock() - 3600) * 1e9)
+    os.utime(log, ns=(hour_ago, hour_ago))
+    assert [e.kind for e in w.poll()] == ["commit"]
+    assert log not in w._logs
+    pushes = [(e.kind, e.session) for e in w.poll(rediscover=True)]
+    # Dropping both the cursor and replay guard intentionally loses knowledge
+    # of s1. Recovery replays that registration-window entry along with s2;
+    # pin the exact result rather than hiding the replay in a membership check.
+    assert pushes == ([("push", "s1"), ("push", "s2")] if lost_cursor else [("push", "s1")])
     assert w.poll(rediscover=True) == []
