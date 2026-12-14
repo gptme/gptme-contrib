@@ -46,7 +46,7 @@ def _git(repo: Path, *args: str) -> None:
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     shutil.copy(MAKEFILE, tmp_path / "Makefile")
-    for d in ("packages/pkg-a/tests", "plugins/plug-a/tests"):
+    for d in ("packages/pkg-a/tests", "plugins/plug-a/tests", "plugins/plug-b/tests"):
         (tmp_path / d).mkdir(parents=True)
         (tmp_path / d / "test_x.py").write_text("")
     _git(tmp_path, "init", "-q")
@@ -114,14 +114,32 @@ def test_fallback_runs_plugins_even_when_packages_fail(
     runner.write_text(
         "#!/bin/sh\n" 'echo "$1" >> invocations.log\n' '[ "$1" != test-packages ]\n'
     )
-    runner.chmod(0o755)
     paths = ("pyproject.toml",) if shared_config else ("README.md",)
+    # Run the stub through `sh` so the test does not depend on tmp_path being
+    # executable: CI runners and hardened boxes mount /tmp noexec, where
+    # `./run-tests.sh` dies with 126 before logging anything.
     with pytest.raises(subprocess.CalledProcessError):
-        _run_changed(repo, *paths, make_command="./run-tests.sh")
+        _run_changed(repo, *paths, make_command="sh ./run-tests.sh")
     assert (repo / "invocations.log").read_text().splitlines() == [
         "test-packages",
         "test-plugins",
     ]
+
+
+def test_test_plugins_skips_excluded_plugins(repo: Path) -> None:
+    # EXCLUDE_PLUGINS names plugins whose suites are not CI-ready. The fallback
+    # path runs `make test-plugins` for any docs-only PR, so it must not pick
+    # them up there either.
+    out = subprocess.run(
+        ["make", "-s", "test-plugins", "MAKE=echo", "EXCLUDE_PLUGINS=plug-a"],
+        cwd=repo,
+        env=_git_env(),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "test-plugin PLUGIN=plug-a" not in out
+    assert "test-plugin PLUGIN=plug-b" in out
 
 
 @pytest.mark.parametrize("repository_selectors", [False, True])

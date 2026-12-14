@@ -188,13 +188,22 @@ test-plugin:  ## Run tests for one plugin (PLUGIN=name)
 	@test -n "$(PLUGIN)" || { echo "usage: make test-plugin PLUGIN=name"; exit 2; }
 	uv run --with pytest --with pytest-timeout --with "./plugins/$(PLUGIN)[test]" pytest "plugins/$(PLUGIN)/tests" -v -m "not slow" --timeout=30
 
-test-plugins:  ## Run tests for all plugins with test directories
+test-plugins:  ## Run tests for all plugins with test directories (honours EXCLUDE_PLUGINS)
 	@echo "Running tests for all plugins..."
 	@failed=; \
 	for plugin in $(PLUGIN_DIRS); do \
 		if [ -d "$$plugin/tests" ]; then \
-			echo "\n=== Testing $$(basename $$plugin) ==="; \
-			$(MAKE) test-plugin PLUGIN=$$(basename $$plugin) || failed=1; \
+			name=$$(basename $$plugin); \
+			excluded=false; \
+			for ex in $(EXCLUDE_PLUGINS); do \
+				if [ "$$name" = "$$ex" ]; then excluded=true; break; fi; \
+			done; \
+			if [ "$$excluded" = "true" ]; then \
+				echo "\n=== Skipping $$name (listed in EXCLUDE_PLUGINS) ==="; \
+				continue; \
+			fi; \
+			echo "\n=== Testing $$name ==="; \
+			$(MAKE) test-plugin PLUGIN=$$name || failed=1; \
 		fi \
 	done; \
 	if [ -n "$$failed" ]; then exit 1; fi
