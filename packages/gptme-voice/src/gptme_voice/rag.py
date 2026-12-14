@@ -35,7 +35,8 @@ _MAX_RESULTS = 5
 _MAX_SNIPPET = 400
 # A lookup that names exactly one file is a read of that file. Its query terms
 # usually describe the file ("standup brief"), not a passage in it, so a
-# 400-char anchored window lands on metadata. Return the file's head instead.
+# 400-char anchored window lands on metadata. Prefer the head when it also
+# contains the matching window; keep later implementation passages visible.
 _MAX_PINNED_EXCERPT = 2000
 _MAX_FILES = 80
 _MAX_FILE_BYTES = 200_000
@@ -725,7 +726,7 @@ class VoiceRag:
         # snippet so a broad filter cannot inflate the tool output.
         pinned = set(includes) if filtered and len(paths) == 1 else set()
         results = [
-            _format_result(doc, max_chars=_MAX_PINNED_EXCERPT)
+            _format_result(doc, terms, max_chars=_MAX_PINNED_EXCERPT)
             if _doc_source(doc) in pinned
             else _format_result(doc, terms if filtered else "")
             for doc in ranked[:n_results]
@@ -840,6 +841,13 @@ def _format_result(
             if term in offsets:
                 start = max(0, offsets[term] - 80)
                 break
+    if max_chars > _MAX_SNIPPET:
+        # Prefer the pinned file's head only if it includes the whole matching
+        # window. Otherwise retain the bounded passage, including its context.
+        if min(len(content), start + _MAX_SNIPPET) <= max_chars:
+            start = 0
+        else:
+            max_chars = _MAX_SNIPPET
     snippet = content[start : start + max_chars]
     if start:
         snippet = "…" + snippet

@@ -755,6 +755,35 @@ async def test_exactly_named_file_returns_its_head_not_trailing_metadata(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("lexical")
+@pytest.mark.parametrize("offset", [1600, 1950, 5000])
+async def test_exactly_named_file_preserves_targeted_passages(
+    corpus: Path, offset: int
+) -> None:
+    header = "# Generic header\n"
+    write(
+        corpus,
+        "scripts/voice/brief.py",
+        header
+        + " " * (offset - len(header))
+        + "cancel_planned_call requires purpose_fulfilled = True\n"
+        + "# unrelated footer\n" * 40,
+    )
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "cancel_planned_call", include_paths=["scripts/voice/brief.py"]
+    )
+    assert result["status"] == "ok"
+    snippet = result["results"][0]["snippet"]
+    assert "cancel_planned_call requires purpose_fulfilled = True" in snippet
+    if offset == 1600:
+        assert snippet.startswith(header)
+        assert len(snippet) <= 2001
+    else:
+        assert snippet.startswith("…")
+        assert len(snippet) <= 402
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
 async def test_directory_prefix_keeps_the_anchored_snippet(corpus: Path) -> None:
     write(corpus, "state/standup-brief.json", BRIEF_WITH_TRAILING_METADATA)
     result = await VoiceRag(str(corpus), enabled=True).search(
