@@ -525,7 +525,10 @@ def events(old: dict, new: dict) -> list[str]:
                     f"LINKED-PR {it['where']} {it['updated']} by {it['login']}: "
                     f"{it['text']}  {it['url']}"
                 )
-            elif prev is not None and prev["updated"] != it["updated"]:
+            elif (prev is not None and prev["updated"] != it["updated"]) or (
+                # Your own link, first seen already merged/closed: report the end.
+                prev is None and it["updated"] != "open"
+            ):
                 out.append(
                     f"LINKED-PR {it['where']} is now {it['updated']}: "
                     f"{it['text']}  {it['url']}"

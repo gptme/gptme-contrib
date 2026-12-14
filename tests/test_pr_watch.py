@@ -819,3 +819,16 @@ def test_own_later_mention_does_not_hide_someone_elses_linked_pr() -> None:
     assert pr_watch.events({**snap_, "items": {}}, snap_) == [
         "LINKED-PR o/r#5 open by bob: fix 5  https://github.com/o/r/pull/5"
     ]
+
+
+@pytest.mark.parametrize("merged,state", [(True, "merged"), (False, "closed")])
+def test_own_link_first_seen_already_ended_is_reported(
+    merged: bool, state: str
+) -> None:
+    gh = FakeIssueGitHub(
+        [{"timeline": [linked_event(7, actor="me", state="closed", merged=merged)]}]
+    )
+    snap_ = pr_watch.issue_snapshot(gh, "o/r", 1, {"me"})
+    assert pr_watch.events({**snap_, "items": {}}, snap_) == [
+        f"LINKED-PR o/r#7 is now {state}: fix 7  https://github.com/o/r/pull/7"
+    ]
