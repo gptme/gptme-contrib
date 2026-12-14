@@ -1,0 +1,66 @@
+"""Discovery of gptme conversations in extra (per-run) logs dirs."""
+
+import json
+import os
+from datetime import date, datetime
+from pathlib import Path
+
+from gptme_sessions import session_index
+from gptme_sessions.discovery import discover_gptme_extra_sessions
+
+
+def _conversation(logs_dir: Path, name: str, day: date) -> Path:
+    conv_dir = logs_dir / name
+    conv_dir.mkdir(parents=True)
+    jsonl = conv_dir / "conversation.jsonl"
+    jsonl.write_text(
+        json.dumps({"role": "user", "content": "hi", "timestamp": f"{day.isoformat()}T12:00:00"})
+        + "\n"
+    )
+    ts = datetime(day.year, day.month, day.day, 12, 0).timestamp()
+    os.utime(jsonl, (ts, ts))
+    return conv_dir
+
+
+def test_no_env_discovers_nothing(monkeypatch):
+    monkeypatch.delenv("GPTME_EXTRA_LOGS_DIRS", raising=False)
+    assert discover_gptme_extra_sessions(date.min, date.max) == []
+
+
+def test_glob_covers_per_run_logs_dirs_and_dates_undated_names_by_mtime(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    old = _conversation(runs / "gptme-logs-a", "run-autonomous-20261201-a", date(2026, 12, 1))
+    new = _conversation(runs / "gptme-logs-b", "run-autonomous-20261210-b", date(2026, 12, 10))
+    dated = _conversation(runs / "gptme-logs-c", "2026-12-08-named-chat", date(2026, 12, 20))
+    _conversation(runs / "gptme-logs-c", "2026-12-08-gptme-evals-x", date(2026, 12, 8))
+    (runs / "gptme-logs-b" / ".conversation-locks").mkdir()
+    (runs / "gptme-logs-b" / "no-conversation").mkdir()
+    (runs / "unrelated").mkdir()
+    _conversation(runs / "unrelated", "run-other", date(2026, 12, 10))
+    monkeypatch.setenv("GPTME_EXTRA_LOGS_DIRS", str(runs / "gptme-logs-*"))
+
+    found = discover_gptme_extra_sessions(date(2026, 11, 1), date(2026, 12, 31))
+    assert found == [old, dated, new]
+    # The name date wins over mtime for dated conversations.
+    assert discover_gptme_extra_sessions(date(2026, 12, 5), date(2026, 12, 9)) == [dated]
+    assert discover_gptme_extra_sessions(date(2026, 12, 9), date(2026, 12, 31)) == [new]
+
+
+def test_plain_dirs_and_missing_entries(tmp_path, monkeypatch):
+    one = _conversation(tmp_path / "one", "run-x", date(2026, 12, 1))
+    two = _conversation(tmp_path / "two", "run-y", date(2026, 12, 2))
+    value = os.pathsep.join(
+        [str(tmp_path / "one"), "", str(tmp_path / "missing"), str(tmp_path / "two")]
+    )
+    monkeypatch.setenv("GPTME_EXTRA_LOGS_DIRS", value)
+    assert discover_gptme_extra_sessions(date.min, date.max) == [one, two]
+    assert discover_gptme_extra_sessions(date.min, date.max, logs_dirs=[tmp_path / "two"]) == [two]
+
+
+def test_index_discovery_includes_extra_gptme_logs(tmp_path, monkeypatch):
+    conv = _conversation(tmp_path / "gptme-logs-r", "run-r", date.today())
+    monkeypatch.setenv("GPTME_EXTRA_LOGS_DIRS", str(tmp_path / "gptme-logs-*"))
+    for name in list(session_index._DISCOVERERS):
+        if name != "gptme-extra":
+            monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])
+    assert session_index.discover_paths(days=1) == [(conv / "conversation.jsonl").resolve()]
