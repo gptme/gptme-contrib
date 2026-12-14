@@ -2,8 +2,11 @@
 
 import json
 import os
+import shutil
 from datetime import date, datetime
 from pathlib import Path
+
+import pytest
 
 from gptme_sessions import session_index
 from gptme_sessions.discovery import discover_gptme_extra_sessions
@@ -64,3 +67,53 @@ def test_index_discovery_includes_extra_gptme_logs(tmp_path, monkeypatch):
         if name != "gptme-extra":
             monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])
     assert session_index.discover_paths(days=1) == [(conv / "conversation.jsonl").resolve()]
+
+
+@pytest.mark.parametrize("failure", ["removed", "not-directory", "io", "permission", "entry"])
+def test_index_discovery_survives_run_directory_errors(tmp_path, monkeypatch, failure):
+    runs = tmp_path / "runs"
+    bad = _conversation(runs / "gptme-logs-a", "run-bad", date.today())
+    same_root = _conversation(bad.parent, "run-good", date.today())
+    other_root = _conversation(runs / "gptme-logs-b", "run-other", date.today())
+    monkeypatch.setenv("GPTME_EXTRA_LOGS_DIRS", str(runs / "gptme-logs-*"))
+    # Keep another harness in the real index caller to check it still gets scanned.
+    other_harness = tmp_path / "other.jsonl"
+    other_harness.write_text("{}\n")
+    monkeypatch.setattr(
+        session_index,
+        "_DISCOVERERS",
+        {
+            "gptme-extra": discover_gptme_extra_sessions,
+            "other": lambda start, end: [other_harness],
+        },
+    )
+    original_iterdir = Path.iterdir
+    original_is_dir = Path.is_dir
+
+    def iterdir(path):
+        if path == bad.parent:
+            # This runs after the glob expansion and root is_dir() check.
+            if failure == "removed":
+                shutil.rmtree(path)
+            elif failure == "not-directory":
+                shutil.rmtree(path)
+                path.write_text("replaced")
+            elif failure == "io":
+                raise OSError(5, "Input/output error", str(path))
+            elif failure == "permission":
+                raise PermissionError(13, "Permission denied", str(path))
+            elif failure == "entry":
+                return iter([bad, same_root])
+        return original_iterdir(path)
+
+    def is_dir(path):
+        if failure == "entry" and path == bad:
+            raise OSError(5, "Input/output error", str(path))
+        return original_is_dir(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    expected = [other_harness.resolve(), (other_root / "conversation.jsonl").resolve()]
+    if failure == "entry":
+        expected.append((same_root / "conversation.jsonl").resolve())
+    assert session_index.discover_paths(days=1) == sorted(expected)

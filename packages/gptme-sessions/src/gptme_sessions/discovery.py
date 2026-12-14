@@ -1217,27 +1217,27 @@ def discover_gptme_extra_sessions(
         logs_dirs = _get_gptme_extra_logs_dirs()
     sessions_with_dates: list[tuple[date, Path]] = []
     for logs_dir in logs_dirs:
-        if not logs_dir.is_dir():
-            logger.debug("gptme extra logs directory does not exist: %s", logs_dir)
-            continue
         try:
+            if not logs_dir.is_dir():
+                logger.debug("gptme extra logs directory does not exist: %s", logs_dir)
+                continue
             for entry in logs_dir.iterdir():
-                if entry.name.startswith(".") or not entry.is_dir():
-                    continue
-                if "gptme-evals-" in entry.name:
-                    continue
                 try:
-                    day = date.fromisoformat(entry.name[:10])
-                except ValueError:
-                    try:
-                        mtime = (entry / "conversation.jsonl").stat().st_mtime
-                    except OSError:
+                    if entry.name.startswith(".") or not entry.is_dir():
                         continue
-                    day = datetime.fromtimestamp(mtime).date()
-                if start <= day <= end:
-                    sessions_with_dates.append((day, entry))
-        except PermissionError:
-            logger.debug("Permission denied reading: %s", logs_dir)
+                    if "gptme-evals-" in entry.name:
+                        continue
+                    try:
+                        day = date.fromisoformat(entry.name[:10])
+                    except ValueError:
+                        mtime = (entry / "conversation.jsonl").stat().st_mtime
+                        day = datetime.fromtimestamp(mtime).date()
+                    if start <= day <= end:
+                        sessions_with_dates.append((day, entry))
+                except OSError as exc:
+                    logger.debug("Cannot read gptme conversation %s: %s", entry, exc)
+        except OSError as exc:
+            logger.debug("Cannot read gptme extra logs directory %s: %s", logs_dir, exc)
     return [path for _, path in sorted(sessions_with_dates)]
 
 
