@@ -219,3 +219,66 @@ def test_hyphenated_handle_id_matches():
     assert kinds(ex.feed(output("start", running))) == []
     ex.feed(call("poll", "write_stdin", {"session_id": "ab-12", "chars": ""}))
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == ["commit"]
+
+
+def test_poll_cell_without_commit_evidence_does_not_land_resumed_commit():
+    """The cell's exit code is its own command's, not the resumed commit's.
+
+    ``text(JSON.stringify(await tools.exec_command(...)))`` reports only that
+    command's output, so a successful cell is no proof the resumed commit
+    landed. The handle stays yielded for a poll that can actually prove it.
+    """
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "sleep 1"});'
+        " text(JSON.stringify(b));"
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    assert kinds(ex.feed(output("cell1", result(0, "")))) == []
+    assert ex.has_open_calls
+    # A later poll on the same handle still reports it, with the real sha.
+    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
+    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == ["commit"]
+    assert not ex.has_open_calls
+
+
+def test_poll_cell_running_the_same_landing_kind_does_not_double_land():
+    """A resumed commit and the cell's own commit share one commit line."""
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "git commit -m y"});'
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    events = ex.feed(output("cell1", result(0, "[master 6528ea53] y\n")))
+    # One commit line, one commit: the cell's own. The resumed one is unproven
+    # and stays yielded rather than being reported with the wrong sha.
+    assert kinds(events) == ["commit"]
+    assert ex.has_open_calls
+
+
+def test_expired_yielded_handle_is_not_resumed():
+    """A poll arriving after the TTL must not land an abandoned command."""
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    for _, (_, at) in list(ex._yielded.items()):
+        ex._yielded["session:7"] = (ex._yielded["session:7"][0], at - 10**6)
+    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
+    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
+    assert not ex.has_open_calls

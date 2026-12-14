@@ -27,6 +27,9 @@ from .remote import github_remote_slug
 
 _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
+# A git push prints "To <remote>" before its ref update. A bare exit code is
+# not evidence that a push happened.
+_PUSH_EVIDENCE_RE = re.compile(r"^To \S+$", re.MULTILINE)
 
 
 def github_slug(directory: str) -> str | None:
@@ -83,6 +86,23 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
         if m:
             detail["sha"] = m.group(1)
     return detail
+
+
+def landing_evidence(kind: str, output: str) -> bool:
+    """Whether ``output`` itself proves that ``kind`` happened.
+
+    A tool result's exit code says the *call* succeeded, not which command ran:
+    a cell that runs a command of its own reports only that command's output, so
+    a landing carried over from a yielded handle needs evidence of its own kind
+    in the text before it may be reported.
+    """
+    if kind == "pr_open":
+        return bool(_PR_URL_RE.search(output))
+    if kind == "commit":
+        return bool(_COMMIT_LINE_RE.search(output))
+    if kind == "push":
+        return bool(_PR_URL_RE.search(output) or _PUSH_EVIDENCE_RE.search(output))
+    return False
 
 
 def result_text(content: Any) -> str:
@@ -429,9 +449,10 @@ class CodexExtractor(Extractor):
         # never sends the poll that would clear it, and a follower must not pin
         # the trajectory (and its state) forever on one unresumed command.
         self._yielded: dict[str, tuple[tuple[str, list[str], str | None, str | None], float]] = {}
-        # Poll call id -> the yielded entry it also resumes, when the same cell
-        # runs a landing command of its own: both must land on the cell's result.
-        self._resumed: dict[str, tuple[str, list[str], str | None, str | None]] = {}
+        # Poll call id -> (the handle it also resumes, that call's entry), when
+        # the same cell runs a command of its own: its result then has to cover
+        # both, which it can only do for the kinds it proves itself.
+        self._resumed: dict[str, tuple[str, tuple[str, list[str], str | None, str | None]]] = {}
 
     def _prune_yielded(self) -> None:
         cutoff = time.monotonic() - _YIELDED_TTL_S
@@ -439,12 +460,28 @@ class CodexExtractor(Extractor):
             del self._yielded[handle]
 
     def _resumed_landed(self, ts: Any, call_id: str, output: str) -> list[AgentEvent]:
-        """Landings of the yielded command a multi-command poll cell also resumed."""
-        entry = self._resumed.pop(call_id, None)
-        if entry is None:
+        """Landings of the yielded command a multi-command poll cell also resumed.
+
+        The cell's exit code describes the cell's own command, not the yielded
+        one: in a ``text(...)`` cell only its own command's output reaches the
+        result. So a carried-over landing needs evidence of its own kind in the
+        text, and a kind the cell's own command also claims is unattributable
+        (a resumed commit and the cell's own commit share one commit line).
+        Anything unproven stays yielded: a later poll on the same handle can
+        still report it, where a guess would report a failure as landed.
+        """
+        resumed = self._resumed.pop(call_id, None)
+        if resumed is None:
             return []
+        handle, entry = resumed
         name, kinds, command, cwd = entry
-        return self._landed(ts, name, kinds, command, cwd, output)
+        own = self._pending.get(call_id)
+        own_kinds = set(own[1]) if own is not None else set()
+        proven = [k for k in kinds if k not in own_kinds and landing_evidence(k, output)]
+        if not proven:
+            self._yielded[handle] = (entry, time.monotonic())
+            return []
+        return self._landed(ts, name, proven, command, cwd, output)
 
     @property
     def has_open_calls(self) -> bool:
@@ -470,6 +507,9 @@ class CodexExtractor(Extractor):
             return []
         if rtype != "response_item":
             return []
+        # A resume path must see the same TTL the retention check applies, or a
+        # poll arriving after expiry still lands an abandoned command.
+        self._prune_yielded()
 
         ptype = payload.get("type")
         call_id = payload.get("call_id") if isinstance(payload.get("call_id"), str) else None
@@ -509,10 +549,11 @@ class CodexExtractor(Extractor):
                     # A continuation poll: its result is the yielded command's result.
                     self._pending[call_id] = self._yielded.pop(handles.pop())[0]
                 else:
-                    # The cell runs a command of its own too, so its result
-                    # carries both. Keep its own entry and remember the resumed
-                    # one to land alongside it.
-                    self._resumed[call_id] = self._yielded.pop(handles.pop())[0]
+                    # The cell runs a command of its own too, so its result may
+                    # carry both. Keep its own entry and remember the resumed
+                    # one, which lands only on evidence of its own kind.
+                    handle = handles.pop()
+                    self._resumed[call_id] = (handle, self._yielded.pop(handle)[0])
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
                 if m:
@@ -536,7 +577,7 @@ class CodexExtractor(Extractor):
                 # resumed a command and ran one of its own, the single handle
                 # cannot be attributed to either: leave both to reflogs.
                 if len(handles) == 1 and (entry is None) != (resumed is None):
-                    carried = entry if entry is not None else resumed
+                    carried = entry if entry is not None else (resumed[1] if resumed else None)
                     assert carried is not None
                     self._yielded[handles.pop()] = (carried, time.monotonic())
                 return []
