@@ -38,6 +38,7 @@ from .discovery import (
     discover_copilot_sessions,
     discover_gptme_sessions,
     discover_agy_sessions,
+    discover_grok_sessions,
     discover_pi_sessions,
 )
 from .record import SessionRecord
@@ -49,7 +50,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 7  # Identity-bound fingerprints and files.file_id detect atomic rewrites.
+INDEX_VERSION = 8  # Timestamp-free Grok sessions use file mtime for recency queries.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -349,6 +350,7 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "copilot": lambda start, end: discover_copilot_sessions(start, end),
     "pi": lambda start, end: discover_pi_sessions(start, end),
     "agy": lambda start, end: discover_agy_sessions(start, end),
+    "grok": lambda start, end: discover_grok_sessions(start, end),
 }
 
 
