@@ -494,7 +494,12 @@ def test_coalesce_keeps_only_the_last_edit_of_a_comment() -> None:
         "COMMENT edited by a: second  https://x/1",
         "INLINE new by b [f:1]: other  https://x/2",
     ]
-    assert pr_watch.coalesce(lines) == lines[1:]
+    # Created in this batch, so the surviving line still says "new".
+    assert pr_watch.coalesce(lines) == [
+        "PUSH head a -> b",
+        "COMMENT new by a: second  https://x/1",
+        "INLINE new by b [f:1]: other  https://x/2",
+    ]
 
 
 def burst_run(
@@ -586,3 +591,24 @@ def test_cancelled_checks_are_not_a_failure_to_wake_on() -> None:
     assert not pr_watch.has_failure(cancelled)
     failed = snap(checks={"run/1/a": ("a", "failure", True)})
     assert pr_watch.has_failure(failed)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "@TimeToBuildBob fix",
+        "@TimeToBuildBob fix the flaky test please",
+        "@claude explain",
+    ],
+)
+def test_agent_commands_are_reported(text: str) -> None:
+    out = pr_watch.events(snap(), snap({"c1": comment_item(text)}))
+    assert len(out) == 1 and out[0].startswith("COMMENT new by bob")
+
+
+def test_coalesce_keeps_new_for_a_comment_created_and_edited_in_one_batch() -> None:
+    lines = [
+        "COMMENT new by a: draft  https://x/1",
+        "COMMENT edited by a: final  https://x/1",
+    ]
+    assert pr_watch.coalesce(lines) == ["COMMENT new by a: final  https://x/1"]

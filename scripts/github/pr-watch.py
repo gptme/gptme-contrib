@@ -83,9 +83,11 @@ MAX_FAILURES = 5
 # Bots whose comments never need action (coverage reports are re-edited on every push).
 NOISE_BOTS = {"codecov[bot]"}
 # A comment that only asks a review bot to run: the review itself is what matters.
+# Only the review request itself: "@TimeToBuildBob fix ..." and other commands are
+# instructions to an agent and stay reported.
 TRIGGER_RE = re.compile(
-    r"^@(greptileai|greptile-apps|timetobuildbob|coderabbitai|codex|claude)\b"
-    r"[\w\s.-]{0,40}$",
+    r"^@(greptileai|greptile|greptile-apps|timetobuildbob|coderabbitai|codex|claude)"
+    r"\s+(full\s+)?(re-?)?review[.!]?$",
     re.IGNORECASE,
 )
 # Failing check names shown on one CI-FAIL line before "+N more".
@@ -498,10 +500,18 @@ def coalesce(lines: list[str]) -> list[str]:
             key = (m.group(1), m.group(3))
             cancelled[key] = cancelled.get(key, 0) + int(m.group(2))
             last[f"cancel:{key}"] = i
+    created = {
+        m.group(1)
+        for line in lines
+        if " new by " in line and (m := re.search(r"\s(https://\S+)$", line))
+    }
     out = []
     for i, line in enumerate(lines):
         if m := re.search(r"\s(https://\S+)$", line):
             if last[m.group(1)] == i:
+                # Created and then edited in one batch: it is still new to the reader.
+                if m.group(1) in created:
+                    line = line.replace(" edited by ", " new by ", 1)
                 out.append(line)
         elif m := CANCELLED_RE.match(line):
             key = (m.group(1), m.group(3))
@@ -719,6 +729,7 @@ def main() -> int:
                 if limited is not None:
                     # Shared token ran out of quota: back off until reset, not a failure.
                     pause = max(0.0, min(limited, deadline - time.time()))
+                    flush()  # don't hold a batch through the back-off
                     print(
                         f"rate limited; waiting {pause:.0f}s",
                         file=sys.stderr,
