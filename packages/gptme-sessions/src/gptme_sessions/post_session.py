@@ -816,23 +816,6 @@ def post_session(
     # real git-range deliverables and record a false noop.
     trajectory_reliable = _trajectory_duration_reliable(signals, duration_seconds)
 
-    # Second-layer guard: a trajectory can look duration-reliable (it spans
-    # the right wall-clock) yet still be unusable if the extractor doesn't
-    # recognize the tool-call shape it used (see _trajectory_format_blind).
-    # Only downgrade when the caller has evidence to fall back on — otherwise
-    # this is indistinguishable from a genuine noop and the existing
-    # unreliable-trajectory-with-no-deliverables path already records
-    # "unknown" rather than penalizing the backend.
-    _format_blind = False
-    if trajectory_reliable and deliverables and _trajectory_format_blind(signals):
-        trajectory_reliable = False
-        _format_blind = True
-        logger.warning(
-            "Trajectory reports zero tool calls over %ss — extractor may not "
-            "support this trajectory format; trusting caller deliverables",
-            signals.get("session_duration_s") if signals else None,
-        )
-
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
     # (caller-supplied via start_commit..HEAD) pick up commits from concurrent
@@ -860,6 +843,25 @@ def post_session(
         )
     ]
     deliverables = caller_deliverables
+
+    # Second-layer guard: a trajectory can look duration-reliable (it spans
+    # the right wall-clock) yet still be unusable if the extractor doesn't
+    # recognize the tool-call shape it used (see _trajectory_format_blind).
+    # Only downgrade when the caller has evidence to fall back on — otherwise
+    # this is indistinguishable from a genuine noop and the existing
+    # unreliable-trajectory-with-no-deliverables path already records
+    # "unknown" rather than penalizing the backend. Known foreign commits
+    # were removed above and cannot serve as fallback evidence.
+    _format_blind = False
+    if trajectory_reliable and caller_deliverables and _trajectory_format_blind(signals):
+        trajectory_reliable = False
+        _format_blind = True
+        logger.warning(
+            "Trajectory reports zero tool calls over %ss — extractor may not "
+            "support this trajectory format; trusting caller deliverables",
+            signals.get("session_duration_s") if signals else None,
+        )
+
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
     foreign_traj = _foreign_trailer_traj_deliverables(

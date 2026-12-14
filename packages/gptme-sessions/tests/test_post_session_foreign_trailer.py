@@ -63,6 +63,47 @@ def test_post_session_foreign_trailer_beats_trajectory_observed(tmp_path: Path):
     assert foreign not in [d["value"] for d in result.record.deliverable_details]
 
 
+@pytest.mark.parametrize("other_evidence", [None, "owned", "untagged", "url"])
+def test_foreign_caller_sha_cannot_make_noop_trajectory_format_blind(
+    tmp_path: Path, other_evidence: str | None
+):
+    """Rejected sibling commits cannot downgrade a duration-reliable noop."""
+    store = SessionStore(sessions_dir=tmp_path)
+    fake_traj = tmp_path / "trajectory.jsonl"
+    fake_traj.write_text("")
+    foreign_sha = "def4567890abcdef1234567890abcdef1234567"
+    own_sha = "abc1234567890abcdef1234567890abcdef1234"
+    other = {
+        "owned": own_sha,
+        "untagged": "0123456789abcdef0123456789abcdef01234567",
+        "url": "https://github.com/gptme/gptme-contrib/pull/3220",
+    }.get(other_evidence)
+    signals = _signals([])
+    signals.update(productive=False, grade=0.0, tool_calls={})
+    with patch.object(_post_session_mod, "extract_from_path", return_value=signals):
+        result = post_session(
+            store=store,
+            harness="claude-code",
+            model="claude-sonnet-5-5",
+            session_id="21e9",
+            duration_seconds=1500,
+            trajectory_path=fake_traj,
+            deliverables=[foreign_sha, other] if other else [foreign_sha],
+            commit_trailers={foreign_sha: ["84c7"], own_sha: ["21e9"]},
+        )
+
+    assert foreign_sha not in result.record.deliverables
+    assert result.record.unknown_reason is None
+    if other:
+        assert other in result.record.deliverables
+        assert result.record.outcome == "productive"
+        assert result.record.outcome_flip_reason == "format_blind_trajectory_caller_deliverables"
+    else:
+        assert result.record.deliverables == []
+        assert result.record.outcome == "noop"
+        assert result.record.outcome_flip_reason is None
+
+
 @pytest.mark.parametrize("trajectory", ["foreign_only", "empty", "unreliable", "missing"])
 @pytest.mark.parametrize("has_other_caller_commits", [False, True])
 def test_foreign_caller_sha_cannot_return_through_fallback(
