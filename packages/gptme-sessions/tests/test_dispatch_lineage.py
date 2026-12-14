@@ -471,3 +471,10 @@ def test_post_session_selector_decision_id_argument_wins_and_default_none(
     assert result.record.selector_decision_id == "explicit"
     monkeypatch.delenv("AGENT_SELECTOR_DECISION_ID")
     assert SessionRecord(session_id="s3").selector_decision_id is None
+
+
+def test_launcher_emitted_kinds_are_kept():
+    # Both are exported by live launchers; dropping them hid repair and
+    # back-to-back fanout sessions from dispatch_kind filters.
+    for kind in ("repair", "fanout-btb"):
+        assert SessionRecord(session_id="c", dispatch_kind=kind).dispatch_kind == kind

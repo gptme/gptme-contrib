@@ -54,6 +54,8 @@ DISPATCH_KINDS: frozenset[str] = frozenset(
         "gptodo-spawn",  # gptodo spawn / delegate child
         "pm-dispatch",  # project-monitoring runloops dispatch
         "fanout",  # autonomous-fanout.sh child
+        "fanout-btb",  # back-to-back fanout child (dispatch_cause already knows it)
+        "repair",  # machinery-repair dispatcher run (bounded, one unit per dispatch)
     ]
 )
 
