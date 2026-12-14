@@ -8,7 +8,7 @@ import pytest
 # one (Bob's launcher sets GPTODO_TASKS_DIR) would otherwise make CLI tests
 # read and rewrite the live tasks directory instead of tmp_path: `gptodo expire`
 # tests moved 136 real someday tasks to expired before this fixture existed.
-WORKSPACE_ENV_VARS = ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT")
+WORKSPACE_ENV_VARS = ("GPTODO_TASKS_DIR", "TASKS_REPO_ROOT", "GPTODO_GATE_RECEIPTS")
 
 
 @pytest.fixture(autouse=True)

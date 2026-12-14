@@ -1,0 +1,233 @@
+"""Tests for ``gptodo gate sweep``."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from click.testing import CliRunner
+
+from gptodo.cli import cli
+from gptodo.frontmatter_compat import frontmatter
+from gptodo.gate import validate_value
+from gptodo.gate_sweep import (
+    build_graphql_query,
+    fetch_github_states,
+    load_receipts,
+    receipts_path,
+    sweep,
+)
+
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+PAST = (NOW - timedelta(days=1)).isoformat()
+FUTURE = (NOW + timedelta(days=1)).isoformat()
+
+
+def _write(tasks: Path, name: str, **meta: Any) -> Path:
+    tasks.mkdir(parents=True, exist_ok=True)
+    meta.setdefault("state", "waiting")
+    meta.setdefault("created", "2026-12-01")
+    path = tasks / f"{name}.md"
+    path.write_text(frontmatter.dumps(frontmatter.Post(f"# {name}\n", **meta)))
+    return path
+
+
+def _meta(path: Path) -> dict[str, Any]:
+    return frontmatter.load(path).metadata
+
+
+def _fetcher(states: dict[tuple[str, str, int], str | None], calls: list | None = None):
+    def fetch(keys):
+        if calls is not None:
+            calls.append(list(keys))
+        return {k: states.get(k) for k in keys}
+
+    return fetch
+
+
+def test_pr_and_issue_refs_batched_into_one_call(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", gate={"kind": "pr", "ref": "o/r#1"})
+    _write(tasks, "b", gate={"kind": "issue", "ref": "https://github.com/O/R/issues/2"})
+    _write(tasks, "c", gate={"kind": "pr", "ref": "o/r#3"})
+    calls: list = []
+    states = {("o", "r", 1): "MERGED", ("o", "r", 2): "OPEN", ("o", "r", 3): None}
+    receipts = {r.task: r for r in sweep(tasks, now=NOW, github_fetcher=_fetcher(states, calls))}
+    assert len(calls) == 1 and len(calls[0]) == 3
+    assert receipts["a"].result == "resolved" and receipts["a"].action == "release"
+    assert receipts["b"].result == "waiting"
+    # Unknown state is fail-safe: still waiting, never resolved.
+    assert receipts["c"].result == "error" and receipts["c"].action is None
+    # Dry run writes receipts but never touches the tasks.
+    assert _meta(tasks / "a.md")["state"] == "waiting"
+    stored = load_receipts(receipts_path(tasks))
+    assert stored["a"]["result"] == "resolved" and stored["a"]["applied"] is False
+    assert stored["a"]["last_checked"] == NOW.isoformat()
+
+
+def test_apply_releases_resolved_gate(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", gate={"kind": "pr", "ref": "o/r#1"}, waiting_for="PR merge")
+    [r] = sweep(tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 1): "CLOSED"}))
+    assert r.applied
+    meta = _meta(tasks / "a.md")
+    assert meta["state"] == "todo"
+    assert "waiting_for" not in meta
+
+
+def test_time_gate_and_task_gate(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "dep", state="done")
+    _write(tasks, "open-dep", state="active")
+    _write(tasks, "t1", gate={"kind": "time", "deadline": PAST})
+    _write(tasks, "t2", gate={"kind": "time", "deadline": FUTURE})
+    _write(tasks, "k1", gate={"kind": "task", "ref": "dep"}, depends=["dep"])
+    _write(tasks, "k2", gate={"kind": "task", "ref": "open-dep"}, depends=["open-dep"])
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW)}
+    assert receipts["t1"].result == "resolved"
+    assert receipts["t2"].result == "waiting"
+    assert receipts["k1"].result == "resolved"
+    assert receipts["k2"].result == "waiting"
+    assert _meta(tasks / "t1.md")["state"] == "todo"
+    assert _meta(tasks / "k1.md")["state"] == "todo"
+    assert _meta(tasks / "k2.md")["state"] == "waiting"
+
+
+def test_event_probe_respects_min_interval(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    probe = f"echo x >> {marker}; exit 1"
+    _write(tasks, "e", gate={"kind": "event", "deadline": FUTURE}, probe=probe)
+    [first] = sweep(tasks, now=NOW)
+    assert first.result == "waiting"
+    assert first.next_eligible == (NOW + timedelta(minutes=15)).isoformat()
+    [second] = sweep(tasks, now=NOW + timedelta(minutes=5))
+    assert second.result == "skipped"
+    # A skipped evaluation keeps the previous receipt.
+    assert load_receipts(receipts_path(tasks))["e"]["last_checked"] == NOW.isoformat()
+    [third] = sweep(tasks, now=NOW + timedelta(minutes=16))
+    assert third.result == "waiting"
+    sweep(tasks, now=NOW + timedelta(minutes=17), force=True)
+    assert marker.read_text().count("x") == 3
+
+
+def _decision(**overrides: Any) -> dict[str, Any]:
+    gate = {
+        "kind": "decision",
+        "actor": "erik",
+        "question": "Ship it?",
+        "default": "ship on the deadline",
+        "deadline": PAST,
+        "on_timeout": "default",
+        "reversible": True,
+    }
+    gate.update(overrides)
+    return gate
+
+
+def test_timeout_default_applies_for_reversible_gate(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision())
+    [r] = sweep(tasks, apply=True, now=NOW)
+    assert r.result == "timeout" and r.action == "default" and r.applied
+    meta = _meta(tasks / "d.md")
+    assert meta["state"] == "todo"
+    assert "ship on the deadline" in meta["next_action"]
+
+
+def test_decision_before_deadline_waits(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision(deadline=FUTURE))
+    [r] = sweep(tasks, apply=True, now=NOW)
+    assert r.result == "waiting" and r.action is None
+    assert "Ship it?" in r.detail
+
+
+def test_timeout_escalates_once(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision(on_timeout="escalate", reversible=False))
+    [first] = sweep(tasks, apply=True, now=NOW)
+    assert first.action == "escalate" and first.applied
+    meta = _meta(tasks / "d.md")
+    assert meta["state"] == "waiting"
+    assert meta["gate"]["escalated"] == NOW.isoformat()
+    [second] = sweep(tasks, apply=True, now=NOW + timedelta(hours=1))
+    assert second.result == "timeout" and second.action is None
+    assert "already escalated" in second.detail
+
+
+def test_timeout_drop_cancels_with_notice(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "x", gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"})
+    [r] = sweep(tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 9): "OPEN"}))
+    assert r.result == "timeout" and r.action == "drop" and r.applied
+    post = frontmatter.load(tasks / "x.md")
+    assert post.metadata["state"] == "cancelled"
+    assert "Dropped by `gptodo gate sweep`" in post.content
+
+
+def test_ungated_task_is_reported_never_released(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "p", probe="true")
+    _write(tasks, "n", waiting_for="someone, eventually")
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW)}
+    assert receipts["p"].result == "resolved" and receipts["p"].action is None
+    assert receipts["n"].result == "uncheckable"
+    assert _meta(tasks / "p.md")["state"] == "waiting"
+
+
+def test_non_waiting_tasks_are_ignored(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", state="todo", gate={"kind": "time", "deadline": PAST})
+    assert sweep(tasks, apply=True, now=NOW) == []
+
+
+def test_graphql_query_and_partial_errors() -> None:
+    keys = [("o", "r", 1), ("o", "gone", 2)]
+    query = build_graphql_query(keys)
+    assert 'r0: repository(owner: "o", name: "r")' in query
+    assert "issueOrPullRequest(number: 2)" in query
+    payload = {
+        "data": {"r0": {"issueOrPullRequest": {"state": "MERGED"}}, "r1": None},
+        "errors": [{"message": "Could not resolve to a Repository"}],
+    }
+
+    def runner(*args: Any, **kwargs: Any):
+        return subprocess.CompletedProcess(args[0], 1, json.dumps(payload), "")
+
+    assert fetch_github_states(keys, runner=runner) == {
+        ("o", "r", 1): "MERGED",
+        ("o", "gone", 2): None,
+    }
+
+    def broken(*args: Any, **kwargs: Any):
+        raise OSError("no gh")
+
+    assert fetch_github_states(keys, runner=broken) == {("o", "r", 1): None, ("o", "gone", 2): None}
+
+
+def test_cli_sweep_and_show_receipt(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "t", gate={"kind": "time", "deadline": PAST})
+    env = {"GPTODO_TASKS_DIR": str(tasks)}
+    result = CliRunner().invoke(cli, ["gate", "sweep"], env=env)
+    assert result.exit_code == 0, result.output
+    assert "resolved" in result.output and "(dry run)" in result.output
+    shown = CliRunner().invoke(cli, ["show", "t"], env=env)
+    assert shown.exit_code == 0, shown.output
+    assert "Gate check" in shown.output and "resolved" in shown.output
+    applied = CliRunner().invoke(cli, ["gate", "sweep", "--apply", "--json"], env=env)
+    assert applied.exit_code == 0, applied.output
+    assert json.loads(applied.output)[0]["applied"] is True
+    assert _meta(tasks / "t.md")["state"] == "todo"
+
+
+def test_validate_value_field() -> None:
+    assert validate_value({}) == []
+    assert validate_value({"value": {"kind": "revenue", "note": "renewal"}}) == []
+    assert validate_value({"value": "high"})
+    assert validate_value({"value": {"kind": "vibes"}})
+    assert validate_value({"value": {"kind": "risk", "extra": 1}})

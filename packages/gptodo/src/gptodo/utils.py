@@ -41,7 +41,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
-from gptodo.gate import parse_gate, validate_gate
+from gptodo.gate import parse_gate, validate_gate, validate_value
 
 logger = logging.getLogger(__name__)
 
@@ -1386,6 +1386,7 @@ def validate_task_file(file: Path, post: fmPost, *, type_name: str = "tasks") ->
 
     # Validate the typed wait gate (closed kind enum, required decision fields)
     issues.extend(validate_gate(metadata))
+    issues.extend(validate_value(metadata))
 
     # Validate recur: field (must be a parseable interval if set)
     if "recur" in metadata:

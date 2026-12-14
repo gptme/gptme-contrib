@@ -20,6 +20,8 @@ Rules enforced here (pure functions, no I/O):
 * ``decision`` gates need an actor, a question, a default, a deadline, an
   ``on_timeout`` and an explicit ``reversible``.
 * An irreversible gate never auto-executes its default on timeout.
+* ``escalated`` is stamped by ``gptodo gate sweep --apply`` when it runs
+  ``on_timeout: escalate``, so an escalation fires once (see ``gate_sweep``).
 * A deadline may be pushed once. The first push records ``original_deadline``;
   a later push is refused by :func:`check_gate_change`.
 
@@ -68,8 +70,10 @@ GATE_FIELDS = frozenset(
         "original_deadline",
         "on_timeout",
         "reversible",
+        "escalated",
     }
 )
+VALUE_KINDS = ("revenue", "risk", "legal", "public", "unblocks", "internal")
 
 _GITHUB_SHORT_RE = re.compile(r"^([\w.-]+)/([\w.-]+)#(\d+)$")
 _GITHUB_URL_RE = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/(pull|issues)/(\d+)/?$")
@@ -86,6 +90,7 @@ class Gate:
     original_deadline: datetime | None
     on_timeout: OnTimeout | None
     reversible: bool | None
+    escalated: datetime | None = None
 
 
 def _as_datetime(value: Any) -> datetime | None:
@@ -144,7 +149,7 @@ def validate_gate(metadata: dict[str, Any]) -> list[str]:
         allowed = ", ".join(k.value for k in GateKind)
         return errors + [f"gate.kind must be one of: {allowed} (got {kind_raw!r})"]
 
-    for field in ("deadline", "original_deadline"):
+    for field in ("deadline", "original_deadline", "escalated"):
         if raw.get(field) is not None and _as_datetime(raw[field]) is None:
             errors.append(f"gate.{field} must be an ISO date or datetime")
 
@@ -219,7 +224,34 @@ def parse_gate(metadata: dict[str, Any]) -> Gate | None:
         original_deadline=_as_datetime(raw.get("original_deadline")),
         on_timeout=OnTimeout(on_timeout) if on_timeout is not None else None,
         reversible=raw.get("reversible"),
+        escalated=_as_datetime(raw.get("escalated")),
     )
+
+
+def validate_value(metadata: dict[str, Any]) -> list[str]:
+    """Errors for the optional ``value:`` block (importance, separate from staleness).
+
+    ::
+
+        value:
+          kind: revenue   # revenue | risk | legal | public | unblocks | internal
+          note: "renewal depends on it"
+    """
+    if "value" not in metadata:
+        return []
+    raw = metadata["value"]
+    if not isinstance(raw, dict):
+        return ["value must be a mapping with a kind (and optional note)"]
+    errors: list[str] = []
+    unknown = sorted(str(key) for key in raw if key not in ("kind", "note"))
+    if unknown:
+        errors.append(f"value has unknown field(s): {', '.join(unknown)}")
+    if raw.get("kind") not in VALUE_KINDS:
+        errors.append(f"value.kind must be one of: {', '.join(VALUE_KINDS)}")
+    note = raw.get("note")
+    if note is not None and not isinstance(note, str):
+        errors.append("value.note must be a string")
+    return errors
 
 
 def gate_actor(metadata: dict[str, Any]) -> str | None:

@@ -395,6 +395,34 @@ the session when the command exits:
 gptodo gate watch my-task --timeout 2h
 ```
 
+#### Sweeping every gate: `gptodo gate sweep`
+
+`gptodo gate sweep [--apply]` evaluates every `state: waiting` task once, so a
+workspace can put one command on a timer instead of writing its own evaluator:
+
+- `pr`/`issue` gates resolve through one batched GraphQL query (a PR when
+  merged or closed, an issue when closed); `time` gates at the deadline;
+  `task` gates as in `gate watch`; `event` gates through the authored `probe:`,
+  at most once per `--event-interval` (default 15m, `--force` ignores it).
+  `decision` gates are only resolved by someone editing the task.
+- With `--apply`, a resolved gate releases the task to `todo`. A deadline that
+  passed unresolved runs `on_timeout`: `default` releases a `reversible: true`
+  gate with the default as `next_action` (otherwise it escalates); `escalate`
+  stamps `gate.escalated` and reports the task once, after which the owner
+  decides; `drop` cancels the task with a notice appended to its body.
+- Without `--apply` nothing in `tasks/` is written; planned actions are shown.
+- Ungated waiting tasks are evaluated and reported, never released.
+
+Every evaluation writes a receipt (`last_checked`, `result`, `source`,
+`next_eligible`, planned/applied action) to `state/gate-receipts.json` next to
+`tasks/` (override with `GPTODO_GATE_RECEIPTS`). `gptodo show`, `explain` and
+`check-waiting` display it, and a gated waiting task never swept says so.
+`--json` prints the receipts.
+
+An optional `value:` block (`kind: revenue|risk|legal|public|unblocks|internal`,
+`note`) records why a task matters, separately from how stale it is; `gptodo
+check` validates it.
+
 ## Command reference
 
 Every command has `--help`. The top-level options are `-v/--verbose` and
