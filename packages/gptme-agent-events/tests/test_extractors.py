@@ -281,7 +281,28 @@ class TestLandingDetail:
         ("output", "sha"),
         [
             ("To github.com:gptme/gptme.git\n   1a2b3c4..abcdef123  main -> main", "abcdef123"),
-            (" + 1a2b3c4...abcdef123 main -> main (forced update)", "abcdef123"),
+            ("To /remote.git\n + 1a2b3c4...abcdef123 main -> main (forced update)", "abcdef123"),
+            (
+                "From /remote.git\n   1a2b3c4..9f8e7d6 main -> origin/main\n"
+                "To /remote.git\n * [new branch] feat -> feat",
+                None,
+            ),
+            (
+                "From /remote.git\n   1a2b3c4..9f8e7d6 main -> origin/main\n"
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main",
+                "abcdef123",
+            ),
+            ("   1a2b3c4..9f8e7d6 main -> origin/main", None),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n"
+                " * [new branch] feat -> feat",
+                None,
+            ),
+            (
+                "To /remote.git\n   1a2b3c4..abcdef123 main -> main\n"
+                "   1a2b3c4..abcdef123 main -> release",
+                None,
+            ),
             (" * [new branch]      feat -> feat", None),
             ("Everything up-to-date", None),
             # `git push --all` updates several refs: no single identity is asserted.

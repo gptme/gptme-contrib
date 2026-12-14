@@ -318,7 +318,7 @@ class Follower:
         # Recently reported commits (time, common dir, full sha), from the
         # reflog or from shell evidence alone: the other side arriving later,
         # or a second shell report of the same commit, is a duplicate.
-        self._git_emitted: list[tuple[float, Path, str, str]] = []
+        self._git_emitted: list[tuple[float, Path, str, str, bool]] = []
         self.agent = agent
         self.active_window = active_window
         self.rescan_interval = rescan_interval
@@ -843,7 +843,10 @@ class Follower:
                 pending.append((seen, common, e))
                 continue
             e.harness = self._session_harness.get(e.session, e.harness)
-            self._mark_emitted(now, common, e)
+            # A paired push has already consumed both sources. Only unmatched
+            # pushes need a receipt for a late counterpart.
+            if e.kind != "push" or len(matches) != 1:
+                self._mark_emitted(now, common, e)
             kept.append(e)
         self._git_pending = pending
         # If no reflog exists (e.g. core.logAllRefUpdates=false), retain the
@@ -873,19 +876,30 @@ class Follower:
     def _mark_emitted(self, now: float, common: Path, e: AgentEvent) -> None:
         resolved = self._commit_sha(common, e)
         if resolved is not None:
-            self._git_emitted.append((now, common, e.kind, resolved))
+            self._git_emitted.append(
+                (now, common, e.kind, resolved, e.detail.get("source") == "git")
+            )
 
     def _emitted(self, common: Path, e: AgentEvent) -> bool:
-        """Whether this event was already reported for the repo at ``common``.
+        """Match commits by identity, pushes one-to-one across sources.
 
-        Keyed by kind as well as sha: one commit can be both committed and
-        pushed, and the two landings are distinct events.
+        A tip alone is not a push identity: multiple refs/remotes may receive
+        it. Never suppress another reflog push (or another shell push) by sha.
+        Consume one unmatched opposite-source receipt for each late push.
         """
         sha = self._commit_sha(common, e)
-        return sha is not None and any(
-            repo == common and kind == e.kind and done == sha
-            for _, repo, kind, done in self._git_emitted
-        )
+        if sha is None:
+            return False
+        from_git = e.detail.get("source") == "git"
+        for i, (_, repo, kind, done, was_git) in enumerate(self._git_emitted):
+            if repo != common or kind != e.kind or done != sha:
+                continue
+            if e.kind == "push":
+                if from_git == was_git:
+                    continue
+                del self._git_emitted[i]
+            return True
+        return False
 
     def run(self, interval: float = 0.5) -> Iterator[AgentEvent]:
         while True:

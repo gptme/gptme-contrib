@@ -84,14 +84,23 @@ def landing_detail(kind: str, command: str | None, cwd: str | None, output: str)
         if m:
             detail["sha"] = m.group(1)
     elif kind == "push":
-        # The pushed tip is the right-hand side of git's `old..new` line. Only a
-        # single unambiguous tip is used: `git push --all` updates several refs,
-        # and dedupe must never key on the wrong commit. No parseable range (new
-        # branch, already up to date) leaves the sha unset, so proximity pairing
-        # is unchanged.
-        tips = set(_PUSH_RANGE_RE.findall(output))
-        if len(tips) == 1:
-            detail["sha"] = tips.pop()
+        # Read only status lines in a `To ...` push section, never ranges from
+        # `git fetch && git push`. Require exactly one ref update, including
+        # new/deleted refs in the count: one shell event cannot identify a
+        # multi-ref push even when all ranges name the same tip.
+        updates = []
+        in_push = False
+        for line in output.splitlines():
+            if line.startswith("To "):
+                in_push = True
+            elif in_push and line.startswith(" ") and " -> " in line:
+                updates.append(line)
+            else:
+                in_push = False
+        if len(updates) == 1:
+            match = _PUSH_RANGE_RE.match(updates[0])
+            if match:
+                detail["sha"] = match.group(1)
     return detail
 
 

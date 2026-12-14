@@ -389,3 +389,102 @@ def test_commit_and_push_of_one_sha_are_distinct_landings(repo):
     kinds = [e.kind for e in events]
     assert kinds.count("commit") == 1
     assert kinds.count("push") == 1
+
+
+@pytest.mark.parametrize("same_batch", [True, False])
+def test_distinct_push_refs_with_same_tip_are_preserved(repo, tmp_path, same_batch):
+    """One tip pushed to two branches and two remotes is three landings."""
+    other = tmp_path / "other.git"
+    git("init", "-q", "--bare", str(other), cwd=tmp_path)
+    git("remote", "add", "upstream", str(other), cwd=repo)
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "shared tip")
+    events = []
+    for remote, branch in [("origin", "main"), ("origin", "release"), ("upstream", "main")]:
+        git("push", "-q", remote, f"HEAD:{branch}", cwd=repo)
+        if not same_batch:
+            events += follower._with_git([], True)
+            now[0] += 6
+            events += follower._with_git([], True)
+    events += follower._with_git([], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert sorted(e.detail["ref"] for e in events if e.kind == "push") == [
+        "origin/main",
+        "origin/release",
+        "upstream/main",
+    ]
+
+
+def test_shell_push_receipt_consumed_by_only_one_reflog(repo):
+    """A shell-first push may suppress one reflog, never every push of its tip."""
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    sha = commit(repo, "shared tip")
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail={"dir": str(repo), "sha": sha[:7]},
+    )
+    events = follower._with_git([shell], False)
+    now[0] += 6
+    events += follower._with_git([], False)
+    for branch in ["main", "release"]:
+        git("push", "-q", "origin", f"HEAD:{branch}", cwd=repo)
+        events += follower._with_git([], True)
+        now[0] += 6
+        events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 2
+
+
+def test_paired_push_does_not_hide_later_push_of_same_tip(repo):
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    sha = commit(repo, "shared tip")
+    git("push", "-q", "origin", "HEAD:main", cwd=repo)
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail={"dir": str(repo), "sha": sha[:7]},
+    )
+    events = follower._with_git([shell], True)
+    git("push", "-q", "origin", "HEAD:release", cwd=repo)
+    events += follower._with_git([shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 2
+
+
+def test_reflog_push_receipt_consumed_by_only_one_shell(repo):
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    sha = commit(repo, "shared tip")
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = follower._with_git([], False)
+    now[0] += 6
+    events += follower._with_git([], False)
+    for _ in range(2):
+        shell = AgentEvent(
+            kind="push",
+            ts=iso(NOW),
+            harness="claude-code",
+            session="s",
+            detail={"dir": str(repo), "sha": sha[:7]},
+        )
+        events += follower._with_git([shell], False)
+        now[0] += 6
+        events += follower._with_git([], False)
+    assert len([e for e in events if e.kind == "push"]) == 2
