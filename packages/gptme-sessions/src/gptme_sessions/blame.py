@@ -406,9 +406,11 @@ def load_windows(records_path: Path) -> list[SessionWindow]:
                         productivity=grades.get("productivity"),
                         journal_path=rec.get("journal_path"),
                         model=rec.get("model"),
+                        # The transcript name is bound to this session;
+                        # cc_session_uuid may be an inherited launcher id.
                         harness_session_id=(
-                            rec.get("cc_session_uuid")
-                            or native_id_from_trajectory(rec.get("trajectory_path"))
+                            native_id_from_trajectory(rec.get("trajectory_path"))
+                            or rec.get("cc_session_uuid")
                         ),
                     )
                 )

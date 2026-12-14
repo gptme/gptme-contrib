@@ -599,11 +599,17 @@ def test_conflicting_native_ids_give_no_trailer(tmp_path: Path) -> None:
         resolve_session_id(nested, state_dir=state, proc_root=tmp_path, pid=30) is None
     )
     assert resolve_session_id({}, state_dir=state, proc_root=tmp_path, pid=30) is None
-    # A launcher mapping still resolves the nested case explicitly.
+    # One mapped agent id covers workers that session spawned (unchanged).
     (tmp_path / "outer-cc.json").write_text('{"agent_session_id": "mapped42"}')
     assert (
         resolve_session_id(nested, state_dir=tmp_path, proc_root=tmp_path) == "mapped42"
     )
+    # Two different mapped ids: no guess, and no outer ancestor either.
+    (tmp_path / "inner-codex.json").write_text('{"agent_session_id": "codex7"}')
+    assert resolve_session_id(nested, state_dir=tmp_path, proc_root=tmp_path) is None
+    (state / "outer-cc.json").write_text('{"agent_session_id": "mapped42"}')
+    (state / "inner.json").write_text('{"agent_session_id": "codex7"}')
+    assert resolve_session_id({}, state_dir=state, proc_root=tmp_path, pid=30) is None
 
 
 def test_hook_writes_native_id_for_unmapped_interactive_session(tmp_path: Path) -> None:

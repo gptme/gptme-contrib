@@ -871,3 +871,21 @@ def test_load_windows_reads_codex_thread_id_from_rollout(tmp_path: Path):
     )
     [window] = load_windows(records)
     assert window.harness_session_id == "01a226eb-2cd4-73e2-a891-af783146e6b8"
+
+
+def test_load_windows_prefers_transcript_id_over_inherited_cc_uuid(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "nested-1",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "cc_session_uuid": "outer-uuid",
+                "trajectory_path": "/p/0f2c9a1e-1111-4222-8333-944455556666.jsonl",
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id == "0f2c9a1e-1111-4222-8333-944455556666"
