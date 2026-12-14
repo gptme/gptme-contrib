@@ -153,12 +153,52 @@ def test_latest_marker_wins(gh_comments: Any) -> None:
 # --- recall guards: a 5/5 reached on thin evidence must NOT be accepted ---
 
 
-def test_degraded_consensus_is_rejected(gh_comments: Any) -> None:
-    """Lost passes: the score came from fewer samples than were requested."""
-    consensus = dict(FULL_CONSENSUS, answered=2)
+ONE_AGREEMENT = {"min_agreement": 1, "min_agreement_requested": 1}
+
+
+def test_lost_pass_at_agreement_one_is_accepted(gh_comments: Any) -> None:
+    """No finding is filtered by agreement, so a lost pass loses no evidence.
+
+    2 of 3 passes answered, every answered pass complete.
+    """
+    consensus = dict(FULL_CONSENSUS, answered=2, jobs_answered=6, **ONE_AGREEMENT)
+    status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
+    assert status["accepted"] is True
+
+
+def test_lost_pass_at_agreement_two_is_rejected(gh_comments: Any) -> None:
+    """gptme/gptme#6282 shape: 2/3 passes, agreement 2 becomes a 2-of-2 filter.
+
+    A P1 seen by only one surviving pass is dropped, which master never accepted.
+    Widening this needs Erik's explicit decision.
+    """
+    consensus = dict(FULL_CONSENSUS, answered=2, jobs_answered=6)
+    status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
+    assert status["accepted"] is False
+    assert "agreement threshold above 1" in (status["detail"] or "")
+
+
+def test_lost_pass_with_incomplete_answered_pass_is_rejected(gh_comments: Any) -> None:
+    """2/3 passes, but the answered passes lost jobs (5 of the 6 they owed)."""
+    consensus = dict(FULL_CONSENSUS, answered=2, jobs_answered=5, **ONE_AGREEMENT)
+    status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
+    assert status["accepted"] is False
+    assert "5/6 jobs" in (status["detail"] or "")
+
+
+def test_lost_pass_with_underivable_job_share_is_rejected(gh_comments: Any) -> None:
+    consensus = dict(
+        FULL_CONSENSUS, answered=2, jobs_requested=10, jobs_answered=10, **ONE_AGREEMENT
+    )
     status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
     assert status["accepted"] is False
     assert "degraded" in (status["detail"] or "")
+
+
+def test_no_pass_answered_is_rejected(gh_comments: Any) -> None:
+    consensus = dict(FULL_CONSENSUS, answered=0)
+    status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
+    assert status["accepted"] is False
 
 
 def test_lost_fanout_jobs_are_rejected(gh_comments: Any) -> None:
