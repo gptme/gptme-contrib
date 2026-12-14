@@ -22,6 +22,7 @@ ENV = {
     **os.environ,
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_DEFAULT_HASH": "sha1",
     "GIT_AUTHOR_NAME": "t",
     "GIT_AUTHOR_EMAIL": "t@example.com",
     "GIT_COMMITTER_NAME": "t",
@@ -43,7 +44,13 @@ def iso(epoch: float) -> str:
 
 def git(*args: str, cwd: Path) -> str:
     return subprocess.run(
-        ["git", *args], cwd=cwd, env=ENV, check=True, capture_output=True, text=True
+        ["git", *args],
+        cwd=cwd,
+        env=ENV,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
 
 
@@ -92,6 +99,17 @@ def test_ambiguous_commit_prefix_does_not_hide_distinct_commit(repo):
         seen[prefix] = (sha, body)
     else:
         pytest.fail("deterministic collision search exhausted")
+
+    assert git("rev-parse", "--verify", f"{sha}^{{commit}}", cwd=repo) == sha
+    assert git("rev-parse", "--verify", f"{other_sha}^{{commit}}", cwd=repo) == other_sha
+    ambiguous = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{prefix}^{{commit}}"],
+        cwd=repo,
+        env=ENV,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+    )
+    assert ambiguous.returncode != 0
 
     now = [100.0]
     watcher = GitWatcher()
