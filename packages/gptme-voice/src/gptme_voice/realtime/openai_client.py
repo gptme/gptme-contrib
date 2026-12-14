@@ -352,6 +352,9 @@ def _typed_response_tag(event: dict) -> str | None:
 # not phrases embedded in ordinary statements ("I don't speak French"). This
 # deliberately conservative phrase list is not a general intent classifier.
 # "Let me think" alone is conversational filler, not an explicit silence command.
+# Only *entering* the hold is phrase-matched. Leaving it is the default: any
+# caller turn that addresses the assistant releases it (``_addresses_assistant``),
+# because an allowlist of release phrases never covers how people resume.
 _COMMAND_START = (
     r"(?:^|[.!?;…])\s*(?:(?:please|actually|wait|okay|ok|alright|i meant)[,\s]+)*"
 )
@@ -381,6 +384,25 @@ _SILENCE_RELEASE = re.compile(
     r"|hang\s+up|end\s+(?:the\s+)?call)\b",
     re.IGNORECASE,
 )
+
+
+# Caller turns that address the assistant or ask for something. While holding,
+# these release it; mumbling to oneself ("Hmm, that one is older") does not.
+# Cues are structural, not a phrase list: a question mark, second person, or a
+# clause that opens like a question or request. Whisper often drops punctuation
+# and commas, so each cue works without them.
+_ADDRESSED = re.compile(
+    r"\?|\bgo\s+ahead\b|\b(?:you|your|you'?re|you'?ll|you'?ve)\b"
+    r"|(?:^|[.!?;,…])\s*(?:(?:okay|ok|so|well|yeah|yes|hey|alright|please)[,\s]+)*"
+    r"(?:what|when|where|who|whom|why|how|which|can|could|would|will|do|does|did"
+    r"|is|are|should|tell|show|give|explain|list|check|find|look|go|continue"
+    r"|proceed|start|read|summari[sz]e|open|run|let'?s)\b",
+    re.IGNORECASE,
+)
+
+
+def _addresses_assistant(transcript: str) -> bool:
+    return bool(_ADDRESSED.search(transcript.replace("’", "'")))
 
 
 def _silence_transition(transcript: str) -> bool | None:
@@ -1569,8 +1591,11 @@ class OpenAIRealtimeClient:
             # Sending text is an explicit interaction, unlike ambient speech.
             # Its sender requests the reply; don't replay an old cancelled turn.
             self._quiet_cancelled_turn = False
-            if transition is None:
-                transition = False
+        if transition is None and (
+            text_turn or (self._quiet and _addresses_assistant(transcript))
+        ):
+            # No new request for quiet: the caller is talking to us again.
+            transition = False
         if transition is None or transition == self._quiet:
             return
         self._quiet = transition

@@ -404,3 +404,45 @@ def test_tool_result_during_quiet_hold_does_not_request_speech(
         assert not any(event["type"] == "response.create" for event in ws.sent)
 
     asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize(
+    ("text", "released"),
+    [
+        ("Alice, go ahead.", True),
+        ("Hey, Alice, what do you think?", True),
+        ("Yes please go ahead", True),
+        ("what do you think about the plan", True),
+        ("Let me think. What's on my calendar today?", True),
+        ("Alice go ahead", True),
+        ("what is on my calendar today", True),
+        ("hmm", False),
+        ("Hmm, that one is older.", False),
+        ("Okay Bob", False),
+        ("Um, let me think.", False),
+        ("Okay, one second.", False),
+        ("Hold on.", False),
+        ("Be quiet, let me think.", False),
+    ],
+)
+def test_turn_addressing_the_assistant_releases_quiet_hold(
+    text: str, released: bool
+) -> None:
+    async def _exercise() -> None:
+        client, _, _, _ = _quiet_client()
+        await client._handle_event(_user_said("Shh."))
+        assert client._quiet
+        await client._handle_event(_user_said(text))
+        assert client._quiet is not released
+
+    asyncio.run(_exercise())
+
+
+def test_turns_without_a_hold_leave_quiet_state_alone() -> None:
+    async def _exercise() -> None:
+        client, sent, _, _ = _quiet_client()
+        await client._handle_event(_user_said("What's on the dashboard today?"))
+        assert not client._quiet
+        assert sent == []
+
+    asyncio.run(_exercise())
