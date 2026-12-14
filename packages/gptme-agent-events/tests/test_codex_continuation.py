@@ -161,6 +161,55 @@ def test_running_cell_with_two_commands_is_not_attributed_to_one_handle():
     assert kinds(events) == []
 
 
+def test_non_landing_own_command_is_not_a_pure_continuation_poll():
+    """A poll cell that also runs a non-landing command keeps its own identity.
+
+    Empty landing kinds do not mean "no command of its own": the cell's result
+    must not be read as the resumed handle's, so a new session it yields cannot
+    inherit the commit.
+    """
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "sleep 600"});'
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    # The commit exited; the cell's own sleep yields a new session.
+    running = [json.dumps({"session_id": 9, "output": ""})]
+    assert kinds(ex.feed(output("cell1", running))) == []
+    ex.feed(call("poll", "write_stdin", {"session_id": 9, "chars": ""}))
+    events = ex.feed(output("poll", result(0, "To github.com:o/r.git\n")))
+    assert kinds(events) == []
+    assert not ex.has_open_calls
+
+
+def test_poll_cell_lands_resumed_commit_with_its_own_non_landing_command():
+    """A successful poll cell still lands the resumed commit alongside its own."""
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    src = (
+        'const a = await tools.write_stdin({session_id: 7, chars: ""});'
+        ' const b = await tools.exec_command({cmd: "sleep 1"});'
+    )
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
+        )
+    )
+    events = ex.feed(output("cell1", result(0, "[master 6528ea53] x\n")))
+    assert kinds(events) == ["commit"]
+    assert not ex.has_open_calls
+
+
 def test_hyphenated_handle_id_matches():
     ex = CodexExtractor("r")
     ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))

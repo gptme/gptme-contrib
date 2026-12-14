@@ -479,7 +479,8 @@ class CodexExtractor(Extractor):
             )
             raw = payload.get("arguments", payload.get("input", payload.get("action")))
             text = raw if isinstance(raw, str) else json.dumps(raw)
-            ev, _ = self._tool(ts, name, self._command(text), call_id)
+            command = self._command(text)
+            ev, _ = self._tool(ts, name, command, call_id)
             workdir = self._workdir(text)
             if call_id in self._pending and workdir == "":
                 # Mixed/partial workdirs cannot safely borrow the session repo.
@@ -498,15 +499,19 @@ class CodexExtractor(Extractor):
                     # A relative tool directory without a turn cwd is unknown.
                     self._pending[call_id] = (name, [], None, None)
             handles = {f"{k}:{v}" for k, v in _CODEX_HANDLE_RE.findall(text)}
-            own_kinds = self._pending[call_id][1] if call_id in self._pending else []
             if call_id and len(handles) == 1 and next(iter(handles)) in self._yielded:
-                if not own_kinds:
+                # "Runs no command of its own" is a property of the call text,
+                # not of its landing kinds: a non-landing command (``sleep
+                # 600``) or one whose workdir was ambiguous has empty kinds yet
+                # is still the cell's own command, and its result must not be
+                # read as the resumed handle's.
+                if command is None:
                     # A continuation poll: its result is the yielded command's result.
                     self._pending[call_id] = self._yielded.pop(handles.pop())[0]
                 else:
-                    # The cell also runs a landing command of its own, so its
-                    # result carries both. Keep its kinds and remember the
-                    # resumed entry to land alongside them.
+                    # The cell runs a command of its own too, so its result
+                    # carries both. Keep its own entry and remember the resumed
+                    # one to land alongside it.
                     self._resumed[call_id] = self._yielded.pop(handles.pop())[0]
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
