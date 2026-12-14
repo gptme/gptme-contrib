@@ -80,7 +80,12 @@ ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 SPAWN_KINDS = frozenset({"fanout", "fanout-btb", "worker"})
-DISPATCH_KINDS = frozenset({"event", "pm-slot", "agent-msg", "cascade-task"})
+#: Explicitly named dispatcher launches that are not child spawns: a repair
+#: dispatcher starts a session for a health finding, with no parent session.
+EXPLICIT_DISPATCH_KINDS = frozenset({"repair"})
+DISPATCH_KINDS = (
+    frozenset({"event", "pm-slot", "agent-msg", "cascade-task"}) | EXPLICIT_DISPATCH_KINDS
+)
 
 
 def _env(env: Mapping[str, str], key: str) -> str | None:
@@ -168,6 +173,9 @@ def infer_cause(env: Mapping[str, str]) -> dict[str, Any]:
         # Explicit child launches outrank inherited event/PM/selection state.
         # Fanout carries its selected task; workers must not borrow that task.
         cause.update(kind=kind, id=_env(env, "id"), task=None if kind == "worker" else task)
+    elif kind in EXPLICIT_DISPATCH_KINDS:
+        # Named by its dispatcher; outranks inherited event/PM/selection state.
+        cause.update(kind=kind, id=_env(env, "id"))
     elif env.get("EVENT_ID"):
         cause.update(
             kind="event",

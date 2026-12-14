@@ -429,3 +429,17 @@ def test_cli_trigger_prints_classification(tmp_path: Path, capsys):
         mp.setenv("EVENT_ID", "evt-1")
         assert main(["--workspace", str(tmp_path), "--trigger"]) == 0
         assert capsys.readouterr().out.strip() == "dispatch"
+
+
+@pytest.mark.parametrize("prefix", ["AGENT", "BOB"])
+def test_repair_dispatch_is_a_named_dispatch(prefix):
+    cause = infer_cause(
+        {
+            f"{prefix}_DISPATCH_KIND": "repair",
+            f"{prefix}_DISPATCH_ID": "bob-repair-monitoring-20261214T162548Z",
+            "PM_DISPATCH_ID": "inherited-slot",
+        }
+    )
+    assert cause["kind"] == "repair"
+    assert cause["id"] == "bob-repair-monitoring-20261214T162548Z"
+    assert session_trigger(cause) == "dispatch"
