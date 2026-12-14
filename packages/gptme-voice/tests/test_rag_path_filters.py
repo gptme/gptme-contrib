@@ -724,3 +724,42 @@ def test_search_receipt_has_explicit_status_for_unexpected_payloads(
     ]
     assert len(receipts) == 1
     assert receipts[0]["status"] == ("unknown" if isinstance(result, dict) else "ok")
+
+
+BRIEF_WITH_TRAILING_METADATA = (
+    '{\n  "opener": "Good morning Erik",\n'
+    '  "conversation_goals": ["Tag the research release today"],\n'
+    + '  "filler": "x",\n' * 60
+    + '  "log_path": "logs/standup-brief-agent.log"\n}'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_exactly_named_file_returns_its_head_not_trailing_metadata(
+    corpus: Path,
+) -> None:
+    # 2026-12-14 call: the query described the file, so the anchored window
+    # landed on the brief's trailing log_path and the model needed a subagent.
+    write(corpus, "state/standup-brief.json", BRIEF_WITH_TRAILING_METADATA)
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "standup brief today items blockers",
+        include_paths=["state/standup-brief.json"],
+    )
+    assert result["status"] == "ok"
+    snippet = result["results"][0]["snippet"]
+    assert snippet.startswith('{\n  "opener"')
+    assert "Tag the research release today" in snippet
+    assert len(snippet) <= 2001
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_directory_prefix_keeps_the_anchored_snippet(corpus: Path) -> None:
+    write(corpus, "state/standup-brief.json", BRIEF_WITH_TRAILING_METADATA)
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "standup brief agent", include_paths=["state/"]
+    )
+    snippet = result["results"][0]["snippet"]
+    assert "Tag the research release" not in snippet
+    assert len(snippet) <= 402

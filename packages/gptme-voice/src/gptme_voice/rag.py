@@ -33,6 +33,10 @@ DEFAULT_TIMEOUT_SECONDS = 8.0
 DEFAULT_RECENCY_HOURS = 24.0
 _MAX_RESULTS = 5
 _MAX_SNIPPET = 400
+# A lookup that names exactly one file is a read of that file. Its query terms
+# usually describe the file ("standup brief"), not a passage in it, so a
+# 400-char anchored window lands on metadata. Return the file's head instead.
+_MAX_PINNED_EXCERPT = 2000
 _MAX_FILES = 80
 _MAX_FILE_BYTES = 200_000
 # Shared by ranking and snippet anchoring so both see the same query tokens.
@@ -716,8 +720,15 @@ class VoiceRag:
 
             ranked.sort(key=_recency_bucket)
 
+        # Only a sole selected file named exactly by include_paths counts as a
+        # read; directory prefixes and multi-file selections keep the anchored
+        # snippet so a broad filter cannot inflate the tool output.
+        pinned = set(includes) if filtered and len(paths) == 1 else set()
         results = [
-            _format_result(doc, terms if filtered else "") for doc in ranked[:n_results]
+            _format_result(doc, max_chars=_MAX_PINNED_EXCERPT)
+            if _doc_source(doc) in pinned
+            else _format_result(doc, terms if filtered else "")
+            for doc in ranked[:n_results]
         ]
         payload: dict[str, Any] = {
             "status": "ok" if results else "empty",
@@ -788,12 +799,19 @@ class VoiceRag:
         return payload
 
 
-def _format_result(doc: Any, terms: str = "") -> dict[str, Any]:
+def _doc_source(doc: Any) -> str:
     source = ""
     if getattr(doc, "metadata", None):
         source = str(doc.metadata.get("source") or "")
     if not source and getattr(doc, "source_path", None) is not None:
         source = str(doc.source_path)
+    return source
+
+
+def _format_result(
+    doc: Any, terms: str = "", max_chars: int = _MAX_SNIPPET
+) -> dict[str, Any]:
+    source = _doc_source(doc)
     content = (getattr(doc, "content", None) or "").strip()
     start = 0
     if terms:
@@ -822,10 +840,10 @@ def _format_result(doc: Any, terms: str = "") -> dict[str, Any]:
             if term in offsets:
                 start = max(0, offsets[term] - 80)
                 break
-    snippet = content[start : start + _MAX_SNIPPET]
+    snippet = content[start : start + max_chars]
     if start:
         snippet = "…" + snippet
-    if len(content) > start + _MAX_SNIPPET:
+    if len(content) > start + max_chars:
         snippet = snippet.rstrip() + "…"
     mtime = None
     last_modified = getattr(doc, "last_modified", None)
