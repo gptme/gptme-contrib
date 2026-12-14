@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 7  # Identity-bound fingerprints and files.file_id detect atomic rewrites.
+INDEX_VERSION = 8  # Timestamp-free Grok sessions use file mtime for recency queries.
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction

@@ -2,6 +2,8 @@
 
 import json
 import os
+import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -67,7 +69,7 @@ def test_discovered_grok_is_searchable_with_recency_filters(tmp_path, monkeypatc
         )
         + "\n"
     )
-    modified = datetime.now(timezone.utc) - timedelta(hours=1)
+    modified = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0)
     os.utime(path, (modified.timestamp(), modified.timestamp()))
     monkeypatch.setenv("GROK_TRAJECTORY_DIR", str(tmp_path))
     for name in list(session_index._DISCOVERERS):
@@ -90,6 +92,41 @@ def test_discovered_grok_is_searchable_with_recency_filters(tmp_path, monkeypatc
     # The fallback is a real date, not a bypass of the recency constraint.
     future = (modified + timedelta(hours=1)).isoformat()
     assert not session_index.refs_for("gptme/gptme-contrib#3216", since=future).sessions
+
+
+def test_version_7_grok_cache_is_refreshed_without_capture_changes(tmp_path, monkeypatch):
+    """An explicit-path v7 cache must become discoverable by recency on upgrade."""
+    path = tmp_path / "captured.jsonl"
+    path.write_text(
+        '{"type":"available_commands","commands":[]}\n'
+        '{"type":"text","content":"Inspect discovery"}\n'
+        '{"type":"tool_call","toolName":"run_terminal_command","toolCallId":"ref-1",'
+        '"rawInput":{"command":"gh pr view 3216 --repo gptme/gptme-contrib"}}\n'
+    )
+    modified = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0)
+    os.utime(path, (modified.timestamp(), modified.timestamp()))
+    assert session_index.build_index(paths=[path]).indexed == 1
+    # Model the persisted v7 state: no timestamp fallback, but the same source
+    # identity, size and mtime. A normal incremental run would skip this file.
+    with closing(sqlite3.connect(session_index.default_index_path())) as conn:
+        conn.execute("UPDATE meta SET value = '7' WHERE key = 'version'")
+        conn.execute("UPDATE sessions SET started_at = NULL, last_activity = NULL")
+        conn.commit()
+    fingerprint = path.stat()
+    monkeypatch.setenv("GROK_TRAJECTORY_DIR", str(tmp_path))
+    for name in list(session_index._DISCOVERERS):
+        if name != "grok":
+            monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])
+
+    stats = session_index.build_index(days=2)
+    assert (stats.discovered, stats.indexed, stats.unchanged, stats.failed) == (1, 1, 0, 0)
+    assert path.stat() == fingerprint
+    hits = session_index.search_index("discovery", days=2).results
+    assert len(hits) == 1
+    assert hits[0].started_at == modified
+    since = (modified - timedelta(hours=1)).isoformat()
+    assert session_index.refs_for("gptme/gptme-contrib#3216", since=since).sessions
+    assert session_index.build_index(days=2).unchanged == 1
 
 
 def test_grok_recorded_timestamps_override_mtime(tmp_path):
