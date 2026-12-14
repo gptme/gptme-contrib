@@ -70,6 +70,48 @@ def test_text_cell_continuation_lands_push():
     assert kinds(ex.feed(output("poll", result(0, "To github.com:o/r.git\n")))) == ["push"]
 
 
+@pytest.mark.parametrize("yielded", [False, True])
+@pytest.mark.parametrize("command", ["git commit -m x", "git push origin master"])
+@pytest.mark.parametrize("exit_code", [None, 0, 128])
+def test_cell_landing_requires_exit_status_regardless_of_timing(yielded, command, exit_code):
+    """Hiding an exec result behind text('done') cannot prove command success."""
+    ex = CodexExtractor("r")
+    src = f"await tools.exec_command({{cmd: {json.dumps(command)}}}); text('done');"
+    ex.feed(
+        codex(
+            "response_item",
+            {"type": "custom_tool_call", "name": "exec", "call_id": "start", "input": src},
+        )
+    )
+    call_id = "start"
+    if yielded:
+        assert kinds(ex.feed(output(call_id, "Script running with cell ID 22"))) == []
+        ex.feed(call("poll", "wait", {"cell_id": "22"}))
+        call_id = "poll"
+    out = "done" if exit_code is None else result(exit_code, "done")
+    events = kinds(ex.feed(output(call_id, out)))
+    expected = [] if exit_code is None else ["error" if exit_code else command.split()[1]]
+    assert events == expected
+    assert not ex.has_open_calls
+
+
+@pytest.mark.parametrize(
+    "poll_out",
+    [
+        "write_stdin failed: Unknown process id 7",
+        [json.dumps({"output": "Unknown process id 7"})],
+    ],
+)
+def test_poll_error_without_exit_code_does_not_land(poll_out):
+    """A poll result with no exit status is not proof the resumed command landed."""
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
+    assert kinds(ex.feed(output("poll", poll_out))) == []
+    assert not ex.has_open_calls
+
+
 def test_poll_for_another_handle_does_not_land():
     ex = CodexExtractor("r")
     ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))

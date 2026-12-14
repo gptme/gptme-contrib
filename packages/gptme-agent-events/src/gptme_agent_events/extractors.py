@@ -30,8 +30,6 @@ _COMMIT_LINE_RE = re.compile(r"^\[[^\]\n]*?\b([0-9a-f]{7,40})\]", re.MULTILINE)
 # `git push` reports each updated ref as `old..new` (or `old...new` when forced).
 _PUSH_RANGE_RE = re.compile(r"^\s*\+?\s*[0-9a-f]{7,40}\.\.\.?([0-9a-f]{7,40})\s", re.MULTILINE)
 _PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
-# A git push prints "To <remote>" before its ref update. A bare exit code is
-# not evidence that a push happened.
 
 
 def github_slug(directory: str) -> str | None:
@@ -602,6 +600,13 @@ class CodexExtractor(Extractor):
                 entry = self._pending.pop(call_id, None)
                 if len(handles) == 1 and entry is not None and not mixed:
                     self._yielded[handles.pop()] = (entry, time.monotonic())
+                return []
+            if code is None:
+                # Missing status proves neither success nor failure, whether
+                # the command finished inline or after a continuation poll.
+                # A cell can hide its exec result behind text("done"), and a
+                # poll error can lack status too. Reflogs cover real landings.
+                self._pending.pop(call_id, None)
                 return []
             return self._result(ts, call_id, False, text)
         return []
