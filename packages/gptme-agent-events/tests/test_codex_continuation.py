@@ -277,14 +277,16 @@ def test_expired_yielded_handle_is_not_resumed():
     ex = CodexExtractor("r")
     ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
     ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
-    for _, (_, at) in list(ex._yielded.items()):
-        ex._yielded["session:7"] = (ex._yielded["session:7"][0], at - 10**6)
+    assert "session:7" in ex._yielded
+    entry, at = ex._yielded["session:7"]
+    ex._yielded["session:7"] = (entry, at - 10**6)
     ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
     assert not ex.has_open_calls
 
 
-def test_ambiguous_own_workdir_does_not_prove_resumed_commit():
+@pytest.mark.parametrize("workdir", ['"sub"', "dir"])
+def test_ambiguous_own_workdir_does_not_prove_resumed_commit(workdir):
     """An ambiguous-workdir own commit must not prove the resumed commit (#3202).
 
     feed() blanks such a cell's pending kinds, so the evidence check must use
@@ -295,7 +297,7 @@ def test_ambiguous_own_workdir_does_not_prove_resumed_commit():
     ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
     src = (
         'const a = await tools.write_stdin({session_id: 7, chars: ""});'
-        ' const b = await tools.exec_command({cmd: "git commit -m y", workdir: "sub"});'
+        f' const b = await tools.exec_command({{cmd: "git commit -m y", workdir: {workdir}}});'
     )
     ex.feed(
         codex(
