@@ -80,8 +80,12 @@ class FakeGitHub:
         login: str = "me",
         inline_by_poll: list[list[dict]] | None = None,
         pr_state: str = "open",
+        errors: dict[str, list[Exception]] | None = None,
     ) -> None:
         self.pr_state = pr_state
+        # path prefix -> exceptions the next GETs of it raise, in order
+        self.errors = errors or {}
+        self.gets: list[str] = []
         self.pages = pages
         self.login = login
         self.graphql_calls: list[dict[str, Any]] = []
@@ -93,6 +97,10 @@ class FakeGitHub:
         return self.pages[min(len(self.graphql_calls), len(self.pages)) - 1]
 
     def get(self, path: str) -> Any:
+        self.gets.append(path)
+        for prefix, errs in self.errors.items():
+            if path.startswith(prefix) and errs:
+                raise errs.pop(0)
         if path == "user":
             return {"login": self.login}
         if path.startswith("repos/o/r/pulls/"):
@@ -832,3 +840,164 @@ def test_own_link_first_seen_already_ended_is_reported(
     assert pr_watch.events({**snap_, "items": {}}, snap_) == [
         f"LINKED-PR o/r#7 is now {state}: fix 7  https://github.com/o/r/pull/7"
     ]
+
+
+# --- startup retries ------------------------------------------------------------
+
+
+def http_error(code: int, headers: dict | None = None) -> Exception:
+    import urllib.error
+
+    return urllib.error.HTTPError(
+        "https://api.github.com/x",
+        code,
+        "Service Unavailable" if code == 503 else "err",
+        headers or {},  # type: ignore[arg-type]
+        None,
+    )
+
+
+def retry_lines(err: str) -> list[str]:
+    return [line for line in err.splitlines() if "retrying in" in line]
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_startup_retries_a_503_then_watches(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], n: int
+) -> None:
+    gh = FakeGitHub(
+        [page([])], errors={"repos/o/r/pulls/1": [http_error(503) for _ in range(n)]}
+    )
+    clock = FakeClock()
+    monkeypatch.setattr(pr_watch, "time", clock)
+    rc = run_main(monkeypatch, gh, "--threads-interval", "0", "--timeout", "200")
+    assert rc == 0
+    cap = capsys.readouterr()
+    # Retries only on stderr: stdout holds nothing but the normal end of the watch.
+    assert cap.out.splitlines() == ["TIMEOUT after 200s"]
+    retries = retry_lines(cap.err)
+    assert len(retries) == n
+    assert retries[0] == (
+        "o/r#1 failed (1/5), retrying in 10s: HTTP Error 503: Service Unavailable"
+    )
+    assert "WATCH o/r#1 open" in cap.err
+
+
+def test_startup_retries_network_errors_and_user_5xx(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import urllib.error
+
+    gh = FakeGitHub(
+        [page([])],
+        errors={
+            "user": [http_error(502)],
+            "repos/o/r/pulls/1": [urllib.error.URLError("boom"), TimeoutError("slow")],
+        },
+    )
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    assert run_main(monkeypatch, gh, "--status") == 0
+    cap = capsys.readouterr()
+    assert cap.out.startswith("WATCH o/r#1 open")
+    assert [line.split(" (")[0] for line in retry_lines(cap.err)] == [
+        "reading the user failed",
+        "o/r#1 failed",
+        "o/r#1 failed",
+    ]
+
+
+@pytest.mark.parametrize("code", [401, 404])
+def test_startup_401_404_is_fatal_at_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], code: int
+) -> None:
+    gh = FakeGitHub([page([])], errors={"repos/o/r/pulls/1": [http_error(code)]})
+    if code == 404:
+        # A 404 on pulls means "try it as an issue"; that 404s too.
+        gh.errors["repos/o/r/issues/1"] = [http_error(404)]
+    clock = FakeClock()
+    monkeypatch.setattr(pr_watch, "time", clock)
+    assert run_main(monkeypatch, gh) == 1
+    cap = capsys.readouterr()
+    assert cap.out.startswith(f"ERROR can't watch o/r#1: HTTP Error {code}")
+    assert retry_lines(cap.err) == []
+    assert clock.now == 1000.0
+
+
+def test_startup_401_on_user_is_fatal_at_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([page([])], errors={"user": [http_error(401)]})
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    assert run_main(monkeypatch, gh) == 1
+    cap = capsys.readouterr()
+    assert cap.out.startswith("ERROR can't read the authenticated user: HTTP Error 401")
+    assert retry_lines(cap.err) == []
+
+
+def test_startup_non_http_error_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub([page([])], errors={"repos/o/r/pulls/1": [KeyError("head")]})
+    monkeypatch.setattr(pr_watch, "time", FakeClock())
+    assert run_main(monkeypatch, gh) == 1
+    cap = capsys.readouterr()
+    assert cap.out.startswith("ERROR can't watch o/r#1:")
+    assert retry_lines(cap.err) == []
+    assert gh.gets.count("repos/o/r/pulls/1") == 1
+
+
+def test_startup_retries_stop_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub(
+        [page([])], errors={"repos/o/r/pulls/1": [http_error(503) for _ in range(10)]}
+    )
+    clock = FakeClock()
+    monkeypatch.setattr(pr_watch, "time", clock)
+    assert run_main(monkeypatch, gh, "--timeout", "25") == 1
+    cap = capsys.readouterr()
+    # Pauses of 10 s and then the 15 s left; the try at the deadline is the last.
+    assert [line.split("retrying in ")[1][:3] for line in retry_lines(cap.err)] == [
+        "10s",
+        "15s",
+    ]
+    assert clock.now == 1025.0
+    assert cap.out.startswith("ERROR can't watch o/r#1: HTTP Error 503")
+
+
+def test_startup_retries_stop_after_max_failures(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A 5xx carrying rate-limit headers is still a server error: bounded retries,
+    # not a wait until the (hour-away) quota reset.
+    headers = {"Retry-After": "3600", "X-RateLimit-Remaining": "0"}
+    gh = FakeGitHub(
+        [page([])],
+        errors={"repos/o/r/pulls/1": [http_error(503, headers) for _ in range(10)]},
+    )
+    clock = FakeClock()
+    monkeypatch.setattr(pr_watch, "time", clock)
+    assert run_main(monkeypatch, gh) == 1
+    cap = capsys.readouterr()
+    assert len(retry_lines(cap.err)) == pr_watch.MAX_FAILURES - 1
+    assert clock.now == 1000.0 + 10 + 20 + 40 + 60
+    assert cap.out.splitlines() == [
+        "ERROR can't watch o/r#1: HTTP Error 503: Service Unavailable"
+    ]
+
+
+def test_startup_rate_limit_with_zero_retry_after_does_not_spin(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGitHub(
+        [page([])],
+        errors={"repos/o/r/pulls/1": [http_error(429, {"Retry-After": "0"})] * 3},
+    )
+    clock = FakeClock()
+    monkeypatch.setattr(pr_watch, "time", clock)
+    assert run_main(monkeypatch, gh, "--status") == 0
+    cap = capsys.readouterr()
+    # Rate-limit waits are not counted as failures, so each must take time.
+    assert cap.err.count("rate limited; waiting 1s") == 3
+    assert clock.now == 1003.0
+    assert cap.out.startswith("WATCH o/r#1 open")

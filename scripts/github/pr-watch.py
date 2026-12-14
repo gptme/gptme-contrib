@@ -50,7 +50,9 @@ those are the lines that wake. A PR you linked yourself is skipped like your
 own comments, but its later merge or close is still reported.
 
 Exit 0 normally. On a 401/404, or 5 failed polls in a row, it prints an ERROR
-line (so the watcher wakes) and exits 1.
+line (so the watcher wakes) and exits 1. At startup a transient error (5xx,
+network) is retried up to 5 times, 10 s apart doubling to 60 s, logged to stderr;
+any other startup error is an ERROR at once.
 
 Unresolved review threads. The REST polls only report what changes after the
 watch starts, so a reviewer's inline finding that predates the watch (or that
@@ -90,7 +92,11 @@ OK = {"success", "skipped", "neutral"}
 STATUS_FINAL = {"success", "failure", "error"}
 PER_PAGE = 100
 # Consecutive failed polls of one PR before the watch gives up (401/404 stop at once).
+# Startup requests get as many tries for a transient error (5xx, network).
 MAX_FAILURES = 5
+# Pause before a startup retry: doubles per failure up to the max (10, 20, 40, 60 s).
+RETRY_PAUSE = 10.0
+RETRY_PAUSE_MAX = 60.0
 # Bots whose comments never need action (coverage reports are re-edited on every push).
 NOISE_BOTS = {"codecov[bot]"}
 # A comment that only asks a review bot to run: the review itself is what matters.
@@ -218,17 +224,45 @@ def rate_limit_wait(e: Exception) -> float | None:
     return None  # a plain 403 (no access) is a real failure
 
 
-def with_backoff(fn: Callable[[], T], deadline: float) -> T:
-    """Call fn, waiting out rate limits (startup calls share the poll loop's patience)."""
+def transient(e: Exception) -> bool:
+    """A failure a later try may not hit: HTTP 5xx, URLError, timeouts, dropped connections."""
+    if isinstance(e, urllib.error.HTTPError):  # an HTTPError is also a URLError
+        return e.code >= 500
+    return isinstance(e, urllib.error.URLError | TimeoutError | ConnectionError)
+
+
+def with_backoff(fn: Callable[[], T], deadline: float, what: str = "request") -> T:
+    """Call fn, waiting out rate limits and retrying transient errors.
+
+    Startup calls get the poll loop's patience: up to MAX_FAILURES tries for a
+    transient error, RETRY_PAUSE seconds apart and doubling up to RETRY_PAUSE_MAX,
+    never past the deadline. Anything else (401, 404, a malformed reply) raises
+    at once. Retries are logged to stderr, which does not wake a watcher.
+    """
+    failures = 0
     while True:
         try:
             return fn()
         except Exception as e:
+            remaining = deadline - time.time()
             limited = rate_limit_wait(e)
-            if limited is None or time.time() >= deadline:
+            if limited is not None and remaining > 0:
+                # At least 1 s: these waits are uncounted, so "Retry-After: 0" must not spin.
+                pause = min(max(limited, 1.0), remaining)
+                print(
+                    f"rate limited; waiting {pause:.0f}s", file=sys.stderr, flush=True
+                )
+                time.sleep(pause)
+                continue
+            failures += 1
+            if not transient(e) or failures >= MAX_FAILURES or remaining <= 0:
                 raise
-            pause = max(0.0, min(limited, deadline - time.time()))
-            print(f"rate limited; waiting {pause:.0f}s", file=sys.stderr, flush=True)
+            pause = min(RETRY_PAUSE * 2 ** (failures - 1), RETRY_PAUSE_MAX, remaining)
+            print(
+                f"{what} failed ({failures}/{MAX_FAILURES}), retrying in {pause:.0f}s: {e}",
+                file=sys.stderr,
+                flush=True,
+            )
             time.sleep(pause)
 
 
@@ -732,7 +766,9 @@ def main() -> int:
     me: str | None = None
     if not a.include_self:
         try:
-            login: str = with_backoff(lambda: gh.get("user")["login"], deadline)
+            login: str = with_backoff(
+                lambda: gh.get("user")["login"], deadline, "reading the user"
+            )
             me = login
             ignore.add(login)
         except urllib.error.HTTPError as e:
@@ -771,9 +807,13 @@ def main() -> int:
     startup_out: list[str] = []
     for repo, num in refs:
         try:
-            kinds[(repo, num)] = with_backoff(lambda: ref_kind(gh, repo, num), deadline)
+            kinds[(repo, num)] = with_backoff(
+                lambda: ref_kind(gh, repo, num), deadline, f"{repo}#{num}"
+            )
             cur = with_backoff(
-                lambda: snapshot(gh, repo, num, ignore, kinds[(repo, num)]), deadline
+                lambda: snapshot(gh, repo, num, ignore, kinds[(repo, num)]),
+                deadline,
+                f"{repo}#{num}",
             )
         except Exception as e:
             print(f"ERROR can't watch {repo}#{num}: {e}", flush=True)
