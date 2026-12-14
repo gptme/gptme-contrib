@@ -192,6 +192,34 @@ def test_pairing_survives_ambiguous_shell_prefix(repo):
     assert commits[0].session == "s"
 
 
+def test_pairing_survives_unresolvable_reflog_sha(repo):
+    """An unresolvable reflog sha (transient git failure) still pairs with the
+    shell event that names the same commit by prefix."""
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+    base = git("rev-parse", "HEAD", cwd=repo)
+    # 40 hex chars that git cannot resolve: the object does not exist.
+    missing = ("deadbeefcafe" * 3 + "dead")[:40]
+    reflog = repo / ".git" / "logs" / "HEAD"
+    reflog.write_text(f"{base} {missing} t <t@example.com> {int(NOW)} +0000\tcommit: missing\n")
+
+    now = [100.0]
+    watcher = GitWatcher(clock=lambda: NOW)
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    shell = AgentEvent(
+        kind="commit",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": missing[:7]},
+    )
+    events = follower._with_git([shell], False)
+    commits = [e for e in events if e.kind == "commit"]
+    assert len(commits) == 1, [(e.session, e.detail.get("sha")) for e in commits]
+    assert commits[0].session == "s"
+
+
 def test_duplicate_shell_commits_in_same_batch_are_emitted_once(repo):
     now = [100.0]
     watcher = GitWatcher()

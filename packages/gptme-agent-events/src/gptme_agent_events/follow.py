@@ -142,6 +142,19 @@ def _build_pattern_trie(patterns: tuple[str, ...]) -> _TrieNode:
     return _build([Path(p).parts for p in patterns])
 
 
+def _same_commit_prefix(a: str, b: str) -> bool:
+    """Whether two hex commit ids agree on their whole common prefix.
+
+    Used only when at least one side could not be resolved by git (ambiguous
+    abbreviation or a transient failure). A commit hash is at least 7 hex
+    digits, so agreement across the shorter of the two is sound evidence that
+    both name the same commit.
+    """
+    a, b = a.lower(), b.lower()
+    n = min(len(a), len(b))
+    return n >= 7 and a[:n] == b[:n]
+
+
 def _join_norm(dir_str: str, name: str) -> str:
     """Join ``dir_str`` and ``name`` using the same normalized spelling as ``Path``."""
     if dir_str == ".":
@@ -790,16 +803,18 @@ class Follower:
                 # has no hash: only use a unique result in a short polling window.
                 if e.kind == "commit" and sha:
                     git_sha = self._commit_sha(common, e)
-                    if git_sha is None:
-                        continue
                     shell_sha = self._commit_sha(common, shell)
-                    if shell_sha is not None:
+                    if git_sha is not None and shell_sha is not None:
                         if git_sha != shell_sha:
                             continue
-                    elif not git_sha.startswith(sha):
-                        # The shell's hash may be unresolvable (ambiguous prefix,
+                    elif not _same_commit_prefix(
+                        git_sha or str(e.detail.get("sha") or ""),
+                        shell_sha or sha,
+                    ):
+                        # Either hash may be unresolvable (ambiguous prefix,
                         # transient git failure). The reflog sha is authoritative:
-                        # a prefix of it is still sound evidence of the same commit.
+                        # agreement on the common hex prefix is still sound
+                        # evidence of the same commit; a mismatch breaks the pair.
                         continue
                 else:
                     if e.session and shell.session != e.session:
