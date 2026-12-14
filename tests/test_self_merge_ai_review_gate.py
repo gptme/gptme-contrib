@@ -153,12 +153,35 @@ def test_latest_marker_wins(gh_comments: Any) -> None:
 # --- recall guards: a 5/5 reached on thin evidence must NOT be accepted ---
 
 
-def test_degraded_consensus_is_rejected(gh_comments: Any) -> None:
-    """Lost passes: the score came from fewer samples than were requested."""
-    consensus = dict(FULL_CONSENSUS, answered=2)
+def test_lost_pass_with_complete_answered_passes_is_accepted(gh_comments: Any) -> None:
+    """A lost pass is a count, not a quality signal (decided loosening).
+
+    gptme/gptme#6282: 2 of 3 passes answered, every answered pass complete.
+    """
+    consensus = dict(FULL_CONSENSUS, answered=2, jobs_answered=6)
+    status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
+    assert status["accepted"] is True
+
+
+def test_lost_pass_with_incomplete_answered_pass_is_rejected(gh_comments: Any) -> None:
+    """2/3 passes, but the answered passes lost jobs (5 of the 6 they owed)."""
+    consensus = dict(FULL_CONSENSUS, answered=2, jobs_answered=5)
+    status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
+    assert status["accepted"] is False
+    assert "5/6 jobs" in (status["detail"] or "")
+
+
+def test_lost_pass_with_underivable_job_share_is_rejected(gh_comments: Any) -> None:
+    consensus = dict(FULL_CONSENSUS, answered=2, jobs_requested=10, jobs_answered=10)
     status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
     assert status["accepted"] is False
     assert "degraded" in (status["detail"] or "")
+
+
+def test_no_pass_answered_is_rejected(gh_comments: Any) -> None:
+    consensus = dict(FULL_CONSENSUS, answered=0)
+    status = _status(gh_comments, [_comment(_marker(consensus=consensus))])
+    assert status["accepted"] is False
 
 
 def test_lost_fanout_jobs_are_rejected(gh_comments: Any) -> None:

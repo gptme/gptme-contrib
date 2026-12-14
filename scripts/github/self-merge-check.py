@@ -1815,12 +1815,24 @@ def _consensus_shortfall(consensus: Any) -> str | None:
     # What is still refused is a pass that did not fully answer, below.
     if answered < 1 or jobs_answered < 1:
         return "no consensus pass answered"
-    if answered < requested:
-        return f"consensus degraded ({answered}/{requested} passes answered)"
     if answered > requested:
         return f"consensus has invalid pass counts ({answered}/{requested} answered)"
-    if jobs_answered < jobs_requested:
-        return f"consensus degraded ({jobs_answered}/{jobs_requested} jobs answered)"
+    if answered < requested:
+        # Decided loosening (single-complete-review-is-evidence): a lost pass is
+        # a count, not a quality signal. Accept it when every answered pass was
+        # complete. Job counts are aggregated across passes, so expect the
+        # answered passes' share of the requested jobs; if that share cannot be
+        # derived exactly, refuse rather than guess.
+        if jobs_requested % requested != 0:
+            return (
+                f"consensus degraded ({answered}/{requested} passes answered, "
+                f"job share not derivable from {jobs_requested} jobs)"
+            )
+        jobs_needed = jobs_requested // requested * answered
+    else:
+        jobs_needed = jobs_requested
+    if jobs_answered < jobs_needed:
+        return f"consensus degraded ({jobs_answered}/{jobs_needed} jobs answered)"
     if jobs_answered > jobs_requested:
         return (
             f"consensus has invalid job counts "
