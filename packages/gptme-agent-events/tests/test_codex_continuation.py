@@ -88,11 +88,12 @@ def test_two_running_handles_are_not_attributed():
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
 
 
-def test_exec_cell_with_its_own_command_keeps_that_landing():
-    """A cell that polls a yielded handle *and* runs its own command keeps both.
+def test_exec_cell_with_its_own_command_lands_both():
+    """A cell that polls a yielded handle *and* runs its own command lands both.
 
-    The cell's own landing kinds must not be overwritten by the resumed entry,
-    and the yielded command stays resumable by a later pure poll.
+    Codex sends no further poll once the cell reports the session's final exit,
+    so the resumed commit must land from this cell's own successful result,
+    alongside the push the cell itself ran.
     """
     ex = CodexExtractor("r")
     ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
@@ -107,10 +108,9 @@ def test_exec_cell_with_its_own_command_keeps_that_landing():
             {"type": "custom_tool_call", "name": "exec", "call_id": "cell1", "input": src},
         )
     )
-    assert kinds(ex.feed(output("cell1", result(0, "To github.com:o/r.git\n")))) == ["push"]
-    # The yielded commit was not discarded; a later pure poll still lands it.
-    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
-    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == ["commit"]
+    events = ex.feed(output("cell1", result(0, "[master 6528ea53] x\nTo github.com:o/r.git\n")))
+    assert kinds(events) == ["commit", "push"]
+    assert not ex.has_open_calls
 
 
 class _Clock:

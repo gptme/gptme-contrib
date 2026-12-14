@@ -429,11 +429,22 @@ class CodexExtractor(Extractor):
         # never sends the poll that would clear it, and a follower must not pin
         # the trajectory (and its state) forever on one unresumed command.
         self._yielded: dict[str, tuple[tuple[str, list[str], str | None, str | None], float]] = {}
+        # Poll call id -> the yielded entry it also resumes, when the same cell
+        # runs a landing command of its own: both must land on the cell's result.
+        self._resumed: dict[str, tuple[str, list[str], str | None, str | None]] = {}
 
     def _prune_yielded(self) -> None:
         cutoff = time.monotonic() - _YIELDED_TTL_S
         for handle in [h for h, (_, at) in self._yielded.items() if at < cutoff]:
             del self._yielded[handle]
+
+    def _resumed_landed(self, ts: Any, call_id: str, output: str) -> list[AgentEvent]:
+        """Landings of the yielded command a multi-command poll cell also resumed."""
+        entry = self._resumed.pop(call_id, None)
+        if entry is None:
+            return []
+        name, kinds, command, cwd = entry
+        return self._landed(ts, name, kinds, command, cwd, output)
 
     @property
     def has_open_calls(self) -> bool:
@@ -488,17 +499,15 @@ class CodexExtractor(Extractor):
                     self._pending[call_id] = (name, [], None, None)
             handles = {f"{k}:{v}" for k, v in _CODEX_HANDLE_RE.findall(text)}
             own_kinds = self._pending[call_id][1] if call_id in self._pending else []
-            if (
-                call_id
-                and not own_kinds
-                and len(handles) == 1
-                and next(iter(handles)) in self._yielded
-            ):
-                # A continuation poll: its result is the yielded command's result.
-                # A cell that also runs its own landing command keeps its own
-                # kinds (never overwrite them); the yielded entry stays open for
-                # a later pure poll instead of being silently discarded.
-                self._pending[call_id] = self._yielded.pop(handles.pop())[0]
+            if call_id and len(handles) == 1 and next(iter(handles)) in self._yielded:
+                if not own_kinds:
+                    # A continuation poll: its result is the yielded command's result.
+                    self._pending[call_id] = self._yielded.pop(handles.pop())[0]
+                else:
+                    # The cell also runs a landing command of its own, so its
+                    # result carries both. Keep its kinds and remember the
+                    # resumed entry to land alongside them.
+                    self._resumed[call_id] = self._yielded.pop(handles.pop())[0]
             if name == "apply_patch":
                 m = _CODEX_PATCH_PATH_RE.search(text)
                 if m:
@@ -507,6 +516,9 @@ class CodexExtractor(Extractor):
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
             code, running, text, handles = _codex_decode(payload.get("output"))
             if code is not None and code != 0:
+                # The cell's single error covers the failure; no landings, and
+                # the resumed entry must not leak.
+                self._resumed.pop(call_id, None)
                 return self._result(ts, call_id, True, text)
             if running:
                 # No success evidence yet. A single running handle is resumed by
@@ -514,10 +526,14 @@ class CodexExtractor(Extractor):
                 # Several handles cannot be attributed to one poll: leave those
                 # landings to reflogs rather than guessing.
                 entry = self._pending.pop(call_id, None)
-                if entry is not None and len(handles) == 1:
-                    self._yielded[handles.pop()] = (entry, time.monotonic())
+                resumed = self._resumed.pop(call_id, None)
+                if len(handles) == 1:
+                    carried = resumed if resumed is not None else entry
+                    if carried is not None:
+                        self._yielded[handles.pop()] = (carried, time.monotonic())
                 return []
-            return self._result(ts, call_id, code is not None and code != 0, text)
+            events = self._resumed_landed(ts, call_id, text)
+            return events + self._result(ts, call_id, code is not None and code != 0, text)
         return []
 
     @staticmethod
