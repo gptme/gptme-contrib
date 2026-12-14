@@ -28,6 +28,17 @@ async def test_direct_tool_attempt_cues_even_when_unavailable(name):
 
 
 @pytest.mark.asyncio
+async def test_direct_tool_uses_the_read_cue_not_dispatch_when_given():
+    # 2026-12-14 caller feedback: a file read sounded like a subagent start.
+    dispatch, activity = AsyncMock(), AsyncMock()
+    bridge = GptmeToolBridge(on_dispatch=dispatch, on_activity=activity)
+    await bridge.handle_function_call("workspace_search", {"query": "x"})
+    await _flush_cues(bridge)
+    activity.assert_awaited_once_with()
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_direct_tool_activity_cue_is_optional():
     """A bridge with no dispatch callback still runs the tool, silently."""
     rag = AsyncMock()

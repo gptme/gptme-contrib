@@ -4626,7 +4626,7 @@ def test_tool_activity_and_cancellation_cues_reach_transport(
     """Real tool calls exercise the callbacks installed by each transport."""
     from unittest.mock import AsyncMock
 
-    from gptme_voice.realtime.sounds import CANCEL_CUE_MULAW, DISPATCH_CUE_MULAW
+    from gptme_voice.realtime.sounds import CANCEL_CUE_MULAW, READ_CUE_MULAW
     from gptme_voice.realtime.tool_bridge import PendingTask
 
     # ``handle_twilio_websocket`` validates the stream signature through
@@ -4758,21 +4758,21 @@ def test_tool_activity_and_cancellation_cues_reach_transport(
             converter = AudioConverter()
             assert audio_order == [
                 converter.openai_to_twilio(speech_before),
-                DISPATCH_CUE_MULAW,
+                READ_CUE_MULAW,
                 CANCEL_CUE_MULAW,
                 converter.openai_to_twilio(speech_after),
             ]
         else:
             cues = [message for message in messages if message["type"] == "sound_cue"]
-            assert [message["cue"] for message in cues] == ["dispatch", "cancel"]
+            assert [message["cue"] for message in cues] == ["read", "cancel"]
             assert [base64.b64decode(message["audio"]) for message in cues] == [
-                PCM_CUES["dispatch"],
+                PCM_CUES["read"],
                 PCM_CUES["cancel"],
             ]
             assert all(message["sample_rate"] == SAMPLE_RATE for message in cues)
             assert audio_order == [
                 speech_before,
-                PCM_CUES["dispatch"],
+                PCM_CUES["read"],
                 PCM_CUES["cancel"],
                 speech_after,
             ]

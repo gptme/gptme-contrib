@@ -121,3 +121,24 @@ def test_cancel_cue_is_short_quiet_and_distinct() -> None:
         return sum(a <= 0 < b for a, b in zip(samples, samples[1:]))
 
     assert crossings(first) > crossings(second)
+
+
+def test_read_cue_is_short_quiet_and_distinct_from_dispatch() -> None:
+    # 2026-12-14 caller: the file-read sound was "the same sound effect" as
+    # subagent startup; reads now get a soft rustle, not the rising tone pair.
+    pcm = sounds.READ_CUE_PCM
+    assert 0 < len(pcm) / (SAMPLE_RATE * 2) <= 0.18
+    assert pcm not in (
+        sounds.DISPATCH_CUE_PCM,
+        sounds.TIMEOUT_CUE_PCM,
+        sounds.CANCEL_CUE_PCM,
+    )
+    assert sounds.PCM_CUES["read"] == pcm
+    for audio in (pcm, audioop.ulaw2lin(sounds.READ_CUE_MULAW, 2)):
+        assert _peak(audio) <= sounds.DISPATCH_CUE_MAX_PEAK
+        assert _MIN_AUDIBLE_RMS <= _rms(audio) <= sounds.DISPATCH_CUE_MAX_RMS
+    assert sounds.READ_CUE_PCM == sounds._gen_pcm_rustle(
+        45, sounds._READ_AMPLITUDE, seed=1
+    ) + sounds._gen_pcm_silence(25) + sounds._gen_pcm_rustle(
+        60, sounds._READ_AMPLITUDE, seed=7
+    )
