@@ -675,6 +675,11 @@ class VoiceRag:
                 "message": "Selected sources could not be read; this is not proof of absence.",
             }
 
+        # Only a sole selected file named exactly by include_paths counts as a
+        # read; directory prefixes and multi-file selections keep the anchored
+        # snippet so a broad filter cannot inflate the tool output.
+        pinned = set(includes) if filtered and len(paths) == 1 else set()
+
         backend = "recency"
         ranked = list(docs)
         if terms:
@@ -688,6 +693,11 @@ class VoiceRag:
                 if filtered or lexical:
                     ranked = lexical
                     backend = "lexical"
+                if not ranked and pinned:
+                    # A read of one named file returns it even when the query
+                    # describes the file rather than quoting words from it.
+                    ranked = [doc for doc in docs if _doc_source(doc) in pinned]
+                    backend = "path"
                 # else: lexical returned no matches — keep the recency order and
                 # the "recency" backend label rather than mislabeling the fallback.
             except Exception as exc:  # noqa: BLE001 - lexical is optional
@@ -721,10 +731,6 @@ class VoiceRag:
 
             ranked.sort(key=_recency_bucket)
 
-        # Only a sole selected file named exactly by include_paths counts as a
-        # read; directory prefixes and multi-file selections keep the anchored
-        # snippet so a broad filter cannot inflate the tool output.
-        pinned = set(includes) if filtered and len(paths) == 1 else set()
         results = [
             _format_result(doc, terms, max_chars=_MAX_PINNED_EXCERPT)
             if _doc_source(doc) in pinned

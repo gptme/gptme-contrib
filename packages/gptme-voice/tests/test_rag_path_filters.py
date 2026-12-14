@@ -801,3 +801,32 @@ async def test_directory_prefix_keeps_the_anchored_snippet(corpus: Path) -> None
     snippet = result["results"][0]["snippet"]
     assert "Tag the research release" not in snippet
     assert len(snippet) <= 402
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_exactly_named_file_is_read_when_no_query_word_occurs_in_it(
+    corpus: Path,
+) -> None:
+    # The query describes the file; none of its words occur in it.
+    write(
+        corpus,
+        "state/standup-brief.json",
+        '{\n  "opener": "Good morning",\n' + '  "k": "v",\n' * 50 + "}",
+    )
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "standup brief", include_paths=["state/standup-brief.json"]
+    )
+    assert result["status"] == "ok"
+    assert result["results"][0]["source"] == "state/standup-brief.json"
+    assert result["results"][0]["snippet"].startswith('{\n  "opener"')
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_unmatched_directory_filter_stays_empty(corpus: Path) -> None:
+    # Only an exact single-file read bypasses the match requirement.
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "zebra quartz", include_paths=["state/"]
+    )
+    assert result["status"] == "empty"
