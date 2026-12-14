@@ -255,3 +255,30 @@ def test_persistent_error_does_not_pin_healthy_remote_reflogs(repo, tmp_path, mo
     assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [(expected_kind, "s2")]
     assert not w._retry
     assert w.poll(rediscover=True) == []
+
+
+def test_full_sweep_reads_tracked_reflog_whose_mtime_lags_the_clock(repo, tmp_path):
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "set-url", "origin", str(remote), cwd=repo)
+    commit(repo, "c1", "s1")
+    git("push", "-q", "origin", "main", cwd=repo)
+    w = GitWatcher(slack=120)
+    common = w.watch(str(repo))
+    assert common is not None
+    w.poll()
+    log = common / "logs" / "refs" / "remotes" / "origin" / "main"
+    assert log in w._logs
+    rd = common / "refs" / "remotes" / "origin"
+    before = rd.stat().st_mtime_ns
+    commit(repo, "c2", "s2")
+    git("push", "-q", "origin", "main", cwd=repo)
+    os.utime(rd, ns=(before, before))  # hot poll cannot see it
+    # A filesystem clock behind the process clock (NFS/sshfs/9p, a stepped-back
+    # host clock) makes the appended reflog look older than the sweep floor even
+    # though it grew; its stored offset still shows the new push.
+    hour_ago = int((w.clock() - 3600) * 1e9)
+    os.utime(log, ns=(hour_ago, hour_ago))
+    assert [e.kind for e in w.poll()] == ["commit"]
+    assert [(e.kind, e.session) for e in w.poll(rediscover=True)] == [("push", "s2")]
+    assert w.poll(rediscover=True) == []

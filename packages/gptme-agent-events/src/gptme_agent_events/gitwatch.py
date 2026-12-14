@@ -195,17 +195,32 @@ class GitWatcher:
                     for name in files:
                         path = os.path.join(root, name)
                         try:
-                            if os.stat(path).st_mtime_ns >= floor_ns or (
+                            st = os.stat(path)
+                        except OSError as error:
+                            self._read_error(error, Path(path))
+                            continue
+                        tracked = self._logs.get(Path(path))
+                        if (
+                            st.st_mtime_ns >= floor_ns
+                            # mtime can come from a filesystem whose clock lags
+                            # this process (NFS/sshfs/9p, a stepped-back host
+                            # clock), so a push appended after the previous
+                            # sweep can look older than the floor. A tracked
+                            # reflog that grew past its stored offset carries
+                            # new content whatever its mtime says.
+                            or (
+                                tracked is not None
+                                and (st.st_size != tracked[0] or st.st_ino != tracked[1])
+                            )
+                            or (
                                 retry
                                 and (
                                     Path(path) in retry
                                     or any(parent in retry for parent in Path(path).parents)
                                 )
-                            ):
-                                recent.append(Path(path))
-                        except OSError as error:
-                            self._read_error(error, Path(path))
-                            continue
+                            )
+                        ):
+                            recent.append(Path(path))
                 return recent
         else:
             changed = []
