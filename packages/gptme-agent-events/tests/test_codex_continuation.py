@@ -331,3 +331,31 @@ def test_pr_url_alone_does_not_prove_resumed_push():
     # land from a URL it never printed.
     assert kinds(events) == ["pr_open"]
     assert ex.has_open_calls
+
+
+def test_interrupted_pure_poll_expires(monkeypatch):
+    """Taking over a handle must not remove its abandoned-call retention bound."""
+    import gptme_agent_events.extractors as ex_mod
+
+    clock = _Clock()
+    monkeypatch.setattr(ex_mod, "time", clock)
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
+    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
+    assert ex.has_open_calls
+    clock.now += ex_mod._YIELDED_TTL_S + 1
+    assert not ex.has_open_calls
+    # A late result cannot resurrect a command already evicted for inactivity.
+    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
+
+
+def test_two_text_running_handles_are_not_attributed():
+    ex = CodexExtractor("r")
+    ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
+    ex.feed(
+        output("start", "Process running with session ID 7\nProcess running with session ID 8\n")
+    )
+    assert not ex.has_open_calls
+    ex.feed(call("poll", "write_stdin", {"session_id": 7, "chars": ""}))
+    assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []

@@ -401,8 +401,7 @@ def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
                 if index == 0
                 else ""
             )
-            m_run = _CODEX_RUNNING_RE.search(header.lstrip())
-            if m_run:
+            for m_run in _CODEX_RUNNING_RE.finditer(header.lstrip()):
                 running = True
                 handles.add(f"{m_run.group(1) or m_run.group(2)}:{m_run.group(3)}")
             status_text = header
@@ -434,11 +433,16 @@ class CodexExtractor(Extractor):
         # Mixed poll-plus-command cells cannot attribute a new running handle
         # to either command. Keep their results out of handle carryover.
         self._mixed_calls: set[str] = set()
+        # Pure polls waiting for their result retain a bounded lifetime too.
+        self._poll_started: dict[str, float] = {}
 
     def _prune_yielded(self) -> None:
         cutoff = time.monotonic() - _YIELDED_TTL_S
         for handle in [h for h, (_, at) in self._yielded.items() if at < cutoff]:
             del self._yielded[handle]
+        for call_id in [c for c, at in self._poll_started.items() if at < cutoff]:
+            self._poll_started.pop(call_id)
+            self._pending.pop(call_id, None)
 
     @property
     def has_open_calls(self) -> bool:
@@ -506,6 +510,7 @@ class CodexExtractor(Extractor):
                 if command is None:
                     # A continuation poll: its result is the yielded command's result.
                     self._pending[call_id] = self._yielded.pop(handles.pop())[0]
+                    self._poll_started[call_id] = time.monotonic()
                 else:
                     # No resumed attribution from aggregate mixed-cell output.
                     # Preserve the original handle for a pure poll or expiry;
@@ -518,6 +523,7 @@ class CodexExtractor(Extractor):
             return [ev]
         if ptype in ("function_call_output", "custom_tool_call_output") and call_id:
             code, running, text, handles = _codex_decode(payload.get("output"))
+            self._poll_started.pop(call_id, None)
             mixed = call_id in self._mixed_calls
             self._mixed_calls.discard(call_id)
             if code is not None and code != 0:
