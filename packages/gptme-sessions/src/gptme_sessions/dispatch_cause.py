@@ -175,7 +175,7 @@ def infer_cause(env: Mapping[str, str]) -> dict[str, Any]:
         cause.update(kind=kind, id=_env(env, "id"), task=None if kind == "worker" else task)
     elif kind in EXPLICIT_DISPATCH_KINDS:
         # Named by its dispatcher; outranks inherited event/PM/selection state.
-        cause.update(kind=kind, id=_env(env, "id"))
+        cause.update(kind=kind, id=_env(env, "id"), task=None)
     elif env.get("EVENT_ID"):
         cause.update(
             kind="event",

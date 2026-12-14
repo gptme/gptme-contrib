@@ -432,6 +432,55 @@ def test_cli_trigger_prints_classification(tmp_path: Path, capsys):
 
 
 @pytest.mark.parametrize("prefix", ["AGENT", "BOB"])
+@pytest.mark.parametrize(
+    "inherited",
+    [
+        {"CASCADE_INTENT": '{"task_id":"t1"}'},
+        {
+            "CASCADE_COORDINATION_CLAIMED": "1",
+            "CASCADE_COORDINATION_SOURCE": "task",
+            "CASCADE_COORDINATION_KEY": "cascade:task:t1",
+            "CASCADE_SELECTED_ID": "t1",
+        },
+    ],
+    ids=["intent", "active-task-claim"],
+)
+def test_repair_refresh_does_not_borrow_task_or_release(
+    tmp_path: Path, capsys, monkeypatch, prefix, inherited
+):
+    # Exercise the launcher's fresh-inference path, including release lookup.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "wait-resolutions.jsonl").write_text(
+        '{"task_id":"t1","ts":"2026-12-14T16:00:00Z","evidence_type":"probe"}\n'
+    )
+    env = {
+        **inherited,
+        f"{prefix}_DISPATCH_KIND": "repair",
+        f"{prefix}_DISPATCH_ID": "bob-repair-monitoring-20261214T162548Z",
+        f"{prefix}_DISPATCH_CAUSE": '{"kind":"cascade-task","task":"t1"}',
+        "EVENT_ID": "parent-event",
+        "PM_DISPATCH_ID": "parent-slot",
+    }
+    for key in _PRODUCER_VARS:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    assert main(["--workspace", str(tmp_path), "--refresh", "--record-start"]) == 0
+    cause = json.loads(capsys.readouterr().out)
+    assert cause["kind"] == "repair"
+    assert cause["id"] == "bob-repair-monitoring-20261214T162548Z"
+    assert cause["task"] is None
+    assert cause["pr"] is None
+    assert "bound_item" not in cause
+    assert "release" not in cause
+    assert session_trigger(cause) == "dispatch"
+    row = json.loads((state / "sessions/dispatch-starts.jsonl").read_text())
+    assert row["dispatch_cause"] == cause
+
+
+@pytest.mark.parametrize("prefix", ["AGENT", "BOB"])
 def test_repair_dispatch_is_a_named_dispatch(prefix):
     cause = infer_cause(
         {
