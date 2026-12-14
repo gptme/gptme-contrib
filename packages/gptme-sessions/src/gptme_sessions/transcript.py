@@ -1489,6 +1489,11 @@ def read_transcript(path: Path) -> SessionTranscript:
             if ts is not None:
                 timestamps.append(ts)
 
+    # Captured Grok stream-json normally has no event timestamps. Match its
+    # discovery date (last write) so indexed recency queries can find it too.
+    # Do not invent per-turn timestamps or override recorded event times.
+    if fmt == "grok" and not timestamps:
+        timestamps.append(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
     started_at = _ts_str(min(timestamps)) if timestamps else None
     last_activity = _ts_str(max(timestamps)) if timestamps else None
 

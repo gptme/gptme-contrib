@@ -1,11 +1,13 @@
 """Discovery of captured Grok Build stream-json trajectories."""
 
+import json
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from gptme_sessions import session_index
 from gptme_sessions.discovery import discover_grok_sessions
+from gptme_sessions.transcript import read_transcript
 
 
 def _write(path: Path, day: date) -> Path:
@@ -46,3 +48,57 @@ def test_index_discovery_includes_grok(tmp_path, monkeypatch):
         if name != "grok":
             monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])
     assert session_index.discover_paths(days=1) == [path.resolve()]
+
+
+def test_discovered_grok_is_searchable_with_recency_filters(tmp_path, monkeypatch):
+    """Timestamp-free stream-json must survive both index recency filters."""
+    path = tmp_path / "captured.jsonl"
+    path.write_text(
+        '{"type":"available_commands","commands":[]}\n'
+        + json.dumps({"type": "text", "content": "Inspect gptme/gptme-contrib#3216 discovery"})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "tool_call",
+                "toolName": "run_terminal_command",
+                "toolCallId": "ref-1",
+                "rawInput": {"command": "gh pr view 3216 --repo gptme/gptme-contrib"},
+            }
+        )
+        + "\n"
+    )
+    modified = datetime.now(timezone.utc) - timedelta(hours=1)
+    os.utime(path, (modified.timestamp(), modified.timestamp()))
+    monkeypatch.setenv("GROK_TRAJECTORY_DIR", str(tmp_path))
+    for name in list(session_index._DISCOVERERS):
+        if name != "grok":
+            monkeypatch.setitem(session_index._DISCOVERERS, name, lambda start, end: [])
+
+    stats = session_index.build_index(days=2)
+    assert (stats.discovered, stats.indexed, stats.failed) == (1, 1, 0)
+    transcript = read_transcript(path)
+    assert transcript.started_at == modified.isoformat()
+    assert transcript.last_activity == modified.isoformat()
+    assert all(message.timestamp is None for message in transcript.messages)
+    assert session_index.search_index("discovery").results
+    assert session_index.refs_for("gptme/gptme-contrib#3216").sessions
+    hits = session_index.search_index("discovery", days=2).results
+    assert len(hits) == 1
+    assert hits[0].started_at == modified
+    since = (modified - timedelta(hours=1)).isoformat()
+    assert session_index.refs_for("gptme/gptme-contrib#3216", since=since).sessions
+    # The fallback is a real date, not a bypass of the recency constraint.
+    future = (modified + timedelta(hours=1)).isoformat()
+    assert not session_index.refs_for("gptme/gptme-contrib#3216", since=future).sessions
+
+
+def test_grok_recorded_timestamps_override_mtime(tmp_path):
+    path = tmp_path / "timestamped.jsonl"
+    path.write_text(
+        '{"type":"available_commands","commands":[]}\n'
+        '{"type":"text","content":"first","timestamp":"2026-12-01T10:00:00Z"}\n'
+        '{"type":"thought","content":"last","timestamp":"2026-12-01T10:01:00Z"}\n'
+    )
+    transcript = read_transcript(path)
+    assert transcript.started_at == "2026-12-01T10:00:00+00:00"
+    assert transcript.last_activity == "2026-12-01T10:01:00+00:00"
