@@ -215,3 +215,65 @@ def test_weekly_trend_flags_noop_regression() -> None:
     assert lines[2].startswith("2025-W52") and "60%" in lines[2]
     assert lines[2].endswith("noop-regression")
     assert "hook-regression" not in lines[2]
+
+
+def test_sync_signals_backfills_wake_summary_for_known_cc_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A CC record with known outcome and full usage still gets wake_summary.
+
+    Real extraction, no stubs: the record is what a pre-wake_summary sync left
+    in the store, so none of the other re-extract triggers fire.
+    """
+    import sys
+
+    from gptme_sessions import SessionRecord, SessionStore
+    from gptme_sessions.cli import _usage_backfill_fields, main
+
+    traj = _write(tmp_path / "proj" / "sess-1.jsonl", _session())
+    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [traj])
+    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+
+    store = SessionStore(sessions_dir=tmp_path / "sessions")
+    record = SessionRecord(
+        harness="claude-code",
+        trajectory_path=str(traj),
+        outcome="productive",
+        duration_seconds=12,
+    )
+    for field in _usage_backfill_fields("claude-code"):
+        setattr(record, field, "m" if field == "model" else 1)
+    store.append(record)
+    assert store.load_all()[0].wake_summary is None
+
+    argv = ["gptme-sessions", "--sessions-dir", str(tmp_path / "sessions"), "sync", "--signals"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 0
+
+    loaded = store.load_all()[0]
+    assert loaded.wake_summary is not None
+    assert loaded.wake_summary["noop_wakes"] == 1
+
+
+def test_malformed_nested_records_do_not_abort_the_report(tmp_path: Path) -> None:
+    bad = [
+        {"type": "attachment", "attachment": "oops"},
+        {"type": "attachment", "attachment": ["a"]},
+        {"type": "user", "message": ["x"]},
+        {"type": "assistant", "message": "text"},
+        {
+            "type": "assistant",
+            "message": {"id": "bad", "usage": {"input_tokens": "n/a", "output_tokens": None}},
+        },
+    ]
+    proj = tmp_path / "proj"
+    _write(proj / "sess-1.jsonl", [*bad, *_session()])
+
+    summary = summarize_wakes([*bad, *_session()])
+    assert summary["noop_wakes"] == 1
+
+    result = CliRunner().invoke(cli, ["wake-signals", "--path", str(proj), "--jsonl"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output.splitlines()[0])["noop_wakes"] == 1

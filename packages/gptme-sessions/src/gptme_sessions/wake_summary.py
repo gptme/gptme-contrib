@@ -63,6 +63,11 @@ def _user_text(content: Any) -> str | None:
     return "\n".join(texts) if texts else None
 
 
+def _count(value: Any) -> int:
+    """Token count from a transcript field; malformed values count as 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _wake_source(record: dict[str, Any], text: str) -> str | None:
     origin = record.get("origin")
     is_wake = isinstance(origin, dict) and origin.get("kind") == "task-notification"
@@ -125,7 +130,8 @@ def summarize_wakes(records: list[dict[str, Any]]) -> dict[str, Any]:
     for record in records:
         rec_type = record.get("type")
         if rec_type == "user" and not record.get("isMeta"):
-            text = _user_text((record.get("message") or {}).get("content"))
+            message = record.get("message")
+            text = _user_text(message.get("content") if isinstance(message, dict) else None)
             if text is None:
                 continue
             close()
@@ -144,7 +150,9 @@ def summarize_wakes(records: list[dict[str, Any]]) -> dict[str, Any]:
                 out["wake_notifications"] += text.count(_NOTIF_OPEN)
                 sources[source] += 1
         elif rec_type == "assistant":
-            msg = record.get("message") or {}
+            msg = record.get("message")
+            if not isinstance(msg, dict):
+                continue
             content = msg.get("content")
             if turn is not None and isinstance(content, list):
                 if any(
@@ -156,15 +164,17 @@ def summarize_wakes(records: list[dict[str, Any]]) -> dict[str, Any]:
                 continue
             seen_msg.add(mid)
             out["api_requests"] += 1
-            usage = msg.get("usage") or {}
+            usage = msg.get("usage")
             if turn is not None and isinstance(usage, dict):
-                turn["cache_read"] += int(usage.get("cache_read_input_tokens") or 0)
-                turn["new_input"] += int(usage.get("input_tokens") or 0) + int(
-                    usage.get("cache_creation_input_tokens") or 0
+                turn["cache_read"] += _count(usage.get("cache_read_input_tokens"))
+                turn["new_input"] += _count(usage.get("input_tokens")) + _count(
+                    usage.get("cache_creation_input_tokens")
                 )
-                turn["output"] += int(usage.get("output_tokens") or 0)
+                turn["output"] += _count(usage.get("output_tokens"))
         elif rec_type == "attachment":
-            att = record.get("attachment") or {}
+            att = record.get("attachment")
+            if not isinstance(att, dict):
+                continue
             if att.get("type") == "queued_command":
                 out["queued_notifications"] += str(att.get("prompt") or "").count(_NOTIF_OPEN)
                 continue

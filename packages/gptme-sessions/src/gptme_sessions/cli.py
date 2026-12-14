@@ -2842,6 +2842,11 @@ def sync(
                 getattr(existing, field) is None
                 for field in _usage_backfill_fields(existing.harness)
             )
+            # Pre-wake_summary CC records have a known outcome and full usage, so
+            # no other trigger would ever re-extract them.
+            wake_backfill_needed = (
+                existing.harness == "claude-code" and existing.wake_summary is None
+            )
             source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
             # Cheap backfill for non-resumable harnesses: stamp revision once
             # the source file is still readable. Pi and agy keep
@@ -2873,6 +2878,7 @@ def sync(
                 and (
                     existing.outcome == "unknown"
                     or usage_backfill_needed
+                    or wake_backfill_needed
                     or resumable_source_changed
                 )
             ):
