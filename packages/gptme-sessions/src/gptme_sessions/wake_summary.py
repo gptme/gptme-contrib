@@ -203,6 +203,46 @@ def summarize_wakes(records: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+# A week regresses when a metric rises by at least this factor over the prior week.
+REGRESSION_FACTOR = 1.25
+
+
+def weekly_trend(rows: list[dict[str, Any]]) -> list[str]:
+    """Per-ISO-week wake-noise and hook-cost lines, flagging week-over-week jumps.
+
+    ``noop%`` pools no-op wakes over all wakes in the week, so one large
+    session weighs by its wakes, not as one vote.
+    """
+    from datetime import datetime, timezone
+
+    weeks: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        year, week, _ = datetime.fromtimestamp(row["mtime"], timezone.utc).isocalendar()
+        weeks.setdefault(f"{year}-W{week:02d}", []).append(row)
+    lines = ["week      sessions  wakes  noop%  noop-cache-read  hook-tok/req  flags"]
+    prev: dict[str, float] | None = None
+    for key in sorted(weeks):
+        week_rows = weeks[key]
+        wakes = sum(r["wake_turns"] for r in week_rows)
+        per_req = [r["hook_tokens_per_request"] for r in week_rows if r["hook_tokens_per_request"]]
+        cur = {
+            "noop": sum(r["noop_wakes"] for r in week_rows) / wakes if wakes else 0.0,
+            "hook": median(per_req) if per_req else 0.0,
+        }
+        flags = [
+            f"{name}-regression"
+            for name in ("noop", "hook")
+            if prev and prev[name] > 0 and cur[name] >= prev[name] * REGRESSION_FACTOR
+        ]
+        lines.append(
+            f"{key}  {len(week_rows):8d}  {wakes:5d}  {cur['noop']:5.0%}  "
+            f"{sum(r['noop_wake_cache_read_tokens'] for r in week_rows):15,d}  "
+            f"{cur['hook']:12.0f}  {' '.join(flags)}"
+        )
+        prev = cur
+    return lines
+
+
 def _read_records(path: Path) -> list[dict[str, Any]]:
     records = []
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -217,14 +257,16 @@ def _read_records(path: Path) -> list[dict[str, Any]]:
 
 
 def _transcripts(paths: tuple[Path, ...]) -> list[Path]:
-    """Top-level CC transcripts only: subagent files live in session subdirs."""
-    found: list[Path] = []
+    """Top-level CC transcripts only: subagent files live in session subdirs.
+
+    An archive directory may hold copies of live sessions; the first path
+    given for a session id wins.
+    """
+    found: dict[str, Path] = {}
     for path in paths:
-        if path.is_file():
-            found.append(path)
-        elif path.is_dir():
-            found.extend(sorted(path.glob("*.jsonl")))
-    return found
+        for candidate in [path] if path.is_file() else sorted(path.glob("*.jsonl")):
+            found.setdefault(candidate.stem, candidate)
+    return list(found.values())
 
 
 @click.command("wake-signals")
@@ -245,8 +287,13 @@ def _transcripts(paths: tuple[Path, ...]) -> list[Path]:
 )
 @click.option("--since-days", type=float, help="Only transcripts modified in the last N days.")
 @click.option("--jsonl", "as_jsonl", is_flag=True, help="One JSON row per session.")
+@click.option("--weekly", is_flag=True, help="Per-ISO-week trend with regression flags.")
 def wake_signals_cmd(
-    paths: tuple[Path, ...], harness: str, since_days: float | None, as_jsonl: bool
+    paths: tuple[Path, ...],
+    harness: str,
+    since_days: float | None,
+    as_jsonl: bool,
+    weekly: bool,
 ) -> None:
     """Report wake noise and hook re-injection per Claude Code session.
 
@@ -272,6 +319,10 @@ def wake_signals_cmd(
         if as_jsonl:
             click.echo(json.dumps(row, sort_keys=True))
     if as_jsonl:
+        return
+    if weekly:
+        for line in weekly_trend(rows):
+            click.echo(line)
         return
     woken = [r for r in rows if r["wake_turns"]]
     noisy = [r for r in rows if r["wake_noise"]]

@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from gptme_sessions.cli import cli
 from gptme_sessions.signals import extract_from_path
-from gptme_sessions.wake_summary import summarize_wakes
+from gptme_sessions.wake_summary import summarize_wakes, weekly_trend
 
 _TS = "2026-12-14T10:00:00.000Z"
 
@@ -181,9 +181,13 @@ def test_wake_signals_cli_jsonl_and_summary(tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     _write(proj / "sess-1.jsonl", _session())
     _write(proj / "sess-1" / "subagents" / "agent-a.jsonl", [_wake(), _assistant("c")])
+    archive = tmp_path / "archive"
+    _write(archive / "sess-1.jsonl", _session())
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["wake-signals", "--path", str(proj), "--jsonl"])
+    result = runner.invoke(
+        cli, ["wake-signals", "--path", str(proj), "--path", str(archive), "--jsonl"]
+    )
     assert result.exit_code == 0, result.output
     rows = [json.loads(line) for line in result.output.splitlines()]
     assert [r["session_id"] for r in rows] == ["sess-1"]
@@ -192,3 +196,22 @@ def test_wake_signals_cli_jsonl_and_summary(tmp_path: Path) -> None:
     result = runner.invoke(cli, ["wake-signals", "--path", str(proj)])
     assert result.exit_code == 0, result.output
     assert "with wakes: 1" in result.output
+
+
+def test_weekly_trend_flags_noop_regression() -> None:
+    def row(mtime: int, wakes: int, noop: int, per_req: float) -> dict:
+        return {
+            "mtime": mtime,
+            "wake_turns": wakes,
+            "noop_wakes": noop,
+            "noop_wake_cache_read_tokens": noop * 1000,
+            "hook_tokens_per_request": per_req,
+        }
+
+    week1, week2 = 1765756800, 1765756800 + 7 * 86400  # Mondays, 2025-12-15 and -22
+    lines = weekly_trend([row(week1, 10, 2, 100.0), row(week2, 10, 6, 110.0)])
+
+    assert lines[1].startswith("2025-W51") and "20%" in lines[1]
+    assert lines[2].startswith("2025-W52") and "60%" in lines[2]
+    assert lines[2].endswith("noop-regression")
+    assert "hook-regression" not in lines[2]
