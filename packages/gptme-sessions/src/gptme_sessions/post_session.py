@@ -73,6 +73,38 @@ def _extract_traj_sha_prefixes(traj_deliverables: list[str]) -> set[str]:
     return shas
 
 
+def _foreign_trailer_traj_deliverables(
+    traj_deliverables: list[str],
+    *,
+    session_id: str | None,
+    commit_trailers: Mapping[str, Sequence[str]] | None,
+) -> set[str]:
+    """Trajectory commit entries whose Git-Session-Id names only other sessions.
+
+    A transcript can print another session's commit (a shared-checkout
+    rebase-replay, a serialized commit line from a sibling). An explicit
+    foreign trailer outranks having seen the SHA: the commit is that other
+    session's work even when replayed under a new SHA (gptme/gptme-contrib#3218).
+    Untagged commits and commits without trailer data keep trajectory credit.
+    """
+    if not session_id or not commit_trailers:
+        return set()
+    own = session_id.strip().lower()
+    foreign: set[str] = set()
+    for entry in traj_deliverables:
+        for prefix in _extract_traj_sha_prefixes([entry]):
+            ids = {
+                str(v).strip().lower()
+                for full, values in commit_trailers.items()
+                if full.lower().startswith(prefix)
+                for v in values or []
+                if str(v).strip()
+            }
+            if ids and own not in ids:
+                foreign.add(entry)
+    return foreign
+
+
 _SHALESS_PLACEHOLDER_PREFIX = "(commit output truncated) ["
 
 
@@ -784,23 +816,6 @@ def post_session(
     # real git-range deliverables and record a false noop.
     trajectory_reliable = _trajectory_duration_reliable(signals, duration_seconds)
 
-    # Second-layer guard: a trajectory can look duration-reliable (it spans
-    # the right wall-clock) yet still be unusable if the extractor doesn't
-    # recognize the tool-call shape it used (see _trajectory_format_blind).
-    # Only downgrade when the caller has evidence to fall back on — otherwise
-    # this is indistinguishable from a genuine noop and the existing
-    # unreliable-trajectory-with-no-deliverables path already records
-    # "unknown" rather than penalizing the backend.
-    _format_blind = False
-    if trajectory_reliable and deliverables and _trajectory_format_blind(signals):
-        trajectory_reliable = False
-        _format_blind = True
-        logger.warning(
-            "Trajectory reports zero tool calls over %ss — extractor may not "
-            "support this trajectory format; trusting caller deliverables",
-            signals.get("session_duration_s") if signals else None,
-        )
-
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
     # (caller-supplied via start_commit..HEAD) pick up commits from concurrent
@@ -810,8 +825,60 @@ def post_session(
     # Capture caller-supplied deliverables *before* any merge so the outcome
     # override below (no-trajectory fallback) sees only pre-trajectory items.
     caller_deliverables: list[str] = list(deliverables) if deliverables else []
+    # Reject known foreign caller SHAs before *every* resolution path, including
+    # empty/unreliable/missing-trajectory fallbacks. Filtering scraped commits
+    # alone can empty the trajectory and restore the same SHA via the fallback.
+    caller_deliverables = [
+        d
+        for d in caller_deliverables
+        if not (
+            session_id
+            and looks_like_sha(d)
+            and classify_commit_ownership(
+                d,
+                session_id=session_id,
+                trailer_ids=_trailer_ids_for(d, commit_trailers),
+            )
+            == "explicitly_foreign"
+        )
+    ]
+    deliverables = caller_deliverables
+
+    # Second-layer guard: a trajectory can look duration-reliable (it spans
+    # the right wall-clock) yet still be unusable if the extractor doesn't
+    # recognize the tool-call shape it used (see _trajectory_format_blind).
+    # Only downgrade when the caller has evidence to fall back on — otherwise
+    # this is indistinguishable from a genuine noop and the existing
+    # unreliable-trajectory-with-no-deliverables path already records
+    # "unknown" rather than penalizing the backend. Known foreign commits
+    # were removed above and cannot serve as fallback evidence.
+    _format_blind = False
+    if trajectory_reliable and caller_deliverables and _trajectory_format_blind(signals):
+        trajectory_reliable = False
+        _format_blind = True
+        logger.warning(
+            "Trajectory reports zero tool calls over %ss — extractor may not "
+            "support this trajectory format; trusting caller deliverables",
+            signals.get("session_duration_s") if signals else None,
+        )
+
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
+    foreign_traj = _foreign_trailer_traj_deliverables(
+        traj_deliverables, session_id=session_id, commit_trailers=commit_trailers
+    )
+    if foreign_traj:
+        logger.warning(
+            "Dropping %d trajectory commit(s) whose Git-Session-Id names another session: %s",
+            len(foreign_traj),
+            sorted(foreign_traj)[:5],
+        )
+        traj_deliverables = [d for d in traj_deliverables if d not in foreign_traj]
+        traj_deliverable_details = [
+            d
+            for d in traj_deliverable_details
+            if not (isinstance(d, dict) and d.get("value") in foreign_traj)
+        ]
     extra_deliverable_details: list[dict[str, Any]] = []
     # Caller SHAs whose Git-Session-Id trailer proves this session made them
     # but which the trajectory extractor did not see (e.g. commit output piped
@@ -827,7 +894,9 @@ def post_session(
         # trajectories cannot validate caller SHAs, so untagged shared-range
         # commits are ambiguous and dropped unless a Git-Session-Id trailer
         # proves ownership.
-        if traj_deliverables:
+        # Removing foreign evidence must not turn an authoritative trajectory
+        # into an empty-trajectory fallback that trusts unobserved caller SHAs.
+        if traj_deliverables or foreign_traj:
             traj_sha_prefixes = _extract_traj_sha_prefixes(traj_deliverables)
             if traj_sha_prefixes:
                 # Trajectory has commit SHAs — validate caller SHAs against them
@@ -888,7 +957,7 @@ def post_session(
                     )
                 )
             else:
-                # Trajectory has file paths but no commit SHA. Untagged caller
+                # Trajectory has no surviving commit SHA. Untagged caller
                 # SHAs from a shared git range are ambiguous, not owned
                 # (ErikBjare/bob session 73be). Keep trajectory files and only
                 # those caller SHAs whose Git-Session-Id trailer matches.
@@ -932,7 +1001,7 @@ def post_session(
                 if dropped_ambiguous or dropped_foreign:
                     logger.warning(
                         "Dropping %d ambiguous and %d foreign git-range commit(s); "
-                        "trajectory has file edits but no commit SHA: %s",
+                        "trajectory has no surviving commit SHA: %s",
                         len(dropped_ambiguous),
                         len(dropped_foreign),
                         (dropped_ambiguous + dropped_foreign)[:5],
