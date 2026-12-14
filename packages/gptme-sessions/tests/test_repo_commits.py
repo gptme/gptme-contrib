@@ -133,3 +133,43 @@ def test_foreign_only_trajectory_is_not_productive(tmp_path: Path, bare: bool):
     assert result.record.deliverables == []
     assert result.record.outcome == "noop"
     assert result.grade < 0.6
+
+
+def test_discovered_commit_already_observed_is_counted_once(tmp_path: Path):
+    sha = "d" * 40
+    value = f"feat: own ({sha[:10]})"
+    trajectory = tmp_path / "trajectory.jsonl"
+    trajectory.touch()
+    signals = {
+        "session_duration_s": 120,
+        "productive": True,
+        "grade": 0.6,
+        "git_commits": [value],
+        "deliverables": [value],
+        "deliverable_details": [
+            {
+                "value": value,
+                "kind": "commit",
+                "sha": sha[:10],
+                "subject": "feat: own",
+                "provenance_class": "session_committed",
+            }
+        ],
+        "file_writes": [],
+        "error_count": 0,
+        "retry_count": 0,
+        "tool_calls": {"shell": 2},
+    }
+    with patch("gptme_sessions.post_session.extract_from_path", return_value=signals):
+        result = post_session(
+            store=SessionStore(sessions_dir=tmp_path / "sessions"),
+            harness="gptme",
+            model="test",
+            session_id="own",
+            duration_seconds=120,
+            trajectory_path=trajectory,
+            repo_commits={"owner/other": [sha]},
+        )
+    assert result.record.deliverables == [value]
+    assert result.record.deliverable_details[0]["sha"] == sha
+    assert result.record.deliverable_details[0]["repo"] == "owner/other"

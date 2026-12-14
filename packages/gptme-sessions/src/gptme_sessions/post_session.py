@@ -1149,6 +1149,16 @@ def post_session(
     if retired_placeholders:
         deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
 
+    # A discovered full SHA and a scraped subject(short-SHA) are one product.
+    observed_prefixes = _extract_traj_sha_prefixes(
+        [value for value in (deliverables or []) if value not in discovered_repos]
+    )
+    deliverables = [
+        value
+        for value in (deliverables or [])
+        if value not in discovered_repos
+        or not any(value.startswith(prefix) for prefix in observed_prefixes)
+    ]
     deliverable_details = _merge_deliverable_details(
         deliverables=deliverables or [],
         trajectory_details=traj_deliverable_details
