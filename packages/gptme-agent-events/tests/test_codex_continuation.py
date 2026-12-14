@@ -88,12 +88,11 @@ def test_two_running_handles_are_not_attributed():
     assert kinds(ex.feed(output("poll", result(0, "[master 6528ea53] x\n")))) == []
 
 
-def test_exec_cell_with_its_own_command_lands_both():
-    """A cell that polls a yielded handle *and* runs its own command lands both.
+def test_exec_cell_with_its_own_command_does_not_land_resumed_commit():
+    """Mixed cells land only their own command, never the resumed command.
 
-    Codex sends no further poll once the cell reports the session's final exit,
-    so the resumed commit must land from this cell's own successful result,
-    alongside the push the cell itself ran.
+    Aggregate output cannot attribute success to the resumed handle. Leave it
+    yielded for a pure poll or expiry; reflogs cover otherwise missed landings.
     """
     ex = CodexExtractor("r")
     ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
@@ -109,8 +108,8 @@ def test_exec_cell_with_its_own_command_lands_both():
         )
     )
     events = ex.feed(output("cell1", result(0, "[master 6528ea53] x\nTo github.com:o/r.git\n")))
-    assert kinds(events) == ["commit", "push"]
-    assert not ex.has_open_calls
+    assert kinds(events) == ["push"]
+    assert ex.has_open_calls
 
 
 class _Clock:
@@ -159,6 +158,7 @@ def test_running_cell_with_two_commands_is_not_attributed_to_one_handle():
     ex.feed(call("poll", "write_stdin", {"session_id": 9, "chars": ""}))
     events = ex.feed(output("poll", result(0, "To github.com:o/r.git\n")))
     assert kinds(events) == []
+    assert ex.has_open_calls  # the original commit is still yielded
 
 
 def test_non_landing_own_command_is_not_a_pure_continuation_poll():
@@ -187,11 +187,11 @@ def test_non_landing_own_command_is_not_a_pure_continuation_poll():
     ex.feed(call("poll", "write_stdin", {"session_id": 9, "chars": ""}))
     events = ex.feed(output("poll", result(0, "To github.com:o/r.git\n")))
     assert kinds(events) == []
-    assert not ex.has_open_calls
+    assert ex.has_open_calls  # the original commit is still yielded
 
 
-def test_poll_cell_lands_resumed_commit_with_its_own_non_landing_command():
-    """A successful poll cell still lands the resumed commit alongside its own."""
+def test_poll_cell_with_its_own_non_landing_command_does_not_land_resumed_commit():
+    """Even a commit line in mixed output cannot prove the resumed command."""
     ex = CodexExtractor("r")
     ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
     ex.feed(output("start", [json.dumps({"session_id": 7, "output": ""})]))
@@ -206,8 +206,8 @@ def test_poll_cell_lands_resumed_commit_with_its_own_non_landing_command():
         )
     )
     events = ex.feed(output("cell1", result(0, "[master 6528ea53] x\n")))
-    assert kinds(events) == ["commit"]
-    assert not ex.has_open_calls
+    assert kinds(events) == []
+    assert ex.has_open_calls
 
 
 def test_hyphenated_handle_id_matches():
@@ -289,8 +289,8 @@ def test_expired_yielded_handle_is_not_resumed():
 def test_ambiguous_own_workdir_does_not_prove_resumed_commit(workdir):
     """An ambiguous-workdir own commit must not prove the resumed commit (#3202).
 
-    feed() blanks such a cell's pending kinds, so the evidence check must use
-    the kinds the own command claims by its text, captured at call time.
+    Even when feed() blanks the cell's pending kinds, its command text still
+    prevents treating it as a pure poll. Mixed output never lands the resume.
     """
     ex = CodexExtractor("r")
     ex.feed(call("start", "exec_command", {"cmd": "git commit -m x"}))
