@@ -842,6 +842,24 @@ def post_session(
     # Capture caller-supplied deliverables *before* any merge so the outcome
     # override below (no-trajectory fallback) sees only pre-trajectory items.
     caller_deliverables: list[str] = list(deliverables) if deliverables else []
+    # Reject known foreign caller SHAs before *every* resolution path, including
+    # empty/unreliable/missing-trajectory fallbacks. Filtering scraped commits
+    # alone can empty the trajectory and restore the same SHA via the fallback.
+    caller_deliverables = [
+        d
+        for d in caller_deliverables
+        if not (
+            session_id
+            and looks_like_sha(d)
+            and classify_commit_ownership(
+                d,
+                session_id=session_id,
+                trailer_ids=_trailer_ids_for(d, commit_trailers),
+            )
+            == "explicitly_foreign"
+        )
+    ]
+    deliverables = caller_deliverables
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
     foreign_traj = _foreign_trailer_traj_deliverables(

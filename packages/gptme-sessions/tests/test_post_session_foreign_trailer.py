@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from gptme_sessions.post_session import post_session
 from gptme_sessions.store import SessionStore
 
@@ -58,4 +60,45 @@ def test_post_session_foreign_trailer_beats_trajectory_observed(tmp_path: Path):
     assert foreign_sha not in result.record.deliverables
     assert own in result.record.deliverables
     assert untagged in result.record.deliverables
+    assert foreign not in [d["value"] for d in result.record.deliverable_details]
+
+
+@pytest.mark.parametrize("trajectory", ["foreign_only", "empty", "unreliable", "missing"])
+@pytest.mark.parametrize("has_other_caller_commits", [False, True])
+def test_foreign_caller_sha_cannot_return_through_fallback(
+    tmp_path: Path, trajectory: str, has_other_caller_commits: bool
+):
+    """The caller's shared git range cannot restore a known sibling commit."""
+    store = SessionStore(sessions_dir=tmp_path)
+    fake_traj = tmp_path / "trajectory.jsonl"
+    fake_traj.write_text("")
+    foreign_sha = "def4567890abcdef1234567890abcdef1234567"
+    own_sha = "abc1234567890abcdef1234567890abcdef1234"
+    untagged_sha = "0123456789abcdef0123456789abcdef01234567"
+    foreign = f"docs: sibling ({foreign_sha[:10]})"
+    signals = _signals([foreign] if trajectory == "foreign_only" else [])
+    if trajectory == "unreliable":
+        signals.update(productive=False, session_duration_s=1)
+    with patch.object(_post_session_mod, "extract_from_path", return_value=signals):
+        result = post_session(
+            store=store,
+            harness="claude-code",
+            model="claude-sonnet-5-5",
+            session_id="21e9",
+            duration_seconds=1500,
+            trajectory_path=None if trajectory == "missing" else fake_traj,
+            deliverables=[foreign_sha, own_sha, untagged_sha]
+            if has_other_caller_commits
+            else [foreign_sha],
+            commit_trailers={foreign_sha: ["84c7"], own_sha: ["21e9"]},
+        )
+
+    assert foreign_sha not in result.record.deliverables
+    assert foreign not in result.record.deliverables
+    if has_other_caller_commits:
+        assert own_sha in result.record.deliverables
+        assert untagged_sha in result.record.deliverables
+    else:
+        assert result.record.deliverables == []
+    assert foreign_sha not in [d["value"] for d in result.record.deliverable_details]
     assert foreign not in [d["value"] for d in result.record.deliverable_details]
