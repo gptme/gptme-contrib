@@ -314,6 +314,7 @@ class GptmeToolBridge:
         vision_bridge: "VisionSessionBridge | None" = None,
         rag: "VoiceRag | None" = None,
         on_cancel: Callable[[], Awaitable[None]] | None = None,
+        on_activity: Callable[[], Awaitable[None]] | None = None,
         lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
     ):
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
@@ -338,6 +339,8 @@ class GptmeToolBridge:
         self.on_dispatch = on_dispatch
         self.on_timeout = on_timeout
         self.on_cancel = on_cancel
+        # Direct-tool cue; without it the dispatch cue doubles as activity.
+        self.on_activity = on_activity
         self.on_hangup = on_hangup
         self.on_handoff = on_handoff
         self.on_fulfill_planned_call = on_fulfill_planned_call
@@ -1234,8 +1237,9 @@ class GptmeToolBridge:
         """
         # Activity means an attempt, not success. Keep polling and hangup
         # silent, and leave subagent dispatch to its existing lifecycle cue.
-        if name in DIRECT_TOOL_NAMES and self.on_dispatch:
-            self._dispatch_cue(self.on_dispatch, cue_name="activity")
+        activity_cue = self.on_activity or self.on_dispatch
+        if name in DIRECT_TOOL_NAMES and activity_cue:
+            self._dispatch_cue(activity_cue, cue_name="activity")
 
         if name == "subagent":
             task = arguments.get("task", "")

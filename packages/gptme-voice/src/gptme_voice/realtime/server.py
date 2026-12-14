@@ -85,6 +85,7 @@ from .sounds import (
     CANCEL_CUE_MULAW,
     DISPATCH_CUE_MULAW,
     PCM_CUES,
+    READ_CUE_MULAW,
     SAMPLE_RATE,
     TIMEOUT_CUE_MULAW,
 )
@@ -3122,6 +3123,9 @@ class VoiceServer:
                         on_cancel=_make_twilio_cue_callback(
                             websocket, stream_sid, CANCEL_CUE_MULAW
                         ),
+                        on_activity=_make_twilio_cue_callback(
+                            websocket, stream_sid, READ_CUE_MULAW
+                        ),
                         on_hangup=_twilio_hangup,
                         on_handoff=self._make_handoff_callback([caller_id], transcript),
                         transcript_provider=lambda: transcript,
@@ -3510,6 +3514,7 @@ class VoiceServer:
                 ),
                 on_dispatch=self._make_sound_cue_callback(websocket, "dispatch"),
                 on_timeout=self._make_sound_cue_callback(websocket, "timeout"),
+                on_activity=self._make_sound_cue_callback(websocket, "read"),
                 on_cancel=self._make_sound_cue_callback(websocket, "cancel"),
                 on_hangup=_local_hangup,
                 on_handoff=self._make_handoff_callback([caller_id], transcript),

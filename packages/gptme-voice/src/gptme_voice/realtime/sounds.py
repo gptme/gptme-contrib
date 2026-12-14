@@ -19,6 +19,9 @@ SAMPLE_RATE = 8000
 # sit below the RMS of a representative speech reference; see
 # ``tests/test_sounds.py`` for the enforced peak/RMS ceilings.
 _DISPATCH_AMPLITUDE = 0.12
+# The read cue is noise, not a tone, so it spreads across critical bands and
+# reads quieter than a tone at the same peak; keep it at the dispatch ceiling.
+_READ_AMPLITUDE = 0.12
 _TIMEOUT_AMPLITUDE = 0.15
 
 # Enforced level contract (see tests/test_sounds.py). Peak/RMS are measured on
@@ -52,6 +55,28 @@ def _gen_pcm_silence(duration_ms: int) -> bytes:
     return bytes(int(SAMPLE_RATE * duration_ms / 1000) * 2)
 
 
+def _gen_pcm_rustle(duration_ms: int, amplitude: float, *, seed: int = 1) -> bytes:
+    """A soft page-flip: smoothed noise with a quick attack and falling decay.
+
+    Deterministic (fixed LCG seed) so the cue and its level tests are stable.
+    """
+    n = int(SAMPLE_RATE * duration_ms / 1000)
+    attack = max(1, n // 8)
+    state = seed
+    smoothed = 0.0
+    values: list[float] = []
+    for i in range(n):
+        state = (1103515245 * state + 12345) & 0x7FFFFFFF
+        white = state / 0x3FFFFFFF - 1.0
+        # One-pole low-pass: takes the hiss off so it reads as paper, not static.
+        smoothed += 0.35 * (white - smoothed)
+        envelope = i / attack if i < attack else (n - i) / (n - attack)
+        values.append(envelope * smoothed)
+    # Normalize so ``amplitude`` is the peak, like the tone cues.
+    scale = amplitude / max(max(abs(v) for v in values), 1e-9)
+    return struct.pack(f"<{n}h", *(int(32767 * v * scale) for v in values))
+
+
 def _to_mulaw(pcm: bytes) -> bytes:
     return audioop.lin2ulaw(pcm, 2)
 
@@ -78,6 +103,16 @@ CANCEL_CUE_PCM: bytes = (
 )
 CANCEL_CUE_MULAW: bytes = _to_mulaw(CANCEL_CUE_PCM)
 
+# Read cue: a direct workspace lookup or other direct tool, distinct from the
+# rising subagent dispatch pair (caller feedback 2026-12-14: "the same sound
+# effect as you just reading a file"). Two quick rustles, like a page turning.
+READ_CUE_PCM: bytes = (
+    _gen_pcm_rustle(45, _READ_AMPLITUDE, seed=1)
+    + _gen_pcm_silence(25)
+    + _gen_pcm_rustle(60, _READ_AMPLITUDE, seed=7)
+)
+READ_CUE_MULAW: bytes = _to_mulaw(READ_CUE_PCM)
+
 DISPATCH_CUE_MULAW: bytes = _to_mulaw(DISPATCH_CUE_PCM)
 TIMEOUT_CUE_MULAW: bytes = _to_mulaw(TIMEOUT_CUE_PCM)
 
@@ -85,4 +120,5 @@ PCM_CUES: dict[str, bytes] = {
     "dispatch": DISPATCH_CUE_PCM,
     "timeout": TIMEOUT_CUE_PCM,
     "cancel": CANCEL_CUE_PCM,
+    "read": READ_CUE_PCM,
 }
