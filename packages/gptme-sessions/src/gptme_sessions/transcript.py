@@ -150,6 +150,12 @@ class SessionTranscript:
         ISO 8601 timestamp of the first message.
     last_activity : str | None
         ISO 8601 timestamp of the last message.
+    file_modified_at : str | None
+        ISO 8601 modification time of the trajectory file, set only when the
+        format records no message timestamps (captured Grok stream-json). It is
+        a recency proxy for indexing, not a measured session start: copying or
+        touching the file moves it. ``started_at``/``last_activity`` stay
+        ``None`` in that case.
     provider : str | None
         Provider recorded by the active Pi branch, when available.
     stop_reason : str | None
@@ -178,6 +184,7 @@ class SessionTranscript:
     model: str | None = None
     started_at: str | None = None
     last_activity: str | None = None
+    file_modified_at: str | None = None
     provider: str | None = None
     stop_reason: str | None = None
     usage: dict[str, object] | None = None
@@ -1489,13 +1496,14 @@ def read_transcript(path: Path) -> SessionTranscript:
             if ts is not None:
                 timestamps.append(ts)
 
-    # Captured Grok stream-json normally has no event timestamps. Match its
-    # discovery date (last write) so indexed recency queries can find it too.
-    # Do not invent per-turn timestamps or override recorded event times.
-    if fmt == "grok" and not timestamps:
-        timestamps.append(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
     started_at = _ts_str(min(timestamps)) if timestamps else None
     last_activity = _ts_str(max(timestamps)) if timestamps else None
+    # Captured Grok stream-json normally has no event timestamps. Expose the
+    # file's last write separately so indexed recency queries can still find
+    # it, without presenting it as a measured first/last-message time.
+    file_modified_at = None
+    if fmt == "grok" and not timestamps:
+        file_modified_at = _ts_str(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
 
     # Extract session metadata from path
     session_name = extract_session_name(harness, path)
@@ -1553,6 +1561,7 @@ def read_transcript(path: Path) -> SessionTranscript:
         model=model,
         started_at=started_at,
         last_activity=last_activity,
+        file_modified_at=file_modified_at,
         provider=provider,
         stop_reason=stop_reason,
         usage=pi_usage,

@@ -50,7 +50,8 @@ logger = logging.getLogger(__name__)
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
-INDEX_VERSION = 8  # Timestamp-free Grok sessions use file mtime for recency queries.
+# 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
+INDEX_VERSION = 9
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -70,6 +71,9 @@ CREATE TABLE sessions (
     model TEXT,
     started_at TEXT,
     last_activity TEXT,
+    -- Date for recency filters: started_at, else the transcript's file mtime
+    -- proxy (formats without message timestamps). Never shown as a start time.
+    recency_at TEXT,
     path TEXT NOT NULL UNIQUE,
     turn_count INTEGER NOT NULL,
     record_id TEXT,
@@ -82,7 +86,7 @@ CREATE TABLE sessions (
 );
 CREATE INDEX sessions_by_id ON sessions(session_id);
 CREATE INDEX sessions_by_record ON sessions(record_id);
-CREATE INDEX sessions_by_start ON sessions(started_at);
+CREATE INDEX sessions_by_recency ON sessions(recency_at);
 CREATE TABLE files (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL,
@@ -474,7 +478,8 @@ def _index_file(
     if transcript is not None and error is None:
         cur = conn.execute(
             "INSERT INTO sessions (session_id, harness, session_name, project, model,"
-            " started_at, last_activity, path, turn_count) VALUES (?,?,?,?,?,?,?,?,?)",
+            " started_at, last_activity, recency_at, path, turn_count)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
             (
                 citable_session_id(transcript, path),
                 transcript.harness,
@@ -483,6 +488,7 @@ def _index_file(
                 transcript.model,
                 transcript.started_at,
                 transcript.last_activity,
+                transcript.started_at or transcript.file_modified_at,
                 str(path),
                 len(rendered),
             ),
@@ -649,7 +655,7 @@ def content_digest(conn: sqlite3.Connection) -> str:
     digest = hashlib.sha256()
     for query in (
         "SELECT session_id, harness, session_name, project, model, started_at, last_activity,"
-        " path, turn_count, record_id, category, outcome, duration_seconds, token_count,"
+        " recency_at, path, turn_count, record_id, category, outcome, duration_seconds, token_count,"
         " cost_usd, deliverables FROM sessions ORDER BY path",
         "SELECT s.path, t.seq, t.ts, t.role, t.tool_name, t.is_error, t.text FROM turn_rows t"
         " JOIN sessions s ON s.key = t.session_key ORDER BY s.path, t.seq",
@@ -783,7 +789,7 @@ def _ranked_turns(
         where.append("t.role = ?")
         params.append(role)
     if days is not None:
-        where.append("s.started_at >= ?")
+        where.append("s.recency_at >= ?")
         params.append((date.today() - timedelta(days=days)).isoformat())
     touched = ""
     if file_path:
@@ -1326,7 +1332,7 @@ def refs_for(
             where = f"({where} OR (r.repo = ? AND r.action = 'pushed' AND r.branch = ?))"
             params.extend([repo, br])
         if since:
-            where = f"({where}) AND julianday(COALESCE(r.ts, s.started_at)) >= julianday(?)"
+            where = f"({where}) AND julianday(COALESCE(r.ts, s.recency_at)) >= julianday(?)"
             params.append(since)
 
         rows = conn.execute(
