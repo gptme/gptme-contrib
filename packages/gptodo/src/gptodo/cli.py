@@ -298,7 +298,21 @@ def _gate_receipt_line(task: TaskInfo) -> str | None:
     """The last ``gate sweep`` receipt for *task*, or a never-checked note for a gate."""
     from gptodo.gate_sweep import format_receipt, receipt_for
 
-    receipt = receipt_for(task.path.parent, task.name)
+    # Archived tasks retain receipts in their original store, not archive/state.
+    # For named stores use the configured root; do not borrow another store's
+    # same-named receipt from the current workspace.
+    stores = get_task_stores() or []
+    roots = [root for _, root in stores]
+    roots.extend(parent for parent in task.path.parents if parent.name == "tasks")
+    root = next(
+        (
+            root
+            for root in sorted(roots, key=lambda p: len(p.parts), reverse=True)
+            if task.path.is_relative_to(root)
+        ),
+        task.path.parent,
+    )
+    receipt = receipt_for(root, task.name)
     if receipt is not None:
         return format_receipt(receipt)
     if "gate" in task.metadata and task.state == "waiting":

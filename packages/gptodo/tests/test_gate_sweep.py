@@ -374,3 +374,54 @@ def test_triage_cli_is_report_only(tmp_path: Path, monkeypatch) -> None:
     result = CliRunner().invoke(cli, ["triage"])
     assert result.exit_code == 0, result.output
     assert "report only" in result.output
+
+
+def test_throttled_probe_cannot_drop_task_at_deadline(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    deadline = NOW + timedelta(seconds=10)
+    path = _write(
+        tasks,
+        "e",
+        gate={"kind": "event", "deadline": deadline.isoformat(), "on_timeout": "drop"},
+        probe="exit 1",
+    )
+    sweep(tasks, now=NOW)
+    [result] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert result.result == "skipped"
+    assert not result.applied
+    assert _meta(path)["state"] == "waiting"
+    [result] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=16))
+    assert result.result == "timeout"
+    assert result.applied
+    assert _meta(path)["state"] == "cancelled"
+
+
+def test_archived_task_shows_original_sweep_receipt(tmp_path: Path) -> None:
+    from gptodo.cli import _gate_receipt_line
+    from gptodo.utils import load_tasks
+
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "archived", gate={"kind": "time", "deadline": PAST})
+    sweep(tasks, now=NOW)
+    archive = tasks / "archive" / "2026"
+    archive.mkdir(parents=True)
+    archived = archive / path.name
+    path.rename(archived)
+    [task] = load_tasks(archive)
+    assert "resolved" in (_gate_receipt_line(task) or "")
+
+
+def test_named_store_archive_uses_its_own_receipt(tmp_path: Path, monkeypatch) -> None:
+    from gptodo.cli import _gate_receipt_line
+    from gptodo.utils import load_tasks
+
+    tasks = tmp_path / "agent" / "work"
+    path = _write(tasks, "named", gate={"kind": "time", "deadline": PAST})
+    sweep(tasks, now=NOW)
+    archive = tasks / "archive"
+    archive.mkdir()
+    path.rename(archive / path.name)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"agent={tasks}")
+    [task] = load_tasks(archive)
+    assert "resolved" in (_gate_receipt_line(task) or "")
