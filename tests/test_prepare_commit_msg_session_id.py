@@ -35,6 +35,7 @@ SCRUBBED = (
     "GIT_SAFE_COMMIT_SESSION_ID",
     "CC_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
 )
 
 
@@ -228,13 +229,14 @@ def test_harness_state_maps_exact_session_id(tmp_path: Path) -> None:
         )
         == "mapped42"
     )
+    # Unmapped: the harness-native id itself is the trailer.
     assert (
         resolve_session_id(
             {"CC_SESSION_ID": "other-uuid"},
             state_dir=tmp_path,
             proc_root=tmp_path,
         )
-        is None
+        == "other-uuid"
     )
 
 
@@ -524,3 +526,113 @@ def test_editor_runs_unless_git_exports_noop_editor() -> None:
     assert ns["editor_will_run"]({}) is True
     assert ns["editor_will_run"]({"GIT_EDITOR": "vim"}) is True
     assert ns["editor_will_run"]({"GIT_EDITOR": ":"}) is False
+
+
+def test_unmapped_harness_ids_fall_back_to_native_id(tmp_path: Path) -> None:
+    """Interactive sessions have no launcher mapping; the native id still names them."""
+    for key in ("CLAUDE_CODE_SESSION_ID", "CC_SESSION_ID", "CODEX_THREAD_ID"):
+        assert (
+            resolve_session_id(
+                {key: "native-1"}, state_dir=tmp_path, proc_root=tmp_path
+            )
+            == "native-1"
+        )
+    assert (
+        resolve_session_id(
+            {"CODEX_THREAD_ID": "a\nForged: trailer"},
+            state_dir=tmp_path,
+            proc_root=tmp_path,
+        )
+        is None
+    )
+
+
+def test_ancestor_mapped_identity_beats_own_native_id(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    _process(tmp_path, 20, 10)
+    _process(tmp_path, 10, 1, "AGENT_SESSION_ID=launcher42\0")
+    assert (
+        resolve_session_id(
+            {"CLAUDE_CODE_SESSION_ID": "native-1"},
+            state_dir=state,
+            proc_root=tmp_path,
+            pid=20,
+        )
+        == "launcher42"
+    )
+
+
+def test_own_native_id_beats_ancestor_native_id(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    _process(tmp_path, 20, 10)
+    _process(tmp_path, 10, 1, "CODEX_THREAD_ID=outer\0")
+    env = {"CLAUDE_CODE_SESSION_ID": "inner"}
+    assert (
+        resolve_session_id(env, state_dir=state, proc_root=tmp_path, pid=20) == "inner"
+    )
+    # A scrubbed child recovers the nearest ancestor's native id.
+    assert (
+        resolve_session_id({}, state_dir=state, proc_root=tmp_path, pid=20) == "outer"
+    )
+
+
+def test_conflicting_native_ids_give_no_trailer(tmp_path: Path) -> None:
+    """A Codex worker inside a Claude Code shell must not get the outer UUID."""
+    nested = {"CLAUDE_CODE_SESSION_ID": "outer-cc", "CODEX_THREAD_ID": "inner-codex"}
+    assert resolve_session_id(nested, state_dir=tmp_path, proc_root=tmp_path) is None
+    nested_cc = {"CC_SESSION_ID": "launcher-cc", "CLAUDE_CODE_SESSION_ID": "inner-cc"}
+    assert resolve_session_id(nested_cc, state_dir=tmp_path, proc_root=tmp_path) is None
+    same = {"CC_SESSION_ID": "cc-1", "CLAUDE_CODE_SESSION_ID": "cc-1"}
+    assert resolve_session_id(same, state_dir=tmp_path, proc_root=tmp_path) == "cc-1"
+    # The conflict is final: an outer ancestor's single id must not win
+    # (codex's own initial environ carries only the outer Claude Code id).
+    state = tmp_path / "state"
+    state.mkdir()
+    _process(tmp_path, 30, 20)
+    _process(
+        tmp_path, 20, 10, "CLAUDE_CODE_SESSION_ID=outer-cc\0CODEX_THREAD_ID=inner\0"
+    )
+    _process(tmp_path, 10, 1, "CLAUDE_CODE_SESSION_ID=outer-cc\0")
+    assert (
+        resolve_session_id(nested, state_dir=state, proc_root=tmp_path, pid=30) is None
+    )
+    assert resolve_session_id({}, state_dir=state, proc_root=tmp_path, pid=30) is None
+    # One mapped agent id covers workers that session spawned (unchanged).
+    (tmp_path / "outer-cc.json").write_text('{"agent_session_id": "mapped42"}')
+    assert (
+        resolve_session_id(nested, state_dir=tmp_path, proc_root=tmp_path) == "mapped42"
+    )
+    # Two different mapped ids: no guess, and no outer ancestor either.
+    (tmp_path / "inner-codex.json").write_text('{"agent_session_id": "codex7"}')
+    assert resolve_session_id(nested, state_dir=tmp_path, proc_root=tmp_path) is None
+    (state / "outer-cc.json").write_text('{"agent_session_id": "mapped42"}')
+    (state / "inner.json").write_text('{"agent_session_id": "codex7"}')
+    assert resolve_session_id({}, state_dir=state, proc_root=tmp_path, pid=30) is None
+
+
+def test_hook_writes_native_id_for_unmapped_interactive_session(tmp_path: Path) -> None:
+    # The real hook also walks this process's same-cgroup ancestors, where an
+    # agent session's explicit or mapped id outranks the native id by design
+    # (test_ancestor_mapped_identity_beats_own_native_id).
+    hook = runpy.run_path(str(HOOK))
+    env_now = dict(os.environ)
+    if (
+        hook["identity_from_env"](env_now, hook["_default_state_dirs"](env_now))
+        or (hook["_from_ancestors"](Path("/proc"), None, None)[0])
+    ):
+        pytest.skip(
+            "running inside a mapped agent session; unit tests cover precedence"
+        )
+    message = tmp_path / "message"
+    message.write_text("fix: interactive\n")
+    env = _clean_env(
+        CLAUDE_CODE_SESSION_ID="0f2c9a1e-1111-4222-8333-944455556666",
+        TMPDIR=str(tmp_path),
+    )
+    result = _run_hook(message, env)
+    assert result.returncode == 0, result.stderr
+    assert message.read_text().endswith(
+        "\n\nGit-Session-Id: 0f2c9a1e-1111-4222-8333-944455556666\n"
+    )

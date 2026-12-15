@@ -823,3 +823,100 @@ def test_enrich_with_trajectory_backfills_window_metadata(tmp_path: Path):
     enrich_with_trajectory(att, "foo.py", "/home/bob/bob/foo.py", [window], [src_dir])
     assert att.category == "code"
     assert att.productivity == 0.9
+
+
+def test_attribute_native_id_trailer_resolves_to_record():
+    """A harness-native trailer (hook fallback) resolves via cc_session_uuid."""
+    w = _window(session_id="bob-21e9")
+    w.harness_session_id = "0f2c9a1e-1111-4222-8333-944455556666"
+    a = _att("2026-06-01T08:00:00+00:00")
+    a.trailer_session_id = "0F2C9A1E-1111-4222-8333-944455556666"
+    attribute(a, [_window(session_id="other"), w])
+    assert a.session_id == "bob-21e9"
+    assert a.method == "trailer"
+    assert a.model == "claude-sonnet-4-6"
+
+
+def test_load_windows_reads_cc_session_uuid(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "bob-21e9",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "cc_session_uuid": "native-1",
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id == "native-1"
+
+
+def test_load_windows_reads_codex_thread_id_from_rollout(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "bob-codex-1",
+                "harness": "codex",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "trajectory_path": "/h/.codex/sessions/2026/06/01/"
+                "rollout-2026-06-01T10-20-00-01a226eb-2cd4-73e2-a891-af783146e6b8.jsonl",
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id == "01a226eb-2cd4-73e2-a891-af783146e6b8"
+
+
+def test_load_windows_prefers_transcript_id_over_inherited_cc_uuid(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "nested-1",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "cc_session_uuid": "outer-uuid",
+                "trajectory_path": "/p/0f2c9a1e-1111-4222-8333-944455556666.jsonl",
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id == "0f2c9a1e-1111-4222-8333-944455556666"
+
+
+def test_attribute_shared_native_id_resolves_to_no_record():
+    """An inherited launcher id on several records names none of them."""
+    a1 = _window(session_id="nested-1")
+    a2 = _window(session_id="nested-2")
+    a1.harness_session_id = a2.harness_session_id = "outer-uuid"
+    a = _att("2026-06-01T08:00:00+00:00")
+    a.trailer_session_id = "outer-uuid"
+    attribute(a, [a1, a2])
+    assert a.session_id == "outer-uuid"
+    assert a.method == "trailer"
+    assert a.category is None
+
+
+def test_load_windows_ignores_cc_uuid_of_rejected_transcript(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "nested-1",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "cc_session_uuid": "outer-uuid",
+                "trajectory_rejection": {"reason": "session id mismatch"},
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id is None

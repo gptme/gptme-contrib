@@ -4,6 +4,13 @@
 Replaces the env-only bash hook. Subagents, worktrees, and systemd-run
 children often lose GIT_COMMITTER_SESSION_ID; walking same-cgroup ancestors
 recovers it. Agent-neutral: AGENT_* first, BOB_* kept as compatibility.
+
+When no agent session id resolves (interactive sessions, hosts without a
+launcher), the harness-native id is the trailer: Claude Code's session UUID or
+Codex's thread id. Those are globally unique and name the transcript file, so
+any host's session index can resolve them; an explicit or launcher-mapped id
+still wins, including one recovered from an ancestor. Conflicting harness ids
+(one harness nested in another) give no trailer rather than a guess.
 """
 
 from __future__ import annotations
@@ -22,7 +29,7 @@ DIRECT_KEYS = (
     "GIT_SAFE_COMMIT_SESSION_ID",
     "BOB_SESSION_ID",
 )
-HARNESS_KEYS = ("CC_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+HARNESS_KEYS = ("CC_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
 SESSION_FIELDS = ("agent_session_id", "bob_session_id")
 IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}")
 
@@ -32,30 +39,69 @@ def _default_state_dirs(env: dict[str, str]) -> list[Path]:
     return [tmp / "agent-provenance-state", tmp / "bob-provenance-state"]
 
 
+class Ambiguous(Exception):
+    """Harness ids in one environment map to different agent sessions."""
+
+
+def _mapped(value: str, state_dirs: Iterable[Path]) -> str | None:
+    for state_dir in state_dirs:
+        try:
+            state = json.loads((state_dir / f"{value}.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        for field in SESSION_FIELDS:
+            mapped = state.get(field)
+            if isinstance(mapped, str) and IDENTITY_RE.fullmatch(mapped):
+                return mapped
+    return None
+
+
 def identity_from_env(
     env: dict[str, str],
     state_dirs: Iterable[Path],
 ) -> str | None:
+    """Explicit agent id, else the agent id a harness id maps to.
+
+    A nested harness inherits its launcher's id (a Codex worker in a Claude
+    Code shell holds both). One mapped agent id is used whichever harness key
+    carries it: an outer agent session's mapping covers the workers it
+    spawned. Two different mapped ids raise Ambiguous rather than guess.
+    """
     for key in DIRECT_KEYS:
         value = env.get(key, "").strip()
         if IDENTITY_RE.fullmatch(value):
             return value
+    state_dirs = list(state_dirs)
+    found = set()
     for key in HARNESS_KEYS:
         value = env.get(key, "").strip()
-        if not IDENTITY_RE.fullmatch(value):
-            continue
-        for state_dir in state_dirs:
-            try:
-                state = json.loads((state_dir / f"{value}.json").read_text())
-            except (OSError, ValueError):
-                continue
-            if not isinstance(state, dict):
-                continue
-            for field in SESSION_FIELDS:
-                mapped = state.get(field)
-                if isinstance(mapped, str) and IDENTITY_RE.fullmatch(mapped):
-                    return mapped
-    return None
+        if IDENTITY_RE.fullmatch(value):
+            mapped = _mapped(value, state_dirs)
+            if mapped:
+                found.add(mapped)
+    if len(found) > 1:
+        raise Ambiguous(sorted(found))
+    return found.pop() if found else None
+
+
+def harness_id_from_env(env: dict[str, str]) -> tuple[bool, str | None]:
+    """The harness-native session id, used only when nothing maps it.
+
+    Harness ids are inherited: a Codex worker started from a Claude Code
+    shell carries the outer CLAUDE_CODE_SESSION_ID next to its own
+    CODEX_THREAD_ID, a nested Claude Code session keeps the launcher's
+    CC_SESSION_ID. Which one is innermost is not knowable from the
+    environment, so conflicting ids give no trailer rather than a guess.
+    Returns (any harness id present, the id or None when they conflict).
+    """
+    values = {
+        value
+        for value in (env.get(key, "").strip() for key in HARNESS_KEYS)
+        if IDENTITY_RE.fullmatch(value)
+    }
+    return bool(values), (values.pop() if len(values) == 1 else None)
 
 
 def resolve_session_id(
@@ -65,18 +111,42 @@ def resolve_session_id(
     pid: int | None = None,
 ) -> str | None:
     state_dirs = [state_dir] if state_dir is not None else _default_state_dirs(env)
-    identity = identity_from_env(env, state_dirs)
+    try:
+        identity = identity_from_env(env, state_dirs)
+    except Ambiguous:
+        return None
     if identity:
         return identity
+    # The nearest process carrying any harness id decides the fallback: when
+    # its ids conflict there is none, never an outer session further up.
+    has_native, fallback = harness_id_from_env(env)
+    identity, ancestor_fallback = _from_ancestors(proc_root, state_dir, pid)
+    if identity:
+        return identity
+    return fallback if has_native else ancestor_fallback
+
+
+def _from_ancestors(
+    proc_root: Path,
+    state_dir: Path | None,
+    pid: int | None,
+) -> tuple[str | None, str | None]:
+    """(agent id, nearest ancestor's harness-native id) from same-cgroup ancestors.
+
+    The native id comes from the nearest ancestor carrying any harness id;
+    None when that ancestor's ids conflict.
+    """
+    has_native = False
+    fallback: str | None = None
     # Unit names identify reusable lanes, not sessions. Only inspect ancestors
     # in the same cgroup; never infer authorship from another process in the lane.
     pid = os.getpid() if pid is None else pid
     try:
         cgroup = (proc_root / str(pid) / "cgroup").read_text()
     except OSError:
-        return None
+        return None, fallback
     if not cgroup.strip():
-        return None
+        return None, fallback
     seen: set[int] = set()
     for _ in range(64):
         if pid <= 1 or pid in seen:
@@ -101,10 +171,16 @@ def resolve_session_id(
         parent_state_dirs = (
             [state_dir] if state_dir is not None else _default_state_dirs(parent_env)
         )
-        identity = identity_from_env(parent_env, parent_state_dirs)
+        try:
+            identity = identity_from_env(parent_env, parent_state_dirs)
+        except Ambiguous:
+            # The nearest ancestor that maps ids decides; never an outer one.
+            return None, fallback
         if identity:
-            return identity
-    return None
+            return identity, fallback
+        if not has_native:
+            has_native, fallback = harness_id_from_env(parent_env)
+    return None, fallback
 
 
 def _opted_out(env: dict[str, str]) -> bool:

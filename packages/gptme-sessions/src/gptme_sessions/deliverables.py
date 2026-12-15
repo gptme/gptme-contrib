@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -27,19 +29,46 @@ def sha_in_traj_prefixes(sha: str, traj_sha_prefixes: set[str] | None) -> bool:
     return any(sha_lower.startswith(prefix) for prefix in traj_sha_prefixes)
 
 
+_TRAJECTORY_UUID_RE = re.compile(
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", re.IGNORECASE
+)
+
+
+def native_id_from_trajectory(path: str | os.PathLike[str] | None) -> str | None:
+    """Harness-native session id named by a transcript file, if any.
+
+    Claude Code writes ``<session-uuid>.jsonl``; Codex writes
+    ``rollout-<timestamp>-<thread-id>.jsonl``. Both are the id the commit hook
+    falls back to when no agent session id was mapped.
+    """
+    if not path:
+        return None
+    match = _TRAJECTORY_UUID_RE.search(os.fspath(path))
+    return match.group(1).lower() if match else None
+
+
+def own_session_ids(session_id: str | None, aliases: Sequence[str | None] = ()) -> set[str]:
+    """Normalized ids a ``Git-Session-Id`` trailer may use for one session."""
+    return {str(v).strip().lower() for v in (session_id, *aliases) if v and str(v).strip()}
+
+
 def classify_commit_ownership(
     sha: str,
     *,
     session_id: str | None = None,
     trailer_ids: Sequence[str] | None = None,
     traj_sha_prefixes: set[str] | None = None,
+    session_aliases: Sequence[str | None] = (),
 ) -> OwnershipVerdict:
     """Return the typed ownership verdict for one candidate commit SHA.
 
     A bound trajectory is authoritative: a SHA observed there is owned even
     when git trailers are missing. A ``Git-Session-Id`` trailer matching
     ``session_id`` is owned even if the trajectory missed the SHA. Any other
-    trailer is explicitly foreign. An untagged shared-range SHA is
+    trailer is explicitly foreign. ``session_aliases`` are other ids of the
+    same session: the commit hook falls back to the harness-native id (Claude
+    Code session UUID, Codex thread id) when no agent id was mapped, so that
+    trailer is this session's too. An untagged shared-range SHA is
     *ambiguous*, not session-owned — keeping it is how session 73be credited
     six sibling commits.
     """
@@ -47,8 +76,8 @@ def classify_commit_ownership(
         return "trajectory_observed"
     values = [str(v).strip() for v in (trailer_ids or []) if str(v).strip()]
     if values:
-        normalized_session_id = session_id.strip().lower() if session_id else None
-        if normalized_session_id and normalized_session_id in {v.lower() for v in values}:
+        own = own_session_ids(session_id, session_aliases)
+        if own and own & {v.lower() for v in values}:
             return "session_trailer_owned"
         return "explicitly_foreign"
     return "ambiguous"
