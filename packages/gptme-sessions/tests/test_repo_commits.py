@@ -173,3 +173,96 @@ def test_discovered_commit_already_observed_is_counted_once(tmp_path: Path):
     assert result.record.deliverables == [value]
     assert result.record.deliverable_details[0]["sha"] == sha
     assert result.record.deliverable_details[0]["repo"] == "owner/other"
+
+
+def test_discovery_cannot_override_mixed_case_foreign_trailer(tmp_path: Path):
+    """Trailer keys arrive in either case; a mixed-case key still proves foreign."""
+    sha = "f" * 40
+    result = post_session(
+        store=SessionStore(sessions_dir=tmp_path / "sessions"),
+        harness="gptme",
+        model="test",
+        session_id="own",
+        repo_commits={"owner/other": [sha]},
+        commit_trailers={sha.upper(): ["sibling"]},
+    )
+    assert sha not in result.record.deliverables
+
+
+def test_foreign_exclusion_regrades_with_inferred_category(tmp_path: Path):
+    """The exclusion regrade keeps the inferred category's non-commit floor."""
+    sha = "e" * 40
+    trajectory = tmp_path / "trajectory.jsonl"
+    trajectory.touch()
+    signals = {
+        "session_duration_s": 120,
+        "productive": True,
+        "grade": 0.6,
+        "inferred_category": "triage",
+        "git_commits": [sha],
+        "deliverables": [sha],
+        "deliverable_details": [],
+        "file_writes": [],
+        "error_count": 0,
+        "retry_count": 0,
+        "tool_calls": {"shell": 1},
+    }
+    with patch("gptme_sessions.post_session.extract_from_path", return_value=signals):
+        result = post_session(
+            store=SessionStore(sessions_dir=tmp_path / "sessions"),
+            harness="gptme",
+            model="test",
+            session_id="own",
+            duration_seconds=120,
+            trajectory_path=trajectory,
+            commit_trailers={sha: ["sibling"]},
+        )
+    assert result.record.outcome == "noop"
+    # Tool-active triage with no remaining writes floors at 0.35, not 0.25.
+    assert result.grade == 0.35
+
+
+def test_discovered_commit_counts_on_unreliable_trajectory(tmp_path: Path):
+    """Discovery is trailer-verified, so it earns trailer credit on fallback too."""
+    from gptme_sessions.signals import grade_signals
+
+    sha = "1" * 40
+    trajectory = tmp_path / "trajectory.jsonl"
+    trajectory.touch()
+    signals = {
+        "session_duration_s": 10,
+        "productive": True,
+        "grade": 0.25,
+        "git_commits": [],
+        "deliverables": [],
+        "deliverable_details": [],
+        "file_writes": [],
+        "error_count": 0,
+        "retry_count": 0,
+        "tool_calls": {"shell": 1},
+    }
+    with patch("gptme_sessions.post_session.extract_from_path", return_value=signals):
+        result = post_session(
+            store=SessionStore(sessions_dir=tmp_path / "sessions"),
+            harness="gptme",
+            model="test",
+            session_id="own",
+            duration_seconds=600,
+            trajectory_path=trajectory,
+            repo_commits={"owner/other": [sha]},
+        )
+    assert result.record.deliverables == [sha]
+    assert result.record.deliverable_details[0]["provenance_class"] == "session_trailer_owned"
+    assert result.record.deliverable_details[0]["repo"] == "owner/other"
+    expected = {
+        "session_duration_s": 10,
+        "productive": True,
+        "grade": 0.25,
+        "git_commits": [f"(trailer-owned) ({sha[:12]})"],
+        "deliverables": [],
+        "file_writes": [],
+        "error_count": 0,
+        "retry_count": 0,
+        "tool_calls": {"shell": 1},
+    }
+    assert result.grade == round(grade_signals(expected), 4)

@@ -818,6 +818,14 @@ def post_session(
     # real git-range deliverables and record a false noop.
     trajectory_reliable = _trajectory_duration_reliable(signals, duration_seconds)
 
+    # Trailer keys reach us from git output and caller payloads in either case;
+    # normalize once so a mixed-case key cannot hide a foreign trailer (which
+    # would let a sibling's commit keep credit) or a discovered one.
+    if commit_trailers:
+        commit_trailers = {
+            str(key).strip().lower(): values for key, values in commit_trailers.items()
+        }
+
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
     # (caller-supplied via start_commit..HEAD) pick up commits from concurrent
@@ -929,7 +937,7 @@ def post_session(
             signals["deliverable_details"] = traj_deliverable_details
             traj_productive = is_productive(signals)
             signals["productive"] = traj_productive
-            grade = grade_signals(signals, category=category)
+            grade = round(grade_signals(signals, category=signals.get("inferred_category")), 4)
             signals["grade"] = grade
     extra_deliverable_details: list[dict[str, Any]] = []
     # Caller SHAs whose Git-Session-Id trailer proves this session made them
@@ -1127,10 +1135,20 @@ def post_session(
                         len(caller_deliverables),
                     )
                 deliverables = list(dict.fromkeys(caller_deliverables))
+                # A discovered commit is trailer-verified by construction (the
+                # caller matched this session's Git-Session-Id), so it earns
+                # trailer-owned credit on this fallback path too, not only
+                # fallback_observed credit.
+                discovered_here = [item for item in deliverables if item in discovered_repos]
+                trailer_owned_missed.extend(discovered_here)
                 extra_deliverable_details = _build_caller_deliverable_details(
-                    caller_deliverables,
+                    [item for item in deliverables if item not in discovered_repos],
                     provenance_class="fallback_observed",
                     evidence={"source": "caller", "reason": reason},
+                ) + _build_caller_deliverable_details(
+                    discovered_here,
+                    provenance_class="session_trailer_owned",
+                    evidence={"source": "caller", "validation": "git_session_id_trailer"},
                 )
     # else: no trajectory (signals is None) — keep caller git-range as fallback.
     elif caller_deliverables:
