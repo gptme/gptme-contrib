@@ -118,3 +118,20 @@ def test_sync_persists_observed_write_duration():
     kwargs: dict = {}
     _apply_extract_result_to_kwargs(kwargs, {"usage": extract_usage_cc([_assistant()])})
     assert kwargs["cache_creation_1h_tokens"] == 80
+
+
+@pytest.mark.parametrize("error", [{"is_error": True}, {"subtype": "error_during_execution"}])
+def test_empty_error_result_preserves_observed_assistant_usage(error):
+    counters = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+    result = {"type": "result", **error, "usage": counters}
+    usage = extract_usage_cc([_assistant(), result])
+    assert usage["total_tokens"] == 833
+    assert usage["cache_creation_1h_tokens"] == 80
+    # A nonempty final breakdown remains authoritative, even on failure.
+    counters["output_tokens"] = 17
+    assert extract_usage_cc([_assistant(), result])["total_tokens"] == 17

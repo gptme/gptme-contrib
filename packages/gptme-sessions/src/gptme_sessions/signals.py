@@ -2678,24 +2678,28 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
             # stream-json output can contain more than one result record, each
             # representing one sub-session's cumulative totals.
             r_usage = record.get("usage") or {}
-            if r_usage:
-                if result_usage is None:
-                    result_usage = {}
-                for key in (
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                ):
-                    v = _as_int(r_usage.get(key))
-                    if v is not None:
-                        result_usage[key] = (result_usage.get(key) or 0) + v
-                        if key == "cache_creation_input_tokens":
-                            result_hour = _add_cc_hour_writes(result_hour, r_usage, v)
+            counters = (
+                "input_tokens",
+                "output_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            )
+            # An aborted stream can end with a placeholder usage object.
+            # Keep assistant evidence when the failed result has no usage.
+            failed = record.get("is_error") or str(record.get("subtype")).startswith("error")
+            if failed and not any(_as_int(r_usage.get(k)) for k in counters):
+                continue
+            if result_usage is None:
+                result_usage = {}
+            for key in counters:
+                v = _as_int(r_usage.get(key))
+                if v is not None:
+                    result_usage[key] = (result_usage.get(key) or 0) + v
+                    if key == "cache_creation_input_tokens":
+                        result_hour = _add_cc_hour_writes(result_hour, r_usage, v)
 
-    # Prefer result-message totals (stream-json) over summed assistant events.
-    # Fall back per-field to assistant-derived sums for absent/invalid counters
-    # so a partial result record doesn't zero out valid counts.
+    # Explicit zeros are authoritative. Only missing or invalid fields
+    # fall back to assistant-derived sums.
     final = result_usage or {}
     input_tokens = final.get("input_tokens", per_turn_input)
     output_tokens = final.get("output_tokens", per_turn_output)
