@@ -10,7 +10,13 @@ from dataclasses import dataclass
 
 from .agy import is_agy_wrapper_meta
 from .transcript import _is_injected_context
-from .transcript_source import claude_injected, codex_source, gptme_parts, record_timestamp
+from .transcript_source import (
+    claude_injected,
+    codex_source,
+    gptme_parts,
+    record_timestamp,
+    structured_questions,
+)
 
 INJECTED = re.compile(
     r"^(?:# AGENTS\.md instructions for |<(?:environment_context|system-reminder|task-notification|"
@@ -222,30 +228,26 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
             continue
         if INJECTED.match(text) or _is_injected_context(text):
             source, evidence = "injected", "format"
+        echoed = structured_questions(text)
+        if echoed is not None:
+            # Even excluded answers consume a pending async question.
+            question, pending_question = echoed or pending_question, ""
         if source in ("injected", "automation"):
             excluded[source] += 1
+            if echoed is not None:
+                question = ""
             continue
-        if text.startswith("<send_user_message_question_reply>") and source in ("human", "likely"):
-            # An async reply can arrive after more messages and tool calls.
-            # Use only the echoed questions, never the serialized answers.
-            raw = text.removeprefix("<send_user_message_question_reply>").split(
-                "</send_user_message_question_reply>", 1
-            )[0]
-            try:
-                replies = json.loads(raw)
-            except ValueError:
-                replies = []
-            echoed = (
-                " ".join(
-                    _text(entry.get("question")) for entry in replies if isinstance(entry, dict)
-                ).strip()
-                if isinstance(replies, list)
-                else ""
-            )
+        if echoed is not None:
+            # Uncertain provenance must not grant human attention credit.
+            known = source in ("human", "likely")
             yield Prompt(
-                harness, "reply", "", ts, evidence="structured", question=echoed or pending_question
+                harness,
+                "reply" if known else source,
+                "",
+                ts,
+                evidence="structured" if known else f"structured_{evidence}",
+                question=question,
             )
-            pending_question = ""
         else:
             # New Claude Code logs wrap pastes with numbered opening and
             # closing tags. Keep the submission, omit those words from style.

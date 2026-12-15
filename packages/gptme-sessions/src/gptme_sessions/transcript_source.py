@@ -6,6 +6,7 @@ Keep the full Pi tree for session-wide cost accounting.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -214,3 +215,26 @@ def _codex_messages(rows: list[dict]) -> list[dict]:
                 }
         projected.append(r)
     return projected
+
+
+def structured_questions(text: str) -> str | None:
+    """Return echoed question text, or None for ordinary input.
+
+    Empty and malformed replies are still structured. Never pass the
+    serialized envelope or answers to prompt or keyword analysis.
+    """
+    tag = "<send_user_message_question_reply>"
+    if not text.startswith(tag):
+        return None
+    raw = text.removeprefix(tag).split("</send_user_message_question_reply>", 1)[0]
+    try:
+        replies = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(replies, list):
+        return ""
+    return " ".join(
+        item["question"].strip()
+        for item in replies
+        if isinstance(item, dict) and isinstance(item.get("question"), str)
+    ).strip()

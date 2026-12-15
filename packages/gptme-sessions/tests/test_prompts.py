@@ -352,3 +352,44 @@ def test_interleaved_claude_child_rows_do_not_change_parent_state(tmp_path: Path
     assert inputs["source"] == "human" and inputs["following_questions"] == 1
     child_file = write(tmp_path / "child.jsonl", {"type": "summary"}, child, failure)
     assert analyze([child_file])["child_files"] == 1
+
+
+def test_unknown_structured_answers_never_become_prose(tmp_path: Path):
+    def row(content, **extra):
+        return {
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": content, **extra},
+        }
+
+    structured = '<send_user_message_question_reply>[{"question":"Should I commit?","answer":"sensitiveword"}]</send_user_message_question_reply>'
+    meta = {
+        "content_item_metadata": [{"provenance": {"type": kind}} for kind in ("user", "harness")]
+    }
+    path = write(
+        tmp_path / "codex.jsonl",
+        {"type": "session_meta", "payload": {"originator": "codex-tui", "source": "cli"}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "request_user_input_async",
+                "arguments": json.dumps({"questions": [{"title": "Should I remove it?"}]}),
+            },
+        },
+        row(structured, internal_chat_message_metadata_passthrough=meta),
+        row("<send_user_message_question_reply>[]</send_user_message_question_reply>"),
+    )
+    out = prompt_report((path,), examples=5, terms=5)
+    reply, unknown = out["groups"]
+    assert reply["following_questions"] == 0
+    assert unknown["source"] == "unknown" and unknown["evidence"] == {"structured_mixed": 1}
+    assert unknown["words"] is None and unknown["following_questions"] == 1
+    assert "sensitiveword" not in json.dumps(out)
+    path = write(
+        tmp_path / "noninteractive.jsonl",
+        {"type": "session_meta", "payload": {"originator": "codex_exec", "source": "exec"}},
+        row(structured),
+    )
+    out = prompt_report((path,), examples=5, terms=5)
+    assert out["groups"][0]["evidence"] == {"structured_noninteractive": 1}
+    assert "sensitiveword" not in json.dumps(out)
