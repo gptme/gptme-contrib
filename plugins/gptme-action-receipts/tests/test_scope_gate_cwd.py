@@ -188,3 +188,43 @@ def test_hook_tool_format_cd(repos, monkeypatch):
     cmd = f"cd {repos['gptme']} && git push --force"
     data = _pre(ToolUse("shell", None, None, {"command": cmd}), repos["bob"])
     assert data.denied
+
+
+# Review findings on gptme/gptme-contrib#3262.
+_MERGE = "gh pr " + "merge"
+
+
+@pytest.mark.parametrize("wrapper", ["sudo", "timeout 60", "xargs -n1"])
+def test_unattributed_second_merge_is_still_checked(repos, wrapper):
+    # The walk attributes the first (allowlisted) merge but not the wrapped
+    # one; the pattern fallback must still judge the second occurrence.
+    cmd = f"{_MERGE} 1 --repo ErikBjare/bob && {wrapper} {_MERGE} 2 --repo evil/x"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "evil/x" in decision.violation
+
+
+def test_wrapped_allowlisted_merges_stay_allowed(repos):
+    cmd = f"{_MERGE} 1 --repo ErikBjare/bob && sudo {_MERGE} 2 --repo ErikBjare/bob"
+    assert check_scope_decision("shell", cmd, repos["bob"]).violation is None
+
+
+def test_wrapped_merge_flag_after_redirect_is_read(repos):
+    # ``2>&1`` must not end the fallback's command segment before ``--repo``.
+    cmd = f"{_MERGE} 1 --repo ErikBjare/bob && sudo {_MERGE} 2 2>&1 --repo evil/x"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "evil/x" in decision.violation
+
+
+def test_mid_word_hash_does_not_hide_the_rest_of_the_line(repos):
+    # bash keeps ``a#b`` literal; shlex's default commenters dropped the rest of
+    # the line, so the walk never saw the cd and judged the push in ``bob``.
+    cmd = f"cd {repos['gptme']} && echo a#b; git push -f origin master"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "gptme/gptme" in decision.violation
+
+
+def test_cd_to_unknown_user_home_does_not_fail_closed(repos):
+    # ``Path('~nosuchuser').expanduser()`` raises; an ordinary command must not
+    # be denied as "scope check failed".
+    decision = check_scope_decision("shell", "cd ~nosuchuser-xyz && ls", repos["bob"])
+    assert decision.violation is None

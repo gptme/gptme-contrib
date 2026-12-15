@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import subprocess
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -185,6 +186,12 @@ def _tokenize(command: str) -> list[str] | None:
         for line in command.splitlines():
             lex = shlex.shlex(line, posix=True, punctuation_chars=True)
             lex.whitespace_split = True
+            # shlex ends a line at any ``#``, even mid-word (``echo a#b``),
+            # where bash keeps a literal. Dropping the rest of the line would
+            # hide a later ``cd``/``--repo``/push from the walk, so read ``#``
+            # as an ordinary character: a real trailing comment only adds
+            # words, it never hides a command.
+            lex.commenters = ""
             tokens.extend(lex)
             tokens.append(";")
     except ValueError:  # unbalanced quotes, e.g. a multi-line string
@@ -199,7 +206,10 @@ def _chdir(cwd: Cwd, arg: str | None) -> Cwd:
         return Path.home()
     if arg == "-" or any(c in arg for c in "$`*?[{"):
         return _UNRESOLVED.format(f"cd {arg}")
-    path = Path(arg).expanduser()
+    try:
+        path = Path(arg).expanduser()
+    except RuntimeError:  # ``~user`` with no such user, or no HOME
+        return _UNRESOLVED.format(f"cd {arg}")
     if not path.is_absolute():
         if cwd is None:
             return _UNRESOLVED.format(f"cd {arg} with no known base directory")
@@ -502,6 +512,9 @@ def _sensitive_actions(
     return actions
 
 
+# End of one shell command: the fallback reads each pattern match up to here.
+_SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
+
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
     (r"gh\s+(?:\S+\s+)*?pr\s+merge\b", "merge_repos", _extract_gh_repo),
@@ -617,9 +630,9 @@ def check_scope_decision(
 ) -> ScopeDecision:
     """Check scope and return the violation action from the same config read.
 
-    In block mode an unexpected error fails closed: the inner check only reaches
-    code that can raise after a sensitive pattern matched, so this denies a
-    merge/force-push/delete the gate could not evaluate, never an ordinary call.
+    In block mode an unexpected error fails closed and denies the call. The
+    walk parses every shell command, so it must not raise on ordinary input
+    (e.g. ``cd ~nosuchuser`` resolves to an unresolved directory instead).
     """
     action = "warn"
     try:
@@ -659,12 +672,19 @@ def _check_scope_inner(
     base = cwd or workspace
 
     actions = _sensitive_actions(target, base) or []
-    found = {scope_key for scope_key, _ in actions}
-    # Text the walk did not attribute (unparsable, or e.g. behind sudo) still
-    # gets the pattern check, resolved against the base directory.
+    attributed = Counter(scope_key for scope_key, _ in actions)
+    # Text the walk did not attribute (unparsable, or e.g. behind sudo,
+    # timeout or xargs) still gets the pattern check. Compare per occurrence,
+    # not per key: an attributed allowlisted merge must not hide a second,
+    # unattributed one. When the pattern matches more often than the walk
+    # attributed, every match is checked on its own command segment against
+    # the base directory (re-checking an attributed one is only redundant).
     for pattern, scope_key, extractor in _SCOPE_CHECKS:
-        if scope_key not in found and re.search(pattern, target, re.IGNORECASE):
-            actions.append((scope_key, extractor(target, base)))
+        matches = list(re.finditer(pattern, target, re.IGNORECASE))
+        if len(matches) > attributed[scope_key]:
+            for m in matches:
+                segment = _SEGMENT_END_RE.split(target[m.start() :], maxsplit=1)[0]
+                actions.append((scope_key, extractor(segment, base)))
 
     for scope_key, repo in actions:
         if repo is None:
