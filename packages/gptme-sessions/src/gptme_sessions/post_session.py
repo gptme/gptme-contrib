@@ -1210,15 +1210,31 @@ def post_session(
     if retired_placeholders:
         deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
 
-    # A discovered full SHA and a scraped subject(short-SHA) are one product.
-    observed_prefixes = _extract_traj_sha_prefixes(
-        [value for value in (deliverables or []) if value not in discovered_repos]
-    )
+    # A discovered full SHA and a scraped subject(short-SHA) are one product —
+    # but only when the observed entry may name that repo. Otherwise both are
+    # kept, so the discovered commit's repository identity is not dropped.
+    observed_detail_by_value: dict[str, Mapping[str, Any]] = {}
+    for raw in [
+        *(traj_deliverable_details if isinstance(traj_deliverable_details, list) else []),
+        *extra_deliverable_details,
+    ]:
+        if isinstance(raw, dict) and isinstance(raw.get("value"), str):
+            observed_detail_by_value.setdefault(raw["value"], raw)
+    observed_prefixes = [
+        (prefix, observed_detail_by_value.get(value, {}))
+        for value in (deliverables or [])
+        if value not in discovered_repos and (prefix := parse_commit_deliverable(value)[0])
+    ]
+    repo_resolve_cache: dict[str, str | None] = {}
     deliverables = [
         value
         for value in (deliverables or [])
         if value not in discovered_repos
-        or not any(value.startswith(prefix) for prefix in observed_prefixes)
+        or not any(
+            value.startswith(prefix)
+            and _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
+            for prefix, detail in observed_prefixes
+        )
     ]
     deliverable_details = _merge_deliverable_details(
         deliverables=deliverables or [],
@@ -1228,7 +1244,6 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
-    repo_resolve_cache: dict[str, str | None] = {}
     for detail in deliverable_details:
         detail_sha = detail.get("sha")
         if isinstance(detail_sha, str):

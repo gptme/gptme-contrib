@@ -406,9 +406,9 @@ def test_prefix_match_rewrites_only_same_repo_detail(
         {"source": "trajectory", "tool_name": "Bash", "repo": str(repo)},
         {"gptme/gptme-contrib": [sha]},
     )
-    assert result.record.deliverables == [value]
     detail = result.record.deliverable_details[0]
     if rewritten:
+        assert result.record.deliverables == [value]
         assert detail["sha"] == sha
         assert detail["repo"] == "gptme/gptme-contrib"
         assert detail["provenance_class"] == "session_trailer_owned"
@@ -417,6 +417,16 @@ def test_prefix_match_rewrites_only_same_repo_detail(
         assert detail.get("repo") != "gptme/gptme-contrib"
         assert detail["evidence"]["repo"] == str(repo)
         assert detail["provenance_class"] == "session_committed"
+        _assert_discovery_kept(result, value, sha)
+
+
+def _assert_discovery_kept(result, value: str, sha: str) -> None:
+    """A rejected prefix match keeps the discovery as its own deliverable."""
+    assert result.record.deliverables == [value, sha]
+    discovered = result.record.deliverable_details[1]
+    assert discovered["sha"] == sha
+    assert discovered["repo"] == "gptme/gptme-contrib"
+    assert discovered["provenance_class"] == "session_trailer_owned"
 
 
 @pytest.mark.parametrize(
@@ -442,6 +452,8 @@ def test_prefix_match_compares_slug_evidence_repo(tmp_path: Path, recorded: str,
     assert detail["provenance_class"] == (
         "session_trailer_owned" if rewritten else "session_committed"
     )
+    if not rewritten:
+        _assert_discovery_kept(result, value, sha)
 
 
 def test_prefix_match_keeps_unresolvable_checkout(tmp_path: Path, hermetic_git: None):
@@ -458,3 +470,4 @@ def test_prefix_match_keeps_unresolvable_checkout(tmp_path: Path, hermetic_git: 
     detail = result.record.deliverable_details[0]
     assert detail["sha"] == sha[:10]
     assert detail["provenance_class"] == "session_committed"
+    _assert_discovery_kept(result, value, sha)
