@@ -69,7 +69,13 @@ def filter_browse_tasks(
     return tasks
 
 
-def get_browse_lines(tasks_dir, sort_key="date", filter_state=None, project=None, show_all=False):
+def get_browse_lines(
+    tasks_dir: Path,
+    sort_key: str = "date",
+    filter_state: str | None = None,
+    project: str | None = None,
+    show_all: bool = False,
+) -> list[str]:
     """Get formatted task lines for fzf consumption.
 
     Returns space-padded aligned lines with a header row first:
@@ -133,7 +139,7 @@ def get_browse_lines(tasks_dir, sort_key="date", filter_state=None, project=None
     return lines
 
 
-def write_browse_scripts(state_dir, repo_root):
+def write_browse_scripts(state_dir: str | Path, repo_root: Path) -> None:
     """Write helper shell scripts for the fzf browse TUI."""
     sd = state_dir  # shorter alias for templates
     rr = repo_root
@@ -289,7 +295,12 @@ def fzf_version() -> tuple[int, ...]:
         return (0, 0, 0)
 
 
-def browse_fzf(repo_root, show_all=False, project=None, filter_state=None):
+def browse_fzf(
+    repo_root: Path,
+    show_all: bool = False,
+    project: str | None = None,
+    filter_state: str | None = None,
+) -> None:
     """Browse tasks interactively using fzf with full TUI.
 
     Features: command palette (?), sort/filter pickers, state changes,
@@ -391,7 +402,7 @@ def browse_fzf(repo_root, show_all=False, project=None, filter_state=None):
             click.echo(selected)
 
 
-def browse_pager(tasks, repo_root):
+def browse_pager(tasks: list[TaskInfo], repo_root: Path) -> None:
     """Browse tasks using a pager (fallback when fzf unavailable)."""
     parts = []
     for i, task in enumerate(tasks):
