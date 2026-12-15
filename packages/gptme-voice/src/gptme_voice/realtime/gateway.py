@@ -15,6 +15,13 @@ provider usage is POSTed there (see :class:`UsageReporter`), and the redeem
 response must name the call (``callId``) the usage is billed to. The gateway
 holds no billing credentials; the receiver prices and settles the usage.
 
+Release: with ``GPTME_VOICE_GATEWAY_END_URL`` set (by default the ``/end``
+sibling of a ``/usage`` URL), every call end or failed setup whose redeem may
+have admitted the call posts ``{callId}`` there (see :func:`report_call_end`).
+The call id is derived from the ticket before redeem
+(:func:`call_id_for_ticket`), so the hold is released even when redeem's
+response never arrives.
+
 One process serves many tenants, so a gateway call uses none of this process's
 own state: no workspace prompt, digest, call history, resume or handoff, no
 local lookups, body or search tools, and no call record. Lookups run as steps of
@@ -24,6 +31,7 @@ the bound conversation, on the instance.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import urllib.parse
 import uuid
@@ -53,9 +61,36 @@ USAGE_FLUSH_SECONDS = 10.0
 REASON_CREDITS = "credits_exhausted"
 REASON_BILLING_UNAVAILABLE = "billing_unavailable"
 
+END_TIMEOUT_SECONDS = 5.0
+# The hold an unreleased call leaves expires with the voice instance token
+# (2 h); retrying the release past that buys nothing.
+END_RETRY_SECONDS = 2 * 60 * 60.0
+END_MAX_RETRY_DELAY = 60.0
+# Release reports still retrying; held so the tasks are not garbage collected
+# when the call that scheduled them is gone.
+_pending_ends: set[asyncio.Task[bool]] = set()
+
 
 class TicketRejected(Exception):
-    """The ticket could not be redeemed; the call must not start."""
+    """The ticket could not be redeemed; the call must not start.
+
+    *call_id* is set when the redeem request may have admitted the call (a
+    timeout, a 5xx, or a 2xx whose body is unusable): the caller must then
+    release it with :func:`report_call_end`. A refusal (4xx) admitted nothing.
+    """
+
+    def __init__(self, message: str, *, call_id: str | None = None) -> None:
+        super().__init__(message)
+        self.call_id = call_id
+
+
+def call_id_for_ticket(ticket: str) -> str:
+    """The id the call is billed and released under, known before redeem.
+
+    Lowercase hex SHA-256 of the ticket's UTF-8 hex string (not its decoded
+    bytes), as the redeem endpoint stores it.
+    """
+    return hashlib.sha256(ticket.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -94,11 +129,13 @@ async def redeem_ticket(
 
     Expects ``{"instanceUrl", "instanceToken", "conversationId"}``, plus
     ``callId`` when *require_call_id* (usage reporting is on: a call nobody
-    can be billed for must not start). Raises :class:`TicketRejected` on any
-    failure: there is no fallback.
+    can be billed for must not start). A returned ``callId`` must equal
+    :func:`call_id_for_ticket`; the call carries that id either way. Raises
+    :class:`TicketRejected` on any failure: there is no fallback.
     """
     if not ticket:
         raise TicketRejected("no ticket")
+    call_id = call_id_for_ticket(ticket)
 
     async def _post(c: httpx.AsyncClient) -> httpx.Response:
         return await c.post(
@@ -113,27 +150,124 @@ async def redeem_ticket(
                 resp = await _post(own)
         else:
             resp = await _post(client)
+        if 400 <= resp.status_code < 500:
+            # Refused (used, expired, unknown): nothing was admitted.
+            raise TicketRejected(f"redeem refused: HTTP {resp.status_code}")
         resp.raise_for_status()
         data = resp.json()
     except (httpx.HTTPError, ValueError) as exc:
-        raise TicketRejected(f"redeem failed: {type(exc).__name__}") from exc
+        raise TicketRejected(
+            f"redeem failed: {type(exc).__name__}", call_id=call_id
+        ) from exc
+    try:
+        return _parse_redeemed(data, call_id, require_call_id=require_call_id)
+    except TicketRejected as exc:
+        # Redeem succeeded, so the call may hold credits: release it.
+        raise TicketRejected(str(exc), call_id=call_id) from exc
+
+
+def _parse_redeemed(
+    data: object, call_id: str, *, require_call_id: bool
+) -> GatewayCall:
     if not isinstance(data, dict):
         raise TicketRejected("redeem response is not an object")
-
     server_url = _required_str(data, "instanceUrl")
     scheme = urllib.parse.urlsplit(server_url).scheme
     if scheme not in ("http", "https"):
         raise TicketRejected("instanceUrl is not http(s)")
+    returned = (
+        _required_str(data, "callId")
+        if require_call_id
+        else (data.get("callId") if isinstance(data.get("callId"), str) else None)
+    )
+    if returned is not None and returned.strip() != call_id:
+        raise TicketRejected("redeem response callId does not match the ticket")
     return GatewayCall(
         server_url=server_url,
         token=_required_str(data, "instanceToken"),
         conversation_id=_required_str(data, "conversationId"),
-        call_id=(
-            _required_str(data, "callId")
-            if require_call_id
-            else (data.get("callId") if isinstance(data.get("callId"), str) else None)
-        ),
+        call_id=call_id,
     )
+
+
+def end_url_for(end_url: str, usage_url: str) -> str:
+    """The release endpoint: explicit, else the ``/end`` sibling of ``/usage``."""
+    if end_url:
+        return end_url
+    parts = urllib.parse.urlsplit(usage_url)
+    if parts.path.rstrip("/").endswith("/usage"):
+        path = parts.path.rstrip("/")[: -len("usage")] + "end"
+        return urllib.parse.urlunsplit(parts._replace(path=path))
+    return ""
+
+
+async def report_call_end(
+    url: str,
+    service_token: str,
+    call_id: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    retry_delay: float = 1.0,
+    retry_for: float = END_RETRY_SECONDS,
+) -> bool:
+    """POST ``{callId}`` to the release endpoint until it answers 2xx.
+
+    Idempotent on the receiver, and a 2xx is final: an end that beats the
+    admission is recorded and refuses it. 5xx, 429 and transport errors are
+    retried with backoff for up to *retry_for* seconds; any other answer is
+    final. Returns whether the release was confirmed.
+    """
+    headers = {"Authorization": f"Bearer {service_token}"}
+    loop = asyncio.get_running_loop()
+    give_up_at = loop.time() + retry_for
+    delay = retry_delay
+
+    async def _attempt(c: httpx.AsyncClient) -> bool | None:
+        try:
+            resp = await c.post(url, json={"callId": call_id}, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.warning("Gateway call end report failed: %s", type(exc).__name__)
+            return None
+        if resp.is_success:
+            return True
+        if resp.status_code >= 500 or resp.status_code == 429:
+            logger.warning("Gateway call end report: HTTP %d", resp.status_code)
+            return None
+        logger.error(
+            "Gateway call end for %s refused (HTTP %d); its hold stays until it "
+            "expires",
+            call_id,
+            resp.status_code,
+        )
+        return False
+
+    async def _loop(c: httpx.AsyncClient) -> bool:
+        nonlocal delay
+        while True:
+            result = await _attempt(c)
+            if result is not None:
+                return result
+            if loop.time() + delay > give_up_at:
+                logger.error(
+                    "Gateway call end for %s unconfirmed after retrying; its hold "
+                    "stays until it expires",
+                    call_id,
+                )
+                return False
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, END_MAX_RETRY_DELAY)
+
+    if client is None:
+        async with httpx.AsyncClient(timeout=END_TIMEOUT_SECONDS) as own:
+            return await _loop(own)
+    return await _loop(client)
+
+
+def schedule_call_end(url: str, service_token: str, call_id: str) -> None:
+    """Release *call_id* in the background; the task outlives the call."""
+    task = asyncio.create_task(report_call_end(url, service_token, call_id))
+    _pending_ends.add(task)
+    task.add_done_callback(_pending_ends.discard)
 
 
 async def heartbeat(
