@@ -2220,6 +2220,10 @@ class VoiceServer:
 
         age_seconds = time.time() - recent_call.ended_at
         if age_seconds > self.resume_window_seconds:
+            if consume:
+                # A fresh call must not inherit the previous leg's group.
+                # Peeks during instruction building remain side-effect free.
+                self._pending_call_groups.pop(caller_id, None)
             return None
 
         if not consume:

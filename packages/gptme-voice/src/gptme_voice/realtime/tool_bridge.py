@@ -327,6 +327,13 @@ class GptmeToolBridge:
         call_group_id: str | None = None,
     ):
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
+        # Custom wrappers keep their existing argv unless they explicitly
+        # declare support for forwarding gptme's --name option.
+        self._subagent_takes_log_name = (
+            self.gptme_path == "gptme"
+            or os.environ.get("GPTME_VOICE_SUBAGENT_LOG_NAME_MODE", "").strip().lower()
+            == "flags"
+        )
         # Runs lookups instead of a gptme subprocess, with _execute's signature
         # (e.g. conversation_link.ConversationLookup for webui calls).
         self.lookup_runner = lookup_runner
@@ -960,7 +967,7 @@ class GptmeToolBridge:
                 "--transcript-tail-file",
                 str(transcript_tail_file),
             ]
-        if log_name:
+        if log_name and self._subagent_takes_log_name:
             cmd.extend(["--name", log_name])
         cmd.append(augmented_task)
 
@@ -1306,7 +1313,7 @@ class GptmeToolBridge:
             task_id = result.get("task_id")
             if task_id is not None:
                 item["task_id"] = task_id
-                if self.lookup_runner is None:
+                if self.lookup_runner is None and self._subagent_takes_log_name:
                     item["log"] = self.subagent_log_name(task_id)
                 pending = self._pending_tasks.get(task_id)
                 if pending is not None:

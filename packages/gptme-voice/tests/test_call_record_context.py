@@ -141,3 +141,103 @@ def test_active_resumed_leg_keeps_group_after_resume_deadline(tmp_path):
         assert server._pending_call_groups[caller] == group
 
     asyncio.run(scenario())
+
+
+def test_custom_wrapper_keeps_legacy_argv_and_records_no_uncreated_log(
+    monkeypatch, tmp_path
+):
+    """Exercise the real dispatch with a strict wrapper accepting the old argv."""
+    wrapper = tmp_path / "strict-wrapper"
+    wrapper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import argparse\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--non-interactive', action='store_true')\n"
+        "p.add_argument('--context')\n"
+        "p.add_argument('task')\n"
+        "p.parse_args()\n"
+    )
+    wrapper.chmod(0o700)
+    monkeypatch.setenv("GPTME_VOICE_SUBAGENT_PATH", str(wrapper))
+    monkeypatch.delenv("GPTME_VOICE_SUBAGENT_LOG_NAME_MODE", raising=False)
+
+    async def scenario():
+        bridge = GptmeToolBridge()
+        bridge.model_smart = None
+        result = await bridge.handle_function_call(
+            "subagent", {"task": "q", "mode": "smart"}
+        )
+        pending = bridge._pending_tasks[result["task_id"]]
+        await pending.task
+        item = bridge.get_tool_calls()[0]
+        assert item["status"] == "ok"
+        assert bridge._recent_completions[-1]["status"] == "success"
+        assert "log" not in item
+
+    asyncio.run(scenario())
+
+
+def test_wrapper_can_opt_into_recorded_log_name(monkeypatch):
+    from gptme_voice.realtime import tool_bridge
+
+    from .test_tool_bridge import _FakeProcess
+
+    monkeypatch.setenv("GPTME_VOICE_SUBAGENT_PATH", "/custom/wrapper")
+    monkeypatch.setenv("GPTME_VOICE_SUBAGENT_LOG_NAME_MODE", "flags")
+
+    async def scenario():
+        captured = {}
+
+        async def spawn(*args, **kwargs):
+            captured["args"] = args
+            return _FakeProcess(returncode=0)
+
+        monkeypatch.setattr(tool_bridge, "_spawn_subagent", spawn)
+        bridge = GptmeToolBridge()
+        result = await bridge.handle_function_call("subagent", {"task": "q"})
+        await bridge._pending_tasks[result["task_id"]].task
+        args = captured["args"]
+        assert args[args.index("--name") + 1] == bridge.get_tool_calls()[0]["log"]
+
+    asyncio.run(scenario())
+
+
+def test_expired_call_does_not_seed_new_bridge_with_previous_group(tmp_path):
+    import time
+
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        server = VoiceServer()
+        server.state_dir = tmp_path
+        server.post_call_command = None
+        caller = "+46700000023"
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="first")],
+            metadata={},
+        )
+        old_group = server._pending_call_groups[caller]
+        recent = server._load_recent_call(caller)
+        recent.ended_at = time.time() - server.resume_window_seconds - 1
+        server._save_recent_call(recent)
+        assert await server._consume_recent_call(caller, consume=False) is None
+        assert server._pending_call_groups[caller] == old_group
+        assert await server._consume_recent_call(caller) is None
+        bridge = GptmeToolBridge(
+            call_group_id=server._pending_call_groups.setdefault(
+                caller, "new-live-group"
+            )
+        )
+        assert bridge.call_group_id != old_group
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="new call")],
+            metadata={},
+            tool_bridge=bridge,
+        )
+        assert server._load_recent_call(caller).call_group_id == bridge.call_group_id
+
+    asyncio.run(scenario())
