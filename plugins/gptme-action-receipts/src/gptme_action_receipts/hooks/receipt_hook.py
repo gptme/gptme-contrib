@@ -119,6 +119,22 @@ def _target_descriptor(tool_use: object) -> str:
     return raw_content.strip()
 
 
+def _shell_cwd(workspace: Path | None) -> Path | None:
+    """The directory the next shell command starts in.
+
+    gptme's shell is one persistent bash, so a ``cd`` in an earlier call moves
+    later ones; ``data.workspace`` stays the session's initial directory.
+    ``current_workspace()`` follows the shell (server: tracked shell cwd; CLI:
+    the process cwd, which the shell tool keeps in sync).
+    """
+    try:
+        from gptme.util.workspace import current_workspace  # noqa: PLC0415
+
+        return current_workspace()
+    except Exception:  # older gptme, or the cwd was removed
+        return workspace
+
+
 def _receipt_pre(
     data: ToolExecutePreData,
 ) -> Generator[Message | StopPropagation, None, None]:
@@ -131,7 +147,9 @@ def _receipt_pre(
 
     # Scope-check gate, decided before the receipt so the receipt records
     # whether this call will run.
-    decision = check_scope_decision(tool_name, target, data.workspace)
+    decision = check_scope_decision(
+        tool_name, target, data.workspace, cwd=_shell_cwd(data.workspace)
+    )
     block = bool(decision.violation) and decision.action == "block"
     deny = getattr(data, "deny", None)  # absent before gptme 0.37
     if block and deny is not None:

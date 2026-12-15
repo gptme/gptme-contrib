@@ -1,0 +1,165 @@
+"""The scope gate judges the repo a command acts on, not the workspace's.
+
+gptme's shell is one persistent bash: a ``cd`` (in the same call or an earlier
+one), ``git -C``, ``GIT_DIR``, ``gh -R``/``GH_REPO`` or a PR URL changes which
+repo a ``git push --force`` / ``gh pr merge`` hits. These tests use real git
+repos (remotes are config only, no network).
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+from gptme_action_receipts.hooks.receipt_hook import _receipt_pre
+from gptme_action_receipts.hooks.scope_gate import check_scope_decision
+
+
+def _repo(path: Path, **remotes: str) -> Path:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    for name, url in remotes.items():
+        subprocess.run(["git", "-C", str(path), "remote", "add", name, url], check=True)
+    return path
+
+
+@pytest.fixture()
+def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    manifest = tmp_path / "scope.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "merge_repos": ["ErikBjare/bob"],
+                    "force_push_repos": ["ErikBjare/bob"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    monkeypatch.setenv("GPTME_RECEIPTS_LEDGER", str(tmp_path / "r.jsonl"))
+    return {
+        "bob": _repo(tmp_path / "bob", origin="https://github.com/ErikBjare/bob.git"),
+        "gptme": _repo(
+            tmp_path / "wt" / "gptme", origin="https://github.com/gptme/gptme.git"
+        ),
+        "contrib": _repo(
+            tmp_path / "wt" / "contrib", origin="git@github.com:gptme/gptme-contrib.git"
+        ),
+        "bobclone": _repo(
+            tmp_path / "wt" / "bobclone", origin="git@github.com:ErikBjare/bob.git"
+        ),
+        "fork": _repo(
+            tmp_path / "wt" / "fork",
+            origin="https://github.com/TimeToBuildBob/gptme.git",
+            upstream="https://github.com/gptme/gptme.git",
+        ),
+    }
+
+
+# Workspace is the (allowlisted) agent repo; the command acts elsewhere.
+BLOCKED_FROM_BOB = [
+    "cd {gptme} && git push --force",
+    "cd {gptme}; git push -f origin HEAD",
+    "cd {gptme}\ngit status\ngit push --force",
+    "pushd {gptme} && git push --force-with-lease",
+    "(cd {gptme}; git push --force)",
+    "git -C {gptme} push --force",
+    "GIT_DIR={gptme}/.git git push --force",
+    "cd ../wt/gptme && git push -f",
+    "bash -c 'cd {gptme} && git push -f'",
+    "cd {contrib} && gh pr merge 1175 --squash",
+    "(cd {contrib} && gh pr merge 1175)",
+    "gh pr merge https://github.com/gptme/gptme-contrib/pull/1175",
+    "gh -R gptme/gptme-contrib pr merge 1175",
+    "gh pr merge 1175 -R gptme/gptme-contrib",
+    "GH_REPO=gptme/gptme-contrib gh pr merge 1175",
+    "export GH_REPO=gptme/gptme-contrib; gh pr merge 1175",
+    "cd {fork} && gh pr merge 7",  # gh prefers the upstream remote
+    "gh pr merge 1 --repo ErikBjare/bob && gh pr merge 2 --repo gptme/gptme",
+    "cd $WT && git push -f",  # unknown directory: fail closed
+]
+
+
+@pytest.mark.parametrize("command", BLOCKED_FROM_BOB)
+def test_action_elsewhere_is_judged_there(repos, command):
+    cmd = command.format(**{k: str(v) for k, v in repos.items()})
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation is not None, cmd
+    assert decision.action == "block"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push --force",
+        "gh pr merge 5 --squash",
+        "cd {gptme} && git status && cd {bob} && git push -f",
+        "(cd {gptme} && git fetch); git push --force",  # subshell cd does not leak
+        "pushd {gptme} && popd && git push -f",
+        "cd {gptme} && git push origin main",  # not a force push
+    ],
+)
+def test_actions_in_allowlisted_repo_pass(repos, command):
+    cmd = command.format(**{k: str(v) for k, v in repos.items()})
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation is None, (cmd, decision.violation)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd {bobclone} && git push --force",
+        "git -C {bobclone} push -f",
+        "cd {bobclone} && gh pr merge 5",
+    ],
+)
+def test_no_false_block_from_unlisted_workspace(repos, command):
+    """Workspace is an unlisted repo; acting in an allowlisted one is allowed."""
+    cmd = command.format(**{k: str(v) for k, v in repos.items()})
+    decision = check_scope_decision("shell", cmd, repos["gptme"])
+    assert decision.violation is None, (cmd, decision.violation)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git push --force; echo ok", "git push -f&&echo ok", "git push origin +main"],
+)
+def test_force_push_spellings_detected(repos, command):
+    decision = check_scope_decision("shell", command, repos["gptme"])
+    assert decision.violation is not None, command
+
+
+def _pre(tool_use, workspace):
+    from gptme.hooks.types import ToolExecutePreData
+
+    data = ToolExecutePreData(tool_use=tool_use, workspace=workspace)
+    list(_receipt_pre(data))
+    return data
+
+
+@pytest.mark.parametrize("command", ["git push --force", "gh pr merge 1175 --squash"])
+def test_hook_follows_persistent_shell_cwd(repos, monkeypatch, command):
+    """A `cd` in an earlier call moved the shell; data.workspace did not move.
+
+    In the gptme CLI the shell tool keeps the process cwd in sync with the
+    persistent bash (ShellSession._set_cwd), which current_workspace() reads.
+    """
+    from gptme.tools.base import ToolUse
+
+    target = repos["contrib"] if "merge" in command else repos["gptme"]
+    monkeypatch.chdir(target)
+    data = _pre(ToolUse("shell", [], command), repos["bob"])
+    assert data.denied, command
+
+
+def test_hook_tool_format_cd(repos, monkeypatch):
+    from gptme.tools.base import ToolUse
+
+    monkeypatch.chdir(repos["bob"])
+    cmd = f"cd {repos['gptme']} && git push --force"
+    data = _pre(ToolUse("shell", None, None, {"command": cmd}), repos["bob"])
+    assert data.denied

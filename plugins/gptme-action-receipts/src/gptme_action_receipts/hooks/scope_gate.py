@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import fnmatch
 import logging
+import os
 import re
 import shlex
 import subprocess
@@ -41,7 +42,7 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     2. First positional ``OWNER/REPO`` argument (e.g. ``gh repo delete OWNER/REPO``)
     3. Workspace git remote origin fallback
     """
-    m = re.search(r"--repo(?:\s+|=)(" + _REPO_PATTERN + r")", command)
+    m = re.search(r"(?:--repo|-R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
     if m:
         return m.group(1)
     # Positional owner/repo: gh repo delete / gh release delete / gh repo view
@@ -136,11 +137,271 @@ def _parse_repo_from_url(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+# --------------------------------------------------------------------------- #
+# Directory-aware command walk                                                 #
+# --------------------------------------------------------------------------- #
+#
+# The repo a git/gh command acts on depends on the directory it runs in, which
+# an earlier ``cd``/``pushd`` (in this command or, through the persistent shell,
+# an earlier call), ``git -C``, ``GIT_DIR`` or ``gh -R``/``GH_REPO`` can change.
+# Resolving every command against the workspace's ``origin`` judged a force
+# push in ``cd /tmp/worktrees/gptme && git push -f`` against the workspace repo.
+# The walk below tracks the directory per simple command and resolves each
+# sensitive action against it. A directory it cannot know (``cd "$WT"``,
+# ``cd -``) yields an ``<unresolved ...>`` repo, which no allowlist entry but
+# ``*`` matches, so block mode denies rather than guessing.
+
+_UNRESOLVED = "<unresolved: {}>"
+_SEPARATORS = {";", "&&", "||", "|", "&", "|&", ";;", ";&"}
+_REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"}
+_WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
+_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_PULL_URL_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
+)
+_FORCE_FLAG_RE = re.compile(
+    r"^(?:--force(?:-[A-Za-z]+)*(?:=.*)?|-[A-Za-z]*f[A-Za-z]*)$"
+)
+_GIT_OPTS_WITH_VALUE = {
+    "-c",
+    "--exec-path",
+    "--namespace",
+    "--work-tree",
+    "--config-env",
+}
+_GH_SCOPES = {
+    ("pr", "merge"): "merge_repos",
+    ("repo", "delete"): "repo_delete",
+    ("release", "delete"): "release_delete",
+}
+
+Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
+
+
+def _tokenize(command: str) -> list[str] | None:
+    """Split shell text into words and operators; None if it does not parse."""
+    tokens: list[str] = []
+    try:
+        for line in command.splitlines():
+            lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            tokens.extend(lex)
+            tokens.append(";")
+    except ValueError:  # unbalanced quotes, e.g. a multi-line string
+        return None
+    return tokens
+
+
+def _chdir(cwd: Cwd, arg: str | None) -> Cwd:
+    if isinstance(cwd, str):
+        return cwd
+    if arg is None:
+        return Path.home()
+    if arg == "-" or any(c in arg for c in "$`*?[{"):
+        return _UNRESOLVED.format(f"cd {arg}")
+    path = Path(arg).expanduser()
+    if not path.is_absolute():
+        if cwd is None:
+            return _UNRESOLVED.format(f"cd {arg} with no known base directory")
+        path = cwd / path
+    return Path(os.path.normpath(path))
+
+
+def _git_remote_url(git_args: list[str], remote: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", *git_args, "remote", "get-url", remote],
+            capture_output=True,
+            text=True,
+            timeout=_EXTRACT_TIMEOUT,
+        )
+    except Exception:
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _gh_default_repo(where: Path) -> str | None:
+    """Repo gh targets from a checkout: ``gh repo set-default``, else the
+    remote named upstream, github, then origin (gh's own order)."""
+    names = ["upstream", "github", "origin"]
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(where),
+                "config",
+                "--get-regexp",
+                r"^remote\..*\.gh-resolved$",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_EXTRACT_TIMEOUT,
+        )
+        for line in result.stdout.splitlines() if result.returncode == 0 else []:
+            m = re.match(r"^remote\.(.+)\.gh-resolved\s+base$", line.strip())
+            if m:
+                names.insert(0, m.group(1))
+    except Exception:
+        pass
+    for name in names:
+        url = _git_remote_url(["-C", str(where)], name)
+        if url:
+            return _parse_repo_from_url(url)
+    return None
+
+
+def _git_action(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> tuple[str, str | None] | None:
+    where, git_dir = cwd, env.get("GIT_DIR")
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        opt, _, value = words[i].partition("=")
+        if opt == "-C" and i + 1 < len(words):
+            where = _chdir(where, words[i + 1])
+            i += 2
+            continue
+        if opt == "--git-dir":
+            if not value and i + 1 < len(words):
+                value, i = words[i + 1], i + 1
+            git_dir = value
+        elif opt in _GIT_OPTS_WITH_VALUE and not value:
+            i += 1
+        i += 1
+    if i >= len(words) or words[i] != "push":
+        return None
+    args = words[i + 1 :]
+    positionals = [a for a in args if not a.startswith("-")]
+    remote = _extract_git_push_remote("git push " + shlex.join(args)) or "origin"
+    forced = any(_FORCE_FLAG_RE.match(a) for a in args) or any(
+        p.startswith("+") for p in positionals[1:]
+    )
+    if not forced:
+        return None
+    if (repo := _parse_repo_from_url(remote)) and ("/" in remote or ":" in remote):
+        return "force_push_repos", repo
+    if isinstance(where, str):
+        return "force_push_repos", where
+    if git_dir:
+        if any(c in git_dir for c in "$`"):
+            return "force_push_repos", _UNRESOLVED.format(f"GIT_DIR={git_dir}")
+        gd = Path(git_dir).expanduser()
+        if not gd.is_absolute() and where is not None:
+            gd = where / gd
+        url = _git_remote_url(["--git-dir", str(gd)], remote)
+    elif where is None:
+        return "force_push_repos", None
+    else:
+        url = _git_remote_url(["-C", str(where)], remote)
+    return "force_push_repos", _parse_repo_from_url(url) if url else None
+
+
+def _gh_action(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> tuple[str, str | None] | None:
+    flag_repo, positionals, i = None, [], 1
+    while i < len(words):
+        word = words[i]
+        opt, eq, value = word.partition("=")
+        if opt in ("-R", "--repo"):
+            if not eq and i + 1 < len(words):
+                value, i = words[i + 1], i + 1
+            flag_repo = value
+        elif word.startswith("-R") and len(word) > 2:
+            flag_repo = word[2:]
+        elif not word.startswith("-"):
+            positionals.append(word)
+        i += 1
+    scope_key = _GH_SCOPES.get(tuple(positionals[:2]))  # type: ignore[arg-type]
+    if scope_key is None:
+        return None
+    selector = positionals[2] if len(positionals) > 2 else ""
+    if flag_repo:
+        return scope_key, flag_repo
+    if scope_key == "merge_repos" and (m := _PULL_URL_RE.match(selector)):
+        return scope_key, m.group(1)
+    if scope_key == "repo_delete" and re.fullmatch(_REPO_PATTERN, selector):
+        return scope_key, selector
+    if env.get("GH_REPO"):
+        return scope_key, env["GH_REPO"]
+    if isinstance(cwd, str):
+        return scope_key, cwd
+    return scope_key, _gh_default_repo(cwd) if cwd is not None else None
+
+
+def _sensitive_actions(
+    command: str, cwd: Cwd, depth: int = 0
+) -> list[tuple[str, str | None]] | None:
+    """(scope_key, repo) for each sensitive git/gh command, each judged in the
+    directory it runs in. None if the text cannot be tokenized."""
+    tokens = _tokenize(command)
+    if tokens is None:
+        return None
+    actions: list[tuple[str, str | None]] = []
+    exported: dict[str, str] = {}
+    stack: list[Cwd] = []  # subshell scopes
+    dirs: list[Cwd] = []  # pushd stack
+    words: list[str] = []
+
+    def run(words: list[str]) -> None:
+        nonlocal cwd
+        env = dict(exported)
+        while words and (words[0] in _WRAPPERS or _ASSIGN_RE.match(words[0])):
+            if m := _ASSIGN_RE.match(words[0]):
+                env[m.group(1)] = m.group(2)
+            words = words[1:]
+        if not words:
+            return
+        name, args = words[0], [w for w in words[1:] if w not in ("--", "-L", "-P")]
+        if name == "cd":
+            cwd = _chdir(cwd, args[0] if args else None)
+        elif name == "pushd":
+            dirs.append(cwd)
+            cwd = _chdir(cwd, args[0] if args else None)
+        elif name == "popd":
+            cwd = dirs.pop() if dirs else _UNRESOLVED.format("popd")
+        elif name == "export":
+            for arg in args:
+                if m := _ASSIGN_RE.match(arg):
+                    exported[m.group(1)] = m.group(2)
+        elif name in ("bash", "sh", "zsh") and "-c" in args and depth < 3:
+            idx = args.index("-c")
+            if idx + 1 < len(args):
+                actions.extend(_sensitive_actions(args[idx + 1], cwd, depth + 1) or [])
+        elif name == "git":
+            if act := _git_action(words, cwd, env):
+                actions.append(act)
+        elif name == "gh":
+            if act := _gh_action(words, cwd, env):
+                actions.append(act)
+
+    skip = False
+    for i, tok in enumerate(tokens):
+        if skip:
+            skip = False
+        elif tok in _REDIRECTS:
+            if words and words[-1].isdigit():
+                words.pop()
+            skip = True
+        elif tok in _SEPARATORS or tok in ("(", ")"):
+            run(words)
+            words = []
+            if tok == "(":
+                stack.append(cwd)
+            elif tok == ")" and stack:
+                cwd = stack.pop()
+        else:
+            words.append(tok)
+    run(words)
+    return actions
+
+
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
-    (r"gh\s+pr\s+merge\b", "merge_repos", _extract_gh_repo),
+    (r"gh\s+(?:\S+\s+)*?pr\s+merge\b", "merge_repos", _extract_gh_repo),
     (
-        r"git\s+push\b(?=.*(?:--force(?:-[A-Za-z]+)*(?:[=\s]|$)|-[A-Za-z]*f[A-Za-z]*(?:\s|$)))",
+        r"git\s+(?:\S+\s+)*?push\b(?=.*(?:--force(?:-[A-Za-z]+)*(?:[=\s;&|)]|$)|-[A-Za-z]*f[A-Za-z]*(?:[\s;&|)]|$)))",
         "force_push_repos",
         _extract_git_push_repo,
     ),
@@ -228,6 +489,7 @@ def check_scope(
     tool_name: str,
     target: str,
     workspace: Path | None,
+    cwd: Path | None = None,
 ) -> str | None:
     """Check whether a tool action is within authorized scope.
 
@@ -236,7 +498,7 @@ def check_scope(
     """
     try:
         cfg = _load_scope_config()
-        return _check_scope_inner(tool_name, target, workspace, cfg)
+        return _check_scope_inner(tool_name, target, workspace, cfg, cwd)
     except Exception as exc:
         logger.warning("action-receipts scope-gate: unexpected error: %s", exc)
         return None
@@ -246,6 +508,7 @@ def check_scope_decision(
     tool_name: str,
     target: str,
     workspace: Path | None,
+    cwd: Path | None = None,
 ) -> ScopeDecision:
     """Check scope and return the violation action from the same config read.
 
@@ -257,7 +520,7 @@ def check_scope_decision(
     try:
         cfg = _load_scope_config()
         action = violation_action(cfg)
-        violation = _check_scope_inner(tool_name, target, workspace, cfg)
+        violation = _check_scope_inner(tool_name, target, workspace, cfg, cwd)
         return ScopeDecision(violation=violation, action=action)
     except Exception as exc:
         logger.warning("action-receipts scope-gate: unexpected error: %s", exc)
@@ -274,21 +537,30 @@ def _check_scope_inner(
     target: str,
     workspace: Path | None,
     cfg: dict[str, Any],
+    cwd: Path | None = None,
 ) -> str | None:
-    """Inner scope check — may raise; callers should wrap in try/except."""
+    """Inner scope check — may raise; callers should wrap in try/except.
+
+    ``cwd`` is the shell's current directory when the call starts (it persists
+    across calls); commands without an explicit repo are judged in it, after any
+    directory change earlier in the same command. Falls back to ``workspace``.
+    """
     # Only inspect shell/bash tool calls.
     if tool_name not in ("shell", "bash", "execute"):
         return None
 
     scopes: dict[str, list[str]] = cfg.get("scopes", {})
+    base = cwd or workspace
 
+    actions = _sensitive_actions(target, base) or []
+    found = {scope_key for scope_key, _ in actions}
+    # Text the walk did not attribute (unparsable, or e.g. behind sudo) still
+    # gets the pattern check, resolved against the base directory.
     for pattern, scope_key, extractor in _SCOPE_CHECKS:
-        if not re.search(pattern, target, re.IGNORECASE):
-            continue
+        if scope_key not in found and re.search(pattern, target, re.IGNORECASE):
+            actions.append((scope_key, extractor(target, base)))
 
-        allowed: list[str] = scopes.get(scope_key, [])
-        repo = extractor(target, workspace)
-
+    for scope_key, repo in actions:
         if repo is None:
             logger.debug(
                 "action-receipts scope-gate: could not extract repo for %s — skipping check",
@@ -296,6 +568,7 @@ def _check_scope_inner(
             )
             continue
 
+        allowed: list[str] = scopes.get(scope_key, [])
         if not _is_authorized(repo, allowed):
             return f"action '{scope_key}' on '{repo}' not in allowlist {allowed!r}"
 
