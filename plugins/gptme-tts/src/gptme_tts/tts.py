@@ -136,9 +136,10 @@ def _unavailable_reason() -> str | None:
             return None
         return "OPENROUTER_API_KEY not set"
 
-    if _server_in_cooldown():
-        return "server failed recently; retrying shortly"
-
+    # No cooldown check here: ``available`` is evaluated when tools load, and a
+    # False there leaves TTS (and its hooks) out for the whole session, while the
+    # retry window is only 60s. The cooldown is enforced per chunk in
+    # ``_synthesize_server`` instead, so a blip never disables the tool.
     status = _server_status()
     if status == "ok":
         return None

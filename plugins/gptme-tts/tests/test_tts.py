@@ -972,23 +972,24 @@ def test_synthesize_server_success_clears_cooldown(monkeypatch):
     assert tts_mod._server_consecutive_timeouts == 0
 
 
-def test_is_available_reports_cooldown(monkeypatch):
-    """While server TTS is in its retry cooldown the tool is not advertised (#3277)."""
+def test_is_available_ignores_cooldown(monkeypatch):
+    """A cooldown must not leave the tool unavailable at load time (#3277 review).
+
+    ``available`` is evaluated when tools load; a False there drops TTS and its
+    hooks for the whole session, but the cooldown lasts 60s. Chunks are skipped
+    per chunk in ``_synthesize_server`` instead.
+    """
     import gptme_tts.tts as tts_mod
 
-    probes = []
-    now = [1000.0]
-    monkeypatch.setattr(tts_mod.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(tts_mod, "has_tts_imports", True)
     monkeypatch.setattr(tts_mod, "is_audio_available", lambda: True)
     monkeypatch.setattr(tts_mod, "_backend", lambda: "server")
-    monkeypatch.setattr(tts_mod, "_server_status", lambda: probes.append(1) or "ok")
+    monkeypatch.setattr(tts_mod, "_server_status", lambda: "ok")
     monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
     tts_mod._mark_server_failed()
-    assert tts_mod.is_available() is False
-    assert probes == []  # chunks are being dropped regardless of /health
-    now[0] += tts_mod._SERVER_RETRY_SECONDS + 1
+    assert tts_mod._server_in_cooldown()
     assert tts_mod.is_available() is True
+    assert tts_mod._unavailable_reason() is None
 
 
 def test_synthesize_server_ignores_env_proxy(monkeypatch):
