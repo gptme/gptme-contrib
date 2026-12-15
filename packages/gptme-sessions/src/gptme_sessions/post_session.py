@@ -1162,15 +1162,35 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
+    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     if discovered_repos:
-        deliverable_details = project_repo_commits(
-            deliverable_details, discovered_repos, commit_trailers
+        deliverable_details, replaced = project_repo_commits(
+            deliverable_details, discovered_repos, commit_trailers, repo_candidates
         )
         deliverables = [d["value"] for d in deliverable_details]
+        if grading_signals is not None and grade is not None:
+            # Prefix validation can match two SHAs to one observation or two
+            # observations to one SHA. Grade each resolved object exactly once.
+            # Unseen trailers still enter through the recovery path below.
+            commits = grading_signals.get("git_commits") or []
+            verified = discovered_repos.keys() - set(trailer_owned_missed)
+            retained = [
+                c
+                for c in commits
+                if c not in replaced and parse_commit_deliverable(c)[0] not in verified
+            ]
+            resolved = retained + [f"(trailer-owned) ({sha})" for sha in sorted(verified)]
+            grading_signals = {**grading_signals, "git_commits": resolved}
+            if len(resolved) != len(commits):
+                grade = round(
+                    grade_signals(
+                        grading_signals, category=grading_signals.get("inferred_category")
+                    ),
+                    4,
+                )
 
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
-    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     bookkeeping_reclassified = 0
     if grading_signals is not None and grade is not None:
         grading_signals, bookkeeping_reclassified = reclassify_bookkeeping_commits(
@@ -1194,7 +1214,7 @@ def post_session(
         with_trailer = dict(grading_signals)
         with_trailer["git_commits"] = [
             c for c in grading_signals.get("git_commits") or [] if c not in retired_placeholders
-        ] + [f"(trailer-owned) ({sha[:12]})" for sha in trailer_owned_missed]
+        ] + [f"(trailer-owned) ({sha})" for sha in trailer_owned_missed]
         adjusted, trailer_bookkeeping = reclassify_bookkeeping_commits(
             with_trailer, commit_files, bookkeeping_path_prefixes
         )

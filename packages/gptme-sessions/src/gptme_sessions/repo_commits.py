@@ -41,22 +41,9 @@ def foreign_trailer_traj_deliverables(
             continue
         prefix, _ = parse_commit_deliverable(entry)
         if prefix:
-            matches = [sha for sha in commit_trailers if sha.startswith(prefix)]
-            # A sibling and our own commit can share an abbreviation.
-            # Only narrow the search if a recorded checkout identifies a match.
-            if len(matches) > 1 and entry in observed:
-                recorded = [
-                    sha
-                    for sha in matches
-                    if any(
-                        _detail_repo_allows(observed[entry], repo, cache)
-                        for repo in repo_candidates.get(sha, [])
-                    )
-                ]
-                if recorded:
-                    matches = [
-                        sha for sha in matches if sha in recorded or sha not in repo_candidates
-                    ]
+            matches = _matching_trailers(
+                prefix, observed.get(entry), commit_trailers, repo_candidates, cache
+            )
             ids = {
                 str(v).strip().lower()
                 for sha in matches
@@ -99,12 +86,36 @@ def _detail_repo_allows(
     return resolved is not None and resolved.lower() == slug.lower()
 
 
+def _matching_trailers(
+    prefix: str,
+    detail: Mapping[str, Any] | None,
+    trailers: Mapping[str, Sequence[str]],
+    candidates: Mapping[str, list[str]],
+    cache: dict[str, str | None],
+) -> list[str]:
+    """Narrow a prefix by the recorded checkout before filtering foreign commits."""
+    matches = [sha for sha in trailers if sha.startswith(prefix)]
+    if not detail or len(matches) <= 1:
+        return matches
+    recorded = {
+        sha
+        for sha in matches
+        if any(_detail_repo_allows(detail, repo, cache) for repo in candidates.get(sha, []))
+    }
+    if not recorded:
+        return matches
+    # Trailer-only evidence without a checkout cannot be ruled out.
+    return [sha for sha in matches if sha in recorded or sha not in candidates]
+
+
 def project_repo_commits(
     details: list[dict[str, Any]],
     discoveries: Mapping[str, list[str]],
     trailers: Mapping[str, Sequence[str]] | None,
-) -> list[dict[str, Any]]:
-    """Resolve the object before assigning its repo. Never edit the raw signals."""
+    candidates: Mapping[str, list[str]],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Return resolved products and the observations they replace for grading."""
+    replaced: set[str] = set()
     cache: dict[str, str | None] = {}
     observations: dict[str, list[dict[str, Any]]] = {}
     projected: list[dict[str, Any] | str] = []
@@ -134,6 +145,8 @@ def project_repo_commits(
                 allowed = [r for r in repos if _detail_repo_allows(detail, r, cache)]
                 if allowed:
                     matches[sha] = allowed
+        if matches:
+            replaced.add(value)
         if len(matches) > 1:
             # Several distinct commits share the prefix. Keep each full SHA
             # below, leaving the ambiguous observation in raw signals only.
@@ -143,7 +156,8 @@ def project_repo_commits(
             # Filtering foreign discoveries must not make an ambiguous
             # prefix appear unique. A full SHA remains independently owned.
             if len(prefix) < 40 and any(
-                other.startswith(prefix) and other not in discoveries for other in trailers or {}
+                other not in discoveries
+                for other in _matching_trailers(prefix, detail, trailers or {}, candidates, cache)
             ):
                 continue
             evidence = detail.get("evidence")
@@ -189,4 +203,5 @@ def project_repo_commits(
         return min(specific or entries, key=lambda d: d["value"])
 
     result = [resolve(d) if isinstance(d, str) else d for d in projected]
-    return result + [discovery(sha) for sha in discoveries if sha not in observations]
+    result.extend(discovery(sha) for sha in discoveries if sha not in observations)
+    return result, replaced

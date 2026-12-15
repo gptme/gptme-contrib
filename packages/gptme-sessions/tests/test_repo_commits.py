@@ -354,6 +354,7 @@ def _post_with_observed_commit(
     repo_commits: dict[str, list[str]],
     commit_trailers: dict[str, list[str]] | None = None,
     kind: str = "commit",
+    commit_files: dict[str, list[str]] | None = None,
 ):
     """Run post_session on a trajectory commit detail built by the real builder."""
     detail = build_deliverable_detail(
@@ -383,6 +384,8 @@ def _post_with_observed_commit(
             trajectory_path=trajectory,
             repo_commits=repo_commits,
             commit_trailers=commit_trailers,
+            commit_files=commit_files,
+            bookkeeping_path_prefixes=("journal/",),
         )
 
 
@@ -524,6 +527,7 @@ def test_shared_prefix_is_disambiguated_by_recorded_repo(tmp_path: Path):
         {"owner/a": [sha_a], "owner/b": [sha_b]},
     )
     assert result.record.deliverables == [value, sha_b]
+    assert result.grade == 0.7
     observed, discovered = result.record.deliverable_details
     assert observed["sha"] == sha_a
     assert observed["repo"] == "owner/a"
@@ -590,6 +594,8 @@ def test_unqualified_prefix_does_not_consume_two_full_shas(tmp_path: Path):
             if d["provenance_class"] == "session_trailer_owned"
         ]
         assert result.record.deliverables == [first, second]
+        assert result.grade == 0.7
+        assert result.signals["git_commits"] == ["work (abc1234)"]
         assert owned == [(first, "org/a"), (second, "org/b")]
         assert result.signals["deliverables"] == ["work (abc1234)"]
 
@@ -680,6 +686,10 @@ def test_mirrored_observations_resolve_together(tmp_path: Path, second, unrelate
         signals = {
             "deliverables": values,
             "git_commits": values,
+            "file_writes": [],
+            "error_count": 0,
+            "retry_count": 0,
+            "tool_calls": {"shell": 2},
             "deliverable_details": ordered,
             "productive": True,
             "grade": 0.6,
@@ -693,6 +703,7 @@ def test_mirrored_observations_resolve_together(tmp_path: Path, second, unrelate
                 trajectory_path=trajectory,
                 repo_commits={"org/b": [sha], "org/a": [sha]},
             )
+        assert result.grade == 0.6
         products = result.record.deliverable_details
         assert len(products) == len(set(result.record.deliverables)) == 1 + int(unrelated)
         if unrelated:
@@ -718,3 +729,34 @@ def test_sha_like_filename_cannot_consume_a_discovery(tmp_path: Path, length):
     assert observed["kind"] == "file"
     assert "sha" not in observed
     assert discovery["sha"] == sha
+
+
+def test_foreign_collision_preserves_own_checkout_observation(tmp_path: Path):
+    first, second = "abc1234" + "a" * 33, "abc1234" + "b" * 33
+    evidence = {"source": "trajectory", "repo": "org/a"}
+    result = _post_with_observed_commit(
+        tmp_path,
+        "work (abc1234)",
+        evidence,
+        {"org/a": [first], "org/b": [second]},
+        {second: ["sibling"]},
+    )
+    (detail,) = result.record.deliverable_details
+    assert detail["value"] == "work (abc1234)"
+    assert detail["sha"] == first
+    assert detail["evidence"] == evidence
+    assert result.grade == 0.6
+
+
+def test_shared_prefix_grades_bookkeeping_by_full_identity(tmp_path: Path):
+    first, second = "abc1234" + "a" * 33, "abc1234" + "b" * 33
+    result = _post_with_observed_commit(
+        tmp_path,
+        "work (abc1234)",
+        {},
+        {"org/a": [first], "org/b": [second]},
+        commit_files={first: ["journal/a.md"], second: ["journal/b.md"]},
+    )
+    assert result.record.deliverables == [first, second]
+    assert result.grade == 0.4  # two file writes
+    assert result.signals["git_commits"] == ["work (abc1234)"]
