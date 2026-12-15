@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -456,3 +457,89 @@ def test_non_utf8_workspace_path_keeps_receipt_readable(
     (root / "state" / "probe-history.jsonl").write_text(_receipt("gated", 7, exit_code=0))
     for _ in range(2):
         assert "7m ago: pass" in (probe_receipts.last_probe_check(root, "gated") or "")
+
+
+def _write_receipt(repo: Path, **fields: object) -> None:
+    (repo / "state").mkdir(exist_ok=True)
+    receipt = {
+        "task_id": "gated",
+        "exit_code": 1,
+        "source": "shell",
+        "ts": (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),
+        **fields,
+    }
+    (repo / "state" / "probe-history.jsonl").write_text(json.dumps(receipt) + "\n")
+
+
+def test_future_next_eligible_renders_utc_clock(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _task(repo, "gated", "waiting")
+    # A non-UTC offset must still render as the UTC clock time.
+    when = datetime.now(timezone.utc) + timedelta(minutes=20)
+    _write_receipt(repo, next_eligible=when.astimezone(timezone(timedelta(hours=2))).isoformat())
+
+    output = _show(repo, monkeypatch, "gated")
+    assert f"5m ago: fail (shell, exit 1), next {when:%H:%MZ}" in output
+
+
+def test_past_next_eligible_renders_next_tick(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _task(repo, "gated", "waiting")
+    past = datetime.now(timezone.utc) - timedelta(minutes=1)
+    _write_receipt(repo, next_eligible=past.isoformat().replace("+00:00", "Z"))
+
+    assert "5m ago: fail (shell, exit 1), next tick" in _show(repo, monkeypatch, "gated")
+
+
+@pytest.mark.parametrize("bad", [None, "", "soon", 1797253616])
+def test_missing_or_unusable_next_eligible_keeps_old_row(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, bad: object
+) -> None:
+    """Receipts written before the field existed render exactly as before."""
+    _task(repo, "gated", "waiting")
+    if bad is None:
+        _write_receipt(repo)
+    else:
+        _write_receipt(repo, next_eligible=bad)
+
+    output = _show(repo, monkeypatch, "gated")
+    assert "5m ago: fail (shell, exit 1)" in output
+    assert ", next" not in output
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("bad", ["9999-12-31T23:30:00-05:00", "9999-12-31T23:59:59-00:01"])
+def test_utc_overflow_in_next_eligible_keeps_probe_row(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, cached: bool, bad: str
+) -> None:
+    from gptodo import probe_receipts
+
+    _task(repo, "gated", "waiting")
+    _write_receipt(repo, next_eligible=bad)
+    if cached:
+        # Seed the same version-2 index an earlier preview could have written.
+        probe_receipts._latest_receipt(repo / "state" / "probe-history.jsonl", "gated")
+
+    for _ in range(2):
+        output = _show_once(repo, monkeypatch, "gated")
+        assert "5m ago: fail (shell, exit 1)" in output
+        assert ", next" not in output
+
+
+def test_index_without_next_eligible_is_rebuilt(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache written before the field was indexed must not hide it."""
+    _task(repo, "gated", "waiting")
+    when = datetime.now(timezone.utc) + timedelta(minutes=20)
+    _write_receipt(repo, next_eligible=when.isoformat())
+    assert ", next " in _show_once(repo, monkeypatch, "gated")
+
+    (index,) = (Path(os.environ["XDG_CACHE_HOME"]) / "gptodo" / "probe-receipts").glob("*.json")
+    cached = json.loads(index.read_text())
+    cached["version"] = 1
+    for entry in cached["latest"].values():
+        entry.pop("next_eligible", None)
+    index.write_text(json.dumps(cached))
+
+    assert f"next {when:%H:%MZ}" in _show_once(repo, monkeypatch, "gated")
