@@ -62,7 +62,14 @@ def read_receipts(fd: int) -> Iterator[dict[str, Any]]:
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                 dir_fd=fd,
             )
-            with os.fdopen(file_fd, "r", encoding="utf-8") as handle:
+            try:
+                handle = os.fdopen(file_fd, "r", encoding="utf-8")
+            except BaseException:
+                # fdopen does not take ownership when construction fails (for
+                # example for a directory named req-*.json).
+                os.close(file_fd)
+                raise
+            with handle:
                 info = os.fstat(handle.fileno())
                 if (
                     not stat.S_ISREG(info.st_mode)

@@ -306,3 +306,37 @@ def test_closed_inspector_retains_rejected_and_sibling_receipts(tmp_path: Path) 
         assert [row.to_dict() for row in lookup.inspect()] == before
 
     asyncio.run(scenario())
+
+
+def test_directory_receipt_scan_closes_descriptors(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from gptme_voice.realtime import receipt_directory
+
+    path = tmp_path / "receipts"
+    lookup = adapter(path)
+    (path / "req-0001.json").mkdir()
+    opened = []
+    real_open = os.open
+
+    def track_open(name, flags, *args, **kwargs):
+        fd = real_open(name, flags, *args, **kwargs)
+        if name == "req-0001.json":
+            opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(receipt_directory.os, "open", track_open)
+    try:
+        for _ in range(3):
+            assert lookup.inspect() == []
+            assert opened
+            with pytest.raises(OSError):
+                os.fstat(opened[-1])
+    finally:
+        lookup.close()
+        # Clean leaked fds even when testing the pre-fix implementation.
+        for fd in set(opened):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
