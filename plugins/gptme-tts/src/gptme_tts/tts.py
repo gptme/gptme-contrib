@@ -35,6 +35,9 @@ import queue
 import re
 import socket
 import threading
+import time
+import urllib.error
+import urllib.request
 from importlib.util import find_spec
 
 from gptme.tools.base import ToolSpec
@@ -57,6 +60,9 @@ port = 8765
 # gradio service and can take well over the old hardcoded 10s, especially on a
 # cold start. Configurable via GPTME_TTS_TIMEOUT.
 DEFAULT_REQUEST_TIMEOUT = 30.0
+
+# The /health probe runs at startup, so keep it short.
+_HEALTH_TIMEOUT = 1.0
 
 
 def _request_timeout() -> float:
@@ -124,13 +130,50 @@ def is_available() -> bool:
         # No local server needed — just an API key.
         return bool(_get_openrouter_api_key())
 
-    # server backend: available if a server is running on localhost:8765
+    return _server_status() == "ok"
+
+
+# After the TTS server fails a request, skip server TTS until this monotonic
+# deadline instead of retrying (and logging) once per queued sentence. Bounded,
+# so a restart or a transient refusal recovers on its own.
+_SERVER_RETRY_SECONDS = 60.0
+_server_failed_until = 0.0
+
+
+def _mark_server_failed() -> None:
+    global _server_failed_until
+    _server_failed_until = time.monotonic() + _SERVER_RETRY_SECONDS
+
+
+# The server is always local; never route the probe through an env proxy.
+_local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _server_status() -> str:
+    """Classify host:port: 'ok' (tts_server.py), 'absent' or 'not_tts'.
+
+    A TCP connect alone accepts any service on the port, so ask GET /health,
+    which tts_server.py answers with JSON ``{"status": "healthy", ...}``.
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        server_available = sock.connect_ex((host, port)) == 0
+        if sock.connect_ex((host, port)) != 0:
+            return "absent"
     finally:
         sock.close()
-    return server_available
+    try:
+        with _local_opener.open(
+            f"http://{host}:{port}/health", timeout=_HEALTH_TIMEOUT
+        ) as resp:
+            body = json.loads(resp.read())
+    except Exception:
+        # Includes a timeout: tts_server.py only listens once its model is loaded
+        # (uvicorn runs the lifespan first) and synthesizes off the event loop, so
+        # a real server answers /health promptly. Silence means another service.
+        return "not_tts"
+    if isinstance(body, dict) and body.get("status") == "healthy":
+        return "ok"
+    return "not_tts"
 
 
 def init() -> ToolSpec:
@@ -158,6 +201,8 @@ def init() -> ToolSpec:
             console.log(f"Using TTS{suffix}")
     elif _backend() == "openrouter":
         console.log("TTS disabled: OPENROUTER_API_KEY not set")
+    elif has_tts_imports and _server_status() == "not_tts":
+        console.log(f"TTS disabled: the service on {host}:{port} is not a TTS server")
     else:
         console.log("TTS disabled: server not available")
     return tool
@@ -420,6 +465,9 @@ def clean_for_speech(content: str) -> str:
 
 def _synthesize_server(chunk: str):
     """Synthesize a chunk via the local tts_server.py. Returns (sample_rate, data)."""
+    if time.monotonic() < _server_failed_until:
+        log.debug("Server TTS in retry cooldown; skipping chunk")
+        return None
     try:
         import requests
         import scipy.io.wavfile as wavfile
@@ -437,22 +485,44 @@ def _synthesize_server(chunk: str):
     try:
         response = requests.get(url, params=params, timeout=_request_timeout())
     except requests.exceptions.Timeout:
-        # Not a dead server — the backend (e.g. chatterbox) was slower than the
-        # request timeout. Raise GPTME_TTS_TIMEOUT for slow backends.
+        # Either a slow backend (e.g. chatterbox) or a listener that wedged after
+        # the /health probe passed. Back off for the retry window so it costs one
+        # stall per window, not one per sentence. Raise GPTME_TTS_TIMEOUT for slow
+        # backends.
+        _mark_server_failed()
         log.warning(
             f"TTS request timed out after {_request_timeout():.0f}s "
-            f"(slow backend?); skipping chunk. "
+            f"(slow backend?); skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s. "
             f"Set GPTME_TTS_TIMEOUT to increase the limit."
         )
         return None
     except requests.exceptions.ConnectionError:
-        log.warning(f"TTS server unavailable at {url}")
+        _mark_server_failed()
+        log.warning(
+            f"TTS server unavailable at {url}; skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s"
+        )
+        return None
+
+    if response.status_code == 404:
+        # The wrong-service signature (#3265): /health said healthy but /tts is
+        # gone, so every later sentence would fail the same way.
+        _mark_server_failed()
+        log.error(
+            "TTS server returned status 404 for /tts; skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s"
+        )
         return None
 
     if response.status_code != 200:
-        log.error(f"TTS server returned status {response.status_code}")
-        if response.content:
-            log.error(f"Error content: {response.content.decode()} for {chunk}")
+        # A per-chunk failure (backend exception, bad parameter): skip this chunk
+        # only, and keep the server's reason, truncated so it cannot dump a page.
+        detail = " ".join(response.content.decode("utf-8", "replace").split())[:200]
+        log.warning(
+            f"TTS server returned status {response.status_code}; skipping chunk"
+            + (f": {detail}" if detail else "")
+        )
         return None
 
     return wavfile.read(io.BytesIO(response.content))
@@ -653,7 +723,8 @@ def speak(text, block=False, interrupt=True, clean=True):
     if clean:
         text = clean_for_speech(text).strip()
 
-    log.info(f"Speaking text ({len(text)} chars)")
+    # debug, not info: an info line lands inside the streamed CLI response.
+    log.debug(f"Speaking text ({len(text)} chars)")
 
     # Stop current speech if requested
     if interrupt:

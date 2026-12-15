@@ -645,3 +645,236 @@ def test_unavailable_kittentts_backend_prints_install_hint():
         err=True,
     )
     echo.assert_any_call("Also install: pip install soundfile numpy scipy", err=True)
+
+
+def _serve(handler_cls):
+    """Run an HTTP server on a free localhost port; returns (server, port)."""
+    import threading
+    from http.server import HTTPServer
+
+    server = HTTPServer(("localhost", 0), handler_cls)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, server.server_address[1]
+
+
+def test_server_status_rejects_non_tts_service(monkeypatch):
+    """A plain HTTP server on the port is not mistaken for the TTS server (#3265)."""
+    from http.server import BaseHTTPRequestHandler
+
+    import gptme_tts.tts as tts_mod
+
+    class NotFound(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<!DOCTYPE HTML><html>404</html>")
+
+        def log_message(self, *args):
+            pass
+
+    server, port = _serve(NotFound)
+    try:
+        monkeypatch.setattr(tts_mod, "port", port)
+        assert tts_mod._server_status() == "not_tts"
+    finally:
+        server.shutdown()
+
+
+def test_server_status_accepts_tts_health(monkeypatch):
+    from http.server import BaseHTTPRequestHandler
+
+    import gptme_tts.tts as tts_mod
+
+    class Healthy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"status": "healthy", "backend": "kokoro"}'
+            self.send_response(200 if self.path == "/health" else 404)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server, port = _serve(Healthy)
+    try:
+        monkeypatch.setattr(tts_mod, "port", port)
+        assert tts_mod._server_status() == "ok"
+    finally:
+        server.shutdown()
+
+
+def test_server_status_absent(monkeypatch):
+    import socket
+
+    import gptme_tts.tts as tts_mod
+
+    sock = socket.socket()
+    sock.bind(("localhost", 0))
+    free_port = sock.getsockname()[1]
+    sock.close()
+    monkeypatch.setattr(tts_mod, "port", free_port)
+    assert tts_mod._server_status() == "absent"
+
+
+def test_synthesize_server_error_logs_once_then_stops(monkeypatch, caplog):
+    """A failing server gets one concise error, not one HTML dump per sentence."""
+    import gptme_tts.tts as tts_mod
+
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(url)
+        resp = MagicMock()
+        resp.status_code = 404
+        resp.content = b"<!DOCTYPE HTML><html>not found</html>"
+        return resp
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+    with caplog.at_level("DEBUG", logger="gptme_tts.tts"):
+        assert tts_mod._synthesize_server("First sentence.") is None
+        assert tts_mod._synthesize_server("Second sentence.") is None
+    assert len(calls) == 1
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "404" in errors[0].getMessage()
+    assert "DOCTYPE" not in caplog.text
+
+
+def test_synthesize_server_500_skips_chunk_only(monkeypatch, caplog):
+    """A per-chunk 5xx must not silence the rest of the session (review of #3268)."""
+    import gptme_tts.tts as tts_mod
+
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params["text"])
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.content = b"voice 'nope' rejected\n" + b"x" * 1000
+        return resp
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+    with caplog.at_level("DEBUG", logger="gptme_tts.tts"):
+        assert tts_mod._synthesize_server("First sentence.") is None
+        assert tts_mod._synthesize_server("Second sentence.") is None
+    assert calls == ["First sentence.", "Second sentence."]
+    assert tts_mod._server_failed_until == 0.0
+    assert "voice 'nope' rejected" in caplog.text
+    assert "x" * 300 not in caplog.text
+
+
+def test_synthesize_server_retries_after_cooldown(monkeypatch):
+    """A ConnectionError blip disables server TTS only for the retry window (review of #3268)."""
+    import gptme_tts.tts as tts_mod
+    import requests
+
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params["text"])
+        raise requests.exceptions.ConnectionError("refused")
+
+    now = [1000.0]
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr(tts_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+    assert tts_mod._synthesize_server("One.") is None
+    assert tts_mod._synthesize_server("Two.") is None  # inside the window: skipped
+    assert calls == ["One."]
+    now[0] += tts_mod._SERVER_RETRY_SECONDS + 1
+    assert tts_mod._synthesize_server("Three.") is None  # window over: retried
+    assert calls == ["One.", "Three."]
+
+
+def test_synthesize_server_timeout_trips_cooldown(monkeypatch):
+    """A listener that accepts TCP but never answers HTTP stalls once per window,
+    not once per sentence (review of #3268). Uses a real silent socket and the
+    real requests.get, as _synthesize_server calls it."""
+    import socket
+    import time
+
+    import gptme_tts.tts as tts_mod
+
+    silent = socket.socket()
+    silent.bind(("localhost", 0))
+    silent.listen(5)  # accepts TCP via the backlog, never reads or replies
+    try:
+        monkeypatch.setattr(tts_mod, "port", silent.getsockname()[1])
+        monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+        monkeypatch.setattr(tts_mod, "_request_timeout", lambda: 0.3)
+        # A silent listener fails the probe; the cooldown still guards one that
+        # goes silent after it passed.
+        assert tts_mod._server_status() == "not_tts"
+        assert tts_mod._synthesize_server("First sentence.") is None
+        assert tts_mod._server_failed_until > 0.0
+        start = time.monotonic()
+        assert tts_mod._synthesize_server("Second sentence.") is None
+        assert time.monotonic() - start < 0.2  # skipped, no second stall
+    finally:
+        silent.close()
+
+
+def test_server_status_ignores_env_proxy(monkeypatch):
+    """The /health probe goes straight to the local server, not via HTTP_PROXY."""
+    from http.server import BaseHTTPRequestHandler
+
+    import gptme_tts.tts as tts_mod
+
+    class Healthy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status": "healthy"}')
+
+        def log_message(self, *args):
+            pass
+
+    server, port = _serve(Healthy)
+    try:
+        # A proxy that is not listening: routing through it would give not_tts.
+        for var in ("http_proxy", "HTTP_PROXY"):
+            monkeypatch.setenv(var, "http://127.0.0.1:9")
+        for var in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setattr(tts_mod, "port", port)
+        assert tts_mod._server_status() == "ok"
+    finally:
+        server.shutdown()
+
+
+def test_server_status_slow_health_is_not_tts(monkeypatch):
+    """A listener that accepts TCP but answers /health late is not tts_server.py (review of #3268)."""
+    import time as _time
+    from http.server import BaseHTTPRequestHandler
+
+    import gptme_tts.tts as tts_mod
+
+    class Loading(BaseHTTPRequestHandler):
+        def do_GET(self):
+            _time.sleep(0.6)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status": "healthy"}')
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server, port = _serve(Loading)
+    try:
+        monkeypatch.setattr(tts_mod, "port", port)
+        monkeypatch.setattr(tts_mod, "_HEALTH_TIMEOUT", 0.2)
+        monkeypatch.setattr(tts_mod, "has_tts_imports", True)
+        monkeypatch.setattr(tts_mod, "is_audio_available", lambda: True)
+        monkeypatch.setattr(tts_mod, "_backend", lambda: "server")
+        assert tts_mod._server_status() == "not_tts"
+        assert tts_mod.is_available() is False
+    finally:
+        server.shutdown()
