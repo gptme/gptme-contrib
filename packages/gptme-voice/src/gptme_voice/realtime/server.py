@@ -38,7 +38,7 @@ from ..body import body_adapter_from_env, body_tool_schemas
 from ..handoff import HandoffWriter, get_valid_agents
 from ..rag import VoiceRag, rag_instruction_preamble, rag_tool_schema
 from ..vision import VisionSessionBridge, vision_tool_schema
-from . import browser_call
+from . import browser_call, sounds
 from .audio import AudioConverter
 from .browser_call import (  # noqa: F401 - re-exported: /local and tests use them
     _is_probe_call,
@@ -83,14 +83,6 @@ from .planned_calls import (
 from .playback import TwilioPlayback
 from .resumable import ResumableSocket
 from .session_brief import record_session_brief
-from .sounds import (
-    CANCEL_CUE_MULAW,
-    DISPATCH_CUE_MULAW,
-    PCM_CUES,
-    READ_CUE_MULAW,
-    SAMPLE_RATE,
-    TIMEOUT_CUE_MULAW,
-)
 from .tool_bridge import GptmeToolBridge
 from .twilio_integration import (
     STREAM_TOKEN_TTL_SECONDS,
@@ -3226,12 +3218,19 @@ class VoiceServer:
 
                     # Wire tool bridge BEFORE connect/activate so on_function_call
                     # is set when the initial greeting response fires.
-                    def _make_twilio_cue_callback(_ws, _sid: str, _mulaw: bytes):
-                        async def _cb() -> None:
-                            assert playback is not None
-                            async with playback.send_lock:
-                                playback.audio_sent()
-                                await self._send_to_twilio(_ws, _sid, _mulaw)
+                    def _make_twilio_cue_callback(
+                        stream: TwilioPlayback,
+                    ) -> Callable[[str], Awaitable[None]]:
+                        async def _cb(cue: str) -> None:
+                            async with stream.send_lock:
+                                if stream.stopped:
+                                    return
+                                stream.audio_sent()
+                                await self._send_to_twilio(
+                                    stream.websocket,
+                                    stream.stream_sid,
+                                    sounds.MULAW_CUES[cue],
+                                )
 
                         return _cb
 
@@ -3239,18 +3238,7 @@ class VoiceServer:
                         call_group_id=self._start_bridge_call_group(caller_id),
                         workspace=self.workspace,
                         on_result=realtime_client.inject_message,
-                        on_dispatch=_make_twilio_cue_callback(
-                            websocket, stream_sid, DISPATCH_CUE_MULAW
-                        ),
-                        on_timeout=_make_twilio_cue_callback(
-                            websocket, stream_sid, TIMEOUT_CUE_MULAW
-                        ),
-                        on_cancel=_make_twilio_cue_callback(
-                            websocket, stream_sid, CANCEL_CUE_MULAW
-                        ),
-                        on_activity=_make_twilio_cue_callback(
-                            websocket, stream_sid, READ_CUE_MULAW
-                        ),
+                        on_cue=_make_twilio_cue_callback(playback),
                         on_hangup=_twilio_hangup,
                         on_handoff=self._make_handoff_callback([caller_id], transcript),
                         transcript_provider=lambda: transcript,
@@ -3549,15 +3537,15 @@ class VoiceServer:
         return _on_ai_transcript, _on_user_transcript, _on_hangup
 
     @staticmethod
-    def _make_sound_cue_callback(websocket, cue: str):
-        async def _send_cue() -> None:
+    def _make_sound_cue_callback(websocket) -> Callable[[str], Awaitable[None]]:
+        async def _send_cue(cue: str) -> None:
             await websocket.send_text(
                 json.dumps(
                     {
                         "type": "sound_cue",
                         "cue": cue,
-                        "sample_rate": SAMPLE_RATE,
-                        "audio": base64.b64encode(PCM_CUES[cue]).decode("ascii"),
+                        "sample_rate": sounds.SAMPLE_RATE,
+                        "audio": base64.b64encode(sounds.PCM_CUES[cue]).decode("ascii"),
                     }
                 )
             )
@@ -3646,10 +3634,7 @@ class VoiceServer:
                     if wrap_result
                     else realtime_client.inject_message
                 ),
-                on_dispatch=self._make_sound_cue_callback(websocket, "dispatch"),
-                on_timeout=self._make_sound_cue_callback(websocket, "timeout"),
-                on_activity=self._make_sound_cue_callback(websocket, "read"),
-                on_cancel=self._make_sound_cue_callback(websocket, "cancel"),
+                on_cue=self._make_sound_cue_callback(websocket),
                 on_hangup=_local_hangup,
                 on_handoff=self._make_handoff_callback([caller_id], transcript),
                 transcript_provider=lambda: transcript,

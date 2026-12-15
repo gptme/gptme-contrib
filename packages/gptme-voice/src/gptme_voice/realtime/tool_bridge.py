@@ -56,26 +56,23 @@ _T = TypeVar("_T")
 _MAX_TASK_PREVIEW = 120
 
 
-# Tools that do real work for the caller, so an attempt deserves the rising
-# activity cue. Observation/status tools stay silent (they are not attempts),
-# and ``subagent`` keeps its own dispatch lifecycle cue. One frozenset so a new
-# direct tool (e.g. another body_* verb) cannot silently stay silent.
-DIRECT_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "workspace_search",
-        "look",
-        "handoff_to_agent",
-        "fulfill_planned_call",
-        "body_takeoff",
-        "body_land",
-        "body_move",
-        "body_goto",
-        "body_stop",
-        "body_return_home",
-        "body_turn",
-        "body_interact",
-    }
-)
+# Direct cues acknowledge attempts. Polling, hangup and unknown tools stay
+# silent. Subagents have their own dispatch and completion lifecycle below.
+_DIRECT_TOOL_CUES = {
+    "workspace_search": "read",
+    "look": "camera",
+    "handoff_to_agent": "action",
+    "fulfill_planned_call": "action",
+    "body_takeoff": "action",
+    "body_land": "action",
+    "body_move": "action",
+    "body_goto": "action",
+    "body_stop": "action",
+    "body_return_home": "action",
+    "body_turn": "action",
+    "body_interact": "action",
+}
+DIRECT_TOOL_NAMES = frozenset(_DIRECT_TOOL_CUES)
 
 # Max output to return (avoid overwhelming the realtime API)
 _MAX_OUTPUT_LEN = 2000
@@ -326,6 +323,7 @@ class GptmeToolBridge:
         lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
         call_group_id: str | None = None,
         on_tool_calls_changed: Callable[[], None] | None = None,
+        on_cue: Callable[[str], Awaitable[None]] | None = None,
     ):
         self.on_tool_calls_changed = on_tool_calls_changed
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
@@ -357,6 +355,9 @@ class GptmeToolBridge:
         self.timeout = timeout
         self.workspace = workspace
         self.on_result = on_result
+        # A transport can handle all cue names in one callback. Embedders
+        # without it keep their original, argument-free callbacks.
+        self.on_cue = on_cue
         self.on_dispatch = on_dispatch
         self.on_timeout = on_timeout
         self.on_cancel = on_cancel
@@ -706,9 +707,16 @@ class GptmeToolBridge:
             entry.last_meaningful_at = emitted_at
 
     def _dispatch_cue(
-        self, callback: Callable[[], Awaitable[None]], *, cue_name: str
+        self, cue_name: str, fallback: Callable[[], Awaitable[None]] | None = None
     ) -> None:
-        """Send an optional cue without blocking the subagent lifecycle."""
+        """Send at most one cue without blocking the tool lifecycle."""
+        callback: Callable[[], Awaitable[None]]
+        if self.on_cue is not None:
+            callback = partial(self.on_cue, cue_name)
+        elif fallback is not None:
+            callback = fallback
+        else:
+            return
 
         async def _send() -> None:
             try:
@@ -821,6 +829,11 @@ class GptmeToolBridge:
             response_text = f"Subagent error: {result.error or 'Unknown error'}"
 
         if pending is not None:
+            # Some lookup runners return without calling on_completed.
+            # Once we announce the result, cancellation must not also sound
+            # while the provider is still receiving that result.
+            if pending.completed_at is None:
+                pending.completed_at = time.monotonic()
             self._log_timing_summary(task_id, pending)
 
         logger.info(f"Task {task_id} complete: {response_text[:100]}...")
@@ -857,12 +870,12 @@ class GptmeToolBridge:
             }
         )
 
-        # Fire timeout cue before injecting the error so the caller hears a
-        # distinct signal rather than just dead air followed by an error message.
-        # The cue is best-effort: transport failure must not suppress the result
-        # or leave a completed task in the pending map.
-        if completion_status == "timed_out" and self.on_timeout:
-            self._dispatch_cue(self.on_timeout, cue_name="timeout")
+        # Announce the same outcome reported by subagent_status exactly once,
+        # before result delivery. Explicit cancellation has its own receipt.
+        if completion_status == "timed_out":
+            self._dispatch_cue("timeout", self.on_timeout)
+        else:
+            self._dispatch_cue(completion_status)
 
         # Inject result into conversation. Bound the delivery so a stalled
         # provider socket cannot leave this task (and its pending entry) alive
@@ -1350,9 +1363,8 @@ class GptmeToolBridge:
         """
         # Activity means an attempt, not success. Keep polling and hangup
         # silent, and leave subagent dispatch to its existing lifecycle cue.
-        activity_cue = self.on_activity or self.on_dispatch
-        if name in DIRECT_TOOL_NAMES and activity_cue:
-            self._dispatch_cue(activity_cue, cue_name="activity")
+        if cue := _DIRECT_TOOL_CUES.get(name):
+            self._dispatch_cue(cue, self.on_activity or self.on_dispatch)
 
         if name == "subagent":
             task = arguments.get("task", "")
@@ -1381,8 +1393,7 @@ class GptmeToolBridge:
 
             # The cue is best-effort: the subagent is already running, so a
             # transport failure must not hide its dispatch receipt.
-            if self.on_dispatch:
-                self._dispatch_cue(self.on_dispatch, cue_name="dispatch")
+            self._dispatch_cue("dispatch", self.on_dispatch)
 
             return {
                 "status": "dispatched",
@@ -1428,8 +1439,7 @@ class GptmeToolBridge:
                 result = await self._cancel_task(task_id_arg, entry)
                 if result["cancelled"]:
                     status = "cancelled"
-                    if self.on_cancel:
-                        self._dispatch_cue(self.on_cancel, cue_name="cancel")
+                    self._dispatch_cue("cancel", self.on_cancel)
                 elif result.get("cancelling"):
                     status = "cancelling"
                 else:
@@ -1457,8 +1467,8 @@ class GptmeToolBridge:
             cancelled = [result for result in results if result["cancelled"]]
             cancelling = [r["task_id"] for r in results if r.get("cancelling")]
             completed = [r["task_id"] for r in results if r.get("completed")]
-            if cancelled and self.on_cancel:
-                self._dispatch_cue(self.on_cancel, cue_name="cancel")
+            if cancelled:
+                self._dispatch_cue("cancel", self.on_cancel)
             all_response: dict = {
                 "status": "cancelled_all",
                 "cancelled_count": len(cancelled),

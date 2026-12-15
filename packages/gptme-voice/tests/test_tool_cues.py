@@ -1,14 +1,15 @@
-"""Audible activity and cancellation cues describe attempts, not success."""
+"""Direct-tool attempts and subagent lifecycle cues."""
 
 import asyncio
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from gptme_voice.realtime.tool_bridge import (
     DIRECT_TOOL_NAMES,
     GptmeToolBridge,
     PendingTask,
+    ToolResult,
 )
 
 
@@ -39,6 +40,70 @@ async def test_direct_tool_uses_the_read_cue_not_dispatch_when_given():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", sorted(DIRECT_TOOL_NAMES))
+async def test_named_cue_replaces_legacy_callbacks_once_per_attempt(name):
+    named, legacy = AsyncMock(), AsyncMock()
+    bridge = GptmeToolBridge(on_cue=named, on_activity=legacy, on_dispatch=legacy)
+    await bridge.handle_function_call(name, {})
+    await _flush_cues(bridge)
+    expected = {"workspace_search": "read", "look": "camera"}.get(name, "action")
+    named.assert_awaited_once_with(expected)
+    legacy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "cue"), [(0, "success"), (1, "error"), (124, "timeout"), (143, "timeout")]
+)
+async def test_subagent_cues_follow_real_completion_once(monkeypatch, code, cue):
+    """A failed cue must never swallow the result or strand a task."""
+    from .test_tool_bridge import _FakeProcess
+
+    async def spawn(*_args, **_kwargs):
+        return _FakeProcess(returncode=code, stdout="answer")
+
+    monkeypatch.setattr("gptme_voice.realtime.tool_bridge._spawn_subagent", spawn)
+    named = AsyncMock(side_effect=[None, ConnectionError("closed")])
+    deliver = AsyncMock()
+    bridge = GptmeToolBridge(on_cue=named, on_result=deliver)
+    await bridge.handle_function_call("subagent", {})  # invalid, no dispatch
+    receipt = await bridge.handle_function_call("subagent", {"task": "lookup"})
+    task_id = receipt["task_id"]
+    await bridge._pending_tasks[task_id].task
+    await bridge.handle_function_call("subagent_status", {})
+    await bridge.handle_function_call("subagent_cancel", {"task_id": task_id})
+    await _flush_cues(bridge)
+    assert named.await_args_list == [call("dispatch"), call(cue)]
+    deliver.assert_awaited_once()
+    assert task_id not in bridge._pending_tasks
+
+
+@pytest.mark.asyncio
+async def test_result_delivery_cannot_trigger_a_second_completion_cue():
+    """A lookup runner may return a result without invoking on_completed."""
+    delivering = asyncio.Event()
+    release = asyncio.Event()
+
+    async def deliver(_answer):
+        delivering.set()
+        await release.wait()
+
+    named = AsyncMock()
+    lookup = AsyncMock(return_value=ToolResult(success=True, output="answer"))
+    bridge = GptmeToolBridge(on_cue=named, on_result=deliver, lookup_runner=lookup)
+    receipt = await bridge.handle_function_call("subagent", {"task": "lookup"})
+    task_id = receipt["task_id"]
+    task = bridge._pending_tasks[task_id].task
+    await asyncio.wait_for(delivering.wait(), 2)
+    cancel = await bridge.handle_function_call("subagent_cancel", {"task_id": task_id})
+    assert cancel["status"] == "not_pending"
+    release.set()
+    await task
+    await _flush_cues(bridge)
+    assert named.await_args_list == [call("dispatch"), call("success")]
+
+
+@pytest.mark.asyncio
 async def test_direct_tool_activity_cue_is_optional():
     """A bridge with no dispatch callback still runs the tool, silently."""
     rag = AsyncMock()
@@ -58,11 +123,12 @@ async def test_direct_tool_activity_cue_is_optional():
     "name", ["subagent_status", "body_status", "hangup", "unknown", "body_unknown"]
 )
 async def test_observation_and_unknown_tools_are_silent(name):
-    cue = AsyncMock()
-    bridge = GptmeToolBridge(on_dispatch=cue)
+    cue, named = AsyncMock(), AsyncMock()
+    bridge = GptmeToolBridge(on_dispatch=cue, on_cue=named)
     await bridge.handle_function_call(name, {})
     await _flush_cues(bridge)
     cue.assert_not_awaited()
+    named.assert_not_awaited()
 
 
 async def _pending(bridge, task_id):

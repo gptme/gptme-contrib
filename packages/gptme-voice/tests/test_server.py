@@ -1540,13 +1540,13 @@ def test_send_to_twilio_uses_stream_sid_field_name() -> None:
     }
 
 
-@pytest.mark.parametrize("cue", ["dispatch", "timeout", "cancel"])
+@pytest.mark.parametrize("cue", sorted(PCM_CUES))
 def test_sound_cue_callback_sends_playable_pcm_payload(cue: str) -> None:
     async def _exercise() -> None:
         websocket = _DummyWebSocket()
-        callback = VoiceServer._make_sound_cue_callback(websocket, cue)
+        callback = VoiceServer._make_sound_cue_callback(websocket)
 
-        await callback()
+        await callback(cue)
 
         message = json.loads(websocket.messages[0])
         assert message["type"] == "sound_cue"
@@ -4626,8 +4626,12 @@ def test_tool_activity_and_cancellation_cues_reach_transport(
     """Real tool calls exercise the callbacks installed by each transport."""
     from unittest.mock import AsyncMock
 
-    from gptme_voice.realtime.sounds import CANCEL_CUE_MULAW, READ_CUE_MULAW
-    from gptme_voice.realtime.tool_bridge import PendingTask
+    from gptme_voice.realtime.sounds import MULAW_CUES
+    from gptme_voice.realtime.tool_bridge import ToolResult
+
+    expected = ["read", "camera", "action"]
+    for outcome in ("success", "error", "timeout", "cancel"):
+        expected.extend(("dispatch", outcome))
 
     # ``handle_twilio_websocket`` validates the stream signature through
     # ``_get_config_env``. That lookup also reads the machine's user config, so
@@ -4699,27 +4703,35 @@ def test_tool_activity_and_cancellation_cues_reach_transport(
                 )
                 assert result == rag.search.return_value
                 await asyncio.gather(*bridge._cue_tasks)
+                for tool in ("look", "fulfill_planned_call"):
+                    await self.on_function_call(tool, {})
+                    await asyncio.gather(*bridge._cue_tasks)
 
                 started = asyncio.Event()
 
-                async def running():
-                    started.set()
-                    await asyncio.Event().wait()
+                async def lookup(task, *, on_completed, **_kwargs):
+                    if task == "cancel-me":
+                        started.set()
+                        await asyncio.Event().wait()
+                    code = int(task)
+                    on_completed(code, time.monotonic())
+                    return ToolResult(success=code == 0, output="result")
 
-                task = asyncio.create_task(running())
-                bridge._pending_tasks["cancel-me"] = PendingTask(
-                    task=task,
-                    description="A running lookup",
-                    mode="fast",
-                    started_at=time.monotonic(),
-                )
-                await started.wait()
-                receipt = await self.on_function_call(
-                    "subagent_cancel", {"task_id": "cancel-me"}
-                )
-                assert receipt["status"] == "cancelled"
-                assert task.cancelled()
-                await asyncio.gather(*bridge._cue_tasks)
+                bridge.lookup_runner = lookup
+                for request in ("0", "1", "124", "cancel-me"):
+                    receipt = await self.on_function_call("subagent", {"task": request})
+                    task_id = receipt["task_id"]
+                    task = bridge._pending_tasks[task_id].task
+                    if request == "cancel-me":
+                        await asyncio.wait_for(started.wait(), 2)
+                        response = await self.on_function_call(
+                            "subagent_cancel", {"task_id": task_id}
+                        )
+                        assert response["status"] == "cancelled"
+                        assert task.cancelled()
+                    else:
+                        await task
+                    await asyncio.gather(*bridge._cue_tasks)
                 await self.on_audio(speech_after)
                 self.exercised = True
 
@@ -4753,29 +4765,21 @@ def test_tool_activity_and_cancellation_cues_reach_transport(
         assert websocket.close_code is None
         assert not any(message.get("event") == "clear" for message in messages)
         if transport.startswith("twilio"):
-            assert [message["event"] for message in messages] == ["media"] * 4
+            assert [m["event"] for m in messages] == ["media"] * (len(expected) + 2)
             assert all(message["streamSid"] == "MZcue" for message in messages)
             converter = AudioConverter()
             assert audio_order == [
                 converter.openai_to_twilio(speech_before),
-                READ_CUE_MULAW,
-                CANCEL_CUE_MULAW,
+                *(MULAW_CUES[name] for name in expected),
                 converter.openai_to_twilio(speech_after),
             ]
         else:
             cues = [message for message in messages if message["type"] == "sound_cue"]
-            assert [message["cue"] for message in cues] == ["read", "cancel"]
-            assert [base64.b64decode(message["audio"]) for message in cues] == [
-                PCM_CUES["read"],
-                PCM_CUES["cancel"],
-            ]
+            assert [message["cue"] for message in cues] == expected
+            clips = [PCM_CUES[name] for name in expected]
+            assert [base64.b64decode(message["audio"]) for message in cues] == clips
             assert all(message["sample_rate"] == SAMPLE_RATE for message in cues)
-            assert audio_order == [
-                speech_before,
-                PCM_CUES["read"],
-                PCM_CUES["cancel"],
-                speech_after,
-            ]
+            assert audio_order == [speech_before, *clips, speech_after]
 
     asyncio.run(exercise())
 
