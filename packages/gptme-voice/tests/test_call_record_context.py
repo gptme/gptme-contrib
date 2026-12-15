@@ -392,3 +392,71 @@ def test_older_resumed_leg_restores_manifest_records_for_followup(tmp_path):
         assert len(seen) == 2
 
     asyncio.run(scenario())
+
+
+def test_resumed_group_cannot_expire_until_active_leg_ends(tmp_path, monkeypatch):
+    from gptme_voice.realtime import server as server_module
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        clock = [1000.0]
+        monkeypatch.setattr(server_module.time, "time", lambda: clock[0])
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+        server.resume_window_seconds = 300
+        server.post_call_delay_seconds = 300
+        server.post_call_command = "fake-dispatch"
+        dispatched = []
+        cancelled = []
+
+        async def dispatch(caller, paths, **kwargs):
+            dispatched.append(list(paths))
+
+        server._run_post_call_command = dispatch
+        server._cancel_post_call_schedule = cancelled.append
+        caller = "+46700000024"
+        first_bridge = GptmeToolBridge(
+            call_group_id=server._start_bridge_call_group(caller)
+        )
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="first leg")],
+            metadata={},
+            tool_bridge=first_bridge,
+        )
+        first_record = server._load_recent_call(caller)
+        first_unit = first_record.pending_post_call_unit
+        group = first_record.call_group_id
+        old_deadline = server._read_call_group_manifest(group)["closes_at"]
+        clock[0] = old_deadline - 10
+        assert await server._consume_recent_call(caller) is not None
+        assert cancelled == [first_unit]
+        resumed_bridge = GptmeToolBridge(
+            call_group_id=server._start_bridge_call_group(caller)
+        )
+        assert resumed_bridge.call_group_id == group
+        # The polling post-call consumer uses this manifest predicate, not
+        # the cancelled systemd timer. It must remain false past the old hold.
+        clock[0] = old_deadline + 600
+        manifest = server._read_call_group_manifest(group)
+        assert not server._call_group_is_closed(manifest)
+        assert len(dispatched) == 1
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="resumed leg")],
+            metadata={},
+            tool_bridge=resumed_bridge,
+        )
+        final = server._load_recent_call(caller)
+        assert final.call_group_id == group
+        assert len(dispatched[-1]) == 2
+        assert final.archive_record_paths == [str(p) for p in dispatched[-1]]
+        manifest = server._read_call_group_manifest(group)
+        assert manifest["status"] == "open"
+        assert manifest["closes_at"] == clock[0] + 300
+        assert not server._call_group_is_closed(manifest)
+        assert server._call_group_is_closed(manifest, now=clock[0] + 300)
+
+    asyncio.run(scenario())

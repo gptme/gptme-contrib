@@ -1,5 +1,6 @@
 """Call-start identities for recorded subagent logs."""
 
+import json
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,7 +19,18 @@ def start_bridge_call_group(server: "VoiceServer", caller_id: str) -> str:
         # Do not cancel the old unit when a different logical call ends.
         # Its existing schedule and archived paths remain independently valid.
         server._pending_post_calls.pop(caller_id, None)
-    return server._pending_call_groups.setdefault(caller_id, f"live-{time.time_ns()}")
+        manifest = None
+    group = server._pending_call_groups.setdefault(caller_id, f"live-{time.time_ns()}")
+    if manifest:
+        # Cancelling the systemd follow-up does not stop manifest polling.
+        # No deadline may elapse while this leg is active; teardown writes a
+        # fresh hold window through retain_bridge_call_group/_schedule_post_call.
+        manifest["closes_at"] = None
+        manifest["updated_at"] = time.time()
+        server._call_group_manifest_path(group).write_text(
+            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+        )
+    return group
 
 
 def retain_bridge_call_group(
