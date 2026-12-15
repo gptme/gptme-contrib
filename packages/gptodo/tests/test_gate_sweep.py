@@ -362,7 +362,9 @@ def test_waiting_lint_warns_on_missing_condition_and_unread_review_by() -> None:
         {"gate": {"kind": "time", "deadline": FUTURE}},
         {"probe": "true"},
         {"depends": ["other"]},
-        {"waiting_for": "PR merge"},
+        {"waiting_for": "other-task"},
+        {"waiting_for": {"type": "pr_merged", "ref": "o/r#1"}},
+        {"waiting_for": ["maintainer reply", {"type": "time", "ref": FUTURE}]},
     ):
         assert not any(
             field == "waiting_for"
@@ -370,7 +372,17 @@ def test_waiting_lint_warns_on_missing_condition_and_unread_review_by() -> None:
         )
     # A top-level ``ref``/``deadline`` is not read by ``gate sweep`` and is an
     # unknown field, so it must not silence the missing-condition warning.
-    for orphan in ({"ref": "o/r#1"}, {"deadline": FUTURE}):
+    # Neither does prose ``waiting_for``, which the sweep reports uncheckable,
+    # nor a structured condition with no ref or an unknown type.
+    for orphan in (
+        {"ref": "o/r#1"},
+        {"deadline": FUTURE},
+        {"waiting_for": "PR merge"},
+        {"waiting_for": "PR #815 review"},
+        {"waiting_for": ["maintainer reply", "release published"]},
+        {"waiting_for": {"type": "pr_merged"}},
+        {"waiting_for": {"type": "pr_mreged", "ref": "o/r#1"}},
+    ):
         assert any(
             field == "waiting_for" and severity == "warn-waiting"
             for severity, field, _ in lint_frontmatter_fields({"state": "waiting", **orphan})
@@ -610,3 +622,36 @@ def test_long_prose_wait_does_not_abort_sweep_receipts(tmp_path: Path) -> None:
     assert by_task["a-prose"].result == "uncheckable"
     assert by_task["z-time"].result == "resolved"
     assert set(load_receipts(receipts_path(tasks))) == {"a-prose", "z-time"}
+
+
+def test_prose_waiting_for_warning_matches_sweep_uncheckable(tmp_path: Path) -> None:
+    """The lint warning and the sweep agree on what is checkable."""
+    from gptodo.utils import lint_frontmatter_fields
+
+    tasks = tmp_path / "tasks"
+    _write(tasks, "dep", state="todo")
+    _write(tasks, "prose", waiting_for="maintainer reply")
+    _write(tasks, "slug", waiting_for="dep")
+    results = {r.task: r for r in sweep(tasks, now=NOW, write_receipts=False)}
+    assert results["prose"].result == "uncheckable"
+    assert results["slug"].result == "waiting"
+    meta = {"state": "waiting"}
+    assert any(
+        sev == "warn-waiting"
+        for sev, _, _ in lint_frontmatter_fields({**meta, "waiting_for": "maintainer reply"})
+    )
+    assert not any(
+        sev == "warn-waiting"
+        for sev, _, _ in lint_frontmatter_fields({**meta, "waiting_for": "dep"})
+    )
+
+
+def test_value_field_is_known_to_lint(tmp_path: Path) -> None:
+    """``value:`` is a schema field: lint must not tell users to delete it."""
+    from gptodo.utils import KNOWN_FRONTMATTER_FIELDS, lint_frontmatter_fields
+
+    assert "value" in KNOWN_FRONTMATTER_FIELDS
+    findings = lint_frontmatter_fields(
+        {"state": "todo", "value": {"kind": "revenue", "note": "renewal"}}
+    )
+    assert findings == []

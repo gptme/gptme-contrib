@@ -176,7 +176,7 @@ def test_lint_explicit_malformed_file_fails(tmp_path: Path, monkeypatch, content
         '\n  - type: pr_ci\n    ref: "gptme/gptme#1217"\n'
         '  - type: comment\n    ref: "gptme/gptme#1217"\n    pattern: LGTM',
         '\n  - "maintainer reply"\n  - type: pr_merged\n    ref: "gptme/gptme#1217"',
-        '["maintainer reply", "release published"]',
+        "other-task",
     ],
 )
 def test_lint_accepts_supported_waiting_conditions(
@@ -194,6 +194,24 @@ def test_lint_accepts_supported_waiting_conditions(
     result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
     assert result.exit_code == 0, result.output
     assert "No frontmatter schema violations" in result.output
+
+
+def test_lint_strict_flags_prose_only_waiting_task(tmp_path: Path, monkeypatch) -> None:
+    """Prose ``waiting_for`` is uncheckable by ``gate sweep``: warn, fail --strict."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    _write(
+        tasks_dir,
+        "waiting",
+        "---\nstate: waiting\ncreated: 2026-06-01\n"
+        'waiting_for: ["maintainer reply", "release published"]\n'
+        "waiting_since: 2026-06-01\n---\n# Waiting\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
+    assert result.exit_code == 1, result.output
+    assert "waiting-stock warning" in result.output
+    assert "checkable wait condition" in result.output
 
 
 def test_lint_explicit_file_does_not_scan_unstaged_tasks(tmp_path: Path, monkeypatch) -> None:

@@ -7530,6 +7530,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     warning_count = sum(1 for f in all_findings if f["severity"] == "warning")
     deprecated_count = sum(1 for f in all_findings if f["severity"] == "warn-deprecated")
     unknown_count = sum(1 for f in all_findings if f["severity"] == "warn-unknown")
+    waiting_count = sum(1 for f in all_findings if f["severity"] in ("warn-waiting", "warn-unread"))
 
     console.print(
         f"\n[bold]Frontmatter lint — {len(all_findings)} finding(s) across "
@@ -7543,6 +7544,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         console.print(f"  [red]{deprecated_count}[/] anti-design-goal / deprecated field(s)")
     if unknown_count:
         console.print(f"  [yellow]{unknown_count}[/] unknown field(s)")
+    if waiting_count:
+        console.print(f"  [yellow]{waiting_count}[/] waiting-stock warning(s) (gate sweep)")
 
     # Group findings by task for readable output
     by_task: Dict[str, list] = {}

@@ -160,6 +160,9 @@ KNOWN_FRONTMATTER_FIELDS: set[str] = {
     "wait",
     # Typed wait gate (gptodo.gate): kind/actor/ref/question/default/deadline
     "gate",
+    # Importance, separate from staleness (gptodo.gate.validate_value):
+    # ``value: {kind: revenue|risk|legal|public|unblocks|internal, note: ...}``
+    "value",
     # Auto-expire (Gordon 2026-07-01): stamped by `gptodo expire` when a
     # long-quiet task auto-transitions to `expired`. `expired_from` records
     # the state we came from so revival (expired → original state) is a
@@ -353,6 +356,27 @@ def resolve_known_frontmatter_fields(repo_root: Path | None = None) -> set[str]:
     return fields
 
 
+_TASK_ID_RE = re.compile(r"[\w.-]+")
+_CHECKABLE_WAIT_TYPES = frozenset({"pr_ci", "pr_merged", "comment", "time", "task"})
+
+
+def _checkable_waiting_for(value: Any) -> bool:
+    """Whether ``waiting_for`` names something ``gate sweep`` can evaluate.
+
+    Mirrors ``gate_watch._waiting_for_check`` without touching the filesystem:
+    a structured ``{type, ref}`` mapping of a known type, or a bare string that
+    can be a task id (the sweep resolves it when that task file exists). Prose
+    such as ``"maintainer reply"`` or ``"PR #815 review"`` is uncheckable.
+    """
+    if isinstance(value, list):
+        return any(_checkable_waiting_for(item) for item in value)
+    if isinstance(value, dict):
+        return str(value.get("type", "task")) in _CHECKABLE_WAIT_TYPES and bool(value.get("ref"))
+    if isinstance(value, str):
+        return _TASK_ID_RE.fullmatch(value.strip()) is not None
+    return False
+
+
 def lint_frontmatter_fields(
     metadata: Dict[str, Any],
     known_fields: Optional[Set[str]] = None,
@@ -383,21 +407,20 @@ def lint_frontmatter_fields(
         # Only fields the sweep actually reads count as a condition. A
         # top-level ``ref``/``deadline`` is not consumed by ``gate sweep`` and
         # is itself an unknown field, so it must not silence this warning.
-        conditions = (
-            "gate",
-            "probe",
-            "wait",
-            "depends",
-            "requires",
-            "waiting_for",
-        )
-        if not any(metadata.get(field) for field in conditions):
+        # Prose ``waiting_for`` ("maintainer reply") is reported by the sweep
+        # as uncheckable, so it does not count either; see
+        # :func:`_checkable_waiting_for`.
+        conditions = ("gate", "probe", "wait", "depends", "requires")
+        if not any(metadata.get(field) for field in conditions) and not (
+            _checkable_waiting_for(metadata.get("waiting_for"))
+        ):
             findings.append(
                 (
                     "warn-waiting",
                     "waiting_for",
-                    "Waiting task has no gate, probe or explicit wait condition "
-                    "(top-level ref/deadline are not read; use gate.ref/gate.deadline).",
+                    "Waiting task has no gate, probe or checkable wait condition "
+                    "(prose waiting_for and top-level ref/deadline are not evaluated; "
+                    "use gate.ref/gate.deadline, a decision gate, or probe).",
                 )
             )
         if metadata.get("review_by"):

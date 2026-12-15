@@ -427,7 +427,7 @@ Every evaluation writes a receipt (`last_checked`, `result`, `source`,
 
 An optional `value:` block (`kind: revenue|risk|legal|public|unblocks|internal`,
 `note`) records why a task matters, separately from how stale it is; `gptodo
-check` validates it.
+check` validates it and `gptodo lint` accepts it as a known field.
 
 #### Auditing waiting stock: `gptodo triage`
 
@@ -440,8 +440,11 @@ proof that a deadline was pushed three times: there is no deadline-edit counter.
 URL dependencies are unknown to this offline audit. A stored result is historical
 evidence, not a live check, and a receipt for a different ref is ignored.
 
-`gptodo lint-frontmatter` warns when a waiting task has no gate, ref, probe,
-deadline or explicit wait condition. It also warns that the shared sweep does
+`gptodo lint` warns when a waiting task has no gate, probe, dependency, `wait:`
+floor or checkable `waiting_for` (a structured `{type, ref}` condition or a task
+id). Prose such as `waiting_for: maintainer reply` does not count: the sweep
+reports it as uncheckable, so give it a `decision` gate or a `gate.deadline`.
+Top-level `ref:`/`deadline:` are not read either; use `gate.ref`/`gate.deadline`. It also warns that the shared sweep does
 not consume `review_by`; use `gate.deadline`/`on_timeout` or retain a workspace
 consumer. These are warnings rather than schema errors, so existing stocks can
 migrate without breaking normal task mutations (`--strict` makes warnings fail).
