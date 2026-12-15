@@ -247,13 +247,25 @@ def check_scope_decision(
     target: str,
     workspace: Path | None,
 ) -> ScopeDecision:
-    """Check scope and return the violation action from the same config read."""
+    """Check scope and return the violation action from the same config read.
+
+    In block mode an unexpected error fails closed: the inner check only reaches
+    code that can raise after a sensitive pattern matched, so this denies a
+    merge/force-push/delete the gate could not evaluate, never an ordinary call.
+    """
+    action = "warn"
     try:
         cfg = _load_scope_config()
+        action = violation_action(cfg)
         violation = _check_scope_inner(tool_name, target, workspace, cfg)
-        return ScopeDecision(violation=violation, action=violation_action(cfg))
+        return ScopeDecision(violation=violation, action=action)
     except Exception as exc:
         logger.warning("action-receipts scope-gate: unexpected error: %s", exc)
+        if action == "block":
+            return ScopeDecision(
+                violation=f"scope check failed ({exc}); blocked (fail closed)",
+                action="block",
+            )
         return ScopeDecision(violation=None, action="warn")
 
 
