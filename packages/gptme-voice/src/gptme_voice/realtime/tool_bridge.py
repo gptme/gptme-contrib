@@ -1299,7 +1299,9 @@ class GptmeToolBridge:
         except asyncio.CancelledError:
             item["status"] = "cancelled"
             raise
-        except Exception:
+        except BaseException:
+            # Not only Exception: a KeyboardInterrupt/SystemExit must not leave
+            # the record reporting the call as still in_progress.
             item["status"] = "error"
             raise
         else:
