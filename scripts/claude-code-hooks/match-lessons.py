@@ -263,6 +263,17 @@ try:
 except ImportError:
     _SHELL_MATCH_AVAILABLE = False
 
+try:  # Optional sibling: without it every match renders in full (the default).
+    import lesson_pointer as _lp
+except ImportError:
+    _lp = None  # type: ignore[assignment]
+
+
+def pointer_mode() -> bool:
+    """True when ``CONTEXT_RENDER_MODE=pointer`` and the helper is installed."""
+    return _lp is not None and _lp.pointer_mode()
+
+
 try:
     if not _SHELL_MATCH_AVAILABLE:
         raise ImportError("copy shell_match_text.py and transcript_window.py alongside")
@@ -1643,9 +1654,9 @@ def check_prompt_repeat(
 
 
 # A pointer render puts its ``*Source:`` line right after the "(skill pointer)"
-# heading; transcripts store that newline raw or JSON-escaped.
+# or "(lesson pointer)" heading; transcripts store that newline raw or JSON-escaped.
 _TRANSCRIPT_SOURCE_RE = re.compile(
-    r"(?P<pointer>\(skill pointer\)(?:\\n|\n))?\*Source: (?P<path>[^*]+)\*"
+    r"(?P<pointer>\((?:skill|lesson) pointer\)(?:\\n|\n))?\*Source: (?P<path>[^*]+)\*"
 )
 
 
@@ -1663,6 +1674,9 @@ def get_already_injected(
     delivering the full body.
     """
     injected: set[str] = set()
+    # In pointer mode every event renders pointers, so a repeat pointer is
+    # suppressed on prompt events too.
+    include_pointers = include_pointers or pointer_mode()
 
     # From state file
     state = load_session_state(session_id)
@@ -1812,9 +1826,21 @@ def _is_skill_path(path: str) -> bool:
     return Path(path).name.lower() == "skill.md"
 
 
+def _renders_as_lesson_pointer(m: dict) -> bool:
+    """True if a non-skill lesson renders as Rule + path in pointer mode."""
+    return (
+        pointer_mode()
+        and not _is_skill_path(m["path"])
+        and not m.get("is_memory")
+        and _lp.extract_rule(m.get("body", "")) is not None
+    )
+
+
 def _renders_as_pointer(m: dict, event_type: str) -> bool:
-    """True if this match is emitted as a skill pointer rather than its body."""
-    return event_type == "PreToolUse" and _is_skill_path(m["path"])
+    """True if this match is emitted as a pointer rather than its body."""
+    if _is_skill_path(m["path"]):
+        return event_type == "PreToolUse" or pointer_mode()
+    return _renders_as_lesson_pointer(m)
 
 
 def _render_lesson(m: dict, event_type: str) -> list[str]:
@@ -1824,7 +1850,13 @@ def _render_lesson(m: dict, event_type: str) -> list[str]:
     (name + description + path) instead of the full body — a ~3,000-token bet
     on a low-confidence trigger. Lessons (small by design, 30-50 lines) and all
     UserPromptSubmit matches keep full-body injection.
+
+    With ``CONTEXT_RENDER_MODE=pointer`` skills point on both events, and a
+    lesson renders as its verbatim ``## Rule`` plus its source path. A lesson
+    without an extractable Rule, and every memory, keep the full body.
     """
+    if _renders_as_lesson_pointer(m):
+        return _lp.render_lesson_pointer(m, _lp.extract_rule(m["body"]) or "")
     if _renders_as_pointer(m, event_type):
         desc = m.get("description", "").strip()
         lines = [f"### {m['title']} (skill pointer)"]
@@ -2528,8 +2560,17 @@ def main():
             )
 
     elif event_type == "PreToolUse":
-        # Throttle: skip if we matched recently
         state = load_session_state(session_id)
+        # Before the throttle: a body read is evidence regardless of matching.
+        if _lp is not None:
+            _lp.record_fetches(
+                _get_lesson_receipts_file(session_id),
+                session_id,
+                state.get("pointed") or [],
+                hook_input,
+                RECEIPT_VERSION,
+            )
+        # Throttle: skip if we matched recently
         elapsed = time.time() - state.get("last_pretool", 0)
         if elapsed < PRETOOL_COOLDOWN_SECONDS:
             emit_empty(event_type, session_id, "cooldown")
