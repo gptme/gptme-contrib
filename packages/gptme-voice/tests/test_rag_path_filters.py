@@ -724,3 +724,109 @@ def test_search_receipt_has_explicit_status_for_unexpected_payloads(
     ]
     assert len(receipts) == 1
     assert receipts[0]["status"] == ("unknown" if isinstance(result, dict) else "ok")
+
+
+BRIEF_WITH_TRAILING_METADATA = (
+    '{\n  "opener": "Good morning Erik",\n'
+    '  "conversation_goals": ["Tag the research release today"],\n'
+    + '  "filler": "x",\n' * 60
+    + '  "log_path": "logs/standup-brief-agent.log"\n}'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+@pytest.mark.parametrize("filler_lines", [60, 200])
+async def test_exactly_named_file_returns_its_head_not_trailing_metadata(
+    corpus: Path,
+    filler_lines: int,
+) -> None:
+    # 2026-12-14 call: the query described the file, so the anchored window
+    # landed on the brief's trailing log_path and the model needed a subagent.
+    write(
+        corpus,
+        "state/standup-brief.json",
+        BRIEF_WITH_TRAILING_METADATA.replace(
+            '  "filler": "x",\n' * 60, '  "filler": "x",\n' * filler_lines
+        ),
+    )
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "standup brief today items blockers",
+        include_paths=["state/standup-brief.json"],
+    )
+    assert result["status"] == "ok"
+    snippet = result["results"][0]["snippet"]
+    assert snippet.startswith('{\n  "opener"')
+    assert "Tag the research release today" in snippet
+    assert len(snippet) <= 2002
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+@pytest.mark.parametrize("offset", [1600, 1950, 5000])
+async def test_exactly_named_file_preserves_targeted_passages(
+    corpus: Path, offset: int
+) -> None:
+    header = "# Generic header\n"
+    write(
+        corpus,
+        "scripts/voice/brief.py",
+        header
+        + " " * (offset - len(header))
+        + "cancel_planned_call requires purpose_fulfilled = True\n"
+        + "# unrelated footer\n" * 40,
+    )
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "cancel_planned_call", include_paths=["scripts/voice/brief.py"]
+    )
+    assert result["status"] == "ok"
+    snippet = result["results"][0]["snippet"]
+    assert "cancel_planned_call requires purpose_fulfilled = True" in snippet
+    if offset == 1600:
+        assert snippet.startswith(header)
+        assert len(snippet) <= 2001
+    else:
+        assert snippet.startswith(header)
+        assert "…" in snippet
+        assert len(snippet) <= 2002
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_directory_prefix_keeps_the_anchored_snippet(corpus: Path) -> None:
+    write(corpus, "state/standup-brief.json", BRIEF_WITH_TRAILING_METADATA)
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "standup brief agent", include_paths=["state/"]
+    )
+    snippet = result["results"][0]["snippet"]
+    assert "Tag the research release" not in snippet
+    assert len(snippet) <= 402
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_exactly_named_file_is_read_when_no_query_word_occurs_in_it(
+    corpus: Path,
+) -> None:
+    # The query describes the file; none of its words occur in it.
+    write(
+        corpus,
+        "state/standup-brief.json",
+        '{\n  "opener": "Good morning",\n' + '  "k": "v",\n' * 50 + "}",
+    )
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "standup brief", include_paths=["state/standup-brief.json"]
+    )
+    assert result["status"] == "ok"
+    assert result["results"][0]["source"] == "state/standup-brief.json"
+    assert result["results"][0]["snippet"].startswith('{\n  "opener"')
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_unmatched_directory_filter_stays_empty(corpus: Path) -> None:
+    # Only an exact single-file read bypasses the match requirement.
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "zebra quartz", include_paths=["state/"]
+    )
+    assert result["status"] == "empty"
