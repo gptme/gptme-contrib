@@ -185,6 +185,39 @@ def test_ungated_task_is_reported_never_released(tmp_path: Path) -> None:
     assert _meta(tasks / "p.md")["state"] == "waiting"
 
 
+def test_future_wait_floor_defers_probe_and_release(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "probe-ran"
+    _write(tasks, "g", gate={"kind": "pr", "ref": "o/r#1"}, wait=FUTURE)
+    _write(tasks, "p", probe=f"touch {marker}", wait=FUTURE)
+    # An overdue drop-on-timeout gate must not be cancelled before the floor.
+    _write(
+        tasks,
+        "d",
+        gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"},
+        wait=FUTURE,
+    )
+    merged = _fetcher({("o", "r", 1, "pr"): "MERGED", ("o", "r", 9, "pr"): "OPEN"})
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW, github_fetcher=merged)}
+    for name in ("g", "p", "d"):
+        assert receipts[name].result == "waiting", receipts[name]
+        assert receipts[name].source == "wait" and receipts[name].action is None
+        assert receipts[name].next_eligible == FUTURE
+        assert _meta(tasks / f"{name}.md")["state"] == "waiting"
+    assert not marker.exists(), "probe ran before the wait floor"
+
+
+def test_past_or_date_only_wait_floor(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "past", gate={"kind": "pr", "ref": "o/r#1"}, wait=PAST)
+    _write(tasks, "tomorrow", probe="true", wait=(NOW + timedelta(days=1)).date().isoformat())
+    merged = _fetcher({("o", "r", 1, "pr"): "MERGED"})
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW, github_fetcher=merged)}
+    assert receipts["past"].applied and _meta(tasks / "past.md")["state"] == "todo"
+    assert receipts["tomorrow"].source == "wait"
+    assert receipts["tomorrow"].next_eligible == "2026-12-15T00:00:00+00:00"
+
+
 def test_non_waiting_tasks_are_ignored(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "a", state="todo", gate={"kind": "time", "deadline": PAST})

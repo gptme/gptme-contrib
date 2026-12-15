@@ -56,7 +56,7 @@ from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
 from gptodo.gate_watch import resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
-from gptodo.utils import get_task_stores
+from gptodo.utils import get_task_stores, parse_wait
 
 RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
 DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
@@ -93,6 +93,16 @@ class Receipt:
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _wait_floor(value: Any) -> datetime | None:
+    """A task's ``wait:`` as an aware datetime (date-only means its UTC midnight)."""
+    parsed = parse_wait(value)
+    if parsed is None:
+        return None
+    if not isinstance(parsed, datetime):
+        return datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -298,6 +308,12 @@ def _evaluate(
             return receipt("invalid", "gate", "; ".join(validate_gate(metadata))), None
     else:
         gate = None
+
+    # ``wait:`` is a floor: nothing probes, releases or times out the task
+    # before it, so a sweep must not act on a task its author deferred.
+    floor = _wait_floor(metadata.get("wait"))
+    if floor is not None and now < floor:
+        return receipt("waiting", "wait", f"wait floor {_iso(floor)} not reached", floor), gate
 
     def throttled(source: str) -> Receipt | None:
         eligible = _parse_iso((prior or {}).get("next_eligible"))
