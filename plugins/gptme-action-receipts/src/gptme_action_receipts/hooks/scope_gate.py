@@ -196,6 +196,9 @@ _GH_SCOPES = {
 Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
 
 
+_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
 def _split_operators(tok: str) -> list[str]:
     """shlex fuses adjacent operator characters (``);``, ``)&&``) into one
     token; split it into the operators the walk knows, longest first."""
@@ -212,8 +215,20 @@ def _split_operators(tok: str) -> list[str]:
 def _tokenize(command: str) -> list[str] | None:
     """Split shell text into words and operators; None if it does not parse."""
     tokens: list[str] = []
+    heredocs: list[tuple[str, bool]] = []  # (delimiter, tab-stripped) awaiting a body
     try:
         for line in command.splitlines():
+            if heredocs:
+                # A heredoc body is data to its command, not shell commands:
+                # a ``cd /`` in it must not move the walk. (If the command
+                # feeds it to a shell, the pattern fallback still sees it.)
+                delim, strip = heredocs[0]
+                if (line.lstrip("\t") if strip else line) == delim:
+                    heredocs.pop(0)
+                continue
+            heredocs.extend(
+                (m.group(3), bool(m.group(1))) for m in _HEREDOC_RE.finditer(line)
+            )
             lex = shlex.shlex(line, posix=True, punctuation_chars=True)
             lex.whitespace_split = True
             # shlex ends a line at any ``#``, even mid-word (``echo a#b``),
@@ -532,8 +547,17 @@ def _gh_action(
     return scope_key, _gh_default_repo(cwd) if cwd is not None else None
 
 
+# Variables the shell inherits from gptme's own environment that retarget
+# ``gh``/``git`` without appearing in the command text.
+_INHERITED_ENV = ("GH_REPO", "GIT_DIR")
+
+
 def _sensitive_actions(
-    command: str, cwd: Cwd, depth: int = 0, api_seen: Counter[str] | None = None
+    command: str,
+    cwd: Cwd,
+    depth: int = 0,
+    api_seen: Counter[str] | None = None,
+    exported: dict[str, str] | None = None,
 ) -> list[tuple[str, str | None]] | None:
     """(scope_key, repo) for each sensitive git/gh command, each judged in the
     directory it runs in. None if the text cannot be tokenized."""
@@ -541,7 +565,10 @@ def _sensitive_actions(
     if tokens is None:
         return None
     actions: list[tuple[str, str | None]] = []
-    exported: dict[str, str] = {}
+    if exported is None:  # outermost command: start from the inherited environment
+        exported = {k: os.environ[k] for k in _INHERITED_ENV if os.environ.get(k)}
+    else:  # ``bash -c``/``eval``: start from the caller's exports
+        exported = dict(exported)
     stack: list[tuple[Cwd, dict[str, str]]] = []  # subshell scopes
     dirs: list[Cwd] = []  # pushd stack
     words: list[str] = []
@@ -581,11 +608,15 @@ def _sensitive_actions(
             idx = args.index("-c")
             if idx + 1 < len(args):
                 actions.extend(
-                    _sensitive_actions(args[idx + 1], cwd, depth + 1, api_seen) or []
+                    _sensitive_actions(
+                        args[idx + 1], cwd, depth + 1, api_seen, exported
+                    )
+                    or []
                 )
         elif name == "eval" and depth < 3:
             actions.extend(
-                _sensitive_actions(" ".join(args), cwd, depth + 1, api_seen) or []
+                _sensitive_actions(" ".join(args), cwd, depth + 1, api_seen, exported)
+                or []
             )
         elif name == "git":
             if act := _git_action(words, cwd, env):
@@ -628,7 +659,11 @@ _SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
     (r"gh\s+(?:\S+\s+)*?pr\s+merge\b", "merge_repos", _extract_gh_repo),
     (
-        r"git\s+(?:\S+\s+)*?push\b(?=.*(?:--force(?:-[A-Za-z]+)*(?:[=\s;&|)'\"`]|$)|-[A-Za-z]*f[A-Za-z]*(?:[\s;&|)'\"`]|$)))",
+        r"git\s+(?:\S+\s+)*?push\b"
+        # The force flag must be a word of this same command: not a ``-f``
+        # inside a branch name (``my-feature``) or in a later command.
+        r"(?=(?:(?![;|\n]|&&).)*?(?<=[\s'\"`(])"
+        r"(?:--force(?:-[A-Za-z]+)*(?:[=\s;&|)'\"`]|$)|-[A-Za-z]*f[A-Za-z]*(?:[\s;&|)'\"`]|$)))",
         "force_push_repos",
         _extract_git_push_repo,
     ),
