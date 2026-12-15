@@ -348,7 +348,8 @@ def get_tiers() -> dict:
     warm = []
     cold = []
 
-    for path, score in state.scores.items():
+    # Highest score first within each tier
+    for path, score in sorted(state.scores.items(), key=lambda kv: kv[1], reverse=True):
         entry = {"path": path, "score": round(score, 3)}
         if score >= HOT_THRESHOLD:
             hot.append(entry)
@@ -356,11 +357,6 @@ def get_tiers() -> dict:
             warm.append(entry)
         else:
             cold.append(entry)
-
-    # Sort by score descending
-    hot.sort(key=lambda x: x["score"], reverse=True)
-    warm.sort(key=lambda x: x["score"], reverse=True)
-    cold.sort(key=lambda x: x["score"], reverse=True)
 
     return {"HOT": hot, "WARM": warm, "COLD": cold}
 

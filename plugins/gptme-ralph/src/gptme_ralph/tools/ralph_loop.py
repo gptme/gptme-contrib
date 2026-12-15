@@ -85,7 +85,7 @@ class Plan:
                 break
 
         # Extract steps - look for numbered items or checkbox items
-        steps = []
+        steps: list[PlanStep] = []
         step_pattern = re.compile(
             r"^(?:\s*)?(?:(?P<num>\d+)[\.\)]\s*|[-*]\s*\[(?P<check>[ xX])\]\s*)(?P<desc>.+)$"
         )
@@ -1041,7 +1041,7 @@ def _extract_plan_from_output(output: str) -> str | None:
         return None
 
     # Collect lines until we hit something that's clearly not part of the plan
-    plan_lines = []
+    plan_lines: list[str] = []
     consecutive_empty = 0
 
     for idx, line in enumerate(lines[plan_start:], start=plan_start):
