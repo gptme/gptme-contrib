@@ -285,7 +285,13 @@ Use JSON for the complete breakdown and per-group activity evidence.
 Design cues flag prior work, reuse, placement, retirement and redesign.
 Each cue counts at most once per input. Overlap is possible. Review the
 surrounding conversation before treating a cue as a correction.
-`--monthly` groups by UTC input timestamp within each harness and source.
+`--monthly` groups inputs by UTC month within each harness and source.
+Timestamps without an offset (common in gptme) keep their recorded month
+and have unknown ActivityWatch evidence. Supply the recording device's
+zone with e.g. `--naive-timezone Europe/Paris` to resolve these to UTC
+for both reports. Run different source zones separately. Explicit offsets
+take precedence. Skipped and repeated local times at clock changes stay
+unresolved.
 It reports inputs, distinct files, words and design cues. Inputs without a
 usable timestamp are undated. A file can contribute to several months.
 Absent months indicate missing observations. Discovery selects files, so

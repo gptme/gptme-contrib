@@ -447,3 +447,57 @@ def test_unmarked_claude_answer_never_earns_human_attention(tmp_path: Path):
     assert group["at_submission"] == {"active-terminal": 1}
     assert out["activity"]["at_submission"] == out["reply_activity"]["at_submission"] == {}
     assert "sensitiveword" not in json.dumps(out)
+
+
+def test_gptme_offset_free_month_and_activity(tmp_path: Path):
+    path = write(
+        tmp_path / "conversation.jsonl",
+        {"role": "user", "content": "check this", "timestamp": "2026-03-01T00:15:00.123"},
+    )
+    aw = tmp_path / "aw.json"
+    aw.write_text(
+        json.dumps(
+            {
+                "buckets": {
+                    kind: {
+                        "type": kind,
+                        "hostname": "device",
+                        "events": [
+                            {"timestamp": "2026-02-28T23:14:00Z", "duration": 120, "data": data}
+                        ],
+                    }
+                    for kind, data in [
+                        ("afkstatus", {"status": "not-afk"}),
+                        ("currentwindow", {"app": "kitty"}),
+                    ]
+                }
+            }
+        )
+    )
+    (group,) = prompt_report((path,), monthly=True, aw_file=aw)["groups"]
+    assert group["monthly"][0]["month"] == "2026-03"
+    assert group["at_submission"] == {"unknown": 1}
+    args = ["prompts", str(path), "--monthly", "--aw", str(aw), "--json", "--naive-timezone"]
+    res = CliRunner().invoke(cli, [*args, "Europe/Paris"])
+    assert res.exit_code == 0, res.output
+    report = json.loads(res.output)
+    (group,) = report["groups"]
+    assert group["monthly"][0]["month"] == "2026-02"
+    assert group["at_submission"] == {"active-terminal": 1}
+    assert report["activity"]["at_submission"] == {}
+    assert CliRunner().invoke(cli, [*args, "No/SuchZone"]).exit_code == 1
+
+
+def test_input_timezone_keeps_explicit_offsets_and_skips_clock_changes():
+    from zoneinfo import ZoneInfo
+    from gptme_sessions.prompt_cli import _apply_zone, _time
+    from gptme_sessions.prompts import Prompt
+
+    zone = ZoneInfo("Europe/Paris")
+    for ts in ("2026-03-29T02:15:00", "2026-10-25T02:15:00", "bad"):
+        p = Prompt("gptme", "unknown", "example", ts)
+        _apply_zone(p, zone)
+        assert _time(p) is None
+    p = Prompt("gptme", "unknown", "example", "2026-03-01T04:00:00+05:00")
+    _apply_zone(p, zone)
+    assert _time(p).isoformat() == "2026-02-28T23:00:00+00:00"

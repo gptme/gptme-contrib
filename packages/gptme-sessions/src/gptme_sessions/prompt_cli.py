@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import click
 
@@ -29,15 +30,28 @@ STYLE = patterns(
 TOPIC_PATTERNS = patterns(TOPICS)
 
 
-def _time(p: Prompt) -> datetime | None:
+def _time(p: Prompt, *, allow_naive: bool = False) -> datetime | None:
     if isinstance(p.timestamp, str):
         try:
             t = datetime.fromisoformat(p.timestamp.replace("Z", "+00:00"))
             if t.tzinfo:
                 return t.astimezone(timezone.utc)
+            if allow_naive:
+                return t
         except (ValueError, OverflowError):
             pass
     return None
+
+
+def _apply_zone(p: Prompt, zone: ZoneInfo) -> None:
+    """Resolve local time only if it denotes a unique instant on the input host."""
+    stamp = _time(p, allow_naive=True)
+    if stamp is None or stamp.tzinfo:
+        return
+    local = stamp.replace(tzinfo=zone)
+    # A clock change can skip a local time or make it occur twice.
+    if local.utcoffset() == local.replace(fold=1).utcoffset():
+        p.timestamp = local.isoformat()
 
 
 # Count prompts containing each cue once. A prompt can have several.
@@ -82,7 +96,7 @@ DESIGN = patterns(
 def _monthly(items: list[Prompt], files: dict[int, int]) -> list[dict]:
     months: dict[str, list[Prompt]] = defaultdict(list)
     for p in items:
-        stamp = _time(p)
+        stamp = _time(p, allow_naive=True)
         months[stamp.strftime("%Y-%m") if stamp else "undated"].append(p)
     return [
         {
@@ -209,7 +223,12 @@ def prompt_report(
     aw_file: Path | None = None,
     aw_host: str | None = None,
     monthly: bool = False,
+    naive_timezone: str | None = None,
 ) -> dict:
+    try:
+        zone = ZoneInfo(naive_timezone) if naive_timezone is not None else None
+    except ZoneInfoNotFoundError as e:
+        raise ValueError("Unknown input time zone") from e
     groups: dict[tuple[str, str, str], list[Prompt]] = defaultdict(list)
     excluded: Counter[str] = Counter()
     files: dict[int, int] = {}
@@ -224,11 +243,14 @@ def prompt_report(
         analyzed += 1
         excluded.update(counts)
         for p in prompts:
+            if zone is not None:
+                _apply_zone(p, zone)
             if monthly:
                 files[id(p)] = analyzed
             groups[p.harness, p.source, p.model].append(p)
     report: dict = {
         "files": analyzed,
+        **({"naive_timezone": zone.key} if zone is not None else {}),
         "excluded": dict(excluded),
         "groups": [
             {
@@ -353,7 +375,12 @@ def render_prompts(report: dict) -> str:
     help="Local ActivityWatch export or Python v2 SQLite database.",
 )
 @click.option(
-    "--monthly", is_flag=True, help="Break down counts and design cues by UTC input month."
+    "--monthly",
+    is_flag=True,
+    help="Group by UTC month, or recorded month for timestamps without offsets.",
+)
+@click.option(
+    "--naive-timezone", help="IANA zone of the recording device for timestamps without offsets."
 )
 @click.option("--aw-host", help="Device used for input when ActivityWatch covers multiple hosts.")
 @click.option("--json", "as_json", is_flag=True)
@@ -366,6 +393,7 @@ def prompts_cmd(
     aw_file: Path | None,
     aw_host: str | None,
     monthly: bool,
+    naive_timezone: str | None,
     as_json: bool,
 ) -> None:
     """Compare input provenance, question follow-ups and subagent assignments.
@@ -384,6 +412,7 @@ def prompts_cmd(
             aw_file,
             aw_host,
             monthly,
+            naive_timezone,
         )
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
