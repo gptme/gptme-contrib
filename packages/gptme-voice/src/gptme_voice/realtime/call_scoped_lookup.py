@@ -134,10 +134,13 @@ def _ensure_private_dir(path: Path) -> None:
         current = current.parent
     for directory in reversed(missing):
         directory.mkdir(mode=0o700, exist_ok=True)
-    for directory in [current, *reversed(missing)]:
-        # An existing directory is used as-is otherwise: on the documented
-        # /tmp state dir another user could pre-create it world-writable and
-        # plant symlinks that our writes would follow.
+    # Only the receipt directory itself is ours to validate: either we just
+    # created it, or it already existed. Ancestors (e.g. /tmp) are never
+    # chmodded or ownership-checked.
+    owned = list(reversed(missing)) if missing else [path]
+    for directory in owned:
+        if directory.is_symlink():
+            raise PermissionError(f"receipt directory {directory} is a symlink")
         info = directory.stat()
         if info.st_uid != os.getuid():
             raise PermissionError(
@@ -580,12 +583,19 @@ class CallScopedLookup:
         self._persist(req.receipt)
 
         async with self._lock:
-            wrap_up_before_start = (
-                self._hung_up and self.hangup_policy is HangupPolicy.WRAP_UP
+            hung_up = self._hung_up
+            wrap_up_before_start = hung_up and (
+                self.hangup_policy is HangupPolicy.WRAP_UP
             )
         if wrap_up_before_start:
             # Outside the lock: _finish_cancelled -> _clear_active re-acquires it.
             return await self._finish_cancelled(req, on_completed)
+        if hung_up:
+            # The call ended between this request's promotion and the start of
+            # its inner lookup. Under COMPLETE_ACTIVE only the request that was
+            # running at hangup completes; this one was still queued then, so
+            # defer it instead of running a lookup after the call ended.
+            return await self._finish_deferred(req)
 
         def _progress(line: str, emitted_at: float) -> None:
             req.receipt.result = line
@@ -643,6 +653,16 @@ class CallScopedLookup:
         req.done.set()
         await self._clear_active(req)
         return result
+
+    async def _finish_deferred(self, req: _Request) -> ToolResult:
+        req.receipt.state = RequestState.DEFERRED
+        req.receipt.completed_at = self._now()
+        req.receipt.error = "deferred: call hung up before start"
+        self._persist(req.receipt)
+        req.result = _result_from_receipt(req.receipt)
+        req.done.set()
+        await self._clear_active(req)
+        return req.result
 
     async def _finish_failed(self, req: _Request, exc: BaseException) -> None:
         """Book-keep a request whose inner raised instead of returning."""

@@ -990,3 +990,59 @@ def test_planted_tmp_symlink_is_not_followed(tmp_path: Path) -> None:
     assert stat.S_IMODE(receipt_dir.stat().st_mode) == 0o700
     receipt = json.loads((receipt_dir / "req-0001.json").read_text())
     assert receipt["result"] == "ok"
+
+
+def test_state_dir_does_not_touch_existing_ancestors(tmp_path: Path) -> None:
+    """A missing state dir must not chmod or ownership-check its ancestors.
+
+    The documented default is /tmp/gptme-voice-call-state: if it does not
+    exist yet, the ancestor is /tmp (root-owned), and chmodding or rejecting
+    it either aborts the call or mutates an unrelated directory.
+    """
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="ok")
+
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent.chmod(0o755)
+    receipt_dir = parent / "state" / "companion-receipts" / "group-1"
+    adapter = CallScopedLookup(
+        identity=_identity(), inner=inner, receipt_dir=receipt_dir, clock=_Clock()
+    )
+    asyncio.run(adapter("q"))
+    assert stat.S_IMODE(receipt_dir.stat().st_mode) == 0o700
+    # The pre-existing ancestor keeps its mode.
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+
+
+def test_hangup_before_inner_start_defers_promoted_request(tmp_path: Path) -> None:
+    """A request promoted just before hangup must not run after the call.
+
+    hangup() sees ``inner_task is None`` for a promoted-but-not-yet-started
+    request and returns; _run must then defer it instead of running a full
+    lookup whose receipt a redial would later rewrite as interrupted.
+    """
+    calls: list[str] = []
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        calls.append(task)
+        return ToolResult(success=True, output="late")
+
+    adapter = _adapter(tmp_path, inner)
+
+    async def run():
+        req = adapter._admit_locked("promoted", None)
+        await adapter.hangup()
+        result = await adapter._run(req, "fast", None, None, None)
+        return result
+
+    result = asyncio.run(run())
+    assert calls == []
+    assert result.success is False
+    rows = {row.request_id: row for row in adapter.inspect()}
+    assert next(iter(rows.values())).state is RequestState.DEFERRED
