@@ -654,7 +654,8 @@ def test_sibling_checkout_with_shared_prefix_is_excluded(tmp_path: Path):
 
 
 @pytest.mark.parametrize("second", [None, "org/b"])
-def test_mirrored_observations_resolve_together(tmp_path: Path, second):
+@pytest.mark.parametrize("unrelated", [False, True])
+def test_mirrored_observations_resolve_together(tmp_path: Path, second, unrelated):
     sha = "a" * 40
     trajectory = tmp_path / "trajectory.jsonl"
     trajectory.touch()
@@ -666,6 +667,14 @@ def test_mirrored_observations_resolve_together(tmp_path: Path, second):
         )
         for length, repo in [(7, "org/a"), (10, second)]
     ]
+    if unrelated:
+        details.append(
+            build_deliverable_detail(
+                sha,
+                provenance_class="session_committed",
+                evidence={"source": "trajectory", "repo": "org/other"},
+            )
+        )
     for ordered in [details, details[::-1]]:
         values = [d["value"] for d in ordered]
         signals = {
@@ -684,7 +693,12 @@ def test_mirrored_observations_resolve_together(tmp_path: Path, second):
                 trajectory_path=trajectory,
                 repo_commits={"org/b": [sha], "org/a": [sha]},
             )
-        (detail,) = result.record.deliverable_details
+        products = result.record.deliverable_details
+        assert len(products) == len(set(result.record.deliverables)) == 1 + int(unrelated)
+        if unrelated:
+            (original,) = [d for d in products if d["value"] == sha]
+            assert original["evidence"]["repo"] == "org/other"
+        (detail,) = [d for d in products if d["provenance_class"] == "session_trailer_owned"]
         if second:
             assert "repo" not in detail
             assert detail["repo_candidates"] == ["org/a", "org/b"]
@@ -694,10 +708,11 @@ def test_mirrored_observations_resolve_together(tmp_path: Path, second):
             assert detail["evidence"]["repo"] == "org/a"
 
 
-def test_sha_like_filename_cannot_consume_a_discovery(tmp_path: Path):
+@pytest.mark.parametrize("length", [7, 40])
+def test_sha_like_filename_cannot_consume_a_discovery(tmp_path: Path, length):
     sha = "a" * 40
     result = _post_with_observed_commit(
-        tmp_path, sha[:7], {"source": "trajectory"}, {"org/a": [sha]}, kind="file"
+        tmp_path, sha[:length], {"source": "trajectory"}, {"org/a": [sha]}, kind="file"
     )
     observed, discovery = result.record.deliverable_details
     assert observed["kind"] == "file"

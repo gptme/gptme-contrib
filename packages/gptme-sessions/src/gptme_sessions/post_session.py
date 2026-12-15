@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -37,13 +36,12 @@ from .deliverables import (
     classify_commit_ownership,
     looks_like_sha,
     native_id_from_trajectory,
-    own_session_ids,
     parse_commit_deliverable,
     project_deliverable_details,
 )
 from .discovery import extract_project, extract_session_name
 from .failure_capture import capture_session_failure
-from .github_refs import resolve_repo_from_dir
+from .repo_commits import foreign_trailer_traj_deliverables, project_repo_commits
 from .lesson_events import load_gptme_lesson_events, load_lesson_events
 from .record import (
     KNOWN_REASONING_EFFORTS,
@@ -70,64 +68,6 @@ def _extract_traj_sha_prefixes(traj_deliverables: list[str]) -> set[str]:
     return {sha for entry in traj_deliverables if (sha := parse_commit_deliverable(entry)[0])}
 
 
-def _foreign_trailer_traj_deliverables(
-    traj_deliverables: list[str],
-    *,
-    session_id: str | None,
-    commit_trailers: Mapping[str, Sequence[str]] | None,
-    session_aliases: Sequence[str | None] = (),
-    repo_candidates: Mapping[str, list[str]],
-    trajectory_details: Sequence[Any],
-) -> set[str]:
-    """Trajectory commit entries whose Git-Session-Id names only other sessions.
-
-    A transcript can print another session's commit (a shared-checkout
-    rebase-replay, a serialized commit line from a sibling). An explicit
-    foreign trailer outranks having seen the SHA: the commit is that other
-    session's work even when replayed under a new SHA (gptme/gptme-contrib#3218).
-    Untagged commits and commits without trailer data keep trajectory credit.
-    """
-    if not session_id or not commit_trailers:
-        return set()
-    own = own_session_ids(session_id, session_aliases)
-    foreign: set[str] = set()
-    cache: dict[str, str | None] = {}
-    observed = {
-        d["value"]: d
-        for d in trajectory_details
-        if isinstance(d, dict) and isinstance(d.get("value"), str)
-    }
-    for entry in traj_deliverables:
-        if observed.get(entry, {}).get("kind") not in (None, "commit", "merge_commit"):
-            continue
-        for prefix in _extract_traj_sha_prefixes([entry]):
-            matches = [sha for sha in commit_trailers if sha.startswith(prefix)]
-            # A sibling and our own commit can share an abbreviation.
-            # Only narrow the search if a recorded checkout identifies a match.
-            if len(matches) > 1 and entry in observed:
-                recorded = [
-                    sha
-                    for sha in matches
-                    if any(
-                        _detail_repo_allows(observed[entry], repo, cache)
-                        for repo in repo_candidates.get(sha, [])
-                    )
-                ]
-                if recorded:
-                    matches = [
-                        sha for sha in matches if sha in recorded or sha not in repo_candidates
-                    ]
-            ids = {
-                str(v).strip().lower()
-                for sha in matches
-                for v in commit_trailers[sha] or []
-                if str(v).strip()
-            }
-            if ids and not (own & ids):
-                foreign.add(entry)
-    return foreign
-
-
 _SHALESS_PLACEHOLDER_PREFIX = "(commit output truncated) ["
 
 
@@ -143,127 +83,6 @@ def _commit_in_repo(repo: str, sha: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0
-
-
-_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-
-
-def _detail_repo_allows(
-    detail: Mapping[str, Any],
-    slug: str,
-    resolve_cache: dict[str, str | None],
-) -> bool:
-    """Whether a detail may take on the discovered commit's repository ``slug``.
-
-    A short SHA prefix alone does not prove the detail is that commit: the
-    same object can live in a submodule, fork mirror, or vendored tree. A
-    detail with no recorded repository may adopt ``slug``; a detail with one
-    may only when it names the same repository — a top-level ``repo`` slug,
-    or an ``evidence.repo`` slug or local checkout that resolves to it. An
-    unresolvable recorded repository is not a match: a mislabeled repo and
-    an unearned provenance upgrade are worse than a missed one.
-    """
-    recorded = detail.get("repo")
-    if not isinstance(recorded, str) or not recorded:
-        evidence = detail.get("evidence")
-        recorded = evidence.get("repo") if isinstance(evidence, Mapping) else None
-    if not isinstance(recorded, str) or not recorded:
-        return True
-    if not os.path.isabs(recorded) and _REPO_SLUG_RE.fullmatch(recorded):
-        resolved: str | None = recorded
-    else:
-        resolved = resolve_repo_from_dir(recorded, resolve_cache)
-    return resolved is not None and resolved.lower() == slug.lower()
-
-
-def _project_repo_commits(
-    details: list[dict[str, Any]],
-    discoveries: Mapping[str, list[str]],
-    trailers: Mapping[str, Sequence[str]] | None,
-) -> list[dict[str, Any]]:
-    """Resolve the object before assigning its repo. Never edit the raw signals."""
-    cache: dict[str, str | None] = {}
-    observations: dict[str, list[dict[str, Any]]] = {}
-    projected: list[dict[str, Any] | str] = []
-    standalone: dict[str, dict[str, Any]] = {}
-    caller = {"source": "caller", "validation": "git_session_id_trailer"}
-
-    def owned(detail: dict[str, Any], sha: str, repos: list[str]) -> dict[str, Any]:
-        result = {**detail, "sha": sha, "provenance_class": "session_trailer_owned"}
-        if len(repos) == 1:
-            result["repo"] = repos[0]
-        else:
-            result["repo_candidates"] = repos
-        return result
-
-    for detail in details:
-        value = detail["value"]
-        if detail.get("kind") not in (None, "commit", "merge_commit"):
-            projected.append(detail)
-            continue
-        prefix = detail.get("sha") or parse_commit_deliverable(value)[0]
-        if not isinstance(prefix, str) or not prefix:
-            projected.append(detail)
-            continue
-        prefix = prefix.lower()
-        matches = {}
-        for sha, repos in discoveries.items():
-            if sha.startswith(prefix):
-                allowed = [r for r in repos if _detail_repo_allows(detail, r, cache)]
-                if allowed:
-                    matches[sha] = allowed
-        if value in discoveries and not matches:
-            # The observed bare SHA belongs to another checkout. Preserve it
-            # and give the caller discovery a distinct legacy value.
-            repos = discoveries[value]
-            label = repos[0] if len(repos) == 1 else "trailer-owned"
-            extra = build_deliverable_detail(
-                f"{label} ({value})",
-                provenance_class="session_trailer_owned",
-                evidence=caller,
-                kind="commit",
-            )
-            standalone[value] = owned(extra, value, repos)
-        elif len(matches) > 1:
-            # Several distinct commits share the prefix. Keep each full SHA
-            # below, leaving the ambiguous observation in raw signals only.
-            continue
-        elif len(matches) == 1:
-            sha, repos = next(iter(matches.items()))
-            # Filtering foreign discoveries must not make an ambiguous
-            # prefix appear unique. A full SHA remains independently owned.
-            if len(prefix) < 40 and any(
-                other.startswith(prefix) and other not in discoveries for other in trailers or {}
-            ):
-                continue
-            evidence = detail.get("evidence")
-            if (
-                value == sha
-                and isinstance(evidence, Mapping)
-                and evidence.get("source") == "caller"
-            ):
-                standalone[sha] = owned({**detail, "evidence": caller.copy()}, sha, repos)
-            else:
-                if sha not in observations:
-                    projected.append(sha)
-                observations.setdefault(sha, []).append(owned(detail, sha, repos))
-            continue
-        projected.append(detail)
-
-    def resolve(sha: str) -> dict[str, Any]:
-        # A later block can identify a checkout or contradict an earlier block.
-        # Avoid selecting one mirror just because it happened to appear first.
-        entries = observations[sha]
-        specific = [d for d in entries if d.get("repo")]
-        if len({d["repo"] for d in specific}) > 1:
-            raw = build_deliverable_detail(
-                sha, provenance_class="session_trailer_owned", evidence=caller
-            )
-            return owned(raw, sha, discoveries[sha])
-        return min(specific or entries, key=lambda d: d["value"])
-
-    result = [resolve(d) if isinstance(d, str) else d for d in projected]
-    return result + [d for sha, d in standalone.items() if sha not in observations]
 
 
 def _placeholders_superseded_by_trailers(
@@ -1071,7 +890,7 @@ def post_session(
     # Set when a foreign-trailer exclusion changed what the reward may credit;
     # keeps the raw ``signals`` dict untouched for ``PostSessionResult.signals``.
     signals_after_exclusion: dict[str, Any] | None = None
-    foreign_traj = _foreign_trailer_traj_deliverables(
+    foreign_traj = foreign_trailer_traj_deliverables(
         traj_deliverables,
         session_id=session_id,
         commit_trailers=commit_trailers,
@@ -1344,7 +1163,7 @@ def post_session(
     )
 
     if discovered_repos:
-        deliverable_details = _project_repo_commits(
+        deliverable_details = project_repo_commits(
             deliverable_details, discovered_repos, commit_trailers
         )
         deliverables = [d["value"] for d in deliverable_details]
