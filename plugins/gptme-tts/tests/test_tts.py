@@ -302,6 +302,101 @@ def test_synthesize_openrouter_no_api_key(monkeypatch):
     assert tts_mod._synthesize_openrouter("hi") is None
 
 
+def _openrouter_response(status_code, content):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.content = content
+    return resp
+
+
+def test_synthesize_openrouter_4xx_logs_once_then_backs_off(monkeypatch, caplog):
+    """A bad key/voice gets one concise line, not a body dump per sentence (#3265)."""
+    import gptme_tts.tts as tts_mod
+
+    calls = []
+    body = (
+        b'{"error": {"message": "Invalid voice \'ringo\' for this model", '
+        b'"code": 400, "metadata": {"raw": "' + b"x" * 1000 + b'"}}}'
+    )
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json["input"])
+        return _openrouter_response(400, body)
+
+    now = [1000.0]
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr(tts_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(tts_mod, "_openrouter_failed_until", 0.0)
+    with caplog.at_level("DEBUG", logger="gptme_tts.tts"):
+        assert tts_mod._synthesize_openrouter("First sentence.") is None
+        assert tts_mod._synthesize_openrouter("Second sentence.") is None
+    assert calls == ["First sentence."]
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1
+    assert "400" in errors[0].getMessage()
+    assert "Invalid voice 'ringo' for this model" in errors[0].getMessage()
+    assert "x" * 100 not in caplog.text
+    assert "Error content" not in caplog.text
+
+    now[0] += tts_mod._SERVER_RETRY_SECONDS + 1
+    assert tts_mod._synthesize_openrouter("Third sentence.") is None
+    assert calls == ["First sentence.", "Third sentence."]
+
+
+def test_synthesize_openrouter_5xx_skips_chunk_only(monkeypatch, caplog):
+    """A transient 5xx skips that chunk without silencing later sentences."""
+    import gptme_tts.tts as tts_mod
+
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json["input"])
+        return _openrouter_response(502, b"<html>" + b"bad gateway " * 100 + b"</html>")
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr(tts_mod, "_openrouter_failed_until", 0.0)
+    with caplog.at_level("DEBUG", logger="gptme_tts.tts"):
+        assert tts_mod._synthesize_openrouter("One.") is None
+        assert tts_mod._synthesize_openrouter("Two.") is None
+    assert calls == ["One.", "Two."]
+    assert tts_mod._openrouter_failed_until == 0.0
+    assert all(len(r.getMessage()) < 300 for r in caplog.records)
+
+
+def test_synthesize_openrouter_connection_error_backs_off(monkeypatch, caplog):
+    """Offline: one warning per retry window, not one per queued sentence."""
+    import gptme_tts.tts as tts_mod
+    import requests
+
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json["input"])
+        raise requests.exceptions.ConnectionError("offline")
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr(tts_mod, "_openrouter_failed_until", 0.0)
+    with caplog.at_level("WARNING", logger="gptme_tts.tts"):
+        assert tts_mod._synthesize_openrouter("One.") is None
+        assert tts_mod._synthesize_openrouter("Two.") is None
+    assert calls == ["One."]
+    assert len(caplog.records) == 1
+
+
+def test_error_detail_collapses_html_and_truncates():
+    import gptme_tts.tts as tts_mod
+
+    html = b"<!DOCTYPE HTML>\n<html>\n  <body>" + b"y " * 500 + b"</body></html>"
+    detail = tts_mod._error_detail(html)
+    assert "\n" not in detail
+    assert len(detail) == tts_mod._ERROR_DETAIL_MAX_CHARS
+    assert tts_mod._error_detail(b"") == ""
+    assert tts_mod._error_detail(b'{"error": "quota exceeded"}') == "quota exceeded"
+
+
 def test_hooks_registered():
     """Test that TTS hooks are properly registered in the tool spec."""
     from gptme_tts.tts import tool
