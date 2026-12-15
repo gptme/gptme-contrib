@@ -640,3 +640,36 @@ def test_restart_recovers_suspended_group_without_touching_finite_or_closed(tmp_
             assert [finite_path.read_text(), closed_path.read_text()] == untouched
 
     asyncio.run(scenario())
+
+
+def test_local_disconnect_failure_still_archives_and_releases_active_leg(
+    tmp_path, monkeypatch
+):
+    from gptme_voice.realtime.server import VoiceServer
+
+    from .voice_fakes import _FakeRealtimeClient, _PeerWebSocket
+
+    async def scenario():
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+
+        class FailedReceiveClient(_FakeRealtimeClient):
+            async def disconnect(self, **kwargs):
+                raise RuntimeError("receive task: cannot send on closed websocket")
+
+        async def instructions(**kwargs):
+            return "You are Bob."
+
+        monkeypatch.setattr(server, "_build_session_instructions", instructions)
+        monkeypatch.setattr(
+            server, "_make_client", lambda *a, **k: FailedReceiveClient()
+        )
+        websocket = _PeerWebSocket("127.0.0.1", incoming=[])
+        try:
+            await server.handle_local_websocket(websocket)
+        except RuntimeError:
+            pass
+        assert server._active_call_group_legs == {}
+        assert server._load_recent_call("local") is not None
+
+    asyncio.run(scenario())

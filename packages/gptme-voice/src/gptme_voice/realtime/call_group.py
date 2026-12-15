@@ -22,9 +22,7 @@ def start_bridge_call_group(server: "VoiceServer", caller_id: str) -> str:
         server._pending_post_calls.pop(caller_id, None)
         manifest = None
     group = server._pending_call_groups.setdefault(caller_id, f"live-{time.time_ns()}")
-    pending_unit = server._pending_post_calls.pop(caller_id, None)
-    if pending_unit:
-        server._cancel_post_call_schedule(pending_unit)
+
     if manifest:
         # Cancelling the systemd follow-up does not stop manifest polling.
         # No deadline may elapse while this leg is active; teardown writes a

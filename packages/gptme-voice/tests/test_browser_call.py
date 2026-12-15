@@ -962,8 +962,16 @@ def test_loaded_conversation_cancels_followup_before_provider_connect(
     server._write_call_group_manifest(
         caller_id=caller, call_group_id="resumed-group", record_paths=[]
     )
+    import threading
+
     cancelled = []
-    monkeypatch.setattr(server, "_cancel_post_call_schedule", cancelled.append)
+    loop_thread = threading.get_ident()
+
+    def cancel(unit):
+        assert threading.get_ident() != loop_thread
+        cancelled.append(unit)
+
+    monkeypatch.setattr(server, "_cancel_post_call_schedule", cancel)
 
     async def fetch(*args, **kwargs):
         return ConversationContext(

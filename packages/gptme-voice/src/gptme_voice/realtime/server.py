@@ -2211,6 +2211,15 @@ class VoiceServer:
 
         return start_bridge_call_group(self, caller_id)
 
+    async def _start_browser_bridge_call_group(self, caller_id: str) -> str:
+        group = self._start_bridge_call_group(caller_id)
+        pending_unit = self._pending_post_calls.pop(caller_id, None)
+        if pending_unit:
+            await asyncio.get_running_loop().run_in_executor(
+                None, self._cancel_post_call_schedule, pending_unit
+            )
+        return group
+
     async def _consume_recent_call(
         self, caller_id: str | None, *, consume: bool = True
     ) -> RecentCallRecord | None:
@@ -3792,14 +3801,16 @@ class VoiceServer:
     async def _disconnect_realtime_client(
         self, realtime_client: OpenAIRealtimeClient
     ) -> None:
-        """Drain late transcript events briefly before closing the provider socket."""
-
-        await realtime_client.disconnect(
-            drain_timeout_seconds=_CALL_END_DRAIN_TIMEOUT_SECONDS,
-            idle_timeout_seconds=_CALL_END_IDLE_TIMEOUT_SECONDS,
-            commit_audio=True,
-            stop_audio_output=True,
-        )
+        """Drain late transcripts without letting provider errors skip archival."""
+        try:
+            await realtime_client.disconnect(
+                drain_timeout_seconds=_CALL_END_DRAIN_TIMEOUT_SECONDS,
+                idle_timeout_seconds=_CALL_END_IDLE_TIMEOUT_SECONDS,
+                commit_audio=True,
+                stop_audio_output=True,
+            )
+        except Exception:
+            logger.exception("Provider disconnect failed; continuing call finalization")
 
     async def _send_local_audio(self, websocket, audio_data: bytes):
         """Send audio to local client."""
