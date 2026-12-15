@@ -69,7 +69,7 @@ def load_lesson_events(
         return []
 
     events: list[dict[str, Any]] = []
-    for line in raw.splitlines():
+    for line in raw.split("\n"):
         line = line.strip()
         if not line:
             continue
