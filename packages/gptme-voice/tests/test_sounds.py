@@ -6,20 +6,24 @@ original 0.45 amplitude was reported as "very loud" on a real call
 """
 
 import audioop
+import cmath
+import itertools
 import math
 import struct
 
+import pytest
 from gptme_voice.realtime import sounds
 
 SAMPLE_RATE = sounds.SAMPLE_RATE
 
 # Cues must stay above this floor so a future "fix" cannot silence them.
 _MIN_AUDIBLE_RMS = 0.02
+_PHONE_BANDS = range(300, 3400, 200)
 
 
 def _peak(pcm: bytes) -> float:
     samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
-    return max(abs(s) for s in samples) / 32767.0
+    return float(max(abs(s) for s in samples)) / 32767.0
 
 
 def _rms(pcm: bytes) -> float:
@@ -127,7 +131,6 @@ def test_read_cue_is_short_quiet_and_distinct_from_dispatch() -> None:
     # 2026-12-14 caller: the file-read sound was "the same sound effect" as
     # subagent startup; reads now get a soft rustle, not the rising tone pair.
     pcm = sounds.READ_CUE_PCM
-    assert 0 < len(pcm) / (SAMPLE_RATE * 2) <= 0.18
     assert pcm not in (
         sounds.DISPATCH_CUE_PCM,
         sounds.TIMEOUT_CUE_PCM,
@@ -137,8 +140,86 @@ def test_read_cue_is_short_quiet_and_distinct_from_dispatch() -> None:
     for audio in (pcm, audioop.ulaw2lin(sounds.READ_CUE_MULAW, 2)):
         assert _peak(audio) <= sounds.DISPATCH_CUE_MAX_PEAK
         assert _MIN_AUDIBLE_RMS <= _rms(audio) <= sounds.DISPATCH_CUE_MAX_RMS
-    assert sounds.READ_CUE_PCM == sounds._gen_pcm_rustle(
-        45, sounds._READ_AMPLITUDE, seed=1
-    ) + sounds._gen_pcm_silence(25) + sounds._gen_pcm_rustle(
-        60, sounds._READ_AMPLITUDE, seed=7
-    )
+
+
+@pytest.mark.parametrize("name", sorted(sounds.PCM_CUES))
+def test_voice_assets_and_wire_format(name: str) -> None:
+    pcm = sounds.PCM_CUES[name]
+    mulaw = sounds.MULAW_CUES[name]
+    assert pcm == getattr(sounds, f"{name.upper()}_CUE_PCM") == sounds._load_pcm(name)
+    assert mulaw == getattr(sounds, f"{name.upper()}_CUE_MULAW")
+    assert mulaw == audioop.lin2ulaw(pcm, 2)
+    bounds = (0.34, 0.45) if name == "read" else (0.08, 0.25)
+    assert bounds[0] <= len(mulaw) / SAMPLE_RATE <= bounds[1]
+    assert len(pcm) == 2 * len(mulaw)
+    for audio in (pcm, audioop.ulaw2lin(mulaw, 2)):
+        assert audio[:2] == audio[-2:] == b"\0\0"
+        assert _peak(audio) <= sounds.DISPATCH_CUE_MAX_PEAK
+        assert _MIN_AUDIBLE_RMS <= _rms(audio) <= 0.05
+
+
+def _phone_profile(mulaw: bytes) -> list[float]:
+    """Fraction of energy in each time/frequency cell heard on a phone.
+
+    Use 20 ms frames and coarse 200 Hz bands. Ignore phase, absolute gain
+    and energy outside 300–3400 Hz, which can't reliably distinguish cues.
+    """
+    samples = struct.unpack(f"<{len(mulaw)}h", audioop.ulaw2lin(mulaw, 2))
+    frame_size = SAMPLE_RATE // 50
+    cells = []
+    for start in range(0, len(samples), frame_size):
+        frame = samples[start : start + frame_size]
+        for band in _PHONE_BANDS:
+            energy = 0.0
+            for hz in range(band, min(band + 200, 3400), 50):
+                step = cmath.exp(-2j * math.pi * hz / SAMPLE_RATE)
+                value = 0j
+                for sample in frame:
+                    value = sample + step * value
+                energy += abs(value) ** 2
+            cells.append(energy)
+    total = sum(cells)
+    # One side of the real signal's spectrum. Even the rustle must survive.
+    assert 2 * total / frame_size > 0.8 * sum(x * x for x in samples)
+    return [cell / total for cell in cells]
+
+
+def test_read_rustle_is_soft_after_phone_encoding() -> None:
+    # The raspy version put 26% of its phone-band energy above 1.5 kHz
+    # and 85% there in the first 40 ms. Check the paper edge separately
+    # so a longer, darker sweep can't mask a scratchy attack.
+    def upper_fraction(mulaw: bytes) -> float:
+        return sum(
+            energy
+            for band, energy in zip(
+                itertools.cycle(_PHONE_BANDS), _phone_profile(mulaw)
+            )
+            if band >= 1500
+        )
+
+    read = sounds.READ_CUE_MULAW
+    assert upper_fraction(read) < 0.08
+    assert upper_fraction(read[: SAMPLE_RATE * 40 // 1000]) < 0.20
+
+
+def test_camera_release_and_return_survive_phone_encoding() -> None:
+    pcm = audioop.ulaw2lin(sounds.CAMERA_CUE_MULAW, 2)
+
+    def level(start_ms: int, end_ms: int) -> float:
+        stride = 2 * SAMPLE_RATE // 1000
+        return _rms(pcm[start_ms * stride : end_ms * stride])
+
+    # A short release, quiet exposure, then the curtain and mirror return.
+    release = level(0, 45)
+    assert level(45, 75) < 0.25 * release
+    assert min(release, level(75, 120), level(120, 180)) >= _MIN_AUDIBLE_RMS
+
+
+def test_distinct_after_phone_encoding() -> None:
+    profiles = {name: _phone_profile(data) for name, data in sounds.MULAW_CUES.items()}
+    for a, b in itertools.combinations(profiles, 2):
+        overlap = sum(min(x, y) for x, y in zip(profiles[a], profiles[b]))
+        # A camera look and a subagent start must both stand out from a read.
+        pair = {a, b}
+        limit = 0.20 if pair in ({"read", "dispatch"}, {"read", "camera"}) else 0.65
+        assert overlap < limit, (a, b, overlap)

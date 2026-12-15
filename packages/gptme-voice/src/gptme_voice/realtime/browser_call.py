@@ -378,10 +378,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 if wrap_result
                 else realtime_client.inject_message
             ),
-            on_dispatch=server._make_sound_cue_callback(websocket, "dispatch"),
-            on_timeout=server._make_sound_cue_callback(websocket, "timeout"),
-            on_cancel=server._make_sound_cue_callback(websocket, "cancel"),
-            on_activity=server._make_sound_cue_callback(websocket, "read"),
+            on_cue=server._make_sound_cue_callback(websocket),
             on_hangup=_browser_hangup,
             # A handoff writes this process's handoff state: not for tenants.
             on_handoff=(

@@ -1,9 +1,13 @@
 """Tests for AudioConverter format conversion."""
 
 import audioop
+import base64
+import json
 import math
 import struct
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from gptme_voice.realtime.audio import AudioConverter
 
 
@@ -116,3 +120,37 @@ class TestTwilioToOpenai:
         pcm_back = converter.twilio_to_openai(mulaw)
         # Length should be ~same as original (minor rounding in ratecv is OK)
         assert abs(len(pcm_back) - len(pcm_original)) <= 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_speech", [False, True])
+async def test_local_client_plays_cue_at_original_speed(monkeypatch, during_speech):
+    from gptme_voice.realtime import client, sounds
+
+    monkeypatch.setattr(client, "pyaudio", MagicMock(), raising=False)
+    monkeypatch.setattr(client, "PYAUDIO_AVAILABLE", True)
+    player = client.LocalVoiceTest()
+    player.running = True
+    player._playing = during_speech
+    pcm = sounds.PCM_CUES["read"]
+    message = json.dumps(
+        {
+            "type": "sound_cue",
+            "audio": base64.b64encode(pcm).decode("ascii"),
+            "sample_rate": sounds.SAMPLE_RATE,
+        }
+    )
+    ws = AsyncMock()
+    ws.recv.return_value = message
+    stream = player.audio.open.return_value
+
+    def write(clip):
+        assert player._playing
+        player.running = False
+        # 8 kHz to 24 kHz. Each original sample survives at every third frame.
+        assert memoryview(clip).cast("h")[::3] == memoryview(pcm).cast("h")
+
+    stream.write.side_effect = write
+    await player._receive_audio(ws)
+    stream.write.assert_called_once()
+    assert player._playing is during_speech

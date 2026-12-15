@@ -29,16 +29,28 @@ DEFAULT_SOUNDS: dict[str, str] = {
     "commit": "chime_clean_ring",
     "push": "chime_complex_ring",
     "pr_open": "chime_improved",
-    "error": "chime_beating",
+    "error": "error",
     "tool:read": "page_turn",
     "tool:search": "page_turn",
     "tool:write": "file_write",
     "tool:shell": "seashell_click",
     "tool:test": "drilling",
     "tool:web": "page_turn",
-    "tool:agent": "sawing",
+    "tool:agent": "dispatch",
     "tool:other": "sawing",
 }
+
+
+def sound_mapping(sounds_dir: Path | None, overrides: dict[str, str] | None) -> dict[str, str]:
+    """Resolve defaults once against the installed gptme, then honor explicit overrides."""
+    mapping = DEFAULT_SOUNDS.copy()
+    if sounds_dir is not None:
+        for key, legacy in (("tool:agent", "sawing"), ("error", "chime_beating")):
+            preferred = sounds_dir / f"{mapping[key]}.wav"
+            if not preferred.is_file() and (sounds_dir / f"{legacy}.wav").is_file():
+                mapping[key] = legacy
+    mapping.update(overrides or {})
+    return mapping
 
 
 def sound_key(event: AgentEvent) -> str:
@@ -99,7 +111,7 @@ class SoundPlayer:
         spawn: Callable[[list[str]], subprocess.Popen | None] | None = None,
     ) -> None:
         self.sounds_dir = sounds_dir
-        self.mapping = {**DEFAULT_SOUNDS, **(mapping or {})}
+        self.mapping = sound_mapping(sounds_dir, mapping)
         self.volume = volume
         self.agent_volume = agent_volume or {}
         self.min_gap = min_gap

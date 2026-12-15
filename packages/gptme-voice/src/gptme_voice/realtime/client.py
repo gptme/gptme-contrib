@@ -7,6 +7,7 @@ the microphone and speaker directly.
 """
 
 import asyncio
+import audioop
 import base64
 import json
 import sys
@@ -156,10 +157,24 @@ class LocalVoiceTest:
                 elif data.get("type") == "sound_cue":
                     audio_b64 = data.get("audio", "")
                     if audio_b64:
+                        # Cues are complete PCM16 clips, usually 8 kHz. Writing
+                        # these directly to the speech stream plays at 3x speed.
+                        pcm = base64.b64decode(audio_b64)
+                        rate = data.get("sample_rate", self.SAMPLE_RATE)
+                        if rate == 8000:
+                            pcm, _ = audioop.ratecv(
+                                pcm, 2, self.CHANNELS, 8000, self.SAMPLE_RATE, None
+                            )
+                        elif rate != self.SAMPLE_RATE:
+                            continue
+                        was_playing = self._playing
                         self._playing = True
-                        stream.write(base64.b64decode(audio_b64))
-                        self._playing = False
-                        self._play_ended_at = time.monotonic()
+                        try:
+                            stream.write(pcm)
+                        finally:
+                            self._playing = was_playing
+                            if not was_playing:
+                                self._play_ended_at = time.monotonic()
                 elif data.get("type") == "audio_end":
                     self._playing = False
                     self._play_ended_at = time.monotonic()

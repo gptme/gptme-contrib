@@ -67,6 +67,38 @@ def test_plays_mapped_sound(tmp_path, monkeypatch):
     assert spawned[0][3].endswith("bell.wav")
 
 
+def test_agent_and_error_prefer_shared_cues(tmp_path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/" + cmd)
+    (tmp_path / "chime_beating.wav").touch()
+    player, spawned, _, _ = make(tmp_path)
+    assert player.handle(ev("tool", "agent")) == "dispatch"
+    assert player.handle(ev("error")) == "error"
+    assert spawned[0][-1] == str(tmp_path / "dispatch.wav")
+    assert spawned[1][-1] == str(tmp_path / "error.wav")
+
+
+def test_legacy_defaults_match_list_and_dry_run(tmp_path):
+    for name in ("sawing", "chime_beating"):
+        (tmp_path / f"{name}.wav").touch()
+    args = ["sound", "--sounds-dir", str(tmp_path)]
+    runner = CliRunner()
+    listed = runner.invoke(main, [*args, "--list"])
+    assert listed.exit_code == 0
+    names = dict(line.split() for line in listed.output.splitlines())
+    assert names["tool:agent"] == "sawing"
+    assert names["error"] == "chime_beating"
+    lines = "\n".join([ev("tool", "agent").to_json(), ev("error").to_json()])
+    preview = runner.invoke(main, [*args, "--dry-run"], input=lines)
+    assert preview.exit_code == 0
+    assert [line.split()[-1] for line in preview.output.splitlines()] == ["sawing", "chime_beating"]
+
+    # Explicit names (even a missing sound) and silence bypass the defaults.
+    player = SoundPlayer(tmp_path, mapping={"tool:agent": "dispatch", "error": ""}, dry_run=True)
+    assert player.handle(ev("tool", "agent")) == "dispatch"
+    assert player.handle(ev("error")) is None
+    assert player.last_status == "silent"
+
+
 def test_tool_burst_is_throttled_but_milestones_are_not(tmp_path, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/" + cmd)
     player, spawned, _procs, clock = make(tmp_path, min_gap=0.5)
