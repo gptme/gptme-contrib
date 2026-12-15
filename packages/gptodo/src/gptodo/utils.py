@@ -42,7 +42,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
-from gptodo.gate import parse_gate, validate_gate, validate_value
+from gptodo.gate import checkable_waiting_for, parse_gate, validate_gate, validate_value
 
 logger = logging.getLogger(__name__)
 
@@ -357,35 +357,6 @@ def resolve_known_frontmatter_fields(repo_root: Path | None = None) -> set[str]:
     return fields
 
 
-_TASK_ID_RE = re.compile(r"[\w.-]+")
-_CHECKABLE_WAIT_TYPES = frozenset({"pr_ci", "pr_merged", "comment", "time", "task"})
-
-
-def _checkable_waiting_for(value: Any, task_exists: Optional[Callable[[str], bool]] = None) -> bool:
-    """Whether ``waiting_for`` names something ``gate sweep`` can evaluate.
-
-    Mirrors ``gate_watch._waiting_for_check``: a structured ``{type, ref}``
-    mapping of a known type, or a bare string naming an existing task (the
-    sweep resolves a bare string only when that task file exists). Prose such
-    as ``"maintainer reply"`` or ``"PR #815 review"`` is uncheckable.
-
-    *task_exists* answers whether a task id has a file. Without it (no task
-    tree to consult) a bare id-shaped string is given the benefit of the
-    doubt, so a one-word prose wait like ``erik`` is only caught when the
-    caller passes it, as ``gptodo lint`` does.
-    """
-    if isinstance(value, list):
-        return any(_checkable_waiting_for(item, task_exists) for item in value)
-    if isinstance(value, dict):
-        return str(value.get("type", "task")) in _CHECKABLE_WAIT_TYPES and bool(value.get("ref"))
-    if isinstance(value, str):
-        ref = value.strip()
-        if _TASK_ID_RE.fullmatch(ref) is None:
-            return False
-        return task_exists(ref) if task_exists is not None else True
-    return False
-
-
 def lint_frontmatter_fields(
     metadata: Dict[str, Any],
     known_fields: Optional[Set[str]] = None,
@@ -422,10 +393,10 @@ def lint_frontmatter_fields(
         # is itself an unknown field, so it must not silence this warning.
         # Prose ``waiting_for`` ("maintainer reply") is reported by the sweep
         # as uncheckable, so it does not count either; see
-        # :func:`_checkable_waiting_for`.
+        # :func:`gptodo.gate.checkable_waiting_for`.
         conditions = ("gate", "probe", "wait", "depends", "requires")
         if not any(metadata.get(field) for field in conditions) and not (
-            _checkable_waiting_for(metadata.get("waiting_for"), task_exists)
+            checkable_waiting_for(metadata.get("waiting_for"), task_exists)
         ):
             findings.append(
                 (
