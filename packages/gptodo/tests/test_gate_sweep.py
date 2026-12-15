@@ -39,7 +39,7 @@ def _meta(path: Path) -> dict[str, Any]:
     return frontmatter.load(path).metadata
 
 
-def _fetcher(states: dict[tuple[str, str, int], str | None], calls: list | None = None):
+def _fetcher(states: dict[tuple[str, str, int, str], str | None], calls: list | None = None):
     def fetch(keys):
         if calls is not None:
             calls.append(list(keys))
@@ -54,7 +54,11 @@ def test_pr_and_issue_refs_batched_into_one_call(tmp_path: Path) -> None:
     _write(tasks, "b", gate={"kind": "issue", "ref": "https://github.com/O/R/issues/2"})
     _write(tasks, "c", gate={"kind": "pr", "ref": "o/r#3"})
     calls: list = []
-    states = {("o", "r", 1): "MERGED", ("o", "r", 2): "OPEN", ("o", "r", 3): None}
+    states = {
+        ("o", "r", 1, "pr"): "MERGED",
+        ("o", "r", 2, "issue"): "OPEN",
+        ("o", "r", 3, "pr"): None,
+    }
     receipts = {r.task: r for r in sweep(tasks, now=NOW, github_fetcher=_fetcher(states, calls))}
     assert len(calls) == 1 and len(calls[0]) == 3
     assert receipts["a"].result == "resolved" and receipts["a"].action == "release"
@@ -71,7 +75,9 @@ def test_pr_and_issue_refs_batched_into_one_call(tmp_path: Path) -> None:
 def test_apply_releases_resolved_gate(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "a", gate={"kind": "pr", "ref": "o/r#1"}, waiting_for="PR merge")
-    [r] = sweep(tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 1): "CLOSED"}))
+    [r] = sweep(
+        tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 1, "pr"): "CLOSED"})
+    )
     assert r.applied
     meta = _meta(tasks / "a.md")
     assert meta["state"] == "todo"
@@ -162,7 +168,7 @@ def test_timeout_escalates_once(tmp_path: Path) -> None:
 def test_timeout_drop_cancels_with_notice(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "x", gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"})
-    [r] = sweep(tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 9): "OPEN"}))
+    [r] = sweep(tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 9, "pr"): "OPEN"}))
     assert r.result == "timeout" and r.action == "drop" and r.applied
     post = frontmatter.load(tasks / "x.md")
     assert post.metadata["state"] == "cancelled"
@@ -186,12 +192,15 @@ def test_non_waiting_tasks_are_ignored(tmp_path: Path) -> None:
 
 
 def test_graphql_query_and_partial_errors() -> None:
-    keys = [("o", "r", 1), ("o", "gone", 2)]
+    keys = [("o", "r", 1, "pr"), ("o", "gone", 2, "pr")]
     query = build_graphql_query(keys)
     assert 'r0: repository(owner: "o", name: "r")' in query
     assert "issueOrPullRequest(number: 2)" in query
     payload = {
-        "data": {"r0": {"issueOrPullRequest": {"state": "MERGED"}}, "r1": None},
+        "data": {
+            "r0": {"issueOrPullRequest": {"__typename": "PullRequest", "state": "MERGED"}},
+            "r1": None,
+        },
         "errors": [{"message": "Could not resolve to a Repository"}],
     }
 
@@ -199,14 +208,36 @@ def test_graphql_query_and_partial_errors() -> None:
         return subprocess.CompletedProcess(args[0], 1, json.dumps(payload), "")
 
     assert fetch_github_states(keys, runner=runner) == {
-        ("o", "r", 1): "MERGED",
-        ("o", "gone", 2): None,
+        ("o", "r", 1, "pr"): "MERGED",
+        ("o", "gone", 2, "pr"): None,
     }
 
     def broken(*args: Any, **kwargs: Any):
         raise OSError("no gh")
 
-    assert fetch_github_states(keys, runner=broken) == {("o", "r", 1): None, ("o", "gone", 2): None}
+    assert fetch_github_states(keys, runner=broken) == {
+        ("o", "r", 1, "pr"): None,
+        ("o", "gone", 2, "pr"): None,
+    }
+
+
+def test_graphql_typename_mismatch_stays_unknown() -> None:
+    """A closed Issue must not resolve a ``pr`` gate (and vice versa)."""
+    keys = [("o", "r", 1, "pr"), ("o", "r", 2, "issue")]
+    payload = {
+        "data": {
+            "r0": {"issueOrPullRequest": {"__typename": "Issue", "state": "CLOSED"}},
+            "r1": {"issueOrPullRequest": {"__typename": "PullRequest", "state": "MERGED"}},
+        }
+    }
+
+    def runner(*args: Any, **kwargs: Any):
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(payload), "")
+
+    assert fetch_github_states(keys, runner=runner) == {
+        ("o", "r", 1, "pr"): None,
+        ("o", "r", 2, "issue"): None,
+    }
 
 
 def test_cli_sweep_and_show_receipt(tmp_path: Path) -> None:
@@ -249,7 +280,7 @@ def test_apply_preserves_concurrent_gate_edits(tmp_path: Path) -> None:
                 "gate": {"kind": "pr", "ref": "o/r#2", "deadline": FUTURE, "on_timeout": "escalate"}
             },
         )
-        return {("o", "r", 1): "CLOSED"}
+        return {("o", "r", 1, "pr"): "CLOSED"}
 
     [result] = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
     assert _meta(path)["state"] == "waiting"
@@ -295,13 +326,19 @@ def test_waiting_lint_warns_on_missing_condition_and_unread_review_by() -> None:
     for condition in (
         {"gate": {"kind": "time", "deadline": FUTURE}},
         {"probe": "true"},
-        {"ref": "o/r#1"},
-        {"deadline": FUTURE},
         {"depends": ["other"]},
+        {"waiting_for": "PR merge"},
     ):
         assert not any(
             field == "waiting_for"
             for _, field, _ in lint_frontmatter_fields({"state": "waiting", **condition})
+        )
+    # A top-level ``ref``/``deadline`` is not read by ``gate sweep`` and is an
+    # unknown field, so it must not silence the missing-condition warning.
+    for orphan in ({"ref": "o/r#1"}, {"deadline": FUTURE}):
+        assert any(
+            field == "waiting_for" and severity == "warn-waiting"
+            for severity, field, _ in lint_frontmatter_fields({"state": "waiting", **orphan})
         )
     assert not any(
         severity in {"warn-unread", "warn-waiting"}
@@ -329,7 +366,7 @@ def test_concurrent_timeout_change_never_applies_old_policy(tmp_path: Path) -> N
             raw = dict(_meta(path)["gate"])
             raw.update(ref="o/r#2", deadline=FUTURE, default="new action")
             mutate_task(path, patch={"gate": raw})
-        return {("o", "r", 1): "OPEN"}
+        return {("o", "r", 1, "pr"): "OPEN"}
 
     results = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
     assert len(results) == 3
@@ -353,7 +390,7 @@ def test_drop_preserves_concurrent_body_only_edit(tmp_path: Path) -> None:
 
     def fetch(keys):
         mutate_task(path, changes=[("set_body", "", "Fresh human note")])
-        return {("o", "r", 1): "OPEN"}
+        return {("o", "r", 1, "pr"): "OPEN"}
 
     [result] = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
     assert result.applied
@@ -461,3 +498,69 @@ def test_uncheckable_event_never_applies_timeout_policy(tmp_path: Path, monkeypa
     assert result.result == "uncheckable"
     assert not result.applied
     assert _meta(path)["state"] == "waiting"
+
+
+def test_pr_gate_pointing_at_issue_stays_waiting(tmp_path: Path) -> None:
+    """End-to-end: the real GraphQL path rejects a type mismatch, not just fetch."""
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "wrong-type", gate={"kind": "pr", "ref": "o/r#1"})
+    payload = {
+        "data": {
+            "r0": {"issueOrPullRequest": {"__typename": "Issue", "state": "CLOSED"}},
+        }
+    }
+
+    def runner(*args: Any, **kwargs: Any):
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(payload), "")
+
+    [result] = sweep(
+        tasks,
+        apply=True,
+        now=NOW,
+        github_fetcher=lambda keys: fetch_github_states(keys, runner=runner),
+    )
+    assert result.result == "error"
+    assert not result.applied
+    assert _meta(path)["state"] == "waiting"
+
+
+def test_gate_sweep_imports_without_fcntl() -> None:
+    """``import fcntl`` is POSIX-only; the module must import on Windows."""
+    import os
+    import sys
+
+    import gptodo
+
+    src_dir = Path(gptodo.__file__).resolve().parents[1]
+    # Pre-load the dependencies that still import fcntl themselves, then block
+    # fcntl and import gate_sweep: its own guard must catch the ImportError.
+    code = (
+        "import sys, types\n"
+        "stub = types.ModuleType('fcntl')\n"
+        "stub.LOCK_EX, stub.LOCK_UN = 2, 8\n"
+        "stub.flock = lambda *a, **k: None\n"
+        "sys.modules['fcntl'] = stub\n"
+        "import gptodo.lifecycle, gptodo.gate_watch, gptodo.utils\n"
+        "del sys.modules['fcntl']\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'fcntl':\n"
+        "            raise ImportError('blocked')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "import gptodo.gate_sweep as gs\n"
+        "assert gs._HAVE_FLOCK is False, gs._HAVE_FLOCK\n"
+        "with gs._locked(__import__('pathlib').Path('scratch-lock')):\n"
+        "    pass\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(src_dir), env.get("PYTHONPATH", "")] if env.get("PYTHONPATH") else [str(src_dir)]
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [sys.executable, "-c", code], cwd=tmp, env=env, capture_output=True, text=True
+        )
+    assert proc.returncode == 0, proc.stderr

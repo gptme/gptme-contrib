@@ -33,7 +33,14 @@ failing probe reads as still waiting, never as resolved.
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+
+    _HAVE_FLOCK = True
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None  # type: ignore[assignment]
+    _HAVE_FLOCK = False
+
 import json
 import os
 import subprocess
@@ -55,9 +62,14 @@ RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
 DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
 GRAPHQL_BATCH = 50
 
-GithubKey = tuple[str, str, int]
-# Maps (owner, repo, number) to the GitHub state, or None when unknown.
+# (owner, repo, number, kind) — kind is the gate kind value ("pr" or "issue").
+# The kind is part of the key so a ref of the wrong GitHub type cannot resolve
+# a gate (a closed Issue is not a closed PR).
+GithubKey = tuple[str, str, int, str]
+# Maps a key to the GitHub state, or None when unknown.
 GithubFetcher = Callable[[list[GithubKey]], dict[GithubKey, str | None]]
+
+_GRAPHQL_TYPENAMES = {GateKind.PR.value: "PullRequest", GateKind.ISSUE.value: "Issue"}
 
 
 @dataclass
@@ -94,7 +106,7 @@ def _parse_iso(value: Any) -> datetime | None:
 
 
 def _norm_key(key: GithubKey) -> GithubKey:
-    return key[0].lower(), key[1].lower(), key[2]
+    return key[0].lower(), key[1].lower(), key[2], key[3]
 
 
 # --- receipts ---------------------------------------------------------------
@@ -163,11 +175,13 @@ def _locked(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(path.name + ".lock")
     with open(lock, "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        if _HAVE_FLOCK:
+            fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            if _HAVE_FLOCK:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def store_receipts(path: Path, receipts: list[Receipt]) -> None:
@@ -193,8 +207,10 @@ def store_receipts(path: Path, receipts: list[Receipt]) -> None:
 
 def build_graphql_query(keys: list[GithubKey]) -> str:
     fields = []
-    for i, (owner, repo, number) in enumerate(keys):
+    for i, (owner, repo, number, _kind) in enumerate(keys):
         # parse_github_ref restricts owner/repo to [\w.-]+; json.dumps quotes them.
+        # __typename is retained so a ref of the wrong GitHub type (an Issue for
+        # a ``pr`` gate) is rejected instead of read as a PR state.
         fields.append(
             f"r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(repo)}) "
             f"{{ issueOrPullRequest(number: {int(number)}) "
@@ -232,7 +248,14 @@ def fetch_github_states(
         for i, key in enumerate(batch):
             repo = data.get(f"r{i}")
             item = repo.get("issueOrPullRequest") if isinstance(repo, dict) else None
-            state = item.get("state") if isinstance(item, dict) else None
+            if not isinstance(item, dict):
+                continue
+            # A ref of the wrong type (e.g. an Issue named by a ``pr`` gate)
+            # must stay unknown: a closed Issue is not a closed PR.
+            typename = item.get("__typename")
+            if typename and typename != _GRAPHQL_TYPENAMES.get(key[3]):
+                continue
+            state = item.get("state")
             states[key] = state if isinstance(state, str) else None
     return states
 
@@ -245,7 +268,10 @@ _RESOLVED_STATES = {GateKind.PR: {"MERGED", "CLOSED"}, GateKind.ISSUE: {"CLOSED"
 def _github_key(gate: Gate) -> GithubKey | None:
     if gate.kind in _RESOLVED_STATES and gate.ref:
         parsed = parse_github_ref(gate.ref)
-        return _norm_key(parsed) if parsed else None
+        if not parsed:
+            return None
+        owner, repo, number = parsed
+        return _norm_key((owner, repo, number, gate.kind.value))
     return None
 
 

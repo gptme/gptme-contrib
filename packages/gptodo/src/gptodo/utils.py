@@ -380,11 +380,12 @@ def lint_frontmatter_fields(
         known_fields = KNOWN_FRONTMATTER_FIELDS
     findings: List[Tuple[str, str, str]] = []
     if metadata.get("state") == "waiting":
+        # Only fields the sweep actually reads count as a condition. A
+        # top-level ``ref``/``deadline`` is not consumed by ``gate sweep`` and
+        # is itself an unknown field, so it must not silence this warning.
         conditions = (
             "gate",
-            "ref",
             "probe",
-            "deadline",
             "wait",
             "depends",
             "requires",
@@ -395,7 +396,8 @@ def lint_frontmatter_fields(
                 (
                     "warn-waiting",
                     "waiting_for",
-                    "Waiting task has no gate, ref, probe, deadline or explicit wait condition.",
+                    "Waiting task has no gate, probe or explicit wait condition "
+                    "(top-level ref/deadline are not read; use gate.ref/gate.deadline).",
                 )
             )
         if metadata.get("review_by"):
@@ -1698,8 +1700,7 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
                 info = None
         except (OSError, RuntimeError) as e:
             raise ValueError(
-                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} "
-                f"cannot be resolved: {e}"
+                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} cannot be resolved: {e}"
             ) from e
         # Unavailable stat identity (including missing directories) uses realpaths.
         key = (info.st_dev, info.st_ino) if info and info.st_ino else resolved
