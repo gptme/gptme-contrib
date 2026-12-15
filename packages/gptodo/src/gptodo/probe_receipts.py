@@ -22,10 +22,23 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 _INDEX_VERSION = 1
-# Bytes just before the indexed offset, compared on reuse. An in-place rewrite
-# that keeps the inode and grows the file would otherwise pass the
-# inode/size checks while the indexed prefix no longer exists.
-_FINGERPRINT_BYTES = 64
+# The indexed region's first and last bytes are hashed and compared on reuse.
+# An in-place rewrite that keeps the inode and regrows the file would otherwise
+# pass the inode/size checks while the indexed prefix no longer exists. The
+# head catches truncating rotation (it always drops the oldest lines); the
+# tail spans many timestamped receipts, because neighbouring receipts often
+# end in byte-identical fields and a short tail can match after a rewrite.
+_FINGERPRINT_BYTES = 4096
+
+
+def _fingerprint(fh: BinaryIO, offset: int) -> str:
+    digest = hashlib.sha256()
+    fh.seek(0)
+    digest.update(fh.read(min(offset, _FINGERPRINT_BYTES)))
+    tail_start = max(offset - _FINGERPRINT_BYTES, 0)
+    fh.seek(tail_start)
+    digest.update(fh.read(offset - tail_start))
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=1024)
@@ -108,9 +121,7 @@ def _load_index(
         or not isinstance(fingerprint, str)
     ):
         return empty
-    start = max(offset - _FINGERPRINT_BYTES, 0)
-    fh.seek(start)
-    if fh.read(offset - start).hex() != fingerprint:
+    if _fingerprint(fh, offset) != fingerprint:
         return empty
     return {"offset": offset, "latest": latest}
 
@@ -155,8 +166,7 @@ def _latest_receipt(history: Path, task_name: str) -> dict[str, Any] | None:
             if parsed:
                 latest[parsed[0]] = parsed[1]
         if index_path is not None and (offset != start_offset or not index_path.exists()):
-            fh.seek(max(offset - _FINGERPRINT_BYTES, 0))
-            fingerprint = fh.read(offset - max(offset - _FINGERPRINT_BYTES, 0)).hex()
+            fingerprint = _fingerprint(fh, offset)
             _save_index(
                 index_path,
                 {

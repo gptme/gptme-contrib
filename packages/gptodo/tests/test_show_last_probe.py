@@ -219,16 +219,17 @@ def test_appended_receipts_are_picked_up_by_the_index(
 def test_indexed_history_is_not_decoded_again(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A preview only decodes bytes appended since the last one.
 
-    Rewriting an already-indexed record in place (same length, outside the
-    fingerprinted tail) must not change the answer: proof that `show` did
-    not re-read the indexed prefix.
+    Rewriting an already-indexed record in place (same length, between the
+    fingerprinted head and tail) must not change the answer: proof that
+    `show` did not re-read the indexed prefix.
     """
     _task(repo, "gated", "waiting")
     (repo / "state").mkdir()
     history = repo / "state" / "probe-history.jsonl"
+    padding = "".join(_receipt(f"filler-{i:02d}", 8, exit_code=1) for i in range(60))
+    assert len(padding) > 4096  # wider than each fingerprint window
     history.write_text(
-        _receipt("gated", 9, result="fail", source="graphql-batch")
-        + "".join(_receipt(f"filler-{i}", 8, exit_code=1) for i in range(5))
+        padding + _receipt("gated", 9, result="fail", source="graphql-batch") + padding
     )
     assert "9m ago: fail (graphql-batch)" in _show(repo, monkeypatch, "gated")
 
@@ -265,6 +266,31 @@ def test_rotated_history_rebuilds_the_index(
         tmp.replace(history)
     else:
         history.write_text(rotated)  # same inode, truncated and regrown
+    output = _show(repo, monkeypatch, "gated")
+    assert "2m ago: pass (new)" in output
+    assert "(old)" not in output
+
+
+def test_in_place_rewrite_with_identical_tail_rebuilds_the_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Truncate-and-regrow to the old size with a byte-identical tail.
+
+    Receipts in one sweep often end in identical fields, so the bytes just
+    before the indexed offset can match after a same-inode rewrite. Only the
+    head differs here, and the stale index must still be rejected.
+    """
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    history = repo / "state" / "probe-history.jsonl"
+    filler = "".join(_receipt(f"filler-{i:02d}", 30, exit_code=1) for i in range(60))
+    old_head = _receipt("gated", 40, result="fail", source="old")
+    new_head = _receipt("gated", 2, result="pass", source="new")
+    assert len(old_head) == len(new_head)
+    history.write_text(old_head + filler)
+    assert "40m ago: fail (old)" in _show(repo, monkeypatch, "gated")
+
+    history.write_text(new_head + filler)  # same inode, same size, same tail
     output = _show(repo, monkeypatch, "gated")
     assert "2m ago: pass (new)" in output
     assert "(old)" not in output
