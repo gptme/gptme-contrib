@@ -314,3 +314,44 @@ def test_bridge_group_start_discards_expired_archive_batch(tmp_path):
     assert fresh != "old-group"
     assert caller not in server._pending_archive_records
     assert server._start_bridge_call_group(caller) == fresh
+
+
+def test_expired_group_leaves_previous_schedule_independent(tmp_path):
+    import time
+
+    from gptme_voice.realtime.server import VoiceServer
+
+    server = VoiceServer(workspace=str(tmp_path))
+    server.state_dir = tmp_path
+    caller = "local"
+    server._pending_call_groups[caller] = "old-group"
+    server._pending_post_calls[caller] = "old-unit"
+    server._write_call_group_manifest(
+        caller_id=caller,
+        call_group_id="old-group",
+        record_paths=[],
+        closes_at=time.time() - 1,
+    )
+    server._start_bridge_call_group(caller)
+    assert caller not in server._pending_post_calls
+
+
+def test_overlapping_leg_archives_under_its_own_bridge_group(tmp_path):
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+        server.post_call_command = None
+        server._pending_call_groups["local"] = "newer-group"
+        bridge = GptmeToolBridge(call_group_id="active-group")
+        await server._on_call_end(
+            caller_id="local",
+            source="local",
+            transcript=[TranscriptTurn(role="user", text="first leg")],
+            metadata={},
+            tool_bridge=bridge,
+        )
+        assert server._load_recent_call("local").call_group_id == "active-group"
+
+    asyncio.run(scenario())

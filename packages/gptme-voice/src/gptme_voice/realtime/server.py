@@ -2201,13 +2201,9 @@ class VoiceServer:
         ).instructions
 
     def _start_bridge_call_group(self, caller_id: str) -> str:
-        """Assign a group at call start, before a long leg can age its deadline."""
-        group = self._pending_call_groups.get(caller_id)
-        manifest = self._read_call_group_manifest(group) if group else None
-        if manifest and self._call_group_is_closed(manifest):
-            self._pending_call_groups.pop(caller_id, None)
-            self._pending_archive_records.pop(caller_id, None)
-        return self._pending_call_groups.setdefault(caller_id, f"live-{time.time_ns()}")
+        from .call_group import start_bridge_call_group
+
+        return start_bridge_call_group(self, caller_id)
 
     async def _consume_recent_call(
         self, caller_id: str | None, *, consume: bool = True
@@ -2234,6 +2230,7 @@ class VoiceServer:
                 # Peeks during instruction building remain side-effect free.
                 self._pending_call_groups.pop(caller_id, None)
                 self._pending_archive_records.pop(caller_id, None)
+                self._pending_post_calls.pop(caller_id, None)
             return None
 
         if not consume:
@@ -2622,30 +2619,14 @@ class VoiceServer:
             tool_calls=tool_calls,
             started_at=started_at,
         )
-        call_group_id = self._pending_call_groups.get(caller_id)
-        if call_group_id:
-            existing = self._read_call_group_manifest(call_group_id)
-            # An active leg retains its group even if the previous leg's
-            # resume deadline elapsed while this call was still connected.
-            active_group = getattr(tool_bridge, "call_group_id", None)
-            if (
-                existing
-                and self._call_group_is_closed(existing)
-                and (
-                    existing.get("status") == "closed" or active_group != call_group_id
-                )
-            ):
-                call_group_id = None
-                pending_record_paths = []
-                self._pending_call_groups.pop(caller_id, None)
-                self._pending_archive_records.pop(caller_id, None)
-            elif existing and active_group == call_group_id:
-                self._write_call_group_manifest(
-                    caller_id=caller_id,
-                    call_group_id=call_group_id,
-                    record_paths=pending_record_paths,
-                    status="open",
-                )
+        from .call_group import retain_bridge_call_group
+
+        call_group_id, pending_record_paths = retain_bridge_call_group(
+            self,
+            caller_id,
+            getattr(tool_bridge, "call_group_id", None),
+            pending_record_paths,
+        )
         if call_group_id is None:
             seed = (
                 pending_record_paths[0]
