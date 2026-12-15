@@ -898,7 +898,10 @@ def post_session(
             sha: repo
             for sha, repo in discovered_repos.items()
             if classify_commit_ownership(
-                sha, session_id=session_id, trailer_ids=_trailer_ids_for(sha, commit_trailers)
+                sha,
+                session_id=session_id,
+                trailer_ids=_trailer_ids_for(sha, commit_trailers),
+                session_aliases=own_aliases,
             )
             != "explicitly_foreign"
         }
@@ -909,6 +912,9 @@ def post_session(
 
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
+    # Set when a foreign-trailer exclusion changed what the reward may credit;
+    # keeps the raw ``signals`` dict untouched for ``PostSessionResult.signals``.
+    signals_after_exclusion: dict[str, Any] | None = None
     foreign_traj = _foreign_trailer_traj_deliverables(
         traj_deliverables,
         session_id=session_id,
@@ -928,17 +934,21 @@ def post_session(
             if not (isinstance(d, dict) and d.get("value") in foreign_traj)
         ]
         # Ownership exclusion must reach the reward, not just its display list.
+        # Grade against a copy: PostSessionResult.signals is documented as the
+        # raw extractor dict, so the exclusion cannot be written back into it.
         if signals is not None:
-            signals = dict(signals)
-            signals["git_commits"] = [
+            excluded_signals = dict(signals)
+            excluded_signals["git_commits"] = [
                 value for value in signals.get("git_commits", []) if value not in foreign_traj
             ]
-            signals["deliverables"] = traj_deliverables
-            signals["deliverable_details"] = traj_deliverable_details
-            traj_productive = is_productive(signals)
-            signals["productive"] = traj_productive
-            grade = round(grade_signals(signals, category=signals.get("inferred_category")), 4)
-            signals["grade"] = grade
+            excluded_signals["deliverables"] = traj_deliverables
+            excluded_signals["deliverable_details"] = traj_deliverable_details
+            traj_productive = is_productive(excluded_signals)
+            excluded_signals["productive"] = traj_productive
+            grade = round(
+                grade_signals(excluded_signals, category=signals.get("inferred_category")), 4
+            )
+            signals_after_exclusion = excluded_signals
     extra_deliverable_details: list[dict[str, Any]] = []
     # Caller SHAs whose Git-Session-Id trailer proves this session made them
     # but which the trajectory extractor did not see (e.g. commit output piped
@@ -1196,7 +1206,7 @@ def post_session(
 
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
-    grading_signals = signals
+    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     bookkeeping_reclassified = 0
     if signals is not None and grade is not None:
         grading_signals, bookkeeping_reclassified = reclassify_bookkeeping_commits(

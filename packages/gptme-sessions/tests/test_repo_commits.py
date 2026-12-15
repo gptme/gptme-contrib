@@ -133,6 +133,33 @@ def test_foreign_only_trajectory_is_not_productive(tmp_path: Path, bare: bool):
     assert result.record.deliverables == []
     assert result.record.outcome == "noop"
     assert result.grade < 0.6
+    # The exclusion regrades a copy: PostSessionResult.signals stays the raw
+    # extractor dict, so callers cannot observe a rewritten signal payload.
+    assert result.signals == signals
+    assert signals["git_commits"] == [value]
+    assert signals["productive"] is True
+
+
+def test_discovered_commit_with_alias_trailer_is_not_foreign(tmp_path: Path):
+    """A discovery whose trailer names the harness-native id is own work.
+
+    ``classify_commit_ownership`` needs the same alias set the trajectory path
+    uses, or a commit this session made under its native id is dropped as
+    explicitly foreign and never reaches deliverables or the grade.
+    """
+    sha = "e" * 40
+    result = post_session(
+        store=SessionStore(sessions_dir=tmp_path / "sessions"),
+        harness="claude-code",
+        model="test",
+        session_id="own",
+        harness_session_id="native-abc",
+        repo_commits={"owner/other": [sha]},
+        commit_trailers={sha: ["native-abc"]},
+    )
+    assert result.record.deliverables == [sha]
+    assert result.record.deliverable_details[0]["repo"] == "owner/other"
+    assert result.record.outcome == "productive"
 
 
 def test_discovered_commit_already_observed_is_counted_once(tmp_path: Path):
