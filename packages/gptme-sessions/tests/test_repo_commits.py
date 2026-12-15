@@ -1,37 +1,43 @@
 """Trailer-discovered commits keep their repository identity through recording."""
 
+import os
+import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from gptme_sessions.deliverables import build_deliverable_detail
 from gptme_sessions.post_session import post_session
 from gptme_sessions.store import SessionStore
 
 
-def test_repo_commits_recover_truncated_other_repo_commit(tmp_path: Path):
-    import subprocess
+@pytest.fixture
+def hermetic_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep fixture repos independent of the developer's git config."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
-    repo = tmp_path / "other"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+
+def _git_repo_with_commit(path: Path, message: str, remote: str | None = None) -> str:
+    """Init a repo at ``path`` with a repo-local identity and one empty commit."""
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True)
+    if remote is not None:
+        subprocess.run(["git", "-C", str(path), "remote", "add", "origin", remote], check=True)
     subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo),
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "feat: recovered\n\nGit-Session-Id: own",
-        ],
+        ["git", "-C", str(path), "commit", "--allow-empty", "-qm", message],
         check=True,
     )
-    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
+
+
+def test_repo_commits_recover_truncated_other_repo_commit(tmp_path: Path, hermetic_git: None):
+    repo = tmp_path / "other"
+    sha = _git_repo_with_commit(repo, "feat: recovered\n\nGit-Session-Id: own")
     placeholder = "(commit output truncated) [lost]"
     trajectory = tmp_path / "trajectory.jsonl"
     trajectory.touch()
@@ -339,3 +345,116 @@ def test_foreign_exclusion_survives_later_regrades(
     assert result.record.deliverables == ([own_sha] if discover_own else [])
     assert result.record.outcome == ("productive" if discover_own else "noop")
     assert result.signals == signals
+
+
+def _post_with_observed_commit(
+    tmp_path: Path, value: str, evidence: dict[str, Any], repo_commits: dict[str, list[str]]
+):
+    """Run post_session on a trajectory commit detail built by the real builder."""
+    detail = build_deliverable_detail(
+        value, kind="commit", provenance_class="session_committed", evidence=evidence
+    )
+    trajectory = tmp_path / "trajectory.jsonl"
+    trajectory.touch()
+    signals = {
+        "session_duration_s": 120,
+        "productive": True,
+        "grade": 0.6,
+        "git_commits": [value],
+        "deliverables": [value],
+        "deliverable_details": [detail],
+        "file_writes": [],
+        "error_count": 0,
+        "retry_count": 0,
+        "tool_calls": {"shell": 2},
+    }
+    with patch("gptme_sessions.post_session.extract_from_path", return_value=signals):
+        return post_session(
+            store=SessionStore(sessions_dir=tmp_path / "sessions"),
+            harness="gptme",
+            model="test",
+            session_id="own",
+            duration_seconds=120,
+            trajectory_path=trajectory,
+            repo_commits=repo_commits,
+        )
+
+
+@pytest.mark.parametrize(
+    ("remote", "rewritten"),
+    [
+        ("https://github.com/ActivityWatch/aw-core.git", False),
+        ("git@github.com:gptme/gptme-contrib.git", True),
+    ],
+)
+def test_prefix_match_rewrites_only_same_repo_detail(
+    tmp_path: Path, hermetic_git: None, remote: str, rewritten: bool
+):
+    """A short-SHA prefix match must not relabel a detail from another repo.
+
+    The commit object exists in the checkout the trajectory committed in and
+    the caller reports the same full SHA under ``gptme/gptme-contrib`` (fork
+    mirror, submodule, vendored tree). Only a detail whose recorded checkout
+    resolves to that slug may take its repo and the trailer-owned upgrade.
+    """
+    repo = tmp_path / "checkout"
+    sha = _git_repo_with_commit(repo, "feat: work\n\nGit-Session-Id: own", remote=remote)
+    value = f"feat: work ({sha[:10]})"
+    result = _post_with_observed_commit(
+        tmp_path,
+        value,
+        {"source": "trajectory", "tool_name": "Bash", "repo": str(repo)},
+        {"gptme/gptme-contrib": [sha]},
+    )
+    assert result.record.deliverables == [value]
+    detail = result.record.deliverable_details[0]
+    if rewritten:
+        assert detail["sha"] == sha
+        assert detail["repo"] == "gptme/gptme-contrib"
+        assert detail["provenance_class"] == "session_trailer_owned"
+    else:
+        assert detail["sha"] == sha[:10]
+        assert detail.get("repo") != "gptme/gptme-contrib"
+        assert detail["evidence"]["repo"] == str(repo)
+        assert detail["provenance_class"] == "session_committed"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "rewritten"),
+    [
+        ("ActivityWatch/aw-core", False),
+        ("GPTME/gptme-contrib", True),
+    ],
+)
+def test_prefix_match_compares_slug_evidence_repo(tmp_path: Path, recorded: str, rewritten: bool):
+    """A slug-shaped evidence repo is compared directly, case-insensitively."""
+    sha = "9" * 40
+    value = f"feat: work ({sha[:7]})"
+    result = _post_with_observed_commit(
+        tmp_path,
+        value,
+        {"source": "trajectory", "repo": recorded},
+        {"gptme/gptme-contrib": [sha]},
+    )
+    detail = result.record.deliverable_details[0]
+    assert detail["sha"] == (sha if rewritten else sha[:7])
+    assert detail.get("repo") == ("gptme/gptme-contrib" if rewritten else None)
+    assert detail["provenance_class"] == (
+        "session_trailer_owned" if rewritten else "session_committed"
+    )
+
+
+def test_prefix_match_keeps_unresolvable_checkout(tmp_path: Path, hermetic_git: None):
+    """A recorded checkout with no resolvable remote cannot prove a match."""
+    repo = tmp_path / "noremote"
+    sha = _git_repo_with_commit(repo, "feat: work")
+    value = f"feat: work ({sha[:10]})"
+    result = _post_with_observed_commit(
+        tmp_path,
+        value,
+        {"source": "trajectory", "repo": str(repo)},
+        {"gptme/gptme-contrib": [sha]},
+    )
+    detail = result.record.deliverable_details[0]
+    assert detail["sha"] == sha[:10]
+    assert detail["provenance_class"] == "session_committed"

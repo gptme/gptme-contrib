@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ from .deliverables import (
 )
 from .discovery import extract_project, extract_session_name
 from .failure_capture import capture_session_failure
+from .github_refs import resolve_repo_from_dir
 from .lesson_events import load_gptme_lesson_events, load_lesson_events
 from .record import (
     KNOWN_REASONING_EFFORTS,
@@ -116,6 +118,37 @@ def _commit_in_repo(repo: str, sha: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0
+
+
+_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _detail_repo_allows(
+    detail: Mapping[str, Any],
+    slug: str,
+    resolve_cache: dict[str, str | None],
+) -> bool:
+    """Whether a detail may take on the discovered commit's repository ``slug``.
+
+    A short SHA prefix alone does not prove the detail is that commit: the
+    same object can live in a submodule, fork mirror, or vendored tree. A
+    detail with no recorded repository may adopt ``slug``; a detail with one
+    may only when it names the same repository — a top-level ``repo`` slug,
+    or an ``evidence.repo`` slug or local checkout that resolves to it. An
+    unresolvable recorded repository is not a match: a mislabeled repo and
+    an unearned provenance upgrade are worse than a missed one.
+    """
+    recorded = detail.get("repo")
+    if not isinstance(recorded, str) or not recorded:
+        evidence = detail.get("evidence")
+        recorded = evidence.get("repo") if isinstance(evidence, Mapping) else None
+    if not isinstance(recorded, str) or not recorded:
+        return True
+    if not os.path.isabs(recorded) and _REPO_SLUG_RE.fullmatch(recorded):
+        resolved: str | None = recorded
+    else:
+        resolved = resolve_repo_from_dir(recorded, resolve_cache)
+    return resolved is not None and resolved.lower() == slug.lower()
 
 
 def _placeholders_superseded_by_trailers(
@@ -1195,11 +1228,14 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
+    repo_resolve_cache: dict[str, str | None] = {}
     for detail in deliverable_details:
         detail_sha = detail.get("sha")
         if isinstance(detail_sha, str):
             matches = [full for full in discovered_repos if full.startswith(detail_sha.lower())]
-            if len(matches) == 1:
+            if len(matches) == 1 and _detail_repo_allows(
+                detail, discovered_repos[matches[0]], repo_resolve_cache
+            ):
                 detail["sha"] = matches[0]
                 detail["repo"] = discovered_repos[matches[0]]
                 detail["provenance_class"] = "session_trailer_owned"
