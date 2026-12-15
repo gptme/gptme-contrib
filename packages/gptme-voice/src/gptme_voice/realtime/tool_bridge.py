@@ -60,6 +60,7 @@ _MAX_TASK_PREVIEW = 120
 # silent. Subagents have their own dispatch and completion lifecycle below.
 _DIRECT_TOOL_CUES = {
     "workspace_search": "read",
+    "workspace_read": "read",
     "look": "camera",
     "handoff_to_agent": "action",
     "fulfill_planned_call": "action",
@@ -73,6 +74,9 @@ _DIRECT_TOOL_CUES = {
     "body_interact": "action",
 }
 DIRECT_TOOL_NAMES = frozenset(_DIRECT_TOOL_CUES)
+
+# Receipts for these tools omit queries, paths and file content.
+_REDACTED_TOOL_NAMES = frozenset({"workspace_search", "workspace_read"})
 
 # Max output to return (avoid overwhelming the realtime API)
 _MAX_OUTPUT_LEN = 2000
@@ -371,6 +375,9 @@ class GptmeToolBridge:
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
         self.rag = rag
+        # Sources workspace_search returned in this call: the only files
+        # workspace_read may open (search first, then read).
+        self._searched_sources: set[str] = set()
         self.body_max_altitude_m = self._parse_env_float(
             "GPTME_VOICE_BODY_MAX_ALT_M", default=30.0, minimum=1.0
         )
@@ -1298,7 +1305,7 @@ class GptmeToolBridge:
             "name": name,
             # Search receipts deliberately exclude queries, paths and excerpts.
             "arguments": bounded_json(
-                {"redacted": True} if name == "workspace_search" else arguments,
+                {"redacted": True} if name in _REDACTED_TOOL_NAMES else arguments,
                 MAX_TOOL_ARGUMENTS_CHARS,
             ),
         }
@@ -1324,7 +1331,7 @@ class GptmeToolBridge:
             )
             item["status"] = "error" if is_error else "ok"
             item["result"] = bounded_json(
-                {"redacted": True} if name == "workspace_search" else result,
+                {"redacted": True} if name in _REDACTED_TOOL_NAMES else result,
                 MAX_TOOL_RESULT_CHARS,
             )
             if name == "subagent" and isinstance(result, dict):
@@ -1621,7 +1628,28 @@ class GptmeToolBridge:
             self._log_workspace_search(
                 result, filters, (time.monotonic() - started) * 1000.0
             )
+            if isinstance(result, dict):
+                for hit in result.get("results") or []:
+                    if isinstance(hit, dict) and hit.get("source"):
+                        self._searched_sources.add(str(hit["source"]))
             return result
+
+        if name == "workspace_read":
+            if self.rag is None or not self.rag.enabled:
+                return {"error": "workspace_read is not enabled on this server."}
+            path = arguments.get("path")
+            if not isinstance(path, str) or path not in self._searched_sources:
+                return {
+                    "error": (
+                        "Only a source path that workspace_search returned in this "
+                        "call can be read; search for the file first."
+                    )
+                }
+            try:
+                offset = int(arguments.get("offset") or 0)
+            except (TypeError, ValueError):
+                offset = 0
+            return await self.rag.read(path, offset)
 
         if name.startswith("body_"):
             return await self._handle_body_call(name, arguments)
