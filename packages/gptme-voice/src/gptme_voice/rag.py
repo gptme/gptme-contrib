@@ -792,16 +792,26 @@ class VoiceRag:
         return payload
 
     def _read_sync(self, rel: str, offset: int) -> dict[str, Any]:
-        with self._pinned_corpus() as (fd, root):
-            if fd is None or root is None or self.workspace is None:
-                return {"error": "workspace_read cannot pin the workspace."}
-            path = self.workspace / rel
-            if not self._safe_source(path, root):
-                return {"status": "not_found", "error": f"{rel} is not readable."}
+        if self.workspace is None:
+            return {"error": "workspace_read has no workspace."}
+        path = self.workspace / rel
+        if path in self.collect_recent_files():
+            # The unfiltered recap search reads these journals directly, symlinked
+            # journal directories included, so a hit it returned reads the same way.
             try:
-                data, _mtime, source = self._read_source(path, fd)
+                data, source = path.read_bytes()[: _MAX_FILE_BYTES + 1], rel
             except OSError as exc:
                 return {"status": "not_found", "error": f"{rel}: {exc}"}
+        else:
+            with self._pinned_corpus() as (fd, root):
+                if fd is None or root is None:
+                    return {"error": "workspace_read cannot pin the workspace."}
+                if not self._safe_source(path, root):
+                    return {"status": "not_found", "error": f"{rel} is not readable."}
+                try:
+                    data, _mtime, source = self._read_source(path, fd)
+                except OSError as exc:
+                    return {"status": "not_found", "error": f"{rel}: {exc}"}
         if len(data) > _MAX_FILE_BYTES:
             return {"error": f"{rel} is too large to read; use the subagent."}
         text = data.decode("utf-8", errors="replace")

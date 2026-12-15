@@ -103,3 +103,27 @@ async def test_read_rejects_traversal_even_if_surfaced(tmp_path: Path) -> None:
 
     assert "content" not in result
     assert "traversal" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_recent_journal_behind_a_symlinked_journal_dir_is_readable(
+    tmp_path: Path,
+) -> None:
+    """The recap search follows a symlinked journal/; a hit it returned reads too."""
+    from datetime import datetime, timezone
+
+    day = datetime.now(timezone.utc).date().isoformat()
+    real = tmp_path / "journal-repo"
+    (real / day).mkdir(parents=True)
+    (real / day / "session.md").write_text("did the thing\n")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "journal").symlink_to(real, target_is_directory=True)
+    source = f"journal/{day}/session.md"
+    bridge = _bridge(workspace, [source])
+    await bridge.handle_function_call("workspace_search", {"query": "today"})
+
+    result = await bridge.handle_function_call("workspace_read", {"path": source})
+
+    assert result["status"] == "ok"
+    assert result["content"] == "did the thing\n"
