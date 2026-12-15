@@ -61,6 +61,16 @@ def test_eval_filter_matches_prefix_not_substring(tmp_path, monkeypatch):
     assert discover_gptme_extra_sessions(date(2026, 12, 1), date(2026, 12, 31)) == [kept]
 
 
+def test_eval_filter_undated_names_stripped_before_prefix_match(tmp_path, monkeypatch):
+    # The optional date prefix must be stripped only when it is actually a
+    # date: an undated eval conversation is excluded, an undated normal
+    # conversation stays discoverable.
+    kept = _conversation(tmp_path / "gptme-logs-a", "run-review", date(2026, 12, 8))
+    _conversation(tmp_path / "gptme-logs-a", "gptme-evals-claude-hello", date(2026, 12, 8))
+    monkeypatch.setenv("GPTME_EXTRA_LOGS_DIRS", str(tmp_path / "gptme-logs-*"))
+    assert discover_gptme_extra_sessions(date(2026, 12, 1), date(2026, 12, 31)) == [kept]
+
+
 def test_plain_dirs_and_missing_entries(tmp_path, monkeypatch):
     one = _conversation(tmp_path / "one", "run-x", date(2026, 12, 1))
     two = _conversation(tmp_path / "two", "run-y", date(2026, 12, 2))

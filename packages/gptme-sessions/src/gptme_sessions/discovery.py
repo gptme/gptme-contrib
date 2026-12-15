@@ -1195,6 +1195,17 @@ def _get_gptme_extra_logs_dirs() -> list[Path]:
     return dirs
 
 
+def _strip_date_prefix(name: str) -> str:
+    """Drop a leading ``YYYY-MM-DD-`` prefix from a session name, if present."""
+    try:
+        date.fromisoformat(name[:10])
+    except (ValueError, IndexError):
+        return name
+    if len(name) > 10 and name[10] == "-":
+        return name[11:]
+    return name
+
+
 def discover_gptme_extra_sessions(
     start: date,
     end: date,
@@ -1226,9 +1237,10 @@ def discover_gptme_extra_sessions(
                     if entry.name.startswith(".") or not entry.is_dir():
                         continue
                     # Same eval-exclusion semantics as discover_gptme_sessions:
-                    # strip the optional YYYY-MM-DD- prefix, then match the
-                    # remainder by prefix, not substring.
-                    if entry.name[11:].startswith("gptme-evals-"):
+                    # strip the optional YYYY-MM-DD- prefix (only when the name
+                    # actually carries one), then match the remainder by
+                    # prefix, not substring.
+                    if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
                         continue
                     try:
                         day = date.fromisoformat(entry.name[:10])
