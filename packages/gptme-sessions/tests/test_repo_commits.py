@@ -427,6 +427,10 @@ def _assert_discovery_kept(result, value: str, sha: str) -> None:
     assert discovered["sha"] == sha
     assert discovered["repo"] == "gptme/gptme-contrib"
     assert discovered["provenance_class"] == "session_trailer_owned"
+    assert discovered["evidence"] == {
+        "source": "caller",
+        "validation": "git_session_id_trailer",
+    }
 
 
 @pytest.mark.parametrize(

@@ -1254,6 +1254,13 @@ def post_session(
                 detail["sha"] = matches[0]
                 detail["repo"] = discovered_repos[matches[0]]
                 detail["provenance_class"] = "session_trailer_owned"
+                if detail.get("value") in discovered_repos:
+                    # Standalone discoveries are caller-verified by trailer,
+                    # not by a possibly foreign trajectory's matching prefix.
+                    detail["evidence"] = {
+                        "source": "caller",
+                        "validation": "git_session_id_trailer",
+                    }
 
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
