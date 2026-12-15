@@ -25,7 +25,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .receipt_directory import open_receipt_directory, read_receipts, write_receipt
+from .receipt_directory import (
+    open_receipt_directory,
+    read_receipts,
+    validate_request_id,
+    write_receipt,
+)
 from .tool_bridge import ToolResult
 
 logger = logging.getLogger(__name__)
@@ -380,6 +385,8 @@ class CallScopedLookup:
         on_progress: Callable[[str, float], None] | None = None,
         on_completed: Callable[[int, float], None] | None = None,
     ) -> ToolResult:
+        if request_id is not None:
+            validate_request_id(request_id)
         async with self._lock:
             reused = self._reuse_locked(request_id)
             if reused is not None:
@@ -699,9 +706,13 @@ class CallScopedLookup:
         while True:
             self._seq += 1
             candidate = f"req-{self._seq:04d}"
-            path = self.receipt_dir / f"{candidate}.json"
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                fd = os.open(
+                    f"{candidate}.json",
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=self._receipt_fd,
+                )
             except FileExistsError:
                 continue
             except OSError:

@@ -79,16 +79,20 @@ def read_receipts(fd: int) -> Iterator[dict[str, Any]]:
         yield loaded
 
 
-def write_receipt(fd: int, request_id: str, payload: str) -> None:
-    """Atomically replace a receipt, entirely relative to the anchored fd."""
-    # request_id is normally validated at admission; defend the storage boundary
-    # too, since recovery reads ids from pre-existing JSON.
+def validate_request_id(request_id: str) -> None:
+    """Require a single filename component before admission or disk access."""
     if (
         not request_id
         or Path(request_id).name != request_id
         or request_id in (".", "..")
+        or "\x00" in request_id
     ):
         raise ValueError("invalid receipt request id")
+
+
+def write_receipt(fd: int, request_id: str, payload: str) -> None:
+    """Atomically replace a receipt, entirely relative to the anchored fd."""
+    validate_request_id(request_id)
     tmp = f".{request_id}.{uuid.uuid4().hex}.tmp"
     file_fd = os.open(
         tmp,

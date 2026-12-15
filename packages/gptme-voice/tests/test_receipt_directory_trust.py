@@ -156,3 +156,33 @@ def test_failed_recovery_releases_directory_descriptor(
     assert len(opened) == 1
     with pytest.raises(OSError):
         os.fstat(opened[0])
+
+
+def test_automatic_id_reservation_stays_in_opened_directory(tmp_path: Path) -> None:
+    path = tmp_path / "receipts"
+    first = adapter(path)
+    original = tmp_path / "original"
+    path.rename(original)
+    path.mkdir(mode=0o700)
+    second = adapter(original)
+    first_id = first._allocate_request_id()
+    second_id = second._allocate_request_id()
+    assert first_id != second_id
+    assert (original / f"{first_id}.json").exists()
+    assert list(path.iterdir()) == []
+    first.close()
+    second.close()
+
+
+@pytest.mark.parametrize("request_id", ["req/bad", "..", "", "bad\x00id"])
+def test_invalid_explicit_id_is_rejected_before_admission(
+    tmp_path: Path, request_id
+) -> None:
+    lookup = adapter(tmp_path / "receipts")
+    with pytest.raises(ValueError):
+        asyncio.run(lookup.submit("q", request_id=request_id))
+    assert lookup._active is None
+    assert lookup._by_id == {}
+    result = asyncio.run(lookup.submit("q"))
+    assert result.output == "real answer"
+    lookup.close()
