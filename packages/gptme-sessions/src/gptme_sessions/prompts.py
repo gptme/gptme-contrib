@@ -8,10 +8,8 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 
 from .pi import active_pi_records
-from .signals import detect_format, parse_trajectory
 from .transcript import _is_injected_context
 
 INJECTED = re.compile(
@@ -119,9 +117,7 @@ def _calls(name: str, args: dict, model: str, harness: str, ts: str | None) -> P
     return None
 
 
-def read_prompts(path: Path, excluded: Counter[str]) -> Iterator[Prompt]:
-    rows = parse_trajectory(path)
-    fmt = detect_format(rows)
+def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator[Prompt]:
     harness = "claude-code" if fmt == "claude_code" else fmt
     if fmt == "pi":
         rows = active_pi_records(rows)

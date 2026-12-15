@@ -268,3 +268,37 @@ def test_async_question_does_not_capture_ordinary_prompt(tmp_path: Path):
     assert reply["question_followups"] == {
         "delivery": {"count": 1, "words": None, "bare_assent": 0, "design_cues": {}}
     }
+
+
+def test_harness_filter_precedes_child_and_exclusion_counts(tmp_path: Path):
+    meta = {"type": "session_meta", "payload": {"originator": "codex-tui", "source": "cli"}}
+    codex = write(
+        tmp_path / "codex.jsonl",
+        meta,
+        {
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": "question"},
+        },
+        {"type": "response_item", "payload": {"type": "reasoning", "summary": []}},
+    )
+    child = write(
+        tmp_path / "child.jsonl",
+        {"type": "session_meta", "payload": {**meta["payload"], "parent_thread_id": "root"}},
+    )
+    cc = write(
+        tmp_path / "cc.jsonl",
+        {"type": "user", "isMeta": True, "message": {"content": "injected"}},
+        {"type": "assistant", "message": {"model": "A", "content": "output"}},
+    )
+    paths = (cc, child, codex, cc)
+    only_codex = prompt_report(paths, harness="codex")
+    assert only_codex["files"] == 1
+    assert only_codex["excluded"] == {"child_files": 1, "harness_filtered": 1}
+    only_cc = prompt_report(paths, harness="claude-code")
+    assert only_cc["files"] == 1 and not only_cc["groups"]
+    assert only_cc["excluded"] == {"injected": 1, "harness_filtered": 2}
+    result = analyze(paths, harness="claude-code")
+    assert result["files"] == 1 and result["harness_filtered"] == 2
+    assert result["child_files"] == result["skipped"] == 0
+    assert analyze(paths, harness="codex")["child_files"] == 1
+    assert analyze(paths, model="missing")["model_filtered"] == 2

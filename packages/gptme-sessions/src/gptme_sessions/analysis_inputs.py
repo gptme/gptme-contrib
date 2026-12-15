@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, timedelta
 from pathlib import Path
 
 from . import discovery
+from .signals import detect_format, parse_trajectory
 
 DISCOVER: dict[str, Callable[[date, date], list[Path]]] = {
     "gptme": discovery.discover_gptme_sessions,
@@ -29,17 +30,38 @@ def discover_paths(days: int, harness: str | None) -> tuple[Path, ...]:
     )
 
 
-def is_child(path: Path) -> bool:
-    # Forked Codex transcripts can start with child metadata, then repeat
-    # the parent header and its entire history, including user provenance.
-    if path.parent.name == "subagents":
-        return True
-    with path.open("rb") as f:
-        first = next((line for line in f if line.strip()), b"")
-    try:
-        row = json.loads(first)
-    except ValueError:
-        return False
+def selected_inputs(
+    paths: Iterable[Path], harness: str | None, excluded: Counter[str]
+) -> Iterator[tuple[Path, str, list[dict]]]:
+    """Filter each unique file before collecting any harness-specific counts."""
+    seen: set[Path] = set()
+    for path in paths:
+        try:
+            path = (path / "conversation.jsonl" if path.is_dir() else path).resolve()
+            if path in seen:
+                continue
+            seen.add(path)
+            rows = parse_trajectory(path)
+            if not rows:
+                raise ValueError("Empty file")
+            fmt = detect_format(rows)
+            name = "claude-code" if fmt == "claude_code" else fmt
+            if name not in DISCOVER:
+                raise ValueError("Unsupported transcript")
+            if harness and name != harness:
+                excluded["harness_filtered"] += 1
+                continue
+            if path.parent.name == "subagents" or _is_child(rows[0]):
+                excluded["child_files"] += 1
+                continue
+        except (OSError, ValueError, TypeError, AttributeError):
+            excluded["unreadable_files"] += 1
+            continue
+        yield path, fmt, rows
+
+
+def _is_child(row: dict) -> bool:
+    # Forked Codex transcripts can repeat the entire parent history.
     if not isinstance(row, dict):
         return False
     if row.get("isSidechain"):

@@ -190,6 +190,12 @@ gptme-sessions prompts --days 365 --monthly --json
 gptme-sessions prompts --aw export.json --aw-host laptop --json
 ```
 
+Both reports count unique analyzed files after filtering. Files from other
+harnesses count under `harness_filtered` before child or turn exclusions.
+A matching file with only excluded turns still contributes to prompt
+exclusion counts. Reasoning additionally separates files with no matching
+model from unreadable, unsupported or empty files.
+
 #### Reading the reasoning report
 
 Compare like tasks within the same harness and source. A unit is an assistant

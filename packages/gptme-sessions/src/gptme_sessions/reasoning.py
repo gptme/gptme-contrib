@@ -10,7 +10,7 @@ from pathlib import Path
 from .cc_usage import CCUsage, token_counter
 from .discovery import parse_gptme_config
 from .pi import active_pi_records
-from .signals import detect_format, extract_usage_codex, parse_trajectory
+from .signals import extract_usage_codex
 
 
 @dataclass
@@ -143,10 +143,10 @@ def _codex(rows: list[dict]) -> Iterator[Observation]:
             yield Observation(model, "\n".join(parts).strip(), marked=True)
 
 
-def read_observations(path: Path) -> tuple[str, str, list[Observation], int | None]:
+def read_observations(
+    path: Path, fmt: str, rows: list[dict]
+) -> tuple[str, str, list[Observation], int | None]:
     """Return harness, source, observations and any session-only token total."""
-    rows = parse_trajectory(path)
-    fmt = detect_format(rows)
     if fmt == "claude_code":
         return "claude-code", "thinking", _claude(rows), None
     if fmt == "gptme":

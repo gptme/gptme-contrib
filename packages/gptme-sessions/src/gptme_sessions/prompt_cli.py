@@ -11,7 +11,7 @@ from statistics import median
 
 import click
 
-from .analysis_inputs import DISCOVER, discover_paths, is_child
+from .analysis_inputs import DISCOVER, discover_paths, selected_inputs
 from .prompt_attention import Attention
 from .prompts import Prompt, read_prompts
 from .reasoning_cli import TOPICS, WORD, keywords, patterns, topic_words
@@ -213,30 +213,22 @@ def prompt_report(
     groups: dict[tuple[str, str, str], list[Prompt]] = defaultdict(list)
     excluded: Counter[str] = Counter()
     files: dict[int, int] = {}
-    seen = set()
-    for path in paths:
-        path = (path / "conversation.jsonl" if path.is_dir() else path).resolve()
-        if path in seen:
-            continue
-        seen.add(path)
+    analyzed = 0
+    for _, fmt, rows in selected_inputs(paths, harness, excluded):
         try:
-            if is_child(path):
-                excluded["child_files"] += 1
-                continue
             counts: Counter[str] = Counter()
-            prompts = list(read_prompts(path, counts))
+            prompts = list(read_prompts(rows, fmt, counts))
         except (OSError, ValueError, TypeError, AttributeError):
             excluded["unreadable_files"] += 1
             continue
-        if harness and prompts and prompts[0].harness != harness:
-            continue
+        analyzed += 1
         excluded.update(counts)
         for p in prompts:
             if monthly:
-                files[id(p)] = len(seen)
+                files[id(p)] = analyzed
             groups[p.harness, p.source, p.model].append(p)
     report: dict = {
-        "files": len(seen),
+        "files": analyzed,
         "excluded": dict(excluded),
         "groups": [
             {

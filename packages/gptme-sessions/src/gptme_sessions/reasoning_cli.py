@@ -12,7 +12,7 @@ from statistics import median
 
 import click
 
-from .analysis_inputs import DISCOVER, discover_paths, is_child
+from .analysis_inputs import DISCOVER, discover_paths, selected_inputs
 from .reasoning import Observation, read_observations
 from .search import strip_controls
 
@@ -277,34 +277,25 @@ def analyze(
     if topic:
         topics["custom"] = re.compile(re.escape(topic), re.IGNORECASE)
     groups: dict[tuple[str, str, str], Group] = {}
-    seen: set[Path] = set()
-    skipped = 0
-    children = 0
+    excluded: Counter[str] = Counter()
+    analyzed = 0
     unattributed = 0
-    for path in paths:
-        if path.is_dir():
-            path = path / "conversation.jsonl"
+    for path, fmt, rows in selected_inputs(paths, harness, excluded):
         try:
-            path = path.resolve()
-            if path in seen:
-                continue
-            seen.add(path)
-            if is_child(path):
-                children += 1
-                continue
-            name, source, items, total = read_observations(path)
+            name, source, items, total = read_observations(path, fmt, rows)
         except (OSError, ValueError, TypeError, AttributeError):
-            skipped += 1
-            continue
-        if harness and harness != name:
+            excluded["unreadable_files"] += 1
             continue
         if not items:
-            skipped += 1
+            excluded["empty"] += 1
             continue
         models = {item.model for item in items}
-        for m in sorted(models):
-            if model and model.casefold() not in m.casefold():
-                continue
+        matching = [m for m in sorted(models) if not model or model.casefold() in m.casefold()]
+        if not matching:
+            excluded["model_filtered"] += 1
+            continue
+        analyzed += 1
+        for m in matching:
             group = groups.setdefault((name, m or "unknown", source), Group())
             group.sessions += 1
             if total is not None and len(models) == 1:
@@ -315,9 +306,11 @@ def analyze(
         if total is not None and len(models) > 1 and not model:
             unattributed += total
     return dict(
-        files=len(seen),
-        skipped=skipped,
-        child_files=children,
+        files=analyzed,
+        skipped=excluded["unreadable_files"] + excluded["empty"],
+        child_files=excluded["child_files"],
+        harness_filtered=excluded["harness_filtered"],
+        model_filtered=excluded["model_filtered"],
         unattributed_tokens=unattributed,
         groups=[
             dict(harness=h, model=m, source=s, **g.report(signals, terms))
@@ -328,7 +321,9 @@ def analyze(
 
 def render(result: dict) -> str:
     lines = [
-        f"{result['files']} files · {result['child_files']} child logs excluded · {result['skipped']} unreadable, unsupported or empty"
+        f"{result['files']} files · {result['child_files']} child logs excluded · "
+        f"{result['harness_filtered']} filtered by harness · {result['model_filtered']} by model · "
+        f"{result['skipped']} unreadable, unsupported or empty"
     ]
     if result["unattributed_tokens"]:
         lines.append(f"{result['unattributed_tokens']} mixed-model tokens left unattributed")
