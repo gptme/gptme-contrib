@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from .cc_usage import CCUsage, token_counter
 from .discovery import parse_gptme_config
 from .pi import active_pi_records
 from .signals import detect_format, extract_usage_codex, parse_trajectory
@@ -30,7 +31,8 @@ def _text(value: object) -> str:
 
 
 def _count(value: object) -> int | None:
-    return value if type(value) is int and value >= 0 else None
+    n = token_counter(value)
+    return n if n is not None and n >= 0 else None
 
 
 def _blocks(content: object) -> Iterator[dict]:
@@ -52,11 +54,13 @@ def _thinking(obs: Observation, content: object) -> None:
 def _claude(rows: list[dict]) -> list[Observation]:
     # Claude Code splits a single response into multiple JSONL records with
     # identical message.id and repeated usage (even on tool_use records).
-    responses: dict[object, Observation] = {}
+    responses: list[Observation] = []
+    prior_key = None
     seen: set[str] = set()
     previous = None
-    for i, row in enumerate(rows):
+    for row in rows:
         if row.get("type") == "user":
+            prior_key = None
             # A batch counts as an error if any result explicitly failed.
             results = [
                 b
@@ -77,18 +81,19 @@ def _claude(rows: list[dict]) -> list[Observation]:
         if model == "<synthetic>" or (uuid and uuid in seen):
             continue
         seen.add(uuid)
-        key = _text(msg.get("id")) or i
-        if key not in responses:
-            responses[key] = Observation(model, after_tool=previous)
+        key = CCUsage.parse(msg.get("usage")).key(msg.get("id"))
+        if key is None or key != prior_key:
+            responses.append(Observation(model, after_tool=previous))
             previous = None
-        obs = responses[key]
+        prior_key = key
+        obs = responses[-1]
         obs.model = obs.model or model
         _thinking(obs, msg.get("content"))
         details = _dict(_dict(msg.get("usage")).get("output_tokens_details"))
         tokens = _count(details.get("thinking_tokens"))
         if tokens is not None:
             obs.tokens = max(obs.tokens or 0, tokens)
-    return list(responses.values())
+    return responses
 
 
 def _gptme(rows: list[dict], path: Path) -> Iterator[Observation]:

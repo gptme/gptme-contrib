@@ -193,7 +193,7 @@ gptme-sessions prompts --aw export.json --aw-host laptop --json
 #### Reading the reasoning report
 
 Compare like tasks within the same harness and source. A unit is an assistant
-response for Claude Code (grouped by message ID), gptme or Pi (active branch),
+response for Claude Code (adjacent blocks sharing message ID and usage), gptme or Pi (active branch),
 an agy planner step, or a Codex reasoning item. Codex exposes summaries here.
 Other readers use recorded thinking fields or leading gptme think blocks.
 Any of these may be abbreviated. An empty marker or positive usage without

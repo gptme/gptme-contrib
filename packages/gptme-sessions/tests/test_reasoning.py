@@ -252,3 +252,32 @@ def test_wow_interjections_are_separate_from_identifiers_and_games(tmp_path: Pat
     assert "warcraft_context 1" in render(result)
     raw = analyze([path], match="wow")["groups"][0]
     assert raw["signals"]["match"]["hits"] == 8
+
+
+def test_claude_resumed_id_and_changed_usage_are_distinct(tmp_path: Path):
+    def row(message_id, output):
+        return {
+            "type": "assistant",
+            "message": {
+                "id": message_id,
+                "model": "A",
+                "content": [{"type": "thinking", "thinking": "Test"}],
+                "usage": {"output_tokens": output, "output_tokens_details": {"thinking_tokens": 2}},
+            },
+        }
+
+    path = write(
+        tmp_path / "cc.jsonl",
+        row("r", 4),
+        row("r", 4),
+        row("r", 8),
+        row("s", 6),
+        row("r", 4),
+        {"type": "user", "message": {"content": "continue"}},
+        row("r", 4),
+        row(None, 4),
+        row(None, 4),
+    )
+    group = analyze([path])["groups"][0]
+    assert group["units"] == 7
+    assert group["reported_tokens"] == 14
