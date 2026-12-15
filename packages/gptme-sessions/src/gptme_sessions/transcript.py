@@ -4,7 +4,7 @@ Reads raw harness-specific JSONL files and produces a stable, version-tagged
 JSON contract that external consumers (dashboards, fleet operators, analysis
 tools) can depend on without parsing harness-specific formats directly.
 
-Supported harnesses: gptme, claude-code, codex, copilot, grok, pi.
+Supported harnesses: gptme, claude-code, codex, copilot, grok, pi, agy.
 
 Schema version: 1 (increment when breaking changes are made to the output shape).
 """
@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from .agy import AGY_HARNESS, agy_model, agy_session_id
+from .agy import agy_model, agy_session_id
 from .discovery import (
     extract_project,
     extract_session_name,
@@ -29,9 +29,16 @@ from .signals import (
 )
 from .signals import (
     _parse_timestamp,
-    detect_format,
     extract_usage_pi,
-    parse_trajectory,
+)
+from .transcript_source import (
+    claude_injected,
+    codex_source,
+    codex_summary,
+    gptme_parts,
+    read_transcript_source,
+    record_timestamp,
+    thinking_blocks,
 )
 
 TRANSCRIPT_SCHEMA_VERSION = 1
@@ -448,7 +455,9 @@ def _parse_gptme_toolcalls(content: str) -> list[dict[str, Any]]:
     return outer_calls
 
 
-def _normalize_gptme(msgs: list[dict]) -> list[NormalizedMessage]:
+def _normalize_gptme(
+    msgs: list[dict], *, include_reasoning: bool = False
+) -> list[NormalizedMessage]:
     """Normalize gptme conversation.jsonl messages.
 
     gptme format: each record has top-level ``role``, ``content``, ``timestamp``.
@@ -508,7 +517,23 @@ def _normalize_gptme(msgs: list[dict]) -> list[NormalizedMessage]:
             normalized.append(NormalizedMessage(role="user", content=content, timestamp=ts))
             continue
 
-        # role == "assistant": parse embedded tool calls
+        # Never interpret a tool example inside thinking as an actual call.
+        if isinstance(msg.get("content"), str) or msg.get("content") is None:
+            content, thought, marked = gptme_parts(msg, include_partial=include_reasoning)
+            # Preserve the position, timestamp and usage of a reasoning-only
+            # turn even when its text is hidden or the recording was cut off.
+            if (include_reasoning and thought) or (marked and not content):
+                normalized.append(
+                    NormalizedMessage(
+                        role="assistant",
+                        content=thought if include_reasoning else "",
+                        timestamp=ts,
+                        is_reasoning=True,
+                        usage=usage if not content else None,
+                    )
+                )
+            if marked and not content:
+                continue
         tool_calls = _parse_gptme_toolcalls(content)
         if not tool_calls:
             normalized.append(
@@ -551,7 +576,7 @@ def _normalize_gptme(msgs: list[dict]) -> list[NormalizedMessage]:
     return normalized
 
 
-def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
+def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
     """Normalize Claude Code .jsonl messages.
 
     CC format: each record has ``type`` in (``"user"``, ``"assistant"``, ``"result"``).
@@ -562,14 +587,28 @@ def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
 
     for record in msgs:
         rec_type = record.get("type", "")
-        ts = _ts_str(_parse_timestamp(record.get("timestamp", "")))
+        ts = _ts_str(_parse_timestamp(record_timestamp(record) or ""))
         raw_cwd = record.get("cwd")
         cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
 
         if rec_type == "assistant":
             content_list = record.get("message", {}).get("content", [])
+            if isinstance(content_list, str):
+                content_list = [{"type": "text", "text": content_list}]
             if not isinstance(content_list, list):
                 continue
+            if include_reasoning:
+                thought, _ = thinking_blocks(content_list)
+                if thought:
+                    normalized.append(
+                        NormalizedMessage(
+                            role="assistant",
+                            content=thought,
+                            timestamp=ts,
+                            cwd=cwd,
+                            is_reasoning=True,
+                        )
+                    )
             # Combine assistant text into one turn, then emit tool calls after it.
             text_parts: list[str] = []
             tool_messages: list[NormalizedMessage] = []
@@ -602,10 +641,10 @@ def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
 
         elif rec_type == "user":
             content_list = record.get("message", {}).get("content", [])
+            injected = claude_injected(record)
             if isinstance(content_list, str):
                 # A typed prompt (and `claude -p` input) is a bare string.
                 # Caveats and compaction summaries share the shape; nobody typed those.
-                injected = record.get("isMeta") or record.get("isCompactSummary")
                 if content_list.strip():
                     normalized.append(
                         NormalizedMessage(
@@ -643,7 +682,9 @@ def _normalize_cc(msgs: list[dict]) -> list[NormalizedMessage]:
                     text = item.get("text", "")
                     if text:
                         normalized.append(
-                            NormalizedMessage(role="user", content=text, timestamp=ts)
+                            NormalizedMessage(
+                                role="system" if injected else "user", content=text, timestamp=ts
+                            )
                         )
 
         elif rec_type == "result":
@@ -688,7 +729,9 @@ def _codex_output_text(output: object) -> tuple[str, bool]:
     return "\n".join(lines), is_error
 
 
-def _normalize_codex(msgs: list[dict]) -> list[NormalizedMessage]:
+def _normalize_codex(
+    msgs: list[dict], *, include_reasoning: bool = False
+) -> list[NormalizedMessage]:
     """Normalize Codex CLI .jsonl messages.
 
     Codex format uses typed records:
@@ -715,7 +758,15 @@ def _normalize_codex(msgs: list[dict]) -> list[NormalizedMessage]:
             payload = record.get("payload") or {}
             payload_type = payload.get("type", "")
 
-            if payload_type == "message":
+            if payload_type == "reasoning" and include_reasoning:
+                summary = codex_summary(payload)
+                if summary:
+                    normalized.append(
+                        NormalizedMessage(
+                            role="assistant", content=summary, timestamp=ts, is_reasoning=True
+                        )
+                    )
+            elif payload_type == "message":
                 role = payload.get("role", "assistant")
                 # content can be a list of content blocks or a plain string
                 content_raw = payload.get("content", "")
@@ -726,7 +777,9 @@ def _normalize_codex(msgs: list[dict]) -> list[NormalizedMessage]:
                     content = "\n".join(p for p in text_parts if p).strip()
                 else:
                     content = str(content_raw) if content_raw else ""
-                if role == "developer":
+                if role == "developer" or (
+                    role == "user" and codex_source(payload, interactive=False)[0] == "injected"
+                ):
                     role = "system"
                 elif role not in ("user", "assistant", "system"):
                     role = "assistant"
@@ -850,9 +903,14 @@ def _normalize_copilot(msgs: list[dict]) -> list[NormalizedMessage]:
 
 def _normalize_pi(msgs: list[dict]) -> list[NormalizedMessage]:
     """Normalize the active branch of a Pi native v3 tree session."""
-    normalized: list[NormalizedMessage] = []
+    return _normalize_pi_active(active_pi_records(msgs))
 
-    for entry in active_pi_records(msgs):
+
+def _normalize_pi_active(
+    entries: list[dict], *, include_reasoning: bool = False
+) -> list[NormalizedMessage]:
+    normalized: list[NormalizedMessage] = []
+    for entry in entries:
         entry_type = entry.get("type")
         ts = _ts_str(_parse_timestamp(entry.get("timestamp", "")))
 
@@ -884,6 +942,14 @@ def _normalize_pi(msgs: list[dict]) -> list[NormalizedMessage]:
             content_blocks = message.get("content")
             if not isinstance(content_blocks, list):
                 continue
+            if include_reasoning:
+                thought, _ = thinking_blocks(content_blocks)
+                if thought:
+                    normalized.append(
+                        NormalizedMessage(
+                            role="assistant", content=thought, timestamp=ts, is_reasoning=True
+                        )
+                    )
             text = pi_content_text(content_blocks).strip()
             if text:
                 normalized.append(NormalizedMessage(role="assistant", content=text, timestamp=ts))
@@ -1381,9 +1447,15 @@ def normalize_letta(
 def _extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
     """Extract a model string for the detected harness when possible."""
     if fmt == "claude_code":
-        from .discovery import extract_cc_model
+        from .discovery import _SENTINEL_MODELS
 
-        return extract_cc_model(path)
+        for record in msgs:
+            msg = record.get("message")
+            if record.get("type") == "assistant" and isinstance(msg, dict):
+                model = msg.get("model")
+                if isinstance(model, str) and model and model not in _SENTINEL_MODELS:
+                    return model
+        return None
 
     if fmt == "gptme":
         session_dir = path.parent if path.suffix == ".jsonl" else path
@@ -1393,7 +1465,7 @@ def _extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
 
     if fmt == "codex":
         for record in msgs:
-            if record.get("type") != "session_meta":
+            if record.get("type") not in ("session_meta", "turn_context"):
                 continue
             payload = record.get("payload") or {}
             model = payload.get("model")
@@ -1427,10 +1499,10 @@ def _extract_model(fmt: str, msgs: list[dict], path: Path) -> str | None:
     return None
 
 
-def read_transcript(path: Path) -> SessionTranscript:
+def read_transcript(path: Path, *, include_reasoning: bool = False) -> SessionTranscript:
     """Read a trajectory file and return a normalized SessionTranscript.
 
-    Auto-detects the harness format (gptme, claude-code, codex, copilot, grok, pi).
+    Auto-detects the harness format (gptme, claude-code, codex, copilot, grok, pi, agy).
     The ``messages`` list is in chronological order as they appear in the
     source file — no resorting is applied.
 
@@ -1440,43 +1512,25 @@ def read_transcript(path: Path) -> SessionTranscript:
         Path to a harness JSONL file (conversation.jsonl, session UUID.jsonl,
         codex rollout.jsonl, or copilot events.jsonl), or a gptme session
         directory containing ``conversation.jsonl``.
+    include_reasoning:
+        Include available thinking text for gptme, Claude Code and Pi, or
+        summary text for Codex. Existing agy and Grok events are unchanged.
 
     Returns
     -------
     SessionTranscript
         Normalized transcript with schema_version=1.
     """
-    # gptme sessions are directories; resolve to the JSONL file inside
-    if path.is_dir():
-        jsonl = path / "conversation.jsonl"
-        if jsonl.exists():
-            path = jsonl
-        else:
-            raise FileNotFoundError(
-                f"{path} is a directory and does not contain conversation.jsonl"
-            )
-    msgs = parse_trajectory(path)
-    fmt = detect_format(msgs)
-
-    # Map internal detect_format names to harness names
-    harness_map = {
-        "gptme": "gptme",
-        "claude_code": "claude-code",
-        "codex": "codex",
-        "copilot": "copilot",
-        "grok": "grok",
-        "pi": "pi",
-        "agy": AGY_HARNESS,
-    }
-    harness = harness_map.get(fmt, fmt)
+    source = read_transcript_source(path)
+    path, fmt, msgs, harness = source.path, source.format, source.rows, source.harness
 
     # Normalize messages
     if fmt == "claude_code":
-        norm_msgs = _normalize_cc(msgs)
+        norm_msgs = _normalize_cc(msgs, include_reasoning=include_reasoning)
     elif fmt == "pi":
-        norm_msgs = _normalize_pi(msgs)
+        norm_msgs = _normalize_pi_active(source.active_rows, include_reasoning=include_reasoning)
     elif fmt == "codex":
-        norm_msgs = _normalize_codex(msgs)
+        norm_msgs = _normalize_codex(msgs, include_reasoning=include_reasoning)
     elif fmt == "copilot":
         norm_msgs = _normalize_copilot(msgs)
     elif fmt == "grok":
@@ -1486,7 +1540,7 @@ def read_transcript(path: Path) -> SessionTranscript:
 
         norm_msgs = normalize_agy(msgs)
     else:
-        norm_msgs = _normalize_gptme(msgs)
+        norm_msgs = _normalize_gptme(msgs, include_reasoning=include_reasoning)
 
     # Extract timestamps for started_at / last_activity
     timestamps: list[datetime] = []
@@ -1515,7 +1569,7 @@ def read_transcript(path: Path) -> SessionTranscript:
     stop_reason: str | None = None
     cost: float | None = None
     if fmt == "pi":
-        pi_active_records = active_pi_records(msgs)
+        pi_active_records = source.active_rows
         header = pi_active_records[0]
         project = str(header.get("cwd")) if header.get("cwd") else None
         for entry in pi_active_records:

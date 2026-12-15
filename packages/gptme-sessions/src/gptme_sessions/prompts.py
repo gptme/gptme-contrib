@@ -1,0 +1,257 @@
+"""Conservative source classification for local prompt analysis."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+from .agy import is_agy_wrapper_meta
+from .transcript import _is_injected_context
+from .transcript_source import (
+    claude_injected,
+    codex_source,
+    gptme_parts,
+    message_text,
+    record_timestamp,
+    structured_questions,
+)
+
+INJECTED = re.compile(
+    r"^(?:# AGENTS\.md instructions for |<(?:environment_context|system-reminder|task-notification|"
+    r"local-command-[\w-]+|command-name|command-message|subagent_notification|turn_aborted|"
+    r"teammate-message|tool_result|permissions instructions)\b|This session is being continued from a previous conversation)"
+)
+
+
+@dataclass
+class Prompt:
+    harness: str
+    source: str
+    text: str
+    timestamp: str | None
+    model: str = ""
+    evidence: str = ""
+    question: str = ""
+    pasted_words: int = 0
+
+
+def _structured_reply(
+    harness: str, source: str, timestamp: str | None, kind: str, evidence: str, question: str
+) -> Prompt:
+    # A linked tool result establishes the question, not who answered.
+    known = source in ("human", "likely")
+    return Prompt(
+        harness,
+        "reply" if known else source,
+        "",
+        timestamp,
+        evidence=kind if known else f"{kind}_{evidence}",
+        question=question,
+    )
+
+
+def _claude_source(r: dict) -> tuple[str, str]:
+    origin = r.get("origin") or {}
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    turn, source = r.get("turnOrigin"), r.get("promptSource")
+    if claude_injected(r):
+        return "injected", "metadata"
+    if source == "sdk" or turn == "sdk" or r.get("entrypoint") == "sdk-cli":
+        return "automation", "sdk"
+    if turn == "human" or kind == "human":
+        return "human", "origin"
+    if source == "typed":
+        return "likely", "typed"
+    return "unknown", "unmarked"
+
+
+def _calls(name: str, args: dict, model: str, harness: str, ts: str | None) -> Prompt | None:
+    if name in (
+        "Agent",
+        "Task",
+        "spawn_agent",
+        "followup_task",
+        "send_input",
+        "send_message",
+        "subagent",
+    ):
+        text = message_text(args.get("prompt") or args.get("message") or args.get("task"))
+        if text:
+            category = (
+                "delegated"
+                if name in ("spawn_agent", "Agent", "Task", "subagent")
+                else "agent_message"
+            )
+            if re.fullmatch(r"[a-zA-Z0-9_+/=-]{64,}", text):
+                return Prompt(harness, category + "_opaque", "", ts, model or "unknown", name)
+            return Prompt(harness, category, text, ts, model or "unknown", name)
+    return None
+
+
+def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator[Prompt]:
+    harness = "claude-code" if fmt == "claude_code" else fmt
+    if fmt not in ("claude_code", "gptme", "pi", "agy", "codex"):
+        raise ValueError("Unsupported transcript")
+    wrapper = fmt == "agy" and bool(rows) and is_agy_wrapper_meta(rows[0])
+    model = ""
+    interactive = False
+    question = ""
+    pending_question = ""
+    asked: dict[str, str] = {}
+    for r in rows:
+        kind = r.get("type")
+        ts = record_timestamp(r)
+        msg = r.get("message") or {}
+        text = ""
+        source, evidence = "unknown", "unmarked"
+        assistant = False
+        if fmt == "claude_code":
+            if kind not in ("user", "assistant"):
+                continue
+            assistant = kind == "assistant"
+            source, evidence = _claude_source(r)
+        elif fmt == "codex":
+            msg = r.get("payload") or {}
+            if kind in ("session_meta", "turn_context"):
+                model = msg.get("model") or model
+                if kind == "session_meta":
+                    interactive = msg.get("source") in ("cli", "vscode") or (
+                        not msg.get("source") and msg.get("originator") == "codex-tui"
+                    )
+                continue
+            if kind != "response_item":
+                continue
+            if msg.get("type") in ("function_call", "custom_tool_call"):
+                question = ""
+            if msg.get("type") == "function_call":
+                try:
+                    args = json.loads(msg.get("arguments") or "{}")
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(args, dict) and msg.get("name") in (
+                    "request_user_input_async",
+                    "request_user_input",
+                ):
+                    pending_question = " ".join(
+                        message_text(q.get("title") or q.get("question"))
+                        for q in args.get("questions", [])
+                        if isinstance(q, dict)
+                    )
+                call = (
+                    _calls(msg.get("name", ""), args, model, harness, ts)
+                    if isinstance(args, dict)
+                    else None
+                )
+                if call:
+                    yield call
+                continue
+            if msg.get("type") != "message" or msg.get("role") not in ("assistant", "user"):
+                continue
+            assistant = msg.get("role") == "assistant"
+            source, evidence = codex_source(msg, interactive)
+        elif wrapper:
+            if kind != "user":
+                continue
+            msg = r
+            ts = r.get("recorded_at")
+            source, evidence = "unknown", "wrapper"
+        elif fmt == "agy":
+            if kind not in ("USER_INPUT", "PLANNER_RESPONSE"):
+                continue
+            msg = r
+            assistant = kind == "PLANNER_RESPONSE"
+            source, evidence = "likely", "user-input"
+        else:
+            if fmt == "gptme":
+                msg = r
+            elif kind != "message":
+                continue
+            if msg.get("role") not in ("user", "assistant"):
+                continue
+            assistant = msg.get("role") == "assistant"
+            if msg.get("hide") or msg.get("synthetic"):
+                source, evidence = "injected", "hidden"
+        content = msg.get("content")
+        text = (
+            gptme_parts(msg)[0].strip() if assistant and fmt == "gptme" else message_text(content)
+        )
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if assistant:
+            model = msg.get("model") or (msg.get("metadata") or {}).get("model") or model
+            if text or (msg.get("metadata") or {}).get("tool_calls"):
+                question = ""
+            if text and source != "injected" and not (msg.get("metadata") or {}).get("tool_calls"):
+                # A question mark is weak evidence. Only use the last visible
+                # sentence, never a reasoning block or a tool argument.
+                if text.endswith("?") and not re.search(r"<think(?:ing)?>", text):
+                    question = re.split(r"(?<=[.!])\s+", text.splitlines()[-1])[-1][-300:]
+            for b in blocks:
+                if b.get("type") in ("tool_use", "toolCall"):
+                    question = ""
+                    if b.get("name") == "AskUserQuestion" and b.get("id"):
+                        asked[b["id"]] = " ".join(
+                            message_text(q.get("question"))
+                            for q in (b.get("input") or {}).get("questions", [])
+                            if isinstance(q, dict)
+                        )
+                    call = _calls(
+                        b.get("name", ""),
+                        b.get("input") or b.get("arguments") or {},
+                        model,
+                        harness,
+                        ts,
+                    )
+                    if call:
+                        yield call
+            continue
+        if any(b.get("type") == "tool_result" for b in blocks):
+            for block in blocks:
+                key = block.get("tool_use_id")
+                if key not in asked:
+                    continue
+                prompt = asked.pop(key)
+                question = ""
+                if block.get("is_error") or source in ("injected", "automation"):
+                    continue
+                yield _structured_reply(harness, source, ts, "question_result", evidence, prompt)
+            excluded["tool_result"] += 1
+            if not text:
+                continue
+        if not text:
+            excluded["no_text"] += 1
+            continue
+        if INJECTED.match(text) or _is_injected_context(text):
+            source, evidence = "injected", "format"
+        echoed = structured_questions(text)
+        if echoed is not None:
+            # Even excluded answers consume a pending async question.
+            question, pending_question = echoed or pending_question, ""
+        if source in ("injected", "automation"):
+            excluded[source] += 1
+            if echoed is not None:
+                question = ""
+            continue
+        if echoed is not None:
+            yield _structured_reply(harness, source, ts, "structured", evidence, question)
+        else:
+            # New Claude Code logs wrap pastes with numbered opening and
+            # closing tags. Keep the submission, omit those words from style.
+            paste = r"<pasted_content\b[^>]*>.*?(?:</pasted_content\b[^>]*>|$)"
+            typed = re.sub(paste, " ", text, flags=re.DOTALL).strip()
+            pasted_words = sum(
+                len(re.findall(r"\w+", re.sub(r"</?pasted_content\b[^>]*>", "", chunk)))
+                for chunk in re.findall(paste, text, re.DOTALL)
+            )
+            yield Prompt(
+                harness,
+                source,
+                typed,
+                ts,
+                evidence=evidence,
+                question=question,
+                pasted_words=pasted_words,
+            )
+        question = ""

@@ -178,6 +178,140 @@ gptme-sessions search "rate limit" --days 30
 `--since` accepts sub-day windows and natural phrasing (`30m`, `2h`, `7d`, `2w`,
 `"2 hours ago"`, `all`).
 
+### Reasoning and prompt analysis
+
+Both commands scan local trajectories directly. They make no model calls and
+write no index. The default window covers sessions discovered in the last
+seven calendar days including today. Pass JSONL paths or gptme session
+directories to choose the corpus explicitly. Recognized child logs are
+excluded because forks can include the parent's entire history. Both reports
+skip Claude Code turns marked with `isSidechain` or `agentId` even in a parent log. Use
+`--terms N` or `--examples N` only locally, as both can reveal private text.
+
+```bash
+gptme-sessions reasoning --days 14 --harness claude-code
+gptme-sessions reasoning session.jsonl --match 'not sure' --topic 'compiler' --examples 3
+gptme-sessions reasoning --model flash --terms 8 --json
+gptme-sessions prompts --days 7
+gptme-sessions prompts --days 365 --monthly --json
+gptme-sessions prompts --aw export.json --aw-host laptop --json
+```
+
+Both reports count unique analyzed files after filtering. Files from other
+harnesses count under `harness_filtered` before child or turn exclusions.
+A matching file with only excluded turns still contributes to prompt
+exclusion counts. Reasoning additionally separates files with no matching
+model from unreadable, unsupported or empty files.
+
+#### Reading a transcript
+
+```bash
+gptme-sessions transcript session.jsonl --json
+gptme-sessions transcript session.jsonl --messages-only --include-reasoning
+```
+
+The Python entry point is `read_transcript(path, include_reasoning=True)`.
+For new analysis, use that API or `read_transcript_source(path)` from
+`gptme_sessions.transcript_source` when you need the native records.
+All three commands use the same parent selection, Claude UUID handling,
+Codex event fallback and Pi active branch. Pi session costs still cover
+the whole tree. Explicit transcript reads can open a child file directly.
+For Codex, event text fills roles missing a response-item stream.
+Injected setup alone does not count as a user stream. Legacy events
+and completed message items with identical text and role in the same
+recorded second are paired one for one. Repeats within one stream survive.
+
+The flag adds `is_reasoning` messages for recorded Claude Code and Pi
+thinking blocks, Codex summaries and gptme reasoning fields or leading
+think blocks. Existing agy and Grok reasoning events remain available as
+before. A summary-only agy wrapper has no recorded thinking. A tool example
+inside a leading gptme think block is excluded from tool calls even when
+the flag is off. Reasoning-only gptme turns retain position, time and usage
+with empty text by default. The flag also shows recorded partial text from
+an unfinished think block. Aggregate analysis excludes that partial text.
+Transcripts contain private text and tool arguments.
+Use the aggregate commands for reports.
+
+#### Reading the reasoning report
+
+Compare like tasks within the same harness and source. A unit is an assistant
+response for Claude Code (adjacent blocks sharing message ID and usage), gptme or Pi (active branch),
+an agy planner step, or a Codex reasoning item. Codex exposes summaries here.
+Other readers use recorded thinking fields or leading gptme think blocks.
+Any of these may be abbreviated. An empty marker or positive usage without
+text counts as hidden. Unmarked responses may have no reasoning or no record.
+
+- Signals use small English phrase lists. Repetition counts toward hits.
+  Nearby topics count hits with a topic within 100 characters on either side.
+  A mention can be quoted, negated or unrelated to the harness. Compare
+  the post-tool breakdown for Claude Code, agy and Pi. An error means at
+  least one result explicitly failed. Other results may lack a status.
+- Only likely interjections such as “Wow, that worked!” count toward enthusiasm.
+  The separate `wow_mentions` breakdown also covers identifiers, nearby Warcraft
+  vocabulary, mixed-case WoW and ambiguous mentions. Casing alone cannot
+  establish a game reference. Use `--match wow` for raw substring matches.
+- Each 40-word passage goes to its most frequently mentioned topic. Ties
+  go to mixed and unmatched passages to other. The topic token estimates
+  (`topics.*.tokens` in JSON) split each metered response in proportion to these
+  visible word counts. The estimates sum to usage on text-bearing responses.
+  Hidden portions can bias them. Signal buckets cover whole matching responses
+  and can overlap. A dash or null means no usable measurement.
+- Codex usage comes from the last cumulative total. It stays separate from
+  topic estimates, with mixed-model totals left unattributed. Words count
+  runs of Unicode word characters. Language, tokenizer, task mix and visibility
+  all affect comparisons. The counts measure wording, not mental states.
+
+#### Reading the prompt report
+
+`human` means explicit human origin in Claude Code or user provenance in
+interactive Codex. Typed inputs without origin, interactive Codex without
+provenance and agy user inputs are `likely`. Unmarked gptme and Pi inputs
+remain `unknown`. These are submission labels. They cannot establish who
+wrote pasted text. Marked paste bodies are excluded from word counts.
+Injected context, scheduled events, SDK prompts and tool results are counted
+separately. Structured replies count as events without treating the serialized
+answer as prose. Unattributed structured replies retain their unknown source
+and contribute no human activity time. A follow-up after a question is a
+candidate answer.
+
+`question_followups` groups those inputs by overlapping English cues in
+the agent's final question or structured question set. It reports input
+counts, words, short standalone assents such as “yes” and “go ahead”, and
+design cues in the following input. A question about committing and cleaning
+up counts under both delivery and migration. Use `following_questions` for
+the total. Structured replies contribute counts only. Unanswered questions,
+offers without a trailing question mark and questions followed by more
+prose can be missed. These counts cannot establish causation or consent.
+
+Delegation counts come from parent tool calls. Initial assignments and later
+messages are separate, grouped by the calling model. Opaque arguments supply
+counts only. Style cues count prompts with matching words, once per category.
+Use JSON for the complete breakdown and per-group activity evidence.
+
+Design cues flag prior work, reuse, placement, retirement and redesign.
+Each cue counts at most once per input. Overlap is possible. Review the
+surrounding conversation before treating a cue as a correction.
+`--monthly` groups inputs by UTC month within each harness and source.
+Timestamps without an offset (common in gptme) keep their recorded month
+and have unknown ActivityWatch evidence. Supply the recording device's
+zone with e.g. `--naive-timezone Europe/Paris` to resolve these to UTC
+for both reports. Run different source zones separately. Explicit offsets
+take precedence. Skipped and repeated local times at clock changes stay
+unresolved.
+It reports inputs, distinct files, words and design cues. Inputs without a
+usable timestamp are undated. A file can contribute to several months.
+Absent months indicate missing observations. Discovery selects files, so
+long sessions may include inputs outside the discovery window.
+
+`--aw` accepts a combined ActivityWatch JSON export or a read-only Python
+aw-server v2 SQLite database. Select the input device with `--aw-host`.
+A terminal app and non-AFK interval on that host corroborate activity.
+Missing or conflicting records stay unknown. The time proxy counts active
+terminal seconds in the union of the minutes preceding human-labelled
+submissions and structured replies. The reply subset overlaps the total.
+This includes unrelated terminal work and misses other apps, remote devices
+and time spent thinking away from the keyboard. It never changes source labels.
+
 ### Searching and citing transcripts
 
 ```bash
@@ -268,7 +402,7 @@ resolve against `--journal-root` (default: the record's project dir).
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
 | Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution` |
 | Search | `index`, `search`, `read`, `sql`, `schema` |
-| Trajectories | `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
+| Trajectories | `reasoning`, `prompts`, `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
 | Provenance | `blame`, `refs`, `threads`, `thread ID` |

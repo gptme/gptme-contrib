@@ -2485,12 +2485,16 @@ def signals(
     is_flag=True,
     help="Output only the messages array (implies --json)",
 )
-def transcript(path: Path, as_json: bool, messages_only: bool) -> None:
+@click.option(
+    "--include-reasoning",
+    is_flag=True,
+    help="Include recorded thinking or Codex summaries. May contain private text.",
+)
+def transcript(path: Path, as_json: bool, messages_only: bool, include_reasoning: bool) -> None:
     """Read a trajectory file and output a normalized session transcript.
 
-    PATH is the path to a harness JSONL file (gptme conversation.jsonl,
-    Claude Code session UUID.jsonl, Codex rollout.jsonl, or Copilot
-    events.jsonl). The format is auto-detected.
+    PATH is a gptme session directory or a JSONL file from gptme,
+    Claude Code, Codex, Pi, agy, Grok or Copilot. The format is auto-detected.
 
     Use --json for the full stable machine-readable contract (schema_version,
     session metadata, and messages array). Use --messages-only for just the
@@ -2501,15 +2505,13 @@ def transcript(path: Path, as_json: bool, messages_only: bool) -> None:
     """
     from .transcript import read_transcript
 
-    if not path.is_file():
-        if path.is_dir():
-            raise click.BadParameter(
-                f"{path} is a directory, expected a .jsonl file", param_hint="'PATH'"
-            )
-        raise click.BadParameter(f"{path} not found", param_hint="'PATH'")
+    if not path.is_file() and not (path / "conversation.jsonl").is_file():
+        raise click.BadParameter(
+            f"{path} not found or missing conversation.jsonl", param_hint="'PATH'"
+        )
 
     try:
-        t = read_transcript(path)
+        t = read_transcript(path, include_reasoning=include_reasoning)
     except PermissionError:
         raise click.ClickException(f"cannot read {path}: permission denied")
     except UnicodeDecodeError:
@@ -2556,7 +2558,8 @@ def transcript(path: Path, as_json: bool, messages_only: bool) -> None:
                 click.echo(f"  {ts_str}tool_result{err_flag}: {content_preview}")
             else:
                 content_preview = (msg.content or "")[:80].replace("\n", "\\n")
-                click.echo(f"  {ts_str}{msg.role}: {content_preview}")
+                label = "reasoning" if msg.is_reasoning else msg.role
+                click.echo(f"  {ts_str}{label}: {content_preview}")
 
 
 @cli.command()
@@ -4448,8 +4451,12 @@ for _command in index_commands:
     cli.add_command(_command)
 
 
+from .prompt_cli import prompts_cmd  # noqa: E402
+from .reasoning_cli import reasoning_cmd  # noqa: E402
 from .wake_summary import wake_signals_cmd  # noqa: E402
 
+cli.add_command(prompts_cmd)
+cli.add_command(reasoning_cmd)
 cli.add_command(wake_signals_cmd)
 
 
