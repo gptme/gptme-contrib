@@ -400,6 +400,25 @@ def test_transport_drop_is_not_hangup(tmp_path: Path) -> None:
     assert adapter.status_snapshot()["admission_open"] is True
 
 
+def test_persisted_receipts_use_wall_clock(tmp_path: Path) -> None:
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="ok")
+
+    before = time.time()
+    adapter = CallScopedLookup(
+        identity=_identity(), inner=inner, receipt_dir=tmp_path / "receipts"
+    )
+    asyncio.run(adapter("once"))
+    after = time.time()
+    row = adapter.inspect()[0]
+    assert before <= (row.queued_at or 0) <= after
+    assert before <= (row.started_at or 0) <= after
+    assert before <= (row.completed_at or 0) <= after
+    assert (row.execution_s or 0) >= 0
+
+
 def test_caller_cancel_reraises_after_persisting_receipt(tmp_path: Path) -> None:
     started = asyncio.Event()
     completed: list[int] = []

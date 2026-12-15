@@ -239,7 +239,9 @@ class CallScopedLookup:
         self.hangup_policy = hangup_policy or HangupPolicy.from_env()
         self.max_waiting = max_waiting
         self.hangup_grace_s = hangup_grace_s
-        self._now = clock or time.monotonic
+        # Wall clock: receipts outlive the process. Monotonic origins reset
+        # on restart and make execution_s/queued_at incomparable.
+        self._now = clock or time.time
         self._transcript_boundary = transcript_boundary or (lambda: 0)
         self._lock = asyncio.Lock()
         self._admission_open = True
