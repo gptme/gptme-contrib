@@ -505,3 +505,23 @@ def test_full_sha_observation_preserves_discovered_repo(tmp_path: Path, recorded
             "source": "caller",
             "validation": "git_session_id_trailer",
         }
+
+
+def test_shared_prefix_is_disambiguated_by_recorded_repo(tmp_path: Path):
+    sha_a = "abc1234" + "a" * 33
+    sha_b = "abc1234" + "b" * 33
+    value = "work (abc1234)"
+    result = _post_with_observed_commit(
+        tmp_path,
+        value,
+        {"source": "trajectory", "repo": "owner/a"},
+        {"owner/a": [sha_a], "owner/b": [sha_b]},
+    )
+    assert result.record.deliverables == [value, sha_b]
+    observed, discovered = result.record.deliverable_details
+    assert observed["sha"] == sha_a
+    assert observed["repo"] == "owner/a"
+    assert observed["provenance_class"] == "session_trailer_owned"
+    assert discovered["sha"] == sha_b
+    assert discovered["repo"] == "owner/b"
+    assert discovered["evidence"]["validation"] == "git_session_id_trailer"

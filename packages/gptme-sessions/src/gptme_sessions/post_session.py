@@ -1266,10 +1266,13 @@ def post_session(
             deliverable_details.append(discovered_detail)
         detail_sha = detail.get("sha")
         if isinstance(detail_sha, str):
-            matches = [full for full in discovered_repos if full.startswith(detail_sha.lower())]
-            if len(matches) == 1 and _detail_repo_allows(
-                detail, discovered_repos[matches[0]], repo_resolve_cache
-            ):
+            matches = [
+                full
+                for full, repo in discovered_repos.items()
+                if full.startswith(detail_sha.lower())
+                and _detail_repo_allows(detail, repo, repo_resolve_cache)
+            ]
+            if len(matches) == 1:
                 detail["sha"] = matches[0]
                 detail["repo"] = discovered_repos[matches[0]]
                 detail["provenance_class"] = "session_trailer_owned"
