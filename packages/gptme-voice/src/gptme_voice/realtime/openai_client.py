@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable, Literal, Sequence
 import websockets
 from gptme.config import get_config, get_project_config
 
+from . import call_record
 from .latency import VoiceLatencyTrace
 
 logger = logging.getLogger(__name__)
@@ -490,6 +491,7 @@ class OpenAIRealtimeClient:
         self.on_user_transcript = on_user_transcript
         self.on_function_call = on_function_call
         self.on_speech_started = on_speech_started
+        self._turn_starts: dict[tuple[str, str | None], str] = {}
         self.latency_trace = latency_trace
         # Invoked once (with a short reason) when the provider rejects the
         # session configuration. Transports use it to hang up instead of
@@ -822,6 +824,7 @@ class OpenAIRealtimeClient:
         # this connection. Allows the client to be re-connected after disconnect.
         self._session_ready = asyncio.Event()
         self._session_settled = asyncio.Event()
+        self._turn_starts.clear()
         # A previous connection may have closed before response.done arrived.
         # Its reply state must not keep the new session busy or extend its drain.
         self._responding = False
@@ -1486,6 +1489,34 @@ class OpenAIRealtimeClient:
             logger.exception("Function call handling failed")
 
     async def _handle_event(self, event: dict) -> None:
+        """Carry provider turn timing through the unchanged transcript callbacks."""
+        kind = event.get("type", "")
+        key = None
+        if kind == "input_audio_buffer.speech_started":
+            item_id = event.get("item_id")
+            key = ("user", item_id) if item_id else None
+        elif kind == "response.created":
+            response_id = event.get("response", {}).get("id")
+            key = ("assistant", response_id) if response_id else None
+        if key is not None:
+            self._turn_starts[key] = call_record.utc_now_iso()
+            # Keep recent IDs for ASR continuations, without retaining a whole call.
+            if len(self._turn_starts) > 256:
+                self._turn_starts.pop(next(iter(self._turn_starts)))
+        if kind == "conversation.item.input_audio_transcription.completed":
+            item_id = event.get("item_id")
+            key = ("user", item_id) if item_id else None
+        elif kind in (
+            "response.audio_transcript.done",
+            "response.output_audio_transcript.done",
+        ):
+            response_id = event.get("response_id")
+            key = ("assistant", response_id) if response_id else None
+        at = self._turn_starts.get(key) if key is not None else None
+        with call_record.transcript_start(at):
+            await self._dispatch_event(event)
+
+    async def _dispatch_event(self, event: dict) -> None:
         """Handle an event from OpenAI Realtime API."""
         event_type = event.get("type", "")
         if self.latency_trace is not None:

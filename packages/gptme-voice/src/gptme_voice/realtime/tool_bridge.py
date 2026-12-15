@@ -26,6 +26,12 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence, TypeVar
 
+from .call_record import (
+    MAX_TOOL_ARGUMENTS_CHARS,
+    MAX_TOOL_RESULT_CHARS,
+    bounded_json,
+    utc_now_iso,
+)
 from .planned_calls import DeferOnce
 from .subagent_progress import (
     MAX_PROGRESS_LINES,
@@ -47,6 +53,7 @@ _T = TypeVar("_T")
 
 # Max task-description length to echo back when reporting status
 _MAX_TASK_PREVIEW = 120
+
 
 # Tools that do real work for the caller, so an attempt deserves the rising
 # activity cue. Observation/status tools stay silent (they are not attempts),
@@ -376,6 +383,7 @@ class GptmeToolBridge:
         self._pending_tasks: dict[str, PendingTask] = {}
         self._task_counter = 0
         self._completed_timings: list[dict[str, object]] = []
+        self._tool_calls: list[dict[str, object]] = []
         self._cue_tasks: set[asyncio.Task[None]] = set()
         # Short-lived buffer of recently-completed tasks so subagent_status can
         # distinguish "timed out" from "succeeded" from "never started".
@@ -704,6 +712,18 @@ class GptmeToolBridge:
         self._cue_tasks.add(task)
         task.add_done_callback(self._cue_tasks.discard)
 
+    def _subagent_model_for(self, mode: str) -> str | None:
+        """Resolve the model a subagent dispatch of ``mode`` actually runs.
+
+        A conversation-bound runner executes the subagent on the conversation's
+        own model, so the configured fast/smart models do not apply there. Both
+        the dispatch receipt (archived tool-call records) and the runner must
+        agree, so they share this one resolver.
+        """
+        if self.lookup_runner is not None:
+            return "conversation"  # the conversation's own model runs it
+        return self.model_fast if mode == "fast" else self.model_smart
+
     async def _run_subagent(self, task_id: str, task: str, mode: str = "fast") -> None:
         """Run a subagent in the background and inject result when done."""
         pending = self._pending_tasks.get(task_id)
@@ -721,12 +741,8 @@ class GptmeToolBridge:
                 pending.completed_at = completed_at
                 pending.returncode = returncode
 
-        model = self.model_fast if mode == "fast" else self.model_smart
-        if self.lookup_runner is not None:
-            model = "conversation"  # the conversation's own model runs it
-
         if pending is not None:
-            pending.model = model
+            pending.model = self._subagent_model_for(mode)
 
         try:
             result = await self._execute(
@@ -1231,7 +1247,67 @@ class GptmeToolBridge:
         return {"task_id": task_id, "cancelled": entry.task.cancelled()}
 
     async def handle_function_call(self, name: str, arguments: dict) -> dict:
-        """Handle an OpenAI function call.
+        """Handle an OpenAI function call and record it for the call archive.
+
+        Each call becomes one bounded ``tool_calls`` item (time, name,
+        arguments, status, duration and a result summary), so a call record
+        shows what the agent did, not only what was said (gptme-contrib#3221).
+        """
+        started = time.monotonic()
+        item: dict[str, object] = {
+            "at": utc_now_iso(),
+            "name": name,
+            # Search receipts deliberately exclude queries, paths and excerpts.
+            "arguments": bounded_json(
+                {"redacted": True} if name == "workspace_search" else arguments,
+                MAX_TOOL_ARGUMENTS_CHARS,
+            ),
+        }
+        self._tool_calls.append(item)
+        try:
+            result = await self._dispatch_function_call(name, arguments)
+        except asyncio.CancelledError:
+            item["status"] = "cancelled"
+            raise
+        except Exception:
+            item["status"] = "error"
+            raise
+        finally:
+            item["duration_s"] = round(time.monotonic() - started, 3)
+        is_error = isinstance(result, dict) and (
+            "error" in result
+            or result.get("status") in ("error", "not_found", "not_supported")
+        )
+        item["status"] = "error" if is_error else "ok"
+        item["result"] = bounded_json(
+            {"redacted": True} if name == "workspace_search" else result,
+            MAX_TOOL_RESULT_CHARS,
+        )
+        if name == "subagent" and isinstance(result, dict):
+            task_id = result.get("task_id")
+            if task_id is not None:
+                item["task_id"] = task_id
+                pending = self._pending_tasks.get(task_id)
+                if pending is not None:
+                    item["mode"] = pending.mode
+                    if pending.model is not None:
+                        item["model"] = pending.model
+        return result
+
+    def get_tool_calls(self) -> list[dict[str, object]]:
+        """Return a copy of this call's recorded tool-call items.
+
+        A call that is still running when the record is snapshotted (for
+        example one outliving the disconnect grace) has no ``status`` yet;
+        report it as ``in_progress`` rather than as a status-less entry.
+        """
+        calls = [dict(item) for item in self._tool_calls]
+        for call in calls:
+            call.setdefault("status", "in_progress")
+        return calls
+
+    async def _dispatch_function_call(self, name: str, arguments: dict) -> dict:
+        """Dispatch one OpenAI function call.
 
         Dispatches subagent tasks asynchronously and returns immediately.
         """
@@ -1249,7 +1325,9 @@ class GptmeToolBridge:
             mode = arguments.get("mode", "fast")
             if mode not in ("fast", "smart"):
                 mode = "fast"
-            model = self.model_fast if mode == "fast" else self.model_smart
+            # Resolve here, not in the background task: the archived tool-call
+            # record reads this value as soon as the dispatch receipt returns.
+            model = self._subagent_model_for(mode)
 
             # Assign task ID and dispatch in background
             self._task_counter += 1
