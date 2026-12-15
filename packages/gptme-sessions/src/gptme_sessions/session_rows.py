@@ -19,9 +19,14 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Collection, Iterable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .session_identity import id_format
+from .session_identity import _parse_ts, id_format
+
+if TYPE_CHECKING:
+    from .record import SessionRecord
 
 
 def dedupe_monitoring_pairs(rows: Iterable[dict], *, keep: str = "controller") -> list[dict]:
@@ -116,15 +121,33 @@ def _collapse_duplicate_rows(rows: list[dict], *, include_duplicates: bool) -> l
     ]
 
 
-def execution_rows(rows: Iterable[dict]) -> list[dict]:
+def execution_rows(rows: Iterable[dict], *, since: datetime | None = None) -> list[dict]:
     """Join dispatch identity to worker usage for read-only reports.
 
-    Supply the reporting window in ledger order (archives first). Resumes
+    Supply full history in ledger order (archives first). With a cutoff, only
+    rows timestamped at or after it count, but an older controller can still
+    identify a current worker. Naive times are interpreted as UTC. Resumes
     retain the last cumulative snapshot. Only an unambiguous single-child
     controller can transfer its attribution to a worker. Partial or conflicting
     dispatches stay visible, and retries with distinct IDs remain independent.
     """
-    rows = _collapse_duplicate_rows(list(rows), include_duplicates=False)
+    since = _parse_ts(since)
+    current: list[dict] = []
+    prior_controllers: list[dict] = []
+    for row in rows:
+        if since is None:
+            current.append(row)
+            continue
+        timestamp = _parse_ts(row.get("timestamp"))
+        if timestamp is None:
+            continue
+        if timestamp >= since:
+            current.append(row)
+        elif row.get("execution_role") == "controller":
+            prior_controllers.append(row)
+
+    # Current snapshots take precedence over older versions of a controller.
+    sources = _collapse_duplicate_rows(prior_controllers + current, include_duplicates=False)
 
     def stable(value: object) -> str | None:
         if isinstance(value, str) and id_format(value) in ("uuid", "hex8"):
@@ -133,15 +156,18 @@ def execution_rows(rows: Iterable[dict]) -> list[dict]:
 
     # Count claims even from incomplete dispatches to avoid stealing a child.
     claims: dict[str, list[dict]] = defaultdict(list)
-    for row in rows:
+    current = []
+    for row in sources:
         children = row.get("child_session_ids")
         if row.get("execution_role") == "controller" and isinstance(children, list):
             for child in children:
                 if child_id := stable(child):
                     claims[child_id].append(row)
+        if since is None or (ts := _parse_ts(row.get("timestamp"))) is not None and ts >= since:
+            current.append(row)
 
     paired: set[str] = set()
-    for i, worker in enumerate(rows):
+    for i, worker in enumerate(current):
         worker_id = stable(worker.get("session_id"))
         if not worker_id or worker.get("execution_role") not in (None, "worker"):
             continue
@@ -157,9 +183,34 @@ def execution_rows(rows: Iterable[dict]) -> list[dict]:
         for field in ("dispatch_cause", "outcome_class"):
             if controller.get(field):
                 merged[field] = controller[field]
-        rows[i] = merged
+        current[i] = merged
         paired.add(controller_id)
-    return [row for row in rows if stable(row.get("session_id")) not in paired]
+    return [row for row in current if stable(row.get("session_id")) not in paired]
+
+
+def report_rows(records: Iterable[SessionRecord], *, since_days: float | None) -> list[dict]:
+    """Project store records for cost and yield without serializing whole trajectories."""
+    since = (
+        datetime.now(timezone.utc) - timedelta(days=since_days) if since_days is not None else None
+    )
+
+    def project(record: SessionRecord) -> dict:
+        # A missing timestamp gets a synthetic "now" on read. It is not
+        # evidence that the record falls inside the reporting window.
+        timestamp = record.timestamp
+        return {
+            **record._legacy_fields,
+            "session_id": record.session_id,
+            "parent_session_id": record.parent_session_id,
+            "timestamp": None
+            if timestamp == record._store_invented.get("timestamp")
+            else timestamp,
+            "dispatch_cause": record.dispatch_cause,
+            "deliverables": record.deliverables,
+            "_record": record,
+        }
+
+    return execution_rows((project(r) for r in records), since=since)
 
 
 def load_session_rows(

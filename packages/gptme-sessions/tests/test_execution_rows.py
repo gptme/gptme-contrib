@@ -48,6 +48,7 @@ def test_execution_reports(tmp_path: Path, command: str) -> None:
         {
             **CONTROLLER,
             "session_id": "abcdf789",
+            "dispatch_cause": {"kind": "archived", "task": "Job.1"},
             "timestamp": old,
             "child_session_ids": ["abcdefab"],
         },
@@ -83,7 +84,8 @@ def test_execution_reports(tmp_path: Path, command: str) -> None:
         assert data["monitor"]["keyed_sessions"] == 2
         assert data["monitor"]["items"] == 1
         assert data["monitor"]["outcomes"] == {"accepted": 1}
-        assert data["unknown"]["unkeyed_sessions"] == 3
+        assert data["archived"]["outcomes"] == {"accepted": 1}
+        assert data["unknown"]["unkeyed_sessions"] == 2
     else:
         assert data["session_count"] == 5
         assert data["priced_count"] == 4
@@ -160,3 +162,45 @@ def test_typed_bound_item_precedence() -> None:
             "deliverables": ["https://github.com/a/b/pull/9"],
         }
     ) == ["pr:a/b#9"]
+
+
+@pytest.mark.parametrize("command", ["yield", "cost"])
+def test_recent_controller_survives_old_worker(tmp_path: Path, command: str) -> None:
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=30)).isoformat()
+    recent = now.isoformat()
+    rows = [
+        {**CHILD, "timestamp": old},
+        {**CONTROLLER, "timestamp": recent},
+        {"session_id": "abcd", "cost_usd": 99, "timestamp": "invalid"},
+        {"session_id": "beef", "cost_usd": 99},
+    ]
+    ledger = tmp_path / "session-records.jsonl"
+    original = "".join(json.dumps(row) + "\n" for row in rows)
+    ledger.write_text(original)
+    result = CliRunner().invoke(cli, ["--sessions-dir", str(tmp_path), command, "--json"])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert ledger.read_text() == original
+    if command == "yield":
+        assert set(data) == {"monitor"}
+        assert data["monitor"]["sessions"] == 1
+    else:
+        assert data["session_count"] == 1
+        assert data["total_cost"] == CONTROLLER["cost_usd"]
+
+
+def test_window_uses_record_timestamp_and_includes_exact_cutoff() -> None:
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = [
+        {**CONTROLLER, "timestamp": "2025-12-01T10:00:00Z"},
+        {**CHILD, "start_time": "2025-12-31T23:59:59Z", "timestamp": "2026-01-01T01:00:00+01:00"},
+        {"session_id": "beef", "timestamp": None},
+        {"session_id": "cafe", "timestamp": 1},
+    ]
+    [joined] = execution_rows(rows, since=now)
+    assert joined["session_id"] == WORKER
+    assert joined["cost_usd"] == CHILD["cost_usd"]
+    assert joined["controller_session_id"] == CONTROLLER["session_id"]
+    assert joined["outcome_class"] == CONTROLLER["outcome_class"]
+    assert len(execution_rows(rows)) == 3

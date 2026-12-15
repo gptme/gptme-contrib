@@ -7,11 +7,11 @@ Token-based estimates require ``gptme-usage`` (optional dependency):
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, cast
 
-from .session_rows import execution_rows
+from .session_rows import report_rows
 
 if TYPE_CHECKING:
     from .record import SessionRecord
@@ -100,7 +100,7 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
 
 
 def analyze_costs(
-    records: list["SessionRecord"],
+    records: Iterable["SessionRecord"],
     days: int | None = None,
 ) -> CostSummary:
     """Analyze costs across a list of session records.
@@ -114,24 +114,8 @@ def analyze_costs(
     Returns:
         CostSummary with total cost, by-model breakdown, and by-day breakdown.
     """
-    if days is not None:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-        filtered = []
-        for r in records:
-            if not r.timestamp:
-                continue
-            try:
-                ts = datetime.fromisoformat(r.timestamp.replace("Z", "+00:00"))
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-                if ts >= cutoff:
-                    filtered.append(r)
-            except ValueError:
-                pass
-        records = filtered
-
-    # Select original records so estimates use the worker's normalized fields.
-    rows = execution_rows({**r.to_dict(), "_record": r} for r in records)
+    # Estimates use the original worker's normalized fields.
+    rows = report_rows(records, since_days=days)
     records = [row["_record"] for row in rows]
 
     by_model: dict[str, ModelCostStats] = defaultdict(ModelCostStats)
