@@ -1117,6 +1117,9 @@ class VoiceServer:
 
     @contextlib.asynccontextmanager
     async def _lifespan(self, _app):
+        from .call_group import recover_interrupted_call_groups
+
+        recover_interrupted_call_groups(self)
         try:
             if (
                 self.body_adapter is not None

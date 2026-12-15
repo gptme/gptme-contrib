@@ -551,3 +551,92 @@ def test_resumed_group_write_failure_does_not_abort_bridge(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "write_text", unwritable)
     assert server._start_bridge_call_group(caller) == group
     assert server._active_call_group_legs[group] == 1
+
+
+def test_manifest_write_failure_preserves_final_archive_and_recent(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+        caller = "local"
+        group = server._start_bridge_call_group(caller)
+        manifest_path = server._write_call_group_manifest(
+            caller_id=caller, call_group_id=group, record_paths=[]
+        )
+        original = Path.write_text
+
+        def unwritable(path, *args, **kwargs):
+            if path == manifest_path:
+                raise PermissionError("read-only manifest")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", unwritable)
+        try:
+            await server._on_call_end(
+                caller_id=caller,
+                source="local",
+                transcript=[TranscriptTurn(role="user", text="keep my final words")],
+                metadata={},
+                tool_bridge=GptmeToolBridge(call_group_id=group),
+            )
+        except PermissionError:
+            pass  # An optional scheduling write must never precede archival.
+        recent = server._load_recent_call(caller)
+        assert recent is not None
+        assert recent.transcript[0].text == "keep my final words"
+        assert recent.call_group_id == group
+        import json
+
+        archive = json.loads(server._call_record_path(recent).read_text())
+        assert archive["transcript"][0]["text"] == "keep my final words"
+
+    asyncio.run(scenario())
+
+
+def test_restart_recovers_suspended_group_without_touching_finite_or_closed(tmp_path):
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        first = VoiceServer(workspace=str(tmp_path))
+        first.state_dir = tmp_path
+        caller = "local"
+        bridge = GptmeToolBridge(call_group_id=first._start_bridge_call_group(caller))
+        await first._on_call_end(
+            caller_id=caller,
+            source="local",
+            transcript=[TranscriptTurn(role="user", text="archived leg")],
+            metadata={},
+            tool_bridge=bridge,
+        )
+        recent = first._load_recent_call(caller)
+        assert await first._consume_recent_call(caller) is not None
+        first._start_bridge_call_group(caller)
+        suspended = first._read_call_group_manifest(bridge.call_group_id)
+        assert suspended["closes_at"] is None
+        finite_path = first._write_call_group_manifest(
+            caller_id="other",
+            call_group_id="finite",
+            record_paths=[],
+            closes_at=123,
+        )
+        closed_path = first._write_call_group_manifest(
+            caller_id="closed",
+            call_group_id="closed",
+            record_paths=[],
+            status="closed",
+        )
+        untouched = [finite_path.read_text(), closed_path.read_text()]
+        replacement = VoiceServer(workspace=str(tmp_path))
+        replacement.state_dir = tmp_path
+        async with replacement._lifespan(replacement.app):
+            manifest = replacement._read_call_group_manifest(bridge.call_group_id)
+            assert replacement._call_group_is_closed(manifest)
+            assert manifest["archive_record_paths"] == recent.archive_record_paths
+            assert [finite_path.read_text(), closed_path.read_text()] == untouched
+
+    asyncio.run(scenario())

@@ -22,6 +22,9 @@ def start_bridge_call_group(server: "VoiceServer", caller_id: str) -> str:
         server._pending_post_calls.pop(caller_id, None)
         manifest = None
     group = server._pending_call_groups.setdefault(caller_id, f"live-{time.time_ns()}")
+    pending_unit = server._pending_post_calls.pop(caller_id, None)
+    if pending_unit:
+        server._cancel_post_call_schedule(pending_unit)
     if manifest:
         # Cancelling the systemd follow-up does not stop manifest polling.
         # No deadline may elapse while this leg is active; teardown writes a
@@ -71,10 +74,43 @@ def retain_bridge_call_group(
             server._pending_archive_records.pop(caller_id, None)
             return None, []
         if existing and active_group == group:
-            server._write_call_group_manifest(
-                caller_id=caller_id,
-                call_group_id=group,
-                record_paths=record_paths,
-                status="open",
-            )
+            try:
+                server._write_call_group_manifest(
+                    caller_id=caller_id,
+                    call_group_id=group,
+                    record_paths=record_paths,
+                    status="open",
+                )
+            except OSError:
+                # Manifest metadata must not prevent archive/recent persistence.
+                logging.getLogger(__name__).exception("Failed to refresh call group")
     return group, record_paths
+
+
+def recover_interrupted_call_groups(server: "VoiceServer") -> None:
+    """Make archived legs eligible after a restart loses active-leg state.
+
+    This runs before accepting calls. A null deadline denotes a suspended leg
+    from the previous process; finite hold windows and closed groups stay intact.
+    """
+    for path in server._call_group_manifest_dir().glob("*.json"):
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("status") != "open"
+                or "closes_at" not in manifest
+                or manifest["closes_at"] is not None
+            ):
+                continue
+            manifest.update(
+                status="closed", closes_at=time.time(), closed_at=time.time()
+            )
+            manifest["updated_at"] = time.time()
+            path.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+            )
+        except (OSError, ValueError):
+            logging.getLogger(__name__).exception(
+                "Failed to recover call group %s", path
+            )
