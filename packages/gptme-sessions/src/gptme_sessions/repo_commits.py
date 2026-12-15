@@ -97,15 +97,15 @@ def _matching_trailers(
     matches = [sha for sha in trailers if sha.startswith(prefix)]
     if not detail or len(matches) <= 1:
         return matches
-    recorded = {
+    # Keep trailer-only objects in contention even when the checkout rules
+    # out every known repository. A disqualified match cannot vouch for them.
+    plausible = [
         sha
         for sha in matches
-        if any(_detail_repo_allows(detail, repo, cache) for repo in candidates.get(sha, []))
-    }
-    if not recorded:
-        return matches
-    # Trailer-only evidence without a checkout cannot be ruled out.
-    return [sha for sha in matches if sha in recorded or sha not in candidates]
+        if sha not in candidates
+        or any(_detail_repo_allows(detail, repo, cache) for repo in candidates[sha])
+    ]
+    return plausible or matches
 
 
 def project_repo_commits(

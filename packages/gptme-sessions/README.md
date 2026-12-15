@@ -127,7 +127,8 @@ workspace-range `deliverables`. The caller must verify each commit's
 truncated output and count as `session_trailer_owned`. A full `sha` discovered
 in multiple mirrors counts once. Its detail carries `repo` when the repository
 is unique or a recorded checkout identifies it. Otherwise the detail carries
-sorted `repo_candidates`. An ambiguous abbreviation stays in the raw signals
+sorted `repo_candidates`. A single repository spelling is preserved. Conflicting
+case variants use their lowercase key. An ambiguous abbreviation stays in the raw signals
 and each verified full SHA gets its own detail. An observation in an unrelated
 checkout stays separate as evidence. Its matching prefix does not earn another
 commit in the grade. Foreign trailers still win.

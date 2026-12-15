@@ -858,14 +858,22 @@ def post_session(
 
     # Caller-verified Git-Session-Id discoveries, separate from workspace SHAs.
     # Repository identity is retained explicitly, never inferred from SHA alone.
-    discovered_repos: dict[str, list[str]] = {}
     sources = (repo_commits or {}) if session_id else {}
+    spellings: dict[str, str] = {}
+    objects: dict[str, set[str]] = {}
+    # Stabilize repository order while retaining each caller's Git log order.
     for repo in sorted(r for r in sources if isinstance(r, str) and r):
+        slug = repo.lower()
         for sha in sources[repo]:
             if isinstance(sha, str) and len(sha) == 40 and looks_like_sha(sha):
-                slugs = discovered_repos.setdefault(sha.lower(), [])
-                if not any(r.lower() == repo.lower() for r in slugs):
-                    slugs.append(repo)
+                # Preserve a single spelling. Conflicting aliases have no
+                # preferred display name, so use their case-insensitive key.
+                if spellings.setdefault(slug, repo) != repo:
+                    spellings[slug] = slug
+                objects.setdefault(sha.lower(), set()).add(slug)
+    discovered_repos = {
+        sha: sorted(spellings[slug] for slug in slugs) for sha, slugs in objects.items()
+    }
     repo_candidates = discovered_repos
     if discovered_repos and session_id:
         # An explicit contradictory trailer is stronger than caller discovery.

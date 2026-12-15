@@ -635,26 +635,31 @@ def test_mirrored_discovery_preserves_unrelated_checkout(tmp_path: Path):
     assert discovery["sha"] == sha
 
 
-def test_case_variants_of_one_slug_are_not_mirrors(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("slugs", "expected"),
+    [(["org/a", "ORG/A"], "org/a"), (["ORG/A", "org/a"], "org/a"), (["Org/A"], "Org/A")],
+)
+def test_case_variants_of_one_slug_are_not_mirrors(tmp_path: Path, slugs, expected):
     sha = "a" * 40
     result = _post_with_observed_commit(
         tmp_path,
         "work (aaaaaaa)",
         {},
-        {"org/a": [sha], "ORG/A": [sha]},
+        {slug: [sha] for slug in slugs},
     )
     (detail,) = result.record.deliverable_details
-    assert detail["repo"].lower() == "org/a"
+    assert detail["repo"] == expected
     assert "repo_candidates" not in detail
 
 
-def test_sibling_checkout_with_shared_prefix_is_excluded(tmp_path: Path):
+@pytest.mark.parametrize("sibling_repo_known", [False, True])
+def test_sibling_checkout_with_shared_prefix_is_excluded(tmp_path: Path, sibling_repo_known):
     first, second = "abc1234" + "a" * 33, "abc1234" + "b" * 33
     result = _post_with_observed_commit(
         tmp_path,
         "work (abc1234)",
         {"source": "trajectory", "repo": "org/b"},
-        {"org/a": [first], "org/b": [second]},
+        {"org/a": [first], "org/b": [second]} if sibling_repo_known else {"org/a": [first]},
         {second: ["sibling"]},
     )
     assert result.record.deliverables == [first]
