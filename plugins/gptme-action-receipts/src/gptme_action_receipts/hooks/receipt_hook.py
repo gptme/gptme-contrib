@@ -8,13 +8,16 @@ unauthorized self-merge incident at response time.
 
 Phase 1 (this module): ledger + receipt emission.
 Phase 2 (this module): scope-check gate — emits a warning ('warn', default)
-    or yields StopPropagation ('block') when an out-of-scope action is detected.
+    or denies the call ('block') when an out-of-scope action is detected.
     Configure via ``~/.config/gptme/scope.yaml`` or GPTME_SCOPE_MANIFEST.
 
-    Note: 'block' mode yields StopPropagation, which stops lower-priority hooks
-    but does NOT prevent tool execution in current gptme (no pre-execute abort
-    path exists in tools/base.py). Use 'warn' for auditing; true execution
-    blocking requires a gptme-side abort mechanism.
+    'block' mode denies the call through ``ToolExecutePreData.deny()`` (gptme
+    0.37+), so the tool does not run. Older gptme has no such seam; there the
+    violation is only logged.
+
+Each receipt records ``denied``: whether the call was denied at
+TOOL_EXECUTE_PRE (by a higher-priority hook or by this scope gate), so the
+ledger tells an attempted call from one that ran.
 """
 
 from __future__ import annotations
@@ -69,6 +72,7 @@ def _make_receipt(
     workspace: Path | None,
     session_id: str | None,
     timestamp: str | None = None,
+    denied: bool = False,
 ) -> dict:
     ts = timestamp or datetime.now(timezone.utc).isoformat(timespec="seconds")
     payload = {
@@ -80,6 +84,7 @@ def _make_receipt(
         "target": target,
         "workspace": str(workspace) if workspace else None,
         "timestamp": ts,
+        "denied": denied,
     }
     # Deterministic hash of the receipt content for accidental-corruption checks.
     blob = json.dumps(payload, sort_keys=True).encode()
@@ -109,8 +114,22 @@ def _receipt_pre(
     tool_name = getattr(data.tool_use, "tool", "unknown") or "unknown"
     target = _target_descriptor(data.tool_use)
 
+    # Scope-check gate, decided before the receipt so the receipt records
+    # whether this call will run.
+    decision = check_scope_decision(tool_name, target, data.workspace)
+    block = bool(decision.violation) and decision.action == "block"
+    deny = getattr(data, "deny", None)  # absent before gptme 0.37
+    if block and deny is not None:
+        deny(f"[scope-gate] {decision.violation}")
+
     session_id = current_session_id.get()
-    receipt = _make_receipt(tool_name, target, data.workspace, session_id)
+    receipt = _make_receipt(
+        tool_name,
+        target,
+        data.workspace,
+        session_id,
+        denied=bool(getattr(data, "denied", False)),
+    )
 
     ledger = _ledger_path()
     try:
@@ -122,19 +141,17 @@ def _receipt_pre(
         # Never crash the agent over an audit write failure — log and move on.
         logger.warning("action-receipts: failed to write receipt: %s", exc)
 
-    # Phase 2: scope-check gate.
-    decision = check_scope_decision(tool_name, target, data.workspace)
-    if decision.violation:
-        if decision.action == "block":
-            from gptme.hooks import StopPropagation  # noqa: PLC0415
-
-            yield StopPropagation(f"[scope-gate] BLOCKED: {decision.violation}")
-            return
-        else:
-            logger.warning(
-                "action-receipts: SCOPE VIOLATION (warn only): %s",
-                decision.violation,
-            )
+    if block and deny is None:
+        logger.warning(
+            "action-receipts: SCOPE VIOLATION (block needs gptme 0.37+, "
+            "call not blocked): %s",
+            decision.violation,
+        )
+    elif decision.violation and not block:
+        logger.warning(
+            "action-receipts: SCOPE VIOLATION (warn only): %s",
+            decision.violation,
+        )
 
     return
     yield  # make this a generator

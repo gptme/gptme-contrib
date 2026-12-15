@@ -291,9 +291,8 @@ def violation_action(cfg: dict[str, Any] | None = None) -> str:
     """Return the configured violation action ('warn' or 'block').
 
     'warn'  — log a warning; tool execution proceeds (default).
-    'block' — yield StopPropagation, stopping lower-priority hooks.
-              Does NOT prevent tool execution in current gptme; use 'warn'
-              for auditing until a gptme-side abort path exists.
+    'block' — deny the call at TOOL_EXECUTE_PRE so the tool does not run
+              (gptme 0.37+; older gptme only logs it).
     """
     if cfg is None:
         cfg = _load_scope_config()
