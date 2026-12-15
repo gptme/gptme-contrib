@@ -342,13 +342,17 @@ def test_directory_receipt_scan_closes_descriptors(tmp_path: Path, monkeypatch) 
                 pass
 
 
-def test_close_ignores_late_malformed_receipt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("invalid", [{"invalid": True}, float("inf"), []])
+def test_close_ignores_late_malformed_receipt(tmp_path: Path, invalid) -> None:
     path = tmp_path / "receipts"
     lookup = adapter(path)
     asyncio.run(lookup.submit("valid"))
+    sibling = adapter(path)
+    asyncio.run(sibling.submit("sibling"))
+    sibling.close()
     data = json.loads(forged_receipt())
-    data["request_id"] = "req-0002"
-    data["turn_boundary"] = {"invalid": True}
-    (path / "req-0002.json").write_text(json.dumps(data))
+    data["request_id"] = "req-0003"
+    data["turn_boundary"] = invalid
+    (path / "req-0003.json").write_text(json.dumps([] if invalid == [] else data))
     lookup.close()
-    assert [row.query for row in lookup.inspect()] == ["valid"]
+    assert [row.query for row in lookup.inspect()] == ["valid", "sibling"]

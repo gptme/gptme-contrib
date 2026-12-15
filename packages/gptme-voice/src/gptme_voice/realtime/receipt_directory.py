@@ -51,7 +51,9 @@ def open_receipt_directory(path: Path) -> int:
         raise
 
 
-def read_receipts(fd: int) -> Iterator[dict[str, Any]]:
+def read_receipts(
+    fd: int, *, skip_non_objects: bool = False
+) -> Iterator[dict[str, Any]]:
     """Ignore links, special files, foreign owners and writable receipt files."""
     for name in sorted(os.listdir(fd)):
         if not (name.startswith("req-") and name.endswith(".json")):
@@ -82,6 +84,8 @@ def read_receipts(fd: int) -> Iterator[dict[str, Any]]:
         except (OSError, ValueError):
             continue
         if not isinstance(loaded, dict):
+            if skip_non_objects:
+                continue
             raise ValueError("receipt must be a JSON object")
         yield loaded
 

@@ -349,10 +349,10 @@ class CallScopedLookup:
             return sorted(self._inspection_snapshot, key=lambda row: row.request_id)
         receipts = [row.receipt for row in self._by_id.values()]
         on_disk = {row.request_id: row for row in receipts}
-        for data in read_receipts(self._receipt_fd):
+        for data in read_receipts(self._receipt_fd, skip_non_objects=True):
             try:
                 loaded = RequestReceipt.from_dict(data)
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            except (OSError, ValueError, TypeError, OverflowError):
                 continue
             if not self._same_receipt_scope(loaded.identity):
                 continue
