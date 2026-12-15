@@ -734,6 +734,8 @@ def _sse(event: dict) -> bytes:
         "record_cancel",
         "bad_list",
         "bad_field",
+        "bad_turn_boundary_infinity",
+        "bad_queue_position_infinity",
         "unsafe_dir",
         "transport_drop",
     ],
@@ -813,9 +815,19 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     )
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _RecordingBridge)
     directory = receipt_dir_for(server.state_dir, "webui:conv-1")
-    if fault in {"bad_list", "bad_field"}:
+    if fault in {
+        "bad_list",
+        "bad_field",
+        "bad_turn_boundary_infinity",
+        "bad_queue_position_infinity",
+    }:
         directory.mkdir(parents=True)
-        payload = [] if fault == "bad_list" else {"turn_boundary": {"invalid": True}}
+        payload = {
+            "bad_list": [],
+            "bad_field": {"turn_boundary": {"invalid": True}},
+            "bad_turn_boundary_infinity": {"turn_boundary": float("inf")},
+            "bad_queue_position_infinity": {"queue_position": float("inf")},
+        }[fault]
         (directory / "req-0001.json").write_text(json.dumps(payload))
     elif fault == "unsafe_dir":
         directory.parent.mkdir(parents=True)
@@ -864,7 +876,13 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
         asyncio.run(server.handle_browser_websocket(websocket))
     assert bridges  # The provider and tool bridge still start with bad storage.
     runner = bridges[0]["lookup_runner"]
-    if fault in {"bad_list", "bad_field", "unsafe_dir"}:
+    if fault in {
+        "bad_list",
+        "bad_field",
+        "bad_turn_boundary_infinity",
+        "bad_queue_position_infinity",
+        "unsafe_dir",
+    }:
         assert isinstance(runner, ConversationLookup)
         assert not runner._retain_session
         return

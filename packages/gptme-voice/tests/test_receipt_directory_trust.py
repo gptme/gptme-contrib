@@ -356,3 +356,72 @@ def test_close_ignores_late_malformed_receipt(tmp_path: Path, invalid) -> None:
     (path / "req-0003.json").write_text(json.dumps([] if invalid == [] else data))
     lookup.close()
     assert [row.query for row in lookup.inspect()] == ["valid", "sibling"]
+
+
+@pytest.mark.parametrize("when_closed", ["running", "queued", "completed"])
+def test_explicit_retry_after_close_reuses_admitted_request(
+    tmp_path: Path, when_closed: str
+) -> None:
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def inner(task, **kwargs):
+            calls.append(task)
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output=f"answer:{task}")
+
+        lookup = CallScopedLookup(
+            identity=CompanionIdentity("/ws", "group-1", "conv-1"),
+            inner=inner,
+            receipt_dir=tmp_path / "receipts",
+        )
+        active = asyncio.create_task(lookup.submit("active", request_id="req-0001"))
+        await started.wait()
+        tasks = [active]
+        request_id = "req-0001"
+        query = "active"
+        if when_closed == "queued":
+            request_id, query = "req-0002", "queued"
+            tasks.append(
+                asyncio.create_task(lookup.submit(query, request_id=request_id))
+            )
+            await asyncio.sleep(0)
+            assert lookup.status_snapshot()["waiting_count"] == 1
+        elif when_closed == "completed":
+            release.set()
+            await active
+        lookup.close()
+        retry = asyncio.create_task(lookup.submit(query, request_id=request_id))
+        tasks.append(retry)
+        try:
+            await asyncio.sleep(0)
+            if when_closed != "completed":
+                assert not retry.done()
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+            assert results[-1] is results[-2]
+            assert results[-1].output == f"answer:{query}"
+            assert calls == (
+                ["active", "queued"] if when_closed == "queued" else ["active"]
+            )
+            assert not lookup._finalizer.alive
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            lookup.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("request_id", [None, "req-9999"])
+def test_closed_submit_rejects_new_work_with_error(tmp_path: Path, request_id) -> None:
+    lookup = adapter(tmp_path / "receipts")
+    lookup.close()
+    result = asyncio.run(lookup.submit("new work", request_id=request_id))
+    assert not result.success
+    assert result.error == "companion closed"
+    assert lookup.inspect() == []
+    assert list(lookup.receipt_dir.iterdir()) == []

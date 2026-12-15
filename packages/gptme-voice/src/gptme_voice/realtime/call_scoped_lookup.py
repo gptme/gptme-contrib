@@ -410,13 +410,17 @@ class CallScopedLookup:
     ) -> ToolResult:
         if request_id is not None:
             validate_request_id(request_id)
-        if self._closed:
-            return ToolResult(success=False, output="companion closed")
         async with self._lock:
             reused = self._reuse_locked(request_id)
             if reused is not None:
                 wait_for = reused
             else:
+                if self._closed:
+                    return ToolResult(
+                        success=False,
+                        output="companion closed",
+                        error="companion closed",
+                    )
                 wait_for = None
                 admitted = self._admit_locked(task, request_id)
                 if isinstance(admitted, ToolResult):
@@ -851,7 +855,7 @@ def maybe_wrap_lookup_runner(
             hangup_policy=hangup_policy,
             transcript_boundary=transcript_boundary,
         )
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, OverflowError, AttributeError):
         logger.warning(
             "Call-scoped lookup unavailable; using conversation lookup", exc_info=True
         )
