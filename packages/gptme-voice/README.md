@@ -398,8 +398,8 @@ gets the same clip encoded as G.711 μ-law.
 
 | Cue | Sound | Event |
 | --- | --- | --- |
-| `read` | Paper turning | Workspace search |
-| `camera` | Light shutter release, then a springy mirror snap | Camera look |
+| `read` | A page lifts, flexes and lands | Workspace search |
+| `camera` | Shutter release, short pause and mirror return | Camera look |
 | `action` | Short upward pluck | Handoff, planned-call fulfillment or body action |
 | `dispatch` | Rising pair | A subagent started |
 | `success` | Warm chord | The subagent returned successfully |
@@ -417,8 +417,15 @@ Embedders can pass an async `on_cue(name)` callback to `GptmeToolBridge`.
 Without it the existing callbacks keep their original signatures and events,
 including the `on_activity` fallback to `on_dispatch`.
 
-The bundled WAVs are original MIT-licensed renders of gptme's
-`scripts/generate_sounds.py` score. From a sibling gptme checkout, run
+The read and camera cues use [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
+recordings from Freesound. The page comes from [Page turns and book close/open](https://freesound.org/people/exterminat/sounds/164806/)
+by exterminat and the shutter from [Camera Shutter](https://freesound.org/people/roachpowder/sounds/170229/)
+by roachpowder. The phone mix softens the paper rustle and preserves the
+pause between the shutter release and return. The other cues use gptme's
+MIT-licensed synthesis.
+
+The gptme checkout contains the offline renderer and the original cuts
+with checksums in `scripts/sound_sources/`. From that checkout, run
 `python3 scripts/generate_sounds.py --voice-dir ../gptme-contrib/packages/gptme-voice/src/gptme_voice/realtime/cues`.
 The voice wheel includes its own assets and works with older gptme installations.
 
