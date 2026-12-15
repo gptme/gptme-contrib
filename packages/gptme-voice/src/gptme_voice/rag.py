@@ -801,7 +801,8 @@ class VoiceRag:
             # Preserve the branch that surfaced this hit; recency/date cutoffs
             # can move between search and read, including between pages.
             try:
-                data, source = path.read_bytes()[: _MAX_FILE_BYTES + 1], rel
+                with path.open("rb") as stream:
+                    data, source = stream.read(_MAX_FILE_BYTES + 1), rel
             except OSError as exc:
                 return {"status": "not_found", "error": f"{rel}: {exc}"}
         else:
@@ -835,7 +836,8 @@ class VoiceRag:
         if not self.enabled:
             return {"error": "workspace_read is not enabled on this server."}
         try:
-            (rel,) = _path_filters([path])
+            # This is an exact surfaced filename, never a glob to expand.
+            (rel,) = _path_filters([path], globs=True)
         except ValueError as exc:
             return {"error": str(exc)}
         offset = max(0, offset)
