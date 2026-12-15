@@ -238,6 +238,13 @@ def _tokenize(command: str) -> list[str] | None:
             # words, it never hides a command.
             lex.commenters = ""
             for tok in lex:
+                # A word that starts with ``#`` begins a comment (``git push
+                # --force # note``): bash drops the rest of the line, and the
+                # comment's words must not be read as push arguments. A quoted
+                # ``"# x"`` is cut the same way; the pattern fallback still
+                # checks anything the walk then misses.
+                if tok.startswith("#"):
+                    break
                 tokens.extend(_split_operators(tok))
             tokens.append(";")
     except ValueError:  # unbalanced quotes, e.g. a multi-line string

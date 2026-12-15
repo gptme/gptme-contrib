@@ -144,3 +144,24 @@ def test_export_in_command_overrides_inherited_gh_repo(
     monkeypatch.setenv("GH_REPO", "other/unlisted")
     cmd = "export GH_REPO=acme/w; gh pr merge 5"
     assert check_scope_decision("shell", cmd, unlisted).violation is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push --force # cleanup",
+        "git push -f #cleanup",
+        "echo hi # note\ngit push --force # why",
+    ],
+)
+def test_trailing_comment_is_not_a_push_argument(unlisted, command):
+    """``#`` was read as the remote, so the repo lookup failed and the force
+    push was skipped as unresolved."""
+    decision = check_scope_decision("shell", command, unlisted)
+    assert decision.violation is not None
+    assert "acme/w" in decision.violation
+
+
+def test_comment_text_is_not_a_command(unlisted):
+    cmd = "ls # then git push origin main"
+    assert check_scope_decision("shell", cmd, unlisted).violation is None
