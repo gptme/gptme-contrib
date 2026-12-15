@@ -94,9 +94,12 @@ async def _run_leg(
     return bridge, transcript, config.effective_instructions
 
 
-def _archives(state_dir: Path) -> list[dict]:
+def _archives(state_dir: Path) -> dict[str, dict]:
+    """Archived legs keyed by call sid: back-to-back legs can share ended_at."""
     records = [json.loads(p.read_text()) for p in (state_dir / "archive").glob("*")]
-    return sorted(records, key=lambda r: r["ended_at"])
+    by_sid = {r["metadata"]["call_sid"]: r for r in records}
+    assert len(by_sid) == len(records)
+    return by_sid
 
 
 def test_resumed_leg_keeps_each_legs_tool_calls_logs_and_session(tmp_path) -> None:
@@ -119,7 +122,10 @@ def test_resumed_leg_keeps_each_legs_tool_calls_logs_and_session(tmp_path) -> No
             task="list the next queued task",
         )
 
-        first, second = _archives(server.state_dir)
+        archives = _archives(server.state_dir)
+        assert len(archives) == 2
+        first = archives["CA-summarise today's journal"]
+        second = archives["CA-list the next queued task"]
 
         # Both legs belong to one logical call.
         assert first["call_group_id"] == second["call_group_id"]
