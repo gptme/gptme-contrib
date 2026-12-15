@@ -415,6 +415,7 @@ def test_prefix_match_rewrites_only_same_repo_detail(
         {"source": "trajectory", "tool_name": "Bash", "repo": str(repo)},
         {"gptme/gptme-contrib": [sha]},
     )
+    assert result.grade == 0.6
     detail = result.record.deliverable_details[0]
     if rewritten:
         assert result.record.deliverables == [value]
@@ -496,6 +497,7 @@ def test_full_sha_observation_preserves_discovered_repo(tmp_path: Path, recorded
         {"source": "trajectory", "repo": recorded_repo},
         {"gptme/gptme-contrib": [sha]},
     )
+    assert result.grade == 0.6
     details = result.record.deliverable_details
     if recorded_repo == "gptme/gptme-contrib":
         assert result.record.deliverables == [sha]
@@ -760,3 +762,17 @@ def test_shared_prefix_grades_bookkeeping_by_full_identity(tmp_path: Path):
     assert result.record.deliverables == [first, second]
     assert result.grade == 0.4  # two file writes
     assert result.signals["git_commits"] == ["work (abc1234)"]
+
+
+@pytest.mark.parametrize("length", [7, 10, 40])
+@pytest.mark.parametrize("checkout", ["org/fork", "org/source"])
+def test_grade_counts_one_object_across_checkouts(tmp_path: Path, length, checkout):
+    sha = "abc1234" + "a" * 33
+    value = f"work ({sha[:length]})"
+    result = _post_with_observed_commit(
+        tmp_path, value, {"source": "trajectory", "repo": checkout}, {"org/source": [sha]}
+    )
+    assert result.grade == 0.6
+    assert result.signals["git_commits"] == [value]
+    if checkout != "org/source":
+        assert result.record.deliverables == [value, sha]

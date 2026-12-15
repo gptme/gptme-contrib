@@ -113,9 +113,8 @@ def project_repo_commits(
     discoveries: Mapping[str, list[str]],
     trailers: Mapping[str, Sequence[str]] | None,
     candidates: Mapping[str, list[str]],
-) -> tuple[list[dict[str, Any]], set[str]]:
-    """Return resolved products and the observations they replace for grading."""
-    replaced: set[str] = set()
+) -> list[dict[str, Any]]:
+    """Return resolved products while preserving unrelated checkout evidence."""
     cache: dict[str, str | None] = {}
     observations: dict[str, list[dict[str, Any]]] = {}
     projected: list[dict[str, Any] | str] = []
@@ -145,8 +144,6 @@ def project_repo_commits(
                 allowed = [r for r in repos if _detail_repo_allows(detail, r, cache)]
                 if allowed:
                     matches[sha] = allowed
-        if matches:
-            replaced.add(value)
         if len(matches) > 1:
             # Several distinct commits share the prefix. Keep each full SHA
             # below, leaving the ambiguous observation in raw signals only.
@@ -204,4 +201,4 @@ def project_repo_commits(
 
     result = [resolve(d) if isinstance(d, str) else d for d in projected]
     result.extend(discovery(sha) for sha in discoveries if sha not in observations)
-    return result, replaced
+    return result

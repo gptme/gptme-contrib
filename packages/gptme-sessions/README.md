@@ -128,7 +128,9 @@ truncated output and count as `session_trailer_owned`. A full `sha` discovered
 in multiple mirrors counts once. Its detail carries `repo` when the repository
 is unique or a recorded checkout identifies it. Otherwise the detail carries
 sorted `repo_candidates`. An ambiguous abbreviation stays in the raw signals
-and each verified full SHA gets its own detail. Foreign trailers still win.
+and each verified full SHA gets its own detail. An observation in an unrelated
+checkout stays separate as evidence. Its matching prefix does not earn another
+commit in the grade. Foreign trailers still win.
 Pass `commit_files` and `bookkeeping_path_prefixes` to retain bookkeeping-only
 commit weighting. Excluding a foreign trajectory commit also recomputes grade
 and productivity from the remaining signals.

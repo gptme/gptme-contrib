@@ -1164,7 +1164,7 @@ def post_session(
 
     grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     if discovered_repos:
-        deliverable_details, replaced = project_repo_commits(
+        deliverable_details = project_repo_commits(
             deliverable_details, discovered_repos, commit_trailers, repo_candidates
         )
         deliverables = [d["value"] for d in deliverable_details]
@@ -1174,11 +1174,13 @@ def post_session(
             # Unseen trailers still enter through the recovery path below.
             commits = grading_signals.get("git_commits") or []
             verified = discovered_repos.keys() - set(trailer_owned_missed)
-            retained = [
-                c
-                for c in commits
-                if c not in replaced and parse_commit_deliverable(c)[0] not in verified
-            ]
+            # A different checkout prevents relabeling the evidence, but an
+            # abbreviation alone cannot establish an additional Git object.
+            retained = []
+            for entry in commits:
+                prefix, _ = parse_commit_deliverable(entry)
+                if not prefix or not any(sha.startswith(prefix) for sha in verified):
+                    retained.append(entry)
             resolved = retained + [f"(trailer-owned) ({sha})" for sha in sorted(verified)]
             grading_signals = {**grading_signals, "git_commits": resolved}
             if len(resolved) != len(commits):
