@@ -2341,8 +2341,22 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
     help="Minimum interval for event, task-dependency and legacy checks.",
 )
 @click.option("--force", is_flag=True, help="Ignore --event-interval for this run.")
+@click.option(
+    "--timeout-action",
+    "timeout_actions",
+    multiple=True,
+    type=click.Choice(["default", "escalate", "drop"]),
+    help="Only plan these on_timeout actions (repeatable; default: all). "
+    "Others are reported as held and left to the agent's own policy.",
+)
 @click.option("--json", "output_json", is_flag=True, help="Print the receipts as JSON.")
-def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: bool) -> None:
+def gate_sweep_cmd(
+    apply: bool,
+    event_interval: str,
+    force: bool,
+    timeout_actions: tuple[str, ...],
+    output_json: bool,
+) -> None:
     """Evaluate waiting gates once; --apply acts. Unknown checks never time out.
     pr/issue gates resolve through one batched GraphQL query, time gates at
     the deadline, task gates on their dependencies, event gates through the
@@ -2360,7 +2374,13 @@ def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: b
 
     interval = timedelta(seconds=_parse_duration(event_interval))
     tasks_dir = find_repo_root(Path.cwd()) / "tasks"
-    receipts = sweep(tasks_dir, apply=apply, event_interval=interval, force=force)
+    receipts = sweep(
+        tasks_dir,
+        apply=apply,
+        event_interval=interval,
+        force=force,
+        timeout_actions=frozenset(timeout_actions) if timeout_actions else None,
+    )
     if output_json:
         click.echo(json.dumps([dataclasses.asdict(r) for r in receipts], indent=2))
         return

@@ -175,6 +175,50 @@ def test_timeout_drop_cancels_with_notice(tmp_path: Path) -> None:
     assert "Dropped by `gptodo gate sweep`" in post.content
 
 
+def test_timeout_action_filter_holds_unlisted_actions(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision())
+    _write(tasks, "x", gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"})
+    _write(tasks, "e", gate=_decision(on_timeout="escalate", reversible=False))
+    receipts = {
+        r.task: r
+        for r in sweep(
+            tasks,
+            apply=True,
+            now=NOW,
+            github_fetcher=_fetcher({("o", "r", 9, "pr"): "OPEN"}),
+            timeout_actions=frozenset({"escalate"}),
+        )
+    }
+    for held in ("d", "x"):
+        r = receipts[held]
+        assert r.result == "timeout" and r.action is None and not r.applied
+        assert "held: not enabled for this sweep" in r.detail
+        assert _meta(tasks / f"{held}.md")["state"] == "waiting"
+    assert receipts["e"].action == "escalate" and receipts["e"].applied
+    assert _meta(tasks / "e.md")["gate"]["escalated"] == NOW.isoformat()
+
+
+def test_cli_timeout_action_option_reaches_sweep(tmp_path: Path, monkeypatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_sweep(tasks_dir, **kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr("gptodo.gate_sweep.sweep", fake_sweep)
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(
+        cli, ["gate", "sweep", "--timeout-action", "escalate", "--timeout-action", "default"]
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["timeout_actions"] == frozenset({"escalate", "default"})
+    CliRunner().invoke(cli, ["gate", "sweep"])
+    assert seen["timeout_actions"] is None
+
+
 def test_ungated_task_is_reported_never_released(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "p", probe="true")

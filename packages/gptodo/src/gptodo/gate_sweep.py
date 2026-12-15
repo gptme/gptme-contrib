@@ -443,8 +443,15 @@ def sweep(
     force: bool = False,
     github_fetcher: GithubFetcher | None = None,
     write_receipts: bool = True,
+    timeout_actions: frozenset[str] | None = None,
 ) -> list[Receipt]:
-    """Evaluate every waiting task in *tasks_dir*; act on them when *apply*."""
+    """Evaluate every waiting task in *tasks_dir*; act on them when *apply*.
+
+    *timeout_actions* limits which ``on_timeout`` actions (``default``,
+    ``escalate``, ``drop``) this sweep may plan; ``None`` allows all. A held
+    action is reported in the receipt detail and left to the agent's own
+    policy, so an agent can adopt the sweep before it trusts every action.
+    """
     now = now or datetime.now(timezone.utc)
     store = receipts_path(tasks_dir)
     priors = load_receipts(store)
@@ -487,7 +494,16 @@ def sweep(
                 result.action = "release"
             elif result.result == "timeout":
                 result.action = _timeout_action(gate)
-                if result.action is None:
+                if (
+                    result.action is not None
+                    and timeout_actions is not None
+                    and result.action not in timeout_actions
+                ):
+                    result.detail += (
+                        f"; on_timeout {result.action} held: not enabled for this sweep"
+                    )
+                    result.action = None
+                elif result.action is None:
                     result.detail += (
                         f"; already escalated {_iso(gate.escalated)}, owner decides"
                         if gate.escalated
