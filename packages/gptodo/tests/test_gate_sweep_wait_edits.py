@@ -126,3 +126,24 @@ def test_github_batch_excludes_deferred_pr_and_issue_refs(tmp_path: Path) -> Non
     _write(tasks, "ready", gate={"kind": "pr", "ref": "o/r#2"})
     sweep(tasks, now=NOW, github_fetcher=lambda keys: calls.append(keys) or {})
     assert calls == [[("o", "r", 2, "pr")]]
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "Asia/Tokyo"])
+@pytest.mark.parametrize("wait", ["0001-01-01", "9999-12-31", "9999-12-31T23:59"])
+def test_boundary_year_floor_does_not_abort_other_tasks(
+    tmp_path: Path, local_timezone, zone: str, wait: str
+) -> None:
+    local_timezone(zone)
+    tasks = tmp_path / "tasks"
+    _write(tasks, "boundary", wait=wait, gate={"kind": "pr", "ref": "o/r#1"})
+    ready = _write(tasks, "ready", gate={"kind": "pr", "ref": "o/r#2"})
+    receipts = {
+        r.task: r
+        for r in sweep(
+            tasks, apply=True, now=NOW, github_fetcher=lambda keys: {k: "MERGED" for k in keys}
+        )
+    }
+    assert receipts["boundary"].applied == wait.startswith("0001")
+    assert receipts["ready"].applied
+    assert frontmatter.load(ready).metadata["state"] == "todo"
+    assert set(load_receipts(receipts_path(tasks))) == {"boundary", "ready"}

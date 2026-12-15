@@ -210,12 +210,13 @@ def test_future_wait_floor_defers_probe_and_release(tmp_path: Path) -> None:
 def test_past_or_date_only_wait_floor(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "past", gate={"kind": "pr", "ref": "o/r#1"}, wait=PAST)
-    _write(tasks, "tomorrow", probe="true", wait=(NOW + timedelta(days=1)).date().isoformat())
+    tomorrow = NOW.astimezone().date() + timedelta(days=1)
+    _write(tasks, "tomorrow", probe="true", wait=tomorrow.isoformat())
     merged = _fetcher({("o", "r", 1, "pr"): "MERGED"})
     receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW, github_fetcher=merged)}
     assert receipts["past"].applied and _meta(tasks / "past.md")["state"] == "todo"
     assert receipts["tomorrow"].source == "wait"
-    floor = datetime(2026, 12, 15).astimezone(timezone.utc)
+    floor = datetime(tomorrow.year, tomorrow.month, tomorrow.day).astimezone(timezone.utc)
     assert receipts["tomorrow"].next_eligible == floor.isoformat()
 
 
