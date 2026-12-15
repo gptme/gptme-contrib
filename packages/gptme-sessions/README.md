@@ -210,7 +210,10 @@ For new analysis, use that API or `read_transcript_source(path)` from
 All three commands use the same parent selection, Claude UUID handling,
 Codex event fallback and Pi active branch. Pi session costs still cover
 the whole tree. Explicit transcript reads can open a child file directly.
-For Codex, event text is used only for roles missing a response-item stream.
+For Codex, event text fills roles missing a response-item stream.
+Injected setup alone does not count as a user stream. Legacy events
+and completed message items with identical text and role in the same
+recorded second are paired one for one. Repeats within one stream survive.
 
 The flag adds `is_reasoning` messages for recorded Claude Code and Pi
 thinking blocks, Codex summaries and gptme reasoning fields or leading

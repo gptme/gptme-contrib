@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +42,15 @@ def read_transcript_source(path: Path) -> TranscriptSource:
     # A fork's first header may omit originator, before a replayed parent header.
     fork = bool(rows and _is_codex_child(rows[0]))
     fmt = "codex" if fork else detect_format(rows)
+    if fmt == "gptme" and rows and rows[0].get("type") == "session_meta":
+        # Some rollouts lack originator. Require a second Codex signal.
+        meta = rows[0].get("payload")
+        if (
+            isinstance(meta, dict)
+            and meta.get("source") in ("cli", "vscode", "exec")
+            and any(row.get("type") in ("event_msg", "response_item") for row in rows)
+        ):
+            fmt = "codex"
     child = fork or path.parent.name == "subagents"
     if fmt == "claude_code":
         # Explicit child reads (including read_session_tree) must keep the
@@ -164,10 +174,25 @@ def claude_injected(r: dict) -> bool:
     return bool(
         r.get("isCompactSummary")
         or r.get("isMeta")
+        or r.get("isVisibleInTranscriptOnly")
         or r.get("scheduledTaskId")
         or source == "system"
         or turn in ("task_notification", "scheduled", "peer", "auto_continuation")
     )
+
+
+def message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        b["text"]
+        for b in content
+        if isinstance(b, dict)
+        and b.get("type") in ("text", "input_text", "output_text")
+        and isinstance(b.get("text"), str)
+    ).strip()
 
 
 def codex_source(payload: dict, interactive: bool) -> tuple[str, str]:
@@ -180,11 +205,27 @@ def codex_source(payload: dict, interactive: bool) -> tuple[str, str]:
         provenance.add(kind if isinstance(kind, str) else None)
     if provenance and provenance != {"user"}:
         return ("unknown", "mixed") if "user" in provenance else ("injected", "metadata")
+    if not provenance:
+        if message_text(payload.get("content")).startswith(
+            ("# AGENTS.md instructions for ", "<environment_context>", "<permissions instructions>")
+        ):
+            return "injected", "format"
     if not interactive:
         return "unknown", "noninteractive"
     if provenance == {"user"}:
         return "human", "provenance"
     return "likely", "interactive"
+
+
+def _codex_event(payload: dict) -> tuple[str | None, str]:
+    kind = payload.get("type")
+    item = payload.get("item")
+    if kind == "item_completed" and isinstance(item, dict):
+        role = {"UserMessage": "user", "AgentMessage": "assistant"}.get(str(item.get("type")))
+        return role, message_text(item.get("content"))
+    role = {"user_message": "user", "agent_message": "assistant"}.get(str(kind))
+    text = payload.get("message")
+    return role, text if isinstance(text, str) else ""
 
 
 def _codex_messages(rows: list[dict]) -> list[dict]:
@@ -194,6 +235,7 @@ def _codex_messages(rows: list[dict]) -> list[dict]:
     submissions within a stream rather than deduplicating by text.
     """
     roles = set()
+    injected = set()
     for r in rows:
         item = r.get("payload")
         if (
@@ -201,14 +243,30 @@ def _codex_messages(rows: list[dict]) -> list[dict]:
             and isinstance(item, dict)
             and item.get("type") == "message"
         ):
+            if item.get("role") == "user" and codex_source(item, False)[0] == "injected":
+                injected.add(message_text(item.get("content")))
+                continue
             roles.add(item.get("role"))
+    # Pair only across event shapes, one for one in the same recorded second.
+    unmatched: Counter[tuple[str, str, str, bool]] = Counter()
     projected = []
     for r in rows:
         item = r.get("payload")
         if r.get("type") == "event_msg" and isinstance(item, dict):
-            role = {"user_message": "user", "agent_message": "assistant"}.get(str(item.get("type")))
-            text = item.get("message")
-            if role and role not in roles and isinstance(text, str) and text:
+            role, text = _codex_event(item)
+            if role == "user" and text.strip() in injected:
+                # A mirror cannot override explicit provenance on its source.
+                projected.append(r)
+                continue
+            if role and role not in roles and text:
+                second = str(r.get("timestamp") or "")[:19]
+                completed = item.get("type") == "item_completed"
+                mirror = (role, second, text.strip(), not completed)
+                if unmatched[mirror]:
+                    unmatched[mirror] -= 1
+                    projected.append(r)
+                    continue
+                unmatched[role, second, text.strip(), completed] += 1
                 r = {
                     **r,
                     "type": "response_item",

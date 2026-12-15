@@ -212,3 +212,79 @@ def test_reasoning_only_turn_keeps_time_usage_and_visible_partial_text(
         assert "excluded" not in message.content
     (group,) = analyze([path])["groups"]
     assert group["visible"]["units"] == int(bool(closing))
+
+
+def test_codex_completed_items_and_legacy_mirrors(tmp_path: Path):
+    def completed(kind, text):
+        item = {"type": kind, "content": [{"type": "text", "text": text}]}
+        return {
+            "type": "event_msg",
+            "timestamp": STAMP,
+            "payload": {"type": "item_completed", "item": item},
+        }
+
+    legacy = {
+        "type": "event_msg",
+        "timestamp": STAMP,
+        "payload": {"type": "user_message", "message": "Go"},
+    }
+    header = {"type": "session_meta", "payload": {"source": "cli"}}
+    context = {
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "<environment_context>info"}],
+        },
+    }
+    rows = [
+        header,
+        context,
+        completed("UserMessage", "Go"),
+        legacy,
+        completed("AgentMessage", "Ready?"),
+        completed("UserMessage", "Go"),
+    ]
+    path = write(tmp_path / "session.jsonl", rows)
+    view = read_transcript(path)
+    assert view.harness == "codex"
+    assert [(m.role, m.content) for m in view.messages] == [
+        ("system", "<environment_context>info"),
+        ("user", "Go"),
+        ("assistant", "Ready?"),
+        ("user", "Go"),
+    ]
+    (group,) = prompt_report((path,))["groups"]
+    assert group["count"] == 2 and group["following_questions"] == 1
+
+    # Response items, where present, carry the stronger provenance.
+    path = write(path, [*rows, fixture("codex")[2]])
+    assert [m.content for m in read_transcript(path).messages if m.role == "user"] == ["Go"]
+    assert prompt_report((path,))["groups"][0]["count"] == 1
+
+
+def test_cc_display_only_is_context(tmp_path: Path):
+    path = write(
+        tmp_path / "cc.jsonl",
+        [
+            {
+                "type": "user",
+                "promptSource": "typed",
+                "isVisibleInTranscriptOnly": True,
+                "message": {"content": "display copy"},
+            },
+            {"type": "user", "promptSource": "typed", "message": {"content": "Go"}},
+        ],
+    )
+    assert [m.role for m in read_transcript(path).messages] == ["system", "user"]
+    assert prompt_report((path,))["groups"][0]["count"] == 1
+
+
+def test_codex_event_cannot_restore_injected_prompt(tmp_path: Path):
+    header, event, message = fixture("codex")[:3]
+    message["payload"]["internal_chat_message_metadata_passthrough"] = {
+        "content_item_metadata": [{"provenance": {"type": "harness"}}]
+    }
+    path = write(tmp_path / "session.jsonl", [header, message, event])
+    assert [m.role for m in read_transcript(path).messages] == ["system"]
+    assert not prompt_report((path,))["groups"]

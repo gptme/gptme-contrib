@@ -14,6 +14,7 @@ from .transcript_source import (
     claude_injected,
     codex_source,
     gptme_parts,
+    message_text,
     record_timestamp,
     structured_questions,
 )
@@ -52,20 +53,6 @@ def _structured_reply(
     )
 
 
-def _text(content: object) -> str:
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return ""
-    return "\n".join(
-        b["text"]
-        for b in content
-        if isinstance(b, dict)
-        and b.get("type") in ("text", "input_text", "output_text")
-        and isinstance(b.get("text"), str)
-    ).strip()
-
-
 def _claude_source(r: dict) -> tuple[str, str]:
     origin = r.get("origin") or {}
     kind = origin.get("kind") if isinstance(origin, dict) else None
@@ -91,7 +78,7 @@ def _calls(name: str, args: dict, model: str, harness: str, ts: str | None) -> P
         "send_message",
         "subagent",
     ):
-        text = _text(args.get("prompt") or args.get("message") or args.get("task"))
+        text = message_text(args.get("prompt") or args.get("message") or args.get("task"))
         if text:
             category = (
                 "delegated"
@@ -149,7 +136,7 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
                     "request_user_input",
                 ):
                     pending_question = " ".join(
-                        _text(q.get("title") or q.get("question"))
+                        message_text(q.get("title") or q.get("question"))
                         for q in args.get("questions", [])
                         if isinstance(q, dict)
                     )
@@ -188,7 +175,9 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
             if msg.get("hide") or msg.get("synthetic"):
                 source, evidence = "injected", "hidden"
         content = msg.get("content")
-        text = gptme_parts(msg)[0].strip() if assistant and fmt == "gptme" else _text(content)
+        text = (
+            gptme_parts(msg)[0].strip() if assistant and fmt == "gptme" else message_text(content)
+        )
         blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
         if assistant:
             model = msg.get("model") or (msg.get("metadata") or {}).get("model") or model
@@ -204,7 +193,7 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
                     question = ""
                     if b.get("name") == "AskUserQuestion" and b.get("id"):
                         asked[b["id"]] = " ".join(
-                            _text(q.get("question"))
+                            message_text(q.get("question"))
                             for q in (b.get("input") or {}).get("questions", [])
                             if isinstance(q, dict)
                         )
