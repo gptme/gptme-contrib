@@ -322,6 +322,54 @@ def test_retry_reuses_request_identity(tmp_path: Path) -> None:
     assert a.output == b.output == "once"
 
 
+@pytest.mark.parametrize("mode", ["fast", "smart"])
+def test_bridge_identical_calls_have_independent_cancellation(
+    tmp_path: Path, mode: str
+) -> None:
+    """The bridge passes text, not a retry id: equal text is independent work."""
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    async def run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[str] = []
+
+        async def inner(task: str, **kwargs) -> ToolResult:
+            calls.append(task)
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output=f"done:{task}")
+
+        adapter = _adapter(tmp_path, inner)
+        bridge = GptmeToolBridge(workspace="/ws", lookup_runner=adapter)
+        arguments = {"task": "same", "mode": mode}
+        first = await bridge.handle_function_call("subagent", arguments)
+        await started.wait()
+        second = await bridge.handle_function_call("subagent", arguments)
+        await asyncio.sleep(0)
+        first_task = bridge._pending_tasks[first["task_id"]].task
+        second_task = bridge._pending_tasks[second["task_id"]].task
+        assert first["task_id"] != second["task_id"]
+        cancelled = await bridge.handle_function_call(
+            "subagent_cancel", {"task_id": first["task_id"]}
+        )
+        release.set()
+        await asyncio.wait_for(
+            asyncio.gather(first_task, second_task, return_exceptions=True), timeout=2
+        )
+        assert cancelled["status"] == "cancelled"
+        rows = adapter.inspect()
+        assert [row.state for row in rows] == [
+            RequestState.CANCELLED,
+            RequestState.COMPLETED,
+        ]
+        assert calls == ["same", "same"]
+        assert rows[1].result == "done:same"
+        adapter.close()
+
+    asyncio.run(run())
+
+
 def test_hangup_wrap_up_cancels_active_and_defers_queue(tmp_path: Path) -> None:
     started = asyncio.Event()
 

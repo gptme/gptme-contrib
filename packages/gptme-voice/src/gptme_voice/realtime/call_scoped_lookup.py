@@ -400,7 +400,7 @@ class CallScopedLookup:
         on_completed: Callable[[int, float], None] | None = None,
     ) -> ToolResult:
         async with self._lock:
-            reused = self._reuse_locked(task, request_id)
+            reused = self._reuse_locked(request_id)
             if reused is not None:
                 wait_for = reused
             else:
@@ -489,7 +489,10 @@ class CallScopedLookup:
             # teardown must not surface the inner error again.
             pass
 
-    def _reuse_locked(self, task: str, request_id: str | None) -> _Request | None:
+    def _reuse_locked(self, request_id: str | None) -> _Request | None:
+        # Only an explicit retry id identifies duplicate work. Equal query text
+        # from independent bridge tool calls must keep separate cancellation,
+        # callbacks and FIFO admission.
         if request_id and request_id in self._by_id:
             existing = self._by_id[request_id]
             if existing.receipt.state in IN_FLIGHT_STATES:
@@ -500,15 +503,6 @@ class CallScopedLookup:
                 )
                 existing.done.set()
                 return existing
-        for req in [self._active, *self._waiting]:
-            if req is None:
-                continue
-            if (
-                req.receipt.query == task
-                and req.receipt.state in IN_FLIGHT_STATES
-                and request_id is None
-            ):
-                return req
         return None
 
     def _admit_locked(self, task: str, request_id: str | None) -> _Request | ToolResult:
