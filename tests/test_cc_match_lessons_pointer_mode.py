@@ -118,6 +118,19 @@ def test_fenced_template_does_not_replace_rule(hook, pointer, event, real_rule, 
         assert body.strip() in context
 
 
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
+def test_commented_rule_keeps_full_body(hook, pointer, event):
+    body = (
+        "<!--\n## Rule\nObsolete instruction\n-->\n\n"
+        "## Rule\nActual instruction\n\n## Context\nx"
+    )
+    context = hook.format_lessons(
+        [_lesson("/ws/lessons/commented.md", body)], set(), event_type=event
+    )
+    assert "(lesson pointer)" not in context
+    assert body in context
+
+
 # --- Rendering ---
 
 

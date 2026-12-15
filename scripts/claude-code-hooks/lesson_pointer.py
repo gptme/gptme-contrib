@@ -35,6 +35,10 @@ def extract_rule(body: object) -> str | None:
     """
     if not isinstance(body, str):
         return None
+    # Ambiguous Markdown keeps the full body rather than selecting a hidden
+    # Rule from an authoring comment. No HTML parser is needed for fallback.
+    if "<!--" in body:
+        return None
     rule_lines: list[str] | None = None
     fence: str | None = None
     for line in body.splitlines(keepends=True):
