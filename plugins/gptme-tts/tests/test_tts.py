@@ -1041,6 +1041,7 @@ def test_init_probes_server_once(monkeypatch):
     monkeypatch.setattr(tts_mod, "is_audio_available", lambda: True)
     monkeypatch.setattr(tts_mod, "_backend", lambda: "server")
     monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+    monkeypatch.delenv("GPTME_TTS_SPEED", raising=False)  # its warning is also logged
     monkeypatch.setattr(
         tts_mod, "_server_status", lambda: probes.append(1) or "not_tts"
     )
