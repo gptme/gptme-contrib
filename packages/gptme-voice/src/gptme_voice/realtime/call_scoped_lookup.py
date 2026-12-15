@@ -484,6 +484,10 @@ class CallScopedLookup:
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if not active.inner_task.done():
                 active.inner_task.cancel()
+        except Exception:
+            # _run already recorded the failure and released the slot; the
+            # teardown must not surface the inner error again.
+            pass
 
     def _reuse_locked(self, task: str, request_id: str | None) -> _Request | None:
         if request_id and request_id in self._by_id:
