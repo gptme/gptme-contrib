@@ -496,6 +496,19 @@ def test_overlapping_active_legs_delay_followup_until_last_hangup(
         manifest = server._read_call_group_manifest(first.call_group_id)
         assert not server._call_group_is_closed(manifest)
         assert dispatched == []
+        # A third connection's bootstrap must not discard the active group's
+        # batch just because its most recently completed leg is old.
+        assert await server._consume_recent_call(caller) is None
+        third = GptmeToolBridge(call_group_id=server._start_bridge_call_group(caller))
+        assert third.call_group_id == first.call_group_id
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="third overlap")],
+            metadata={},
+            tool_bridge=third,
+        )
+        assert dispatched == []
         await server._on_call_end(
             caller_id=caller,
             source="twilio",
@@ -504,7 +517,7 @@ def test_overlapping_active_legs_delay_followup_until_last_hangup(
             tool_bridge=second,
         )
         assert len(dispatched) == 1
-        assert len(dispatched[0]) == 2
+        assert len(dispatched[0]) == 3
         final = server._load_recent_call(caller)
         assert final.call_group_id == first.call_group_id
         manifest = server._read_call_group_manifest(final.call_group_id)
