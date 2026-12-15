@@ -6,9 +6,12 @@ original 0.45 amplitude was reported as "very loud" on a real call
 """
 
 import audioop
+import cmath
+import itertools
 import math
 import struct
 
+import pytest
 from gptme_voice.realtime import sounds
 
 SAMPLE_RATE = sounds.SAMPLE_RATE
@@ -19,7 +22,7 @@ _MIN_AUDIBLE_RMS = 0.02
 
 def _peak(pcm: bytes) -> float:
     samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
-    return max(abs(s) for s in samples) / 32767.0
+    return float(max(abs(s) for s in samples)) / 32767.0
 
 
 def _rms(pcm: bytes) -> float:
@@ -137,8 +140,53 @@ def test_read_cue_is_short_quiet_and_distinct_from_dispatch() -> None:
     for audio in (pcm, audioop.ulaw2lin(sounds.READ_CUE_MULAW, 2)):
         assert _peak(audio) <= sounds.DISPATCH_CUE_MAX_PEAK
         assert _MIN_AUDIBLE_RMS <= _rms(audio) <= sounds.DISPATCH_CUE_MAX_RMS
-    assert sounds.READ_CUE_PCM == sounds._gen_pcm_rustle(
-        45, sounds._READ_AMPLITUDE, seed=1
-    ) + sounds._gen_pcm_silence(25) + sounds._gen_pcm_rustle(
-        60, sounds._READ_AMPLITUDE, seed=7
-    )
+
+
+@pytest.mark.parametrize("name", sorted(sounds.PCM_CUES))
+def test_voice_assets_and_wire_format(name: str) -> None:
+    pcm = sounds.PCM_CUES[name]
+    mulaw = sounds.MULAW_CUES[name]
+    assert pcm == getattr(sounds, f"{name.upper()}_CUE_PCM") == sounds._load_pcm(name)
+    assert mulaw == getattr(sounds, f"{name.upper()}_CUE_MULAW")
+    assert mulaw == audioop.lin2ulaw(pcm, 2)
+    assert 0.08 <= len(mulaw) / SAMPLE_RATE <= 0.25
+    assert len(pcm) == 2 * len(mulaw)
+    for audio in (pcm, audioop.ulaw2lin(mulaw, 2)):
+        assert audio[:2] == audio[-2:] == b"\0\0"
+        assert _peak(audio) <= sounds.DISPATCH_CUE_MAX_PEAK
+        assert _MIN_AUDIBLE_RMS <= _rms(audio) <= 0.05
+
+
+def _phone_profile(mulaw: bytes) -> list[float]:
+    """Fraction of energy in each time/frequency cell heard on a phone.
+
+    Use 20 ms frames and coarse 200 Hz bands. Ignore phase, absolute gain
+    and energy outside 300–3400 Hz, which can't reliably distinguish cues.
+    """
+    samples = struct.unpack(f"<{len(mulaw)}h", audioop.ulaw2lin(mulaw, 2))
+    frame_size = SAMPLE_RATE // 50
+    cells = []
+    for start in range(0, len(samples), frame_size):
+        frame = samples[start : start + frame_size]
+        for band in range(300, 3400, 200):
+            energy = 0.0
+            for hz in range(band, min(band + 200, 3400), 50):
+                step = cmath.exp(-2j * math.pi * hz / SAMPLE_RATE)
+                value = 0j
+                for sample in frame:
+                    value = sample + step * value
+                energy += abs(value) ** 2
+            cells.append(energy)
+    total = sum(cells)
+    # One side of the real signal's spectrum. Even the rustle must survive.
+    assert 2 * total / frame_size > 0.8 * sum(x * x for x in samples)
+    return [cell / total for cell in cells]
+
+
+def test_distinct_after_phone_encoding() -> None:
+    profiles = {name: _phone_profile(data) for name, data in sounds.MULAW_CUES.items()}
+    for a, b in itertools.combinations(profiles, 2):
+        overlap = sum(min(x, y) for x, y in zip(profiles[a], profiles[b]))
+        # Require much stronger separation for the pair that prompted this change.
+        limit = 0.20 if {a, b} == {"read", "dispatch"} else 0.65
+        assert overlap < limit, (a, b, overlap)

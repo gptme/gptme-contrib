@@ -392,31 +392,36 @@ change system timers or infer fulfillment from call duration or a hangup.
 
 ### Tool activity sounds
 
-Voice transports share short, quiet cues (PCM for local/browser clients and
-μ-law for Twilio):
+Felt uses the same sounds as gptme's desktop tools. Local and browser
+clients receive an 8 kHz mono PCM16 clip in each `sound_cue` message. Twilio
+gets the same clip encoded as G.711 μ-law.
 
-| Cue | Meaning |
-| --- | --- |
-| Rising pair, 190 ms | A subagent was dispatched, or a direct tool operation was attempted. This is not a success signal. |
-| Single low tone, 200 ms | A subagent hit its timeout. Other failures are reported through the tool result/spoken response. |
-| Falling pair, 160 ms | An explicit cancellation request successfully cancelled at least one pending subagent. Cancel-all produces one tone. |
+| Cue | Sound | Event |
+| --- | --- | --- |
+| `read` | Paper turning | Workspace search |
+| `camera` | Two shutter clicks | Camera look |
+| `action` | Short upward pluck | Handoff, planned-call fulfillment or body action |
+| `dispatch` | Rising pair | A subagent started |
+| `success` | Warm chord | The subagent returned successfully |
+| `error` | Three low knocks | The subagent reported a failure |
+| `timeout` | Single low sigh | The subagent timed out |
+| `cancel` | Falling pair | An explicit request cancelled one or more subagents |
 
-Direct activity includes workspace search, camera look, handoff, planned-call
-fulfillment and body actuators. Status polling (`subagent_status`,
-`body_status`), unknown functions and hangup are silent. Success arrives through
-the ordinary result/spoken response; it has no separate tone, avoiding two
-sounds for a fast lookup. Validation failures and "not available on this
-session" results (for example a body actuator with no adapter) can follow an
-activity tone because it acknowledges an attempt. No polling loop or
-per-progress-line tones are added.
+Direct tools get one cue for the attempt, even if unavailable. Status checks,
+unknown tools, hangup and intermediate progress stay silent. A subagent's
+return cue signals the outcome of the work, before delivery of the spoken
+result. Cancel-all sounds once. Missing or completed tasks, repeat requests
+and connection cleanup do not signal cancellation.
 
-Cancellation sound follows confirmed cancellation, not merely a request: already
-finished/missing tasks, concurrent repeat requests (reported as `cancelling`),
-suppressed cancellation and connection cleanup stay silent. A task whose work
-finished while its result is still being delivered is reported as `not_pending`
-with a message and stays listed by `subagent_status`; cancelling it would discard
-a real result and announce a cancellation that never happened. Result delivery is
-bounded, so a stalled provider socket cannot leave that task alive indefinitely.
+Embedders can pass an async `on_cue(name)` callback to `GptmeToolBridge`.
+Without it the existing callbacks keep their original signatures and events,
+including the `on_activity` fallback to `on_dispatch`.
+
+The bundled WAVs are original MIT-licensed renders of gptme's
+`scripts/generate_sounds.py` score. From a sibling gptme checkout, run
+`python3 scripts/generate_sounds.py --voice-dir ../gptme-contrib/packages/gptme-voice/src/gptme_voice/realtime/cues`.
+The voice wheel includes its own assets and works with older gptme installations.
+
 Cues are best-effort, bounded and do not block
 tool execution, clear speech buffers, close sockets or start replacement lookups.
 They are queued through the existing audio transport; local tests establish
