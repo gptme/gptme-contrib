@@ -115,7 +115,7 @@ def test_active_resumed_leg_keeps_group_after_resume_deadline(tmp_path):
     from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
 
     async def scenario():
-        server = VoiceServer()
+        server = VoiceServer(workspace=str(tmp_path))
         server.state_dir = tmp_path
         server.post_call_command = None
         caller = "+46700000022"
@@ -208,7 +208,7 @@ def test_expired_call_does_not_seed_new_bridge_with_previous_group(tmp_path):
     from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
 
     async def scenario():
-        server = VoiceServer()
+        server = VoiceServer(workspace=str(tmp_path))
         server.state_dir = tmp_path
         server.post_call_command = None
         caller = "+46700000023"
@@ -239,5 +239,56 @@ def test_expired_call_does_not_seed_new_bridge_with_previous_group(tmp_path):
             tool_bridge=bridge,
         )
         assert server._load_recent_call(caller).call_group_id == bridge.call_group_id
+
+    asyncio.run(scenario())
+
+
+def test_provider_preserves_registered_bridge_callback(monkeypatch):
+    import json
+
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    from .voice_fakes import _FakeWebSocket
+
+    async def scenario():
+        ws = _FakeWebSocket()
+
+        async def connect(*args, **kwargs):
+            return ws
+
+        monkeypatch.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", connect
+        )
+        seen = []
+
+        class LegacyBridge(GptmeToolBridge):
+            async def handle_function_call(self, name, arguments):
+                seen.append((name, arguments))
+                return {"ok": True}
+
+            async def custom_callback(self, name, arguments):
+                seen.append(("custom", arguments))
+                return {"ok": True}
+
+        bridge = LegacyBridge()
+        for callback, expected in [
+            (bridge.handle_function_call, "subagent_status"),
+            (bridge.custom_callback, "custom"),
+        ]:
+            client = OpenAIRealtimeClient(api_key="test-key", on_function_call=callback)
+            await client.connect()
+            try:
+                await client._handle_event({"type": "session.updated"})
+                await client._handle_event(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": "provider-status-1",
+                        "name": "subagent_status",
+                        "arguments": json.dumps({}),
+                    }
+                )
+                assert seen[-1] == (expected, {})
+            finally:
+                await client.disconnect()
 
     asyncio.run(scenario())

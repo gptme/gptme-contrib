@@ -1632,7 +1632,11 @@ class OpenAIRealtimeClient:
                     from .tool_bridge import GptmeToolBridge
 
                     owner = getattr(callback, "__self__", None)
-                    if isinstance(owner, GptmeToolBridge):
+                    if (
+                        isinstance(owner, GptmeToolBridge)
+                        and getattr(callback, "__func__", None)
+                        is GptmeToolBridge.handle_function_call
+                    ):
                         result = await owner.handle_function_call(
                             name, arguments, call_id=call_id
                         )

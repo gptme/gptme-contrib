@@ -394,7 +394,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             lookup_runner=lookup_runner,
             call_group_id=(
                 f"ephemeral-{uuid.uuid4().hex}"
-                if gateway is not None or probe
+                if gateway is not None or probe or not same_workspace
                 else server._pending_call_groups.setdefault(
                     caller_id, f"live-{uuid.uuid4().hex}"
                 )

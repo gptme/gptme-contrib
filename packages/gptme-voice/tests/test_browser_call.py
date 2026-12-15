@@ -812,6 +812,7 @@ def test_call_about_another_workspace_leaves_no_call_record(
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
     asyncio.run(server.handle_browser_websocket(websocket))
     assert ended == []
+    assert server._pending_call_groups == {}
 
 
 @pytest.mark.parametrize(
