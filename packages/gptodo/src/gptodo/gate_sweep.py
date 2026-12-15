@@ -54,7 +54,7 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
-from gptodo.gate_watch import _tasks_terminal, resolve_watch
+from gptodo.gate_watch import _depends, _tasks_terminal, resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
 from gptodo.utils import get_task_stores, parse_wait
 
@@ -511,7 +511,7 @@ def sweep(
                 result.action = "release"
             elif result.result == "timeout":
                 result.action = _timeout_action(gate)
-                deps = [str(d) for d in (metadata.get("depends") or [])]
+                deps = _depends(metadata)
                 deps_held = False
                 if result.action == "default" and deps:
                     # A default answer must not release work whose prerequisites

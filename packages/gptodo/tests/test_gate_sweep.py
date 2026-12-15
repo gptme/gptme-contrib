@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
@@ -144,10 +145,23 @@ def test_timeout_default_applies_for_reversible_gate(tmp_path: Path) -> None:
     assert "ship on the deadline" in meta["next_action"]
 
 
-def test_timeout_default_held_while_a_dependency_is_open(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "dependencies",
+    [
+        {"depends": ["prereq"]},
+        {"requires": ["prereq"]},
+        {"requires": "prereq"},
+        {"requires": [], "depends": ["prereq"]},
+        {"requires": ["prereq"], "depends": ["done-task"]},
+    ],
+)
+def test_timeout_default_held_while_a_dependency_is_open(
+    tmp_path: Path, dependencies: dict[str, Any]
+) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "prereq", state="active")
-    _write(tasks, "d", gate=_decision(), depends=["prereq"])
+    _write(tasks, "done-task", state="done")
+    _write(tasks, "d", gate=_decision(), **dependencies)
     [r] = sweep(tasks, apply=True, now=NOW)
     assert r.result == "timeout" and r.action is None and not r.applied
     assert "on_timeout default held: waiting on task(s): prereq=active" in r.detail
@@ -157,6 +171,17 @@ def test_timeout_default_held_while_a_dependency_is_open(tmp_path: Path) -> None
     [r] = sweep(tasks, apply=True, now=NOW + timedelta(hours=1))
     assert r.action == "default" and r.applied
     assert _meta(tasks / "d.md")["state"] == "todo"
+
+
+def test_timeout_default_requires_overrides_stale_depends(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "done-task", state="done")
+    _write(tasks, "open-task", state="active")
+    path = _write(tasks, "d", gate=_decision(), requires=["done-task"], depends=["open-task"])
+    [r] = sweep(tasks, apply=True, now=NOW)
+    assert r.result == "timeout" and r.action == "default" and r.applied
+    assert _meta(path)["state"] == "todo"
+    assert "ship on the deadline" in _meta(path)["next_action"]
 
 
 def test_decision_before_deadline_waits(tmp_path: Path) -> None:
