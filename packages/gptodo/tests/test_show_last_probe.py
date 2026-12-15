@@ -88,8 +88,17 @@ def test_show_matches_json_escaped_task_names(
     assert "ago: pass (shell, exit 0)" in output
 
 
-def test_invalid_utf8_bytes_do_not_break_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A partially written multibyte sequence must not abort `gptodo show`."""
+@pytest.mark.parametrize("corrupt_first", [True, False])
+def test_invalid_utf8_bytes_do_not_break_show(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, corrupt_first: bool
+) -> None:
+    """A partially written multibyte sequence must not abort `gptodo show`.
+
+    After ``errors="replace"`` the corrupted bytes are U+FFFD *inside a JSON
+    string*, so the line still parses — only its timestamp is unusable. Both
+    orders matter: with the corrupted record newest (the concurrent-writer
+    case) the earlier readable receipt must still render.
+    """
     _task(repo, "gated", "waiting")
     (repo / "state").mkdir()
     good = json.dumps(
@@ -98,11 +107,11 @@ def test_invalid_utf8_bytes_do_not_break_show(repo: Path, monkeypatch: pytest.Mo
             "exit_code": 0,
             "ts": datetime.now(timezone.utc).isoformat(),
         }
-    )
+    ).encode()
     # Truncated UTF-8 sequence, as a concurrent writer can leave behind.
-    (repo / "state" / "probe-history.jsonl").write_bytes(
-        b'{"task_id": "gated", "exit_code": 1, "ts": "\xff\xfe"\n' + good.encode() + b"\n"
-    )
+    corrupt = b'{"task_id": "gated", "exit_code": 1, "ts": "\xff\xfe"}\n'
+    lines = corrupt + good + b"\n" if corrupt_first else good + b"\n" + corrupt
+    (repo / "state" / "probe-history.jsonl").write_bytes(lines)
 
     output = _show(repo, monkeypatch, "gated")
     assert "Last probe" in output
@@ -144,3 +153,32 @@ def test_show_renders_receipt_fields_as_literal_text(
     output = _show(repo, monkeypatch, "gated")
     assert "Last probe" in output
     assert value in output
+
+
+@pytest.mark.parametrize("bad_ts", [None, "", "not-a-timestamp"])
+def test_unusable_ts_on_newest_receipt_keeps_earlier_row(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, bad_ts: object
+) -> None:
+    """An unreadable `ts` must not hide the previous readable receipt.
+
+    Wait-sweep writers can append a row without a timestamp; the reader must
+    fall back to the newest row it can actually render rather than reporting
+    nothing (which reads as "the probe never ran").
+    """
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    rows = [
+        {
+            "task_id": "gated",
+            "exit_code": 1,
+            "result": "fail",
+            "source": "graphql-batch",
+            "ts": (datetime.now(timezone.utc) - timedelta(minutes=7)).isoformat(),
+        },
+        {"task_id": "gated", "exit_code": 0, "result": "pass", "ts": bad_ts},
+    ]
+    (repo / "state" / "probe-history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    output = _show(repo, monkeypatch, "gated")
+    assert "Last probe" in output
+    assert "7m ago: fail (graphql-batch, exit 1)" in output
