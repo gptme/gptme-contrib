@@ -36,6 +36,7 @@ import re
 import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 from importlib.util import find_spec
 
@@ -129,7 +130,9 @@ def is_available() -> bool:
         # No local server needed — just an API key.
         return bool(_get_openrouter_api_key())
 
-    return _server_status() == "ok"
+    # "starting": tts_server.py accepts TCP while its lifespan loads the model but
+    # answers /health only afterwards; sentences queue until it is up.
+    return _server_status() in ("ok", "starting")
 
 
 # After the TTS server fails a request, skip server TTS until this monotonic
@@ -149,7 +152,7 @@ _local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _server_status() -> str:
-    """Classify host:port: 'ok' (tts_server.py), 'absent' or 'not_tts'.
+    """Classify host:port: 'ok' or 'starting' (tts_server.py), 'absent' or 'not_tts'.
 
     A TCP connect alone accepts any service on the port, so ask GET /health,
     which tts_server.py answers with JSON ``{"status": "healthy", ...}``.
@@ -165,6 +168,10 @@ def _server_status() -> str:
             f"http://{host}:{port}/health", timeout=_HEALTH_TIMEOUT
         ) as resp:
             body = json.loads(resp.read())
+    except (TimeoutError, urllib.error.URLError) as e:
+        reason = e.reason if isinstance(e, urllib.error.URLError) else e
+        # Connected but no answer in time: a real server still loading its model.
+        return "starting" if isinstance(reason, TimeoutError) else "not_tts"
     except Exception:
         return "not_tts"
     if isinstance(body, dict) and body.get("status") == "healthy":
@@ -462,6 +469,7 @@ def clean_for_speech(content: str) -> str:
 def _synthesize_server(chunk: str):
     """Synthesize a chunk via the local tts_server.py. Returns (sample_rate, data)."""
     if time.monotonic() < _server_failed_until:
+        log.debug("Server TTS in retry cooldown; skipping chunk")
         return None
     try:
         import requests

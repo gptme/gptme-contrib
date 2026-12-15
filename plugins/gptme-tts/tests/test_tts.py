@@ -817,3 +817,36 @@ def test_server_status_ignores_env_proxy(monkeypatch):
         assert tts_mod._server_status() == "ok"
     finally:
         server.shutdown()
+
+
+def test_server_status_slow_health_is_starting(monkeypatch):
+    """A server still loading its model accepts TCP but answers /health late (review of #3268)."""
+    import time as _time
+    from http.server import BaseHTTPRequestHandler
+
+    import gptme_tts.tts as tts_mod
+
+    class Loading(BaseHTTPRequestHandler):
+        def do_GET(self):
+            _time.sleep(0.6)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status": "healthy"}')
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    server, port = _serve(Loading)
+    try:
+        monkeypatch.setattr(tts_mod, "port", port)
+        monkeypatch.setattr(tts_mod, "_HEALTH_TIMEOUT", 0.2)
+        monkeypatch.setattr(tts_mod, "has_tts_imports", True)
+        monkeypatch.setattr(tts_mod, "is_audio_available", lambda: True)
+        monkeypatch.setattr(tts_mod, "_backend", lambda: "server")
+        assert tts_mod._server_status() == "starting"
+        assert tts_mod.is_available() is True
+    finally:
+        server.shutdown()
