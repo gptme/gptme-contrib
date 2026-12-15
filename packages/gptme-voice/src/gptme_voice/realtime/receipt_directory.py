@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import uuid
 from collections.abc import Iterator
@@ -104,7 +105,12 @@ def validate_request_id(request_id: str) -> None:
 def write_receipt(fd: int, request_id: str, payload: str) -> None:
     """Atomically replace a receipt, entirely relative to the anchored fd."""
     validate_request_id(request_id)
-    tmp = f".{request_id}.{uuid.uuid4().hex}.tmp"
+    write_receipt_file(fd, f"{request_id}.json", payload)
+
+
+def write_receipt_file(fd: int, name: str, payload: str) -> None:
+    """Atomically replace *name* (a validated single component) under *fd*."""
+    tmp = f".{name}.{uuid.uuid4().hex}.tmp"
     file_fd = os.open(
         tmp,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -114,9 +120,32 @@ def write_receipt(fd: int, request_id: str, payload: str) -> None:
     try:
         with os.fdopen(file_fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
-        os.replace(tmp, f"{request_id}.json", src_dir_fd=fd, dst_dir_fd=fd)
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
     finally:
         try:
             os.unlink(tmp, dir_fd=fd)
         except FileNotFoundError:
             pass
+
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def write_snapshot(fd: int, sha256_hex: str, text: str) -> bool:
+    """Write ``<sha>.md`` once, relative to the anchored fd; False if present.
+
+    The name is the sha256 of the content, so an existing regular file owned
+    by this user already holds the same text and is kept as-is.
+    """
+    if not _SHA256_HEX.fullmatch(sha256_hex):
+        raise ValueError("invalid snapshot sha256")
+    name = f"{sha256_hex}.md"
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+            return False
+    write_receipt_file(fd, name, text)
+    return True

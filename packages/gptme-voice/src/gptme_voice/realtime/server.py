@@ -82,6 +82,7 @@ from .planned_calls import (
 )
 from .playback import TwilioPlayback
 from .resumable import ResumableSocket
+from .session_brief import record_session_brief
 from .sounds import (
     CANCEL_CUE_MULAW,
     DISPATCH_CUE_MULAW,
@@ -289,6 +290,8 @@ class RecentCallRecord:
     call_group_id: str | None = None
     # Wall-clock time the call began; None for records written before it was tracked.
     started_at: float | None = None
+    # What the realtime session started with (session_brief.py).
+    session: dict[str, object] | None = None
 
 
 @dataclass
@@ -296,6 +299,7 @@ class SessionBootstrap:
     instructions: str
     should_greet_first: bool = False
     initial_response_instructions: str = ""
+    context_sources: list[str] = field(default_factory=list)
 
 
 def _extract_people_field(text: str, field: str) -> str | None:
@@ -1459,6 +1463,8 @@ class VoiceServer:
             payload["subagent_timings"] = record.subagent_timings
         if record.tool_calls:
             payload["tool_calls"] = record.tool_calls
+        if record.session:
+            payload["session"] = record.session
         if include_pending_state and record.archive_record_paths:
             payload["archive_record_paths"] = record.archive_record_paths
         if record.call_group_id:
@@ -1538,6 +1544,11 @@ class VoiceServer:
                     },
                     subagent_timings=subagent_timings,
                     tool_calls=tool_calls,
+                    session=(
+                        dict(payload["session"])
+                        if isinstance(payload.get("session"), dict)
+                        else None
+                    ),
                     archive_record_paths=[
                         str(path)
                         for path in raw_archive_paths
@@ -1882,7 +1893,9 @@ class VoiceServer:
             return SessionBootstrap(
                 instructions=f"{handoff_resume_context}\n\n{instructions}",
                 should_greet_first=False,
+                context_sources=["handoff"],
             )
+        sources: list[str] = []
 
         # Inject the pre-computed voice activity digest for inbound calls when no
         # explicit standup_brief was provided.  This ensures Erik's "what did you
@@ -1910,6 +1923,7 @@ class VoiceServer:
         )
         if activity_digest and not standup_brief:
             instructions = _prepend_activity_digest(activity_digest, instructions)
+            sources.append("activity_digest")
 
         # Inject the compact call history index for operator inbound calls.
         # CALLBACK_WINDOW no longer gates this — the index covers all recent
@@ -1918,6 +1932,7 @@ class VoiceServer:
             history_index = load_callback_history_index(self.workspace)
             if history_index:
                 instructions = history_index + "\n\n" + instructions
+                sources.append("call_history")
 
         # standup_brief takes priority over recent-call resume: an explicit outbound
         # standup should always deliver the brief, not silently resume a prior session.
@@ -1934,14 +1949,18 @@ class VoiceServer:
                 initial_response_instructions=_build_standup_call_instructions(
                     standup_brief
                 ),
+                context_sources=[*sources, "standup_brief"],
             )
 
         recent_call = await self._consume_recent_call(caller_id, consume=consume_recent)
-        instructions = _build_resume_instructions(
+        resumed = _build_resume_instructions(
             instructions,
             recent_call,
             self.resume_window_seconds,
         )
+        if resumed != instructions:
+            sources.append("prior_leg")
+        instructions = resumed
         # A caller who never spoke still needs a greeting on redial, but keep
         # the prior assistant speech so a partially delivered brief isn't lost.
         if recent_call and any(
@@ -1950,11 +1969,13 @@ class VoiceServer:
             return SessionBootstrap(
                 instructions=instructions,
                 should_greet_first=False,
+                context_sources=sources,
             )
 
         return SessionBootstrap(
             instructions=instructions,
             should_greet_first=True,
+            context_sources=sources,
             initial_response_instructions=_build_fresh_call_greeting_instructions(
                 from_number,
                 self.workspace,
@@ -2009,6 +2030,7 @@ class VoiceServer:
                 ),
                 include_body_tools=self._twilio_body_caller_allowed(from_number),
                 include_rag_tools=self._twilio_body_caller_allowed(from_number),
+                context_sources=bootstrap.context_sources,
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
             await client.connect()
@@ -2588,6 +2610,7 @@ class VoiceServer:
         metadata: dict[str, str],
         tool_bridge: GptmeToolBridge | None = None,
         started_at: float | None = None,
+        session_config: SessionConfig | None = None,
     ) -> None:
         if not caller_id:
             return
@@ -2600,6 +2623,7 @@ class VoiceServer:
                 metadata,
                 tool_bridge=tool_bridge,
                 started_at=started_at,
+                session_config=session_config,
             )
 
     async def _on_call_end_locked(
@@ -2610,6 +2634,7 @@ class VoiceServer:
         metadata: dict[str, str],
         tool_bridge: GptmeToolBridge | None = None,
         started_at: float | None = None,
+        session_config: SessionConfig | None = None,
     ) -> None:
         subagent_timings: list[dict[str, object]] = []
         tool_calls: list[dict[str, object]] = []
@@ -2637,6 +2662,13 @@ class VoiceServer:
             tool_calls=tool_calls,
             started_at=started_at,
         )
+        if session_config is not None:
+            try:
+                record.session = record_session_brief(
+                    self.state_dir, session_config, provider=self.provider
+                )
+            except Exception as exc:  # defensive: never block archival on telemetry
+                logger.warning("Failed to record session brief: %s", exc)
         from .call_group import retain_bridge_call_group
 
         bridge_group = getattr(tool_bridge, "call_group_id", None)
@@ -2652,6 +2684,7 @@ class VoiceServer:
             getattr(tool_bridge, "call_group_id", None),
             pending_record_paths,
         )
+
         if call_group_id is None:
             seed = (
                 pending_record_paths[0]
@@ -3121,6 +3154,8 @@ class VoiceServer:
                                 initial_response_instructions=_build_callback_greeting_instructions(
                                     self.workspace, self._agent_name
                                 ),
+                                context_sources=["callback_brief"]
+                                + (["call_history"] if callback_history else []),
                             )
                         else:
                             bootstrap = await self._build_session_bootstrap(
@@ -3150,6 +3185,8 @@ class VoiceServer:
                             initial_response_instructions=initial_response_instructions,
                             include_body_tools=body_adapter is not None,
                             include_rag_tools=rag_for_ws is not None,
+                            context_sources=bootstrap.context_sources
+                            + (["planned_calls"] if pending_plans else []),
                         )
                         if pending_plans:
                             session_cfg.extra_tools.append(fulfillment_tool_schema())
@@ -3315,6 +3352,7 @@ class VoiceServer:
                 metadata,
                 tool_bridge=tool_bridge,
                 started_at=started_at,
+                session_config=getattr(realtime_client, "session_config", None),
             )
 
     async def _send_to_twilio(self, websocket, stream_sid: str, audio_data: bytes):
@@ -3343,12 +3381,14 @@ class VoiceServer:
         include_body_tools: bool = True,
         include_vision_tools: bool = False,
         include_rag_tools: bool = True,
+        context_sources: list[str] | None = None,
     ) -> SessionConfig:
         """Build a SessionConfig with optional runtime overrides."""
         kwargs: dict = dict(
             instructions=instructions,
             initial_response_instructions=initial_response_instructions,
             available_agents=self._available_agents,
+            context_sources=list(context_sources or []),
         )
         if self.model:
             kwargs["model"] = self.model
@@ -3368,6 +3408,7 @@ class VoiceServer:
         if include_rag_tools and self._rag.enabled:
             extra_tools.append(rag_tool_schema())
             kwargs["instructions"] = rag_instruction_preamble() + kwargs["instructions"]
+            kwargs["context_sources"].append("rag")
         if extra_tools:
             kwargs["extra_tools"] = extra_tools
         return SessionConfig(**kwargs)
@@ -3675,6 +3716,7 @@ class VoiceServer:
                     },
                     tool_bridge=tool_bridge,
                     started_at=started_at,
+                    session_config=getattr(realtime_client, "session_config", None),
                 )
 
     async def _schedule_hangup(
