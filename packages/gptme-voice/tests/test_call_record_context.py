@@ -355,3 +355,40 @@ def test_overlapping_leg_archives_under_its_own_bridge_group(tmp_path):
         assert server._load_recent_call("local").call_group_id == "active-group"
 
     asyncio.run(scenario())
+
+
+def test_older_resumed_leg_restores_manifest_records_for_followup(tmp_path):
+    import time
+
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+        server.post_call_command = "fake-dispatch"
+        server._pending_call_groups["local"] = "newer-group"
+        old_record = tmp_path / "previous-leg.json"
+        old_record.write_text("{}")
+        server._write_call_group_manifest(
+            caller_id="local",
+            call_group_id="active-group",
+            record_paths=[old_record],
+            closes_at=time.time() - 1,
+        )
+        seen = []
+
+        async def dispatch(caller, paths, **kwargs):
+            seen.extend(paths)
+
+        server._run_post_call_command = dispatch
+        await server._on_call_end(
+            caller_id="local",
+            source="local",
+            transcript=[TranscriptTurn(role="user", text="resumed")],
+            metadata={},
+            tool_bridge=GptmeToolBridge(call_group_id="active-group"),
+        )
+        assert old_record in seen
+        assert len(seen) == 2
+
+    asyncio.run(scenario())

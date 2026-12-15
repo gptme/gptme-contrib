@@ -1,6 +1,7 @@
 """Call-start identities for recorded subagent logs."""
 
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -24,12 +25,18 @@ def retain_bridge_call_group(
     server: "VoiceServer",
     caller_id: str,
     active_group: str | None,
-    record_paths: list,
-) -> tuple[str | None, list]:
+    record_paths: list[Path],
+) -> tuple[str | None, list[Path]]:
     """Keep the identity assigned to this leg, not an overlapping connection."""
     pending_group = server._pending_call_groups.get(caller_id)
     if active_group and active_group != pending_group:
-        record_paths = []
+        manifest = server._read_call_group_manifest(active_group) or {}
+        archived = manifest.get("archive_record_paths")
+        record_paths = (
+            [Path(item) for item in archived if isinstance(item, str) and item.strip()]
+            if isinstance(archived, list)
+            else []
+        )
         server._pending_archive_records.pop(caller_id, None)
         server._pending_post_calls.pop(caller_id, None)
         server._pending_call_groups[caller_id] = active_group
