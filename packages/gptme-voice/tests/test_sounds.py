@@ -202,10 +202,24 @@ def test_read_rustle_is_soft_after_phone_encoding() -> None:
     assert upper_fraction(read[: SAMPLE_RATE * 40 // 1000]) < 0.20
 
 
+def test_camera_release_and_return_survive_phone_encoding() -> None:
+    pcm = audioop.ulaw2lin(sounds.CAMERA_CUE_MULAW, 2)
+
+    def level(start_ms: int, end_ms: int) -> float:
+        stride = 2 * SAMPLE_RATE // 1000
+        return _rms(pcm[start_ms * stride : end_ms * stride])
+
+    # A short release, quiet exposure, then the curtain and mirror return.
+    release = level(0, 45)
+    assert level(45, 75) < 0.25 * release
+    assert min(release, level(75, 120), level(120, 180)) >= _MIN_AUDIBLE_RMS
+
+
 def test_distinct_after_phone_encoding() -> None:
     profiles = {name: _phone_profile(data) for name, data in sounds.MULAW_CUES.items()}
     for a, b in itertools.combinations(profiles, 2):
         overlap = sum(min(x, y) for x, y in zip(profiles[a], profiles[b]))
-        # Require much stronger separation for the pair that prompted this change.
-        limit = 0.20 if {a, b} == {"read", "dispatch"} else 0.65
+        # A camera look and a subagent start must both stand out from a read.
+        pair = {a, b}
+        limit = 0.20 if pair in ({"read", "dispatch"}, {"read", "camera"}) else 0.65
         assert overlap < limit, (a, b, overlap)

@@ -399,7 +399,7 @@ gets the same clip encoded as G.711 μ-law.
 | Cue | Sound | Event |
 | --- | --- | --- |
 | `read` | Paper turning | Workspace search |
-| `camera` | Two shutter clicks | Camera look |
+| `camera` | Light shutter release, then a springy mirror snap | Camera look |
 | `action` | Short upward pluck | Handoff, planned-call fulfillment or body action |
 | `dispatch` | Rising pair | A subagent started |
 | `success` | Warm chord | The subagent returned successfully |
