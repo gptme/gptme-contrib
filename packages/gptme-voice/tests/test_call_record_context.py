@@ -106,3 +106,38 @@ def test_provider_event_passes_id_to_bridge_but_keeps_callback_compatibility(
             await client.disconnect()
 
     asyncio.run(scenario())
+
+
+def test_active_resumed_leg_keeps_group_after_resume_deadline(tmp_path):
+    import json
+    import time
+
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        server = VoiceServer()
+        server.state_dir = tmp_path
+        server.post_call_command = None
+        caller = "+46700000022"
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="first")],
+            metadata={},
+        )
+        group = server._pending_call_groups[caller]
+        manifest_path = server._call_group_manifest_path(group)
+        manifest = json.loads(manifest_path.read_text())
+        manifest["closes_at"] = time.time() - 1
+        manifest_path.write_text(json.dumps(manifest))
+        bridge = GptmeToolBridge(call_group_id=group)
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="resumed")],
+            metadata={},
+            tool_bridge=bridge,
+        )
+        assert server._pending_call_groups[caller] == group
+
+    asyncio.run(scenario())

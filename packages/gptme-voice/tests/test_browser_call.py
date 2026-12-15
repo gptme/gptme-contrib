@@ -220,6 +220,7 @@ def test_probe_call_leaves_no_call_record(monkeypatch: pytest.MonkeyPatch) -> No
     websocket.query_params = {"probe": "1"}
     seen = _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
     assert seen == {}  # _on_call_end never ran
+    assert server._pending_call_groups == {}
 
     normal = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
     seen = _run_browser_call(monkeypatch, server, normal, _FakeRealtimeClient())

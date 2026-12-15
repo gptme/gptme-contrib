@@ -2611,11 +2611,27 @@ class VoiceServer:
         call_group_id = self._pending_call_groups.get(caller_id)
         if call_group_id:
             existing = self._read_call_group_manifest(call_group_id)
-            if existing and self._call_group_is_closed(existing):
+            # An active leg retains its group even if the previous leg's
+            # resume deadline elapsed while this call was still connected.
+            active_group = getattr(tool_bridge, "call_group_id", None)
+            if (
+                existing
+                and self._call_group_is_closed(existing)
+                and (
+                    existing.get("status") == "closed" or active_group != call_group_id
+                )
+            ):
                 call_group_id = None
                 pending_record_paths = []
                 self._pending_call_groups.pop(caller_id, None)
                 self._pending_archive_records.pop(caller_id, None)
+            elif existing and active_group == call_group_id:
+                self._write_call_group_manifest(
+                    caller_id=caller_id,
+                    call_group_id=call_group_id,
+                    record_paths=pending_record_paths,
+                    status="open",
+                )
         if call_group_id is None:
             seed = (
                 pending_record_paths[0]
@@ -3536,8 +3552,12 @@ class VoiceServer:
             )
 
             tool_bridge = GptmeToolBridge(
-                call_group_id=self._pending_call_groups.setdefault(
-                    caller_id, f"live-{time.time_ns()}"
+                call_group_id=(
+                    f"probe-{time.time_ns()}"
+                    if probe
+                    else self._pending_call_groups.setdefault(
+                        caller_id, f"live-{time.time_ns()}"
+                    )
                 ),
                 workspace=self.workspace,
                 on_result=(
