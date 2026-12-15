@@ -248,5 +248,11 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
     if next_at is not None:
         when = datetime.fromisoformat(next_at)
         # Same wording as the decision packet's waiting rows.
-        row += ", next tick" if when <= now else f", next {when.astimezone(timezone.utc):%H:%MZ}"
+        try:
+            row += (
+                ", next tick" if when <= now else f", next {when.astimezone(timezone.utc):%H:%MZ}"
+            )
+        except OverflowError:
+            # A parseable offset can put UTC beyond datetime.max; keep the receipt.
+            pass
     return row

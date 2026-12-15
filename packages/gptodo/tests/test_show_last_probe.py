@@ -507,6 +507,25 @@ def test_missing_or_unusable_next_eligible_keeps_old_row(
     assert ", next" not in output
 
 
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("bad", ["9999-12-31T23:30:00-05:00", "9999-12-31T23:59:59-00:01"])
+def test_utc_overflow_in_next_eligible_keeps_probe_row(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, cached: bool, bad: str
+) -> None:
+    from gptodo import probe_receipts
+
+    _task(repo, "gated", "waiting")
+    _write_receipt(repo, next_eligible=bad)
+    if cached:
+        # Seed the same version-2 index an earlier preview could have written.
+        probe_receipts._latest_receipt(repo / "state" / "probe-history.jsonl", "gated")
+
+    for _ in range(2):
+        output = _show_once(repo, monkeypatch, "gated")
+        assert "5m ago: fail (shell, exit 1)" in output
+        assert ", next" not in output
+
+
 def test_index_without_next_eligible_is_rebuilt(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
