@@ -145,6 +145,39 @@ def _mark_server_failed() -> None:
     _server_failed_until = time.monotonic() + _SERVER_RETRY_SECONDS
 
 
+# Same bounded back-off for the OpenRouter backend: a bad key, exhausted credits,
+# an unknown voice/model or no network fail every sentence the same way.
+_openrouter_failed_until = 0.0
+
+
+def _mark_openrouter_failed() -> None:
+    global _openrouter_failed_until
+    _openrouter_failed_until = time.monotonic() + _SERVER_RETRY_SECONDS
+
+
+_ERROR_DETAIL_MAX_CHARS = 200
+
+
+def _error_detail(content: bytes) -> str:
+    """One-line, truncated reason from an error response body.
+
+    Prefers the ``error.message`` of an OpenAI-style JSON error; otherwise
+    collapses whitespace, so an HTML page cannot spill across the terminal.
+    """
+    text = content.decode("utf-8", "replace")
+    try:
+        body = json.loads(text)
+    except ValueError:
+        pass
+    else:
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            text = error["message"]
+        elif isinstance(error, str):
+            text = error
+    return " ".join(text.split())[:_ERROR_DETAIL_MAX_CHARS]
+
+
 # The server is always local; never route the probe through an env proxy.
 _local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -518,7 +551,7 @@ def _synthesize_server(chunk: str):
     if response.status_code != 200:
         # A per-chunk failure (backend exception, bad parameter): skip this chunk
         # only, and keep the server's reason, truncated so it cannot dump a page.
-        detail = " ".join(response.content.decode("utf-8", "replace").split())[:200]
+        detail = _error_detail(response.content)
         log.warning(
             f"TTS server returned status {response.status_code}; skipping chunk"
             + (f": {detail}" if detail else "")
@@ -534,6 +567,9 @@ def _synthesize_openrouter(chunk: str):
     Uses the ``pcm`` response format (uncompressed 16-bit mono @ 24kHz) so no
     audio decoder is needed and latency stays low.
     """
+    if time.monotonic() < _openrouter_failed_until:
+        log.debug("OpenRouter TTS in retry cooldown; skipping chunk")
+        return None
     try:
         import numpy as np
         import requests
@@ -568,20 +604,39 @@ def _synthesize_openrouter(chunk: str):
             timeout=_request_timeout(),
         )
     except requests.exceptions.Timeout:
+        _mark_openrouter_failed()
         log.warning(
-            f"OpenRouter TTS timed out after {_request_timeout():.0f}s; skipping chunk. "
+            f"OpenRouter TTS timed out after {_request_timeout():.0f}s; skipping "
+            f"OpenRouter TTS for {_SERVER_RETRY_SECONDS:.0f}s. "
             f"Set GPTME_TTS_TIMEOUT to increase the limit."
         )
         return None
     except requests.exceptions.ConnectionError:
-        log.warning("OpenRouter TTS unreachable (connection error); skipping chunk")
+        _mark_openrouter_failed()
+        log.warning(
+            "OpenRouter TTS unreachable (connection error); skipping OpenRouter "
+            f"TTS for {_SERVER_RETRY_SECONDS:.0f}s"
+        )
         return None
 
     if response.status_code != 200:
         # Non-200 responses carry a JSON error body (e.g. invalid voice/model).
-        log.error(f"OpenRouter TTS returned status {response.status_code}")
-        if response.content:
-            log.error(f"Error content: {response.content.decode(errors='replace')}")
+        # A 4xx (bad key, no credits, unknown voice/model, rate limit) fails every
+        # later sentence too, so back off; a 5xx may be per-request, so skip only
+        # this chunk. Either way: one line, no full body (#3265).
+        detail = _error_detail(response.content)
+        persistent = 400 <= response.status_code < 500
+        if persistent:
+            _mark_openrouter_failed()
+        action = (
+            f"skipping OpenRouter TTS for {_SERVER_RETRY_SECONDS:.0f}s"
+            if persistent
+            else "skipping chunk"
+        )
+        log.error(
+            f"OpenRouter TTS returned status {response.status_code}; {action}"
+            + (f": {detail}" if detail else "")
+        )
         return None
 
     data = np.frombuffer(response.content, dtype="<i2")
