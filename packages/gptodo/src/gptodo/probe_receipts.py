@@ -21,7 +21,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO
 
-_INDEX_VERSION = 1
+# Version 2 caches ``next_eligible``; a version-1 index lacks it and rebuilds.
+_INDEX_VERSION = 2
 # The indexed region's first and last bytes are hashed and compared on reuse.
 # An in-place rewrite that keeps the inode and regrows the file would otherwise
 # pass the inode/size checks while the indexed prefix no longer exists. The
@@ -78,11 +79,16 @@ def _parse_receipt(raw: bytes) -> tuple[str, dict[str, Any]] | None:
     ts = _normalize_ts(str(rec.get("ts", "")))
     if ts is None:
         return None
+    # Stamped by the wait sweep's writer, which owns the interval policy.
+    # Older rows have no field; an unparseable one is dropped, not the row.
+    raw_next = rec.get("next_eligible")
+    next_eligible = _normalize_ts(raw_next) if isinstance(raw_next, str) else None
     return task_id, {
         "ts": ts,
         "result": rec.get("result"),
         "exit_code": rec.get("exit_code"),
         "source": rec.get("source"),
+        "next_eligible": next_eligible,
     }
 
 
@@ -204,7 +210,8 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
     """Latest wait-sweep probe receipt for a task, from ``state/probe-history.jsonl``.
 
     Workspaces whose wait sweep records probe evaluations there get a
-    "Last probe" row (when, result, source); others see nothing.
+    "Last probe" row (when, result, source, and when the sweep may next
+    evaluate it if the receipt says); others see nothing.
     """
     history = repo_root / "state" / "probe-history.jsonl"
     if not history.is_file():
@@ -221,7 +228,8 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
         return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
-    minutes = max(int((datetime.now(timezone.utc) - ts).total_seconds() // 60), 0)
+    now = datetime.now(timezone.utc)
+    minutes = max(int((now - ts).total_seconds() // 60), 0)
     age = f"{minutes}m" if minutes < 120 else f"{minutes // 60}h"
     exit_code = last.get("exit_code")
     if last.get("result"):
@@ -234,4 +242,11 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
         result = "unknown"
     source = last.get("source") or "shell"
     exit_suffix = f", exit {exit_code}" if exit_code is not None else ""
-    return f"{age} ago: {result} ({source}{exit_suffix})"
+    row = f"{age} ago: {result} ({source}{exit_suffix})"
+    raw_next = last.get("next_eligible")
+    next_at = _normalize_ts(raw_next) if isinstance(raw_next, str) else None
+    if next_at is not None:
+        when = datetime.fromisoformat(next_at)
+        # Same wording as the decision packet's waiting rows.
+        row += ", next tick" if when <= now else f", next {when.astimezone(timezone.utc):%H:%MZ}"
+    return row
