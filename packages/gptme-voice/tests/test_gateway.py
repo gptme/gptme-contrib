@@ -122,11 +122,13 @@ def _gateway_server(monkeypatch: pytest.MonkeyPatch, tmp_path) -> VoiceServer:
     return server
 
 
+@pytest.mark.parametrize("lookup_mode", ["subagent", "call_scoped"])
 def test_gateway_call_binds_only_to_the_redeemed_ticket(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, tmp_path, lookup_mode: str
 ) -> None:
-    # Even if an operator set subagent lookups, a gateway never runs them here.
-    monkeypatch.setenv("GPTME_VOICE_LOOKUP_MODE", "subagent")
+    # Even if an operator set subprocess or call-scoped lookups, a gateway
+    # never runs them here and never writes companion receipts.
+    monkeypatch.setenv("GPTME_VOICE_LOOKUP_MODE", lookup_mode)
     server = _gateway_server(monkeypatch, tmp_path)
     redeemed: list[str] = []
     fetched: list[tuple] = []

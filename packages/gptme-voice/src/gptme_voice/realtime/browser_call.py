@@ -30,6 +30,11 @@ from starlette.websockets import WebSocketDisconnect
 
 from . import gateway as _gw
 from . import server as _srv
+from .call_scoped_lookup import (
+    CallScopedLookup,
+    maybe_wrap_lookup_runner,
+    receipt_dir_for,
+)
 from .conversation_link import ConversationLookup
 from .resumable import ResumableSocket, _close_quietly
 
@@ -162,13 +167,19 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         await websocket.close(code=1008)
         return
 
+    query_params = getattr(websocket, "query_params", {}) or {}
+    call_scoped_browser = (
+        gateway is None
+        and bool(server.browser_secret)
+        and os.environ.get("GPTME_VOICE_LOOKUP_MODE") == "call_scoped"
+    )
+    if call_scoped_browser and (resume_token := str(query_params.get("resume") or "")):
+        await _rejoin(server, websocket, resume_token)
+        return
+
     await websocket.accept()
     started_at = time.time()
     resumable: ResumableSocket | None = None
-    if gateway is not None and query_params.get("resumable") == "1":
-        # Grants nothing: it only says the browser can rejoin, and that it
-        # hangs up with an explicit close code.
-        websocket = resumable = ResumableSocket(websocket, server.gateway_resumes)
 
     server_url, server_key = server.gptme_server_url, server.gptme_server_key
     if gateway is not None:
@@ -196,6 +207,12 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         )
         # A probe must not consume a real caller's pending handoff bootstrap.
         handoff_id = None if probe else server._get_local_handoff_id(websocket)
+    if (gateway is not None or call_scoped_browser) and query_params.get(
+        "resumable"
+    ) == "1":
+        # Resolve browser metadata before wrapping: the resumable transport
+        # intentionally exposes no request headers or query parameters.
+        websocket = resumable = ResumableSocket(websocket, server.gateway_resumes)
     realtime_client: OpenAIRealtimeClient | None = None
     tool_bridge: _srv.GptmeToolBridge | None = None
     transcript: list[TranscriptTurn] = []
@@ -205,7 +222,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     typed_tasks: set[asyncio.Task[None]] = set()
     unknown_workspace: str | None = None  # private dir when the workspace is unknown
     same_workspace = True
-    lookup_runner: ConversationLookup | None = None
+    lookup_runner: ConversationLookup | CallScopedLookup | None = None
     tool_workspace = server.workspace
     heartbeat_task: asyncio.Task[None] | None = None
     usage_reporter: _gw.UsageReporter | None = None
@@ -276,12 +293,29 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 call_metadata={"source": "webui", "provider": server.provider},
             )
             # A gateway cannot run lookups itself: always in the conversation.
-            if gateway is not None or _lookups_in_conversation():
-                lookup_runner = ConversationLookup(
-                    server_url=server_url,
-                    api_key=server_key,
+            # Call-scoped receipts stay off the gateway host: they store query
+            # and result text, and the directory is keyed only by conversation.
+            conversation_lookup = ConversationLookup(
+                server_url=server_url,
+                api_key=server_key,
+                conversation_id=conversation_id,
+                before_lookup=live_sink.flush,
+            )
+            if gateway is not None:
+                lookup_runner = conversation_lookup
+            elif _lookups_in_conversation():
+                lookup_runner = maybe_wrap_lookup_runner(
+                    conversation_lookup,
+                    # Unknown workspace is a fresh temp dir per call; keeping it
+                    # would give each call a different receipt identity and hide
+                    # (or never interrupt) earlier receipts for this conversation.
+                    workspace=(tool_workspace or "") if workspace_known else "",
                     conversation_id=conversation_id,
-                    before_lookup=live_sink.flush,
+                    call_group_id=f"webui:{conversation_id}",
+                    receipt_dir=receipt_dir_for(
+                        server.state_dir, f"webui:{conversation_id}"
+                    ),
+                    transcript_boundary=lambda: len(transcript),
                 )
         body_adapter = (
             None
@@ -476,43 +510,61 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         if usage_reporter is not None:
             # After the provider session is closed: no more replies to bill.
             await usage_reporter.aclose()
-        if live_sink is not None:
-            await live_sink.close()
-        if unknown_workspace is not None:
-            if tool_bridge is not None and getattr(tool_bridge, "_pending_tasks", None):
-                # A lookup may still run in it (mkdtemp has no finalizer, so it
-                # really stays); the OS temp cleanup removes it later.
+        hangup_task: asyncio.Task[None] | None = None
+        if isinstance(lookup_runner, CallScopedLookup):
+            # Start the hangup (bounded by the 30s grace) but do not await it
+            # here: the transcript flush and call record below must not wait
+            # behind a running lookup after the realtime session is gone.
+            hangup_task = asyncio.create_task(lookup_runner.hangup())
+        try:
+            if live_sink is not None:
+                await live_sink.close()
+            if unknown_workspace is not None:
+                if tool_bridge is not None and getattr(
+                    tool_bridge, "_pending_tasks", None
+                ):
+                    # A lookup may still run in it (mkdtemp has no finalizer, so it
+                    # really stays); the OS temp cleanup removes it later.
+                    _srv.logger.info(
+                        "Leaving %s for a lookup still running", unknown_workspace
+                    )
+                else:
+                    shutil.rmtree(unknown_workspace, ignore_errors=True)
+            if probe or not same_workspace:
+                # Probes leave no trace; a call about another workspace must not
+                # land in this server workspace's call history or post-call runs.
+                # No `return` here: inside `finally` it would discard an error or
+                # cancellation already in flight.
                 _srv.logger.info(
-                    "Leaving %s for a lookup still running", unknown_workspace
+                    "%s call ended (%d turns); no call record",
+                    "Probe" if probe else "Other-workspace",
+                    len(transcript),
                 )
             else:
-                shutil.rmtree(unknown_workspace, ignore_errors=True)
-        if probe or not same_workspace:
-            # Probes leave no trace; a call about another workspace must not
-            # land in this server workspace's call history or post-call runs.
-            # No `return` here: inside `finally` it would discard an error or
-            # cancellation already in flight.
-            _srv.logger.info(
-                "%s call ended (%d turns); no call record",
-                "Probe" if probe else "Other-workspace",
-                len(transcript),
-            )
-        else:
-            await server._on_call_end(
-                caller_id,
-                "browser",
-                transcript,
-                {
-                    "caller_id": caller_id,
-                    "provider": server.provider,
-                    **({"handoff_id": handoff_id} if handoff_id else {}),
-                    # Already posted turn by turn to the real conversation; the
-                    # end-of-call promotion (keyed by caller id) must not repost.
-                    **({"transcript_posted_live": "1"} if live_sink else {}),
-                },
-                tool_bridge=tool_bridge,
-                started_at=started_at,
-            )
+                await server._on_call_end(
+                    caller_id,
+                    "browser",
+                    transcript,
+                    {
+                        "caller_id": caller_id,
+                        "provider": server.provider,
+                        **({"handoff_id": handoff_id} if handoff_id else {}),
+                        # Already posted turn by turn to the real conversation; the
+                        # end-of-call promotion (keyed by caller id) must not repost.
+                        **({"transcript_posted_live": "1"} if live_sink else {}),
+                    },
+                    tool_bridge=tool_bridge,
+                    started_at=started_at,
+                )
+        finally:
+            if hangup_task is not None:
+                try:
+                    await hangup_task
+                except Exception:
+                    _srv.logger.exception("call-scoped lookup hangup failed")
+                finally:
+                    if isinstance(lookup_runner, CallScopedLookup):
+                        lookup_runner.close()
 
 
 def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:
