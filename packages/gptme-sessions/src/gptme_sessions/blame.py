@@ -406,17 +406,11 @@ def load_windows(records_path: Path) -> list[SessionWindow]:
                         productivity=grades.get("productivity"),
                         journal_path=rec.get("journal_path"),
                         model=rec.get("model"),
-                        # The transcript name is bound to this session;
-                        # cc_session_uuid may be an inherited launcher id,
-                        # and is no evidence once the transcript was rejected.
-                        harness_session_id=(
-                            native_id_from_trajectory(rec.get("trajectory_path"))
-                            or (
-                                rec.get("cc_session_uuid")
-                                if not rec.get("trajectory_rejection")
-                                else None
-                            )
-                        ),
+                        # Only the id the record's transcript is named by is
+                        # bound to the session. cc_session_uuid can be a
+                        # launcher id a nested worker inherited, the same
+                        # reason post_session does not alias it.
+                        harness_session_id=native_id_from_trajectory(rec.get("trajectory_path")),
                     )
                 )
     return windows
@@ -443,8 +437,8 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
     Priority:
     1. ``Git-Session-Id`` trailer (``att.trailer_session_id``): strongest evidence;
        beats any window match.  A trailer may also be a record's harness-native
-       id (``cc_session_uuid``, or the Claude Code / Codex id in its
-       ``trajectory_path``); it then resolves to that record's session_id.
+       id (the Claude Code / Codex id its ``trajectory_path`` is named by); it
+       then resolves to that record's session_id.
        When the trailer names a session not present in ``windows`` the metadata
        fields are left None but ``session_id`` is still set.
     2. Exact window match (distance == 0):

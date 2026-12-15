@@ -837,7 +837,8 @@ def test_attribute_native_id_trailer_resolves_to_record():
     assert a.model == "claude-sonnet-4-6"
 
 
-def test_load_windows_reads_cc_session_uuid(tmp_path: Path):
+def test_load_windows_ignores_cc_session_uuid_without_transcript(tmp_path: Path):
+    """cc_session_uuid may be an inherited launcher id: not session-bound."""
     records = tmp_path / "session-records.jsonl"
     records.write_text(
         json.dumps(
@@ -851,7 +852,7 @@ def test_load_windows_reads_cc_session_uuid(tmp_path: Path):
         + "\n"
     )
     [window] = load_windows(records)
-    assert window.harness_session_id == "native-1"
+    assert window.harness_session_id is None
 
 
 def test_load_windows_reads_codex_thread_id_from_rollout(tmp_path: Path):
