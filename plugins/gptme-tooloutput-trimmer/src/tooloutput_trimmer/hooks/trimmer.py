@@ -27,9 +27,9 @@ from gptme.message import Message
 try:
     from gptme.util.cost_tracker import CostTracker, SessionCosts
 except ModuleNotFoundError:
-    SessionCosts = Any
+    SessionCosts = Any  # type: ignore[misc,assignment]  # old-gptme shim
 
-    class CostTracker:
+    class CostTracker:  # type: ignore[no-redef]  # old-gptme shim
         """Compatibility shim for older gptme releases."""
 
         @staticmethod

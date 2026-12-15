@@ -323,8 +323,8 @@ class DeltaReviewer:
         # Evaluate each criterion
         evaluated_criteria = []
         for criterion in criteria:
-            result = self.evaluate_criterion(criterion, delta, lesson_content)
-            evaluated_criteria.append(result)
+            evaluated = self.evaluate_criterion(criterion, delta, lesson_content)
+            evaluated_criteria.append(evaluated)
 
         # Calculate weighted overall score
         total_weight = sum(c.weight for c in evaluated_criteria)

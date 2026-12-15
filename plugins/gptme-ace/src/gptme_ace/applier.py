@@ -23,6 +23,7 @@ import re
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -127,7 +128,7 @@ class DeltaApplier:
         Returns:
             dict with application status and details
         """
-        result = {
+        result: dict[str, Any] = {
             "delta_id": delta.delta_id,
             "lesson_id": delta.lesson_id,
             "operations_applied": 0,
@@ -407,7 +408,7 @@ class DeltaApplier:
         """Apply all approved deltas"""
         deltas = self.list_approved_deltas()
 
-        results = {
+        results: dict[str, Any] = {
             "total": len(deltas),
             "applied": 0,
             "failed": 0,

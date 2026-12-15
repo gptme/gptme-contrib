@@ -126,12 +126,13 @@ def get_compressor_config() -> HeadroomCompressorConfig:
         settings = {**settings, **project_settings}
 
     # Env var overrides config file
+    env_enabled: bool | None
     if hasattr(config, "get_env_bool"):
         env_enabled = config.get_env_bool(ENABLED_ENV_VAR)
     else:
         raw = os.environ.get(ENABLED_ENV_VAR, "").strip().lower()
         if raw in ("1", "true", "yes"):
-            env_enabled: bool | None = True
+            env_enabled = True
         elif raw in ("0", "false", "no"):
             env_enabled = False
         else:

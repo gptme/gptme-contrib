@@ -46,7 +46,7 @@ except ImportError:  # pragma: no cover - standalone PEP 723 execution
     from identity import (  # type: ignore[no-redef]
         agent_name as _resolve_agent_name,
     )
-    from identity import (
+    from identity import (  # type: ignore[no-redef]
         default_workspace_root as _default_workspace_root,
     )
 

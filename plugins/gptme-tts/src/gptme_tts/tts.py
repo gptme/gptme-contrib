@@ -795,7 +795,7 @@ _TTS_UNAVAILABLE_HINT = (
     "(e.g. `uv run tts_server.py --backend kokoro`); for OpenRouter, set "
     "GPTME_TTS_BACKEND=openrouter and OPENROUTER_API_KEY."
 )
-_hint_kwargs = (
+_hint_kwargs: dict = (  # untyped so it can splat into ToolSpec on any gptme
     {"available_hint": _TTS_UNAVAILABLE_HINT}
     if hasattr(ToolSpec, "available_hint")
     else {}

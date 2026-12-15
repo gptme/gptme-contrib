@@ -16,7 +16,7 @@ try:
 except ModuleNotFoundError:
 
     @dataclass(frozen=True)
-    class GptmePlugin:  # pragma: no cover - exercised in old-gptme envs
+    class GptmePlugin:  # type: ignore[no-redef]  # pragma: no cover - old-gptme shim
         """Compatibility shim for pre-unified-plugin gptme releases."""
 
         name: str

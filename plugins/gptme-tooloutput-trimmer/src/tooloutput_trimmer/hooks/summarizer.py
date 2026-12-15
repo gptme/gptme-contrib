@@ -28,12 +28,12 @@ try:
     from gptme.llm import _chat_complete, get_default_model_summary
 except ModuleNotFoundError:
 
-    def _chat_complete(
+    def _chat_complete(  # type: ignore[misc]  # old-gptme shim
         messages: list[Message], model: str, tools: Any = None, **kwargs: Any
     ) -> tuple[str, Any]:
         raise RuntimeError("LLM summarization not available (old gptme)")
 
-    def get_default_model_summary() -> Any:
+    def get_default_model_summary() -> Any:  # type: ignore[misc]  # old-gptme shim
         return None
 
 

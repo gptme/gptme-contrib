@@ -980,7 +980,7 @@ def get_generation_history(
 
 
 def _execute_image_gen_block(
-    content: str | None,
+    code: str | None,
     args: list[str] | None,
     kwargs: dict[str, str] | None,
 ) -> Generator[Any, None, None]:
@@ -999,11 +999,11 @@ def _execute_image_gen_block(
         capture_and_display,
     )
 
-    if content is None:
+    if code is None:
         yield Message("system", "No code to execute")
         return
 
-    code = content.strip()
+    code = code.strip()
 
     confirm = get_confirmation()
     if confirm.action != ConfirmAction.CONFIRM:
@@ -1047,7 +1047,7 @@ def _execute_image_gen_block(
             output = "Executed image_gen block"
 
     # Yield the text result with image files attached (webui renders these inline)
-    yield Message("system", output, files=image_files if image_files else None)
+    yield Message("system", output, files=list(image_files))
 
     # Also yield view_image messages so the LLM can see the generated images
     if image_files:

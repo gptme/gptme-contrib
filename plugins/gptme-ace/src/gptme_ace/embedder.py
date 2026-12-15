@@ -399,7 +399,7 @@ class LessonEmbedder:
 
             # Add to index
             if FAISS_AVAILABLE:
-                self.index.add(embedding.reshape(1, -1))
+                self.index.add(embedding.reshape(1, -1))  # type: ignore[union-attr]  # faiss index
             else:
                 # Numpy fallback
                 self.index = np.vstack([self.index, embedding])
@@ -414,7 +414,9 @@ class LessonEmbedder:
                 "model": self.model_name,
                 "path": str(lesson_path.relative_to(self.lessons_dir)),
                 "index": (
-                    self.index.ntotal - 1 if FAISS_AVAILABLE else len(self.index) - 1
+                    self.index.ntotal - 1  # type: ignore[union-attr]  # faiss index
+                    if FAISS_AVAILABLE
+                    else len(self.index) - 1
                 ),
             }
 
@@ -668,12 +670,12 @@ class LessonEmbedder:
                 distances[i] = 1.0 - similarities
         else:
             # Use numpy embeddings
-            embeddings = []
+            rows = []
             for lesson_id in lesson_ids:
                 idx = self.metadata[lesson_id]["index"]
-                embeddings.append(self.index[idx])
+                rows.append(self.index[idx])
 
-            embeddings = np.array(embeddings)
+            embeddings = np.array(rows)
 
             # Compute cosine similarity matrix
             norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
