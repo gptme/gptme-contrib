@@ -37,6 +37,7 @@ from .deliverables import (
     looks_like_sha,
     native_id_from_trajectory,
     own_session_ids,
+    parse_commit_deliverable,
     project_deliverable_details,
 )
 from .discovery import extract_project, extract_session_name
@@ -49,7 +50,7 @@ from .record import (
     normalize_reasoning_effort,
     trajectory_revision_for,
 )
-from .signals import extract_from_path, grade_signals, reclassify_bookkeeping_commits
+from .signals import extract_from_path, grade_signals, is_productive, reclassify_bookkeeping_commits
 from .smell import compute_smell_score
 from .store import SessionStore
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
@@ -58,21 +59,13 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_traj_sha_prefixes(traj_deliverables: list[str]) -> set[str]:
-    """Extract 7-12 char lowercase SHA strings from trajectory commit entries.
+    """Extract lowercase SHA strings from structured or legacy commit values.
 
     Trajectory commits are formatted as ``"commit message (abc1234)"`` by
     signals.py.  Returns a set of lowercase SHA strings for cross-validation
     against full 40-char SHAs from git-range attribution.
     """
-    shas: set[str] = set()
-    for entry in traj_deliverables:
-        if entry.endswith(")") and "(" in entry:
-            candidate = entry[entry.rfind("(") + 1 : -1]
-            if 7 <= len(candidate) <= 12 and all(
-                c in "0123456789abcdef" for c in candidate.lower()
-            ):
-                shas.add(candidate.lower())
-    return shas
+    return {sha for entry in traj_deliverables if (sha := parse_commit_deliverable(entry)[0])}
 
 
 def _foreign_trailer_traj_deliverables(
@@ -451,6 +444,7 @@ def post_session(
     start_commit: str | None = None,
     end_commit: str | None = None,
     deliverables: list[str] | None = None,
+    repo_commits: Mapping[str, Sequence[str]] | None = None,
     journal_path: str | None = None,
     session_id: str | None = None,
     session_label: str | None = None,
@@ -567,6 +561,11 @@ def post_session(
         When a trajectory is available, it is authoritative: caller-supplied
         SHAs are validated against trajectory SHAs; file-path-only trajectory
         items cannot validate caller SHAs, so both sets are kept.
+    repo_commits:
+        Caller-verified trailer-first discoveries, keyed by repository slug.
+        Every SHA must have a Git-Session-Id matching this session. These are
+        independent of workspace range SHAs and retain ``repo`` in commit
+        details. Missing/unavailable discovery should be omitted, not guessed.
     journal_path:
         Path to the journal entry written during the session, if any.
         When ``None`` and a trajectory is available, auto-detected from
@@ -819,6 +818,14 @@ def post_session(
     # real git-range deliverables and record a false noop.
     trajectory_reliable = _trajectory_duration_reliable(signals, duration_seconds)
 
+    # Trailer keys reach us from git output and caller payloads in either case;
+    # normalize once so a mixed-case key cannot hide a foreign trailer (which
+    # would let a sibling's commit keep credit) or a discovered one.
+    if commit_trailers:
+        commit_trailers = {
+            str(key).strip().lower(): values for key, values in commit_trailers.items()
+        }
+
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
     # (caller-supplied via start_commit..HEAD) pick up commits from concurrent
@@ -876,8 +883,38 @@ def post_session(
             signals.get("session_duration_s") if signals else None,
         )
 
+    # Caller-verified Git-Session-Id discoveries, separate from workspace SHAs.
+    # Repository identity is retained explicitly, never inferred from SHA alone.
+    discovered_repos: dict[str, str] = {}
+    for repo, shas in (repo_commits or {}).items():
+        if not session_id or not isinstance(repo, str) or not repo:
+            continue
+        for sha in shas:
+            if isinstance(sha, str) and len(sha) == 40 and looks_like_sha(sha):
+                discovered_repos.setdefault(sha.lower(), repo)
+    if discovered_repos and session_id:
+        # An explicit contradictory trailer is stronger than caller discovery.
+        discovered_repos = {
+            sha: repo
+            for sha, repo in discovered_repos.items()
+            if classify_commit_ownership(
+                sha,
+                session_id=session_id,
+                trailer_ids=_trailer_ids_for(sha, commit_trailers),
+                session_aliases=own_aliases,
+            )
+            != "explicitly_foreign"
+        }
+        commit_trailers = dict(commit_trailers or {})
+        commit_trailers.update({sha: [session_id] for sha in discovered_repos})
+        deliverables = list(dict.fromkeys([*(deliverables or []), *discovered_repos]))
+        caller_deliverables = list(dict.fromkeys([*caller_deliverables, *discovered_repos]))
+
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
+    # Set when a foreign-trailer exclusion changed what the reward may credit;
+    # keeps the raw ``signals`` dict untouched for ``PostSessionResult.signals``.
+    signals_after_exclusion: dict[str, Any] | None = None
     foreign_traj = _foreign_trailer_traj_deliverables(
         traj_deliverables,
         session_id=session_id,
@@ -896,6 +933,22 @@ def post_session(
             for d in traj_deliverable_details
             if not (isinstance(d, dict) and d.get("value") in foreign_traj)
         ]
+        # Ownership exclusion must reach the reward, not just its display list.
+        # Grade against a copy: PostSessionResult.signals is documented as the
+        # raw extractor dict, so the exclusion cannot be written back into it.
+        if signals is not None:
+            excluded_signals = dict(signals)
+            excluded_signals["git_commits"] = [
+                value for value in signals.get("git_commits", []) if value not in foreign_traj
+            ]
+            excluded_signals["deliverables"] = traj_deliverables
+            excluded_signals["deliverable_details"] = traj_deliverable_details
+            traj_productive = is_productive(excluded_signals)
+            excluded_signals["productive"] = traj_productive
+            grade = round(
+                grade_signals(excluded_signals, category=signals.get("inferred_category")), 4
+            )
+            signals_after_exclusion = excluded_signals
     extra_deliverable_details: list[dict[str, Any]] = []
     # Caller SHAs whose Git-Session-Id trailer proves this session made them
     # but which the trajectory extractor did not see (e.g. commit output piped
@@ -1092,10 +1145,20 @@ def post_session(
                         len(caller_deliverables),
                     )
                 deliverables = list(dict.fromkeys(caller_deliverables))
+                # A discovered commit is trailer-verified by construction (the
+                # caller matched this session's Git-Session-Id), so it earns
+                # trailer-owned credit on this fallback path too, not only
+                # fallback_observed credit.
+                discovered_here = [item for item in deliverables if item in discovered_repos]
+                trailer_owned_missed.extend(discovered_here)
                 extra_deliverable_details = _build_caller_deliverable_details(
-                    caller_deliverables,
+                    [item for item in deliverables if item not in discovered_repos],
                     provenance_class="fallback_observed",
                     evidence={"source": "caller", "reason": reason},
+                ) + _build_caller_deliverable_details(
+                    discovered_here,
+                    provenance_class="session_trailer_owned",
+                    evidence={"source": "caller", "validation": "git_session_id_trailer"},
                 )
     # else: no trajectory (signals is None) — keep caller git-range as fallback.
     elif caller_deliverables:
@@ -1114,6 +1177,16 @@ def post_session(
     if retired_placeholders:
         deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
 
+    # A discovered full SHA and a scraped subject(short-SHA) are one product.
+    observed_prefixes = _extract_traj_sha_prefixes(
+        [value for value in (deliverables or []) if value not in discovered_repos]
+    )
+    deliverables = [
+        value
+        for value in (deliverables or [])
+        if value not in discovered_repos
+        or not any(value.startswith(prefix) for prefix in observed_prefixes)
+    ]
     deliverable_details = _merge_deliverable_details(
         deliverables=deliverables or [],
         trajectory_details=traj_deliverable_details
@@ -1122,17 +1195,26 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
+    for detail in deliverable_details:
+        detail_sha = detail.get("sha")
+        if isinstance(detail_sha, str):
+            matches = [full for full in discovered_repos if full.startswith(detail_sha.lower())]
+            if len(matches) == 1:
+                detail["sha"] = matches[0]
+                detail["repo"] = discovered_repos[matches[0]]
+                detail["provenance_class"] = "session_trailer_owned"
+
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
-    grading_signals = signals
+    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     bookkeeping_reclassified = 0
-    if signals is not None and grade is not None:
+    if grading_signals is not None and grade is not None:
         grading_signals, bookkeeping_reclassified = reclassify_bookkeeping_commits(
-            signals, commit_files, bookkeeping_path_prefixes
+            grading_signals, commit_files, bookkeeping_path_prefixes
         )
         if bookkeeping_reclassified:
             regraded = round(
-                grade_signals(grading_signals, category=signals.get("inferred_category")), 4
+                grade_signals(grading_signals, category=grading_signals.get("inferred_category")), 4
             )
             logger.info(
                 "Re-graded %.4f -> %.4f: %d bookkeeping-only commit(s) counted as file writes",
