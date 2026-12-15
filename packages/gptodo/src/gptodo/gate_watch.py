@@ -57,8 +57,14 @@ def find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
     if name.endswith(".md"):
         name = name[: -len(".md")]
     direct = tasks_dir / f"{name}.md"
-    if direct.is_file():
-        return direct
+    try:
+        if direct.is_file():
+            return direct
+    except OSError:
+        # Legacy waiting_for prose is also tried as a task reference. It can
+        # exceed the filesystem's filename limit (including in encoded bytes).
+        # An unstatable reference cannot prove a dependency is terminal.
+        return None
     # ``rglob`` treats its argument as a glob, so a task id containing ``[`` or
     # ``*`` would match the wrong file. Compare stems literally instead.
     return next((p for p in sorted(tasks_dir.rglob("*.md")) if p.stem == name), None)
