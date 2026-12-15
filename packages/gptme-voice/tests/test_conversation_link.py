@@ -1170,8 +1170,12 @@ def test_sink_interleaves_tools_with_batched_speech_by_start_time() -> None:
     ]
 
 
+@pytest.mark.parametrize("owned_client", [False, True])
+@pytest.mark.parametrize("after_close", [False, True])
 @pytest.mark.parametrize("outcome", ["ok", "error", "cancelled"])
-def test_bridge_changes_post_without_speech(outcome) -> None:
+def test_bridge_changes_post_without_speech(
+    outcome, after_close, owned_client, monkeypatch
+) -> None:
     from gptme_voice.realtime.tool_bridge import GptmeToolBridge
 
     async def run() -> None:
@@ -1182,14 +1186,23 @@ def test_bridge_changes_post_without_speech(outcome) -> None:
             posts.put_nowait(json.loads(request.content)["turns"])
             return httpx.Response(200, json={})
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        clients = []
+        client_type = httpx.AsyncClient
+
+        def make_client(**kwargs):
+            client = client_type(transport=httpx.MockTransport(handler), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(conversation_link.httpx, "AsyncClient", make_client)
+        async with client_type(transport=httpx.MockTransport(handler)) as client:
             sink = LiveTranscriptSink(
                 server_url="http://server",
                 api_key="key",
                 conversation_id="conv-1",
                 call_sid="webui-abc",
                 transcript=[],
-                client=client,
+                client=None if owned_client else client,
                 settle_seconds=0.001,
             )
             bridge = GptmeToolBridge(on_tool_calls_changed=sink.notify)
@@ -1209,6 +1222,9 @@ def test_bridge_changes_post_without_speech(outcome) -> None:
             try:
                 initial = await asyncio.wait_for(posts.get(), timeout=1)
                 assert initial[0]["tool_call"]["status"] == "in_progress"
+                if after_close:
+                    # A provider task can outlive disconnect's cancellation grace.
+                    await sink.close()
                 if outcome == "cancelled":
                     task.cancel()
                 else:
@@ -1222,6 +1238,60 @@ def test_bridge_changes_post_without_speech(outcome) -> None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 await sink.close()
+            assert all(c.is_closed for c in clients)
+            assert not client.is_closed  # injected clients remain caller-owned
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("during_close", [False, True])
+def test_late_tool_change_during_final_post_is_not_lost(monkeypatch, during_close):
+    async def run():
+        posts = []
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = [{"name": "look", "status": "in_progress"}]
+        client_type = httpx.AsyncClient
+        clients = []
+
+        async def handler(request):
+            posts.append(json.loads(request.content)["turns"])
+            if len(posts) == 1:
+                entered.set()
+                await release.wait()
+            return httpx.Response(200, json={})
+
+        def make_client(**kwargs):
+            client = client_type(transport=httpx.MockTransport(handler), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(conversation_link.httpx, "AsyncClient", make_client)
+        sink = LiveTranscriptSink(
+            server_url="http://server",
+            api_key="key",
+            conversation_id="conv-1",
+            call_sid="webui-abc",
+            transcript=[],
+            tool_calls=lambda: calls,
+            settle_seconds=0,
+        )
+        if during_close:
+            closing = asyncio.create_task(sink.close())
+            await asyncio.wait_for(entered.wait(), 1)
+        else:
+            sink.notify()
+            await asyncio.wait_for(entered.wait(), 1)
+            closing = asyncio.create_task(sink.close())
+            await asyncio.sleep(0)  # close is waiting for the active POST
+        calls[0]["status"] = "ok"
+        sink.notify()
+        release.set()
+        await asyncio.wait_for(closing, 1)
+        if sink._timer:
+            await asyncio.wait_for(sink._timer, 1)
+        assert [p[0]["tool_call"]["status"] for p in posts] == ["in_progress", "ok"]
+        assert all(c.is_closed for c in clients)
+        assert sink._client is None
 
     asyncio.run(run())
 

@@ -375,6 +375,95 @@ def test_conversation_bound_call_end_is_not_promoted_again(
     assert posted == []
 
 
+@pytest.mark.parametrize("outcome", ["ok", "error", "cancelled"])
+def test_bound_call_posts_tool_completion_after_hangup(monkeypatch, outcome) -> None:
+    """Use the browser's real bridge/sink wiring and teardown order."""
+    import httpx
+    from gptme_voice.realtime import conversation_link
+    from gptme_voice.realtime.conversation_link import ConversationContext
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    async def run() -> None:
+        posts: asyncio.Queue = asyncio.Queue()
+        release = asyncio.Event()
+        client_type = httpx.AsyncClient
+        clients = []
+
+        def handler(request):
+            posts.put_nowait(json.loads(request.content)["turns"])
+            return httpx.Response(200, json={})
+
+        def make_client(**kwargs):
+            client = client_type(transport=httpx.MockTransport(handler), **kwargs)
+            clients.append(client)
+            return client
+
+        async def fetch(*args, **kwargs):
+            return ConversationContext(instructions=None, workspace=None)
+
+        async def instructions(**kwargs):
+            return "You are Bob."
+
+        async def end(*args, **kwargs):
+            pass
+
+        async def dispatch(self, name, arguments):
+            assert (name, arguments) == ("look", {"prompt": "Who?"})
+            await release.wait()
+            if outcome == "error":
+                raise RuntimeError("tool failed")
+            return {"status": "ok"}
+
+        class Provider(_FakeRealtimeClient):
+            async def connect(self):
+                self.task = asyncio.create_task(
+                    self.on_function_call("look", {"prompt": "Who?"})
+                )
+                first = await asyncio.wait_for(posts.get(), timeout=3)
+                assert first[0]["tool_call"]["status"] == "in_progress"
+
+            async def disconnect(self, **kwargs):
+                # Simulate the documented survivor of the cancellation grace.
+                assert not self.task.done()
+
+        server = VoiceServer(enable_browser_transport=True)
+        server.browser_secret = "s3cret"
+        server.gptme_server_url = "http://server"
+        server.gptme_server_key = "k"
+        provider = Provider()
+        websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+        websocket.query_params = {"conversation_id": "conv-1"}
+        websocket.headers = {"x-gptme-voice-secret": "s3cret"}
+        websocket.client = None
+        monkeypatch.setattr(conversation_link.httpx, "AsyncClient", make_client)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.fetch_conversation_context", fetch
+        )
+        monkeypatch.setattr(server, "_build_session_instructions", instructions)
+        monkeypatch.setattr(server, "_on_call_end", end)
+        monkeypatch.setattr(server, "_make_client", lambda *a, **k: provider)
+        monkeypatch.setattr(GptmeToolBridge, "_dispatch_function_call", dispatch)
+        try:
+            await server.handle_browser_websocket(websocket)
+            assert all(c.is_closed for c in clients)
+            if outcome == "cancelled":
+                provider.task.cancel()
+            else:
+                release.set()
+            await asyncio.gather(provider.task, return_exceptions=True)
+            final = await asyncio.wait_for(posts.get(), timeout=1)
+            assert final[0]["tool_call"]["status"] == outcome
+            assert final[0]["turn_id"].endswith(":tool:0")
+            # POST cleanup runs just after MockTransport returns the response.
+            await asyncio.sleep(0)
+            assert len(clients) == 2 and all(c.is_closed for c in clients)
+        finally:
+            provider.task.cancel()
+            await asyncio.gather(provider.task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_teardown_survives_a_failing_disconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

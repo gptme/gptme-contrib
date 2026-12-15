@@ -220,10 +220,11 @@ class LiveTranscriptSink:
         # Turns that cannot be revised (typed messages).
         self._final: set[int] = set()
         self._timer: asyncio.Task[None] | None = None
-        self._flushing = False  # the timer task is inside flush()
+        self._flushing = False  # a timer or close() is inside flush()
         self._again: float | None = None  # a notify arrived during that flush
         self._lock = asyncio.Lock()
         self._closed = False
+        self._closing = False
 
     def notify(self, *, immediate: bool = False) -> None:
         """Call after the transcript changed; (re)starts the settle timer.
@@ -235,6 +236,10 @@ class LiveTranscriptSink:
         chat keeps the call's order.
         """
         if self._closed:
+            # Disconnect has a bounded cancellation grace; a surviving tool
+            # can still report its terminal status after the speech sink closes.
+            if self._pending_tool_calls():
+                self._schedule(0)
             return
         self._observe()
         if immediate and self._transcript:
@@ -261,11 +266,11 @@ class LiveTranscriptSink:
         return now - seen[1] >= self._settle_seconds - slack
 
     def _schedule(self, delay: float) -> None:
+        if self._flushing or self._closing:
+            # Never cancel a POST in flight; flush again right after it.
+            self._again = delay if self._again is None else min(self._again, delay)
+            return
         if self._timer is not None and not self._timer.done():
-            if self._flushing:
-                # Never cancel a POST in flight; flush again right after it.
-                self._again = delay if self._again is None else min(self._again, delay)
-                return
             self._timer.cancel()
         self._timer = asyncio.create_task(self._flush_after(delay))
 
@@ -273,12 +278,18 @@ class LiveTranscriptSink:
         await asyncio.sleep(delay)
         self._flushing = True
         try:
-            result = await self.flush(force=False)
+            if self._closed:
+                await self._final_flush()
+                result = "ok"
+            else:
+                result = await self.flush(force=False)
         finally:
             self._flushing = False
-        if self._closed:
-            return
         again, self._again = self._again, None
+        if self._closed:
+            if again is not None:
+                self._schedule(again)
+            return
         if result == "retry":
             # Keep the backoff; turns that arrived meanwhile go with the retry.
             self._schedule(self._retry_seconds)
@@ -408,7 +419,8 @@ class LiveTranscriptSink:
         return pending
 
     async def close(self) -> None:
-        """Flush everything (retrying briefly) and release the HTTP client."""
+        """Close speech delivery; late tool statuses get bounded final flushes."""
+        self._closing = True
         self._closed = True
         if self._timer is not None and not self._timer.done():
             if not self._flushing:
@@ -416,6 +428,20 @@ class LiveTranscriptSink:
             # A POST in flight runs to completion, so its turns are marked
             # posted (or kept for the final flush) instead of lost.
             await asyncio.gather(self._timer, return_exceptions=True)
+        # A late tool notification during this final POST must wait for client
+        # cleanup too, just like notifications during a timer-driven POST.
+        self._flushing = True
+        try:
+            await self._final_flush()
+        finally:
+            self._flushing = False
+            self._closing = False
+        again, self._again = self._again, None
+        if again is not None:
+            self._schedule(again)
+
+    async def _final_flush(self) -> None:
+        """Bounded final/late-status delivery; no idle client after hangup."""
         try:
             for attempt in range(FINAL_FLUSH_ATTEMPTS):
                 if await self.flush() != "retry":
@@ -430,6 +456,7 @@ class LiveTranscriptSink:
         finally:
             if self._owns_client and self._client is not None:
                 await self._client.aclose()
+                self._client = None
 
 
 # Lookups run as steps of the conversation itself (instead of a separate gptme
