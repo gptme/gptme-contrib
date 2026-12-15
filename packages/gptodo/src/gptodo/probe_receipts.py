@@ -19,7 +19,10 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
         return None
     last: dict[str, Any] | None = None
     try:
-        with history.open(encoding="utf-8") as fh:
+        # A concurrent writer can leave a partial multibyte sequence; replace
+        # undecodable bytes so the following json.loads skips that line rather
+        # than aborting `gptodo show` with UnicodeDecodeError.
+        with history.open(encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
                     rec = json.loads(line)
@@ -40,6 +43,14 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
     minutes = max(int((datetime.now(timezone.utc) - ts).total_seconds() // 60), 0)
     age = f"{minutes}m" if minutes < 120 else f"{minutes // 60}h"
     exit_code = last.get("exit_code")
-    result = last.get("result") or ("pass" if exit_code == 0 else "fail")
+    if last.get("result"):
+        result = last["result"]
+    elif exit_code is not None:
+        result = "pass" if exit_code == 0 else "fail"
+    else:
+        # A receipt that recorded neither result nor exit code must not be
+        # rendered to readers as a failure.
+        result = "unknown"
     source = last.get("source") or "shell"
-    return f"{age} ago: {result} ({source}, exit {exit_code})"
+    exit_suffix = f", exit {exit_code}" if exit_code is not None else ""
+    return f"{age} ago: {result} ({source}{exit_suffix})"

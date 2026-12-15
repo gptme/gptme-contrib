@@ -88,6 +88,44 @@ def test_show_matches_json_escaped_task_names(
     assert "ago: pass (shell, exit 0)" in output
 
 
+def test_invalid_utf8_bytes_do_not_break_show(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A partially written multibyte sequence must not abort `gptodo show`."""
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    good = json.dumps(
+        {
+            "task_id": "gated",
+            "exit_code": 0,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    # Truncated UTF-8 sequence, as a concurrent writer can leave behind.
+    (repo / "state" / "probe-history.jsonl").write_bytes(
+        b'{"task_id": "gated", "exit_code": 1, "ts": "\xff\xfe"\n' + good.encode() + b"\n"
+    )
+
+    output = _show(repo, monkeypatch, "gated")
+    assert "Last probe" in output
+    assert "ago: pass (shell, exit 0)" in output
+
+
+def test_receipt_without_result_or_exit_code_is_unknown(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    receipt = {
+        "task_id": "gated",
+        "source": "graphql-batch",
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    (repo / "state" / "probe-history.jsonl").write_text(json.dumps(receipt) + "\n")
+
+    output = _show(repo, monkeypatch, "gated")
+    assert "ago: unknown (graphql-batch)" in output
+    assert "exit None" not in output
+
+
 @pytest.mark.parametrize("field", ["result", "source"])
 @pytest.mark.parametrize("value", ["fail [rate-limited]", "[/x]"])
 def test_show_renders_receipt_fields_as_literal_text(
