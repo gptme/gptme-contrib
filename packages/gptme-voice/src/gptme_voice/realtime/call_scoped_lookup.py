@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 import time
 import weakref
 from collections.abc import Awaitable, Callable
@@ -133,6 +134,17 @@ def _ensure_private_dir(path: Path) -> None:
         current = current.parent
     for directory in reversed(missing):
         directory.mkdir(mode=0o700, exist_ok=True)
+    for directory in [current, *reversed(missing)]:
+        # An existing directory is used as-is otherwise: on the documented
+        # /tmp state dir another user could pre-create it world-writable and
+        # plant symlinks that our writes would follow.
+        info = directory.stat()
+        if info.st_uid != os.getuid():
+            raise PermissionError(
+                f"receipt directory {directory} is not owned by this user"
+            )
+        if info.st_mode & 0o077:
+            directory.chmod(0o700)
 
 
 @dataclass
@@ -714,14 +726,22 @@ class CallScopedLookup:
 
     def _persist(self, receipt: RequestReceipt) -> None:
         path = self.receipt_dir / f"{receipt.request_id}.json"
-        tmp = path.with_suffix(".json.tmp")
         payload = json.dumps(receipt.to_dict(), indent=2) + "\n"
         # Owner-only: receipts quote lookup queries and results, and the
-        # documented state dir is under /tmp on a shared host.
-        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        tmp.replace(path)
+        # documented state dir is under /tmp on a shared host. mkstemp gives
+        # an unpredictable name with O_CREAT|O_EXCL (no planted symlink) and
+        # mode 0600, unlike a predictable .tmp path.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.receipt_dir, prefix=f".{receipt.request_id}.", suffix=".tmp"
+        )
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            tmp.replace(path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _recover_crashed_in_flight(self, *, mark_in_flight: bool = True) -> None:
         """In-flight receipts after a restart are interrupted, not complete.

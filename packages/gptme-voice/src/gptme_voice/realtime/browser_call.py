@@ -498,13 +498,12 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         if usage_reporter is not None:
             # After the provider session is closed: no more replies to bill.
             await usage_reporter.aclose()
+        hangup_task: asyncio.Task[None] | None = None
         if isinstance(lookup_runner, CallScopedLookup):
-            try:
-                await lookup_runner.hangup()
-            except Exception:
-                _srv.logger.exception("call-scoped lookup hangup failed")
-            finally:
-                lookup_runner.close()
+            # Start the hangup (bounded by the 30s grace) but do not await it
+            # here: the transcript flush and call record below must not wait
+            # behind a running lookup after the realtime session is gone.
+            hangup_task = asyncio.create_task(lookup_runner.hangup())
         if live_sink is not None:
             await live_sink.close()
         if unknown_workspace is not None:
@@ -542,6 +541,14 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 tool_bridge=tool_bridge,
                 started_at=started_at,
             )
+        if hangup_task is not None:
+            try:
+                await hangup_task
+            except Exception:
+                _srv.logger.exception("call-scoped lookup hangup failed")
+            finally:
+                if isinstance(lookup_runner, CallScopedLookup):
+                    lookup_runner.close()
 
 
 def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:

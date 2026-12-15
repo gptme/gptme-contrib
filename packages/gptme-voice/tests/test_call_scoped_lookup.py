@@ -678,11 +678,22 @@ def _sse(event: dict) -> bytes:
     return f"data: {json.dumps(event)}\n\n".encode()
 
 
-@pytest.mark.parametrize("context_workspace_known", [True, False])
+@pytest.mark.parametrize(
+    ("context_workspace", "context_workspace_known", "expected_workspace"),
+    [
+        # Unknown workspace: the handler substitutes a fresh temp dir for
+        # tool_workspace; that dir must not become the receipt identity.
+        (None, False, ""),
+        # Known workspace: the real path is the receipt identity.
+        ("/srv/known-ws", True, "/srv/known-ws"),
+    ],
+)
 def test_browser_call_opt_in_uses_call_scoped_adapter(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    context_workspace: str | None,
     context_workspace_known: bool,
+    expected_workspace: str,
 ) -> None:
     from gptme_voice.realtime.conversation_link import ConversationContext
     from gptme_voice.realtime.server import VoiceServer
@@ -697,12 +708,9 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     server.gptme_server_key = "k"
 
     async def _fetch(*args, **kwargs):
-        # workspace_known=False is the path where the handler substitutes a
-        # fresh temp dir for tool_workspace; that dir must not become the
-        # receipt identity (it changes on every call).
         return ConversationContext(
             instructions=None,
-            workspace=None,
+            workspace=context_workspace,
             workspace_known=context_workspace_known,
         )
 
@@ -745,7 +753,7 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     # An unknown workspace is a fresh mkdtemp per call; it must never reach
     # the receipt identity, or earlier receipts for this conversation vanish
     # from inspect() and crashed ones are never marked interrupted.
-    assert runner.identity.workspace == ""
+    assert runner.identity.workspace == expected_workspace
 
 
 def test_cancelled_queued_submit_leaves_no_phantom_active(tmp_path: Path) -> None:
@@ -953,3 +961,32 @@ def test_receipt_files_are_owner_only(tmp_path: Path) -> None:
     assert receipts
     for path in receipts:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_planted_tmp_symlink_is_not_followed(tmp_path: Path) -> None:
+    """A predictable .tmp path let another local user redirect our write.
+
+    Pre-create the receipt directory world-writable and plant the old
+    predictable temp path as a symlink; the receipt write must neither follow
+    it nor leave the directory world-accessible.
+    """
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    receipt_dir.chmod(0o777)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-touch")
+    (receipt_dir / "req-0001.json.tmp").symlink_to(victim)
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="ok")
+
+    adapter = CallScopedLookup(
+        identity=_identity(), inner=inner, receipt_dir=receipt_dir, clock=_Clock()
+    )
+    asyncio.run(adapter.submit("q", request_id="req-0001"))
+    assert victim.read_text() == "do-not-touch"
+    assert stat.S_IMODE(receipt_dir.stat().st_mode) == 0o700
+    receipt = json.loads((receipt_dir / "req-0001.json").read_text())
+    assert receipt["result"] == "ok"
