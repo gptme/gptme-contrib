@@ -500,6 +500,8 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 await lookup_runner.hangup()
             except Exception:
                 _srv.logger.exception("call-scoped lookup hangup failed")
+            finally:
+                lookup_runner.close()
         if live_sink is not None:
             await live_sink.close()
         if unknown_workspace is not None:

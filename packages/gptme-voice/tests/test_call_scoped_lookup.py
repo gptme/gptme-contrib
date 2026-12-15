@@ -730,3 +730,101 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     assert isinstance(runner, CallScopedLookup)
     assert runner.identity.conversation_id == "conv-1"
     assert runner.identity.call_group_id == "webui:conv-1"
+
+
+def test_cancelled_queued_submit_leaves_no_phantom_active(tmp_path: Path) -> None:
+    """Cancelling a queued caller must not leave a request nobody will run."""
+
+    async def run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inner(task: str, **_: object) -> ToolResult:
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output=f"done:{task}")
+
+        adapter = _adapter(tmp_path, inner)
+        first = asyncio.create_task(adapter("first"))
+        await started.wait()
+        second = asyncio.create_task(adapter("second"))
+        for _ in range(50):
+            if adapter.status_snapshot()["waiting_count"] == 1:
+                break
+            await asyncio.sleep(0)
+        assert adapter.status_snapshot()["waiting_count"] == 1
+
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+
+        assert adapter.status_snapshot()["waiting_count"] == 0
+        cancelled = [row for row in adapter.inspect() if row.query == "second"]
+        assert [row.state for row in cancelled] == [RequestState.CANCELLED]
+
+        release.set()
+        assert (await first).success
+        # The active slot was freed: a later submit runs instead of hanging.
+        third = await asyncio.wait_for(adapter("third"), timeout=2)
+        assert third.success
+        adapter.close()
+
+    asyncio.run(run())
+
+
+def test_wrap_up_before_start_does_not_deadlock(tmp_path: Path) -> None:
+    """The early wrap_up return must not await _finish_cancelled under the lock."""
+
+    async def run() -> None:
+        async def inner(task: str, **_: object) -> ToolResult:
+            return ToolResult(success=True, output="should not run")
+
+        adapter = _adapter(tmp_path, inner, policy=HangupPolicy.WRAP_UP)
+        # Simulate a hangup that lands between admission and _run's first lock.
+        adapter._hung_up = True
+        result = await asyncio.wait_for(adapter("after-hangup"), timeout=2)
+        assert result.success is False
+        assert [row.state for row in adapter.inspect()] == [RequestState.CANCELLED]
+        adapter.close()
+
+    asyncio.run(run())
+
+
+def test_live_sibling_adapter_does_not_interrupt_running_receipt(
+    tmp_path: Path,
+) -> None:
+    """A second adapter for the same conversation shares receipts, not crashes."""
+
+    async def run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inner(task: str, **_: object) -> ToolResult:
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output=f"ok:{task}")
+
+        first = _adapter(tmp_path, inner)
+        task1 = asyncio.create_task(first("live"))
+        await started.wait()
+
+        second = _adapter(tmp_path, inner)
+        live = [row for row in second.inspect() if row.query == "live"]
+        assert [row.state for row in live] == [RequestState.RUNNING]
+
+        task2 = asyncio.create_task(second("second"))
+        for _ in range(50):
+            if second.status_snapshot()["active"] is not None:
+                break
+            await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(task1, task2)
+        assert all(result.success for result in results)
+
+        rows = first.inspect()
+        assert len({row.request_id for row in rows}) == 2
+        assert not [row for row in rows if row.state is RequestState.INTERRUPTED]
+        first.close()
+        second.close()
+
+    asyncio.run(run())

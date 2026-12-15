@@ -16,6 +16,7 @@ import json
 import os
 import re
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -27,6 +28,26 @@ from .tool_bridge import ToolResult
 MAX_WAITING = 2
 _REQUEST_ID_RE = re.compile(r"^req-(\d+)$")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+# Live adapters per receipt directory, process-local. Receipts are shared by
+# every adapter bound to one conversation; a newly constructed adapter must not
+# mistake a live sibling's in-flight receipts for crashed work.
+_LIVE_ADAPTERS: dict[Path, int] = {}
+
+
+def _register_live_adapter(path: Path) -> bool:
+    """Register *path*; return True when no other live adapter owns it."""
+    count = _LIVE_ADAPTERS.get(path, 0)
+    _LIVE_ADAPTERS[path] = count + 1
+    return count == 0
+
+
+def _unregister_live_adapter(path: Path) -> None:
+    count = _LIVE_ADAPTERS.get(path, 0) - 1
+    if count > 0:
+        _LIVE_ADAPTERS[path] = count
+    else:
+        _LIVE_ADAPTERS.pop(path, None)
 
 
 class HangupPolicy(str, Enum):
@@ -250,7 +271,20 @@ class CallScopedLookup:
         self._active: _Request | None = None
         self._waiting: list[_Request] = []
         self._by_id: dict[str, _Request] = {}
-        self._recover_crashed_in_flight()
+        self._receipt_key = self.receipt_dir.resolve()
+        self._closed = False
+        first_live = _register_live_adapter(self._receipt_key)
+        self._finalizer = weakref.finalize(
+            self, _unregister_live_adapter, self._receipt_key
+        )
+        self._recover_crashed_in_flight(mark_in_flight=first_live)
+
+    def close(self) -> None:
+        """Release this adapter's claim on the shared receipt directory."""
+        if self._closed:
+            return
+        self._closed = True
+        self._finalizer()
 
     def allows(self, identity: CompanionIdentity) -> bool:
         return identity == self.identity
@@ -333,11 +367,42 @@ class CallScopedLookup:
             return wait_for.result or _result_from_receipt(wait_for.receipt)
         assert req is not None
         if req.receipt.state is RequestState.QUEUED:
-            await req.gate.wait()
+            try:
+                await req.gate.wait()
+            except asyncio.CancelledError:
+                await self._cancel_queued(req)
+                raise
             if req.receipt.state is RequestState.DEFERRED:
                 req.done.set()
                 return _result_from_receipt(req.receipt)
         return await self._run(req, mode, on_started, on_progress, on_completed)
+
+    async def _cancel_queued(self, req: _Request) -> None:
+        """Terminalize a queued request whose submitting coroutine was cancelled.
+
+        Promotion would otherwise hand the active slot to a request nobody runs,
+        stalling every later submit until the FIFO reports ``busy``.
+        """
+        async with self._lock:
+            if req.receipt.state in TERMINAL_STATES:
+                req.done.set()
+                return
+            if req in self._waiting:
+                self._waiting.remove(req)
+                for index, waiting in enumerate(self._waiting, start=1):
+                    waiting.receipt.queue_position = index
+                    self._persist(waiting.receipt)
+                req.receipt.state = RequestState.CANCELLED
+                req.receipt.completed_at = self._now()
+                req.receipt.partial = True
+                req.receipt.error = req.receipt.error or "cancelled before admission"
+                self._persist(req.receipt)
+                req.result = _result_from_receipt(req.receipt)
+                req.done.set()
+                return
+            promoted = self._active is req
+        if promoted:
+            await self._finish_cancelled(req, None, error="cancelled before start")
 
     async def hangup(self, *, transport_drop: bool = False) -> None:
         """Real hangup closes admission. A transient drop/rejoin is not hangup."""
@@ -439,8 +504,7 @@ class CallScopedLookup:
         error: str | None = None,
     ) -> RequestReceipt:
         if not request_id:
-            self._seq += 1
-            request_id = f"req-{self._seq:04d}"
+            request_id = self._allocate_request_id()
         else:
             match = _REQUEST_ID_RE.match(request_id)
             if match:
@@ -472,8 +536,12 @@ class CallScopedLookup:
         self._persist(req.receipt)
 
         async with self._lock:
-            if self._hung_up and self.hangup_policy is HangupPolicy.WRAP_UP:
-                return await self._finish_cancelled(req, on_completed)
+            wrap_up_before_start = (
+                self._hung_up and self.hangup_policy is HangupPolicy.WRAP_UP
+            )
+        if wrap_up_before_start:
+            # Outside the lock: _finish_cancelled -> _clear_active re-acquires it.
+            return await self._finish_cancelled(req, on_completed)
 
         def _progress(line: str, emitted_at: float) -> None:
             req.receipt.result = line
@@ -559,6 +627,24 @@ class CallScopedLookup:
             on_completed=on_completed,
         )
 
+    def _allocate_request_id(self) -> str:
+        """Allocate an id, reserving the file so a sibling adapter skips it.
+
+        Two adapters for one conversation share the receipt directory and each
+        keep their own counter, so a plain counter increment can hand both the
+        same id and let one overwrite the other's receipt.
+        """
+        while True:
+            self._seq += 1
+            candidate = f"req-{self._seq:04d}"
+            path = self.receipt_dir / f"{candidate}.json"
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                continue
+            os.close(fd)
+            return candidate
+
     async def _clear_active(self, req: _Request) -> None:
         async with self._lock:
             if self._active is req:
@@ -582,8 +668,13 @@ class CallScopedLookup:
         tmp.write_text(payload)
         tmp.replace(path)
 
-    def _recover_crashed_in_flight(self) -> None:
-        """In-flight receipts after a restart are interrupted, not complete."""
+    def _recover_crashed_in_flight(self, *, mark_in_flight: bool = True) -> None:
+        """In-flight receipts after a restart are interrupted, not complete.
+
+        ``mark_in_flight`` is False while a live sibling adapter owns the same
+        directory: its requests are running, not crashed, and rewriting them
+        would corrupt the durable history without any worker restart.
+        """
         for path in sorted(self.receipt_dir.glob("req-*.json")):
             try:
                 loaded = RequestReceipt.from_dict(json.loads(path.read_text()))
@@ -595,6 +686,10 @@ class CallScopedLookup:
             if loaded.identity != self.identity:
                 continue
             if loaded.state in IN_FLIGHT_STATES:
+                if not mark_in_flight:
+                    # A live sibling owns this request; do not park a copy that
+                    # could be reused and then waited on forever.
+                    continue
                 loaded.state = RequestState.INTERRUPTED
                 loaded.completed_at = loaded.completed_at or self._now()
                 loaded.partial = True
