@@ -94,6 +94,30 @@ def test_extract_rule_missing_or_empty_is_none(lp, body):
     assert lp.extract_rule(body) is None
 
 
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
+@pytest.mark.parametrize("real_rule", [False, True])
+@pytest.mark.parametrize("fence", ["```", "~~~", "````"])
+def test_fenced_template_does_not_replace_rule(hook, pointer, event, real_rule, fence):
+    body = (
+        "# Authoring lessons\n\n## Context\nTemplate example:\n\n"
+        f"{fence}markdown\n## Rule\nEXAMPLE RULE ONLY\n{fence}\n\n"
+    )
+    if real_rule:
+        body += "## Rule\nACTUAL RULE\n\n## Pattern\nFULL PATTERN\n"
+    else:
+        body += "## Pattern\nFULL PATTERN\n"
+    context = hook.format_lessons(
+        [_lesson("/ws/lessons/authoring.md", body)], set(), event_type=event
+    )
+    if real_rule:
+        assert "**Rule**: ACTUAL RULE" in context
+        assert "EXAMPLE RULE ONLY" not in context
+        assert "FULL PATTERN" not in context
+    else:
+        assert "lesson pointer" not in context
+        assert body.strip() in context
+
+
 # --- Rendering ---
 
 

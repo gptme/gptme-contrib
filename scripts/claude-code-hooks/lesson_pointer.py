@@ -17,6 +17,7 @@ from pathlib import Path
 POINTER_MODE_ENV = "CONTEXT_RENDER_MODE"
 _RULE_HEADING_RE = re.compile(r"^##[ \t]+Rule[ \t]*$", re.MULTILINE)
 _NEXT_HEADING_RE = re.compile(r"^#{1,2}[ \t]+\S")
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def pointer_mode() -> bool:
@@ -34,19 +35,31 @@ def extract_rule(body: object) -> str | None:
     """
     if not isinstance(body, str):
         return None
-    heading = _RULE_HEADING_RE.search(body)
-    if heading is None:
-        return None
-    rest = body[heading.end() :]
-    end, offset, in_fence = len(rest), 0, False
-    for line in rest.splitlines(keepends=True):
-        if line.lstrip().startswith(("```", "~~~")):
-            in_fence = not in_fence
-        elif not in_fence and _NEXT_HEADING_RE.match(line):
-            end = offset
+    rule_lines: list[str] | None = None
+    fence: str | None = None
+    for line in body.splitlines(keepends=True):
+        marker = _FENCE_RE.match(line)
+        if fence is not None:
+            if (
+                marker is not None
+                and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence)
+                and not marker[2].strip()
+            ):
+                fence = None
+        elif marker is not None:
+            fence = marker[1]
+        elif rule_lines is None:
+            if _RULE_HEADING_RE.fullmatch(line.rstrip("\r\n")):
+                rule_lines = []
+            continue
+        elif _NEXT_HEADING_RE.match(line):
             break
-        offset += len(line)
-    return rest[:end].strip() or None
+        if rule_lines is not None:
+            rule_lines.append(line)
+    if rule_lines is None:
+        return None
+    return "".join(rule_lines).strip() or None
 
 
 def render_lesson_pointer(m: dict, rule: str) -> list[str]:
