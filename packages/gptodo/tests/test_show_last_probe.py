@@ -347,3 +347,44 @@ def test_unusable_index_falls_back_to_full_scan(
         (index,) = (cache / "gptodo" / "probe-receipts").glob("*.json")
         index.write_text("{not json")
     assert "6m ago: fail (graphql-batch, exit 1)" in _show(repo, monkeypatch, "gated")
+
+
+@pytest.mark.parametrize("spelling", ["symlink", "relative"])
+def test_path_aliases_reuse_the_receipt_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    """Direct and preview callers must share the index across root spellings."""
+    from gptodo import probe_receipts
+
+    (repo / "state").mkdir()
+    history = repo / "state" / "probe-history.jsonl"
+    history.write_text(_receipt("gated", 7, exit_code=0))
+    if spelling == "symlink":
+        alias = repo.parent / f"{repo.name}-link"
+        alias.symlink_to(repo, target_is_directory=True)
+    else:
+        monkeypatch.chdir(repo.parent)
+        alias = Path(repo.name)
+
+    expected = probe_receipts.last_probe_check(repo, "gated")
+    assert expected is not None
+    parsed: list[bytes] = []
+    original = probe_receipts._parse_receipt
+
+    def track_parse(raw: bytes) -> tuple[str, dict[str, object]] | None:
+        parsed.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(probe_receipts, "_parse_receipt", track_parse)
+    for root in (alias, repo, alias):
+        assert probe_receipts.last_probe_check(root, "gated") == expected
+        assert not parsed, "Changing root spelling must not decode indexed receipts"
+
+    appended = _receipt("gated", 2, exit_code=1)
+    with history.open("a") as fh:
+        fh.write(appended)
+    assert "2m ago: fail" in (probe_receipts.last_probe_check(alias, "gated") or "")
+    assert parsed == [appended.encode()]
+    parsed.clear()
+    assert "2m ago: fail" in (probe_receipts.last_probe_check(repo, "gated") or "")
+    assert not parsed

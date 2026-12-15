@@ -143,6 +143,7 @@ def _save_index(path: Path, index: dict[str, Any]) -> None:
 
 
 def _latest_receipt(history: Path, task_name: str) -> dict[str, Any] | None:
+    history = history.resolve()
     index_path = _index_path(history)
     with history.open("rb") as fh:
         st = os.fstat(fh.fileno())
