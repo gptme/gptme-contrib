@@ -1175,9 +1175,9 @@ def test_receipt_write_error_does_not_wedge_fifo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: int
 ) -> None:
     """Use lookup_runner's real entry point, including retry and FIFO waiters."""
-    import tempfile
+    from gptme_voice.realtime import call_scoped_lookup
 
-    original = tempfile.mkstemp
+    original = call_scoped_lookup.write_receipt
     writes = 0
 
     def fail_once(*args, **kwargs):
@@ -1187,9 +1187,7 @@ def test_receipt_write_error_does_not_wedge_fifo(
             raise OSError(28, "No space left on device")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(
-        "gptme_voice.realtime.call_scoped_lookup.tempfile.mkstemp", fail_once
-    )
+    monkeypatch.setattr(call_scoped_lookup, "write_receipt", fail_once)
 
     async def run() -> None:
         started = asyncio.Event()

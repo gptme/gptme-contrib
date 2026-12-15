@@ -1,0 +1,158 @@
+"""Receipt recovery must not trust a replaceable directory or linked files."""
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from gptme_voice.realtime.call_scoped_lookup import (
+    CallScopedLookup,
+    CompanionIdentity,
+)
+from gptme_voice.realtime.tool_bridge import ToolResult
+
+
+def adapter(path: Path) -> CallScopedLookup:
+    async def inner(*args, **kwargs):
+        return ToolResult(success=True, output="real answer")
+
+    return CallScopedLookup(
+        identity=CompanionIdentity("/ws", "group-1", "conv-1"),
+        inner=inner,
+        receipt_dir=path,
+    )
+
+
+def forged_receipt() -> str:
+    return json.dumps(
+        {
+            "workspace": "/ws",
+            "call_group_id": "group-1",
+            "conversation_id": "conv-1",
+            "request_id": "req-0001",
+            "query": "q",
+            "state": "completed",
+            "result": "forged answer",
+        }
+    )
+
+
+def test_writable_existing_ancestor_is_rejected(tmp_path: Path) -> None:
+    parent = tmp_path / "replaceable"
+    parent.mkdir(mode=0o777)
+    parent.chmod(0o777)
+    with pytest.raises(PermissionError):
+        adapter(parent / "state" / "receipts")
+    assert parent.stat().st_mode & 0o777 == 0o777
+
+
+def test_symlink_ancestor_is_rejected(tmp_path: Path) -> None:
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    with pytest.raises(OSError):
+        adapter(alias / "receipts")
+
+
+def test_receipt_io_stays_in_opened_directory(tmp_path: Path) -> None:
+    path = tmp_path / "receipts"
+    lookup = adapter(path)
+    original = tmp_path / "original"
+    path.rename(original)
+    path.mkdir(mode=0o700)
+    (path / "req-0001.json").write_text(forged_receipt())
+    assert lookup.inspect() == []
+    result = asyncio.run(lookup.submit("q", request_id="req-0001"))
+    assert result.output == "real answer"
+    assert (
+        json.loads((original / "req-0001.json").read_text())["result"] == "real answer"
+    )
+    assert json.loads((path / "req-0001.json").read_text())["result"] == "forged answer"
+    lookup.close()
+
+
+def test_symlink_receipt_is_not_replayed(tmp_path: Path) -> None:
+    path = tmp_path / "receipts"
+    path.mkdir(mode=0o700)
+    forged = tmp_path / "forged.json"
+    forged.write_text(forged_receipt())
+    (path / "req-0001.json").symlink_to(forged)
+    lookup = adapter(path)
+    assert lookup.inspect() == []
+    result = asyncio.run(lookup.submit("q", request_id="req-0001"))
+    assert result.output == "real answer"
+    assert json.loads(forged.read_text())["result"] == "forged answer"
+    lookup.close()
+
+
+def test_group_writable_receipt_is_not_replayed(tmp_path: Path) -> None:
+    path = tmp_path / "receipts"
+    path.mkdir(mode=0o700)
+    receipt = path / "req-0001.json"
+    receipt.write_text(forged_receipt())
+    receipt.chmod(0o666)
+    lookup = adapter(path)
+    assert lookup.inspect() == []
+    lookup.close()
+
+
+def test_fifo_receipt_is_not_opened_as_blocking_input(tmp_path: Path) -> None:
+    import os
+
+    path = tmp_path / "receipts"
+    path.mkdir(mode=0o700)
+    os.mkfifo(path / "req-0001.json")
+    lookup = adapter(path)
+    assert lookup.inspect() == []
+    lookup.close()
+
+
+def test_hardlinked_receipt_is_not_replayed(tmp_path: Path) -> None:
+    import os
+
+    path = tmp_path / "receipts"
+    path.mkdir(mode=0o700)
+    source = tmp_path / "other.json"
+    source.write_text(forged_receipt())
+    os.link(source, path / "req-0001.json")
+    lookup = adapter(path)
+    assert lookup.inspect() == []
+    lookup.close()
+
+
+def test_directory_descriptor_is_released(tmp_path: Path) -> None:
+    import os
+
+    lookup = adapter(tmp_path / "receipts")
+    fd = lookup._receipt_fd
+    lookup.close()
+    lookup.close()
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_failed_recovery_releases_directory_descriptor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    from gptme_voice.realtime import call_scoped_lookup
+
+    path = tmp_path / "receipts"
+    path.mkdir(mode=0o700)
+    (path / "req-0001.json").write_text("[]")
+    opened = []
+    original = call_scoped_lookup.open_receipt_directory
+
+    def record(directory):
+        fd = original(directory)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(call_scoped_lookup, "open_receipt_directory", record)
+    with pytest.raises(ValueError):
+        adapter(path)
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])

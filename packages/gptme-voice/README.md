@@ -304,7 +304,13 @@ Call-scoped receipt storage is best-effort: write failures are logged without
 stalling lookup admission or completion. If the adapter cannot initialize its
 receipt directory or recover its receipts, the call falls back to ordinary
 conversation lookup without retained-session mode. Unsafe receipt directories
-are still rejected; the fallback does not write into them.
+are still rejected; the fallback does not write into them. Receipt storage walks
+ancestors without following symlinks and requires root/current-user ownership
+with no group/other write permission (root-owned sticky `/tmp` is allowed).
+Ancestors are never chmodded; newly created directories and the final owned
+receipt directory are 0700. Reads and atomic 0600 writes stay anchored to the
+opened directory even if its pathname changes. Recovery ignores symlink,
+special, multiply linked, foreign-owned, or group/other-writable receipt files.
 
 Authenticated sidecar browsers using `call_scoped` can opt into the existing
 resume-token protocol with `?resumable=1`: retain the token from `ready`, reconnect
