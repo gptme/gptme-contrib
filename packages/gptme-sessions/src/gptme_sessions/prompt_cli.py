@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -101,6 +102,46 @@ def _design_counts(items: list[Prompt]) -> Counter[str]:
     )
 
 
+QUESTION_CUES = patterns(
+    {
+        "delivery": r"commit|push|merge|ship|pull request|pr|branch|release|deploy|ci",
+        "continue": r"continue|proceed|go ahead|implement|start|keep going|tackle",
+        "choice": r"which|prefer|rather|choose|option|instead|scope",
+        "verification": r"test|tests|verify|check|confirm|reproduce|try|see",
+        "handoff": r"issue|delegate|assign|document|record|journal|track",
+        "migration": r"migrat\w*|consolidat\w*|re-?use|dedup\w*|clean ?up|remove|delete|replace",
+    }
+)
+ASSENT = re.compile(
+    r"(?:y|yes|yep|yeah|sure|ok|okay|do it|do that|please do|go|go ahead|proceed|agreed|continue|sounds good)[.! ]*",
+    re.IGNORECASE,
+)
+
+
+def _question_followups(items: list[Prompt]) -> dict:
+    """Count question cues and the *next input* separately. Cues can overlap."""
+    groups: dict[str, list[Prompt]] = defaultdict(list)
+    for p in items:
+        if not p.question:
+            continue
+        cues = [k for k, pat in QUESTION_CUES.items() if pat.search(p.question)]
+        for cue in cues or ["other"]:
+            groups[cue].append(p)
+    return {
+        cue: {
+            "count": len(rows),
+            "words": sum(len(WORD.findall(p.text)) for p in rows)
+            if any(p.text for p in rows)
+            else None,
+            "bare_assent": sum(
+                bool(ASSENT.fullmatch(p.text.strip())) and not p.pasted_words for p in rows
+            ),
+            "design_cues": dict(_design_counts(rows)),
+        }
+        for cue, rows in groups.items()
+    }
+
+
 def _summary(items: list[Prompt], terms: int, examples: int) -> dict:
     sizes = [len(WORD.findall(p.text)) for p in items if p.text]
     topics: Counter[str] = Counter()
@@ -126,6 +167,7 @@ def _summary(items: list[Prompt], terms: int, examples: int) -> dict:
         "style_cues": dict(styles),
         "design_cues": dict(_design_counts(items)),
         "following_questions": sum(bool(p.question) for p in items),
+        "question_followups": _question_followups(items),
         "preceding_question_topic_words": dict(questions.most_common()),
         **({"terms": dict(words.most_common(terms))} if terms else {}),
         **(
@@ -265,6 +307,13 @@ def render_prompts(report: dict) -> str:
                 f"  {g['following_questions']} after a question · preceding question words by topic · "
                 + counts(g["preceding_question_topic_words"])
             )
+            for cue, data in g["question_followups"].items():
+                detail = ""
+                if data["words"] is not None:
+                    detail = f" · {data['words']} words · {data['bare_assent']} bare assents"
+                if data["design_cues"]:
+                    detail += " · " + counts(data["design_cues"])
+                lines.append(f"    {cue} · {data['count']} follow-ups{detail}")
         for example in g.get("examples", []):
             lines.append("  " + example)
     if "activity" in report:

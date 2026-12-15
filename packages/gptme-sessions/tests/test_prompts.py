@@ -196,3 +196,75 @@ def test_monthly_design_cues_use_input_time_and_separate_authors(tmp_path: Path)
     assert "monthly" not in prompt_report((f,))["groups"][0]
     result = CliRunner().invoke(cli, ["prompts", "--monthly", str(f)])
     assert result.exit_code == 0 and "2026-03 · 2 inputs" in result.output
+
+
+def test_followup_cues_and_intervening_tools(tmp_path: Path):
+    def ask(content):
+        return {"type": "assistant", "message": {"content": content}}
+
+    def user(text):
+        return {"type": "user", "turnOrigin": "human", "message": {"content": text}}
+
+    f = write(
+        tmp_path / "cc.jsonl",
+        ask("Tests passed. Should I commit and push?"),
+        user("Yes!"),
+        ask("Should I commit or clean up the old path?"),
+        user("Reuse the existing helper."),
+        ask("Should I proceed?"),
+        ask([{"type": "tool_use", "name": "Read", "input": {}}]),
+        user("go ahead"),
+        ask("Should I proceed?"),
+        user("yes <pasted_content>more</pasted_content>"),
+        ask("<think>Which branch?"),
+        user("yes"),
+    )
+    group = prompt_report((f,))["groups"][0]
+    assert group["following_questions"] == 3
+    assert group["question_followups"] == {
+        "delivery": {
+            "count": 2,
+            "words": 5,
+            "bare_assent": 1,
+            "design_cues": {"prior_work": 1, "reuse": 1},
+        },
+        "migration": {
+            "count": 1,
+            "words": 4,
+            "bare_assent": 0,
+            "design_cues": {"prior_work": 1, "reuse": 1},
+        },
+        "continue": {"count": 1, "words": 1, "bare_assent": 0, "design_cues": {}},
+    }
+    result = CliRunner().invoke(cli, ["prompts", str(f)])
+    assert result.exit_code == 0 and "delivery · 2 follow-ups" in result.output
+
+
+def test_async_question_does_not_capture_ordinary_prompt(tmp_path: Path):
+    def item(**payload):
+        return {"type": "response_item", "payload": payload}
+
+    f = write(
+        tmp_path / "codex.jsonl",
+        {"type": "session_meta", "payload": {"source": "cli", "originator": "codex-tui"}},
+        item(
+            type="function_call",
+            name="request_user_input_async",
+            arguments=json.dumps({"questions": [{"title": "Should I commit?"}]}),
+        ),
+        item(type="message", role="user", content="one more thing"),
+        item(type="message", role="assistant", content="Would you prefer a different color?"),
+        item(
+            type="message",
+            role="user",
+            content=(
+                '<send_user_message_question_reply>\n[{"question":"Should I commit?","answer":"remove it"}]'
+                "\n</send_user_message_question_reply>"
+            ),
+        ),
+    )
+    likely, reply = prompt_report((f,))["groups"]
+    assert likely["question_followups"] == {}
+    assert reply["question_followups"] == {
+        "delivery": {"count": 1, "words": None, "bare_assent": 0, "design_cues": {}}
+    }

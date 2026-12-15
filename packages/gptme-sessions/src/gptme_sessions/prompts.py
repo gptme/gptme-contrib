@@ -130,6 +130,7 @@ def read_prompts(path: Path, excluded: Counter[str]) -> Iterator[Prompt]:
     model = ""
     interactive = False
     question = ""
+    pending_question = ""
     asked: dict[str, str] = {}
     seen = set()
     for r in rows:
@@ -158,6 +159,8 @@ def read_prompts(path: Path, excluded: Counter[str]) -> Iterator[Prompt]:
                 continue
             if kind != "response_item":
                 continue
+            if msg.get("type") in ("function_call", "custom_tool_call"):
+                question = ""
             if msg.get("type") == "function_call":
                 try:
                     args = json.loads(msg.get("arguments") or "{}")
@@ -167,7 +170,7 @@ def read_prompts(path: Path, excluded: Counter[str]) -> Iterator[Prompt]:
                     "request_user_input_async",
                     "request_user_input",
                 ):
-                    question = " ".join(
+                    pending_question = " ".join(
                         _text(q.get("title") or q.get("question"))
                         for q in args.get("questions", [])
                         if isinstance(q, dict)
@@ -205,13 +208,21 @@ def read_prompts(path: Path, excluded: Counter[str]) -> Iterator[Prompt]:
         blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
         if assistant:
             model = msg.get("model") or (msg.get("metadata") or {}).get("model") or model
-            if text:
+            if text or (msg.get("metadata") or {}).get("tool_calls"):
+                question = ""
+            if (
+                text
+                and source not in ("injected", "agent")
+                and not (msg.get("metadata") or {}).get("tool_calls")
+            ):
                 # A question mark is weak evidence. Only use the last visible
                 # sentence, never a reasoning block or a tool argument.
                 tail = text.rsplit("</think>", 1)[-1].rsplit("</thinking>", 1)[-1].strip()
-                question = tail.splitlines()[-1][-300:] if tail.endswith("?") else ""
+                if tail.endswith("?") and not re.search(r"<think(?:ing)?>", tail):
+                    question = re.split(r"(?<=[.!])\s+", tail.splitlines()[-1])[-1][-300:]
             for b in blocks:
                 if b.get("type") in ("tool_use", "toolCall"):
+                    question = ""
                     if b.get("name") == "AskUserQuestion" and b.get("id"):
                         asked[b["id"]] = " ".join(
                             _text(q.get("question"))
@@ -257,7 +268,26 @@ def read_prompts(path: Path, excluded: Counter[str]) -> Iterator[Prompt]:
             excluded[source] += 1
             continue
         if text.startswith("<send_user_message_question_reply>") and source in ("human", "likely"):
-            yield Prompt(harness, "reply", "", ts, evidence="structured", question=question)
+            # An async reply can arrive after more messages and tool calls.
+            # Use only the echoed questions, never the serialized answers.
+            raw = text.removeprefix("<send_user_message_question_reply>").split(
+                "</send_user_message_question_reply>", 1
+            )[0]
+            try:
+                replies = json.loads(raw)
+            except ValueError:
+                replies = []
+            echoed = (
+                " ".join(
+                    _text(entry.get("question")) for entry in replies if isinstance(entry, dict)
+                ).strip()
+                if isinstance(replies, list)
+                else ""
+            )
+            yield Prompt(
+                harness, "reply", "", ts, evidence="structured", question=echoed or pending_question
+            )
+            pending_question = ""
         else:
             # New Claude Code logs wrap pastes with numbered opening and
             # closing tags. Keep the submission, omit those words from style.

@@ -230,6 +230,15 @@ Injected context, scheduled events, SDK prompts and tool results are counted
 separately. Structured replies count as events without treating the serialized
 answer as prose. A follow-up after a question is a candidate answer.
 
+`question_followups` groups those inputs by overlapping English cues in
+the agent's final question or structured question set. It reports input
+counts, words, short standalone assents such as “yes” and “go ahead”, and
+design cues in the following input. A question about committing and cleaning
+up counts under both delivery and migration. Use `following_questions` for
+the total. Structured replies contribute counts only. Unanswered questions,
+offers without a trailing question mark and questions followed by more
+prose can be missed. These counts cannot establish causation or consent.
+
 Delegation counts come from parent tool calls. Initial assignments and later
 messages are separate, grouped by the calling model. Opaque arguments supply
 counts only. Style cues count prompts with matching words, once per category.
