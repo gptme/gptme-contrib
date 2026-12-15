@@ -114,6 +114,13 @@ def _wait_floor(value: Any) -> datetime | None:
         return bound.replace(tzinfo=timezone.utc)
 
 
+def _wait_unparseable(value: Any) -> bool:
+    """True when ``wait:`` is set but names no instant the sweep can honour."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return False
+    return parse_wait(value) is None
+
+
 def _parse_iso(value: Any) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -320,7 +327,15 @@ def _evaluate(
 
     # ``wait:`` is a floor: nothing probes, releases or times out the task
     # before it, so a sweep must not act on a task its author deferred.
-    floor = _wait_floor(metadata.get("wait"))
+    # A floor the sweep cannot read fails closed: releasing early is the
+    # irreversible direction, and lint-frontmatter already flags the value.
+    raw_wait = metadata.get("wait")
+    if _wait_unparseable(raw_wait):
+        return (
+            receipt("waiting", "wait", f"unparseable wait: {raw_wait!r}; holding until fixed"),
+            gate,
+        )
+    floor = _wait_floor(raw_wait)
     if floor is not None and now < floor:
         return receipt("waiting", "wait", f"wait floor {_iso(floor)} not reached", floor), gate
 
@@ -467,6 +482,8 @@ def sweep(
 
     keys = []
     for _name, _path, metadata in waiting:
+        if _wait_unparseable(metadata.get("wait")):
+            continue
         floor = _wait_floor(metadata.get("wait"))
         if floor is not None and now < floor:
             continue

@@ -219,6 +219,43 @@ def test_cli_timeout_action_option_reaches_sweep(tmp_path: Path, monkeypatch) ->
     assert seen["timeout_actions"] is None
 
 
+def test_unparseable_wait_floor_fails_closed(tmp_path: Path) -> None:
+    """A floor the sweep cannot read must not let the gate release or time out."""
+    tasks = tmp_path / "tasks"
+    for name, wait in (("words", "next tuesday"), ("number", 20261220)):
+        _write(
+            tasks,
+            name,
+            wait=wait,
+            gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"},
+        )
+    calls: list = []
+    receipts = {
+        r.task: r
+        for r in sweep(
+            tasks,
+            apply=True,
+            now=NOW,
+            github_fetcher=_fetcher({("o", "r", 9, "pr"): "MERGED"}, calls),
+        )
+    }
+    for name in ("words", "number"):
+        r = receipts[name]
+        assert r.result == "waiting" and r.source == "wait" and r.action is None
+        assert "unparseable wait" in r.detail
+        assert _meta(tasks / f"{name}.md")["state"] == "waiting"
+    assert calls == []  # held tasks are not even queried
+
+
+def test_empty_wait_is_no_floor(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "e", wait="", gate={"kind": "pr", "ref": "o/r#9"})
+    [r] = sweep(
+        tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 9, "pr"): "MERGED"})
+    )
+    assert r.result == "resolved" and r.applied
+
+
 def test_ungated_task_is_reported_never_released(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "p", probe="true")
