@@ -317,10 +317,16 @@ def _gh_action(
     if scope_key is None:
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
-    if flag_repo:
-        return scope_key, flag_repo
+    # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself and
+    # wins over ``--repo`` (gh and gptme's gh tool both merge the named PR).
     if scope_key == "merge_repos" and (m := _PULL_URL_RE.match(selector)):
         return scope_key, m.group(1)
+    if scope_key == "merge_repos" and (
+        m := re.fullmatch(r"(" + _REPO_PATTERN + r")#\d+", selector)
+    ):
+        return scope_key, m.group(1)
+    if flag_repo:
+        return scope_key, flag_repo
     if scope_key == "repo_delete" and re.fullmatch(_REPO_PATTERN, selector):
         return scope_key, selector
     if env.get("GH_REPO"):
@@ -545,8 +551,9 @@ def _check_scope_inner(
     across calls); commands without an explicit repo are judged in it, after any
     directory change earlier in the same command. Falls back to ``workspace``.
     """
-    # Only inspect shell/bash tool calls.
-    if tool_name not in ("shell", "bash", "execute"):
+    # Only inspect shell/bash tool calls, and gptme's native ``gh`` tool, which
+    # merges PRs itself (its target is rebuilt as a ``gh ...`` command line).
+    if tool_name not in ("shell", "bash", "execute", "gh"):
         return None
 
     scopes: dict[str, list[str]] = cfg.get("scopes", {})

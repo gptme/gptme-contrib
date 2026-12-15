@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import shlex
 from collections.abc import Generator
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -105,6 +106,13 @@ def _target_descriptor(tool_use: object) -> str:
     args = getattr(tool_use, "args", None) or []
     kwargs = getattr(tool_use, "kwargs", None) or {}
 
+    if tool_name == "gh":
+        return _gh_command(args, getattr(tool_use, "content", None), kwargs)
+
+    if tool_name == "read":
+        raw = args[0] if args else kwargs.get("path")
+        return str(raw or getattr(tool_use, "content", None) or "").strip()
+
     if tool_name in _PATH_TARGET_TOOLS:
         raw = args[0] if args else kwargs.get("path") or kwargs.get("filename")
         return str(raw or "").strip()
@@ -117,6 +125,33 @@ def _target_descriptor(tool_use: object) -> str:
                 raw_content = value
                 break
     return raw_content.strip()
+
+
+def _gh_command(args: list, content: str | None, kwargs: dict) -> str:
+    """The ``gh ...`` command line a native ``gh`` tool call runs.
+
+    gptme's ``gh`` tool (``gh pr merge`` included) takes its command from the
+    fence line (``args``), the block body (``content``) or, in tool format, the
+    ``command`` kwarg, with the PR reference optionally in a separate ``url``
+    kwarg. Rebuild it the way the tool does (``tools/gh.py:execute_gh`` and
+    ``_handle_pr_merge``) so the scope gate can judge it like a shell ``gh``.
+    """
+    words: list[str] = [str(a) for a in args]
+    if not words:
+        text = content.strip() if isinstance(content, str) else ""
+        if not text:
+            text = str(kwargs.get("command") or "").strip()
+        text = text.removeprefix("gh ").strip()
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            words = text.split()
+    url = kwargs.get("url")
+    if isinstance(url, str) and url.strip():
+        # The url kwarg is the reference unless the command names one itself.
+        if len(words) <= 2 or words[2].startswith("-"):
+            words = [*words[:2], url.strip(), *words[2:]]
+    return shlex.join(["gh", *words]) if words else ""
 
 
 def _shell_cwd(workspace: Path | None) -> Path | None:
