@@ -172,6 +172,73 @@ gptme-sessions search "rate limit" --days 30
 `--since` accepts sub-day windows and natural phrasing (`30m`, `2h`, `7d`, `2w`,
 `"2 hours ago"`, `all`).
 
+### Reasoning and prompt analysis
+
+Both commands scan local trajectories directly. They make no model calls and
+write no index. The default window covers sessions discovered in the last
+seven calendar days including today. Pass JSONL paths or gptme session
+directories to choose the corpus explicitly. Recognized child logs are
+excluded because forks can include the parent's entire history. Use
+`--terms N` or `--examples N` only locally, as both can reveal private text.
+
+```bash
+gptme-sessions reasoning --days 14 --harness claude-code
+gptme-sessions reasoning session.jsonl --match 'not sure' --topic 'compiler' --examples 3
+gptme-sessions reasoning --model flash --terms 8 --json
+gptme-sessions prompts --days 7
+gptme-sessions prompts --aw export.json --aw-host laptop --json
+```
+
+#### Reading the reasoning report
+
+Compare like tasks within the same harness and source. A unit is an assistant
+response for Claude Code (grouped by message ID), gptme or Pi (active branch),
+an agy planner step, or a Codex reasoning item. Codex exposes summaries here.
+Other readers use recorded thinking fields or leading gptme think blocks.
+Any of these may be abbreviated. An empty marker or positive usage without
+text counts as hidden. Unmarked responses may have no reasoning or no record.
+
+- Signals use small English phrase lists. Repetition counts toward hits.
+  Nearby topics count hits with a topic within 100 characters on either side.
+  A mention can be quoted, negated or unrelated to the harness. Compare
+  the post-tool breakdown for Claude Code, agy and Pi. An error means at
+  least one result explicitly failed. Other results may lack a status.
+- Each 40-word passage goes to its most frequently mentioned topic. Ties
+  go to mixed and unmatched passages to other. The topic token estimates
+  (`topics.*.tokens` in JSON) split each metered response in proportion to these
+  visible word counts. The estimates sum to usage on text-bearing responses.
+  Hidden portions can bias them. Signal buckets cover whole matching responses
+  and can overlap. A dash or null means no usable measurement.
+- Codex usage comes from the last cumulative total. It stays separate from
+  topic estimates, with mixed-model totals left unattributed. Words count
+  runs of Unicode word characters. Language, tokenizer, task mix and visibility
+  all affect comparisons. The counts measure wording, not mental states.
+
+#### Reading the prompt report
+
+`human` means explicit human origin in Claude Code or user provenance in
+interactive Codex. Typed inputs without origin, interactive Codex without
+provenance and agy user inputs are `likely`. Unmarked gptme and Pi inputs
+remain `unknown`. These are submission labels. They cannot establish who
+wrote pasted text. Marked paste bodies are excluded from word counts.
+Injected context, scheduled events, SDK prompts and tool results are counted
+separately. Structured replies count as events without treating the serialized
+answer as prose. A follow-up after a question is a candidate answer.
+
+Delegation counts come from parent tool calls. Initial assignments and later
+messages are separate, grouped by the calling model. Opaque arguments supply
+counts only. Style cues count prompts with matching words, once per category.
+Use JSON for the complete breakdown and per-group activity evidence.
+
+`--aw` accepts a combined ActivityWatch JSON export or a read-only Python
+aw-server v2 SQLite database. Select the input device with `--aw-host`.
+A terminal app and non-AFK interval on that host corroborate activity.
+Missing or conflicting records stay unknown. The time proxy counts active
+terminal seconds in the union of the minutes preceding human-labelled
+submissions and structured replies. The reply subset overlaps the total.
+This includes unrelated terminal work and misses other apps, remote devices
+and time spent thinking away from the keyboard. It never changes source labels.
+
 ### Searching and citing transcripts
 
 ```bash
@@ -262,7 +329,7 @@ resolve against `--journal-root` (default: the record's project dir).
 | Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
 | Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution` |
 | Search | `index`, `search`, `read`, `sql`, `schema` |
-| Trajectories | `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
+| Trajectories | `reasoning`, `prompts`, `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
 | Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
 | Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
 | Provenance | `blame`, `refs`, `threads`, `thread ID` |

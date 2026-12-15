@@ -4448,8 +4448,12 @@ for _command in index_commands:
     cli.add_command(_command)
 
 
+from .prompt_cli import prompts_cmd  # noqa: E402
+from .reasoning_cli import reasoning_cmd  # noqa: E402
 from .wake_summary import wake_signals_cmd  # noqa: E402
 
+cli.add_command(prompts_cmd)
+cli.add_command(reasoning_cmd)
 cli.add_command(wake_signals_cmd)
 
 

@@ -1,0 +1,260 @@
+"""Summarize likely human inputs and parent-authored assignments separately."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from statistics import median
+
+import click
+
+from .analysis_inputs import DISCOVER, discover_paths, is_child
+from .prompt_attention import Attention
+from .prompts import Prompt, read_prompts
+from .reasoning_cli import TOPICS, WORD, keywords, patterns, topic_words
+from .search import strip_controls
+
+STYLE = patterns(
+    {
+        "checks": r"tests?|verify|validate|confirm|check|reproduce",
+        "constraints": r"only|never|avoid|must|do not|don['’]t|read-only",
+        "return_format": r"return|report|summarize|summary|output|reply",
+        "question": r"what|why|how|where|when|which|could you|can you",
+        "correction": r"actually|i meant|instead|correction|misunderstood|that['’]s wrong",
+    }
+)
+TOPIC_PATTERNS = patterns(TOPICS)
+
+
+def _time(p: Prompt) -> datetime | None:
+    if isinstance(p.timestamp, str):
+        try:
+            t = datetime.fromisoformat(p.timestamp.replace("Z", "+00:00"))
+            if t.tzinfo:
+                return t.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _summary(items: list[Prompt], terms: int, examples: int) -> dict:
+    sizes = [len(WORD.findall(p.text)) for p in items if p.text]
+    topics: Counter[str] = Counter()
+    styles: Counter[str] = Counter()
+    questions: Counter[str] = Counter()
+    words: Counter[str] = Counter()
+    for p in items:
+        if p.text:
+            topics.update(topic_words(p.text, TOPIC_PATTERNS))
+            styles.update(name for name, pattern in STYLE.items() if pattern.search(p.text))
+        if p.question:
+            questions.update(topic_words(p.question, TOPIC_PATTERNS))
+        if terms:
+            words.update(sorted(keywords(p.text)))
+    return {
+        "count": len(items),
+        "words": sum(sizes) if sizes else None,
+        "text_inputs": len(sizes),
+        "pasted_words": sum(p.pasted_words for p in items),
+        "median_words": median(sizes) if sizes else None,
+        "evidence": dict(Counter(p.evidence for p in items)),
+        "topic_words": dict(topics.most_common()),
+        "style_cues": dict(styles),
+        "following_questions": sum(bool(p.question) for p in items),
+        "preceding_question_topic_words": dict(questions.most_common()),
+        **({"terms": dict(words.most_common(terms))} if terms else {}),
+        **(
+            {"examples": [" ".join(strip_controls(p.text).split())[:220] for p in items[:examples]]}
+            if examples
+            else {}
+        ),
+    }
+
+
+def _activity(items: list[Prompt], aw: Attention) -> dict:
+    stamps = sorted(t for p in items if (t := _time(p)) is not None)
+    states = Counter(aw.match(p.timestamp) for p in items)
+    # The union is across sessions. A quick pair of replies shares time.
+    seconds = 0.0
+    covered = 0
+    previous = None
+    for end in stamps:
+        start = end - timedelta(seconds=60)
+        if previous is not None:
+            start = max(start, previous)
+        value = aw.active_seconds(start.isoformat(), end.isoformat())
+        if value is not None:
+            seconds += value
+            covered += 1
+        previous = end
+    return {
+        "at_submission": dict(states),
+        "windows_with_data": covered,
+        "terminal_seconds_in_preceding_minute_union": round(seconds, 1) if covered else None,
+    }
+
+
+def prompt_report(
+    paths: tuple[Path, ...],
+    harness: str | None = None,
+    terms: int = 0,
+    examples: int = 0,
+    aw_file: Path | None = None,
+    aw_host: str | None = None,
+) -> dict:
+    groups: dict[tuple[str, str, str], list[Prompt]] = defaultdict(list)
+    excluded: Counter[str] = Counter()
+    seen = set()
+    for path in paths:
+        path = (path / "conversation.jsonl" if path.is_dir() else path).resolve()
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if is_child(path):
+                excluded["child_files"] += 1
+                continue
+            counts: Counter[str] = Counter()
+            prompts = list(read_prompts(path, counts))
+        except (OSError, ValueError, TypeError, AttributeError):
+            excluded["unreadable_files"] += 1
+            continue
+        if harness and prompts and prompts[0].harness != harness:
+            continue
+        excluded.update(counts)
+        for p in prompts:
+            groups[p.harness, p.source, p.model].append(p)
+    report: dict = {
+        "files": len(seen),
+        "excluded": dict(excluded),
+        "groups": [
+            {
+                "harness": h,
+                "source": s,
+                "parent_model": m or None,
+                **_summary(items, terms, examples),
+            }
+            for (h, s, m), items in sorted(groups.items())
+        ],
+    }
+    if aw_file:
+        human = [p for (_, s, _), items in groups.items() if s in ("human", "reply") for p in items]
+        stamps = [t for p in human if (t := _time(p)) is not None]
+        if stamps:
+            aw = Attention.from_file(
+                aw_file, host=aw_host, since=(min(stamps) - timedelta(seconds=61)).isoformat()
+            )
+            report["activity"] = _activity(human, aw)
+            replies = [p for p in human if p.question or p.source == "reply"]
+            report["reply_activity"] = _activity(replies, aw)
+            # Keep weak or missing source labels separate even with perfect
+            # focus evidence. A terminal may belong to a different session.
+            for group in report["groups"]:
+                if group["source"] in ("likely", "unknown", "human", "reply"):
+                    group["at_submission"] = dict(
+                        Counter(
+                            aw.match(p.timestamp)
+                            for p in groups[group["harness"], group["source"], ""]
+                        )
+                    )
+        else:
+            report["activity"] = {"at_submission": {"unknown": len(human)}}
+    return report
+
+
+def render_prompts(report: dict) -> str:
+    def counts(values: dict) -> str:
+        return ", ".join(f"{key} {n}" for key, n in values.items())
+
+    lines = [f"{report['files']} files · excluded {counts(report['excluded']) or 'none'}"]
+    for g in report["groups"]:
+        name = g["source"] + (" by " + g["parent_model"] if g["parent_model"] else "")
+        volume = (
+            f"{g['words']:,} words · median {g['median_words']}"
+            if g["text_inputs"]
+            else "no analyzed text"
+        )
+        lines.append(f"\n{g['harness']} / {name} · {g['count']} inputs · {volume}")
+        if g["pasted_words"]:
+            lines.append(f"  Excluded {g['pasted_words']:,} marked paste words")
+        lines.append("  Evidence · " + counts(g["evidence"]))
+        for key, label in (
+            ("topic_words", "Topic words"),
+            ("style_cues", "Prompts with cues"),
+            ("terms", "Terms"),
+        ):
+            if g.get(key):
+                lines.append(f"  {label} · " + counts(g[key]))
+        if g["following_questions"]:
+            lines.append(
+                f"  {g['following_questions']} after a question · preceding question words by topic · "
+                + counts(g["preceding_question_topic_words"])
+            )
+        for example in g.get("examples", []):
+            lines.append("  " + example)
+    if "activity" in report:
+        a = report["activity"]
+        lines.append(
+            "\nHuman-labelled inputs and structured replies · " + counts(a["at_submission"])
+        )
+        seconds = a.get("terminal_seconds_in_preceding_minute_union")
+        if seconds is not None:
+            lines.append(
+                f"{seconds}s active in a terminal in the union of preceding minutes (any session)"
+            )
+    reply = report.get("reply_activity", {}).get("terminal_seconds_in_preceding_minute_union")
+    if reply is not None:
+        lines.append(f"{reply}s in the subset before structured replies or question follow-ups")
+    return strip_controls("\n".join(lines))
+
+
+@click.command("prompts")
+@click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--days",
+    type=click.IntRange(1, 36500),
+    default=7,
+    show_default=True,
+    help="Discovery window unless explicit paths are supplied.",
+)
+@click.option("--harness", type=click.Choice(list(DISCOVER)))
+@click.option(
+    "--terms", type=click.IntRange(0, 50), default=0, help="Show N private terms by prompt count."
+)
+@click.option(
+    "--examples", type=click.IntRange(0, 20), default=0, help="Show N private excerpts per group."
+)
+@click.option(
+    "--aw",
+    "aw_file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Local ActivityWatch export or Python v2 SQLite database.",
+)
+@click.option("--aw-host", help="Device used for input when ActivityWatch covers multiple hosts.")
+@click.option("--json", "as_json", is_flag=True)
+def prompts_cmd(
+    paths: tuple[Path, ...],
+    days: int,
+    harness: str | None,
+    terms: int,
+    examples: int,
+    aw_file: Path | None,
+    aw_host: str | None,
+    as_json: bool,
+) -> None:
+    """Compare input provenance, question follow-ups and subagent assignments.
+
+    Human means the harness marked a human submission. Pasted or scripted
+    content can still appear. ActivityWatch only corroborates focus.
+    """
+    if aw_host and not aw_file:
+        raise click.UsageError("--aw-host requires --aw")
+    try:
+        report = prompt_report(
+            paths or discover_paths(days, harness), harness, terms, examples, aw_file, aw_host
+        )
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(report, indent=2) if as_json else render_prompts(report))
