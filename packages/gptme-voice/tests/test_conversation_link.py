@@ -1224,3 +1224,48 @@ def test_bridge_changes_post_without_speech(outcome) -> None:
                 await sink.close()
 
     asyncio.run(run())
+
+
+def test_held_speech_does_not_post_a_prefix_ahead_of_earlier_tools() -> None:
+    from gptme_voice.realtime.server import TranscriptTurn
+
+    async def run() -> None:
+        posts = []
+
+        def handler(request):
+            posts.append(json.loads(request.content)["turns"])
+            return httpx.Response(200, json={})
+
+        transcript = [
+            TranscriptTurn("user", "check", at="2026-12-15T09:00:00+00:00"),
+            TranscriptTurn("assistant", "checking", at="2026-12-15T09:00:02+00:00"),
+            TranscriptTurn("user", "also tests", at="2026-12-15T09:00:03+00:00"),
+        ]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=client,
+                tool_calls=lambda: [
+                    {
+                        "name": "subagent",
+                        "status": "ok",
+                        "at": "2026-12-15T09:00:01+00:00",
+                    }
+                ],
+            )
+            sink._settled = lambda index, text, now: index < 2
+            assert await sink.flush(force=False) == "held"
+            assert posts == []
+            await sink.close()
+            assert [turn["turn_id"] for turn in posts[0]] == [
+                "webui-abc:0",
+                "webui-abc:tool:0",
+                "webui-abc:1",
+                "webui-abc:2",
+            ]
+
+    asyncio.run(run())

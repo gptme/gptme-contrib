@@ -310,8 +310,11 @@ class LiveTranscriptSink:
                     held = True
                     break
                 pending.append((i, turn))
-            # Wait for held speech, then interleave the ready batch by start time.
-            tools = [] if held else self._pending_tool_calls()
+            # Keep the whole batch when tools are waiting: posting only its
+            # speech prefix could put that speech ahead of an earlier tool.
+            tools = self._pending_tool_calls()
+            if held and tools:
+                return "held"
             if not pending and not tools:
                 return "held" if held else "ok"
             payload: dict[str, Any] = {
