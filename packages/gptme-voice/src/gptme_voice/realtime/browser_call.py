@@ -281,14 +281,19 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 call_metadata={"source": "webui", "provider": server.provider},
             )
             # A gateway cannot run lookups itself: always in the conversation.
-            if gateway is not None or _lookups_in_conversation():
+            # Call-scoped receipts stay off the gateway host: they store query
+            # and result text, and the directory is keyed only by conversation.
+            conversation_lookup = ConversationLookup(
+                server_url=server_url,
+                api_key=server_key,
+                conversation_id=conversation_id,
+                before_lookup=live_sink.flush,
+            )
+            if gateway is not None:
+                lookup_runner = conversation_lookup
+            elif _lookups_in_conversation():
                 lookup_runner = maybe_wrap_lookup_runner(
-                    ConversationLookup(
-                        server_url=server_url,
-                        api_key=server_key,
-                        conversation_id=conversation_id,
-                        before_lookup=live_sink.flush,
-                    ),
+                    conversation_lookup,
                     workspace=tool_workspace or "",
                     conversation_id=conversation_id,
                     call_group_id=f"webui:{conversation_id}",

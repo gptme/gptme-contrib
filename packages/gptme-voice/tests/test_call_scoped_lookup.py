@@ -113,17 +113,16 @@ class _FakeLookup:
                 self.session_replaced = bool(previous and previous != self.session_id)
                 context = list(self.conversation)
             else:
-                previous = self.session_id
                 if self.session_id is None:
                     self.session_id = self._next_session()
                     self.session_replaced = False
-                else:
-                    # Reconnect may replace a stale id.
+                elif self._n < len(self._issued):
                     replacement = self._next_session()
                     self.session_replaced = replacement != self.session_id
-                    self.session_id = (
-                        replacement if self.session_replaced else self.session_id
-                    )
+                    if self.session_replaced:
+                        self.session_id = replacement
+                else:
+                    self.session_replaced = False
                 context = list(self.conversation)
             self.session_ids.append(self.session_id or "")
             started = self.clock()
@@ -179,11 +178,7 @@ def test_continuity_three_arms(tmp_path: Path) -> None:
     files = {TOKEN_FILE: TOKEN}
     reports = {}
     for arm in ("fresh_subprocess", "conversation_lookup", "call_scoped"):
-        inner = _FakeLookup(
-            arm,
-            files,
-            session_ids=[f"{arm}-s1", f"{arm}-s1"] if arm == "call_scoped" else None,
-        )
+        inner = _FakeLookup(arm, files)
         if arm == "call_scoped":
             runner = _adapter(tmp_path / arm, inner)
         else:
@@ -403,6 +398,71 @@ def test_transport_drop_is_not_hangup(tmp_path: Path) -> None:
     result = asyncio.run(run())
     assert result.success
     assert adapter.status_snapshot()["admission_open"] is True
+
+
+def test_caller_cancel_reraises_after_persisting_receipt(tmp_path: Path) -> None:
+    started = asyncio.Event()
+    completed: list[int] = []
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        if on_started:
+            on_started(0.0)
+        started.set()
+        await asyncio.sleep(30)
+        return ToolResult(success=True, output="done")
+
+    adapter = _adapter(tmp_path, inner)
+
+    async def run():
+        lookup = asyncio.create_task(
+            adapter("long", on_completed=lambda code, _t: completed.append(code))
+        )
+        await started.wait()
+        lookup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await lookup
+        return adapter.inspect()
+
+    rows = asyncio.run(run())
+    assert rows[0].state is RequestState.CANCELLED
+    assert rows[0].error == "cancelled"
+    assert completed == []
+
+
+def test_foreign_identity_receipts_do_not_reuse_request_ids(tmp_path: Path) -> None:
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    (receipt_dir / "req-0001.json").write_text(
+        json.dumps(
+            {
+                **_identity(workspace="/other").as_dict(),
+                "request_id": "req-0001",
+                "query": "other-call",
+                "state": "completed",
+                "queued_at": 1.0,
+                "started_at": 1.1,
+                "completed_at": 1.2,
+                "result": "keep-me",
+            }
+        )
+    )
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="new")
+
+    adapter = CallScopedLookup(
+        identity=_identity(), inner=inner, receipt_dir=receipt_dir, clock=_Clock()
+    )
+    asyncio.run(adapter("mine"))
+    foreign = json.loads((receipt_dir / "req-0001.json").read_text())
+    assert foreign["query"] == "other-call"
+    assert foreign["result"] == "keep-me"
+    mine = [row for row in adapter.inspect() if row.query == "mine"]
+    assert mine and mine[0].request_id == "req-0002"
 
 
 def test_crashed_in_flight_receipt_is_interrupted_not_complete(tmp_path: Path) -> None:

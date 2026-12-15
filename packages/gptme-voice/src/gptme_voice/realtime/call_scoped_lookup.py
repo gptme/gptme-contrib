@@ -489,7 +489,16 @@ class CallScopedLookup:
         try:
             result = await inner_task
         except asyncio.CancelledError:
-            return await self._finish_cancelled(req, on_completed)
+            current = asyncio.current_task()
+            caller_cancelled = current is not None and current.cancelling() > 0
+            await self._finish_cancelled(
+                req,
+                None if caller_cancelled else on_completed,
+                error="cancelled" if caller_cancelled else "cancelled on hangup",
+            )
+            if caller_cancelled:
+                raise
+            return req.result or _result_from_receipt(req.receipt)
         req.receipt.completed_at = self._now()
         req.receipt.session_id = getattr(
             self.inner, "session_id", req.receipt.session_id
@@ -517,11 +526,13 @@ class CallScopedLookup:
         self,
         req: _Request,
         on_completed: Callable[[int, float], None] | None,
+        *,
+        error: str = "cancelled on hangup",
     ) -> ToolResult:
         req.receipt.state = RequestState.CANCELLED
         req.receipt.completed_at = self._now()
         req.receipt.partial = True
-        req.receipt.error = req.receipt.error or "cancelled on hangup"
+        req.receipt.error = req.receipt.error or error
         self._persist(req.receipt)
         req.result = _result_from_receipt(req.receipt)
         req.done.set()
@@ -576,11 +587,11 @@ class CallScopedLookup:
                 loaded = RequestReceipt.from_dict(json.loads(path.read_text()))
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
-            if loaded.identity != self.identity:
-                continue
             match = _REQUEST_ID_RE.match(loaded.request_id)
             if match:
                 self._seq = max(self._seq, int(match.group(1)))
+            if loaded.identity != self.identity:
+                continue
             if loaded.state in IN_FLIGHT_STATES:
                 loaded.state = RequestState.INTERRUPTED
                 loaded.completed_at = loaded.completed_at or self._now()
