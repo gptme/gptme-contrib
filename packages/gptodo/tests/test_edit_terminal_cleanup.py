@@ -293,3 +293,27 @@ def test_clearing_stale_field_on_terminal_task_still_allowed(tmp_path: Path, mon
     )
     assert result.exit_code == 0, result.output
     assert _meta(tasks_dir, "my-task")["priority"] == "high"
+
+
+def test_set_waiting_since_normalizes_the_value_it_accepts(tmp_path: Path, monkeypatch) -> None:
+    """`--set waiting_since` stores the ISO form, the way `--set completed` does.
+
+    `fromisoformat` accepted "2026-01-03 10:00" and the raw text was written back,
+    so `gptodo lint` then rejected the file this command had just accepted:
+    "Field 'waiting_since': use 'T' between date and time".
+    """
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "my-task.md").write_text(WAITING_TASK)
+    monkeypatch.chdir(tmp_path)
+
+    result = CliRunner().invoke(
+        cli, ["edit", "my-task", "--set", "waiting_since", "2026-01-03 10:00"]
+    )
+    assert result.exit_code == 0, result.output
+
+    text = (tasks_dir / "my-task.md").read_text()
+    assert "waiting_since: 2026-01-03 10:00" not in text
+    assert "2026-01-03 10:00" not in text
+    # The stored value is the same ISO form `--set completed` writes.
+    assert _meta(tasks_dir, "my-task")["waiting_since"] == "2026-01-03T10:00:00"
