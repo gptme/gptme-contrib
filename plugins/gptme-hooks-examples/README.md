@@ -89,20 +89,24 @@ returning a `ConfirmationResult`.
 | Hook type(s) | Called with |
 |--------------|-------------|
 | `SESSION_START` | `(logdir, workspace, initial_msgs)` |
-| `SESSION_END`, `STEP_PRE`, `TURN_POST`, `MESSAGE_TRANSFORM` | `(manager)` — a `LogManager` |
+| `SESSION_END`, `STEP_PRE`, `TURN_POST` | `(manager)` — a `LogManager` |
 | `TOOL_EXECUTE_PRE` / `TOOL_EXECUTE_POST` | `(data)` — `ToolExecutePreData` / `ToolExecutePostData` with `.log`, `.workspace`, `.tool_use` (and `.result_msgs` for post) |
 | `GENERATION_PRE` | `(messages, **kwargs)` — kwargs include `workspace`, `model` |
 | `GENERATION_POST` | `(message, **kwargs)` |
 | `CACHE_INVALIDATED` | `(manager, reason, tokens_before, tokens_after)` |
 
 All hook types (`gptme.hooks.HookType`): `STEP_PRE`, `STEP_POST`,
-`TURN_PRE`, `TURN_POST`, `MESSAGE_TRANSFORM`, `TOOL_EXECUTE_PRE`,
-`TOOL_EXECUTE_POST`, `TOOL_TRANSFORM`, `FILE_SAVE_PRE`, `FILE_SAVE_POST`,
-`FILE_PATCH_PRE`, `FILE_PATCH_POST`, `SESSION_START`, `SESSION_END`,
-`GENERATION_PRE`, `GENERATION_POST`, `GENERATION_CHUNK`,
-`GENERATION_INTERRUPT`, `LOOP_CONTINUE`, `CWD_CHANGED`, `CACHE_INVALIDATED`,
-`TOOL_CONFIRM`, `ELICIT`. The authoritative signatures are the Protocol classes
-in [`gptme/hooks/types.py`](https://github.com/gptme/gptme/blob/master/gptme/hooks/types.py).
+`TURN_PRE`, `TURN_POST`, `TOOL_EXECUTE_PRE`, `TOOL_EXECUTE_POST`,
+`FILE_SAVE_PRE`, `FILE_SAVE_POST`, `FILE_PATCH_PRE`, `FILE_PATCH_POST`,
+`SESSION_START`, `SESSION_END`, `GENERATION_PRE`, `GENERATION_POST`,
+`GENERATION_CHUNK`, `LOOP_CONTINUE`, `CWD_CHANGED`, `CACHE_INVALIDATED`,
+`TOOL_CONFIRM`, `ELICIT`, `TURN_BLOCKED`. The authoritative signatures are the
+Protocol classes in [`gptme/hooks/types.py`](https://github.com/gptme/gptme/blob/master/gptme/hooks/types.py).
+
+`MESSAGE_TRANSFORM`, `TOOL_TRANSFORM` and `GENERATION_INTERRUPT` were removed
+on gptme master (gptme/gptme#6361) because nothing ever dispatched them.
+Registering one now logs a warning and skips the hook; see the
+[migration notes](https://gptme.org/docs/hooks.html#unfired-hook-types).
 
 ## Making your own
 
