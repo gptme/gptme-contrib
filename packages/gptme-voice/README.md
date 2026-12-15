@@ -311,6 +311,18 @@ Ancestors are never chmodded; newly created directories and the final owned
 receipt directory are 0700. Reads and atomic 0600 writes stay anchored to the
 opened directory even if its pathname changes. Recovery ignores symlink,
 special, multiply linked, foreign-owned, or group/other-writable receipt files.
+The post-call inspector snapshots same-call receipts (including rejected and
+sibling requests) before releasing its directory fd; after release the view is
+frozen, not a live reader of later sibling writes.
+
+Symlinked ancestors are intentionally unsupported, including root-owned aliases.
+For this experiment, configure `GPTME_VOICE_STATE_DIR` to a canonical directory
+with trusted ancestors: on macOS use `/private/tmp/gptme-voice-call-state`
+instead of the default `/tmp/gptme-voice-call-state` (`/tmp` is a symlink there).
+Linux installations with symlinked home/data paths likewise need the canonical
+path. Otherwise initialization warns and falls back to conversation lookup.
+The adapter does not resolve symlinks before validation, because that would hide
+replaceable ancestors from its trust check.
 
 Authenticated sidecar browsers using `call_scoped` can opt into the existing
 resume-token protocol with `?resumable=1`: retain the token from `ready`, reconnect

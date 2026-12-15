@@ -253,3 +253,56 @@ def test_renamed_directory_preserves_live_recovery_ownership(tmp_path: Path) -> 
             other.close()
 
     asyncio.run(scenario())
+
+
+def test_closed_inspector_retains_rejected_and_sibling_receipts(tmp_path: Path) -> None:
+    """Use submit/hangup/close, as call teardown and post-call reporting do."""
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inner(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output="real answer")
+
+        path = tmp_path / "receipts"
+        lookup = CallScopedLookup(
+            identity=CompanionIdentity("/ws", "group-1", "conv-1"),
+            inner=inner,
+            receipt_dir=path,
+            max_waiting=0,
+        )
+        active = asyncio.create_task(lookup.submit("active"))
+        await started.wait()
+        try:
+            busy = await lookup.submit("overflow")
+            assert not busy.success
+            assert "busy" in busy.error
+        finally:
+            release.set()
+            await active
+        await lookup.hangup()
+        deferred = await lookup.submit("after hangup")
+        assert not deferred.success
+        assert "deferred" in deferred.error
+        sibling = adapter(path)
+        await sibling.submit("sibling")
+        sibling.close()
+        before = [row.to_dict() for row in lookup.inspect()]
+        assert [row["state"] for row in before] == [
+            "completed",
+            "busy",
+            "deferred",
+            "completed",
+        ]
+        lookup.close()
+        assert [row.to_dict() for row in lookup.inspect()] == before
+        # Closing freezes the anchored view; never reopen a replacement path.
+        path.rename(tmp_path / "original")
+        path.mkdir(mode=0o700)
+        (path / "req-0001.json").write_text(forged_receipt())
+        assert [row.to_dict() for row in lookup.inspect()] == before
+
+    asyncio.run(scenario())

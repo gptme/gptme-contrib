@@ -285,6 +285,7 @@ class CallScopedLookup:
         self._active: _Request | None = None
         self._waiting: list[_Request] = []
         self._by_id: dict[str, _Request] = {}
+        self._inspection_snapshot: list[RequestReceipt] = []
         self._receipt_fd = open_receipt_directory(self.receipt_dir)
         info = os.fstat(self._receipt_fd)
         self._receipt_key = (info.st_dev, info.st_ino)
@@ -313,7 +314,17 @@ class CallScopedLookup:
         if self._closed and not any(
             not req.done.is_set() for req in self._by_id.values()
         ):
-            self._finalizer()
+            # Preserve rejected and sibling receipts before releasing the only
+            # trusted handle. A closed inspector must never reopen the pathname.
+            try:
+                self._inspection_snapshot = self.inspect()
+            except (OSError, ValueError):
+                logger.warning("Could not snapshot lookup receipts", exc_info=True)
+                self._inspection_snapshot = [
+                    row.receipt for row in self._by_id.values()
+                ]
+            finally:
+                self._finalizer()
 
     def allows(self, identity: CompanionIdentity) -> bool:
         return identity == self.identity
@@ -333,11 +344,11 @@ class CallScopedLookup:
         )
 
     def inspect(self) -> list[RequestReceipt]:
-        """Post-call inspector: durable states only; never reruns work."""
+        """Durable states only; freezes at fd release and never reruns work."""
+        if not self._finalizer.alive:
+            return sorted(self._inspection_snapshot, key=lambda row: row.request_id)
         receipts = [row.receipt for row in self._by_id.values()]
         on_disk = {row.request_id: row for row in receipts}
-        if not self._finalizer.alive:
-            return sorted(receipts, key=lambda row: row.request_id)
         for data in read_receipts(self._receipt_fd):
             try:
                 loaded = RequestReceipt.from_dict(data)
