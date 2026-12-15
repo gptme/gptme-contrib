@@ -116,10 +116,10 @@ def codex_summary(payload: dict) -> str:
     )
 
 
-def gptme_parts(row: dict) -> tuple[str, str, bool]:
+def gptme_parts(row: dict, *, include_partial: bool = False) -> tuple[str, str, bool]:
     """Return assistant prose, recorded thinking and marker presence.
 
-    Consume only complete leading think blocks. A truncated block cannot
+    Only explicit transcript reads may include unfinished thinking. A truncated block cannot
     safely supply prose or executable tool calls. Prefer a dedicated field
     over a serialized copy. Leave quoted examples in ordinary prose alone.
     """
@@ -138,9 +138,10 @@ def gptme_parts(row: dict) -> tuple[str, str, bool]:
         while prose.startswith(("<think>", "<thinking>")):
             tag, _, rest = prose.partition(">")
             body, end, prose = rest.partition(f"</{tag[1:]}>")
+            if end or include_partial:
+                parts.append(body)
             if not end:
                 break
-            parts.append(body)
             prose = prose.lstrip()
     text = re.sub(
         r"<!--\s*think-sig:.*?(?:-->|$)", "", explicit or "\n".join(parts), flags=re.DOTALL

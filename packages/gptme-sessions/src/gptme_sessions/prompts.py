@@ -37,6 +37,21 @@ class Prompt:
     pasted_words: int = 0
 
 
+def _structured_reply(
+    harness: str, source: str, timestamp: str | None, kind: str, evidence: str, question: str
+) -> Prompt:
+    # A linked tool result establishes the question, not who answered.
+    known = source in ("human", "likely")
+    return Prompt(
+        harness,
+        "reply" if known else source,
+        "",
+        timestamp,
+        evidence=kind if known else f"{kind}_{evidence}",
+        question=question,
+    )
+
+
 def _text(content: object) -> str:
     if isinstance(content, str):
         return content.strip()
@@ -206,20 +221,13 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
         if any(b.get("type") == "tool_result" for b in blocks):
             for block in blocks:
                 key = block.get("tool_use_id")
-                if (
-                    key in asked
-                    and not block.get("is_error")
-                    and source not in ("injected", "automation")
-                ):
-                    yield Prompt(
-                        harness,
-                        "reply",
-                        "",
-                        ts,
-                        evidence="question_result",
-                        question=asked.pop(key),
-                    )
-                    question = ""
+                if key not in asked:
+                    continue
+                prompt = asked.pop(key)
+                question = ""
+                if block.get("is_error") or source in ("injected", "automation"):
+                    continue
+                yield _structured_reply(harness, source, ts, "question_result", evidence, prompt)
             excluded["tool_result"] += 1
             if not text:
                 continue
@@ -238,16 +246,7 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
                 question = ""
             continue
         if echoed is not None:
-            # Uncertain provenance must not grant human attention credit.
-            known = source in ("human", "likely")
-            yield Prompt(
-                harness,
-                "reply" if known else source,
-                "",
-                ts,
-                evidence="structured" if known else f"structured_{evidence}",
-                question=question,
-            )
+            yield _structured_reply(harness, source, ts, "structured", evidence, question)
         else:
             # New Claude Code logs wrap pastes with numbered opening and
             # closing tags. Keep the submission, omit those words from style.

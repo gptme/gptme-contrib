@@ -217,7 +217,10 @@ thinking blocks, Codex summaries and gptme reasoning fields or leading
 think blocks. Existing agy and Grok reasoning events remain available as
 before. A summary-only agy wrapper has no recorded thinking. A tool example
 inside a leading gptme think block is excluded from tool calls even when
-the flag is off. Transcripts contain private text and tool arguments.
+the flag is off. Reasoning-only gptme turns retain position, time and usage
+with empty text by default. The flag also shows recorded partial text from
+an unfinished think block. Aggregate analysis excludes that partial text.
+Transcripts contain private text and tool arguments.
 Use the aggregate commands for reports.
 
 #### Reading the reasoning report
@@ -258,7 +261,9 @@ remain `unknown`. These are submission labels. They cannot establish who
 wrote pasted text. Marked paste bodies are excluded from word counts.
 Injected context, scheduled events, SDK prompts and tool results are counted
 separately. Structured replies count as events without treating the serialized
-answer as prose. A follow-up after a question is a candidate answer.
+answer as prose. Unattributed structured replies retain their unknown source
+and contribute no human activity time. A follow-up after a question is a
+candidate answer.
 
 `question_followups` groups those inputs by overlapping English cues in
 the agent's final question or structured question set. It reports input

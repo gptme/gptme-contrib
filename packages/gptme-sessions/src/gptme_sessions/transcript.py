@@ -519,12 +519,14 @@ def _normalize_gptme(
 
         # Never interpret a tool example inside thinking as an actual call.
         if isinstance(msg.get("content"), str) or msg.get("content") is None:
-            content, thought, marked = gptme_parts(msg)
-            if include_reasoning and thought:
+            content, thought, marked = gptme_parts(msg, include_partial=include_reasoning)
+            # Preserve the position, timestamp and usage of a reasoning-only
+            # turn even when its text is hidden or the recording was cut off.
+            if (include_reasoning and thought) or (marked and not content):
                 normalized.append(
                     NormalizedMessage(
                         role="assistant",
-                        content=thought,
+                        content=thought if include_reasoning else "",
                         timestamp=ts,
                         is_reasoning=True,
                         usage=usage if not content else None,

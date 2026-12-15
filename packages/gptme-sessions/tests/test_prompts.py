@@ -122,6 +122,7 @@ def test_cli_answer_focus_and_uncertain_input(tmp_path: Path):
         {
             "type": "user",
             "timestamp": ts(10),
+            "turnOrigin": "human",
             "message": {
                 "content": [{"type": "tool_result", "tool_use_id": "a", "content": "answer"}]
             },
@@ -392,4 +393,57 @@ def test_unknown_structured_answers_never_become_prose(tmp_path: Path):
     )
     out = prompt_report((path,), examples=5, terms=5)
     assert out["groups"][0]["evidence"] == {"structured_noninteractive": 1}
+    assert "sensitiveword" not in json.dumps(out)
+
+
+def test_unmarked_claude_answer_never_earns_human_attention(tmp_path: Path):
+    path = write(
+        tmp_path / "cc.jsonl",
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "a",
+                        "name": "AskUserQuestion",
+                        "input": {"questions": [{"question": "Should I proceed?"}]},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "timestamp": "2026-01-01T10:00:04Z",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "a", "content": "sensitiveword"}]
+            },
+        },
+    )
+    aw = tmp_path / "aw.json"
+    aw.write_text(
+        json.dumps(
+            {
+                "buckets": {
+                    kind: {
+                        "hostname": "host",
+                        "type": kind,
+                        "events": [
+                            {
+                                "timestamp": "2026-01-01T10:00:00Z",
+                                "duration": 30,
+                                "data": {"status": "not-afk", "app": "kitty"},
+                            }
+                        ],
+                    }
+                    for kind in ("afkstatus", "currentwindow")
+                }
+            }
+        )
+    )
+    out = prompt_report((path,), aw_file=aw, examples=2)
+    (group,) = out["groups"]
+    assert group["source"] == "unknown" and group["following_questions"] == 1
+    assert group["at_submission"] == {"active-terminal": 1}
+    assert out["activity"]["at_submission"] == out["reply_activity"]["at_submission"] == {}
     assert "sensitiveword" not in json.dumps(out)

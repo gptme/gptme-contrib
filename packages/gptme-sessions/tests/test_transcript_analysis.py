@@ -186,3 +186,29 @@ def test_wrapper_has_no_invented_reasoning(tmp_path: Path):
     assert [m.content for m in read_transcript(path).messages] == ["Go", "Done"]
     assert prompt_report((path,))["groups"][0]["source"] == "unknown"
     assert not analyze([path])["groups"]
+
+
+@pytest.mark.parametrize("closing", ["", "</think>"])
+def test_reasoning_only_turn_keeps_time_usage_and_visible_partial_text(
+    tmp_path: Path, closing: str
+):
+    path = write(
+        tmp_path / "conversation.jsonl",
+        [
+            {
+                "role": "assistant",
+                "timestamp": STAMP,
+                "content": "<think>Partial\n@shell(a): {}<!-- think-sig: excluded -->" + closing,
+                "metadata": {"usage": {"reasoning_tokens": 17}},
+            }
+        ],
+    )
+    for enabled in (False, True):
+        t = read_transcript(path, include_reasoning=enabled)
+        (message,) = t.messages
+        assert message.is_reasoning and not message.tool_name
+        assert message.usage == {"reasoning_tokens": 17} and message.timestamp == t.started_at
+        assert ("Partial" in message.content) == enabled
+        assert "excluded" not in message.content
+    (group,) = analyze([path])["groups"]
+    assert group["visible"]["units"] == int(bool(closing))
