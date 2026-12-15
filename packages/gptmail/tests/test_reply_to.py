@@ -103,3 +103,53 @@ def test_reply_ignores_reply_to_outside_send_allowlist(
     )
     assert to_line == "To: Friend <friend@example.com>"
     assert "Reply-To" in output
+
+
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        ("Budget", "Re: Budget"),
+        ("RE: Budget", "RE: Budget"),
+        ("re: Budget", "re: Budget"),
+        ("Re:Budget", "Re:Budget"),
+        ("Re: Budget", "Re: Budget"),
+        ("Reminder: Budget", "Re: Reminder: Budget"),
+    ],
+)
+def test_reply_does_not_stack_the_re_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: str, expected: str
+) -> None:
+    email_dir = tmp_path / "email"
+    for subdir in ["inbox", "sent", "archive", "drafts", "filters"]:
+        (email_dir / subdir).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("EMAIL_ALLOWLIST", "friend@example.com")
+    monkeypatch.setenv("EMAIL_SEND_ALLOWLIST", "friend@example.com")
+    monkeypatch.setenv("AGENT_EMAIL", "test@example.com")
+    monkeypatch.setattr(gptmail_cli, "get_workspace_dir", lambda: tmp_path)
+
+    message_id = "<reply-subject@example.com>"
+    agent = AgentEmail(str(tmp_path), "test@example.com")
+    (email_dir / "inbox" / agent._format_filename(message_id)).write_text(
+        "\n".join(
+            [
+                "From: Friend <friend@example.com>",
+                "To: Bob <test@example.com>",
+                "Date: Tue, 08 Sep 2026 16:00:00 +0000",
+                f"Subject: {original}",
+                f"Message-ID: {message_id}",
+                "",
+                "What do you think?",
+            ]
+        )
+    )
+
+    result = CliRunner().invoke(gptmail_cli.cli, ["reply", message_id, "Answer."])
+    assert result.exit_code == 0, result.output
+    drafts = list((email_dir / "drafts").glob("*.md"))
+    assert len(drafts) == 1
+    subject_lines = [
+        line
+        for line in drafts[0].read_text().split("\n\n", 1)[0].splitlines()
+        if line.startswith("Subject:")
+    ]
+    assert subject_lines == [f"Subject: {expected}"]
