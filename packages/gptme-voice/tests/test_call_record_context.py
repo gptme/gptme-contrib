@@ -2,6 +2,7 @@
 
 import asyncio
 
+import pytest
 from gptme_voice.realtime.tool_bridge import GptmeToolBridge
 
 
@@ -551,6 +552,30 @@ def test_resumed_group_write_failure_does_not_abort_bridge(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "write_text", unwritable)
     assert server._start_bridge_call_group(caller) == group
     assert server._active_call_group_legs[group] == 1
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("no systemctl"), asyncio.CancelledError()]
+)
+def test_browser_group_start_releases_leg_when_schedule_cancel_fails(tmp_path, failure):
+    from gptme_voice.realtime.server import VoiceServer
+
+    server = VoiceServer(workspace=str(tmp_path))
+    server.state_dir = tmp_path
+    caller = "+46700000027"
+    server._pending_post_calls[caller] = "pending-unit"
+
+    def failing_cancel(unit):
+        raise failure
+
+    server._cancel_post_call_schedule = failing_cancel  # type: ignore[method-assign]
+
+    async def scenario():
+        with pytest.raises(type(failure)):
+            await server._start_browser_bridge_call_group(caller)
+
+    asyncio.run(scenario())
+    assert server._active_call_group_legs == {}
 
 
 def test_manifest_write_failure_preserves_final_archive_and_recent(
