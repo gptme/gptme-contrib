@@ -223,6 +223,42 @@ def test_mid_word_hash_does_not_hide_the_rest_of_the_line(repos):
     assert decision.violation and "gptme/gptme" in decision.violation
 
 
+def test_wrapped_merge_after_cd_is_judged_where_it_runs(repos):
+    # Behind sudo the merge has no --repo; it runs in gptme, not in bob.
+    cmd = f"cd {repos['gptme']} && sudo {_MERGE} 2"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "gptme/gptme" in decision.violation
+
+
+def test_force_push_inside_wrapped_bash_c_is_judged(repos):
+    cmd = f"sudo bash -c 'cd {repos['gptme']} && git push -f'"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "gptme/gptme" in decision.violation
+
+
+def test_bare_pushd_swaps_back_instead_of_going_home(repos):
+    # pushd X; bare pushd returns to bob, where the push is allowlisted.
+    cmd = f"pushd {repos['gptme']} && pushd && git push -f origin master"
+    assert check_scope_decision("shell", cmd, repos["bob"]).violation is None
+
+
+def test_graphql_query_read_from_file_is_judged(repos, tmp_path):
+    mutation = tmp_path / "m.graphql"
+    mutation.write_text('mutation{mergePullRequest(input:{pullRequestId:"PR_x"}){x}}')
+    query = tmp_path / "q.graphql"
+    query.write_text("query{viewer{login}}")
+    denied = check_scope_decision(
+        "shell", f"gh api graphql -F query=@{mutation}", repos["bob"]
+    )
+    assert denied.violation
+    for cmd in (f"gh api graphql --input {mutation}", "gh api graphql --input -"):
+        assert check_scope_decision("shell", cmd, repos["bob"]).violation, cmd
+    allowed = check_scope_decision(
+        "shell", f"gh api graphql -F query=@{query}", repos["bob"]
+    )
+    assert allowed.violation is None
+
+
 def test_cd_to_unknown_user_home_does_not_fail_closed(repos):
     # ``Path('~nosuchuser').expanduser()`` raises; an ordinary command must not
     # be denied as "scope check failed".

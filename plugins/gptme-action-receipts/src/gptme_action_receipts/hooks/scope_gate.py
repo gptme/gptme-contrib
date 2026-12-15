@@ -155,7 +155,11 @@ def _parse_repo_from_url(url: str) -> str | None:
 _UNRESOLVED = "<unresolved: {}>"
 _SEPARATORS = {";", "&&", "||", "|", "&", "|&", ";;", ";&"}
 _REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"}
+_OPERATORS = _SEPARATORS | _REDIRECTS | {"(", ")"}
+_OPERATORS_LONGEST = sorted(_OPERATORS, key=len, reverse=True)
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
+_RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
+_WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export"}
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _PULL_URL_RE = re.compile(
     r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
@@ -179,6 +183,19 @@ _GH_SCOPES = {
 Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
 
 
+def _split_operators(tok: str) -> list[str]:
+    """shlex fuses adjacent operator characters (``);``, ``)&&``) into one
+    token; split it into the operators the walk knows, longest first."""
+    if not tok or any(c not in "();<>|&" for c in tok) or tok in _OPERATORS:
+        return [tok]
+    out: list[str] = []
+    while tok:
+        op = next((o for o in _OPERATORS_LONGEST if tok.startswith(o)), tok[0])
+        out.append(op)
+        tok = tok[len(op) :]
+    return out
+
+
 def _tokenize(command: str) -> list[str] | None:
     """Split shell text into words and operators; None if it does not parse."""
     tokens: list[str] = []
@@ -192,7 +209,8 @@ def _tokenize(command: str) -> list[str] | None:
             # as an ordinary character: a real trailing comment only adds
             # words, it never hides a command.
             lex.commenters = ""
-            tokens.extend(lex)
+            for tok in lex:
+                tokens.extend(_split_operators(tok))
             tokens.append(";")
     except ValueError:  # unbalanced quotes, e.g. a multi-line string
         return None
@@ -341,11 +359,30 @@ _GH_API_GRAPHQL_MERGE = re.compile(
 )
 
 
+def _read_api_file(ref: str, cwd: Cwd) -> str | None:
+    """Text of a file ``gh api`` reads a body or field from; None if unknown."""
+    if not ref or ref == "-" or any(c in ref for c in "$`"):
+        return None
+    try:
+        path = Path(ref).expanduser()
+    except RuntimeError:
+        return None
+    if not path.is_absolute():
+        if not isinstance(cwd, Path):
+            return None
+        path = cwd / path
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            return f.read(1 << 20)
+    except OSError:
+        return None
+
+
 def _gh_api_action(
     args: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
     """(scope_key, repo) for a ``gh api`` call that merges or deletes."""
-    method, endpoint, fields, has_input = None, None, [], False
+    method, endpoint, fields, inputs = None, None, [], []
     i = 0
     while i < len(args):
         word = args[i]
@@ -367,7 +404,7 @@ def _gh_api_action(
             elif kind == "field":
                 fields.append(value)
             elif kind == "input":
-                has_input = True
+                inputs.append(value)
         elif not word.startswith("-") and endpoint is None:
             endpoint = word
         i += 1
@@ -375,11 +412,20 @@ def _gh_api_action(
         return None
     path = re.sub(r"^(?:https?://api\.github\.com)?/*", "", endpoint).split("?")[0]
     if path == "graphql":
+        # ``-F query=@file`` and ``--input file`` carry the query in a file;
+        # read it. One the gate cannot read (stdin, an unknown directory)
+        # could hold a merge, so it is unresolved.
+        refs = [f.split("=", 1)[1][1:] for f in fields if "=@" in f] + inputs
+        for ref in refs:
+            text = _read_api_file(ref, cwd)
+            if text is None:
+                return "merge_repos", _UNRESOLVED.format(f"gh api graphql from {ref}")
+            fields.append(text)
         if any(_GH_API_GRAPHQL_MERGE.search(f) for f in fields):
             # A node ID names no repo the gate can check.
             return "merge_repos", _UNRESOLVED.format("gh api graphql mergePullRequest")
         return None
-    method = method or ("POST" if fields or has_input else "GET")
+    method = method or ("POST" if fields or inputs else "GET")
     for want, pattern, scope_key in _GH_API_REST:
         m = re.fullmatch(pattern, path)
         if method != want or not m:
@@ -468,12 +514,22 @@ def _sensitive_actions(
             words = words[1:]
         if not words:
             return
+        if words[0] not in _WALKED:
+            # An unknown prefix (sudo, timeout 60, xargs -n1, ...) still runs
+            # the git/gh/shell command after it, in this directory.
+            for i, word in enumerate(words[1:], 1):
+                if word in _RUN_THROUGH:
+                    words = words[i:]
+                    break
         name, args = words[0], [w for w in words[1:] if w not in ("--", "-L", "-P")]
         if name == "cd":
             cwd = _chdir(cwd, args[0] if args else None)
         elif name == "pushd":
-            dirs.append(cwd)
-            cwd = _chdir(cwd, args[0] if args else None)
+            if args:
+                dirs.append(cwd)
+                cwd = _chdir(cwd, args[0])
+            elif dirs:  # bare pushd swaps the top two directories
+                cwd, dirs[-1] = dirs[-1], cwd
         elif name == "popd":
             cwd = dirs.pop() if dirs else _UNRESOLVED.format("popd")
         elif name == "export":
@@ -513,13 +569,14 @@ def _sensitive_actions(
 
 
 # End of one shell command: the fallback reads each pattern match up to here.
+_DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
 _SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
 
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
     (r"gh\s+(?:\S+\s+)*?pr\s+merge\b", "merge_repos", _extract_gh_repo),
     (
-        r"git\s+(?:\S+\s+)*?push\b(?=.*(?:--force(?:-[A-Za-z]+)*(?:[=\s;&|)]|$)|-[A-Za-z]*f[A-Za-z]*(?:[\s;&|)]|$)))",
+        r"git\s+(?:\S+\s+)*?push\b(?=.*(?:--force(?:-[A-Za-z]+)*(?:[=\s;&|)'\"`]|$)|-[A-Za-z]*f[A-Za-z]*(?:[\s;&|)'\"`]|$)))",
         "force_push_repos",
         _extract_git_push_repo,
     ),
@@ -684,7 +741,16 @@ def _check_scope_inner(
         if len(matches) > attributed[scope_key]:
             for m in matches:
                 segment = _SEGMENT_END_RE.split(target[m.start() :], maxsplit=1)[0]
-                actions.append((scope_key, extractor(segment, base)))
+                repo = extractor(segment, None)  # an explicit repo or URL
+                if repo is None:
+                    # Judging against ``base`` is only right if nothing moved
+                    # the shell first; after a cd the directory is unknown.
+                    repo = (
+                        _UNRESOLVED.format(segment.strip())
+                        if _DIR_CHANGE_RE.search(target)
+                        else extractor(segment, base)
+                    )
+                actions.append((scope_key, repo))
 
     for scope_key, repo in actions:
         if repo is None:
