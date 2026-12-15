@@ -1,0 +1,653 @@
+"""Call-scoped lookup_runner: FIFO, receipts, hangup, three-arm comparison."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+import pytest
+from gptme_voice.realtime.call_scoped_lookup import (
+    MAX_WAITING,
+    CallScopedLookup,
+    CompanionIdentity,
+    HangupPolicy,
+    RequestState,
+    maybe_wrap_lookup_runner,
+)
+from gptme_voice.realtime.conversation_link import ConversationLookup
+from gptme_voice.realtime.tool_bridge import ToolResult
+
+TOKEN_FILE = "secret.txt"
+TOKEN = "maple-42"
+Q1 = f"Read {TOKEN_FILE} and remember the token."
+Q2 = "What token did you just read?"
+
+
+@dataclass
+class _Clock:
+    t: float = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, dt: float) -> None:
+        self.t += dt
+
+
+def _identity(**overrides: str) -> CompanionIdentity:
+    data = {
+        "workspace": "/ws",
+        "call_group_id": "group-1",
+        "conversation_id": "conv-1",
+    }
+    data.update(overrides)
+    return CompanionIdentity(**data)
+
+
+class _FakeLookup:
+    """Synthetic executor used by the three arms.
+
+    Arm ``fresh_subprocess``: new process id, transcript tail only.
+    Arm ``conversation_lookup``: new session each query, shared conversation.
+    Arm ``call_scoped``: retained session plus conversation history.
+    """
+
+    def __init__(
+        self,
+        arm: str,
+        files: dict[str, str],
+        *,
+        delay_s: float = 0.0,
+        clock: _Clock | None = None,
+        session_ids: list[str] | None = None,
+    ) -> None:
+        self.arm = arm
+        self.files = files
+        self.delay_s = delay_s
+        self.clock = clock or _Clock()
+        self.conversation: list[tuple[str, str]] = []
+        self.transcript_tail: list[tuple[str, str]] = []
+        self.session_ids: list[str] = []
+        self.session_id: str | None = None
+        self.session_replaced = False
+        self.started: list[float] = []
+        self.calls = 0
+        self._issued = list(session_ids or [])
+        self._n = 0
+        self.inflight = 0
+        self.max_inflight = 0
+        self.current_query: str | None = None
+
+    def _next_session(self) -> str:
+        if self._n < len(self._issued):
+            sid = self._issued[self._n]
+        else:
+            sid = f"{self.arm}-{self._n}"
+        self._n += 1
+        return sid
+
+    async def __call__(
+        self,
+        task: str,
+        mode: str = "fast",
+        on_started=None,
+        on_progress=None,
+        on_completed=None,
+    ) -> ToolResult:
+        self.calls += 1
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        self.current_query = task
+        try:
+            if self.arm == "fresh_subprocess":
+                self.session_id = self._next_session()
+                self.session_replaced = False
+                context = list(self.transcript_tail)
+            elif self.arm == "conversation_lookup":
+                previous = self.session_id
+                self.session_id = self._next_session()
+                self.session_replaced = bool(previous and previous != self.session_id)
+                context = list(self.conversation)
+            else:
+                previous = self.session_id
+                if self.session_id is None:
+                    self.session_id = self._next_session()
+                    self.session_replaced = False
+                else:
+                    # Reconnect may replace a stale id.
+                    replacement = self._next_session()
+                    self.session_replaced = replacement != self.session_id
+                    self.session_id = (
+                        replacement if self.session_replaced else self.session_id
+                    )
+                context = list(self.conversation)
+            self.session_ids.append(self.session_id or "")
+            started = self.clock()
+            self.started.append(started)
+            if on_started is not None:
+                on_started(started)
+            if self.delay_s:
+                await asyncio.sleep(self.delay_s)
+            answer = self._answer(task, context)
+            if on_progress is not None:
+                on_progress(answer, self.clock())
+            self.conversation.append(("user", task))
+            self.conversation.append(("assistant", answer))
+            if on_completed is not None:
+                on_completed(0, self.clock())
+            return ToolResult(success=True, output=answer)
+        finally:
+            self.inflight -= 1
+            self.current_query = None
+
+    def _answer(self, task: str, context: list[tuple[str, str]]) -> str:
+        blob = "\n".join(f"{role}: {text}" for role, text in context)
+        if TOKEN_FILE in task:
+            return f"token={self.files[TOKEN_FILE]}"
+        if "token" in task.lower():
+            if TOKEN in blob or f"token={TOKEN}" in blob:
+                return f"token={TOKEN}"
+            return "I do not know the token."
+        return f"echo:{task}"
+
+
+def _adapter(
+    tmp_path: Path,
+    inner,
+    *,
+    clock: _Clock | None = None,
+    policy: HangupPolicy = HangupPolicy.COMPLETE_ACTIVE,
+    identity: CompanionIdentity | None = None,
+    hangup_grace_s: float = 1.0,
+) -> CallScopedLookup:
+    return CallScopedLookup(
+        identity=identity or _identity(),
+        inner=inner,
+        receipt_dir=tmp_path / "receipts",
+        hangup_policy=policy,
+        clock=clock or _Clock(),
+        hangup_grace_s=hangup_grace_s,
+        transcript_boundary=lambda: 2,
+    )
+
+
+def test_continuity_three_arms(tmp_path: Path) -> None:
+    files = {TOKEN_FILE: TOKEN}
+    reports = {}
+    for arm in ("fresh_subprocess", "conversation_lookup", "call_scoped"):
+        inner = _FakeLookup(
+            arm,
+            files,
+            session_ids=[f"{arm}-s1", f"{arm}-s1"] if arm == "call_scoped" else None,
+        )
+        if arm == "call_scoped":
+            runner = _adapter(tmp_path / arm, inner)
+        else:
+            runner = inner
+
+        async def run(r=runner):
+            q1 = await r(Q1)
+            q2 = await r(Q2)
+            return q1, q2
+
+        q1, q2 = asyncio.run(run())
+        reports[arm] = {
+            "q1": q1.output,
+            "q2": q2.output,
+            "q2_correct": TOKEN in (q2.output or ""),
+            "session_ids": list(inner.session_ids),
+        }
+
+    assert reports["fresh_subprocess"]["q1"].endswith(TOKEN)
+    assert reports["fresh_subprocess"]["q2_correct"] is False
+    assert reports["conversation_lookup"]["q2_correct"] is True
+    assert reports["call_scoped"]["q2_correct"] is True
+    assert (
+        reports["conversation_lookup"]["session_ids"][0]
+        != reports["conversation_lookup"]["session_ids"][1]
+    )
+    assert (
+        reports["call_scoped"]["session_ids"][0]
+        == reports["call_scoped"]["session_ids"][1]
+    )
+
+
+def test_queue_latency_three_arms(tmp_path: Path) -> None:
+    """Long work then two shorts: only the call-scoped arm owns a FIFO."""
+
+    async def run_arm(arm: str) -> dict:
+        inner = _FakeLookup(arm, {TOKEN_FILE: TOKEN}, delay_s=0.05)
+        runner: CallScopedLookup | _FakeLookup
+        if arm == "call_scoped":
+            runner = CallScopedLookup(
+                identity=_identity(),
+                inner=inner,
+                receipt_dir=tmp_path / arm / "receipts",
+                hangup_policy=HangupPolicy.COMPLETE_ACTIVE,
+                clock=time.monotonic,
+                hangup_grace_s=2.0,
+            )
+        else:
+            runner = inner
+        long = asyncio.create_task(runner("long-work"))
+        await asyncio.sleep(0.01)
+        t0 = asyncio.get_event_loop().time()
+        short1 = asyncio.create_task(runner("short-1"))
+        short2 = asyncio.create_task(runner("short-2"))
+        results = await asyncio.gather(long, short1, short2)
+        elapsed = [asyncio.get_event_loop().time() - t0]
+        return {
+            "max_inflight": inner.max_inflight,
+            "outputs": [r.output for r in results],
+            "elapsed": elapsed[0],
+            "inspect": runner.inspect() if isinstance(runner, CallScopedLookup) else [],
+        }
+
+    reports = {
+        arm: asyncio.run(run_arm(arm))
+        for arm in ("fresh_subprocess", "conversation_lookup", "call_scoped")
+    }
+    assert reports["fresh_subprocess"]["max_inflight"] > 1
+    assert reports["conversation_lookup"]["max_inflight"] > 1
+    assert reports["call_scoped"]["max_inflight"] == 1
+    queued = [
+        row
+        for row in reports["call_scoped"]["inspect"]
+        if row.query.startswith("short-")
+    ]
+    assert {row.queue_position for row in queued} <= {0, 1, 2}
+    assert any((row.queue_wait_s or 0) > 0 for row in queued)
+
+
+def test_busy_when_fifo_full(tmp_path: Path) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        if on_started:
+            on_started(0.0)
+        started.set()
+        await release.wait()
+        return ToolResult(success=True, output=task)
+
+    adapter = _adapter(tmp_path, inner)
+
+    async def run():
+        first = asyncio.create_task(adapter("active"))
+        await started.wait()
+        waiting = [
+            asyncio.create_task(adapter(f"wait-{i}")) for i in range(MAX_WAITING)
+        ]
+        await asyncio.sleep(0.01)
+        busy = await adapter("overflow")
+        release.set()
+        await first
+        await asyncio.gather(*waiting)
+        return busy
+
+    busy = asyncio.run(run())
+    assert busy.success is False
+    assert busy.error and busy.error.startswith("busy:")
+    overflow = [row for row in adapter.inspect() if row.query == "overflow"]
+    assert overflow and overflow[0].state is RequestState.BUSY
+
+
+def test_retry_reuses_request_identity(tmp_path: Path) -> None:
+    calls: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        calls.append(task)
+        started.set()
+        await release.wait()
+        return ToolResult(success=True, output="once")
+
+    adapter = _adapter(tmp_path, inner)
+
+    async def run():
+        first = asyncio.create_task(adapter.submit("same", request_id="req-0007"))
+        await started.wait()
+        second = asyncio.create_task(adapter.submit("same", request_id="req-0007"))
+        release.set()
+        return await asyncio.gather(first, second)
+
+    a, b = asyncio.run(run())
+    assert calls == ["same"]
+    assert a.output == b.output == "once"
+
+
+def test_hangup_wrap_up_cancels_active_and_defers_queue(tmp_path: Path) -> None:
+    started = asyncio.Event()
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        if on_progress:
+            on_progress("partial-from-long", 0.0)
+        started.set()
+        await asyncio.sleep(30)
+        return ToolResult(success=True, output="done")
+
+    adapter = _adapter(tmp_path, inner, policy=HangupPolicy.WRAP_UP)
+
+    async def run():
+        active = asyncio.create_task(adapter("long"))
+        await started.wait()
+        queued = asyncio.create_task(adapter("queued"))
+        await asyncio.sleep(0.01)
+        await adapter.hangup()
+        return await asyncio.gather(active, queued, return_exceptions=True)
+
+    asyncio.run(run())
+    states = {row.query: row.state for row in adapter.inspect()}
+    assert states["long"] is RequestState.CANCELLED
+    assert states["queued"] is RequestState.DEFERRED
+    long = next(row for row in adapter.inspect() if row.query == "long")
+    assert long.partial is True
+    assert adapter.status_snapshot()["admission_open"] is False
+
+
+def test_hangup_complete_active_finishes_running_and_defers_queue(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        started.set()
+        await asyncio.sleep(0.05)
+        return ToolResult(success=True, output=f"done:{task}")
+
+    adapter = _adapter(
+        tmp_path, inner, policy=HangupPolicy.COMPLETE_ACTIVE, hangup_grace_s=1.0
+    )
+
+    async def run():
+        active = asyncio.create_task(adapter("long"))
+        await started.wait()
+        queued = asyncio.create_task(adapter("queued"))
+        await asyncio.sleep(0.01)
+        await adapter.hangup()
+        return await asyncio.gather(active, queued)
+
+    active_result, queued_result = asyncio.run(run())
+    assert active_result.success and active_result.output == "done:long"
+    assert queued_result.success is False
+    states = {row.query: row.state for row in adapter.inspect()}
+    assert states["long"] is RequestState.COMPLETED
+    assert states["queued"] is RequestState.DEFERRED
+
+
+def test_transport_drop_is_not_hangup(tmp_path: Path) -> None:
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="ok")
+
+    adapter = _adapter(tmp_path, inner)
+
+    async def run():
+        await adapter.hangup(transport_drop=True)
+        return await adapter("after-drop")
+
+    result = asyncio.run(run())
+    assert result.success
+    assert adapter.status_snapshot()["admission_open"] is True
+
+
+def test_crashed_in_flight_receipt_is_interrupted_not_complete(tmp_path: Path) -> None:
+    identity = _identity()
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    (receipt_dir / "req-0003.json").write_text(
+        json.dumps(
+            {
+                **identity.as_dict(),
+                "request_id": "req-0003",
+                "query": "was-running",
+                "state": "running",
+                "queued_at": 1.0,
+                "started_at": 1.1,
+            }
+        )
+    )
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="new")
+
+    adapter = CallScopedLookup(
+        identity=identity, inner=inner, receipt_dir=receipt_dir, clock=_Clock()
+    )
+    recovered = {row.request_id: row for row in adapter.inspect()}
+    assert recovered["req-0003"].state is RequestState.INTERRUPTED
+    assert recovered["req-0003"].partial is True
+    assert "restarted" in (recovered["req-0003"].error or "")
+
+
+def test_inspect_does_not_rerun(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        calls.append(task)
+        return ToolResult(success=True, output="ok")
+
+    adapter = _adapter(tmp_path, inner)
+    asyncio.run(adapter("once"))
+    rows = adapter.inspect()
+    assert len(rows) == 1
+    adapter.inspect()
+    assert calls == ["once"]
+
+
+def test_cross_identity_reattach_fails(tmp_path: Path) -> None:
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="ok")
+
+    adapter = _adapter(tmp_path, inner)
+    assert adapter.allows(_identity()) is True
+    assert adapter.allows(_identity(call_group_id="other-group")) is False
+    assert adapter.allows(_identity(conversation_id="conv-other")) is False
+    assert adapter.allows(_identity(workspace="/other")) is False
+
+
+def test_session_replacement_is_recorded(tmp_path: Path) -> None:
+    inner = _FakeLookup(
+        "call_scoped",
+        {TOKEN_FILE: TOKEN},
+        session_ids=["s-live", "s-replaced"],
+    )
+    adapter = _adapter(tmp_path, inner)
+
+    async def run():
+        await adapter("first")
+        return await adapter("second")
+
+    asyncio.run(run())
+    rows = {row.query: row for row in adapter.inspect()}
+    assert rows["first"].session_id == "s-live"
+    assert rows["second"].session_replaced is True
+    assert rows["second"].session_id == "s-replaced"
+
+
+def test_receipts_are_durable_across_adapter_restart(tmp_path: Path) -> None:
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="fact")
+
+    first = _adapter(tmp_path, inner)
+    asyncio.run(first("remember"))
+    second = _adapter(tmp_path, inner)
+    rows = second.inspect()
+    assert rows[0].query == "remember"
+    assert rows[0].state is RequestState.COMPLETED
+    assert rows[0].result == "fact"
+
+
+def test_maybe_wrap_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="x")
+
+    monkeypatch.delenv("GPTME_VOICE_LOOKUP_MODE", raising=False)
+    assert (
+        maybe_wrap_lookup_runner(
+            inner,
+            workspace="/ws",
+            conversation_id="c",
+            call_group_id="g",
+            receipt_dir=tmp_path / "a",
+        )
+        is inner
+    )
+    monkeypatch.setenv("GPTME_VOICE_LOOKUP_MODE", "call_scoped")
+    wrapped = maybe_wrap_lookup_runner(
+        inner,
+        workspace="/ws",
+        conversation_id="c",
+        call_group_id="g",
+        receipt_dir=tmp_path / "b",
+    )
+    assert isinstance(wrapped, CallScopedLookup)
+
+
+def test_conversation_lookup_retains_session_id_on_reconnect() -> None:
+    issued = ["s-keep", "s-keep"]
+    seen_params: list[dict[str, str]] = []
+    queues: list[asyncio.Queue] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/events"):
+            seen_params.append(dict(request.url.params))
+            sid = issued[min(len(queues), len(issued) - 1)]
+
+            async def body():
+                queue: asyncio.Queue = asyncio.Queue()
+                queues.append(queue)
+                yield _sse(
+                    {"type": "connected", "session_id": sid, "generating": False}
+                )
+                while (event := await queue.get()) is not None:
+                    yield _sse(event)
+
+            return httpx.Response(200, content=body())
+        payload = json.loads(request.content)
+        kind = path.rsplit("/", 1)[-1]
+        queue = queues[-1]
+        if kind == "conv-1":
+            queue.put_nowait(
+                {
+                    "type": "message_added",
+                    "message": {"role": "user", "content": payload["content"]},
+                }
+            )
+        elif kind == "step":
+            queue.put_nowait({"type": "generation_started"})
+            queue.put_nowait(
+                {
+                    "type": "message_added",
+                    "message": {"role": "assistant", "content": "ok"},
+                }
+            )
+            queue.put_nowait({"type": "step_complete"})
+            queue.put_nowait(None)
+        return httpx.Response(200, json={})
+
+    async def run():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            lookup = ConversationLookup(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                client=client,
+                retain_session=True,
+            )
+            first = await lookup("one")
+            second = await lookup("two")
+            return first, second, lookup.session_id, lookup.session_replaced
+
+    first, second, session_id, replaced = asyncio.run(run())
+    assert first.success and second.success
+    assert session_id == "s-keep"
+    assert replaced is False
+    assert seen_params[0] == {}
+    assert seen_params[1] == {"session_id": "s-keep"}
+
+
+def _sse(event: dict) -> bytes:
+    return f"data: {json.dumps(event)}\n\n".encode()
+
+
+def test_browser_call_opt_in_uses_call_scoped_adapter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gptme_voice.realtime.conversation_link import ConversationContext
+    from gptme_voice.realtime.server import VoiceServer
+
+    from .voice_fakes import _DummyBrowserWebSocket, _FakeRealtimeClient
+
+    monkeypatch.setenv("GPTME_VOICE_LOOKUP_MODE", "call_scoped")
+    monkeypatch.setenv("GPTME_VOICE_STATE_DIR", str(tmp_path / "voice-state"))
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = "s3cret"
+    server.gptme_server_url = "http://127.0.0.1:5700"
+    server.gptme_server_key = "k"
+
+    async def _fetch(*args, **kwargs):
+        return ConversationContext(instructions=None, workspace=None)
+
+    bridges: list[dict] = []
+
+    class _RecordingBridge:
+        def __init__(self, *args, **kwargs) -> None:
+            bridges.append(kwargs)
+
+        async def handle_function_call(self, _name: str, _args: dict) -> None:
+            return None
+
+        def pending_task_ids(self) -> list[str]:
+            return []
+
+        def get_timings(self) -> list[dict[str, object]]:
+            return []
+
+    async def _build(*, caller_id: str, handoff_id: str | None) -> str:
+        return "You are Bob."
+
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+    websocket.query_params = {"conversation_id": "conv-1"}
+    websocket.headers = {"x-gptme-voice-secret": "s3cret"}
+    websocket.client = None
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.fetch_conversation_context", _fetch
+    )
+    monkeypatch.setattr(server, "_build_session_instructions", _build)
+    monkeypatch.setattr(
+        server, "_make_client", lambda _cfg, **_kw: _FakeRealtimeClient()
+    )
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _RecordingBridge)
+    asyncio.run(server.handle_browser_websocket(websocket))
+    assert bridges
+    runner = bridges[0]["lookup_runner"]
+    assert isinstance(runner, CallScopedLookup)
+    assert runner.identity.conversation_id == "conv-1"
+    assert runner.identity.call_group_id == "webui:conv-1"

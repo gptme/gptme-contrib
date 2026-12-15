@@ -30,6 +30,11 @@ from starlette.websockets import WebSocketDisconnect
 
 from . import gateway as _gw
 from . import server as _srv
+from .call_scoped_lookup import (
+    CallScopedLookup,
+    maybe_wrap_lookup_runner,
+    receipt_dir_for,
+)
 from .conversation_link import ConversationLookup
 from .resumable import ResumableSocket, _close_quietly
 
@@ -205,7 +210,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     typed_tasks: set[asyncio.Task[None]] = set()
     unknown_workspace: str | None = None  # private dir when the workspace is unknown
     same_workspace = True
-    lookup_runner: ConversationLookup | None = None
+    lookup_runner: ConversationLookup | CallScopedLookup | None = None
     tool_workspace = server.workspace
     heartbeat_task: asyncio.Task[None] | None = None
     usage_reporter: _gw.UsageReporter | None = None
@@ -277,11 +282,20 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             )
             # A gateway cannot run lookups itself: always in the conversation.
             if gateway is not None or _lookups_in_conversation():
-                lookup_runner = ConversationLookup(
-                    server_url=server_url,
-                    api_key=server_key,
+                lookup_runner = maybe_wrap_lookup_runner(
+                    ConversationLookup(
+                        server_url=server_url,
+                        api_key=server_key,
+                        conversation_id=conversation_id,
+                        before_lookup=live_sink.flush,
+                    ),
+                    workspace=tool_workspace or "",
                     conversation_id=conversation_id,
-                    before_lookup=live_sink.flush,
+                    call_group_id=f"webui:{conversation_id}",
+                    receipt_dir=receipt_dir_for(
+                        server.state_dir, f"webui:{conversation_id}"
+                    ),
+                    transcript_boundary=lambda: len(transcript),
                 )
         body_adapter = (
             None
@@ -476,6 +490,11 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         if usage_reporter is not None:
             # After the provider session is closed: no more replies to bill.
             await usage_reporter.aclose()
+        if isinstance(lookup_runner, CallScopedLookup):
+            try:
+                await lookup_runner.hangup()
+            except Exception:
+                _srv.logger.exception("call-scoped lookup hangup failed")
         if live_sink is not None:
             await live_sink.close()
         if unknown_workspace is not None:

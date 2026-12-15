@@ -487,6 +487,7 @@ class ConversationLookup:
         before_lookup: Callable[[], Awaitable[object]] | None = None,
         client: httpx.AsyncClient | None = None,
         timeouts: Mapping[str, float] | None = None,
+        retain_session: bool = False,
     ) -> None:
         self._server_url = server_url
         self._conversation_id = conversation_id
@@ -494,6 +495,11 @@ class ConversationLookup:
         self._before_lookup = before_lookup
         self._client = client
         self._timeouts = dict(timeouts or LOOKUP_TIMEOUT_SECONDS)
+        # Opt-in: reconnect with the last session_id instead of a fresh one.
+        # Default stays a new in-memory session per lookup (shared history).
+        self._retain_session = retain_session
+        self.session_id: str | None = None
+        self.session_replaced = False
 
     def _url(self, suffix: str = "") -> str:
         return _conversation_url(self._server_url, self._conversation_id, suffix)
@@ -513,9 +519,15 @@ class ConversationLookup:
         )
         session_id: str | None = None
         step = _StepState()
+        event_params: dict[str, str] = {}
+        if self._retain_session and self.session_id:
+            event_params["session_id"] = self.session_id
         try:
             async with client.stream(
-                "GET", self._url("/events"), headers=self._headers
+                "GET",
+                self._url("/events"),
+                headers=self._headers,
+                params=event_params or None,
             ) as resp:
                 resp.raise_for_status()
                 events = _EventPump(_sse_events(resp.aiter_lines()))
@@ -526,6 +538,12 @@ class ConversationLookup:
                     session_id = str(connected.get("session_id") or "")
                     if not session_id:
                         raise _LookupFailed("the server sent no session id")
+                    if self._retain_session:
+                        previous = self.session_id
+                        self.session_replaced = bool(
+                            previous and previous != session_id
+                        )
+                        self.session_id = session_id
                     if connected.get("generating"):
                         # Let a running text reply finish before adding to the chat.
                         await _next_event_of(events, _REPLY_DONE_EVENTS, deadline)

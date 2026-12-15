@@ -1,0 +1,632 @@
+"""Opt-in call-scoped lookup_runner: retained session, owned FIFO, receipts.
+
+Default lookups stay as they are. ``GPTME_VOICE_LOOKUP_MODE=call_scoped`` wraps
+a conversation-bound ``lookup_runner`` so one private conversation keeps a
+server ``session_id``, admits one active request plus a small FIFO, and writes
+durable hangup/result receipts. The gptme-server remains the executor.
+
+This is an experiment, not a production default. Hangup policy:
+``GPTME_VOICE_COMPANION_HANGUP_POLICY=complete_active|wrap_up``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from .tool_bridge import ToolResult
+
+MAX_WAITING = 2
+_REQUEST_ID_RE = re.compile(r"^req-(\d+)$")
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class HangupPolicy(str, Enum):
+    WRAP_UP = "wrap_up"
+    COMPLETE_ACTIVE = "complete_active"
+
+    @classmethod
+    def from_env(cls) -> HangupPolicy:
+        raw = os.environ.get("GPTME_VOICE_COMPANION_HANGUP_POLICY", "").strip().lower()
+        if raw == cls.WRAP_UP.value:
+            return cls.WRAP_UP
+        return cls.COMPLETE_ACTIVE
+
+
+class RequestState(str, Enum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    DEFERRED = "deferred"
+    BUSY = "busy"
+    INTERRUPTED = "interrupted"
+    UNKNOWN = "unknown"
+
+
+TERMINAL_STATES = frozenset(
+    {
+        RequestState.COMPLETED,
+        RequestState.CANCELLED,
+        RequestState.DEFERRED,
+        RequestState.BUSY,
+        RequestState.INTERRUPTED,
+        RequestState.UNKNOWN,
+    }
+)
+IN_FLIGHT_STATES = frozenset({RequestState.QUEUED, RequestState.RUNNING})
+
+
+@dataclass(frozen=True)
+class CompanionIdentity:
+    workspace: str
+    call_group_id: str
+    conversation_id: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "workspace": self.workspace,
+            "call_group_id": self.call_group_id,
+            "conversation_id": self.conversation_id,
+        }
+
+
+def lookup_mode() -> str:
+    return os.environ.get("GPTME_VOICE_LOOKUP_MODE", "conversation").strip().lower()
+
+
+def call_scoped_enabled() -> bool:
+    return lookup_mode() == "call_scoped"
+
+
+def safe_receipt_segment(value: str) -> str:
+    cleaned = _SAFE_ID_RE.sub("-", value).strip("-")
+    return cleaned or "unnamed"
+
+
+def receipt_dir_for(state_dir: Path, call_group_id: str) -> Path:
+    return Path(state_dir) / "companion-receipts" / safe_receipt_segment(call_group_id)
+
+
+@dataclass
+class RequestReceipt:
+    request_id: str
+    identity: CompanionIdentity
+    query: str
+    state: RequestState
+    session_id: str | None = None
+    session_replaced: bool = False
+    turn_boundary: int = 0
+    queue_position: int | None = None
+    queued_at: float = 0.0
+    started_at: float | None = None
+    completed_at: float | None = None
+    result: str | None = None
+    error: str | None = None
+    partial: bool = False
+
+    @property
+    def queue_wait_s(self) -> float | None:
+        if self.started_at is None:
+            return None
+        return round(self.started_at - self.queued_at, 4)
+
+    @property
+    def execution_s(self) -> float | None:
+        if self.started_at is None or self.completed_at is None:
+            return None
+        return round(self.completed_at - self.started_at, 4)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.identity.as_dict(),
+            "request_id": self.request_id,
+            "query": self.query,
+            "state": self.state.value,
+            "session_id": self.session_id,
+            "session_replaced": self.session_replaced,
+            "turn_boundary": self.turn_boundary,
+            "queue_position": self.queue_position,
+            "queued_at": self.queued_at,
+            "started_at": self.started_at,
+            "completed_at": self.completed_at,
+            "queue_wait_s": self.queue_wait_s,
+            "execution_s": self.execution_s,
+            "result": self.result,
+            "error": self.error,
+            "partial": self.partial,
+        }
+
+    @classmethod
+    def from_dict(cls, data: MappingLike) -> RequestReceipt:
+        identity = CompanionIdentity(
+            workspace=str(data.get("workspace") or ""),
+            call_group_id=str(data.get("call_group_id") or ""),
+            conversation_id=str(data.get("conversation_id") or ""),
+        )
+        try:
+            state = RequestState(str(data.get("state") or RequestState.UNKNOWN.value))
+        except ValueError:
+            state = RequestState.UNKNOWN
+        return cls(
+            request_id=str(data.get("request_id") or ""),
+            identity=identity,
+            query=str(data.get("query") or ""),
+            state=state,
+            session_id=_opt_str(data.get("session_id")),
+            session_replaced=bool(data.get("session_replaced")),
+            turn_boundary=int(data.get("turn_boundary") or 0),
+            queue_position=_opt_int(data.get("queue_position")),
+            queued_at=float(data.get("queued_at") or 0.0),
+            started_at=_opt_float(data.get("started_at")),
+            completed_at=_opt_float(data.get("completed_at")),
+            result=_opt_str(data.get("result")),
+            error=_opt_str(data.get("error")),
+            partial=bool(data.get("partial")),
+        )
+
+
+MappingLike = dict[str, Any]
+
+
+def _opt_str(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text if text else None
+
+
+def _opt_int(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float | str):
+        return int(value)
+    return None
+
+
+def _opt_float(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, int | float):
+        return float(value)
+    if isinstance(value, str):
+        return float(value)
+    return None
+
+
+@dataclass
+class _Request:
+    receipt: RequestReceipt
+    gate: asyncio.Event = field(default_factory=asyncio.Event)
+    inner_task: asyncio.Task[ToolResult] | None = None
+    result: ToolResult | None = None
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class CallScopedLookup:
+    """lookup_runner adapter: one owner, bounded FIFO, durable receipts."""
+
+    def __init__(
+        self,
+        *,
+        identity: CompanionIdentity,
+        inner: Callable[..., Awaitable[ToolResult]],
+        receipt_dir: Path,
+        hangup_policy: HangupPolicy | None = None,
+        max_waiting: int = MAX_WAITING,
+        hangup_grace_s: float = 30.0,
+        clock: Callable[[], float] | None = None,
+        transcript_boundary: Callable[[], int] | None = None,
+    ) -> None:
+        self.identity = identity
+        self.inner = inner
+        self.receipt_dir = Path(receipt_dir)
+        self.receipt_dir.mkdir(parents=True, exist_ok=True)
+        self.hangup_policy = hangup_policy or HangupPolicy.from_env()
+        self.max_waiting = max_waiting
+        self.hangup_grace_s = hangup_grace_s
+        self._now = clock or time.monotonic
+        self._transcript_boundary = transcript_boundary or (lambda: 0)
+        self._lock = asyncio.Lock()
+        self._admission_open = True
+        self._hung_up = False
+        self._seq = 0
+        self._active: _Request | None = None
+        self._waiting: list[_Request] = []
+        self._by_id: dict[str, _Request] = {}
+        self._recover_crashed_in_flight()
+
+    def allows(self, identity: CompanionIdentity) -> bool:
+        return identity == self.identity
+
+    def inspect(self) -> list[RequestReceipt]:
+        """Post-call inspector: durable states only; never reruns work."""
+        receipts = [row.receipt for row in self._by_id.values()]
+        on_disk = {row.request_id: row for row in receipts}
+        for path in sorted(self.receipt_dir.glob("req-*.json")):
+            try:
+                loaded = RequestReceipt.from_dict(json.loads(path.read_text()))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if loaded.identity != self.identity:
+                continue
+            on_disk[loaded.request_id] = loaded
+        return sorted(on_disk.values(), key=lambda row: row.request_id)
+
+    def status_snapshot(self) -> dict[str, Any]:
+        active = self._active.receipt if self._active is not None else None
+        return {
+            "admission_open": self._admission_open,
+            "hung_up": self._hung_up,
+            "active": None
+            if active is None
+            else {
+                "request_id": active.request_id,
+                "state": active.state.value,
+                "query": active.query[:120],
+            },
+            "waiting": [
+                {
+                    "request_id": req.receipt.request_id,
+                    "queue_position": req.receipt.queue_position,
+                    "query": req.receipt.query[:80],
+                }
+                for req in self._waiting
+            ],
+            "waiting_count": len(self._waiting),
+        }
+
+    async def __call__(
+        self,
+        task: str,
+        mode: str = "fast",
+        on_started: Callable[[float], None] | None = None,
+        on_progress: Callable[[str, float], None] | None = None,
+        on_completed: Callable[[int, float], None] | None = None,
+    ) -> ToolResult:
+        return await self.submit(
+            task,
+            mode=mode,
+            on_started=on_started,
+            on_progress=on_progress,
+            on_completed=on_completed,
+        )
+
+    async def submit(
+        self,
+        task: str,
+        *,
+        request_id: str | None = None,
+        mode: str = "fast",
+        on_started: Callable[[float], None] | None = None,
+        on_progress: Callable[[str, float], None] | None = None,
+        on_completed: Callable[[int, float], None] | None = None,
+    ) -> ToolResult:
+        async with self._lock:
+            reused = self._reuse_locked(task, request_id)
+            if reused is not None:
+                wait_for = reused
+            else:
+                wait_for = None
+                admitted = self._admit_locked(task, request_id)
+                if isinstance(admitted, ToolResult):
+                    return admitted
+                req = admitted
+        if wait_for is not None:
+            await wait_for.done.wait()
+            return wait_for.result or _result_from_receipt(wait_for.receipt)
+        assert req is not None
+        if req.receipt.state is RequestState.QUEUED:
+            await req.gate.wait()
+            if req.receipt.state is RequestState.DEFERRED:
+                req.done.set()
+                return _result_from_receipt(req.receipt)
+        return await self._run(req, mode, on_started, on_progress, on_completed)
+
+    async def hangup(self, *, transport_drop: bool = False) -> None:
+        """Real hangup closes admission. A transient drop/rejoin is not hangup."""
+        if transport_drop:
+            return
+        async with self._lock:
+            self._admission_open = False
+            self._hung_up = True
+            active = self._active
+            waiting = list(self._waiting)
+            self._waiting.clear()
+            for req in waiting:
+                req.receipt.state = RequestState.DEFERRED
+                req.receipt.completed_at = self._now()
+                req.receipt.error = "deferred: call hung up before admission"
+                self._persist(req.receipt)
+                req.gate.set()
+                req.done.set()
+                req.result = _result_from_receipt(req.receipt)
+        if active is None:
+            return
+        if self.hangup_policy is HangupPolicy.WRAP_UP:
+            if active.inner_task is not None and not active.inner_task.done():
+                active.inner_task.cancel()
+            return
+        if active.inner_task is None:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(active.inner_task), timeout=self.hangup_grace_s
+            )
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if not active.inner_task.done():
+                active.inner_task.cancel()
+
+    def _reuse_locked(self, task: str, request_id: str | None) -> _Request | None:
+        if request_id and request_id in self._by_id:
+            existing = self._by_id[request_id]
+            if existing.receipt.state in IN_FLIGHT_STATES:
+                return existing
+            if existing.receipt.state in TERMINAL_STATES:
+                existing.result = existing.result or _result_from_receipt(
+                    existing.receipt
+                )
+                existing.done.set()
+                return existing
+        for req in [self._active, *self._waiting]:
+            if req is None:
+                continue
+            if (
+                req.receipt.query == task
+                and req.receipt.state in IN_FLIGHT_STATES
+                and request_id is None
+            ):
+                return req
+        return None
+
+    def _admit_locked(self, task: str, request_id: str | None) -> _Request | ToolResult:
+        if not self._admission_open:
+            receipt = self._new_receipt(
+                task, request_id, RequestState.DEFERRED, error="deferred: call hung up"
+            )
+            self._persist(receipt)
+            return _result_from_receipt(receipt)
+        if self._active is not None and len(self._waiting) >= self.max_waiting:
+            snapshot = self.status_snapshot()
+            receipt = self._new_receipt(
+                task,
+                request_id,
+                RequestState.BUSY,
+                error=(
+                    "busy: active="
+                    f"{snapshot['active']['request_id'] if snapshot['active'] else 'none'}"
+                    f" waiting={snapshot['waiting_count']} current="
+                    f"{snapshot['active']['state'] if snapshot['active'] else 'none'}"
+                ),
+            )
+            self._persist(receipt)
+            return _result_from_receipt(receipt)
+        req = _Request(receipt=self._new_receipt(task, request_id, RequestState.QUEUED))
+        self._by_id[req.receipt.request_id] = req
+        if self._active is None:
+            req.receipt.state = RequestState.RUNNING
+            req.receipt.queue_position = 0
+            req.gate.set()
+            self._active = req
+        else:
+            req.receipt.queue_position = len(self._waiting) + 1
+            self._waiting.append(req)
+        self._persist(req.receipt)
+        return req
+
+    def _new_receipt(
+        self,
+        task: str,
+        request_id: str | None,
+        state: RequestState,
+        *,
+        error: str | None = None,
+    ) -> RequestReceipt:
+        if not request_id:
+            self._seq += 1
+            request_id = f"req-{self._seq:04d}"
+        else:
+            match = _REQUEST_ID_RE.match(request_id)
+            if match:
+                self._seq = max(self._seq, int(match.group(1)))
+        now = self._now()
+        completed = now if state in TERMINAL_STATES else None
+        return RequestReceipt(
+            request_id=request_id,
+            identity=self.identity,
+            query=task,
+            state=state,
+            turn_boundary=int(self._transcript_boundary()),
+            queued_at=now,
+            started_at=now if state is RequestState.RUNNING else None,
+            completed_at=completed,
+            error=error,
+        )
+
+    async def _run(
+        self,
+        req: _Request,
+        mode: str,
+        on_started: Callable[[float], None] | None,
+        on_progress: Callable[[str, float], None] | None,
+        on_completed: Callable[[int, float], None] | None,
+    ) -> ToolResult:
+        req.receipt.state = RequestState.RUNNING
+        req.receipt.started_at = self._now()
+        self._persist(req.receipt)
+
+        async with self._lock:
+            if self._hung_up and self.hangup_policy is HangupPolicy.WRAP_UP:
+                return await self._finish_cancelled(req, on_completed)
+
+        def _progress(line: str, emitted_at: float) -> None:
+            req.receipt.result = line
+            req.receipt.partial = True
+            if on_progress is not None:
+                on_progress(line, emitted_at)
+
+        inner_task = asyncio.create_task(
+            self._invoke_inner(req, mode, on_started, _progress, on_completed)
+        )
+        req.inner_task = inner_task
+        async with self._lock:
+            if self._hung_up and self.hangup_policy is HangupPolicy.WRAP_UP:
+                inner_task.cancel()
+        try:
+            result = await inner_task
+        except asyncio.CancelledError:
+            return await self._finish_cancelled(req, on_completed)
+        req.receipt.completed_at = self._now()
+        req.receipt.session_id = getattr(
+            self.inner, "session_id", req.receipt.session_id
+        )
+        req.receipt.session_replaced = bool(
+            getattr(self.inner, "session_replaced", req.receipt.session_replaced)
+        )
+        if result.success:
+            req.receipt.state = RequestState.COMPLETED
+            req.receipt.result = result.output
+            req.receipt.partial = False
+            req.receipt.error = None
+        else:
+            req.receipt.state = RequestState.UNKNOWN
+            req.receipt.error = result.error or "lookup failed"
+            req.receipt.result = result.output or req.receipt.result
+            req.receipt.partial = bool(req.receipt.result)
+        self._persist(req.receipt)
+        req.result = result
+        req.done.set()
+        await self._clear_active(req)
+        return result
+
+    async def _finish_cancelled(
+        self,
+        req: _Request,
+        on_completed: Callable[[int, float], None] | None,
+    ) -> ToolResult:
+        req.receipt.state = RequestState.CANCELLED
+        req.receipt.completed_at = self._now()
+        req.receipt.partial = True
+        req.receipt.error = req.receipt.error or "cancelled on hangup"
+        self._persist(req.receipt)
+        req.result = _result_from_receipt(req.receipt)
+        req.done.set()
+        await self._clear_active(req)
+        if on_completed is not None:
+            on_completed(130, self._now())
+        return req.result
+
+    async def _invoke_inner(
+        self,
+        req: _Request,
+        mode: str,
+        on_started: Callable[[float], None] | None,
+        on_progress: Callable[[str, float], None] | None,
+        on_completed: Callable[[int, float], None] | None,
+    ) -> ToolResult:
+        return await self.inner(
+            req.receipt.query,
+            mode=mode,
+            on_started=on_started,
+            on_progress=on_progress,
+            on_completed=on_completed,
+        )
+
+    async def _clear_active(self, req: _Request) -> None:
+        async with self._lock:
+            if self._active is req:
+                self._active = None
+            if self._hung_up:
+                return
+            if self._waiting and self._active is None:
+                nxt = self._waiting.pop(0)
+                for index, waiting in enumerate(self._waiting, start=1):
+                    waiting.receipt.queue_position = index
+                    self._persist(waiting.receipt)
+                nxt.receipt.state = RequestState.RUNNING
+                nxt.receipt.queue_position = 0
+                self._active = nxt
+                nxt.gate.set()
+
+    def _persist(self, receipt: RequestReceipt) -> None:
+        path = self.receipt_dir / f"{receipt.request_id}.json"
+        tmp = path.with_suffix(".json.tmp")
+        payload = json.dumps(receipt.to_dict(), indent=2) + "\n"
+        tmp.write_text(payload)
+        tmp.replace(path)
+
+    def _recover_crashed_in_flight(self) -> None:
+        """In-flight receipts after a restart are interrupted, not complete."""
+        for path in sorted(self.receipt_dir.glob("req-*.json")):
+            try:
+                loaded = RequestReceipt.from_dict(json.loads(path.read_text()))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if loaded.identity != self.identity:
+                continue
+            match = _REQUEST_ID_RE.match(loaded.request_id)
+            if match:
+                self._seq = max(self._seq, int(match.group(1)))
+            if loaded.state in IN_FLIGHT_STATES:
+                loaded.state = RequestState.INTERRUPTED
+                loaded.completed_at = loaded.completed_at or self._now()
+                loaded.partial = True
+                loaded.error = "interrupted: worker restarted before completion"
+                self._persist(loaded)
+            parked = _Request(receipt=loaded)
+            parked.gate.set()
+            parked.done.set()
+            parked.result = _result_from_receipt(loaded)
+            self._by_id[loaded.request_id] = parked
+
+
+def _result_from_receipt(receipt: RequestReceipt) -> ToolResult:
+    if receipt.state is RequestState.COMPLETED:
+        return ToolResult(success=True, output=receipt.result or "")
+    return ToolResult(
+        success=False,
+        output=receipt.result or "",
+        error=receipt.error or receipt.state.value,
+    )
+
+
+def maybe_wrap_lookup_runner(
+    inner: Any,
+    *,
+    workspace: str,
+    conversation_id: str,
+    call_group_id: str,
+    receipt_dir: Path,
+    transcript_boundary: Callable[[], int] | None = None,
+    hangup_policy: HangupPolicy | None = None,
+) -> Any:
+    """Return *inner* unless ``GPTME_VOICE_LOOKUP_MODE=call_scoped``."""
+    if not call_scoped_enabled():
+        return inner
+    if getattr(inner, "_retain_session", None) is not None:
+        inner._retain_session = True
+    return CallScopedLookup(
+        identity=CompanionIdentity(
+            workspace=workspace,
+            call_group_id=call_group_id,
+            conversation_id=conversation_id,
+        ),
+        inner=inner,
+        receipt_dir=receipt_dir,
+        hangup_policy=hangup_policy,
+        transcript_boundary=transcript_boundary,
+    )
