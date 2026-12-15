@@ -29,6 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
 from .gptme_tool_calls import (
     has_tool_format_call,
@@ -666,17 +667,6 @@ def _ordered_deliverable_details(
         detail_by_value,
         fallback_evidence={"source": "projection_fallback"},
     )
-
-
-def _as_int(value: object) -> int | None:
-    """Return integer token counters without accepting bools or lossy floats."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return None
 
 
 # Regex to extract `--repo OWNER/REPO` from a `gh` command string.
@@ -2618,32 +2608,22 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
         rec_type = record.get("type")
 
         if rec_type == "assistant":
-            msg = record.get("message", {})
+            msg = record.get("message")
+            if not isinstance(msg, dict):
+                prev_usage_key = None
+                continue
             usage = msg.get("usage") or {}
-            turn_input = _as_int(usage.get("input_tokens")) or 0
-            turn_output = _as_int(usage.get("output_tokens")) or 0
-            turn_cache_create = _as_int(usage.get("cache_creation_input_tokens")) or 0
-            turn_cache_read = _as_int(usage.get("cache_read_input_tokens")) or 0
+            counts = CCUsage.parse(usage)
+            turn_input = counts.input_tokens or 0
+            turn_output = counts.output_tokens or 0
+            turn_cache_create = counts.cache_creation_tokens or 0
+            turn_cache_read = counts.cache_read_tokens or 0
             turn_context = turn_input + turn_cache_create + turn_cache_read
 
-            # A duplicate content block of the same response must not multiply
-            # the token totals, but per-turn metadata (model, stop_reason,
-            # context) is still accumulated so a differing field on a later
-            # block is not silently lost.
-            message_id = msg.get("id")
-            is_duplicate = False
-            if isinstance(message_id, str) and message_id:
-                dedup_key = (
-                    message_id,
-                    turn_input,
-                    turn_output,
-                    turn_cache_create,
-                    turn_cache_read,
-                )
-                is_duplicate = dedup_key == prev_usage_key
-                prev_usage_key = dedup_key
-            else:
-                prev_usage_key = None
+            # Repeated blocks can still supply model or stop metadata.
+            dedup_key = counts.key(msg.get("id"))
+            is_duplicate = dedup_key is not None and dedup_key == prev_usage_key
+            prev_usage_key = dedup_key
 
             if not is_duplicate:
                 per_turn_input += turn_input
