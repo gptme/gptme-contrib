@@ -1056,6 +1056,7 @@ class VoiceServer:
         # from the same number are serialized via `_call_end_locks` so a
         # last-writer cannot drop a sibling archive path.
         self._pending_call_groups: dict[str, str] = {}
+        self._active_call_group_legs: dict[str, int] = {}
         self._call_end_locks: dict[str, asyncio.Lock] = {}
         # Caller-scoped prior-leg subagent timings, filled when a resume
         # record is consumed and taken when that caller's ToolBridge is built.
@@ -1671,7 +1672,9 @@ class VoiceServer:
                 else caller_id
             ),
             "archive_record_paths": [str(path) for path in merged_paths],
-            "closes_at": closes_at,
+            "closes_at": (
+                None if self._active_call_group_legs.get(call_group_id) else closes_at
+            ),
             "updated_at": now,
         }
         if status == "closed":
@@ -2395,6 +2398,8 @@ class VoiceServer:
 
         self._pending_archive_records[caller_id] = deduped_record_paths
         call_group_id = self._open_call_group(caller_id, deduped_record_paths)
+        if call_group_id and self._active_call_group_legs.get(call_group_id):
+            return  # Keep the archive batch; the last active leg schedules it.
         if self._call_group_hold_seconds() == 0 and call_group_id:
             self._close_call_group(caller_id, deduped_record_paths)
 
@@ -2621,6 +2626,13 @@ class VoiceServer:
         )
         from .call_group import retain_bridge_call_group
 
+        bridge_group = getattr(tool_bridge, "call_group_id", None)
+        if bridge_group:
+            remaining = self._active_call_group_legs.get(bridge_group, 0) - 1
+            if remaining > 0:
+                self._active_call_group_legs[bridge_group] = remaining
+            else:
+                self._active_call_group_legs.pop(bridge_group, None)
         call_group_id, pending_record_paths = retain_bridge_call_group(
             self,
             caller_id,

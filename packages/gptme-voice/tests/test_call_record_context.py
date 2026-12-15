@@ -460,3 +460,80 @@ def test_resumed_group_cannot_expire_until_active_leg_ends(tmp_path, monkeypatch
         assert server._call_group_is_closed(manifest, now=clock[0] + 300)
 
     asyncio.run(scenario())
+
+
+def test_overlapping_active_legs_delay_followup_until_last_hangup(
+    tmp_path, monkeypatch
+):
+    from gptme_voice.realtime import server as server_module
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        clock = [1000.0]
+        monkeypatch.setattr(server_module.time, "time", lambda: clock[0])
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+        server.resume_window_seconds = 300
+        server.post_call_command = "fake-dispatch"
+        dispatched = []
+
+        async def dispatch(caller, paths, **kwargs):
+            dispatched.append(list(paths))
+
+        server._run_post_call_command = dispatch
+        caller = "+46700000025"
+        first = GptmeToolBridge(call_group_id=server._start_bridge_call_group(caller))
+        second = GptmeToolBridge(call_group_id=server._start_bridge_call_group(caller))
+        assert first.call_group_id == second.call_group_id
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="first overlap")],
+            metadata={},
+            tool_bridge=first,
+        )
+        clock[0] += 600
+        manifest = server._read_call_group_manifest(first.call_group_id)
+        assert not server._call_group_is_closed(manifest)
+        assert dispatched == []
+        await server._on_call_end(
+            caller_id=caller,
+            source="twilio",
+            transcript=[TranscriptTurn(role="user", text="second overlap")],
+            metadata={},
+            tool_bridge=second,
+        )
+        assert len(dispatched) == 1
+        assert len(dispatched[0]) == 2
+        final = server._load_recent_call(caller)
+        assert final.call_group_id == first.call_group_id
+        manifest = server._read_call_group_manifest(final.call_group_id)
+        assert manifest["closes_at"] == clock[0] + server._call_group_hold_seconds()
+        assert server._call_group_is_closed(manifest, now=manifest["closes_at"])
+
+    asyncio.run(scenario())
+
+
+def test_resumed_group_write_failure_does_not_abort_bridge(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from gptme_voice.realtime.server import VoiceServer
+
+    server = VoiceServer(workspace=str(tmp_path))
+    server.state_dir = tmp_path
+    caller = "+46700000026"
+    group = "existing-group"
+    server._pending_call_groups[caller] = group
+    manifest_path = server._write_call_group_manifest(
+        caller_id=caller, call_group_id=group, record_paths=[]
+    )
+    original = Path.write_text
+
+    def unwritable(path, *args, **kwargs):
+        if path == manifest_path:
+            raise PermissionError("read-only manifest")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", unwritable)
+    assert server._start_bridge_call_group(caller) == group
+    assert server._active_call_group_legs[group] == 1

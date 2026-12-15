@@ -1,6 +1,7 @@
 """Call-start identities for recorded subagent logs."""
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,9 +28,15 @@ def start_bridge_call_group(server: "VoiceServer", caller_id: str) -> str:
         # fresh hold window through retain_bridge_call_group/_schedule_post_call.
         manifest["closes_at"] = None
         manifest["updated_at"] = time.time()
-        server._call_group_manifest_path(group).write_text(
-            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
-        )
+        try:
+            server._call_group_manifest_path(group).write_text(
+                json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+            )
+        except OSError:
+            logging.getLogger(__name__).exception("Failed to suspend call-group expiry")
+    server._active_call_group_legs[group] = (
+        server._active_call_group_legs.get(group, 0) + 1
+    )
     return group
 
 
