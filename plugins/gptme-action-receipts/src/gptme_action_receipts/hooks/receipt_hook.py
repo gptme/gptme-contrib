@@ -81,7 +81,7 @@ def _make_receipt(
             os.environ.get("GPTME_MODEL") or os.environ.get("CC_MODEL") or "unknown"
         ),
         "action_type": tool_name,
-        "target": target,
+        "target": target[:512],
         "workspace": str(workspace) if workspace else None,
         "timestamp": ts,
         "denied": denied,
@@ -93,15 +93,30 @@ def _make_receipt(
 
 
 def _target_descriptor(tool_use: object) -> str:
-    """Return a bounded action target without logging file-write bodies."""
+    """Return the action target without logging file-write bodies.
+
+    Tool-format (function-calling) calls carry their arguments in ``kwargs``
+    and have neither ``args`` nor ``content``; reading only those two gave an
+    empty target, so the scope gate never saw ``gh pr merge`` from such a call.
+    The full text is returned so the gate checks all of it; the receipt
+    truncates it.
+    """
     tool_name = getattr(tool_use, "tool", "unknown") or "unknown"
     args = getattr(tool_use, "args", None) or []
+    kwargs = getattr(tool_use, "kwargs", None) or {}
 
     if tool_name in _PATH_TARGET_TOOLS:
-        return str(args[0])[:512].strip() if args else ""
+        raw = args[0] if args else kwargs.get("path") or kwargs.get("filename")
+        return str(raw or "").strip()
 
-    raw_content = getattr(tool_use, "content", "") or ""
-    return raw_content[:512].strip()
+    raw_content = getattr(tool_use, "content", None) or ""
+    if not raw_content:
+        for key in ("command", "code"):
+            value = kwargs.get(key)
+            if isinstance(value, str) and value:
+                raw_content = value
+                break
+    return raw_content.strip()
 
 
 def _receipt_pre(
