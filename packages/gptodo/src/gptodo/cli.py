@@ -294,6 +294,26 @@ def cli(verbose, tasks_dir):
         click.get_current_context().call_on_close(_restore_tasks_dir_env)
 
 
+def _gate_receipt_line(task: TaskInfo) -> str | None:
+    """The last ``gate sweep`` receipt for *task*, or a never-checked note for a gate."""
+    from gptodo.gate_sweep import task_receipt_line
+
+    return task_receipt_line(task)
+
+
+def _add_gate_rows(table: Table, task: TaskInfo) -> None:
+    raw = task.metadata.get("gate")
+    if isinstance(raw, dict):
+        parts = [str(raw.get("kind", "?"))]
+        for field in ("ref", "actor", "deadline", "on_timeout", "escalated"):
+            if raw.get(field) is not None:
+                parts.append(f"{field}={raw[field]}")
+        table.add_row("Gate", " ".join(parts))
+    receipt = _gate_receipt_line(task)
+    if receipt:
+        table.add_row("Gate check", receipt)
+
+
 @cli.command("show")
 @click.argument("task_id", required=False)
 @click.option("--render/--raw", default=False, help="Render markdown content")
@@ -418,6 +438,7 @@ def show(task_id, render=False, tasks_dir: Path | None = None):
         table.add_row("Issues", ", ".join(task.issues))
     if task.success_criterion:
         table.add_row("Success Criterion", task.success_criterion)
+    _add_gate_rows(table, task)
 
     # Print metadata table
     console.print("\n[bold]Task Metadata:[/]")
@@ -576,6 +597,9 @@ def explain_readiness(task_id: str) -> None:
     console.print(f"\n[bold]Task:[/] {task.name}")
     console.print(f"[bold]File:[/] {task.path.relative_to(repo_root)}")
     console.print(f"[bold]State:[/] {task.state or 'unknown'}")
+    _receipt_line = _gate_receipt_line(task)
+    if _receipt_line:
+        console.print(f"[bold]Gate check:[/] {_receipt_line}")
     console.print()
     console.print("[bold]Readiness filters:[/]")
 
@@ -2438,6 +2462,12 @@ def check_waiting(fix: bool, verbose: bool):
             pending_count += 1
             console.print(f"[yellow]⏳ {task_store_key(task)}[/]: {status_str}")
 
+    gated = [t for t in all_tasks if t.state == "waiting" and "gate" in t.metadata]
+    if gated:
+        console.print("\n[bold]Gate receipts (gptodo gate sweep):[/]")
+        for task in gated:
+            console.print(f"  {task_store_key(task)}: {_gate_receipt_line(task)}")
+
     # Summary
     console.print("\n[bold]Summary:[/]")
     console.print(f"  Resolved: [green]{resolved_count}[/]")
@@ -2690,6 +2720,74 @@ def gate_watch(task_id: str, follow: bool, once: bool, timeout_: str, interval: 
     if rc == 124:
         click.echo(f"timeout: {task_id} still waiting after {timeout_}", err=True)
     sys.exit(rc)
+
+
+@gate_group.command("sweep")
+@click.option(
+    "--apply",
+    is_flag=True,
+    help="Release resolved gates and execute on_timeout (default: report only).",
+)
+@click.option(
+    "--event-interval",
+    default="15m",
+    show_default=True,
+    help="Minimum interval for event, task-dependency and legacy checks.",
+)
+@click.option("--force", is_flag=True, help="Ignore --event-interval for this run.")
+@click.option("--json", "output_json", is_flag=True, help="Print the receipts as JSON.")
+def gate_sweep_cmd(apply: bool, event_interval: str, force: bool, output_json: bool) -> None:
+    """Evaluate waiting gates once; --apply acts. Unknown checks never time out.
+    pr/issue gates resolve through one batched GraphQL query, time gates at
+    the deadline, task gates on their dependencies, event gates through the
+    authored probe (rate-limited per task). A resolved gate releases the task
+    to todo. A passed deadline runs on_timeout: ``default`` (reversible gates
+    only) releases with the default as next_action, ``escalate`` reports once
+    and stamps gate.escalated, ``drop`` cancels with a notice in the body.
+
+    Receipts in state/gate-receipts.json appear in show/explain/check-waiting.
+    """
+    import dataclasses
+    from datetime import timedelta
+
+    from gptodo.gate_sweep import sweep
+
+    interval = timedelta(seconds=_parse_duration(event_interval))
+    tasks_dir = find_repo_root(Path.cwd()) / "tasks"
+    receipts = sweep(tasks_dir, apply=apply, event_interval=interval, force=force)
+    if output_json:
+        click.echo(json.dumps([dataclasses.asdict(r) for r in receipts], indent=2))
+        return
+    if not receipts:
+        click.echo("No waiting tasks.")
+        return
+    for r in receipts:
+        action = ""
+        if r.action:
+            action = f" -> {r.action}" + (
+                "" if r.applied else (" (failed)" if apply else " (dry run)")
+            )
+        click.echo(f"{r.result:<11} {r.task}{action}: {r.detail} [{r.source}]")
+    acted = sum(1 for r in receipts if r.applied)
+    pending = sum(1 for r in receipts if r.action and not r.applied)
+    click.echo(f"{len(receipts)} waiting task(s); {acted} acted on; {pending} action(s) pending")
+
+
+@cli.command("triage")
+@click.option("--json", "output_json", is_flag=True, help="Print findings as JSON.")
+def triage_cmd(output_json: bool) -> None:
+    """Report-only audit using local dependencies and stored sweep receipts."""
+    import dataclasses
+
+    from gptodo.triage import triage
+
+    findings = triage(find_repo_root(Path.cwd()) / "tasks")
+    if output_json:
+        click.echo(json.dumps([dataclasses.asdict(f) for f in findings], indent=2))
+        return
+    for finding in findings:
+        click.echo(f"{finding.task}: {finding.reason} — {finding.detail}")
+    click.echo(f"{len(findings)} finding(s); report only (no tasks changed)")
 
 
 # Add priority ranking to the top of the file, after imports
@@ -7852,6 +7950,8 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
                 console.print(f"  [bold red]ERROR[/] {f['message']}")
             elif f["severity"] == "warning":
                 console.print(f"  [yellow]WARN[/] schema warning: {f['message']}")
+            elif f["severity"] in ("warn-waiting", "warn-unread"):
+                console.print(f"  [yellow]WARN[/] [bold]{f['field']}[/]: {f['message']}")
             elif f["severity"] == "warn-deprecated":
                 console.print(
                     f"  [red]WARN[/] deprecated field [bold]{f['field']}[/]: {f['message']}"

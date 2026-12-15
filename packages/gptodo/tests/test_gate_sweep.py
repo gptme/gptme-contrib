@@ -1,0 +1,566 @@
+"""Tests for ``gptodo gate sweep``."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from click.testing import CliRunner
+
+from gptodo.cli import cli
+from gptodo.frontmatter_compat import frontmatter
+from gptodo.gate import validate_value
+from gptodo.gate_sweep import (
+    build_graphql_query,
+    fetch_github_states,
+    load_receipts,
+    receipts_path,
+    sweep,
+)
+
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+PAST = (NOW - timedelta(days=1)).isoformat()
+FUTURE = (NOW + timedelta(days=1)).isoformat()
+
+
+def _write(tasks: Path, name: str, **meta: Any) -> Path:
+    tasks.mkdir(parents=True, exist_ok=True)
+    meta.setdefault("state", "waiting")
+    meta.setdefault("created", "2026-12-01")
+    path = tasks / f"{name}.md"
+    path.write_text(frontmatter.dumps(frontmatter.Post(f"# {name}\n", **meta)))
+    return path
+
+
+def _meta(path: Path) -> dict[str, Any]:
+    return frontmatter.load(path).metadata
+
+
+def _fetcher(states: dict[tuple[str, str, int, str], str | None], calls: list | None = None):
+    def fetch(keys):
+        if calls is not None:
+            calls.append(list(keys))
+        return {k: states.get(k) for k in keys}
+
+    return fetch
+
+
+def test_pr_and_issue_refs_batched_into_one_call(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", gate={"kind": "pr", "ref": "o/r#1"})
+    _write(tasks, "b", gate={"kind": "issue", "ref": "https://github.com/O/R/issues/2"})
+    _write(tasks, "c", gate={"kind": "pr", "ref": "o/r#3"})
+    calls: list = []
+    states = {
+        ("o", "r", 1, "pr"): "MERGED",
+        ("o", "r", 2, "issue"): "OPEN",
+        ("o", "r", 3, "pr"): None,
+    }
+    receipts = {r.task: r for r in sweep(tasks, now=NOW, github_fetcher=_fetcher(states, calls))}
+    assert len(calls) == 1 and len(calls[0]) == 3
+    assert receipts["a"].result == "resolved" and receipts["a"].action == "release"
+    assert receipts["b"].result == "waiting"
+    # Unknown state is fail-safe: still waiting, never resolved.
+    assert receipts["c"].result == "error" and receipts["c"].action is None
+    # Dry run writes receipts but never touches the tasks.
+    assert _meta(tasks / "a.md")["state"] == "waiting"
+    stored = load_receipts(receipts_path(tasks))
+    assert stored["a"]["result"] == "resolved" and stored["a"]["applied"] is False
+    assert stored["a"]["last_checked"] == NOW.isoformat()
+
+
+def test_apply_releases_resolved_gate(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", gate={"kind": "pr", "ref": "o/r#1"}, waiting_for="PR merge")
+    [r] = sweep(
+        tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 1, "pr"): "CLOSED"})
+    )
+    assert r.applied
+    meta = _meta(tasks / "a.md")
+    assert meta["state"] == "todo"
+    assert "waiting_for" not in meta
+
+
+def test_time_gate_and_task_gate(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "dep", state="done")
+    _write(tasks, "open-dep", state="active")
+    _write(tasks, "t1", gate={"kind": "time", "deadline": PAST})
+    _write(tasks, "t2", gate={"kind": "time", "deadline": FUTURE})
+    _write(tasks, "k1", gate={"kind": "task", "ref": "dep"}, depends=["dep"])
+    _write(tasks, "k2", gate={"kind": "task", "ref": "open-dep"}, depends=["open-dep"])
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW)}
+    assert receipts["t1"].result == "resolved"
+    assert receipts["t2"].result == "waiting"
+    assert receipts["k1"].result == "resolved"
+    assert receipts["k2"].result == "waiting"
+    assert _meta(tasks / "t1.md")["state"] == "todo"
+    assert _meta(tasks / "k1.md")["state"] == "todo"
+    assert _meta(tasks / "k2.md")["state"] == "waiting"
+
+
+def test_event_probe_respects_min_interval(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    probe = f"echo x >> {marker}; exit 1"
+    _write(tasks, "e", gate={"kind": "event", "deadline": FUTURE}, probe=probe)
+    [first] = sweep(tasks, now=NOW)
+    assert first.result == "waiting"
+    assert first.next_eligible == (NOW + timedelta(minutes=15)).isoformat()
+    [second] = sweep(tasks, now=NOW + timedelta(minutes=5))
+    assert second.result == "skipped"
+    # A skipped evaluation keeps the previous receipt.
+    assert load_receipts(receipts_path(tasks))["e"]["last_checked"] == NOW.isoformat()
+    [third] = sweep(tasks, now=NOW + timedelta(minutes=16))
+    assert third.result == "waiting"
+    sweep(tasks, now=NOW + timedelta(minutes=17), force=True)
+    assert marker.read_text().count("x") == 3
+
+
+def _decision(**overrides: Any) -> dict[str, Any]:
+    gate = {
+        "kind": "decision",
+        "actor": "erik",
+        "question": "Ship it?",
+        "default": "ship on the deadline",
+        "deadline": PAST,
+        "on_timeout": "default",
+        "reversible": True,
+    }
+    gate.update(overrides)
+    return gate
+
+
+def test_timeout_default_applies_for_reversible_gate(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision())
+    [r] = sweep(tasks, apply=True, now=NOW)
+    assert r.result == "timeout" and r.action == "default" and r.applied
+    meta = _meta(tasks / "d.md")
+    assert meta["state"] == "todo"
+    assert "ship on the deadline" in meta["next_action"]
+
+
+def test_decision_before_deadline_waits(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision(deadline=FUTURE))
+    [r] = sweep(tasks, apply=True, now=NOW)
+    assert r.result == "waiting" and r.action is None
+    assert "Ship it?" in r.detail
+
+
+def test_timeout_escalates_once(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision(on_timeout="escalate", reversible=False))
+    [first] = sweep(tasks, apply=True, now=NOW)
+    assert first.action == "escalate" and first.applied
+    meta = _meta(tasks / "d.md")
+    assert meta["state"] == "waiting"
+    assert meta["gate"]["escalated"] == NOW.isoformat()
+    [second] = sweep(tasks, apply=True, now=NOW + timedelta(hours=1))
+    assert second.result == "timeout" and second.action is None
+    assert "already escalated" in second.detail
+
+
+def test_timeout_drop_cancels_with_notice(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "x", gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"})
+    [r] = sweep(tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 9, "pr"): "OPEN"}))
+    assert r.result == "timeout" and r.action == "drop" and r.applied
+    post = frontmatter.load(tasks / "x.md")
+    assert post.metadata["state"] == "cancelled"
+    assert "Dropped by `gptodo gate sweep`" in post.content
+
+
+def test_ungated_task_is_reported_never_released(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "p", probe="true")
+    _write(tasks, "n", waiting_for="someone, eventually")
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW)}
+    assert receipts["p"].result == "resolved" and receipts["p"].action is None
+    assert receipts["n"].result == "uncheckable"
+    assert _meta(tasks / "p.md")["state"] == "waiting"
+
+
+def test_non_waiting_tasks_are_ignored(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a", state="todo", gate={"kind": "time", "deadline": PAST})
+    assert sweep(tasks, apply=True, now=NOW) == []
+
+
+def test_graphql_query_and_partial_errors() -> None:
+    keys = [("o", "r", 1, "pr"), ("o", "gone", 2, "pr")]
+    query = build_graphql_query(keys)
+    assert 'r0: repository(owner: "o", name: "r")' in query
+    assert "issueOrPullRequest(number: 2)" in query
+    payload = {
+        "data": {
+            "r0": {"issueOrPullRequest": {"__typename": "PullRequest", "state": "MERGED"}},
+            "r1": None,
+        },
+        "errors": [{"message": "Could not resolve to a Repository"}],
+    }
+
+    def runner(*args: Any, **kwargs: Any):
+        return subprocess.CompletedProcess(args[0], 1, json.dumps(payload), "")
+
+    assert fetch_github_states(keys, runner=runner) == {
+        ("o", "r", 1, "pr"): "MERGED",
+        ("o", "gone", 2, "pr"): None,
+    }
+
+    def broken(*args: Any, **kwargs: Any):
+        raise OSError("no gh")
+
+    assert fetch_github_states(keys, runner=broken) == {
+        ("o", "r", 1, "pr"): None,
+        ("o", "gone", 2, "pr"): None,
+    }
+
+
+def test_graphql_typename_mismatch_stays_unknown() -> None:
+    """A closed Issue must not resolve a ``pr`` gate (and vice versa)."""
+    keys = [("o", "r", 1, "pr"), ("o", "r", 2, "issue")]
+    payload = {
+        "data": {
+            "r0": {"issueOrPullRequest": {"__typename": "Issue", "state": "CLOSED"}},
+            "r1": {"issueOrPullRequest": {"__typename": "PullRequest", "state": "MERGED"}},
+        }
+    }
+
+    def runner(*args: Any, **kwargs: Any):
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(payload), "")
+
+    assert fetch_github_states(keys, runner=runner) == {
+        ("o", "r", 1, "pr"): None,
+        ("o", "r", 2, "issue"): None,
+    }
+
+
+def test_cli_sweep_and_show_receipt(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "t", gate={"kind": "time", "deadline": PAST})
+    env = {"GPTODO_TASKS_DIR": str(tasks)}
+    result = CliRunner().invoke(cli, ["gate", "sweep"], env=env)
+    assert result.exit_code == 0, result.output
+    assert "resolved" in result.output and "(dry run)" in result.output
+    shown = CliRunner().invoke(cli, ["show", "t"], env=env)
+    assert shown.exit_code == 0, shown.output
+    assert "Gate check" in shown.output and "resolved" in shown.output
+    applied = CliRunner().invoke(cli, ["gate", "sweep", "--apply", "--json"], env=env)
+    assert applied.exit_code == 0, applied.output
+    assert json.loads(applied.output)[0]["applied"] is True
+    assert _meta(tasks / "t.md")["state"] == "todo"
+
+
+def test_validate_value_field() -> None:
+    assert validate_value({}) == []
+    assert validate_value({"value": {"kind": "revenue", "note": "renewal"}}) == []
+    assert validate_value({"value": "high"})
+    assert validate_value({"value": {"kind": "vibes"}})
+    assert validate_value({"value": {"kind": "risk", "extra": 1}})
+
+
+def test_apply_preserves_concurrent_gate_edits(tmp_path: Path) -> None:
+    """The fetch can take minutes; a waiting-state check alone is not a CAS."""
+    from gptodo.lifecycle import mutate_task
+
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks, "d", gate={"kind": "pr", "ref": "o/r#1", "deadline": PAST, "on_timeout": "drop"}
+    )
+
+    def fetch(keys):
+        mutate_task(
+            path,
+            patch={
+                "gate": {"kind": "pr", "ref": "o/r#2", "deadline": FUTURE, "on_timeout": "escalate"}
+            },
+        )
+        return {("o", "r", 1, "pr"): "CLOSED"}
+
+    [result] = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
+    assert _meta(path)["state"] == "waiting"
+    assert _meta(path)["gate"]["ref"] == "o/r#2"
+    assert not result.applied
+    assert result.result == "error"
+
+
+def test_legacy_and_task_checks_obey_minimum_interval(tmp_path: Path, monkeypatch) -> None:
+    from gptodo.gate_watch import Watch
+
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", waiting_for=[{"type": "pr_merged", "ref": "o/r#1"}])
+    _write(
+        tasks,
+        "dep",
+        gate={"kind": "task", "ref": "https://github.com/o/r/issues/2"},
+        depends=["https://github.com/o/r/issues/2"],
+    )
+    calls = []
+
+    def resolve(path, tasks_dir):
+        calls.append(path.stem)
+        return Watch(source="test", check=lambda: (False, "waiting"))
+
+    monkeypatch.setattr("gptodo.gate_sweep.resolve_watch", resolve)
+    sweep(tasks, now=NOW)
+    second = sweep(tasks, now=NOW + timedelta(minutes=1))
+    assert len(calls) == 2
+    assert all(r.result == "skipped" for r in second)
+
+
+def test_waiting_lint_warns_on_missing_condition_and_unread_review_by() -> None:
+    from gptodo.utils import lint_frontmatter_fields
+
+    findings = lint_frontmatter_fields({"state": "waiting", "review_by": "2026-12-01"})
+    assert any(
+        field == "waiting_for" and severity == "warn-waiting" for severity, field, _ in findings
+    )
+    assert any(
+        field == "review_by" and severity == "warn-unread" for severity, field, _ in findings
+    )
+    for condition in (
+        {"gate": {"kind": "time", "deadline": FUTURE}},
+        {"probe": "true"},
+        {"depends": ["other"]},
+        {"waiting_for": "PR merge"},
+    ):
+        assert not any(
+            field == "waiting_for"
+            for _, field, _ in lint_frontmatter_fields({"state": "waiting", **condition})
+        )
+    # A top-level ``ref``/``deadline`` is not read by ``gate sweep`` and is an
+    # unknown field, so it must not silence the missing-condition warning.
+    for orphan in ({"ref": "o/r#1"}, {"deadline": FUTURE}):
+        assert any(
+            field == "waiting_for" and severity == "warn-waiting"
+            for severity, field, _ in lint_frontmatter_fields({"state": "waiting", **orphan})
+        )
+    assert not any(
+        severity in {"warn-unread", "warn-waiting"}
+        for severity, _, _ in lint_frontmatter_fields({"state": "todo", "review_by": "2026-12-01"})
+    )
+
+
+def test_concurrent_timeout_change_never_applies_old_policy(tmp_path: Path) -> None:
+    from gptodo.lifecycle import mutate_task
+
+    tasks = tmp_path / "tasks"
+    for policy in ("drop", "escalate", "default"):
+        raw = {
+            "kind": "pr",
+            "ref": "o/r#1",
+            "deadline": PAST,
+            "on_timeout": policy,
+            "reversible": True,
+            "default": "old action",
+        }
+        path = _write(tasks, policy, gate=raw)
+
+    def fetch(keys):
+        for path in tasks.glob("*.md"):
+            raw = dict(_meta(path)["gate"])
+            raw.update(ref="o/r#2", deadline=FUTURE, default="new action")
+            mutate_task(path, patch={"gate": raw})
+        return {("o", "r", 1, "pr"): "OPEN"}
+
+    results = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
+    assert len(results) == 3
+    assert all(r.result == "error" and not r.applied for r in results)
+    for path in tasks.glob("*.md"):
+        meta = _meta(path)
+        assert meta["state"] == "waiting"
+        assert meta["gate"]["ref"] == "o/r#2"
+        assert meta["gate"]["default"] == "new action"
+        assert "escalated" not in meta["gate"]
+        assert "Dropped by" not in path.read_text()
+
+
+def test_drop_preserves_concurrent_body_only_edit(tmp_path: Path) -> None:
+    from gptodo.lifecycle import mutate_task
+
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks, "d", gate={"kind": "pr", "ref": "o/r#1", "deadline": PAST, "on_timeout": "drop"}
+    )
+
+    def fetch(keys):
+        mutate_task(path, changes=[("set_body", "", "Fresh human note")])
+        return {("o", "r", 1, "pr"): "OPEN"}
+
+    [result] = sweep(tasks, apply=True, now=NOW, github_fetcher=fetch)
+    assert result.applied
+    assert "Fresh human note" in path.read_text()
+    assert "Dropped by" in path.read_text()
+
+
+def test_triage_cli_is_report_only(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "stale", gate={"kind": "time", "deadline": PAST})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    before = path.read_bytes()
+    result = CliRunner().invoke(cli, ["triage", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)[0]["reason"] == "deadline-unevaluated"
+    assert path.read_bytes() == before
+    result = CliRunner().invoke(cli, ["triage"])
+    assert result.exit_code == 0, result.output
+    assert "report only" in result.output
+
+
+def test_throttled_probe_cannot_drop_task_at_deadline(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    deadline = NOW + timedelta(seconds=10)
+    path = _write(
+        tasks,
+        "e",
+        gate={"kind": "event", "deadline": deadline.isoformat(), "on_timeout": "drop"},
+        probe="exit 1",
+    )
+    sweep(tasks, now=NOW)
+    [result] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=1))
+    assert result.result == "skipped"
+    assert not result.applied
+    assert _meta(path)["state"] == "waiting"
+    [result] = sweep(tasks, apply=True, now=NOW + timedelta(minutes=16))
+    assert result.result == "timeout"
+    assert result.applied
+    assert _meta(path)["state"] == "cancelled"
+
+
+def test_archived_task_shows_original_sweep_receipt(tmp_path: Path) -> None:
+    from gptodo.cli import _gate_receipt_line
+    from gptodo.utils import load_tasks
+
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "archived", gate={"kind": "time", "deadline": PAST})
+    sweep(tasks, now=NOW)
+    archive = tasks / "archive" / "2026"
+    archive.mkdir(parents=True)
+    archived = archive / path.name
+    path.rename(archived)
+    [task] = load_tasks(archive)
+    assert "resolved" in (_gate_receipt_line(task) or "")
+
+
+def test_named_store_archive_uses_its_own_receipt(tmp_path: Path, monkeypatch) -> None:
+    from gptodo.cli import _gate_receipt_line
+    from gptodo.utils import load_tasks
+
+    tasks = tmp_path / "agent" / "work"
+    path = _write(tasks, "named", gate={"kind": "time", "deadline": PAST})
+    sweep(tasks, now=NOW)
+    archive = tasks / "archive"
+    archive.mkdir()
+    path.rename(archive / path.name)
+    monkeypatch.delenv("GPTODO_TASKS_DIR", raising=False)
+    monkeypatch.setenv("GPTODO_TASKS_PATH", f"agent={tasks}")
+    [task] = load_tasks(archive)
+    assert "resolved" in (_gate_receipt_line(task) or "")
+
+
+def test_unknown_remote_state_never_applies_timeout_policy(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    for policy in ("drop", "default", "escalate"):
+        _write(
+            tasks,
+            policy,
+            gate={
+                "kind": "pr",
+                "ref": "o/r#1",
+                "deadline": PAST,
+                "on_timeout": policy,
+                "reversible": True,
+                "default": "proceed",
+            },
+        )
+    results = sweep(tasks, apply=True, now=NOW, github_fetcher=lambda _: {})
+    assert len(results) == 3
+    assert all(r.result == "error" and not r.applied and r.action is None for r in results)
+    assert all(_meta(path)["state"] == "waiting" for path in tasks.glob("*.md"))
+
+
+def test_uncheckable_event_never_applies_timeout_policy(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    path = _write(
+        tasks,
+        "no-probe",
+        gate={"kind": "event", "deadline": PAST, "on_timeout": "drop"},
+        probe="true",
+    )
+    monkeypatch.setattr("gptodo.gate_sweep.resolve_watch", lambda *args: None)
+    [result] = sweep(tasks, apply=True, now=NOW)
+    assert result.result == "uncheckable"
+    assert not result.applied
+    assert _meta(path)["state"] == "waiting"
+
+
+def test_pr_gate_pointing_at_issue_stays_waiting(tmp_path: Path) -> None:
+    """End-to-end: the real GraphQL path rejects a type mismatch, not just fetch."""
+    tasks = tmp_path / "tasks"
+    path = _write(tasks, "wrong-type", gate={"kind": "pr", "ref": "o/r#1"})
+    payload = {
+        "data": {
+            "r0": {"issueOrPullRequest": {"__typename": "Issue", "state": "CLOSED"}},
+        }
+    }
+
+    def runner(*args: Any, **kwargs: Any):
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(payload), "")
+
+    [result] = sweep(
+        tasks,
+        apply=True,
+        now=NOW,
+        github_fetcher=lambda keys: fetch_github_states(keys, runner=runner),
+    )
+    assert result.result == "error"
+    assert not result.applied
+    assert _meta(path)["state"] == "waiting"
+
+
+def test_gate_sweep_imports_without_fcntl() -> None:
+    """``import fcntl`` is POSIX-only; the module must import on Windows."""
+    import os
+    import sys
+
+    import gptodo
+
+    src_dir = Path(gptodo.__file__).resolve().parents[1]
+    # Pre-load the dependencies that still import fcntl themselves, then block
+    # fcntl and import gate_sweep: its own guard must catch the ImportError.
+    code = (
+        "import sys, types\n"
+        "stub = types.ModuleType('fcntl')\n"
+        "stub.LOCK_EX, stub.LOCK_UN = 2, 8\n"
+        "stub.flock = lambda *a, **k: None\n"
+        "sys.modules['fcntl'] = stub\n"
+        "import gptodo.lifecycle, gptodo.gate_watch, gptodo.utils\n"
+        "del sys.modules['fcntl']\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'fcntl':\n"
+        "            raise ImportError('blocked')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "import gptodo.gate_sweep as gs\n"
+        "assert gs._HAVE_FLOCK is False, gs._HAVE_FLOCK\n"
+        "with gs._locked(__import__('pathlib').Path('scratch-lock')):\n"
+        "    pass\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(src_dir), env.get("PYTHONPATH", "")] if env.get("PYTHONPATH") else [str(src_dir)]
+    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = subprocess.run(
+            [sys.executable, "-c", code], cwd=tmp, env=env, capture_output=True, text=True
+        )
+    assert proc.returncode == 0, proc.stderr

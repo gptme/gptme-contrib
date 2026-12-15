@@ -41,7 +41,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
-from gptodo.gate import parse_gate, validate_gate
+from gptodo.gate import parse_gate, validate_gate, validate_value
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +368,8 @@ def lint_frontmatter_fields(
     Severities:
         "warn-deprecated" — field is on the DEPRECATED_FRONTMATTER_FIELDS list
         "warn-unknown"    — field is not in the known-field set
+        "warn-waiting"    — waiting task lacks an explicit condition
+        "warn-unread"     — gate sweep does not consume this scheduling field
 
     This is a soft check: callers should surface these as warnings, not errors.
     Rejecting unknown fields at read time would break autonomous-loop task
@@ -377,6 +379,36 @@ def lint_frontmatter_fields(
     if known_fields is None:
         known_fields = KNOWN_FRONTMATTER_FIELDS
     findings: List[Tuple[str, str, str]] = []
+    if metadata.get("state") == "waiting":
+        # Only fields the sweep actually reads count as a condition. A
+        # top-level ``ref``/``deadline`` is not consumed by ``gate sweep`` and
+        # is itself an unknown field, so it must not silence this warning.
+        conditions = (
+            "gate",
+            "probe",
+            "wait",
+            "depends",
+            "requires",
+            "waiting_for",
+        )
+        if not any(metadata.get(field) for field in conditions):
+            findings.append(
+                (
+                    "warn-waiting",
+                    "waiting_for",
+                    "Waiting task has no gate, probe or explicit wait condition "
+                    "(top-level ref/deadline are not read; use gate.ref/gate.deadline).",
+                )
+            )
+        if metadata.get("review_by"):
+            findings.append(
+                (
+                    "warn-unread",
+                    "review_by",
+                    "gate sweep does not read review_by; use gate.deadline with on_timeout "
+                    "or a workspace evaluator that explicitly consumes review_by.",
+                )
+            )
     for key in metadata.keys():
         if not isinstance(key, str):
             continue
@@ -1386,6 +1418,7 @@ def validate_task_file(file: Path, post: fmPost, *, type_name: str = "tasks") ->
 
     # Validate the typed wait gate (closed kind enum, required decision fields)
     issues.extend(validate_gate(metadata))
+    issues.extend(validate_value(metadata))
 
     # Validate recur: field (must be a parseable interval if set)
     if "recur" in metadata:
@@ -1667,8 +1700,7 @@ def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
                 info = None
         except (OSError, RuntimeError) as e:
             raise ValueError(
-                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} "
-                f"cannot be resolved: {e}"
+                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} cannot be resolved: {e}"
             ) from e
         # Unavailable stat identity (including missing directories) uses realpaths.
         key = (info.st_dev, info.st_ino) if info and info.st_ino else resolved

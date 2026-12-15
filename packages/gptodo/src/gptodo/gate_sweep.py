@@ -1,0 +1,475 @@
+"""One gate sweep for every waiting task (``gptodo gate sweep [--apply]``).
+
+``gptodo gate watch`` resolves one task's wait inside a session. The sweep runs
+the same resolution over every ``state: waiting`` task so a workspace can put a
+single command on a timer instead of growing its own evaluator:
+
+* ``pr`` / ``issue`` gates: all refs resolved in one batched GraphQL query
+  (a PR resolves when merged or closed, an issue when closed);
+* ``time`` gates: the deadline has passed;
+* ``task`` gates: every effective dependency is terminal (as ``gate watch``);
+* ``event`` gates: the authored ``probe:``, at most once per
+  ``--event-interval`` per task (the receipt's ``next_eligible``);
+* ``decision`` gates: never resolved by a probe; only the deadline acts.
+
+A gate whose deadline passed unresolved runs its ``on_timeout``:
+
+* ``default``: only for ``reversible: true`` gates. The task is released to
+  ``todo`` with ``next_action`` naming the recorded default. Anything else
+  falls back to ``escalate``;
+* ``escalate``: stamps ``gate.escalated`` and reports the task once; later
+  sweeps leave the decision to the owner;
+* ``drop``: cancels the task and appends a visible notice to its body.
+
+Without ``--apply`` nothing is written to task files; the planned action is
+reported. Ungated waiting tasks are evaluated and reported, never released.
+
+Every evaluation writes a receipt (``last_checked``, ``result``, ``source``,
+``next_eligible``) to ``state/gate-receipts.json`` next to ``tasks/`` (override
+with ``GPTODO_GATE_RECEIPTS``), shown by ``gptodo show``/``explain``/
+``check-waiting``. Fail-safe like ``gate watch``: an unreachable API or a
+failing probe reads as still waiting, never as resolved.
+"""
+
+from __future__ import annotations
+
+try:
+    import fcntl
+
+    _HAVE_FLOCK = True
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None  # type: ignore[assignment]
+    _HAVE_FLOCK = False
+
+import json
+import os
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from gptodo.frontmatter_compat import frontmatter
+from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
+from gptodo.gate_watch import resolve_watch
+from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
+from gptodo.utils import get_task_stores
+
+RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
+DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
+GRAPHQL_BATCH = 50
+
+# (owner, repo, number, kind) — kind is the gate kind value ("pr" or "issue").
+# The kind is part of the key so a ref of the wrong GitHub type cannot resolve
+# a gate (a closed Issue is not a closed PR).
+GithubKey = tuple[str, str, int, str]
+# Maps a key to the GitHub state, or None when unknown.
+GithubFetcher = Callable[[list[GithubKey]], dict[GithubKey, str | None]]
+
+_GRAPHQL_TYPENAMES = {GateKind.PR.value: "PullRequest", GateKind.ISSUE.value: "Issue"}
+
+
+@dataclass
+class Receipt:
+    """The record of one evaluation. ``result`` is one of:
+
+    ``resolved``, ``waiting``, ``timeout``, ``error``, ``uncheckable``,
+    ``invalid`` (malformed gate) or ``skipped`` (event probe not yet eligible;
+    never persisted, the previous receipt stands).
+    """
+
+    task: str
+    last_checked: str
+    result: str
+    source: str
+    detail: str
+    next_eligible: str | None = None
+    action: str | None = None  # release | default | escalate | drop
+    applied: bool = False
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _norm_key(key: GithubKey) -> GithubKey:
+    return key[0].lower(), key[1].lower(), key[2], key[3]
+
+
+# --- receipts ---------------------------------------------------------------
+
+
+def receipts_path(tasks_dir: Path) -> Path:
+    override = os.environ.get(RECEIPTS_ENV)
+    if override:
+        return Path(override)
+    return tasks_dir.parent / "state" / "gate-receipts.json"
+
+
+def load_receipts(path: Path) -> dict[str, dict[str, Any]]:
+    """Receipts by task name; a missing or corrupt file reads as empty."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def receipt_for(tasks_dir: Path, task_name: str) -> dict[str, Any] | None:
+    return load_receipts(receipts_path(tasks_dir)).get(task_name)
+
+
+def task_receipt_line(task: Any) -> str | None:
+    """Find the original store's receipt, including for archived task files."""
+    roots = [root for _, root in (get_task_stores() or [])]
+    roots.extend(parent for parent in task.path.parents if parent.name == "tasks")
+    root = next(
+        (
+            root
+            for root in sorted(roots, key=lambda p: len(p.parts), reverse=True)
+            if task.path.is_relative_to(root)
+        ),
+        task.path.parent,
+    )
+    receipt = receipt_for(root, task.name)
+    if receipt is not None:
+        return format_receipt(receipt)
+    if "gate" in task.metadata and task.state == "waiting":
+        return "never checked by gptodo gate sweep"
+    return None
+
+
+def format_receipt(receipt: dict[str, Any]) -> str:
+    """One line for ``show``/``explain``/``check-waiting``."""
+    parts = [
+        f"{receipt.get('result', '?')} at {receipt.get('last_checked', '?')}",
+        f"via {receipt.get('source', '?')}",
+    ]
+    if receipt.get("next_eligible"):
+        parts.append(f"next eligible {receipt['next_eligible']}")
+    if receipt.get("action"):
+        verb = "applied" if receipt.get("applied") else "planned"
+        parts.append(f"{verb}: {receipt['action']}")
+    detail = receipt.get("detail")
+    line = "; ".join(parts)
+    return f"{line} — {detail}" if detail else line
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    with open(lock, "a") as handle:
+        if _HAVE_FLOCK:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if _HAVE_FLOCK:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def store_receipts(path: Path, receipts: list[Receipt]) -> None:
+    """Merge *receipts* into the file (fresh read under a lock, atomic replace)."""
+    if not receipts:
+        return
+    with _locked(path):
+        data = load_receipts(path)
+        for receipt in receipts:
+            data[receipt.task] = {k: v for k, v in asdict(receipt).items() if k != "task"}
+        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
+
+# --- GitHub ------------------------------------------------------------------
+
+
+def build_graphql_query(keys: list[GithubKey]) -> str:
+    fields = []
+    for i, (owner, repo, number, _kind) in enumerate(keys):
+        # parse_github_ref restricts owner/repo to [\w.-]+; json.dumps quotes them.
+        # __typename is retained so a ref of the wrong GitHub type (an Issue for
+        # a ``pr`` gate) is rejected instead of read as a PR state.
+        fields.append(
+            f"r{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(repo)}) "
+            f"{{ issueOrPullRequest(number: {int(number)}) "
+            "{ __typename ... on PullRequest { state } ... on Issue { state } } }"
+        )
+    return "query { " + " ".join(fields) + " }"
+
+
+def fetch_github_states(
+    keys: list[GithubKey], runner: Callable[..., Any] = subprocess.run
+) -> dict[GithubKey, str | None]:
+    """Resolve every ref with one ``gh api graphql`` call per batch of 50.
+
+    GraphQL returns partial data next to errors (e.g. one deleted repo), so a
+    bad ref only blanks its own alias. A failed call leaves the whole batch
+    ``None`` (still waiting).
+    """
+    unique = list(dict.fromkeys(_norm_key(k) for k in keys))
+    states: dict[GithubKey, str | None] = {k: None for k in unique}
+    for start in range(0, len(unique), GRAPHQL_BATCH):
+        batch = unique[start : start + GRAPHQL_BATCH]
+        try:
+            proc = runner(
+                ["gh", "api", "graphql", "-f", f"query={build_graphql_query(batch)}"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            payload = json.loads(proc.stdout or "null")
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            continue
+        for i, key in enumerate(batch):
+            repo = data.get(f"r{i}")
+            item = repo.get("issueOrPullRequest") if isinstance(repo, dict) else None
+            if not isinstance(item, dict):
+                continue
+            # A ref of the wrong type (e.g. an Issue named by a ``pr`` gate)
+            # must stay unknown: a closed Issue is not a closed PR.
+            typename = item.get("__typename")
+            if typename and typename != _GRAPHQL_TYPENAMES.get(key[3]):
+                continue
+            state = item.get("state")
+            states[key] = state if isinstance(state, str) else None
+    return states
+
+
+# --- evaluation ----------------------------------------------------------------
+
+_RESOLVED_STATES = {GateKind.PR: {"MERGED", "CLOSED"}, GateKind.ISSUE: {"CLOSED"}}
+
+
+def _github_key(gate: Gate) -> GithubKey | None:
+    if gate.kind in _RESOLVED_STATES and gate.ref:
+        parsed = parse_github_ref(gate.ref)
+        if not parsed:
+            return None
+        owner, repo, number = parsed
+        return _norm_key((owner, repo, number, gate.kind.value))
+    return None
+
+
+def _evaluate(
+    name: str,
+    path: Path,
+    metadata: dict[str, Any],
+    tasks_dir: Path,
+    *,
+    now: datetime,
+    github: dict[GithubKey, str | None],
+    prior: dict[str, Any] | None,
+    event_interval: timedelta,
+    force: bool,
+) -> tuple[Receipt, Gate | None]:
+    stamp = _iso(now)
+
+    def receipt(result: str, source: str, detail: str, nxt: datetime | None = None) -> Receipt:
+        return Receipt(name, stamp, result, source, detail, _iso(nxt) if nxt else None)
+
+    if "gate" in metadata:
+        gate = parse_gate(metadata)
+        if gate is None:
+            return receipt("invalid", "gate", "; ".join(validate_gate(metadata))), None
+    else:
+        gate = None
+
+    def throttled(source: str) -> Receipt | None:
+        eligible = _parse_iso((prior or {}).get("next_eligible"))
+        if not force and eligible is not None and now < eligible:
+            return receipt(
+                "skipped", source, f"probe not eligible until {_iso(eligible)}", eligible
+            )
+        return None
+
+    def run_watch(source_prefix: str, interval: timedelta | None) -> Receipt:
+        watch = resolve_watch(path, tasks_dir)
+        if watch is None:
+            return receipt("uncheckable", source_prefix, "no checkable condition")
+        nxt = now + interval if interval else None
+        try:
+            ok, detail = watch.check()
+        except Exception as exc:  # fail-safe: an error is still waiting
+            return receipt("error", watch.source, f"{exc} (still waiting)", nxt)
+        return receipt("resolved" if ok else "waiting", watch.source, detail, nxt)
+
+    if gate is None:
+        if skip := throttled("no gate"):
+            return skip, None
+        result = run_watch("no gate", event_interval)
+        result.detail += " (no gate: report only)"
+        return result, None
+
+    kind = gate.kind
+    if kind in _RESOLVED_STATES:
+        key = _github_key(gate)
+        state = github.get(key) if key else None
+        source = f"gate:{kind.value} {gate.ref} (graphql)"
+        if state is None:
+            result = receipt("error", source, "GitHub state unavailable (still waiting)")
+        elif state in _RESOLVED_STATES[kind]:
+            result = receipt("resolved", source, f"state {state}")
+        else:
+            result = receipt("waiting", source, f"state {state}")
+    elif kind is GateKind.TIME:
+        assert gate.deadline is not None  # validate_gate requires it
+        ok = now >= gate.deadline
+        result = receipt(
+            "resolved" if ok else "waiting",
+            f"gate:time {_iso(gate.deadline)}",
+            "deadline reached" if ok else "deadline not reached",
+        )
+    elif kind is GateKind.TASK:
+        result = throttled("gate:task") or run_watch("gate:task", event_interval)
+    elif kind is GateKind.EVENT:
+        result = throttled("gate:event probe") or run_watch("gate:event", event_interval)
+    else:  # decision: only a human answer (an edit to the task) resolves it
+        result = receipt("waiting", "gate:decision", f"awaiting {gate.actor}: {gate.question}")
+
+    if (
+        result.result == "waiting"
+        and kind is not GateKind.TIME
+        and gate.deadline is not None
+        and now >= gate.deadline
+    ):
+        detail = f"deadline {_iso(gate.deadline)} passed; {result.detail}"
+        result = Receipt(name, stamp, "timeout", result.source, detail, result.next_eligible)
+    return result, gate
+
+
+def _timeout_action(gate: Gate) -> str | None:
+    if gate.on_timeout is OnTimeout.DROP:
+        return "drop"
+    if gate.on_timeout is OnTimeout.DEFAULT and gate.reversible is True and gate.default:
+        return "default"
+    if gate.on_timeout is not None:  # escalate, or a default that may not auto-apply
+        return None if gate.escalated is not None else "escalate"
+    return None
+
+
+def _apply(action: str, path: Path, gate: Gate, now: datetime, metadata: dict[str, Any]) -> None:
+    def prepare(post: Any) -> list[tuple[str, str, Any]]:
+        # External checks were made against the snapshot, not this locked file.
+        # Abort on any metadata change rather than replaying stale evidence or
+        # running network/probe commands while holding the mutation lock.
+        if post.metadata != metadata:
+            raise StaleTaskError("Task changed during evaluation; retry next sweep")
+        if action == "release":
+            return [("set", "state", "todo")]
+        if action == "default":
+            return [
+                ("set", "state", "todo"),
+                ("set", "next_action", f"Gate timed out; apply default: {gate.default}"),
+            ]
+        if action == "escalate":
+            raw = dict(post.metadata["gate"])
+            raw["escalated"] = _iso(now)
+            return [("set", "gate", raw)]
+        if action == "drop":
+            notice = (
+                f"\n\n> **Dropped by `gptodo gate sweep` at {_iso(now)}**: the {gate.kind.value} "
+                f"gate deadline ({_iso(gate.deadline) if gate.deadline else '?'}) passed "
+                "unresolved and `on_timeout: drop` is set.\n"
+            )
+            return [
+                ("set", "state", "cancelled"),
+                ("set_body", "", post.content.rstrip("\n") + notice),
+            ]
+        raise ValueError(action)  # pragma: no cover - closed set above
+
+    mutate_task(path, prepare=prepare, expected_state="waiting", now=now)
+
+
+def sweep(
+    tasks_dir: Path,
+    *,
+    apply: bool = False,
+    now: datetime | None = None,
+    event_interval: timedelta = DEFAULT_EVENT_INTERVAL,
+    force: bool = False,
+    github_fetcher: GithubFetcher | None = None,
+    write_receipts: bool = True,
+) -> list[Receipt]:
+    """Evaluate every waiting task in *tasks_dir*; act on them when *apply*."""
+    now = now or datetime.now(timezone.utc)
+    store = receipts_path(tasks_dir)
+    priors = load_receipts(store)
+
+    waiting: list[tuple[str, Path, dict[str, Any]]] = []
+    for path in sorted(tasks_dir.glob("*.md")):
+        try:
+            metadata = frontmatter.load(path).metadata
+        except Exception:
+            continue
+        if metadata.get("state") == "waiting":
+            waiting.append((path.stem, path, metadata))
+
+    keys = []
+    for _name, _path, metadata in waiting:
+        gate = parse_gate(metadata)
+        key = _github_key(gate) if gate else None
+        if key:
+            keys.append(key)
+    github = (github_fetcher or fetch_github_states)(keys) if keys else {}
+
+    receipts: list[Receipt] = []
+    for name, path, metadata in waiting:
+        result, gate = _evaluate(
+            name,
+            path,
+            metadata,
+            tasks_dir,
+            now=now,
+            github=github,
+            prior=priors.get(name),
+            event_interval=event_interval,
+            force=force,
+        )
+        if gate is not None:
+            if result.result == "resolved":
+                result.action = "release"
+            elif result.result == "timeout":
+                result.action = _timeout_action(gate)
+                if result.action is None:
+                    result.detail += (
+                        f"; already escalated {_iso(gate.escalated)}, owner decides"
+                        if gate.escalated
+                        else "; no on_timeout set"
+                    )
+            if apply and result.action:
+                try:
+                    _apply(result.action, path, gate, now, metadata)
+                    result.applied = True
+                except (StaleTaskError, TransitionError, OSError) as exc:
+                    result.result = "error"
+                    result.detail += f"; {result.action} failed: {exc}"
+        receipts.append(result)
+
+    if write_receipts:
+        store_receipts(store, [r for r in receipts if r.result != "skipped"])
+    return receipts

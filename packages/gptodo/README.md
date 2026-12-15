@@ -395,6 +395,57 @@ the session when the command exits:
 gptodo gate watch my-task --timeout 2h
 ```
 
+#### Sweeping every gate: `gptodo gate sweep`
+
+`gptodo gate sweep [--apply]` evaluates every `state: waiting` task once, so a
+workspace can put one command on a timer instead of writing its own evaluator:
+
+- `pr`/`issue` gates resolve through one batched GraphQL query (a PR when
+  merged or closed, an issue when closed); `time` gates at the deadline;
+  `task` gates as in `gate watch`; `event` gates through the authored `probe:`.
+  Event, task-dependency and legacy checks run at most once per
+  `--event-interval` (default 15m, `--force` ignores it). Only typed `pr`/`issue`
+  refs are batched; dependency URLs and legacy conditions may make individual
+  requests, bounded by that interval.
+  `decision` gates are only resolved by someone editing the task.
+- With `--apply`, a resolved gate releases the task to `todo`. A deadline that
+  passed unresolved runs `on_timeout`: `default` releases a `reversible: true`
+  gate with the default as `next_action` (otherwise it escalates); `escalate`
+  stamps `gate.escalated` and reports the task once, after which the owner
+  decides; `drop` cancels the task with a notice appended to its body.
+- Without `--apply` nothing in `tasks/` is written; planned actions are shown.
+- Ungated waiting tasks are evaluated and reported, never released.
+- Applying an action compares the evaluated metadata with the fresh file under
+  the mutation lock. A concurrent edit aborts the action with an error receipt;
+  the next sweep must evaluate the changed task. Body-only edits are preserved.
+
+Every evaluation writes a receipt (`last_checked`, `result`, `source`,
+`next_eligible`, planned/applied action) to `state/gate-receipts.json` next to
+`tasks/` (override with `GPTODO_GATE_RECEIPTS`). `gptodo show`, `explain` and
+`check-waiting` display it, and a gated waiting task never swept says so.
+`--json` prints the receipts.
+
+An optional `value:` block (`kind: revenue|risk|legal|public|unblocks|internal`,
+`note`) records why a task matters, separately from how stale it is; `gptodo
+check` validates it.
+
+#### Auditing waiting stock: `gptodo triage`
+
+`gptodo triage [--json]` is report-only: no probes, network requests, task
+writes or receipt writes. Run `gate sweep` first to refresh remote evidence.
+It reports resolved typed refs from matching stored receipts, locally terminal
+dependencies, gate deadlines passed without a subsequent receipt, and tasks
+with `waiting_spell_count >= 3`. The last is a repeated-parking hint, **not**
+proof that a deadline was pushed three times: there is no deadline-edit counter.
+URL dependencies are unknown to this offline audit. A stored result is historical
+evidence, not a live check, and a receipt for a different ref is ignored.
+
+`gptodo lint-frontmatter` warns when a waiting task has no gate, ref, probe,
+deadline or explicit wait condition. It also warns that the shared sweep does
+not consume `review_by`; use `gate.deadline`/`on_timeout` or retain a workspace
+consumer. These are warnings rather than schema errors, so existing stocks can
+migrate without breaking normal task mutations (`--strict` makes warnings fail).
+
 ## Command reference
 
 Every command has `--help`. The top-level options are `-v/--verbose` and
