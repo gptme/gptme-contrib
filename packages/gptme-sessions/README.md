@@ -178,7 +178,8 @@ Both commands scan local trajectories directly. They make no model calls and
 write no index. The default window covers sessions discovered in the last
 seven calendar days including today. Pass JSONL paths or gptme session
 directories to choose the corpus explicitly. Recognized child logs are
-excluded because forks can include the parent's entire history. Use
+excluded because forks can include the parent's entire history. Both reports
+skip Claude Code turns marked with `isSidechain` or `agentId` even in a parent log. Use
 `--terms N` or `--examples N` only locally, as both can reveal private text.
 
 ```bash

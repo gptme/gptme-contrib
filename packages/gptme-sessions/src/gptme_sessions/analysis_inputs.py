@@ -44,14 +44,24 @@ def selected_inputs(
             rows = parse_trajectory(path)
             if not rows:
                 raise ValueError("Empty file")
-            fmt = detect_format(rows)
+            # The first fork header can omit originator, before a replayed parent header.
+            codex_child = _is_codex_child(rows[0])
+            fmt = "codex" if codex_child else detect_format(rows)
             name = "claude-code" if fmt == "claude_code" else fmt
             if name not in DISCOVER:
                 raise ValueError("Unsupported transcript")
             if harness and name != harness:
                 excluded["harness_filtered"] += 1
                 continue
-            if path.parent.name == "subagents" or _is_child(rows[0]):
+            # A parent transcript may contain child calls, replies and tool
+            # results, even before its first parent turn. Remove all of them
+            # before either analyzer updates its adjacency or usage state.
+            child_only = False
+            if fmt == "claude_code":
+                turns = [r for r in rows if r.get("type") in ("user", "assistant")]
+                rows = [r for r in turns if not (r.get("isSidechain") or r.get("agentId"))]
+                child_only = bool(turns) and not rows
+            if path.parent.name == "subagents" or child_only or codex_child:
                 excluded["child_files"] += 1
                 continue
         except (OSError, ValueError, TypeError, AttributeError):
@@ -60,12 +70,8 @@ def selected_inputs(
         yield path, fmt, rows
 
 
-def _is_child(row: dict) -> bool:
+def _is_codex_child(row: dict) -> bool:
     # Forked Codex transcripts can repeat the entire parent history.
-    if not isinstance(row, dict):
-        return False
-    if row.get("isSidechain"):
-        return True
     if row.get("type") != "session_meta":
         return False
     meta = row.get("payload")

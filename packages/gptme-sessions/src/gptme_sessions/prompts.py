@@ -59,8 +59,6 @@ def _claude_source(r: dict) -> tuple[str, str]:
     origin = r.get("origin") or {}
     kind = origin.get("kind") if isinstance(origin, dict) else None
     turn, source = r.get("turnOrigin"), r.get("promptSource")
-    if r.get("isSidechain") or r.get("agentId"):
-        return "agent", "child"
     if (
         r.get("isCompactSummary")
         or r.get("isMeta")
@@ -206,11 +204,7 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
             model = msg.get("model") or (msg.get("metadata") or {}).get("model") or model
             if text or (msg.get("metadata") or {}).get("tool_calls"):
                 question = ""
-            if (
-                text
-                and source not in ("injected", "agent")
-                and not (msg.get("metadata") or {}).get("tool_calls")
-            ):
+            if text and source != "injected" and not (msg.get("metadata") or {}).get("tool_calls"):
                 # A question mark is weak evidence. Only use the last visible
                 # sentence, never a reasoning block or a tool argument.
                 tail = text.rsplit("</think>", 1)[-1].rsplit("</thinking>", 1)[-1].strip()
@@ -241,7 +235,7 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
                 if (
                     key in asked
                     and not block.get("is_error")
-                    and source not in ("injected", "automation", "agent")
+                    and source not in ("injected", "automation")
                 ):
                     yield Prompt(
                         harness,
@@ -260,7 +254,7 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
             continue
         if INJECTED.match(text) or _is_injected_context(text):
             source, evidence = "injected", "format"
-        if source in ("injected", "automation", "agent"):
+        if source in ("injected", "automation"):
             excluded[source] += 1
             continue
         if text.startswith("<send_user_message_question_reply>") and source in ("human", "likely"):

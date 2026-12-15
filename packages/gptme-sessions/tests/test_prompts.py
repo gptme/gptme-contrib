@@ -94,6 +94,8 @@ def test_codex_forks_and_delegation(tmp_path: Path):
     assert opaque["source"] == "delegated_opaque" and opaque["words"] is None
     assert human["count"] == 1 and human["source"] == "human"
     assert analyze([child])["child_files"] == 1
+    assert analyze([child], harness="codex")["child_files"] == 1
+    assert analyze([child], harness="gptme")["harness_filtered"] == 1
 
 
 def test_cli_answer_focus_and_uncertain_input(tmp_path: Path):
@@ -302,3 +304,51 @@ def test_harness_filter_precedes_child_and_exclusion_counts(tmp_path: Path):
     assert result["child_files"] == result["skipped"] == 0
     assert analyze(paths, harness="codex")["child_files"] == 1
     assert analyze(paths, model="missing")["model_filtered"] == 2
+
+
+def test_interleaved_claude_child_rows_do_not_change_parent_state(tmp_path: Path):
+    def parent(key, block):
+        return {
+            "type": "assistant",
+            "message": {
+                "model": "parent",
+                "id": key,
+                "usage": {"output_tokens_details": {"thinking_tokens": 12}},
+                "content": [block],
+            },
+        }
+
+    child = {
+        "type": "assistant",
+        "agentId": "child",
+        "message": {
+            "model": "other",
+            "content": [
+                {"type": "thinking", "thinking": "unrelated"},
+                {"type": "tool_use", "name": "Task", "input": {"prompt": "nested work"}},
+            ],
+        },
+    }
+    failure = {
+        "type": "user",
+        "isSidechain": True,
+        "message": {"content": [{"type": "tool_result", "is_error": True}]},
+    }
+    f = write(
+        tmp_path / "cc.jsonl",
+        failure,
+        parent("r", {"type": "thinking", "thinking": "Plan"}),
+        child,
+        failure,
+        parent("r", {"type": "text", "text": "Proceed?"}),
+        child,
+        {"type": "user", "turnOrigin": "human", "message": {"content": "yes"}},
+    )
+    (group,) = analyze([f])["groups"]
+    assert group["model"] == "parent" and group["units"] == 1
+    assert group["reported_tokens"] == 12 and group["visible"]["words"] == 1
+    assert not group["after_tool"]
+    (inputs,) = prompt_report((f,))["groups"]
+    assert inputs["source"] == "human" and inputs["following_questions"] == 1
+    child_file = write(tmp_path / "child.jsonl", {"type": "summary"}, child, failure)
+    assert analyze([child_file])["child_files"] == 1
