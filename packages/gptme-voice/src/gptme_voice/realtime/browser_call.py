@@ -294,7 +294,10 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             elif _lookups_in_conversation():
                 lookup_runner = maybe_wrap_lookup_runner(
                     conversation_lookup,
-                    workspace=tool_workspace or "",
+                    # Unknown workspace is a fresh temp dir per call; keeping it
+                    # would give each call a different receipt identity and hide
+                    # (or never interrupt) earlier receipts for this conversation.
+                    workspace=(tool_workspace or "") if workspace_known else "",
                     conversation_id=conversation_id,
                     call_group_id=f"webui:{conversation_id}",
                     receipt_dir=receipt_dir_for(

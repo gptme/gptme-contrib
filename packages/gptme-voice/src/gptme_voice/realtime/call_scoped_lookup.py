@@ -117,6 +117,24 @@ def receipt_dir_for(state_dir: Path, call_group_id: str) -> Path:
     return Path(state_dir) / "companion-receipts" / safe_receipt_segment(call_group_id)
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create *path* and any missing parents as owner-only directories.
+
+    Receipts carry lookup questions and answers (which can quote file
+    contents), and the documented state dir lives under /tmp. Default umask
+    would make them world-readable on a shared host.
+    """
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700, exist_ok=True)
+
+
 @dataclass
 class RequestReceipt:
     request_id: str
@@ -256,7 +274,7 @@ class CallScopedLookup:
         self.identity = identity
         self.inner = inner
         self.receipt_dir = Path(receipt_dir)
-        self.receipt_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(self.receipt_dir)
         self.hangup_policy = hangup_policy or HangupPolicy.from_env()
         self.max_waiting = max_waiting
         self.hangup_grace_s = hangup_grace_s
@@ -289,6 +307,20 @@ class CallScopedLookup:
     def allows(self, identity: CompanionIdentity) -> bool:
         return identity == self.identity
 
+    def _same_receipt_scope(self, other: CompanionIdentity) -> bool:
+        """Receipts belong to the call, not to a workspace path.
+
+        The workspace can be unknown (callers pass "") or change between calls
+        for one conversation, while the receipt directory is keyed by
+        ``call_group_id``. Comparing the workspace here would hide earlier
+        receipts from ``inspect()`` and leave crashed in-flight rows marked
+        running instead of interrupted.
+        """
+        return (
+            other.call_group_id == self.identity.call_group_id
+            and other.conversation_id == self.identity.conversation_id
+        )
+
     def inspect(self) -> list[RequestReceipt]:
         """Post-call inspector: durable states only; never reruns work."""
         receipts = [row.receipt for row in self._by_id.values()]
@@ -298,7 +330,7 @@ class CallScopedLookup:
                 loaded = RequestReceipt.from_dict(json.loads(path.read_text()))
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
-            if loaded.identity != self.identity:
+            if not self._same_receipt_scope(loaded.identity):
                 continue
             on_disk[loaded.request_id] = loaded
         return sorted(on_disk.values(), key=lambda row: row.request_id)
@@ -569,6 +601,14 @@ class CallScopedLookup:
             if caller_cancelled:
                 raise
             return req.result or _result_from_receipt(req.receipt)
+        except Exception as exc:
+            # The inner lookup only converts a known set of errors into a
+            # ToolResult. Anything else (a streaming RuntimeError, a raising
+            # progress callback) must not leave the active slot wedged: record
+            # a terminal receipt, release the FIFO and wake duplicate waiters,
+            # then re-raise so the caller still sees the original error.
+            await self._finish_failed(req, exc)
+            raise
         req.receipt.completed_at = self._now()
         req.receipt.session_id = getattr(
             self.inner, "session_id", req.receipt.session_id
@@ -591,6 +631,17 @@ class CallScopedLookup:
         req.done.set()
         await self._clear_active(req)
         return result
+
+    async def _finish_failed(self, req: _Request, exc: BaseException) -> None:
+        """Book-keep a request whose inner raised instead of returning."""
+        req.receipt.state = RequestState.UNKNOWN
+        req.receipt.completed_at = self._now()
+        req.receipt.partial = bool(req.receipt.result)
+        req.receipt.error = f"{type(exc).__name__}: {exc}"
+        self._persist(req.receipt)
+        req.result = _result_from_receipt(req.receipt)
+        req.done.set()
+        await self._clear_active(req)
 
     async def _finish_cancelled(
         self,
@@ -639,7 +690,7 @@ class CallScopedLookup:
             candidate = f"req-{self._seq:04d}"
             path = self.receipt_dir / f"{candidate}.json"
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
                 continue
             os.close(fd)
@@ -665,7 +716,11 @@ class CallScopedLookup:
         path = self.receipt_dir / f"{receipt.request_id}.json"
         tmp = path.with_suffix(".json.tmp")
         payload = json.dumps(receipt.to_dict(), indent=2) + "\n"
-        tmp.write_text(payload)
+        # Owner-only: receipts quote lookup queries and results, and the
+        # documented state dir is under /tmp on a shared host.
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
         tmp.replace(path)
 
     def _recover_crashed_in_flight(self, *, mark_in_flight: bool = True) -> None:
@@ -683,7 +738,7 @@ class CallScopedLookup:
             match = _REQUEST_ID_RE.match(loaded.request_id)
             if match:
                 self._seq = max(self._seq, int(match.group(1)))
-            if loaded.identity != self.identity:
+            if not self._same_receipt_scope(loaded.identity):
                 continue
             if loaded.state in IN_FLIGHT_STATES:
                 if not mark_in_flight:

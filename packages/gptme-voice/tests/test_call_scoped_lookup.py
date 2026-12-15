@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from gptme_voice.realtime.call_scoped_lookup import (
     HangupPolicy,
     RequestState,
     maybe_wrap_lookup_runner,
+    receipt_dir_for,
 )
 from gptme_voice.realtime.conversation_link import ConversationLookup
 from gptme_voice.realtime.tool_bridge import ToolResult
@@ -456,7 +458,7 @@ def test_foreign_identity_receipts_do_not_reuse_request_ids(tmp_path: Path) -> N
     (receipt_dir / "req-0001.json").write_text(
         json.dumps(
             {
-                **_identity(workspace="/other").as_dict(),
+                **_identity(call_group_id="other-group").as_dict(),
                 "request_id": "req-0001",
                 "query": "other-call",
                 "state": "completed",
@@ -676,8 +678,11 @@ def _sse(event: dict) -> bytes:
     return f"data: {json.dumps(event)}\n\n".encode()
 
 
+@pytest.mark.parametrize("context_workspace_known", [True, False])
 def test_browser_call_opt_in_uses_call_scoped_adapter(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    context_workspace_known: bool,
 ) -> None:
     from gptme_voice.realtime.conversation_link import ConversationContext
     from gptme_voice.realtime.server import VoiceServer
@@ -692,7 +697,14 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     server.gptme_server_key = "k"
 
     async def _fetch(*args, **kwargs):
-        return ConversationContext(instructions=None, workspace=None)
+        # workspace_known=False is the path where the handler substitutes a
+        # fresh temp dir for tool_workspace; that dir must not become the
+        # receipt identity (it changes on every call).
+        return ConversationContext(
+            instructions=None,
+            workspace=None,
+            workspace_known=context_workspace_known,
+        )
 
     bridges: list[dict] = []
 
@@ -709,7 +721,7 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
         def get_timings(self) -> list[dict[str, object]]:
             return []
 
-    async def _build(*, caller_id: str, handoff_id: str | None) -> str:
+    async def _build(*, caller_id: str, handoff_id: str | None, **_kw) -> str:
         return "You are Bob."
 
     websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
@@ -730,6 +742,10 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     assert isinstance(runner, CallScopedLookup)
     assert runner.identity.conversation_id == "conv-1"
     assert runner.identity.call_group_id == "webui:conv-1"
+    # An unknown workspace is a fresh mkdtemp per call; it must never reach
+    # the receipt identity, or earlier receipts for this conversation vanish
+    # from inspect() and crashed ones are never marked interrupted.
+    assert runner.identity.workspace == ""
 
 
 def test_cancelled_queued_submit_leaves_no_phantom_active(tmp_path: Path) -> None:
@@ -828,3 +844,112 @@ def test_live_sibling_adapter_does_not_interrupt_running_receipt(
         second.close()
 
     asyncio.run(run())
+
+
+def test_inner_exception_releases_active_and_wakes_waiters(tmp_path: Path) -> None:
+    """A non-ToolResult exception must not wedge the active slot.
+
+    The inner lookup only converts a known set of errors; anything else (a
+    streaming RuntimeError, a raising progress callback) used to leave
+    ``_active`` pointing at a dead request, so every later submit queued on a
+    gate that was never set and duplicate waiters hung forever.
+    """
+    calls: list[str] = []
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        calls.append(task)
+        if len(calls) == 1:
+            raise RuntimeError("stream closed")
+        return ToolResult(success=True, output="ok")
+
+    adapter = _adapter(tmp_path, inner)
+
+    async def run():
+        first = asyncio.create_task(adapter.submit("q1", request_id="req-0001"))
+        for _ in range(50):
+            if adapter.status_snapshot()["active"] is not None:
+                break
+            await asyncio.sleep(0)
+        duplicate = asyncio.create_task(adapter.submit("q1", request_id="req-0001"))
+        with pytest.raises(RuntimeError, match="stream closed"):
+            await asyncio.wait_for(first, timeout=2)
+        duplicate_result = await asyncio.wait_for(duplicate, timeout=2)
+        second = await asyncio.wait_for(adapter("q2"), timeout=2)
+        return duplicate_result, second
+
+    duplicate_result, second = asyncio.run(run())
+    assert duplicate_result.success is False
+    assert "RuntimeError" in (duplicate_result.error or "")
+    assert second.success is True
+    rows = {row.request_id: row for row in adapter.inspect()}
+    assert rows["req-0001"].state is RequestState.UNKNOWN
+    assert rows["req-0001"].completed_at is not None
+    assert "RuntimeError" in (rows["req-0001"].error or "")
+
+
+def test_workspace_change_keeps_receipt_scope(tmp_path: Path) -> None:
+    """Receipts belong to the call, not to a workspace path.
+
+    An unknown workspace is a fresh temp dir per call and a configured one can
+    change between calls; filtering on it hid earlier receipts from inspect()
+    and left crashed in-flight rows marked running.
+    """
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    for request_id, state, extra in (
+        ("req-0001", "completed", {"result": "earlier-answer"}),
+        ("req-0002", "running", {}),
+    ):
+        (receipt_dir / f"{request_id}.json").write_text(
+            json.dumps(
+                {
+                    **_identity(workspace="/old-ws").as_dict(),
+                    "request_id": request_id,
+                    "query": f"q-{request_id}",
+                    "state": state,
+                    "queued_at": 1.0,
+                    "started_at": 1.1,
+                    **extra,
+                }
+            )
+        )
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="new")
+
+    adapter = CallScopedLookup(
+        identity=_identity(workspace="/new-ws"),
+        inner=inner,
+        receipt_dir=receipt_dir,
+        clock=_Clock(),
+    )
+    recovered = {row.request_id: row for row in adapter.inspect()}
+    assert recovered["req-0001"].state is RequestState.COMPLETED
+    assert recovered["req-0001"].result == "earlier-answer"
+    assert recovered["req-0002"].state is RequestState.INTERRUPTED
+
+
+def test_receipt_files_are_owner_only(tmp_path: Path) -> None:
+    """Receipts quote lookup queries/results; /tmp state must be 0700/0600."""
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        return ToolResult(success=True, output="ok")
+
+    state_dir = tmp_path / "voice-state"
+    receipt_dir = receipt_dir_for(state_dir, "group-1")
+    adapter = CallScopedLookup(
+        identity=_identity(), inner=inner, receipt_dir=receipt_dir, clock=_Clock()
+    )
+    asyncio.run(adapter("q"))
+    assert stat.S_IMODE(receipt_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((state_dir / "companion-receipts").stat().st_mode) == 0o700
+    receipts = sorted(receipt_dir.glob("req-*.json"))
+    assert receipts
+    for path in receipts:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
