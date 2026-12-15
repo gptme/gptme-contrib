@@ -46,7 +46,11 @@ async def test_named_cue_replaces_legacy_callbacks_once_per_attempt(name):
     bridge = GptmeToolBridge(on_cue=named, on_activity=legacy, on_dispatch=legacy)
     await bridge.handle_function_call(name, {})
     await _flush_cues(bridge)
-    expected = {"workspace_search": "read", "look": "camera"}.get(name, "action")
+    expected = {
+        "workspace_search": "read",
+        "workspace_read": "read",
+        "look": "camera",
+    }.get(name, "action")
     named.assert_awaited_once_with(expected)
     legacy.assert_not_awaited()
 
