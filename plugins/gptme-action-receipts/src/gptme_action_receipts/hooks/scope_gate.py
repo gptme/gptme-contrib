@@ -198,9 +198,16 @@ def _load_scope_config() -> dict[str, Any]:
         loaded = yaml.safe_load(text) or {}
         cfg = _DEFAULT_CONFIG.copy()
         cfg.update(loaded)
-        # Merge nested scopes dict so missing keys use defaults.
+        # Merge nested scopes dict so missing keys use defaults. An empty YAML
+        # key (``scopes:`` or ``merge_repos:``) loads as None and means "none
+        # allowed"; left as None it raised, and the gate fell back to no check.
         scopes = dict(_DEFAULT_CONFIG["scopes"])
-        scopes.update(loaded.get("scopes", {}))
+        for key, allowed in (loaded.get("scopes") or {}).items():
+            if allowed is None:
+                allowed = []
+            elif isinstance(allowed, str):
+                allowed = [allowed]
+            scopes[key] = allowed
         cfg["scopes"] = scopes
         return cfg
     except Exception as exc:
@@ -296,4 +303,4 @@ def violation_action(cfg: dict[str, Any] | None = None) -> str:
     """
     if cfg is None:
         cfg = _load_scope_config()
-    return str(cfg.get("violation_action", "warn"))
+    return str(cfg.get("violation_action") or "warn").strip().lower()
