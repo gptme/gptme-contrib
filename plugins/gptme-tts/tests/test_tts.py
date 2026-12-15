@@ -806,7 +806,9 @@ def test_synthesize_server_timeout_trips_cooldown(monkeypatch):
         monkeypatch.setattr(tts_mod, "port", silent.getsockname()[1])
         monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
         monkeypatch.setattr(tts_mod, "_request_timeout", lambda: 0.3)
-        assert tts_mod._server_status() == "starting"  # passes is_available()
+        # A silent listener fails the probe; the cooldown still guards one that
+        # goes silent after it passed.
+        assert tts_mod._server_status() == "not_tts"
         assert tts_mod._synthesize_server("First sentence.") is None
         assert tts_mod._server_failed_until > 0.0
         start = time.monotonic()
@@ -845,8 +847,8 @@ def test_server_status_ignores_env_proxy(monkeypatch):
         server.shutdown()
 
 
-def test_server_status_slow_health_is_starting(monkeypatch):
-    """A server still loading its model accepts TCP but answers /health late (review of #3268)."""
+def test_server_status_slow_health_is_not_tts(monkeypatch):
+    """A listener that accepts TCP but answers /health late is not tts_server.py (review of #3268)."""
     import time as _time
     from http.server import BaseHTTPRequestHandler
 
@@ -872,7 +874,7 @@ def test_server_status_slow_health_is_starting(monkeypatch):
         monkeypatch.setattr(tts_mod, "has_tts_imports", True)
         monkeypatch.setattr(tts_mod, "is_audio_available", lambda: True)
         monkeypatch.setattr(tts_mod, "_backend", lambda: "server")
-        assert tts_mod._server_status() == "starting"
-        assert tts_mod.is_available() is True
+        assert tts_mod._server_status() == "not_tts"
+        assert tts_mod.is_available() is False
     finally:
         server.shutdown()

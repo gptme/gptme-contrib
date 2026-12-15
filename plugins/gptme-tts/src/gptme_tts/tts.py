@@ -130,9 +130,7 @@ def is_available() -> bool:
         # No local server needed — just an API key.
         return bool(_get_openrouter_api_key())
 
-    # "starting": tts_server.py accepts TCP while its lifespan loads the model but
-    # answers /health only afterwards; sentences queue until it is up.
-    return _server_status() in ("ok", "starting")
+    return _server_status() == "ok"
 
 
 # After the TTS server fails a request, skip server TTS until this monotonic
@@ -152,7 +150,7 @@ _local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _server_status() -> str:
-    """Classify host:port: 'ok' or 'starting' (tts_server.py), 'absent' or 'not_tts'.
+    """Classify host:port: 'ok' (tts_server.py), 'absent' or 'not_tts'.
 
     A TCP connect alone accepts any service on the port, so ask GET /health,
     which tts_server.py answers with JSON ``{"status": "healthy", ...}``.
@@ -168,11 +166,10 @@ def _server_status() -> str:
             f"http://{host}:{port}/health", timeout=_HEALTH_TIMEOUT
         ) as resp:
             body = json.loads(resp.read())
-    except (TimeoutError, urllib.error.URLError) as e:
-        reason = e.reason if isinstance(e, urllib.error.URLError) else e
-        # Connected but no answer in time: a real server still loading its model.
-        return "starting" if isinstance(reason, TimeoutError) else "not_tts"
     except Exception:
+        # Includes a timeout: tts_server.py only listens once its model is loaded
+        # (uvicorn runs the lifespan first) and synthesizes off the event loop, so
+        # a real server answers /health promptly. Silence means another service.
         return "not_tts"
     if isinstance(body, dict) and body.get("status") == "healthy":
         return "ok"
@@ -488,11 +485,10 @@ def _synthesize_server(chunk: str):
     try:
         response = requests.get(url, params=params, timeout=_request_timeout())
     except requests.exceptions.Timeout:
-        # Either a slow backend (e.g. chatterbox) or a listener that accepts TCP
-        # but never answers HTTP (is_available() treats a slow /health as
-        # "starting"). Back off for the retry window so a wedged listener costs
-        # one stall per window, not one per sentence. Raise GPTME_TTS_TIMEOUT
-        # for slow backends.
+        # Either a slow backend (e.g. chatterbox) or a listener that wedged after
+        # the /health probe passed. Back off for the retry window so it costs one
+        # stall per window, not one per sentence. Raise GPTME_TTS_TIMEOUT for slow
+        # backends.
         _mark_server_failed()
         log.warning(
             f"TTS request timed out after {_request_timeout():.0f}s "
