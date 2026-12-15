@@ -34,7 +34,9 @@ def test_insights_list_uses_storage_api(tmp_path):
         assert pending[:12] in text.output
         assert "keyboard-accessible" in text.output
         assert "session-1" in text.output
-        assert "Already approved" not in text.output
+        assert approved[:12] not in text.output
+        assert "session-2" not in text.output
+        assert "Not pending." not in text.output
         result = runner.invoke(cli, ["insights", "list", "--json-output"])
         assert result.exit_code == 0, result.output or repr(result.exception)
         records = json.loads(result.output)
