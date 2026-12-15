@@ -388,3 +388,38 @@ def test_path_aliases_reuse_the_receipt_index(
     parsed.clear()
     assert "2m ago: fail" in (probe_receipts.last_probe_check(repo, "gated") or "")
     assert not parsed
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_rotation_during_scan_does_not_publish_a_stale_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, warm: bool
+) -> None:
+    """A scan of A must not be cached with B's fingerprint after rotation."""
+    from gptodo import probe_receipts
+
+    (repo / "state").mkdir()
+    history = repo / "state" / "probe-history.jsonl"
+    old = _receipt("gated", 7, result="fail", source="old")
+    new = _receipt("gated", 2, result="pass", source="new")
+    assert len(old) == len(new)
+    history.write_text(old)
+    if warm:
+        assert "fail (old)" in (probe_receipts.last_probe_check(repo, "gated") or "")
+        with history.open("a") as fh:
+            fh.write(_receipt("other", 1, exit_code=0))
+    original = probe_receipts._fingerprint
+    calls = 0
+
+    def rotate_before_fingerprint(fh: object, offset: int) -> str:
+        nonlocal calls
+        calls += 1
+        # Fingerprint before scanning, on warm load, then after scanning.
+        if calls == (3 if warm else 2):
+            history.write_text(new + history.read_text()[len(old) :])
+        return original(fh, offset)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(probe_receipts, "_fingerprint", rotate_before_fingerprint)
+        probe_receipts.last_probe_check(repo, "gated")
+    for _ in range(2):
+        assert "pass (new)" in (probe_receipts.last_probe_check(repo, "gated") or "")

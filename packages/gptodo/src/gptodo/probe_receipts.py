@@ -147,6 +147,7 @@ def _latest_receipt(history: Path, task_name: str) -> dict[str, Any] | None:
     index_path = _index_path(history)
     with history.open("rb") as fh:
         st = os.fstat(fh.fileno())
+        before_fingerprint = _fingerprint(fh, st.st_size)
         index = _load_index(index_path, history, fh, st)
         offset: int = index["offset"]
         latest: dict[str, Any] = index["latest"]
@@ -168,17 +169,26 @@ def _latest_receipt(history: Path, task_name: str) -> dict[str, Any] | None:
                 latest[parsed[0]] = parsed[1]
         if index_path is not None and (offset != start_offset or not index_path.exists()):
             fingerprint = _fingerprint(fh, offset)
-            _save_index(
-                index_path,
-                {
-                    "version": _INDEX_VERSION,
-                    "path": str(history),
-                    "inode": st.st_ino,
-                    "offset": offset,
-                    "fingerprint": fingerprint,
-                    "latest": latest,
-                },
-            )
+            # Never pair receipts scanned before an in-place rotation with
+            # a fingerprint read after it. Even an ordinary concurrent append
+            # defers publication; the next preview safely retries the scan.
+            after = os.fstat(fh.fileno())
+            if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+                st.st_size,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+            ) and _fingerprint(fh, st.st_size) == before_fingerprint:
+                _save_index(
+                    index_path,
+                    {
+                        "version": _INDEX_VERSION,
+                        "path": str(history),
+                        "inode": st.st_ino,
+                        "offset": offset,
+                        "fingerprint": fingerprint,
+                        "latest": latest,
+                    },
+                )
     if tail is not None:
         return tail
     entry = latest.get(task_name)
