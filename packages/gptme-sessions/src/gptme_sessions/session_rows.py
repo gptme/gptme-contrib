@@ -4,8 +4,8 @@ Every project-monitoring dispatch writes two ledger rows: a ``controller`` row
 that lists its worker in ``child_session_ids`` and the ``worker`` row for that
 child, usually with an identical ``token_count``. Counting sessions or summing
 tokens over both roughly doubles the monitoring lane (2026-11-12 audit: ~2x in
-October). :func:`load_session_rows` is the loader for any reader that counts
-sessions or sums tokens/cost; pair it with
+October). :func:`execution_rows` combines worker usage and controller attribution.
+Use :func:`load_session_rows` for a single side of each pair. Combine with
 :class:`gptme_sessions.session_identity.SessionIndex` to resolve ids that
 other ledgers store as UUIDs, 8-hex ids or 4-hex labels.
 
@@ -17,6 +17,7 @@ cycles: those need every row.
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from collections.abc import Collection, Iterable
 from pathlib import Path
 
@@ -113,6 +114,52 @@ def _collapse_duplicate_rows(rows: list[dict], *, include_duplicates: bool) -> l
         if id_format(row.get("session_id")) not in ("uuid", "hex8")
         or last[str(row["session_id"]).strip().lower()] == i
     ]
+
+
+def execution_rows(rows: Iterable[dict]) -> list[dict]:
+    """Join dispatch identity to worker usage for read-only reports.
+
+    Supply the reporting window in ledger order (archives first). Resumes
+    retain the last cumulative snapshot. Only an unambiguous single-child
+    controller can transfer its attribution to a worker. Partial or conflicting
+    dispatches stay visible, and retries with distinct IDs remain independent.
+    """
+    rows = _collapse_duplicate_rows(list(rows), include_duplicates=False)
+
+    def stable(value: object) -> str | None:
+        if isinstance(value, str) and id_format(value) in ("uuid", "hex8"):
+            return value.strip().lower()
+        return None
+
+    # Count claims even from incomplete dispatches to avoid stealing a child.
+    claims: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        children = row.get("child_session_ids")
+        if row.get("execution_role") == "controller" and isinstance(children, list):
+            for child in children:
+                if child_id := stable(child):
+                    claims[child_id].append(row)
+
+    paired: set[str] = set()
+    for i, worker in enumerate(rows):
+        worker_id = stable(worker.get("session_id"))
+        if not worker_id or worker.get("execution_role") not in (None, "worker"):
+            continue
+        owners = claims.get(worker_id, [])
+        if len(owners) != 1 or len(owners[0]["child_session_ids"]) != 1:
+            continue
+        controller = owners[0]
+        controller_id = stable(controller.get("session_id"))
+        parents = (worker.get("parent_session_id"), worker.get("controller_session_id"))
+        if not controller_id or any(p and stable(p) != controller_id for p in parents):
+            continue
+        merged = {**worker, "controller_session_id": controller["session_id"]}
+        for field in ("dispatch_cause", "outcome_class"):
+            if controller.get(field):
+                merged[field] = controller[field]
+        rows[i] = merged
+        paired.add(controller_id)
+    return [row for row in rows if stable(row.get("session_id")) not in paired]
 
 
 def load_session_rows(

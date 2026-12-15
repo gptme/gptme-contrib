@@ -12,6 +12,7 @@ Item keys, extracted per session in this order:
 
 - ``task:<id>`` from ``dispatch_cause.task``;
 - ``pr:<owner/repo#n>`` (lowercase) from ``dispatch_cause.pr``;
+- typed ``task:``, ``gptodo:`` (a task), or ``pr:`` keys from ``dispatch_cause.bound_item``;
 - otherwise ``pr:`` keys for the PR URLs in the session's ``deliverables``.
 
 A session with none of these is *unkeyed*: it is counted as a coverage gap,
@@ -36,6 +37,8 @@ OUTCOMES: tuple[str, ...] = DECIDED + ("unverified", "pending")
 """Full vocabulary. ``unverified`` = e.g. merged with no verified merger;
 ``pending`` = not decided yet (also the default for an item with no row)."""
 
+_BOUND_TASK_RE = re.compile(r"(?:task|gptodo):([A-Za-z0-9][A-Za-z0-9._-]{0,127})")
+_BOUND_PR_RE = re.compile(r"pr:[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+#[1-9][0-9]*")
 _PR_URL_RE = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/pull/([1-9][0-9]*)")
 
 
@@ -67,6 +70,12 @@ def session_items(record: Any) -> list[str]:
         return [_item_key(f"task:{cause['task']}")]
     if cause.get("pr"):
         return [_item_key(f"pr:{cause['pr']}")]
+    bound = cause.get("bound_item")
+    if isinstance(bound, str):
+        if task := _BOUND_TASK_RE.fullmatch(bound):
+            return [_item_key(f"task:{task[1]}")]
+        if _BOUND_PR_RE.fullmatch(bound):
+            return [_item_key(bound)]
     refs = {
         f"{o}/{r}#{n}".lower()
         for value in _field(record, "deliverables") or []
