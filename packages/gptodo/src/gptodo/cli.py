@@ -7467,6 +7467,12 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
     # every call, and this loop runs over every task in the repo.
     known_fields = resolve_known_frontmatter_fields(repo_root)
 
+    from gptodo.gate_watch import find_task_file
+
+    def task_exists(task_id: str) -> bool:
+        # The same lookup ``gate sweep`` uses for a bare ``waiting_for`` id.
+        return find_task_file(tasks_dir, task_id) is not None
+
     # Collect findings across all tasks
     all_findings: list[dict] = []
     for path in paths:
@@ -7500,7 +7506,7 @@ def lint_cmd(output_json: bool, strict: bool, task_files: tuple[str, ...]) -> No
         except Exception:
             continue
         for severity, field, message in lint_frontmatter_fields(
-            metadata, known_fields=known_fields
+            metadata, known_fields=known_fields, task_exists=task_exists
         ):
             all_findings.append(
                 {

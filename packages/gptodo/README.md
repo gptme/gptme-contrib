@@ -441,8 +441,9 @@ URL dependencies are unknown to this offline audit. A stored result is historica
 evidence, not a live check, and a receipt for a different ref is ignored.
 
 `gptodo lint` warns when a waiting task has no gate, probe, dependency, `wait:`
-floor or checkable `waiting_for` (a structured `{type, ref}` condition or a task
-id). Prose such as `waiting_for: maintainer reply` does not count: the sweep
+floor or checkable `waiting_for` (a structured `{type, ref}` condition or the id of
+an existing task). Prose such as `waiting_for: maintainer reply` or a one-word
+`waiting_for: erik` does not count: the sweep
 reports it as uncheckable, so give it a `decision` gate or a `gate.deadline`.
 Top-level `ref:`/`deadline:` are not read either; use `gate.ref`/`gate.deadline`. It also warns that the shared sweep does
 not consume `review_by`; use `gate.deadline`/`on_timeout` or retain a workspace

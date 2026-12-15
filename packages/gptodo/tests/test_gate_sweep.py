@@ -635,15 +635,24 @@ def test_prose_waiting_for_warning_matches_sweep_uncheckable(tmp_path: Path) -> 
     results = {r.task: r for r in sweep(tasks, now=NOW, write_receipts=False)}
     assert results["prose"].result == "uncheckable"
     assert results["slug"].result == "waiting"
-    meta = {"state": "waiting"}
-    assert any(
-        sev == "warn-waiting"
-        for sev, _, _ in lint_frontmatter_fields({**meta, "waiting_for": "maintainer reply"})
-    )
-    assert not any(
-        sev == "warn-waiting"
-        for sev, _, _ in lint_frontmatter_fields({**meta, "waiting_for": "dep"})
-    )
+    _write(tasks, "one-word", waiting_for="maintainer")
+    results = {r.task: r for r in sweep(tasks, now=NOW, write_receipts=False)}
+    assert results["one-word"].result == "uncheckable"
+
+    def exists(task_id: str) -> bool:
+        return (tasks / f"{task_id}.md").is_file()
+
+    def warns(waiting_for: str) -> bool:
+        findings = lint_frontmatter_fields(
+            {"state": "waiting", "waiting_for": waiting_for}, task_exists=exists
+        )
+        return any(sev == "warn-waiting" for sev, _, _ in findings)
+
+    assert warns("maintainer reply")
+    # A one-word prose wait is id-shaped but names no task: the sweep cannot
+    # check it, so the lint must not accept it when it can see the task tree.
+    assert warns("maintainer")
+    assert not warns("dep")
 
 
 def test_value_field_is_known_to_lint(tmp_path: Path) -> None:

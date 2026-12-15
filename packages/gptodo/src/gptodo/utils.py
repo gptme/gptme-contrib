@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     NamedTuple,
@@ -360,26 +361,35 @@ _TASK_ID_RE = re.compile(r"[\w.-]+")
 _CHECKABLE_WAIT_TYPES = frozenset({"pr_ci", "pr_merged", "comment", "time", "task"})
 
 
-def _checkable_waiting_for(value: Any) -> bool:
+def _checkable_waiting_for(value: Any, task_exists: Optional[Callable[[str], bool]] = None) -> bool:
     """Whether ``waiting_for`` names something ``gate sweep`` can evaluate.
 
-    Mirrors ``gate_watch._waiting_for_check`` without touching the filesystem:
-    a structured ``{type, ref}`` mapping of a known type, or a bare string that
-    can be a task id (the sweep resolves it when that task file exists). Prose
-    such as ``"maintainer reply"`` or ``"PR #815 review"`` is uncheckable.
+    Mirrors ``gate_watch._waiting_for_check``: a structured ``{type, ref}``
+    mapping of a known type, or a bare string naming an existing task (the
+    sweep resolves a bare string only when that task file exists). Prose such
+    as ``"maintainer reply"`` or ``"PR #815 review"`` is uncheckable.
+
+    *task_exists* answers whether a task id has a file. Without it (no task
+    tree to consult) a bare id-shaped string is given the benefit of the
+    doubt, so a one-word prose wait like ``erik`` is only caught when the
+    caller passes it, as ``gptodo lint`` does.
     """
     if isinstance(value, list):
-        return any(_checkable_waiting_for(item) for item in value)
+        return any(_checkable_waiting_for(item, task_exists) for item in value)
     if isinstance(value, dict):
         return str(value.get("type", "task")) in _CHECKABLE_WAIT_TYPES and bool(value.get("ref"))
     if isinstance(value, str):
-        return _TASK_ID_RE.fullmatch(value.strip()) is not None
+        ref = value.strip()
+        if _TASK_ID_RE.fullmatch(ref) is None:
+            return False
+        return task_exists(ref) if task_exists is not None else True
     return False
 
 
 def lint_frontmatter_fields(
     metadata: Dict[str, Any],
     known_fields: Optional[Set[str]] = None,
+    task_exists: Optional[Callable[[str], bool]] = None,
 ) -> List[Tuple[str, str, str]]:
     """Return (severity, field, message) tuples for schema violations.
 
@@ -388,6 +398,9 @@ def lint_frontmatter_fields(
         known_fields: accepted field names. Defaults to KNOWN_FRONTMATTER_FIELDS;
             pass ``resolve_known_frontmatter_fields(repo_root)`` to honor
             workspace-registered extras.
+        task_exists: whether a task id has a file, so a bare ``waiting_for``
+            string counts as a condition only when it names a real task (as
+            ``gate sweep`` requires). Omitted, any id-shaped string counts.
 
     Severities:
         "warn-deprecated" — field is on the DEPRECATED_FRONTMATTER_FIELDS list
@@ -412,7 +425,7 @@ def lint_frontmatter_fields(
         # :func:`_checkable_waiting_for`.
         conditions = ("gate", "probe", "wait", "depends", "requires")
         if not any(metadata.get(field) for field in conditions) and not (
-            _checkable_waiting_for(metadata.get("waiting_for"))
+            _checkable_waiting_for(metadata.get("waiting_for"), task_exists)
         ):
             findings.append(
                 (

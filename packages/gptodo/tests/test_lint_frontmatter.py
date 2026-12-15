@@ -184,6 +184,7 @@ def test_lint_accepts_supported_waiting_conditions(
 ) -> None:
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
+    _write(tasks_dir, "other-task", "---\nstate: todo\ncreated: 2026-06-01\n---\n# Other\n")
     _write(
         tasks_dir,
         "waiting",
@@ -211,6 +212,22 @@ def test_lint_strict_flags_prose_only_waiting_task(tmp_path: Path, monkeypatch) 
     result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
     assert result.exit_code == 1, result.output
     assert "waiting-stock warning" in result.output
+    assert "checkable wait condition" in result.output
+
+
+def test_lint_strict_flags_one_word_prose_waiting_for(tmp_path: Path, monkeypatch) -> None:
+    """``waiting_for: maintainer`` is id-shaped but names no task file."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    _write(
+        tasks_dir,
+        "waiting",
+        "---\nstate: waiting\ncreated: 2026-06-01\nwaiting_for: maintainer\n"
+        "waiting_since: 2026-06-01\n---\n# Waiting\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
+    assert result.exit_code == 1, result.output
     assert "checkable wait condition" in result.output
 
 
