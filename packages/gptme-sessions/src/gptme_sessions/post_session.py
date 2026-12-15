@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -37,13 +36,12 @@ from .deliverables import (
     classify_commit_ownership,
     looks_like_sha,
     native_id_from_trajectory,
-    own_session_ids,
     parse_commit_deliverable,
     project_deliverable_details,
 )
 from .discovery import extract_project, extract_session_name
 from .failure_capture import capture_session_failure
-from .github_refs import resolve_repo_from_dir
+from .repo_commits import foreign_trailer_traj_deliverables, project_repo_commits
 from .lesson_events import load_gptme_lesson_events, load_lesson_events
 from .record import (
     KNOWN_REASONING_EFFORTS,
@@ -70,39 +68,6 @@ def _extract_traj_sha_prefixes(traj_deliverables: list[str]) -> set[str]:
     return {sha for entry in traj_deliverables if (sha := parse_commit_deliverable(entry)[0])}
 
 
-def _foreign_trailer_traj_deliverables(
-    traj_deliverables: list[str],
-    *,
-    session_id: str | None,
-    commit_trailers: Mapping[str, Sequence[str]] | None,
-    session_aliases: Sequence[str | None] = (),
-) -> set[str]:
-    """Trajectory commit entries whose Git-Session-Id names only other sessions.
-
-    A transcript can print another session's commit (a shared-checkout
-    rebase-replay, a serialized commit line from a sibling). An explicit
-    foreign trailer outranks having seen the SHA: the commit is that other
-    session's work even when replayed under a new SHA (gptme/gptme-contrib#3218).
-    Untagged commits and commits without trailer data keep trajectory credit.
-    """
-    if not session_id or not commit_trailers:
-        return set()
-    own = own_session_ids(session_id, session_aliases)
-    foreign: set[str] = set()
-    for entry in traj_deliverables:
-        for prefix in _extract_traj_sha_prefixes([entry]):
-            ids = {
-                str(v).strip().lower()
-                for full, values in commit_trailers.items()
-                if full.lower().startswith(prefix)
-                for v in values or []
-                if str(v).strip()
-            }
-            if ids and not (own & ids):
-                foreign.add(entry)
-    return foreign
-
-
 _SHALESS_PLACEHOLDER_PREFIX = "(commit output truncated) ["
 
 
@@ -118,37 +83,6 @@ def _commit_in_repo(repo: str, sha: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0
-
-
-_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-
-
-def _detail_repo_allows(
-    detail: Mapping[str, Any],
-    slug: str,
-    resolve_cache: dict[str, str | None],
-) -> bool:
-    """Whether a detail may take on the discovered commit's repository ``slug``.
-
-    A short SHA prefix alone does not prove the detail is that commit: the
-    same object can live in a submodule, fork mirror, or vendored tree. A
-    detail with no recorded repository may adopt ``slug``; a detail with one
-    may only when it names the same repository — a top-level ``repo`` slug,
-    or an ``evidence.repo`` slug or local checkout that resolves to it. An
-    unresolvable recorded repository is not a match: a mislabeled repo and
-    an unearned provenance upgrade are worse than a missed one.
-    """
-    recorded = detail.get("repo")
-    if not isinstance(recorded, str) or not recorded:
-        evidence = detail.get("evidence")
-        recorded = evidence.get("repo") if isinstance(evidence, Mapping) else None
-    if not isinstance(recorded, str) or not recorded:
-        return True
-    if not os.path.isabs(recorded) and _REPO_SLUG_RE.fullmatch(recorded):
-        resolved: str | None = recorded
-    else:
-        resolved = resolve_repo_from_dir(recorded, resolve_cache)
-    return resolved is not None and resolved.lower() == slug.lower()
 
 
 def _placeholders_superseded_by_trailers(
@@ -599,8 +533,9 @@ def post_session(
     repo_commits:
         Caller-verified trailer-first discoveries, keyed by repository slug.
         Every SHA must have a Git-Session-Id matching this session. These are
-        independent of workspace range SHAs and retain ``repo`` in commit
-        details. Missing/unavailable discovery should be omitted, not guessed.
+        independent of workspace range SHAs. A mirrored SHA is one commit.
+        Without a unique repo match its detail has sorted ``repo_candidates``
+        instead of a ``repo``. Omit missing or unavailable discovery.
     journal_path:
         Path to the journal entry written during the session, if any.
         When ``None`` and a trajectory is available, auto-detected from
@@ -859,9 +794,10 @@ def post_session(
     # normalize once so a mixed-case key cannot hide a foreign trailer (which
     # would let a sibling's commit keep credit) or a discovered one.
     if commit_trailers:
-        commit_trailers = {
-            str(key).strip().lower(): values for key, values in commit_trailers.items()
-        }
+        normalized: dict[str, list[str]] = {}
+        for key, values in commit_trailers.items():
+            normalized.setdefault(str(key).strip().lower(), []).extend(values or [])
+        commit_trailers = normalized
 
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
@@ -922,18 +858,28 @@ def post_session(
 
     # Caller-verified Git-Session-Id discoveries, separate from workspace SHAs.
     # Repository identity is retained explicitly, never inferred from SHA alone.
-    discovered_repos: dict[str, str] = {}
-    for repo, shas in (repo_commits or {}).items():
-        if not session_id or not isinstance(repo, str) or not repo:
-            continue
-        for sha in shas:
+    sources = (repo_commits or {}) if session_id else {}
+    spellings: dict[str, str] = {}
+    objects: dict[str, set[str]] = {}
+    # Stabilize repository order while retaining each caller's Git log order.
+    for repo in sorted(r for r in sources if isinstance(r, str) and r):
+        slug = repo.lower()
+        for sha in sources[repo]:
             if isinstance(sha, str) and len(sha) == 40 and looks_like_sha(sha):
-                discovered_repos.setdefault(sha.lower(), repo)
+                # Preserve a single spelling. Conflicting aliases have no
+                # preferred display name, so use their case-insensitive key.
+                if spellings.setdefault(slug, repo) != repo:
+                    spellings[slug] = slug
+                objects.setdefault(sha.lower(), set()).add(slug)
+    discovered_repos = {
+        sha: sorted(spellings[slug] for slug in slugs) for sha, slugs in objects.items()
+    }
+    repo_candidates = discovered_repos
     if discovered_repos and session_id:
         # An explicit contradictory trailer is stronger than caller discovery.
         discovered_repos = {
-            sha: repo
-            for sha, repo in discovered_repos.items()
+            sha: repos
+            for sha, repos in discovered_repos.items()
             if classify_commit_ownership(
                 sha,
                 session_id=session_id,
@@ -952,11 +898,13 @@ def post_session(
     # Set when a foreign-trailer exclusion changed what the reward may credit;
     # keeps the raw ``signals`` dict untouched for ``PostSessionResult.signals``.
     signals_after_exclusion: dict[str, Any] | None = None
-    foreign_traj = _foreign_trailer_traj_deliverables(
+    foreign_traj = foreign_trailer_traj_deliverables(
         traj_deliverables,
         session_id=session_id,
         commit_trailers=commit_trailers,
         session_aliases=own_aliases,
+        repo_candidates=repo_candidates,
+        trajectory_details=traj_deliverable_details or [],
     )
     if foreign_traj:
         logger.warning(
@@ -1214,32 +1162,6 @@ def post_session(
     if retired_placeholders:
         deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
 
-    # A discovered full SHA and a scraped subject(short-SHA) are one product —
-    # but only when the observed entry may name that repo. Otherwise both are
-    # kept, so the discovered commit's repository identity is not dropped.
-    observed_detail_by_value: dict[str, Mapping[str, Any]] = {}
-    for raw in [
-        *(traj_deliverable_details if isinstance(traj_deliverable_details, list) else []),
-        *extra_deliverable_details,
-    ]:
-        if isinstance(raw, dict) and isinstance(raw.get("value"), str):
-            observed_detail_by_value.setdefault(raw["value"], raw)
-    observed_prefixes = [
-        (prefix, observed_detail_by_value.get(value, {}))
-        for value in (deliverables or [])
-        if value not in discovered_repos and (prefix := parse_commit_deliverable(value)[0])
-    ]
-    repo_resolve_cache: dict[str, str | None] = {}
-    deliverables = [
-        value
-        for value in (deliverables or [])
-        if value not in discovered_repos
-        or not any(
-            value.startswith(prefix)
-            and _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
-            for prefix, detail in observed_prefixes
-        )
-    ]
     deliverable_details = _merge_deliverable_details(
         deliverables=deliverables or [],
         trajectory_details=traj_deliverable_details
@@ -1248,49 +1170,37 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
-    # Exact SHA values were already deduplicated by value. If the surviving
-    # trajectory detail belongs elsewhere, retain a repo-qualified discovery.
-    for detail in list(deliverable_details):
-        value = detail.get("value")
-        if (
-            isinstance(value, str)
-            and value in discovered_repos
-            and not _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
-        ):
-            repo = discovered_repos[value]
-            qualified = f"{repo} ({value})"
-            discovered_detail = build_deliverable_detail(
-                qualified,
-                provenance_class="session_trailer_owned",
-                evidence={"source": "caller", "validation": "git_session_id_trailer"},
-                kind="commit",
-            )
-            discovered_detail["repo"] = repo
-            deliverables.append(qualified)
-            deliverable_details.append(discovered_detail)
-        detail_sha = detail.get("sha")
-        if isinstance(detail_sha, str):
-            matches = [
-                full
-                for full, repo in discovered_repos.items()
-                if full.startswith(detail_sha.lower())
-                and _detail_repo_allows(detail, repo, repo_resolve_cache)
-            ]
-            if len(matches) == 1:
-                detail["sha"] = matches[0]
-                detail["repo"] = discovered_repos[matches[0]]
-                detail["provenance_class"] = "session_trailer_owned"
-                if detail.get("value") in discovered_repos:
-                    # Standalone discoveries are caller-verified by trailer,
-                    # not by a possibly foreign trajectory's matching prefix.
-                    detail["evidence"] = {
-                        "source": "caller",
-                        "validation": "git_session_id_trailer",
-                    }
+    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
+    if discovered_repos:
+        deliverable_details = project_repo_commits(
+            deliverable_details, discovered_repos, commit_trailers, repo_candidates
+        )
+        deliverables = [d["value"] for d in deliverable_details]
+        if grading_signals is not None and grade is not None:
+            # Prefix validation can match two SHAs to one observation or two
+            # observations to one SHA. Grade each resolved object exactly once.
+            # Unseen trailers still enter through the recovery path below.
+            commits = grading_signals.get("git_commits") or []
+            verified = discovered_repos.keys() - set(trailer_owned_missed)
+            # A different checkout prevents relabeling the evidence, but an
+            # abbreviation alone cannot establish an additional Git object.
+            retained = []
+            for entry in commits:
+                prefix, _ = parse_commit_deliverable(entry)
+                if not prefix or not any(sha.startswith(prefix) for sha in verified):
+                    retained.append(entry)
+            resolved = retained + [f"(trailer-owned) ({sha})" for sha in sorted(verified)]
+            grading_signals = {**grading_signals, "git_commits": resolved}
+            if len(resolved) != len(commits):
+                grade = round(
+                    grade_signals(
+                        grading_signals, category=grading_signals.get("inferred_category")
+                    ),
+                    4,
+                )
 
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
-    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     bookkeeping_reclassified = 0
     if grading_signals is not None and grade is not None:
         grading_signals, bookkeeping_reclassified = reclassify_bookkeeping_commits(
@@ -1314,7 +1224,7 @@ def post_session(
         with_trailer = dict(grading_signals)
         with_trailer["git_commits"] = [
             c for c in grading_signals.get("git_commits") or [] if c not in retired_placeholders
-        ] + [f"(trailer-owned) ({sha[:12]})" for sha in trailer_owned_missed]
+        ] + [f"(trailer-owned) ({sha})" for sha in trailer_owned_missed]
         adjusted, trailer_bookkeeping = reclassify_bookkeeping_commits(
             with_trailer, commit_files, bookkeeping_path_prefixes
         )
