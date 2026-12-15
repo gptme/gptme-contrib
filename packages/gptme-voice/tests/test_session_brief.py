@@ -76,6 +76,18 @@ def test_snapshot_rejects_a_non_hash_name(tmp_path) -> None:
         os.close(fd)
 
 
+def test_symlinked_state_dir_ancestor_still_gets_a_snapshot(tmp_path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+
+    block = record_session_brief(
+        tmp_path / "link", SessionConfig(instructions="brief"), provider="openai"
+    )
+
+    assert (real / str(block["brief"])).read_text() == "brief"
+
+
 def test_symlinked_briefs_dir_is_refused_without_blocking_the_block(
     tmp_path,
 ) -> None:
@@ -97,7 +109,7 @@ def test_symlinked_briefs_dir_is_refused_without_blocking_the_block(
 def test_on_call_end_archives_session_and_round_trips_through_recent(
     tmp_path,
 ) -> None:
-    server = VoiceServer()
+    server = VoiceServer(workspace=str(tmp_path))
     server.state_dir = tmp_path
     server.post_call_command = None
     caller = "+46700000091"
@@ -130,7 +142,7 @@ def test_on_call_end_archives_session_and_round_trips_through_recent(
 
 
 def test_record_without_session_keeps_the_old_payload_shape(tmp_path) -> None:
-    server = VoiceServer()
+    server = VoiceServer(workspace=str(tmp_path))
     server.state_dir = tmp_path
     record = RecentCallRecord(
         caller_id="+46700000092",
@@ -146,7 +158,7 @@ def test_record_without_session_keeps_the_old_payload_shape(tmp_path) -> None:
 
 
 def test_rag_and_bootstrap_sources_reach_the_session_config(tmp_path) -> None:
-    server = VoiceServer()
+    server = VoiceServer(workspace=str(tmp_path))
     server.state_dir = Path(tmp_path)
     server._rag.enabled = True
 

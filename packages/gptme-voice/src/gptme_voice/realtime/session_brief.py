@@ -62,7 +62,9 @@ def record_session_brief(
         block["extra_tools"] = tool_names
     fd: int | None = None
     try:
-        fd = open_receipt_directory(state_dir / BRIEFS_DIRNAME)
+        # Resolve the state dir itself (macOS /tmp is a symlink); briefs/ is
+        # still opened without following links.
+        fd = open_receipt_directory(Path(os.path.realpath(state_dir)) / BRIEFS_DIRNAME)
     except OSError as exc:
         logger.warning("Session brief directory unavailable: %s", exc)
     try:
