@@ -791,13 +791,15 @@ class VoiceRag:
             )
         return payload
 
-    def _read_sync(self, rel: str, offset: int) -> dict[str, Any]:
+    def _read_sync(
+        self, rel: str, offset: int, recent_journal: bool = False
+    ) -> dict[str, Any]:
         if self.workspace is None:
             return {"error": "workspace_read has no workspace."}
         path = self.workspace / rel
-        if path in self.collect_recent_files():
-            # The unfiltered recap search reads these journals directly, symlinked
-            # journal directories included, so a hit it returned reads the same way.
+        if recent_journal:
+            # Preserve the branch that surfaced this hit; recency/date cutoffs
+            # can move between search and read, including between pages.
             try:
                 data, source = path.read_bytes()[: _MAX_FILE_BYTES + 1], rel
             except OSError as exc:
@@ -826,7 +828,9 @@ class VoiceRag:
             **({"next_offset": end} if end < len(text) else {}),
         }
 
-    async def read(self, path: str, offset: int = 0) -> dict[str, Any]:
+    async def read(
+        self, path: str, offset: int = 0, *, recent_journal: bool = False
+    ) -> dict[str, Any]:
         """Read one corpus file below the pinned root, bounded and paged."""
         if not self.enabled:
             return {"error": "workspace_read is not enabled on this server."}
@@ -838,7 +842,9 @@ class VoiceRag:
         try:
             loop = asyncio.get_running_loop()
             return await asyncio.wait_for(
-                loop.run_in_executor(_SEARCH_EXECUTOR, self._read_sync, rel, offset),
+                loop.run_in_executor(
+                    _SEARCH_EXECUTOR, self._read_sync, rel, offset, recent_journal
+                ),
                 timeout=self.timeout_seconds,
             )
         except asyncio.TimeoutError:

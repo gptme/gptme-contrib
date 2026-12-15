@@ -377,7 +377,7 @@ class GptmeToolBridge:
         self.rag = rag
         # Sources workspace_search returned in this call: the only files
         # workspace_read may open (search first, then read).
-        self._searched_sources: set[str] = set()
+        self._searched_sources: dict[str, bool] = {}
         self.body_max_altitude_m = self._parse_env_float(
             "GPTME_VOICE_BODY_MAX_ALT_M", default=30.0, minimum=1.0
         )
@@ -1631,7 +1631,14 @@ class GptmeToolBridge:
             if isinstance(result, dict):
                 for hit in result.get("results") or []:
                     if isinstance(hit, dict) and hit.get("source"):
-                        self._searched_sources.add(str(hit["source"]))
+                        source = str(hit["source"])
+                        recent_journal = (
+                            result.get("coverage", {}).get("mode") == "recent_journals"
+                            and result.get("backend") != "injected"
+                        )
+                        self._searched_sources[source] = (
+                            self._searched_sources.get(source, False) or recent_journal
+                        )
             return result
 
         if name == "workspace_read":
@@ -1649,7 +1656,9 @@ class GptmeToolBridge:
                 offset = int(arguments.get("offset") or 0)
             except (TypeError, ValueError):
                 offset = 0
-            return await self.rag.read(path, offset)
+            return await self.rag.read(
+                path, offset, recent_journal=self._searched_sources[path]
+            )
 
         if name.startswith("body_"):
             return await self._handle_body_call(name, arguments)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -110,8 +112,6 @@ async def test_recent_journal_behind_a_symlinked_journal_dir_is_readable(
     tmp_path: Path,
 ) -> None:
     """The recap search follows a symlinked journal/; a hit it returned reads too."""
-    from datetime import datetime, timezone
-
     day = datetime.now(timezone.utc).date().isoformat()
     real = tmp_path / "journal-repo"
     (real / day).mkdir(parents=True)
@@ -120,10 +120,50 @@ async def test_recent_journal_behind_a_symlinked_journal_dir_is_readable(
     workspace.mkdir()
     (workspace / "journal").symlink_to(real, target_is_directory=True)
     source = f"journal/{day}/session.md"
-    bridge = _bridge(workspace, [source])
-    await bridge.handle_function_call("workspace_search", {"query": "today"})
+    rag = VoiceRag(workspace=str(workspace), enabled=True)
+    bridge = GptmeToolBridge(workspace=str(workspace), rag=rag)
+    search = await bridge.handle_function_call("workspace_search", {"query": "today"})
+    assert search["results"][0]["source"] == source
 
     result = await bridge.handle_function_call("workspace_read", {"path": source})
 
     assert result["status"] == "ok"
     assert result["content"] == "did the thing\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("advance_seconds", [180, 2 * 86400])
+async def test_recap_hit_remains_readable_after_recency_window_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advance_seconds: int
+) -> None:
+    """Use the real recap search, then read/page after its cutoff has moved."""
+    import gptme_voice.rag as rag_module
+
+    clock = datetime(2026, 12, 15, 23, 59, tzinfo=timezone.utc).timestamp()
+    day = datetime.fromtimestamp(clock, tz=timezone.utc).date().isoformat()
+    real = tmp_path / "journal-repo" / day
+    real.mkdir(parents=True)
+    text = "did the thing\n" * 400
+    journal = real / "session.md"
+    journal.write_text(text)
+    os.utime(journal, (clock - 58 * 60, clock - 58 * 60))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "journal").symlink_to(real.parent, target_is_directory=True)
+    monkeypatch.setattr(rag_module.time, "time", lambda: clock)
+    rag = VoiceRag(workspace=str(workspace), enabled=True, recency_hours=1)
+    bridge = GptmeToolBridge(workspace=str(workspace), rag=rag)
+
+    search = await bridge.handle_function_call("workspace_search", {"query": "today"})
+    source = search["results"][0]["source"]
+    assert source == f"journal/{day}/session.md"
+
+    clock += advance_seconds
+    assert rag.collect_recent_files() == []
+    first = await bridge.handle_function_call("workspace_read", {"path": source})
+    assert first["status"] == "ok"
+    second = await bridge.handle_function_call(
+        "workspace_read", {"path": source, "offset": first["next_offset"]}
+    )
+    assert first["content"] + second["content"] == text
+    assert not bridge._pending_tasks
