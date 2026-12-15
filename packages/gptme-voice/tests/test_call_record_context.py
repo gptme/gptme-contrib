@@ -508,6 +508,7 @@ def test_overlapping_active_legs_delay_followup_until_last_hangup(
             metadata={},
             tool_bridge=third,
         )
+        clock[0] += 1
         assert dispatched == []
         await server._on_call_end(
             caller_id=caller,
