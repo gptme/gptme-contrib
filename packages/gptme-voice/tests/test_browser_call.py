@@ -347,7 +347,17 @@ def test_conversation_bound_call_end_is_not_promoted_again(
         server, "_make_client", lambda _cfg, **_kw: _FakeRealtimeClient()
     )
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+    bridges = []
+
+    class RecordingBridge(_DummyToolBridge):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            bridges.append((self, kwargs))
+
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", RecordingBridge)
     asyncio.run(server.handle_browser_websocket(websocket))
+    bridge, bridge_kwargs = bridges[0]
+    assert bridge_kwargs["on_tool_calls_changed"].__self__.tool_calls.__self__ is bridge
     assert ended and ended[0].get("transcript_posted_live") == "1"
     # The conversation already holds the earlier calls' turns: no resume.
     assert callers == [None]

@@ -397,6 +397,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 if gateway is not None or probe or not same_workspace
                 else await server._start_browser_bridge_call_group(caller_id)
             ),
+            on_tool_calls_changed=live_sink.notify if live_sink is not None else None,
         )
         if gateway is None:
             server._seed_bridge_from_prior_leg(tool_bridge, caller_id)

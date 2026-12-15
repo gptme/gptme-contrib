@@ -1126,3 +1126,101 @@ def test_execute_delegates_to_the_lookup_runner() -> None:
 
     asyncio.run(_exercise())
     assert seen == [("the answer", "smart")]
+
+
+def test_sink_interleaves_tools_with_batched_speech_by_start_time() -> None:
+    from gptme_voice.realtime.server import TranscriptTurn
+
+    posts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(json.loads(request.content)["turns"])
+        return httpx.Response(200, json={})
+
+    transcript = [
+        TranscriptTurn("user", "check the build", at="2026-12-15T09:00:00+00:00"),
+        TranscriptTurn("assistant", "let me check", at="2026-12-15T09:00:02+00:00"),
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=client,
+                tool_calls=lambda: [
+                    {
+                        "name": "subagent",
+                        "status": "ok",
+                        "at": "2026-12-15T09:00:01.000+00:00",
+                    }
+                ],
+            )
+            await sink.flush()
+            await sink.close()
+
+    asyncio.run(run())
+    assert [turn["turn_id"] for turn in posts[0]] == [
+        "webui-abc:0",
+        "webui-abc:tool:0",
+        "webui-abc:1",
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["ok", "error", "cancelled"])
+def test_bridge_changes_post_without_speech(outcome) -> None:
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    async def run() -> None:
+        posts: asyncio.Queue = asyncio.Queue()
+        release = asyncio.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            posts.put_nowait(json.loads(request.content)["turns"])
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=[],
+                client=client,
+                settle_seconds=0.001,
+            )
+            bridge = GptmeToolBridge(on_tool_calls_changed=sink.notify)
+            sink.tool_calls = bridge.get_tool_calls
+
+            async def dispatch(name, arguments):
+                assert name == "look" and arguments == {"prompt": "Who?"}
+                await release.wait()
+                if outcome == "error":
+                    raise RuntimeError("tool failed")
+                return {"status": "ok"}
+
+            bridge._dispatch_function_call = dispatch
+            task = asyncio.create_task(
+                bridge.handle_function_call("look", {"prompt": "Who?"})
+            )
+            try:
+                initial = await asyncio.wait_for(posts.get(), timeout=1)
+                assert initial[0]["tool_call"]["status"] == "in_progress"
+                if outcome == "cancelled":
+                    task.cancel()
+                else:
+                    release.set()
+                await asyncio.gather(task, return_exceptions=True)
+                final = await asyncio.wait_for(posts.get(), timeout=1)
+                assert final[0]["tool_call"]["status"] == outcome
+                assert final[0]["turn_id"] == initial[0]["turn_id"]
+                assert "duration_s" in final[0]["tool_call"]
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await sink.close()
+
+    asyncio.run(run())

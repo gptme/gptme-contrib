@@ -26,6 +26,7 @@ import time
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -309,16 +310,17 @@ class LiveTranscriptSink:
                     held = True
                     break
                 pending.append((i, turn))
-            # A tool call waits for any held speech turn, keeping the order.
+            # Wait for held speech, then interleave the ready batch by start time.
             tools = [] if held else self._pending_tool_calls()
             if not pending and not tools:
                 return "held" if held else "ok"
-            payload = {
+            payload: dict[str, Any] = {
                 "turns": [
                     {
                         "role": turn.role,
                         "text": turn.text,
                         "turn_id": f"{self._call_sid}:{i}",
+                        "at": getattr(turn, "at", None),
                     }
                     for i, turn in pending
                 ]
@@ -332,6 +334,24 @@ class LiveTranscriptSink:
                 ],
                 "call_metadata": self._call_metadata,
             }
+
+            def started_at(turn: dict[str, Any]) -> datetime:
+                value = turn.get("tool_call", {}).get("at") or turn.get("at") or ""
+                try:
+                    parsed = datetime.fromisoformat(value)
+                    return (
+                        parsed.replace(tzinfo=timezone.utc)
+                        if parsed.tzinfo is None
+                        else parsed
+                    )
+                except (TypeError, ValueError):
+                    return datetime.max.replace(tzinfo=timezone.utc)
+
+            # Legacy turns lack timestamps: retain their speech-first order.
+            if all(getattr(turn, "at", None) for _, turn in pending):
+                payload["turns"].sort(key=started_at)
+            for turn_payload in payload["turns"]:
+                turn_payload.pop("at", None)
             try:
                 resp = await self._get_client().post(
                     self._url, json=payload, headers=self._headers
