@@ -732,7 +732,7 @@ def test_synthesize_server_error_logs_once_then_stops(monkeypatch, caplog):
         return resp
 
     monkeypatch.setattr("requests.get", fake_get)
-    monkeypatch.setattr(tts_mod, "_server_failed", False)
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
     with caplog.at_level("DEBUG", logger="gptme_tts.tts"):
         assert tts_mod._synthesize_server("First sentence.") is None
         assert tts_mod._synthesize_server("Second sentence.") is None
@@ -757,11 +757,63 @@ def test_synthesize_server_500_skips_chunk_only(monkeypatch, caplog):
         return resp
 
     monkeypatch.setattr("requests.get", fake_get)
-    monkeypatch.setattr(tts_mod, "_server_failed", False)
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
     with caplog.at_level("DEBUG", logger="gptme_tts.tts"):
         assert tts_mod._synthesize_server("First sentence.") is None
         assert tts_mod._synthesize_server("Second sentence.") is None
     assert calls == ["First sentence.", "Second sentence."]
-    assert tts_mod._server_failed is False
+    assert tts_mod._server_failed_until == 0.0
     assert "voice 'nope' rejected" in caplog.text
     assert "x" * 300 not in caplog.text
+
+
+def test_synthesize_server_retries_after_cooldown(monkeypatch):
+    """A ConnectionError blip disables server TTS only for the retry window (review of #3268)."""
+    import gptme_tts.tts as tts_mod
+    import requests
+
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params["text"])
+        raise requests.exceptions.ConnectionError("refused")
+
+    now = [1000.0]
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr(tts_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+    assert tts_mod._synthesize_server("One.") is None
+    assert tts_mod._synthesize_server("Two.") is None  # inside the window: skipped
+    assert calls == ["One."]
+    now[0] += tts_mod._SERVER_RETRY_SECONDS + 1
+    assert tts_mod._synthesize_server("Three.") is None  # window over: retried
+    assert calls == ["One.", "Three."]
+
+
+def test_server_status_ignores_env_proxy(monkeypatch):
+    """The /health probe goes straight to the local server, not via HTTP_PROXY."""
+    from http.server import BaseHTTPRequestHandler
+
+    import gptme_tts.tts as tts_mod
+
+    class Healthy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status": "healthy"}')
+
+        def log_message(self, *args):
+            pass
+
+    server, port = _serve(Healthy)
+    try:
+        # A proxy that is not listening: routing through it would give not_tts.
+        for var in ("http_proxy", "HTTP_PROXY"):
+            monkeypatch.setenv(var, "http://127.0.0.1:9")
+        for var in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setattr(tts_mod, "port", port)
+        assert tts_mod._server_status() == "ok"
+    finally:
+        server.shutdown()

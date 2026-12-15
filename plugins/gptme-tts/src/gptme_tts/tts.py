@@ -35,6 +35,7 @@ import queue
 import re
 import socket
 import threading
+import time
 import urllib.request
 from importlib.util import find_spec
 
@@ -131,9 +132,20 @@ def is_available() -> bool:
     return _server_status() == "ok"
 
 
-# Set after the TTS server fails a request: the rest of the session skips server
-# TTS instead of retrying (and logging) once per queued sentence.
-_server_failed = False
+# After the TTS server fails a request, skip server TTS until this monotonic
+# deadline instead of retrying (and logging) once per queued sentence. Bounded,
+# so a restart or a transient refusal recovers on its own.
+_SERVER_RETRY_SECONDS = 60.0
+_server_failed_until = 0.0
+
+
+def _mark_server_failed() -> None:
+    global _server_failed_until
+    _server_failed_until = time.monotonic() + _SERVER_RETRY_SECONDS
+
+
+# The server is always local; never route the probe through an env proxy.
+_local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _server_status() -> str:
@@ -149,7 +161,7 @@ def _server_status() -> str:
     finally:
         sock.close()
     try:
-        with urllib.request.urlopen(
+        with _local_opener.open(
             f"http://{host}:{port}/health", timeout=_HEALTH_TIMEOUT
         ) as resp:
             body = json.loads(resp.read())
@@ -449,8 +461,7 @@ def clean_for_speech(content: str) -> str:
 
 def _synthesize_server(chunk: str):
     """Synthesize a chunk via the local tts_server.py. Returns (sample_rate, data)."""
-    global _server_failed
-    if _server_failed:
+    if time.monotonic() < _server_failed_until:
         return None
     try:
         import requests
@@ -478,15 +489,21 @@ def _synthesize_server(chunk: str):
         )
         return None
     except requests.exceptions.ConnectionError:
-        _server_failed = True
-        log.warning(f"TTS server unavailable at {url}; TTS off for this session")
+        _mark_server_failed()
+        log.warning(
+            f"TTS server unavailable at {url}; skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s"
+        )
         return None
 
     if response.status_code == 404:
         # The wrong-service signature (#3265): /health said healthy but /tts is
         # gone, so every later sentence would fail the same way.
-        _server_failed = True
-        log.error("TTS server returned status 404 for /tts; TTS off for this session")
+        _mark_server_failed()
+        log.error(
+            "TTS server returned status 404 for /tts; skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s"
+        )
         return None
 
     if response.status_code != 200:
