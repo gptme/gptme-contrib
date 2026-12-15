@@ -8,7 +8,8 @@ from unittest.mock import MagicMock, patch
 import frontmatter
 from click.testing import CliRunner
 
-from gptodo.cli import cli, _get_browse_lines, _write_browse_scripts
+from gptodo.browse import get_browse_lines, write_browse_scripts
+from gptodo.cli import cli
 from gptodo.utils import load_tasks as load_tasks_util
 
 
@@ -454,7 +455,7 @@ class TestBrowseFzfBindings:
         repo_root.mkdir()
         (repo_root / "tasks").mkdir()
 
-        _write_browse_scripts(state_dir, repo_root)
+        write_browse_scripts(state_dir, repo_root)
         edit_script = (state_dir / "edit-task.sh").read_text()
         palette_script = (state_dir / "palette.sh").read_text()
 
@@ -630,13 +631,13 @@ class TestBrowseListSort:
 
 
 class TestGetBrowseLines:
-    """Test the _get_browse_lines helper function directly."""
+    """Test the get_browse_lines helper function directly."""
 
     def test_empty_dir(self, tmp_path):
         """Should return empty list for empty tasks dir."""
         tasks_dir = tmp_path / "tasks"
         tasks_dir.mkdir()
-        lines = _get_browse_lines(tasks_dir)
+        lines = get_browse_lines(tasks_dir)
         assert lines == []
 
     def test_header_and_data_lines(self, tmp_path, monkeypatch):
@@ -646,7 +647,7 @@ class TestGetBrowseLines:
         create_task(tasks_dir, "my-task", "active", priority="high", project="proj")
         monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks_dir))
 
-        lines = _get_browse_lines(tasks_dir)
+        lines = get_browse_lines(tasks_dir)
         assert len(lines) == 2  # header + 1 data line
         # Header row
         assert "NAME" in lines[0]
@@ -667,7 +668,7 @@ class TestGetBrowseLines:
         create_task(tasks_dir, "t-done", "done")
         monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks_dir))
 
-        lines = _get_browse_lines(tasks_dir)
+        lines = get_browse_lines(tasks_dir)
         names = [line.split()[0] for line in lines[1:]]  # skip header
         assert "t-active" in names
         assert "t-backlog" in names
@@ -683,7 +684,7 @@ class TestGetBrowseLines:
         create_task(tasks_dir, "t-done", "done")
         monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks_dir))
 
-        lines = _get_browse_lines(tasks_dir, show_all=True)
+        lines = get_browse_lines(tasks_dir, show_all=True)
         names = [line.split()[0] for line in lines[1:]]  # skip header
         assert "t-active" in names
         assert "t-done" in names
@@ -699,7 +700,7 @@ class TestGetBrowseLines:
         bad_file.write_text(safe_task.read_text())
         monkeypatch.setenv("GPTODO_TASKS_DIR", str(tasks_dir))
 
-        lines = _get_browse_lines(tasks_dir, show_all=True)
+        lines = get_browse_lines(tasks_dir, show_all=True)
         names = [line.split()[0] for line in lines[1:]]  # skip header
         assert "safe-task" in names
         assert not any("'" in n for n in names), "task with single quote must be excluded"
@@ -1007,7 +1008,7 @@ class TestBrowseFzfVersionGate:
 
         with (
             patch("shutil.which", return_value="/usr/bin/fzf"),
-            patch("gptodo.cli._fzf_version", return_value=version),
+            patch("gptodo.browse.fzf_version", return_value=version),
             patch("subprocess.run", side_effect=_fzf_side_effect(mock_result)) as mock_run,
         ):
             runner = CliRunner()
@@ -1036,23 +1037,23 @@ class TestBrowseFzfVersionGate:
         assert "resize:" not in bindings
 
     def test_resize_binding_absent_when_version_unknown(self, tmp_path, monkeypatch):
-        """_fzf_version() returns (0, 0, 0) on failure; the gate must degrade safely."""
+        """fzf_version() returns (0, 0, 0) on failure; the gate must degrade safely."""
         bindings = self._bindings_with_version(tmp_path, monkeypatch, (0, 0, 0))
         assert "resize:" not in bindings
 
     def test_fzf_version_parses_distro_suffix(self):
         """'0.38.0 (debian)' -> (0, 38, 0)."""
-        from gptodo.cli import _fzf_version
+        from gptodo.browse import fzf_version
 
         with patch("subprocess.check_output", return_value="0.38.0 (debian)\n"):
-            assert _fzf_version() == (0, 38, 0)
+            assert fzf_version() == (0, 38, 0)
 
     def test_fzf_version_returns_zero_tuple_on_failure(self):
         """A missing or broken fzf must not raise."""
-        from gptodo.cli import _fzf_version
+        from gptodo.browse import fzf_version
 
         with patch("subprocess.check_output", side_effect=FileNotFoundError):
-            assert _fzf_version() == (0, 0, 0)
+            assert fzf_version() == (0, 0, 0)
 
 
 class TestBrowseReloadScript:
@@ -1071,7 +1072,7 @@ class TestBrowseReloadScript:
         repo_root = tmp_path / "repo"
         repo_root.mkdir()
         (repo_root / "tasks").mkdir()
-        _write_browse_scripts(state_dir, repo_root)
+        write_browse_scripts(state_dir, repo_root)
 
         if sort is not None:
             (state_dir / "sort").write_text(sort)
@@ -1142,7 +1143,7 @@ class TestBrowsePaletteConsistency:
         repo_root = tmp_path / "repo"
         repo_root.mkdir()
         (repo_root / "tasks").mkdir()
-        _write_browse_scripts(state_dir, repo_root)
+        write_browse_scripts(state_dir, repo_root)
         script = (state_dir / "palette.sh").read_text()
 
         # Menu: the single-quoted continuation lines between printf and | fzf.
