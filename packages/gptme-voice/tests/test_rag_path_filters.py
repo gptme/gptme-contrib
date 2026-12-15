@@ -758,7 +758,7 @@ async def test_exactly_named_file_returns_its_head_not_trailing_metadata(
     snippet = result["results"][0]["snippet"]
     assert snippet.startswith('{\n  "opener"')
     assert "Tag the research release today" in snippet
-    assert len(snippet) <= 2002
+    assert len(snippet) <= 2000
 
 
 @pytest.mark.asyncio
@@ -784,11 +784,11 @@ async def test_exactly_named_file_preserves_targeted_passages(
     assert "cancel_planned_call requires purpose_fulfilled = True" in snippet
     if offset == 1600:
         assert snippet.startswith(header)
-        assert len(snippet) <= 2001
+        assert len(snippet) <= 2000
     else:
         assert snippet.startswith(header)
         assert "…" in snippet
-        assert len(snippet) <= 2002
+        assert len(snippet) <= 2000
 
 
 @pytest.mark.asyncio
@@ -801,6 +801,20 @@ async def test_directory_prefix_keeps_the_anchored_snippet(corpus: Path) -> None
     snippet = result["results"][0]["snippet"]
     assert "Tag the research release" not in snippet
     assert len(snippet) <= 402
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lexical")
+async def test_directory_prefix_with_one_file_is_not_a_path_read(corpus: Path) -> None:
+    # gptme/gptme-contrib#3233: "state/" selects only the brief, but naming a
+    # directory is not naming the file, so a query with no match is a lexical miss
+    write(corpus, "state/standup-brief.json", BRIEF_WITH_TRAILING_METADATA)
+    result = await VoiceRag(str(corpus), enabled=True).search(
+        "quarterly revenue forecast", include_paths=["state/"]
+    )
+    assert result["coverage"]["selected_files"] == 1
+    assert result["status"] == "empty"
+    assert result["backend"] == "lexical"
 
 
 @pytest.mark.asyncio
