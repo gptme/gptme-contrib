@@ -96,13 +96,15 @@ def _iso(dt: datetime) -> str:
 
 
 def _wait_floor(value: Any) -> datetime | None:
-    """A task's ``wait:`` as an aware datetime (date-only means its UTC midnight)."""
+    """An aware instant, preserving gptodo's local-time naive/date semantics."""
     parsed = parse_wait(value)
     if parsed is None:
         return None
     if not isinstance(parsed, datetime):
-        return datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc)
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        parsed = datetime(parsed.year, parsed.month, parsed.day)
+    # astimezone interprets naive datetimes in the host's local timezone,
+    # using the offset at the floor (not today's offset across a DST change).
+    return parsed.astimezone(timezone.utc)
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -316,6 +318,10 @@ def _evaluate(
         return receipt("waiting", "wait", f"wait floor {_iso(floor)} not reached", floor), gate
 
     def throttled(source: str) -> Receipt | None:
+        # A floor receipt records authored deferral, not an executed probe.
+        # The current metadata above is authoritative after wait edits/removal.
+        if prior and prior.get("source") == "wait":
+            return None
         eligible = _parse_iso((prior or {}).get("next_eligible"))
         if not force and eligible is not None and now < eligible:
             return receipt(
@@ -447,6 +453,9 @@ def sweep(
 
     keys = []
     for _name, _path, metadata in waiting:
+        floor = _wait_floor(metadata.get("wait"))
+        if floor is not None and now < floor:
+            continue
         gate = parse_gate(metadata)
         key = _github_key(gate) if gate else None
         if key:

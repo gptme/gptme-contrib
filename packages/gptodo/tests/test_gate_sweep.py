@@ -215,7 +215,8 @@ def test_past_or_date_only_wait_floor(tmp_path: Path) -> None:
     receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW, github_fetcher=merged)}
     assert receipts["past"].applied and _meta(tasks / "past.md")["state"] == "todo"
     assert receipts["tomorrow"].source == "wait"
-    assert receipts["tomorrow"].next_eligible == "2026-12-15T00:00:00+00:00"
+    floor = datetime(2026, 12, 15).astimezone(timezone.utc)
+    assert receipts["tomorrow"].next_eligible == floor.isoformat()
 
 
 def test_non_waiting_tasks_are_ignored(tmp_path: Path) -> None:
