@@ -54,7 +54,7 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
-from gptodo.gate_watch import resolve_watch
+from gptodo.gate_watch import _depends, _tasks_terminal, resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
 from gptodo.utils import get_task_stores, parse_wait
 
@@ -511,6 +511,16 @@ def sweep(
                 result.action = "release"
             elif result.result == "timeout":
                 result.action = _timeout_action(gate)
+                deps = _depends(metadata)
+                deps_held = False
+                if result.action == "default" and deps:
+                    # A default answer must not release work whose prerequisites
+                    # are still open; the task would be picked up blocked.
+                    deps_done, deps_detail = _tasks_terminal(tasks_dir, deps)
+                    if not deps_done:
+                        result.detail += f"; on_timeout default held: {deps_detail}"
+                        result.action = None
+                        deps_held = True
                 if (
                     result.action is not None
                     and timeout_actions is not None
@@ -520,7 +530,7 @@ def sweep(
                         f"; on_timeout {result.action} held: not enabled for this sweep"
                     )
                     result.action = None
-                elif result.action is None:
+                elif result.action is None and not deps_held:
                     result.detail += (
                         f"; already escalated {_iso(gate.escalated)}, owner decides"
                         if gate.escalated
