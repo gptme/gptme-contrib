@@ -222,14 +222,13 @@ def test_expired_call_does_not_seed_new_bridge_with_previous_group(tmp_path):
         recent = server._load_recent_call(caller)
         recent.ended_at = time.time() - server.resume_window_seconds - 1
         server._save_recent_call(recent)
+        # A configured post-call dispatcher retains this archive batch.
+        server._pending_archive_records[caller] = [tmp_path / "old.json"]
         assert await server._consume_recent_call(caller, consume=False) is None
         assert server._pending_call_groups[caller] == old_group
         assert await server._consume_recent_call(caller) is None
-        bridge = GptmeToolBridge(
-            call_group_id=server._pending_call_groups.setdefault(
-                caller, "new-live-group"
-            )
-        )
+        assert caller not in server._pending_archive_records
+        bridge = GptmeToolBridge(call_group_id=server._start_bridge_call_group(caller))
         assert bridge.call_group_id != old_group
         await server._on_call_end(
             caller_id=caller,
@@ -292,3 +291,26 @@ def test_provider_preserves_registered_bridge_callback(monkeypatch):
                 await client.disconnect()
 
     asyncio.run(scenario())
+
+
+def test_bridge_group_start_discards_expired_archive_batch(tmp_path):
+    import time
+
+    from gptme_voice.realtime.server import VoiceServer
+
+    server = VoiceServer(workspace=str(tmp_path))
+    server.state_dir = tmp_path
+    caller = "webui:conv-1"
+    old_record = tmp_path / "old.json"
+    server._pending_call_groups[caller] = "old-group"
+    server._pending_archive_records[caller] = [old_record]
+    server._write_call_group_manifest(
+        caller_id=caller,
+        call_group_id="old-group",
+        record_paths=[old_record],
+        closes_at=time.time() - 1,
+    )
+    fresh = server._start_bridge_call_group(caller)
+    assert fresh != "old-group"
+    assert caller not in server._pending_archive_records
+    assert server._start_bridge_call_group(caller) == fresh

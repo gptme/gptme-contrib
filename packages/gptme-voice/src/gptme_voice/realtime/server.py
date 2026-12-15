@@ -2200,6 +2200,15 @@ class VoiceServer:
             )
         ).instructions
 
+    def _start_bridge_call_group(self, caller_id: str) -> str:
+        """Assign a group at call start, before a long leg can age its deadline."""
+        group = self._pending_call_groups.get(caller_id)
+        manifest = self._read_call_group_manifest(group) if group else None
+        if manifest and self._call_group_is_closed(manifest):
+            self._pending_call_groups.pop(caller_id, None)
+            self._pending_archive_records.pop(caller_id, None)
+        return self._pending_call_groups.setdefault(caller_id, f"live-{time.time_ns()}")
+
     async def _consume_recent_call(
         self, caller_id: str | None, *, consume: bool = True
     ) -> RecentCallRecord | None:
@@ -2224,6 +2233,7 @@ class VoiceServer:
                 # A fresh call must not inherit the previous leg's group.
                 # Peeks during instruction building remain side-effect free.
                 self._pending_call_groups.pop(caller_id, None)
+                self._pending_archive_records.pop(caller_id, None)
             return None
 
         if not consume:
@@ -3159,9 +3169,7 @@ class VoiceServer:
                         return _cb
 
                     tool_bridge = GptmeToolBridge(
-                        call_group_id=self._pending_call_groups.setdefault(
-                            caller_id, f"live-{time.time_ns()}"
-                        ),
+                        call_group_id=self._start_bridge_call_group(caller_id),
                         workspace=self.workspace,
                         on_result=realtime_client.inject_message,
                         on_dispatch=_make_twilio_cue_callback(
@@ -3559,9 +3567,7 @@ class VoiceServer:
                 call_group_id=(
                     f"probe-{time.time_ns()}"
                     if probe
-                    else self._pending_call_groups.setdefault(
-                        caller_id, f"live-{time.time_ns()}"
-                    )
+                    else self._start_bridge_call_group(caller_id)
                 ),
                 workspace=self.workspace,
                 on_result=(
