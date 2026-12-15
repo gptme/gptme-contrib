@@ -159,7 +159,7 @@ _OPERATORS = _SEPARATORS | _REDIRECTS | {"(", ")"}
 _OPERATORS_LONGEST = sorted(_OPERATORS, key=len, reverse=True)
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
 _RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
-_WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export"}
+_WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _PULL_URL_RE = re.compile(
     r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
@@ -173,6 +173,19 @@ _GIT_OPTS_WITH_VALUE = {
     "--namespace",
     "--work-tree",
     "--config-env",
+}
+# Flags of ``gh pr merge``/``repo delete``/``release delete`` whose next word is
+# their value (a subject, body, email or SHA), not a positional argument.
+_GH_FLAGS_WITH_VALUE = {
+    "-t",
+    "--subject",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-A",
+    "--author-email",
+    "--match-head-commit",
 }
 _GH_SCOPES = {
     ("pr", "merge"): "merge_repos",
@@ -279,13 +292,33 @@ def _gh_default_repo(where: Path) -> str | None:
     return None
 
 
+_REMOTE_URL_CONFIG_RE = re.compile(r"remote\.[^=]*\.(?:push)?url=", re.IGNORECASE)
+
+
+def _repo_option(args: list[str]) -> str | None:
+    """The value of git push's ``--repo`` option, if given."""
+    for i, arg in enumerate(args):
+        if arg == "--repo" and i + 1 < len(args):
+            return args[i + 1]
+        if arg.startswith("--repo="):
+            return arg[len("--repo=") :]
+    return None
+
+
 def _git_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
     where, git_dir = cwd, env.get("GIT_DIR")
+    url_override = False
     i = 1
     while i < len(words) and words[i].startswith("-"):
         opt, _, value = words[i].partition("=")
+        if (
+            opt == "-c"
+            and i + 1 < len(words)
+            and _REMOTE_URL_CONFIG_RE.match(words[i + 1])
+        ):
+            url_override = True
         if opt == "-C" and i + 1 < len(words):
             where = _chdir(where, words[i + 1])
             i += 2
@@ -301,7 +334,11 @@ def _git_action(
         return None
     args = words[i + 1 :]
     positionals = [a for a in args if not a.startswith("-")]
-    remote = _extract_git_push_remote("git push " + shlex.join(args)) or "origin"
+    remote = (
+        _extract_git_push_remote("git push " + shlex.join(args))
+        or _repo_option(args)  # ``--repo`` is the destination when no positional is
+        or "origin"
+    )
     forced = any(_FORCE_FLAG_RE.match(a) for a in args) or any(
         p.startswith("+") for p in positionals[1:]
     )
@@ -309,6 +346,8 @@ def _git_action(
         return None
     if (repo := _parse_repo_from_url(remote)) and ("/" in remote or ":" in remote):
         return "force_push_repos", repo
+    if url_override:  # ``-c remote.X.url=...`` changes where the remote points
+        return "force_push_repos", _UNRESOLVED.format("git -c remote.*.url push")
     if isinstance(where, str):
         return "force_push_repos", where
     if git_dir:
@@ -459,6 +498,8 @@ def _gh_action(
             flag_repo = value
         elif word.startswith("-R") and len(word) > 2:
             flag_repo = word[2:]
+        elif opt in _GH_FLAGS_WITH_VALUE:
+            i += 0 if eq else 1  # its value is not a PR selector
         elif not word.startswith("-"):
             positionals.append(word)
         i += 1
@@ -492,7 +533,7 @@ def _gh_action(
 
 
 def _sensitive_actions(
-    command: str, cwd: Cwd, depth: int = 0
+    command: str, cwd: Cwd, depth: int = 0, api_seen: Counter[str] | None = None
 ) -> list[tuple[str, str | None]] | None:
     """(scope_key, repo) for each sensitive git/gh command, each judged in the
     directory it runs in. None if the text cannot be tokenized."""
@@ -539,13 +580,21 @@ def _sensitive_actions(
         elif name in ("bash", "sh", "zsh") and "-c" in args and depth < 3:
             idx = args.index("-c")
             if idx + 1 < len(args):
-                actions.extend(_sensitive_actions(args[idx + 1], cwd, depth + 1) or [])
+                actions.extend(
+                    _sensitive_actions(args[idx + 1], cwd, depth + 1, api_seen) or []
+                )
+        elif name == "eval" and depth < 3:
+            actions.extend(
+                _sensitive_actions(" ".join(args), cwd, depth + 1, api_seen) or []
+            )
         elif name == "git":
             if act := _git_action(words, cwd, env):
                 actions.append(act)
         elif name == "gh":
             if act := _gh_action(words, cwd, env):
                 actions.append(act)
+                if api_seen is not None and len(words) > 1 and words[1] == "api":
+                    api_seen[act[0]] += 1
 
     skip = False
     for i, tok in enumerate(tokens):
@@ -731,8 +780,11 @@ def _check_scope_inner(
     scopes: dict[str, list[str]] = cfg.get("scopes", {})
     base = cwd or workspace
 
-    actions = _sensitive_actions(target, base) or []
-    attributed = Counter(scope_key for scope_key, _ in actions)
+    api_seen: Counter[str] = Counter()
+    actions = _sensitive_actions(target, base, api_seen=api_seen) or []
+    # ``gh api`` actions are attributed but no porcelain pattern matches them,
+    # so they must not offset a pattern match the walk did not attribute.
+    attributed = Counter(scope_key for scope_key, _ in actions) - api_seen
     # Text the walk did not attribute (unparsable, or e.g. behind sudo,
     # timeout or xargs) still gets the pattern check. Compare per occurrence,
     # not per key: an attributed allowlisted merge must not hide a second,
