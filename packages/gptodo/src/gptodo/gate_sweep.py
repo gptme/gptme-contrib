@@ -56,7 +56,7 @@ from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
 from gptodo.gate_watch import resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
-from gptodo.utils import get_task_stores
+from gptodo.utils import get_task_stores, parse_wait
 
 RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
 DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
@@ -93,6 +93,25 @@ class Receipt:
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _wait_floor(value: Any) -> datetime | None:
+    """An aware instant, preserving gptodo's local-time naive/date semantics."""
+    parsed = parse_wait(value)
+    if parsed is None:
+        return None
+    if not isinstance(parsed, datetime):
+        parsed = datetime(parsed.year, parsed.month, parsed.day)
+    # astimezone interprets naive datetimes in the host's local timezone,
+    # using the offset at the floor (not today's offset across a DST change).
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        # Local/UTC conversion can exceed datetime's year bounds, including
+        # libc's intermediate local-time conversion for naive year 1/9999.
+        # Saturate rather than abort the sweep for every other task.
+        bound = datetime.min if parsed.year == 1 else datetime.max
+        return bound.replace(tzinfo=timezone.utc)
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -299,7 +318,17 @@ def _evaluate(
     else:
         gate = None
 
+    # ``wait:`` is a floor: nothing probes, releases or times out the task
+    # before it, so a sweep must not act on a task its author deferred.
+    floor = _wait_floor(metadata.get("wait"))
+    if floor is not None and now < floor:
+        return receipt("waiting", "wait", f"wait floor {_iso(floor)} not reached", floor), gate
+
     def throttled(source: str) -> Receipt | None:
+        # A floor receipt records authored deferral, not an executed probe.
+        # The current metadata above is authoritative after wait edits/removal.
+        if prior and prior.get("source") == "wait":
+            return None
         eligible = _parse_iso((prior or {}).get("next_eligible"))
         if not force and eligible is not None and now < eligible:
             return receipt(
@@ -431,6 +460,9 @@ def sweep(
 
     keys = []
     for _name, _path, metadata in waiting:
+        floor = _wait_floor(metadata.get("wait"))
+        if floor is not None and now < floor:
+            continue
         gate = parse_gate(metadata)
         key = _github_key(gate) if gate else None
         if key:
