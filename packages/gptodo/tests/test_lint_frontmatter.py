@@ -149,6 +149,20 @@ def test_lint_helper_multiple_findings() -> None:
     assert severities_by_field["some_random_field"] == "warn-unknown"
 
 
+@pytest.mark.parametrize(
+    "reference",
+    ["dep", "tasks/dep", "tasks/dep.md", "dep.md", "../other-repo/dep", "archive/dep.md"],
+)
+@pytest.mark.parametrize("as_list", [False, True])
+def test_lint_helper_accepts_task_paths_without_lookup(reference: str, as_list: bool) -> None:
+    """Public callers without a task tree must not reject path-shaped references."""
+    metadata = {"state": "waiting", "waiting_for": [reference] if as_list else reference}
+    assert lint_frontmatter_fields(metadata) == []
+    # With a lookup, a nonexistent reference must still warn, whatever its shape.
+    findings = lint_frontmatter_fields(metadata, task_exists=lambda _: False)
+    assert [severity for severity, _, _ in findings] == ["warn-waiting"]
+
+
 # -- CLI tests ---------------------------------------------------------------
 
 

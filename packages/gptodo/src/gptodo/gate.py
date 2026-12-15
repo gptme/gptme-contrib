@@ -255,7 +255,7 @@ def validate_value(metadata: dict[str, Any]) -> list[str]:
     return errors
 
 
-_TASK_ID_RE = re.compile(r"[\w.-]+")
+_TASK_ID_RE = re.compile(r"[\w./-]+")
 _CHECKABLE_WAIT_TYPES = frozenset({"pr_ci", "pr_merged", "comment", "time", "task"})
 
 
@@ -269,7 +269,7 @@ def checkable_waiting_for(value: Any, task_exists: Callable[[str], bool] | None 
 
     *task_exists* answers whether a task reference has a file, using the same
     lookup as the sweep (including paths and archived tasks). Without it (no task
-    tree to consult) a bare id-shaped string is given the benefit of the
+    tree to consult) an id- or path-shaped string is given the benefit of the
     doubt, so a one-word prose wait like ``erik`` is only caught when the
     caller passes it, as ``gptodo lint`` does.
     """
