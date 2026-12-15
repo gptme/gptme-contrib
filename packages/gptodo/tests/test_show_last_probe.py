@@ -26,11 +26,28 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _show(repo: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> str:
+def _show_once(repo: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> str:
     monkeypatch.chdir(repo)
     result = CliRunner().invoke(cli, ["show", name])
     assert result.exit_code == 0, result.output
     return result.output
+
+
+def _show(repo: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> str:
+    """Run `gptodo show` cold (index built) and warm (index reused).
+
+    The warm output is returned so every receipt-semantics test below also
+    covers the incremental index; the cold run must agree on the row.
+    """
+    cold = _show_once(repo, monkeypatch, name)
+    warm = _show_once(repo, monkeypatch, name)
+    assert ("Last probe" in cold) == ("Last probe" in warm)
+    return warm
+
+
+def _receipt(task: str, minutes_ago: int, **fields: object) -> str:
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+    return json.dumps({"task_id": task, "ts": ts, **fields}) + "\n"
 
 
 def test_waiting_task_shows_latest_probe_receipt(
@@ -182,3 +199,125 @@ def test_unusable_ts_on_newest_receipt_keeps_earlier_row(
     output = _show(repo, monkeypatch, "gated")
     assert "Last probe" in output
     assert "7m ago: fail (graphql-batch, exit 1)" in output
+
+
+def test_appended_receipts_are_picked_up_by_the_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    history = repo / "state" / "probe-history.jsonl"
+    history.write_text(_receipt("gated", 30, exit_code=1, source="graphql-batch"))
+    assert "30m ago: fail (graphql-batch, exit 1)" in _show(repo, monkeypatch, "gated")
+
+    with history.open("a") as fh:
+        fh.write(_receipt("other", 6, exit_code=1))
+        fh.write(_receipt("gated", 5, exit_code=0, source="shell"))
+    assert "5m ago: pass (shell, exit 0)" in _show(repo, monkeypatch, "gated")
+
+
+def test_indexed_history_is_not_decoded_again(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A preview only decodes bytes appended since the last one.
+
+    Rewriting an already-indexed record in place (same length, outside the
+    fingerprinted tail) must not change the answer: proof that `show` did
+    not re-read the indexed prefix.
+    """
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    history = repo / "state" / "probe-history.jsonl"
+    history.write_text(
+        _receipt("gated", 9, result="fail", source="graphql-batch")
+        + "".join(_receipt(f"filler-{i}", 8, exit_code=1) for i in range(5))
+    )
+    assert "9m ago: fail (graphql-batch)" in _show(repo, monkeypatch, "gated")
+
+    data = history.read_bytes()
+    history.write_bytes(data.replace(b'"result": "fail"', b'"result": "FAKE"', 1))
+    assert "9m ago: fail (graphql-batch)" in _show(repo, monkeypatch, "gated")
+
+
+@pytest.mark.parametrize("how", ["replace", "rewrite-in-place"])
+def test_rotated_history_rebuilds_the_index(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A rotated or rewritten log must not serve rows from the old index.
+
+    The new log is larger than the old indexed offset and carries the task's
+    receipt only *before* that offset, so resuming from the stale offset
+    would keep showing the old row.
+    """
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    history = repo / "state" / "probe-history.jsonl"
+    history.write_text(
+        _receipt("gated", 40, result="fail", source="old")
+        + "".join(_receipt(f"filler-{i}", 39, exit_code=1) for i in range(20))
+    )
+    assert "40m ago: fail (old)" in _show(repo, monkeypatch, "gated")
+
+    rotated = _receipt("gated", 2, result="pass", source="new") + "".join(
+        _receipt(f"rotated-filler-{i}", 1, exit_code=1) for i in range(40)
+    )
+    if how == "replace":
+        tmp = history.with_suffix(".tmp")
+        tmp.write_text(rotated)
+        tmp.replace(history)
+    else:
+        history.write_text(rotated)  # same inode, truncated and regrown
+    output = _show(repo, monkeypatch, "gated")
+    assert "2m ago: pass (new)" in output
+    assert "(old)" not in output
+
+
+def test_unterminated_last_line_is_reread_once_complete(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer mid-append must not have its record skipped forever."""
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    history = repo / "state" / "probe-history.jsonl"
+    complete = _receipt("gated", 4, exit_code=0, source="shell")
+    history.write_text(_receipt("gated", 50, exit_code=1) + complete[:20])
+    assert "50m ago: fail (shell, exit 1)" in _show(repo, monkeypatch, "gated")
+
+    with history.open("a") as fh:
+        fh.write(complete[20:])
+    assert "4m ago: pass (shell, exit 0)" in _show(repo, monkeypatch, "gated")
+
+
+def test_complete_record_without_trailing_newline_is_shown(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    (repo / "state" / "probe-history.jsonl").write_text(
+        _receipt("gated", 50, exit_code=1) + _receipt("gated", 4, exit_code=0).rstrip("\n")
+    )
+    assert "4m ago: pass (shell, exit 0)" in _show(repo, monkeypatch, "gated")
+
+
+@pytest.mark.parametrize("cache_state", ["unwritable", "corrupt"])
+def test_unusable_index_falls_back_to_full_scan(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+    cache_state: str,
+) -> None:
+    _task(repo, "gated", "waiting")
+    (repo / "state").mkdir()
+    (repo / "state" / "probe-history.jsonl").write_text(
+        _receipt("gated", 6, exit_code=1, source="graphql-batch")
+    )
+    cache = tmp_path_factory.mktemp("cache")
+    if cache_state == "unwritable":
+        # XDG_CACHE_HOME pointing at a regular file: the index dir can't exist.
+        blocker = cache / "not-a-dir"
+        blocker.write_text("")
+        monkeypatch.setenv("XDG_CACHE_HOME", str(blocker))
+    else:
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+        _show_once(repo, monkeypatch, "gated")
+        (index,) = (cache / "gptodo" / "probe-receipts").glob("*.json")
+        index.write_text("{not json")
+    assert "6m ago: fail (graphql-batch, exit 1)" in _show(repo, monkeypatch, "gated")

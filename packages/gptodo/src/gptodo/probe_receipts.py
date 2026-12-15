@@ -1,11 +1,177 @@
-"""Wait-sweep probe receipts, read for ``gptodo show``."""
+"""Wait-sweep probe receipts, read for ``gptodo show``.
+
+``state/probe-history.jsonl`` is append-only, and ``gptodo browse`` re-runs
+``gptodo show`` on every fzf cursor move. Decoding the whole log per preview is
+linear in retained history (about 0.13s at 100k receipts and 1.6-2.7s at 1M,
+gptme/gptme-contrib#3236), so the latest usable receipt per task is kept in an
+incremental index under the user cache directory. Each call decodes only the
+bytes appended since the previous call. A rotated or rewritten log, or an
+unusable index, falls back to a full scan, so the index is only a cache and
+never the source of truth.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+_INDEX_VERSION = 1
+# Bytes just before the indexed offset, compared on reuse. An in-place rewrite
+# that keeps the inode and grows the file would otherwise pass the
+# inode/size checks while the indexed prefix no longer exists.
+_FINGERPRINT_BYTES = 64
+
+
+@lru_cache(maxsize=1024)
+def _normalize_ts(raw: str) -> str | None:
+    """ISO timestamp normalized to an aware UTC-offset string, or ``None``.
+
+    Memoized: a wait sweep stamps every receipt it writes with one ``ts``, so
+    an index rebuild parses each distinct timestamp once, not once per row.
+    """
+    try:
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.isoformat()
+
+
+def _parse_receipt(raw: bytes) -> tuple[str, dict[str, Any]] | None:
+    """Return ``(task_id, summary)`` for a usable receipt line, else ``None``."""
+    # A concurrent writer can leave a partial multibyte sequence; replace
+    # undecodable bytes so the read never aborts `gptodo show` with
+    # UnicodeDecodeError. Replaced bytes can still form valid JSON, so a
+    # record is only accepted when its timestamp parses.
+    try:
+        rec = json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    task_id = rec.get("task_id")
+    if not isinstance(task_id, str):
+        return None
+    # Validate the timestamp before accepting the row: an unusable `ts` on the
+    # newest receipt must not hide an earlier readable one (that is the "the
+    # probe never ran" symptom this row fixes).
+    ts = _normalize_ts(str(rec.get("ts", "")))
+    if ts is None:
+        return None
+    return task_id, {
+        "ts": ts,
+        "result": rec.get("result"),
+        "exit_code": rec.get("exit_code"),
+        "source": rec.get("source"),
+    }
+
+
+def _index_path(history: Path) -> Path | None:
+    try:
+        base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    except (KeyError, RuntimeError):  # no resolvable home: run uncached
+        return None
+    key = hashlib.sha256(str(history.resolve()).encode()).hexdigest()[:16]
+    return Path(base) / "gptodo" / "probe-receipts" / f"{key}.json"
+
+
+def _load_index(
+    path: Path | None, history: Path, fh: BinaryIO, st: os.stat_result
+) -> dict[str, Any]:
+    """Return a reusable index for ``history`` or an empty one to rebuild from."""
+    empty: dict[str, Any] = {"offset": 0, "latest": {}}
+    if path is None:
+        return empty
+    try:
+        index = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(index, dict):
+        return empty
+    offset = index.get("offset")
+    latest = index.get("latest")
+    fingerprint = index.get("fingerprint")
+    if (
+        index.get("version") != _INDEX_VERSION
+        or index.get("path") != str(history)
+        or index.get("inode") != st.st_ino
+        or not isinstance(offset, int)
+        or not 0 <= offset <= st.st_size
+        or not isinstance(latest, dict)
+        or not isinstance(fingerprint, str)
+    ):
+        return empty
+    start = max(offset - _FINGERPRINT_BYTES, 0)
+    fh.seek(start)
+    if fh.read(offset - start).hex() != fingerprint:
+        return empty
+    return {"offset": offset, "latest": latest}
+
+
+def _save_index(path: Path, index: dict[str, Any]) -> None:
+    """Best-effort atomic write; an unwritable cache only costs a rescan."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(index, out, separators=(",", ":"))
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _latest_receipt(history: Path, task_name: str) -> dict[str, Any] | None:
+    index_path = _index_path(history)
+    with history.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        index = _load_index(index_path, history, fh, st)
+        offset: int = index["offset"]
+        latest: dict[str, Any] = index["latest"]
+        start_offset = offset
+        fh.seek(offset)
+        tail: dict[str, Any] | None = None
+        for raw in fh:
+            if not raw.endswith(b"\n"):
+                # Unterminated last line: a writer may still be appending it.
+                # Use it for this answer, but leave it outside the index so
+                # the completed line is decoded once it lands.
+                parsed = _parse_receipt(raw)
+                if parsed and parsed[0] == task_name:
+                    tail = parsed[1]
+                break
+            offset += len(raw)
+            parsed = _parse_receipt(raw)
+            if parsed:
+                latest[parsed[0]] = parsed[1]
+        if index_path is not None and (offset != start_offset or not index_path.exists()):
+            fh.seek(max(offset - _FINGERPRINT_BYTES, 0))
+            fingerprint = fh.read(offset - max(offset - _FINGERPRINT_BYTES, 0)).hex()
+            _save_index(
+                index_path,
+                {
+                    "version": _INDEX_VERSION,
+                    "path": str(history),
+                    "inode": st.st_ino,
+                    "offset": offset,
+                    "fingerprint": fingerprint,
+                    "latest": latest,
+                },
+            )
+    if tail is not None:
+        return tail
+    entry = latest.get(task_name)
+    return entry if isinstance(entry, dict) else None
 
 
 def last_probe_check(repo_root: Path, task_name: str) -> str | None:
@@ -17,36 +183,18 @@ def last_probe_check(repo_root: Path, task_name: str) -> str | None:
     history = repo_root / "state" / "probe-history.jsonl"
     if not history.is_file():
         return None
-    last: dict[str, Any] | None = None
-    last_ts: datetime | None = None
     try:
-        # A concurrent writer can leave a partial multibyte sequence; replace
-        # undecodable bytes so the read never aborts `gptodo show` with
-        # UnicodeDecodeError. Replaced bytes can still form valid JSON, so a
-        # record is only accepted when its timestamp parses.
-        with history.open(encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not (isinstance(rec, dict) and rec.get("task_id") == task_name):
-                    continue
-                # Validate the timestamp before accepting the row: an unusable
-                # `ts` on the newest receipt must not hide an earlier readable
-                # one (that is the "the probe never ran" symptom this row fixes).
-                try:
-                    ts = datetime.fromisoformat(str(rec.get("ts", "")).replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-                last, last_ts = rec, ts
+        last = _latest_receipt(history, task_name)
     except OSError:
         return None
-    if last is None or last_ts is None:
+    if last is None:
         return None
-    ts = last_ts
+    try:
+        ts = datetime.fromisoformat(str(last.get("ts")))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
     minutes = max(int((datetime.now(timezone.utc) - ts).total_seconds() // 60), 0)
     age = f"{minutes}m" if minutes < 120 else f"{minutes // 60}h"
     exit_code = last.get("exit_code")
