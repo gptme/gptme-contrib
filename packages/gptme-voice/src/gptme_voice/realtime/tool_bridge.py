@@ -709,6 +709,18 @@ class GptmeToolBridge:
         self._cue_tasks.add(task)
         task.add_done_callback(self._cue_tasks.discard)
 
+    def _subagent_model_for(self, mode: str) -> str | None:
+        """Resolve the model a subagent dispatch of ``mode`` actually runs.
+
+        A conversation-bound runner executes the subagent on the conversation's
+        own model, so the configured fast/smart models do not apply there. Both
+        the dispatch receipt (archived tool-call records) and the runner must
+        agree, so they share this one resolver.
+        """
+        if self.lookup_runner is not None:
+            return "conversation"  # the conversation's own model runs it
+        return self.model_fast if mode == "fast" else self.model_smart
+
     async def _run_subagent(self, task_id: str, task: str, mode: str = "fast") -> None:
         """Run a subagent in the background and inject result when done."""
         pending = self._pending_tasks.get(task_id)
@@ -726,12 +738,8 @@ class GptmeToolBridge:
                 pending.completed_at = completed_at
                 pending.returncode = returncode
 
-        model = self.model_fast if mode == "fast" else self.model_smart
-        if self.lookup_runner is not None:
-            model = "conversation"  # the conversation's own model runs it
-
         if pending is not None:
-            pending.model = model
+            pending.model = self._subagent_model_for(mode)
 
         try:
             result = await self._execute(
@@ -1305,7 +1313,9 @@ class GptmeToolBridge:
             mode = arguments.get("mode", "fast")
             if mode not in ("fast", "smart"):
                 mode = "fast"
-            model = self.model_fast if mode == "fast" else self.model_smart
+            # Resolve here, not in the background task: the archived tool-call
+            # record reads this value as soon as the dispatch receipt returns.
+            model = self._subagent_model_for(mode)
 
             # Assign task ID and dispatch in background
             self._task_counter += 1

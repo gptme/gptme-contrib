@@ -13,7 +13,7 @@ from gptme_voice.realtime.server import (
     VoiceServer,
     _append_transcript_turn,
 )
-from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+from gptme_voice.realtime.tool_bridge import GptmeToolBridge, ToolResult
 
 
 def test_tool_calls_record_name_arguments_status_and_result() -> None:
@@ -41,15 +41,33 @@ def test_tool_calls_record_name_arguments_status_and_result() -> None:
 
 
 @pytest.mark.parametrize(
-    "mode,expected_mode",
-    [(None, "fast"), ("fast", "fast"), ("smart", "smart"), ("invalid", "fast")],
+    "mode,expected_mode,conversation_bound",
+    [
+        (None, "fast", False),
+        ("fast", "fast", False),
+        ("smart", "smart", False),
+        ("invalid", "fast", False),
+        # A conversation-bound runner executes the subagent on the
+        # conversation's own model, so neither configured model applies.
+        (None, "fast", True),
+        ("smart", "smart", True),
+    ],
 )
 def test_subagent_dispatch_archives_resolved_mode_and_model(
-    monkeypatch, tmp_path, mode, expected_mode
+    monkeypatch, tmp_path, mode, expected_mode, conversation_bound
 ) -> None:
     monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_FAST", "test/fast-model")
     monkeypatch.setenv("GPTME_VOICE_SUBAGENT_MODEL_SMART", "test/smart-model")
-    bridge = GptmeToolBridge(workspace="/fake/workspace", lookup_runner=AsyncMock())
+    expected_model = (
+        "conversation" if conversation_bound else f"test/{expected_mode}-model"
+    )
+    bridge = GptmeToolBridge(
+        workspace="/fake/workspace",
+        lookup_runner=AsyncMock() if conversation_bound else None,
+    )
+    if not conversation_bound:
+        # Keep the real dispatch path; stub only the subprocess execution.
+        bridge._execute = AsyncMock(return_value=ToolResult(success=True, output="ok"))
 
     async def exercise():
         arguments = {"task": "check one thing"}
@@ -61,7 +79,7 @@ def test_subagent_dispatch_archives_resolved_mode_and_model(
             (call,) = bridge.get_tool_calls()
             assert call["task_id"] == receipt["task_id"]
             assert call["mode"] == expected_mode
-            assert call["model"] == f"test/{expected_mode}-model"
+            assert call["model"] == expected_model
             assert "mode" not in receipt and "model" not in receipt
             server = VoiceServer()
             server.state_dir = tmp_path
