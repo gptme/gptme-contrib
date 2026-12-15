@@ -186,3 +186,70 @@ def test_invalid_explicit_id_is_rejected_before_admission(
     result = asyncio.run(lookup.submit("q"))
     assert result.output == "real answer"
     lookup.close()
+
+
+def test_close_keeps_fd_until_active_receipt_finishes(tmp_path: Path) -> None:
+    import os
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inner(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output="real answer")
+
+        lookup = CallScopedLookup(
+            identity=CompanionIdentity("/ws", "group-1", "conv-1"),
+            inner=inner,
+            receipt_dir=tmp_path / "receipts",
+        )
+        task = asyncio.create_task(lookup.submit("q"))
+        await started.wait()
+        fd = lookup._receipt_fd
+        lookup.close()
+        try:
+            os.fstat(fd)
+        finally:
+            release.set()
+            await task
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+    asyncio.run(scenario())
+
+
+def test_renamed_directory_preserves_live_recovery_ownership(tmp_path: Path) -> None:
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inner(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output="real answer")
+
+        path = tmp_path / "receipts"
+        lookup = CallScopedLookup(
+            identity=CompanionIdentity("/ws", "group-1", "conv-1"),
+            inner=inner,
+            receipt_dir=path,
+        )
+        task = asyncio.create_task(lookup.submit("q"))
+        await started.wait()
+        original = tmp_path / "original"
+        path.rename(original)
+        other = adapter(original)
+        try:
+            assert (
+                json.loads((original / "req-0001.json").read_text())["state"]
+                == "running"
+            )
+        finally:
+            release.set()
+            await task
+            lookup.close()
+            other.close()
+
+    asyncio.run(scenario())

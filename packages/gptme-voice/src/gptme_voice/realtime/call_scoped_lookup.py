@@ -42,17 +42,17 @@ _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 # Live adapters per receipt directory, process-local. Receipts are shared by
 # every adapter bound to one conversation; a newly constructed adapter must not
 # mistake a live sibling's in-flight receipts for crashed work.
-_LIVE_ADAPTERS: dict[Path, int] = {}
+_LIVE_ADAPTERS: dict[tuple[int, int], int] = {}
 
 
-def _register_live_adapter(path: Path) -> bool:
+def _register_live_adapter(path: tuple[int, int]) -> bool:
     """Register *path*; return True when no other live adapter owns it."""
     count = _LIVE_ADAPTERS.get(path, 0)
     _LIVE_ADAPTERS[path] = count + 1
     return count == 0
 
 
-def _unregister_live_adapter(path: Path) -> None:
+def _unregister_live_adapter(path: tuple[int, int]) -> None:
     count = _LIVE_ADAPTERS.get(path, 0) - 1
     if count > 0:
         _LIVE_ADAPTERS[path] = count
@@ -60,7 +60,7 @@ def _unregister_live_adapter(path: Path) -> None:
         _LIVE_ADAPTERS.pop(path, None)
 
 
-def _release_receipt_directory(path: Path, fd: int) -> None:
+def _release_receipt_directory(path: tuple[int, int], fd: int) -> None:
     _unregister_live_adapter(path)
     os.close(fd)
 
@@ -285,8 +285,9 @@ class CallScopedLookup:
         self._active: _Request | None = None
         self._waiting: list[_Request] = []
         self._by_id: dict[str, _Request] = {}
-        self._receipt_key = self.receipt_dir.resolve()
         self._receipt_fd = open_receipt_directory(self.receipt_dir)
+        info = os.fstat(self._receipt_fd)
+        self._receipt_key = (info.st_dev, info.st_ino)
         self._closed = False
         first_live = _register_live_adapter(self._receipt_key)
         self._finalizer = weakref.finalize(
@@ -303,7 +304,16 @@ class CallScopedLookup:
         if self._closed:
             return
         self._closed = True
-        self._finalizer()
+        self._admission_open = False
+        self._release_if_idle()
+
+    def _release_if_idle(self) -> None:
+        # A cancelled inner task can still have a receipt-finalizing _run.
+        # Keep the fd (and live ownership) until every admitted user is done.
+        if self._closed and not any(
+            not req.done.is_set() for req in self._by_id.values()
+        ):
+            self._finalizer()
 
     def allows(self, identity: CompanionIdentity) -> bool:
         return identity == self.identity
@@ -326,6 +336,8 @@ class CallScopedLookup:
         """Post-call inspector: durable states only; never reruns work."""
         receipts = [row.receipt for row in self._by_id.values()]
         on_disk = {row.request_id: row for row in receipts}
+        if not self._finalizer.alive:
+            return sorted(receipts, key=lambda row: row.request_id)
         for data in read_receipts(self._receipt_fd):
             try:
                 loaded = RequestReceipt.from_dict(data)
@@ -387,6 +399,8 @@ class CallScopedLookup:
     ) -> ToolResult:
         if request_id is not None:
             validate_request_id(request_id)
+        if self._closed:
+            return ToolResult(success=False, output="companion closed")
         async with self._lock:
             reused = self._reuse_locked(request_id)
             if reused is not None:
@@ -434,6 +448,7 @@ class CallScopedLookup:
                 self._persist(req.receipt)
                 req.result = _result_from_receipt(req.receipt)
                 req.done.set()
+                self._release_if_idle()
                 return
             promoted = self._active is req
         if promoted:
@@ -457,6 +472,7 @@ class CallScopedLookup:
                 req.gate.set()
                 req.done.set()
                 req.result = _result_from_receipt(req.receipt)
+        self._release_if_idle()
         if active is None:
             return
         if self.hangup_policy is HangupPolicy.WRAP_UP:
@@ -724,6 +740,7 @@ class CallScopedLookup:
             return candidate
 
     async def _clear_active(self, req: _Request) -> None:
+        self._release_if_idle()
         async with self._lock:
             if self._active is req:
                 self._active = None
@@ -749,6 +766,8 @@ class CallScopedLookup:
             )
 
     def _write_receipt(self, receipt: RequestReceipt) -> None:
+        if not self._finalizer.alive:
+            raise OSError("receipt directory is closed")
         payload = json.dumps(receipt.to_dict(), indent=2) + "\n"
         write_receipt(self._receipt_fd, receipt.request_id, payload)
 
