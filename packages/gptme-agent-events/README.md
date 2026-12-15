@@ -162,12 +162,17 @@ gptme ships with:
 | `tool` write | `file_write` |
 | `tool` shell | `seashell_click` |
 | `tool` test | `drilling` |
-| `tool` agent / other | `sawing` |
+| `tool` agent | `dispatch` |
+| `tool` other | `sawing` |
 | `commit` / `push` / `pr_open` | `chime_clean_ring` / `chime_complex_ring` / `chime_improved` |
-| `error` | `chime_beating` |
+| `error` | `error` |
 | `session_start` | `chime` |
 
-Override with `--map tool:shell=sawing`, or silence with `--map tool:read=`.
+Older sound directories can supply `sawing` when `dispatch` is missing and
+`chime_beating` when `error` is missing. Both `--list` and `--dry-run` show the
+selected names. An explicit `--map` always wins, including an empty value to
+silence an event, as in `--map tool:read=`.
+
 Tool sounds are throttled during bursts (`--min-gap`, default 0.15 s);
 milestones are never dropped for spacing.
 
