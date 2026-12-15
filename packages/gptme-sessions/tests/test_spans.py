@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from gptme_sessions.signals import extract_usage_cc
 from gptme_sessions.spans import (
     SpanAggregates,
     ToolSpan,
@@ -206,6 +207,118 @@ def test_cc_usage_split_across_batched_tool_calls(tmp_path: Path) -> None:
     assert [s.output_tokens for s in spans] == [26, 25]
     assert [s.cache_creation_tokens for s in spans] == [2, 1]
     assert [s.cache_read_tokens for s in spans] == [4, 3]
+
+
+def _cc_block(tool_id: str, ts: str, message_id: object = "msg_1") -> dict:
+    record = _cc_assistant("Read", tool_id, f"{tool_id}.py", ts)
+    if message_id is not None:
+        record["message"]["id"] = message_id
+    record["message"].update(
+        model="claude-sonnet-4-6",
+        usage={
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "cache_creation_input_tokens": 135,
+            "cache_read_input_tokens": 703,
+        },
+    )
+    return record
+
+
+def test_cc_split_message_matches_batched_usage(tmp_path: Path) -> None:
+    a = _cc_block("a", "2026-04-21T10:00:00Z")
+    b = _cc_block("b", "2026-04-21T10:00:01Z")
+    results = [
+        _cc_result("b", "failed", "2026-04-21T10:00:02Z", is_error=True),
+        _cc_result("a", "ok", "2026-04-21T10:00:03Z"),
+    ]
+    session = extract_usage_cc([a, b, *results])
+    split = extract_spans_from_cc_jsonl(_write_jsonl(tmp_path, [a, b, *results]))
+    a["message"]["content"].extend(b["message"]["content"])
+    batched = extract_spans_from_cc_jsonl(_write_jsonl(tmp_path, [a, *results]))
+
+    def usage(span: ToolSpan) -> tuple:
+        return (
+            span.input_tokens,
+            span.output_tokens,
+            span.cache_creation_tokens,
+            span.cache_read_tokens,
+        )
+
+    assert sum(sum(usage(s)) for s in split) == session["total_tokens"] == 868
+    assert [usage(s) for s in split] == [usage(s) for s in batched]
+    assert [s.turn_index for s in split] == [0, 0]
+    assert [s.model for s in split] == ["claude-sonnet-4-6"] * 2
+    assert [s.timestamp for s in split] == [b["timestamp"], a["timestamp"]]
+    assert [s.duration_ms for s in split] == [1000, 3000]
+    assert [s.success for s in split] == [False, True]
+
+
+def test_cc_split_message_retains_pending_share(tmp_path: Path) -> None:
+    a = _cc_block("a", "2026-04-21T10:00:00Z")
+    b = _cc_block("b", "2026-04-21T10:00:01Z")
+    records = [a, b, _cc_result("a", "ok", "2026-04-21T10:00:02Z")]
+    (done,) = extract_spans_from_cc_jsonl(_write_jsonl(tmp_path, records))
+    assert done.cache_read_tokens == 352
+    assert done.output_tokens == 10
+
+
+def test_cc_split_message_with_early_result_and_replayed_block(tmp_path: Path) -> None:
+    a = _cc_block("a", "2026-04-21T10:00:00Z")
+    text = _cc_block("unused", "2026-04-21T10:00:01Z")
+    text["message"]["content"] = [{"type": "text", "text": "Also checking b."}]
+    b = _cc_block("b", "2026-04-21T10:00:02Z")
+    # The second snapshot includes a call that already returned.
+    b["message"]["content"].insert(0, a["message"]["content"][0])
+    records = [
+        a,
+        _cc_result("a", "ok", "2026-04-21T10:00:01Z"),
+        text,
+        b,
+        _cc_result("b", "ok", "2026-04-21T10:00:03Z"),
+    ]
+    spans = extract_spans_from_cc_jsonl(_write_jsonl(tmp_path, records))
+    assert [s.turn_index for s in spans] == [0, 0]
+    assert [s.cache_read_tokens for s in spans] == [352, 351]
+
+
+@pytest.mark.parametrize(
+    ("first_id", "second_id"),
+    [(None, None), ("", ""), (42, 42), (["invalid"], ["invalid"]), ("msg_1", "msg_2")],
+)
+def test_cc_distinct_or_invalid_message_ids_keep_full_usage(
+    tmp_path: Path, first_id: object, second_id: object
+) -> None:
+    a = _cc_block("a", "2026-04-21T10:00:00Z", first_id)
+    b = _cc_block("b", "2026-04-21T10:00:01Z", second_id)
+    records = [
+        a,
+        b,
+        _cc_result("a", "ok", "2026-04-21T10:00:02Z"),
+        _cc_result("b", "ok", "2026-04-21T10:00:03Z"),
+    ]
+    spans = extract_spans_from_cc_jsonl(_write_jsonl(tmp_path, records))
+    assert [s.turn_index for s in spans] == [0, 1]
+    assert [s.output_tokens for s in spans] == [20, 20]
+
+
+def test_cc_reused_message_id_after_text_or_changed_usage(tmp_path: Path) -> None:
+    a = _cc_block("a", "2026-04-21T10:00:00Z")
+    text = _cc_block("unused", "2026-04-21T10:00:01Z")
+    text["message"].update(id="msg_2", content=[{"type": "text", "text": "Retrying."}])
+    b = _cc_block("b", "2026-04-21T10:00:02Z")
+    c = _cc_block("c", "2026-04-21T10:00:03Z")
+    c["message"]["usage"]["cache_read_input_tokens"] += 1
+    records = [
+        a,
+        text,
+        b,
+        c,
+        *[_cc_result(tool_id, "ok", "2026-04-21T10:00:04Z") for tool_id in ("a", "b", "c")],
+    ]
+    spans = extract_spans_from_cc_jsonl(_write_jsonl(tmp_path, records))
+    assert [s.turn_index for s in spans] == [0, 1, 2]
+    assert [s.cache_read_tokens for s in spans] == [703, 703, 704]
 
 
 def test_timestamp_is_dispatch_time(tmp_path: Path) -> None:
@@ -475,7 +588,7 @@ def test_gptme_call_id_formats_populate_aggregates(tmp_path: Path, call_id: str)
         {
             "role": "assistant",
             "timestamp": "2026-04-21T10:00:00",
-            "content": f"\n@shell({call_id}): " '{"command": "printf fixture"}',
+            "content": f'\n@shell({call_id}): {{"command": "printf fixture"}}',
         },
         _gptme_result("<system_warning>not a result", "2026-04-21T10:00:00.5"),
         _gptme_result("fixture", "2026-04-21T10:00:01"),

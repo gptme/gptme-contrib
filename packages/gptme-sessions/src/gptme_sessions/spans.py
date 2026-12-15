@@ -20,6 +20,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .cc_usage import CCUsage
+
 if TYPE_CHECKING:
     pass  # avoid circular import; subagent_record_files imported lazily
 
@@ -179,23 +181,6 @@ def _usage_has_data(usage: _TurnUsage) -> bool:
     )
 
 
-def _cc_turn_usage(message: object) -> _TurnUsage | None:
-    if not isinstance(message, dict):
-        return None
-    usage = message.get("usage") or {}
-    if not isinstance(usage, dict):
-        usage = {}
-    model = message.get("model")
-    turn_usage = _TurnUsage(
-        model=model if isinstance(model, str) and model else None,
-        input_tokens=_as_int(usage.get("input_tokens")),
-        output_tokens=_as_int(usage.get("output_tokens")),
-        cache_creation_tokens=_as_int(usage.get("cache_creation_input_tokens")),
-        cache_read_tokens=_as_int(usage.get("cache_read_input_tokens")),
-    )
-    return turn_usage if _usage_has_data(turn_usage) else None
-
-
 def _gptme_turn_usage(record: dict) -> _TurnUsage | None:
     metadata = record.get("metadata") or {}
     if not isinstance(metadata, dict):
@@ -346,6 +331,17 @@ class SpanAggregates:
         )
 
 
+def _split_cc_usage(calls: dict[str, ToolSpan], usage: _TurnUsage) -> None:
+    """Split once in dispatch order, including calls still waiting for a result."""
+    for idx, span in enumerate(calls.values()):
+        share = usage.split(len(calls), idx)
+        span.input_tokens = share.input_tokens
+        span.output_tokens = share.output_tokens
+        span.cache_creation_tokens = share.cache_creation_tokens
+        span.cache_read_tokens = share.cache_read_tokens
+        span.cost_usd = share.cost_usd
+
+
 def _extract_cc_spans_from_text(
     text: str,
     session_id: str,
@@ -367,9 +363,12 @@ def _extract_cc_spans_from_text(
         spawn_depth: Depth in the subagent tree (0 = parent).
         agent_type: Agent type string from the subagent's ``.meta.json``.
     """
-    # pending maps tool_use_id → (tool_name, dispatch_ts, dispatch_ts_str,
-    #                             input_size, turn_index, attributed_usage)
-    pending: dict[str, tuple[str, datetime | None, str, int, int, _TurnUsage | None]] = {}
+    # A result can arrive before the last block of its response. Keep references
+    # to the same spans in both maps so usage can be assigned once the turn ends.
+    pending: dict[str, ToolSpan] = {}
+    turn_calls: dict[str, ToolSpan] = {}
+    turn_usage = _TurnUsage()
+    prev_key: tuple[str, int, int, int, int] | None = None
     spans: list[ToolSpan] = []
     turn_index = turn_offset
 
@@ -388,81 +387,79 @@ def _extract_cc_spans_from_text(
         ts_str = record.get("timestamp", "")
         if not isinstance(ts_str, str):
             ts_str = ""
-        ts = _parse_ts(ts_str)
 
         if rec_type == "assistant":
-            message = record.get("message", {})
-            content = message.get("content", []) if isinstance(message, dict) else []
+            message = record.get("message")
+            if not isinstance(message, dict):
+                message = {}
+            counts = CCUsage.parse(message.get("usage"))
+            key = counts.key(message.get("id"))
+            model = message.get("model")
+            model = model if isinstance(model, str) and model else None
+            if key is None or key != prev_key:
+                if turn_calls:
+                    _split_cc_usage(turn_calls, turn_usage)
+                    turn_calls.clear()
+                    turn_index += 1
+                turn_usage = _TurnUsage(model, *counts)
+            prev_key = key
+
+            content = message.get("content")
             if not isinstance(content, list):
                 continue
-            tool_items = [
-                item
-                for item in content
-                if isinstance(item, dict) and item.get("type") == "tool_use" and item.get("id")
-            ]
-            if not tool_items:
-                continue
-            turn_usage = _cc_turn_usage(message)
-            for idx, item in enumerate(tool_items):
-                tool_id = item.get("id", "")
-                tool_name = item.get("name", "unknown")
-                isize = _input_size(item.get("input", {}))
-                usage_share = turn_usage.split(len(tool_items), idx) if turn_usage else None
-                pending[tool_id] = (tool_name, ts, ts_str, isize, turn_index, usage_share)
-            turn_index += 1
+            for item in content:
+                if not isinstance(item, dict) or item.get("type") != "tool_use":
+                    continue
+                tool_id = item.get("id")
+                if not isinstance(tool_id, str) or not tool_id or tool_id in turn_calls:
+                    continue
+                pending[tool_id] = turn_calls[tool_id] = ToolSpan(
+                    span_id=str(uuid.uuid4()),
+                    session_id=session_id,
+                    tool_name=item.get("name", "unknown"),
+                    timestamp=ts_str,
+                    duration_ms=-1,
+                    success=False,
+                    input_size=_input_size(item.get("input", {})),
+                    output_size=0,
+                    exit_code=None,
+                    turn_index=turn_index,
+                    model=model,
+                    spawn_depth=spawn_depth,
+                    agent_type=agent_type,
+                )
 
         elif rec_type == "user":
             message = record.get("message")
             content = message.get("content", []) if isinstance(message, dict) else []
             if not isinstance(content, list):
                 continue
+            ts = _parse_ts(ts_str)
             for item in content:
                 if not isinstance(item, dict) or item.get("type") != "tool_result":
                     continue
-                tool_use_id = item.get("tool_use_id", "")
-                if tool_use_id not in pending:
+                tool_use_id = item.get("tool_use_id")
+                if not isinstance(tool_use_id, str) or tool_use_id not in pending:
                     continue
-                tool_name, dispatch_ts, dispatch_ts_str, isize, tidx, usage = pending.pop(
-                    tool_use_id
-                )
-                is_error = bool(item.get("is_error"))
+                span = pending.pop(tool_use_id)
                 result_content = item.get("content", "")
-                osize = _output_size(result_content)
+                span.success = not bool(item.get("is_error"))
+                span.output_size = _output_size(result_content)
+                if span.tool_name == "Bash":
+                    span.exit_code = _exit_code(result_content)
 
-                dur_ms = -1
+                dispatch_ts = _parse_ts(span.timestamp)
                 if dispatch_ts is not None and ts is not None:
                     try:
                         delta = (ts - dispatch_ts).total_seconds()
                         if delta >= 0:
-                            dur_ms = int(delta * 1000)
+                            span.duration_ms = int(delta * 1000)
                     except TypeError:
-                        pass  # mixed tz-aware/naive timestamps – leave dur_ms as sentinel
+                        pass  # mixed tz-aware/naive timestamps – leave duration unknown
 
-                exit_code = _exit_code(result_content) if tool_name == "Bash" else None
+                spans.append(span)
 
-                spans.append(
-                    ToolSpan(
-                        span_id=str(uuid.uuid4()),
-                        session_id=session_id,
-                        tool_name=tool_name,
-                        timestamp=dispatch_ts_str,
-                        duration_ms=dur_ms,
-                        success=not is_error,
-                        input_size=isize,
-                        output_size=osize,
-                        exit_code=exit_code,
-                        turn_index=tidx,
-                        model=usage.model if usage else None,
-                        input_tokens=usage.input_tokens if usage else None,
-                        output_tokens=usage.output_tokens if usage else None,
-                        cache_creation_tokens=usage.cache_creation_tokens if usage else None,
-                        cache_read_tokens=usage.cache_read_tokens if usage else None,
-                        cost_usd=usage.cost_usd if usage else None,
-                        spawn_depth=spawn_depth,
-                        agent_type=agent_type,
-                    )
-                )
-
+    _split_cc_usage(turn_calls, turn_usage)
     return spans
 
 
