@@ -728,7 +728,15 @@ def _sse(event: dict) -> bytes:
 
 @pytest.mark.parametrize(
     "fault",
-    [None, "record_error", "record_cancel", "bad_list", "bad_field", "unsafe_dir"],
+    [
+        None,
+        "record_error",
+        "record_cancel",
+        "bad_list",
+        "bad_field",
+        "unsafe_dir",
+        "transport_drop",
+    ],
 )
 @pytest.mark.parametrize(
     ("context_workspace", "context_workspace_known", "expected_workspace"),
@@ -789,6 +797,13 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     websocket.query_params = {"conversation_id": "conv-1"}
     websocket.headers = {"x-gptme-voice-secret": "s3cret"}
     websocket.client = None
+    if fault == "transport_drop":
+        websocket = _DummyBrowserWebSocket(
+            [{"type": "websocket.disconnect", "code": 1006}]
+        )
+        websocket.query_params = {"conversation_id": "conv-1", "resumable": "1"}
+        websocket.headers = {"x-gptme-voice-secret": "s3cret"}
+        websocket.client = None
     monkeypatch.setattr(
         "gptme_voice.realtime.server.fetch_conversation_context", _fetch
     )
@@ -819,6 +834,32 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
         error = ValueError if fault == "record_error" else asyncio.CancelledError
         with pytest.raises(error):
             asyncio.run(server.handle_browser_websocket(websocket))
+    elif fault == "transport_drop":
+
+        async def rejoin():
+            call = asyncio.create_task(server.handle_browser_websocket(websocket))
+            try:
+                for _ in range(10):
+                    await asyncio.sleep(0.001)
+                    if bridges:
+                        break
+                assert not call.done()
+                assert bridges[0]["lookup_runner"]._admission_open
+                token = next(iter(server.gateway_resumes))
+                replacement = _DummyBrowserWebSocket(
+                    [{"type": "websocket.disconnect", "code": 1000}]
+                )
+                replacement.query_params = {"resume": token}
+                replacement.headers = {"x-gptme-voice-secret": "s3cret"}
+                replacement.client = None
+                await asyncio.wait_for(server.handle_browser_websocket(replacement), 1)
+                await asyncio.wait_for(call, 1)
+                assert len(bridges) == 1
+            finally:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+
+        asyncio.run(rejoin())
     else:
         asyncio.run(server.handle_browser_websocket(websocket))
     assert bridges  # The provider and tool bridge still start with bad storage.
@@ -1176,6 +1217,61 @@ def test_receipt_write_error_does_not_wedge_fifo(
             release.set()
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
+            adapter.close()
+
+    asyncio.run(run())
+
+
+def test_reservation_failure_still_executes_lookup(tmp_path, monkeypatch):
+    import os
+
+    original = os.open
+
+    def no_reservation(path, flags, *args, **kwargs):
+        if str(path).endswith(".json") and flags & os.O_EXCL:
+            raise OSError(28, "No space left on device")
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.call_scoped_lookup.os.open", no_reservation
+    )
+
+    async def run():
+        async def inner(task, **kwargs):
+            return ToolResult(success=True, output=task)
+
+        adapter = _adapter(tmp_path, inner)
+        try:
+            assert (await adapter("ordinary browser lookup")).success
+            assert (await adapter("another browser lookup")).success
+            assert len(adapter.inspect()) == 2
+        finally:
+            adapter.close()
+
+    asyncio.run(run())
+
+
+def test_inspection_prefers_memory_after_completion_write_failure(
+    tmp_path, monkeypatch
+):
+    async def run():
+        async def inner(task, **kwargs):
+            return ToolResult(success=True, output=task)
+
+        adapter = _adapter(tmp_path, inner)
+        write = adapter._write_receipt
+
+        def fail_completion(receipt):
+            if receipt.state is RequestState.COMPLETED:
+                raise OSError(28, "No space left on device")
+            write(receipt)
+
+        monkeypatch.setattr(adapter, "_write_receipt", fail_completion)
+        try:
+            assert (await adapter("answer")).success
+            assert adapter.inspect()[0].state is RequestState.COMPLETED
+            assert adapter.inspect()[0].result == "answer"
+        finally:
             adapter.close()
 
     asyncio.run(run())

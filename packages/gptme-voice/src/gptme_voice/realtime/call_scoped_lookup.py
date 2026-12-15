@@ -18,6 +18,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -354,7 +355,7 @@ class CallScopedLookup:
                 continue
             if not self._same_receipt_scope(loaded.identity):
                 continue
-            on_disk[loaded.request_id] = loaded
+            on_disk.setdefault(loaded.request_id, loaded)
         return sorted(on_disk.values(), key=lambda row: row.request_id)
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -730,6 +731,11 @@ class CallScopedLookup:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
                 continue
+            except OSError:
+                # No shared reservation is possible; a UUID avoids collisions
+                # with live siblings even if a later receipt write succeeds.
+                logger.warning("Could not reserve lookup receipt id", exc_info=True)
+                return f"req-{uuid.uuid4().hex}"
             os.close(fd)
             return candidate
 

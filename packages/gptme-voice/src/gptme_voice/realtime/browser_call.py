@@ -167,13 +167,19 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         await websocket.close(code=1008)
         return
 
+    query_params = getattr(websocket, "query_params", {}) or {}
+    call_scoped_browser = (
+        gateway is None
+        and bool(server.browser_secret)
+        and os.environ.get("GPTME_VOICE_LOOKUP_MODE") == "call_scoped"
+    )
+    if call_scoped_browser and (resume_token := str(query_params.get("resume") or "")):
+        await _rejoin(server, websocket, resume_token)
+        return
+
     await websocket.accept()
     started_at = time.time()
     resumable: ResumableSocket | None = None
-    if gateway is not None and query_params.get("resumable") == "1":
-        # Grants nothing: it only says the browser can rejoin, and that it
-        # hangs up with an explicit close code.
-        websocket = resumable = ResumableSocket(websocket, server.gateway_resumes)
 
     server_url, server_key = server.gptme_server_url, server.gptme_server_key
     if gateway is not None:
@@ -201,6 +207,12 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         )
         # A probe must not consume a real caller's pending handoff bootstrap.
         handoff_id = None if probe else server._get_local_handoff_id(websocket)
+    if (gateway is not None or call_scoped_browser) and query_params.get(
+        "resumable"
+    ) == "1":
+        # Resolve browser metadata before wrapping: the resumable transport
+        # intentionally exposes no request headers or query parameters.
+        websocket = resumable = ResumableSocket(websocket, server.gateway_resumes)
     realtime_client: OpenAIRealtimeClient | None = None
     tool_bridge: _srv.GptmeToolBridge | None = None
     transcript: list[TranscriptTurn] = []
