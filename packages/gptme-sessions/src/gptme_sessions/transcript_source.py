@@ -1,0 +1,216 @@
+"""Shared transcript input, branch selection and recorded reasoning fields.
+
+The transcript, prompt and reasoning views use the same parent records.
+Keep the full Pi tree for session-wide cost accounting.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .pi import active_pi_records
+from .signals import detect_format, parse_trajectory
+
+
+@dataclass
+class TranscriptSource:
+    path: Path
+    format: str
+    rows: list[dict]
+    active_rows: list[dict]
+    is_child: bool
+
+    @property
+    def harness(self) -> str:
+        return "claude-code" if self.format == "claude_code" else self.format
+
+
+def read_transcript_source(path: Path) -> TranscriptSource:
+    if path.is_dir():
+        jsonl = path / "conversation.jsonl"
+        if not jsonl.is_file():
+            raise FileNotFoundError(
+                f"{path} is a directory and does not contain conversation.jsonl"
+            )
+        path = jsonl
+    rows = parse_trajectory(path)
+    # A fork's first header may omit originator, before a replayed parent header.
+    fork = bool(rows and _is_codex_child(rows[0]))
+    fmt = "codex" if fork else detect_format(rows)
+    child = fork or path.parent.name == "subagents"
+    if fmt == "claude_code":
+        # Explicit child reads (including read_session_tree) must keep the
+        # child's own messages. In a parent, ignore interleaved child results
+        # before computing adjacency, model identity or tool error state.
+        turns = [r for r in rows if r.get("type") in ("user", "assistant")]
+        child = child or (bool(turns) and all(_cc_child(r) for r in turns))
+        kept = []
+        seen: set[str] = set()
+        for row in rows:
+            if not child and _cc_child(row):
+                continue
+            uid = row.get("uuid")
+            if isinstance(uid, str) and uid and row.get("type") in ("assistant", "user"):
+                if uid in seen:
+                    continue
+                seen.add(uid)
+            kept.append(row)
+        rows = kept
+    if fmt == "codex":
+        rows = _codex_messages(rows)
+    active = active_pi_records(rows) if fmt == "pi" else rows
+    return TranscriptSource(path, fmt, rows, active, child)
+
+
+def _cc_child(row: dict) -> bool:
+    return bool(row.get("isSidechain") or row.get("agentId"))
+
+
+def _is_codex_child(row: dict) -> bool:
+    # Forked Codex transcripts can repeat the entire parent history.
+    if row.get("type") != "session_meta":
+        return False
+    meta = row.get("payload")
+    if not isinstance(meta, dict):
+        return False
+    source = meta.get("source")
+    return bool(
+        meta.get("parent_thread_id")
+        or meta.get("agent_path")
+        or (isinstance(source, dict) and "subagent" in source)
+        or source == "subagent"
+    )
+
+
+def thinking_blocks(content: object) -> tuple[str, bool]:
+    """Visible thinking and presence of any marker in Claude Code or Pi."""
+    marked = False
+    texts = []
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "redacted_thinking" or block.get("redacted"):
+            marked = True
+        elif block.get("type") == "thinking":
+            marked = True
+            text = block.get("thinking")
+            if isinstance(text, str) and text.strip():
+                texts.append(text.strip())
+    return "\n".join(texts), marked
+
+
+def codex_summary(payload: dict) -> str:
+    """Only summary items, never encrypted content or event_msg mirrors."""
+    blocks = payload.get("summary")
+    return "\n".join(
+        b["text"].strip()
+        for b in (blocks if isinstance(blocks, list) else [])
+        if isinstance(b, dict)
+        and b.get("type") == "summary_text"
+        and isinstance(b.get("text"), str)
+        and b["text"].strip()
+    )
+
+
+def gptme_parts(row: dict) -> tuple[str, str, bool]:
+    """Return assistant prose, recorded thinking and marker presence.
+
+    Consume only complete leading think blocks. A truncated block cannot
+    safely supply prose or executable tool calls. Prefer a dedicated field
+    over a serialized copy. Leave quoted examples in ordinary prose alone.
+    """
+    meta = row.get("metadata")
+    fields = (
+        row.get("reasoning_content"),
+        meta.get("reasoning_content") if isinstance(meta, dict) else None,
+    )
+    explicit = next((f.strip() for f in fields if isinstance(f, str) and f.strip()), "")
+    raw = row.get("content")
+    prose = raw if isinstance(raw, str) else ""
+    marked = prose.lstrip().startswith(("<think>", "<thinking>"))
+    parts = []
+    if marked:
+        prose = prose.lstrip()
+        while prose.startswith(("<think>", "<thinking>")):
+            tag, _, rest = prose.partition(">")
+            body, end, prose = rest.partition(f"</{tag[1:]}>")
+            if not end:
+                break
+            parts.append(body)
+            prose = prose.lstrip()
+    text = re.sub(
+        r"<!--\s*think-sig:.*?(?:-->|$)", "", explicit or "\n".join(parts), flags=re.DOTALL
+    ).strip()
+    return prose, text, marked or bool(explicit)
+
+
+def record_timestamp(row: dict) -> str | None:
+    sent = row.get("sentAtMs")
+    if isinstance(sent, (float, int)):
+        try:
+            return datetime.fromtimestamp(sent / 1000, timezone.utc).isoformat()
+        except (ValueError, OverflowError, OSError):
+            pass
+    return row.get("timestamp") or row.get("created_at")
+
+
+def claude_injected(r: dict) -> bool:
+    turn, source = r.get("turnOrigin"), r.get("promptSource")
+    return bool(
+        r.get("isCompactSummary")
+        or r.get("isMeta")
+        or r.get("scheduledTaskId")
+        or source == "system"
+        or turn in ("task_notification", "scheduled", "peer", "auto_continuation")
+    )
+
+
+def codex_source(payload: dict, interactive: bool) -> tuple[str, str]:
+    meta = payload.get("internal_chat_message_metadata_passthrough")
+    metadata = meta.get("content_item_metadata") if isinstance(meta, dict) else None
+    provenance = set()
+    for block in metadata if isinstance(metadata, list) else []:
+        origin = block.get("provenance") if isinstance(block, dict) else None
+        kind = origin.get("type") if isinstance(origin, dict) else None
+        provenance.add(kind if isinstance(kind, str) else None)
+    if provenance and provenance != {"user"}:
+        return ("unknown", "mixed") if "user" in provenance else ("injected", "metadata")
+    if not interactive:
+        return "unknown", "noninteractive"
+    if provenance == {"user"}:
+        return "human", "provenance"
+    return "likely", "interactive"
+
+
+def _codex_messages(rows: list[dict]) -> list[dict]:
+    """Use event text only when that role has no response-item stream.
+
+    A normal rollout mirrors messages across streams. Preserve repeated
+    submissions within a stream rather than deduplicating by text.
+    """
+    roles = set()
+    for r in rows:
+        item = r.get("payload")
+        if (
+            r.get("type") == "response_item"
+            and isinstance(item, dict)
+            and item.get("type") == "message"
+        ):
+            roles.add(item.get("role"))
+    projected = []
+    for r in rows:
+        item = r.get("payload")
+        if r.get("type") == "event_msg" and isinstance(item, dict):
+            role = {"user_message": "user", "agent_message": "assistant"}.get(str(item.get("type")))
+            text = item.get("message")
+            if role and role not in roles and isinstance(text, str) and text:
+                r = {
+                    **r,
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": role, "content": text},
+                }
+        projected.append(r)
+    return projected

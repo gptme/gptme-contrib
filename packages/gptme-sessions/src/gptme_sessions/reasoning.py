@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from .cc_usage import CCUsage, token_counter
 from .discovery import parse_gptme_config
-from .pi import active_pi_records
 from .signals import extract_usage_codex
+from .transcript_source import codex_summary, gptme_parts, thinking_blocks
 
 
 @dataclass
@@ -41,14 +40,10 @@ def _blocks(content: object) -> Iterator[dict]:
 
 
 def _thinking(obs: Observation, content: object) -> None:
-    for block in _blocks(content):
-        if block.get("type") == "redacted_thinking" or block.get("redacted"):
-            obs.marked = True
-        elif block.get("type") == "thinking":
-            obs.marked = True
-            text = _text(block.get("thinking"))
-            if text:
-                obs.text = f"{obs.text}\n{text}".strip()
+    text, marked = thinking_blocks(content)
+    obs.marked |= marked
+    if text:
+        obs.text = f"{obs.text}\n{text}".strip()
 
 
 def _claude(rows: list[dict]) -> list[Observation]:
@@ -56,7 +51,6 @@ def _claude(rows: list[dict]) -> list[Observation]:
     # identical message.id and repeated usage (even on tool_use records).
     responses: list[Observation] = []
     prior_key = None
-    seen: set[str] = set()
     previous = None
     for row in rows:
         if row.get("type") == "user":
@@ -77,10 +71,8 @@ def _claude(rows: list[dict]) -> list[Observation]:
             continue
         msg = _dict(row.get("message"))
         model = _text(msg.get("model"))
-        uuid = _text(row.get("uuid"))
-        if model == "<synthetic>" or (uuid and uuid in seen):
+        if model == "<synthetic>":
             continue
-        seen.add(uuid)
         key = CCUsage.parse(msg.get("usage")).key(msg.get("id"))
         if key is None or key != prior_key:
             responses.append(Observation(model, after_tool=previous))
@@ -108,23 +100,8 @@ def _gptme(rows: list[dict], path: Path) -> Iterator[Observation]:
             or _text(config.get("model"))
         )
         tokens = _count(_dict(meta.get("usage")).get("reasoning_tokens"))
-        # Prefer dedicated fields over a serialized copy. Only a leading,
-        # complete think block is eligible, never a quoted example in an answer.
-        text = _text(row.get("reasoning_content")) or _text(meta.get("reasoning_content"))
-        content = _text(row.get("content"))
-        marked = content.startswith(("<think>", "<thinking>"))
-        if not text and marked:
-            parts = []
-            while content.startswith(("<think>", "<thinking>")):
-                tag, _, rest = content.partition(">")
-                body, end, content = rest.partition(f"</{tag[1:]}>")
-                if not end:
-                    break
-                parts.append(body)
-                content = content.lstrip()
-            text = "\n".join(parts)
-        text = re.sub(r"<!--\s*think-sig:.*?(?:-->|$)", "", text, flags=re.DOTALL).strip()
-        yield Observation(model, text, tokens, marked or bool(text))
+        _, text, marked = gptme_parts(row)
+        yield Observation(model, text, tokens, marked)
 
 
 def _codex(rows: list[dict]) -> Iterator[Observation]:
@@ -134,13 +111,7 @@ def _codex(rows: list[dict]) -> Iterator[Observation]:
         if row.get("type") in ("session_meta", "turn_context"):
             model = _text(payload.get("model")) or model
         elif row.get("type") == "response_item" and payload.get("type") == "reasoning":
-            # Never consume encrypted_content or its event_msg mirrors.
-            parts = [
-                _text(block.get("text"))
-                for block in _blocks(payload.get("summary"))
-                if block.get("type") == "summary_text"
-            ]
-            yield Observation(model, "\n".join(parts).strip(), marked=True)
+            yield Observation(model, codex_summary(payload), marked=True)
 
 
 def read_observations(
@@ -159,7 +130,7 @@ def read_observations(
     items = []
     previous = None
     if fmt == "pi":
-        for row in active_pi_records(rows):
+        for row in rows:
             msg = _dict(row.get("message"))
             if row.get("type") != "message":
                 continue

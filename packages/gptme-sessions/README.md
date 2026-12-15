@@ -197,6 +197,29 @@ A matching file with only excluded turns still contributes to prompt
 exclusion counts. Reasoning additionally separates files with no matching
 model from unreadable, unsupported or empty files.
 
+#### Reading a transcript
+
+```bash
+gptme-sessions transcript session.jsonl --json
+gptme-sessions transcript session.jsonl --messages-only --include-reasoning
+```
+
+The Python entry point is `read_transcript(path, include_reasoning=True)`.
+For new analysis, use that API or `read_transcript_source(path)` from
+`gptme_sessions.transcript_source` when you need the native records.
+All three commands use the same parent selection, Claude UUID handling,
+Codex event fallback and Pi active branch. Pi session costs still cover
+the whole tree. Explicit transcript reads can open a child file directly.
+For Codex, event text is used only for roles missing a response-item stream.
+
+The flag adds `is_reasoning` messages for recorded Claude Code and Pi
+thinking blocks, Codex summaries and gptme reasoning fields or leading
+think blocks. Existing agy and Grok reasoning events remain available as
+before. A summary-only agy wrapper has no recorded thinking. A tool example
+inside a leading gptme think block is excluded from tool calls even when
+the flag is off. Transcripts contain private text and tool arguments.
+Use the aggregate commands for reports.
+
 #### Reading the reasoning report
 
 Compare like tasks within the same harness and source. A unit is an assistant

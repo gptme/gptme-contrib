@@ -7,10 +7,10 @@ import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
-from .pi import active_pi_records
+from .agy import is_agy_wrapper_meta
 from .transcript import _is_injected_context
+from .transcript_source import claude_injected, codex_source, gptme_parts, record_timestamp
 
 INJECTED = re.compile(
     r"^(?:# AGENTS\.md instructions for |<(?:environment_context|system-reminder|task-notification|"
@@ -45,27 +45,11 @@ def _text(content: object) -> str:
     ).strip()
 
 
-def _timestamp(row: dict) -> str | None:
-    sent = row.get("sentAtMs")
-    if isinstance(sent, (float, int)):
-        try:
-            return datetime.fromtimestamp(sent / 1000, timezone.utc).isoformat()
-        except (ValueError, OverflowError, OSError):
-            pass
-    return row.get("timestamp") or row.get("created_at")
-
-
 def _claude_source(r: dict) -> tuple[str, str]:
     origin = r.get("origin") or {}
     kind = origin.get("kind") if isinstance(origin, dict) else None
     turn, source = r.get("turnOrigin"), r.get("promptSource")
-    if (
-        r.get("isCompactSummary")
-        or r.get("isMeta")
-        or r.get("scheduledTaskId")
-        or source == "system"
-        or turn in ("task_notification", "scheduled", "peer", "auto_continuation")
-    ):
+    if claude_injected(r):
         return "injected", "metadata"
     if source == "sdk" or turn == "sdk" or r.get("entrypoint") == "sdk-cli":
         return "automation", "sdk"
@@ -74,22 +58,6 @@ def _claude_source(r: dict) -> tuple[str, str]:
     if source == "typed":
         return "likely", "typed"
     return "unknown", "unmarked"
-
-
-def _codex_source(payload: dict, interactive: bool) -> tuple[str, str]:
-    meta = payload.get("internal_chat_message_metadata_passthrough") or {}
-    provenance = {
-        (b.get("provenance") or {}).get("type")
-        for b in meta.get("content_item_metadata", [])
-        if isinstance(b, dict)
-    }
-    if provenance and provenance != {"user"}:
-        return ("unknown", "mixed") if "user" in provenance else ("injected", "metadata")
-    if not interactive:
-        return "unknown", "noninteractive"
-    if provenance == {"user"}:
-        return "human", "provenance"
-    return "likely", "interactive"
 
 
 def _calls(name: str, args: dict, model: str, harness: str, ts: str | None) -> Prompt | None:
@@ -117,19 +85,17 @@ def _calls(name: str, args: dict, model: str, harness: str, ts: str | None) -> P
 
 def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator[Prompt]:
     harness = "claude-code" if fmt == "claude_code" else fmt
-    if fmt == "pi":
-        rows = active_pi_records(rows)
     if fmt not in ("claude_code", "gptme", "pi", "agy", "codex"):
         raise ValueError("Unsupported transcript")
+    wrapper = fmt == "agy" and bool(rows) and is_agy_wrapper_meta(rows[0])
     model = ""
     interactive = False
     question = ""
     pending_question = ""
     asked: dict[str, str] = {}
-    seen = set()
     for r in rows:
         kind = r.get("type")
-        ts = _timestamp(r)
+        ts = record_timestamp(r)
         msg = r.get("message") or {}
         text = ""
         source, evidence = "unknown", "unmarked"
@@ -137,9 +103,6 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
         if fmt == "claude_code":
             if kind not in ("user", "assistant"):
                 continue
-            if r.get("uuid") and r["uuid"] in seen:
-                continue
-            seen.add(r.get("uuid"))
             assistant = kind == "assistant"
             source, evidence = _claude_source(r)
         elif fmt == "codex":
@@ -180,7 +143,13 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
             if msg.get("type") != "message" or msg.get("role") not in ("assistant", "user"):
                 continue
             assistant = msg.get("role") == "assistant"
-            source, evidence = _codex_source(msg, interactive)
+            source, evidence = codex_source(msg, interactive)
+        elif wrapper:
+            if kind != "user":
+                continue
+            msg = r
+            ts = r.get("recorded_at")
+            source, evidence = "unknown", "wrapper"
         elif fmt == "agy":
             if kind not in ("USER_INPUT", "PLANNER_RESPONSE"):
                 continue
@@ -198,7 +167,7 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
             if msg.get("hide") or msg.get("synthetic"):
                 source, evidence = "injected", "hidden"
         content = msg.get("content")
-        text = _text(content)
+        text = gptme_parts(msg)[0].strip() if assistant and fmt == "gptme" else _text(content)
         blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
         if assistant:
             model = msg.get("model") or (msg.get("metadata") or {}).get("model") or model
@@ -207,9 +176,8 @@ def read_prompts(rows: list[dict], fmt: str, excluded: Counter[str]) -> Iterator
             if text and source != "injected" and not (msg.get("metadata") or {}).get("tool_calls"):
                 # A question mark is weak evidence. Only use the last visible
                 # sentence, never a reasoning block or a tool argument.
-                tail = text.rsplit("</think>", 1)[-1].rsplit("</thinking>", 1)[-1].strip()
-                if tail.endswith("?") and not re.search(r"<think(?:ing)?>", tail):
-                    question = re.split(r"(?<=[.!])\s+", tail.splitlines()[-1])[-1][-300:]
+                if text.endswith("?") and not re.search(r"<think(?:ing)?>", text):
+                    question = re.split(r"(?<=[.!])\s+", text.splitlines()[-1])[-1][-300:]
             for b in blocks:
                 if b.get("type") in ("tool_use", "toolCall"):
                     question = ""
