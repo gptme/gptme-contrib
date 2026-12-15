@@ -124,8 +124,11 @@ For trailer-first attribution, callers may supply
 `post_session(repo_commits={"owner/repo": [full_sha, ...]})` independently of
 workspace-range `deliverables`. The caller must verify each commit's
 `Git-Session-Id` matches the immutable session ID. These discoveries recover
-SHA-less truncated output, retain `repo` and full `sha` on commit details, and
-count as `session_trailer_owned`. Explicit foreign `commit_trailers` still win.
+truncated output and count as `session_trailer_owned`. A full `sha` discovered
+in multiple mirrors counts once. Its detail carries `repo` when the repository
+is unique or a recorded checkout identifies it. Otherwise the detail carries
+sorted `repo_candidates`. An ambiguous abbreviation stays in the raw signals
+and each verified full SHA gets its own detail. Foreign trailers still win.
 Pass `commit_files` and `bookkeeping_path_prefixes` to retain bookkeeping-only
 commit weighting. Excluding a foreign trajectory commit also recomputes grade
 and productivity from the remaining signals.

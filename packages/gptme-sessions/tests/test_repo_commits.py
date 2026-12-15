@@ -348,7 +348,11 @@ def test_foreign_exclusion_survives_later_regrades(
 
 
 def _post_with_observed_commit(
-    tmp_path: Path, value: str, evidence: dict[str, Any], repo_commits: dict[str, list[str]]
+    tmp_path: Path,
+    value: str,
+    evidence: dict[str, Any],
+    repo_commits: dict[str, list[str]],
+    commit_trailers: dict[str, list[str]] | None = None,
 ):
     """Run post_session on a trajectory commit detail built by the real builder."""
     detail = build_deliverable_detail(
@@ -377,6 +381,7 @@ def _post_with_observed_commit(
             duration_seconds=120,
             trajectory_path=trajectory,
             repo_commits=repo_commits,
+            commit_trailers=commit_trailers,
         )
 
 
@@ -525,3 +530,110 @@ def test_shared_prefix_is_disambiguated_by_recorded_repo(tmp_path: Path):
     assert discovered["sha"] == sha_b
     assert discovered["repo"] == "owner/b"
     assert discovered["evidence"]["validation"] == "git_session_id_trailer"
+
+
+@pytest.mark.parametrize("trailers", [None, ["own"], ["sibling"]])
+def test_mirrored_discovery_is_one_order_independent_product(tmp_path: Path, trailers):
+    sha = "d" * 40
+    for repos in [("org/source", "org/fork"), ("org/fork", "org/source")]:
+        store = SessionStore(sessions_dir=tmp_path / repos[0])
+        record = post_session(
+            store=store,
+            harness="gptme",
+            model="test",
+            session_id="own",
+            repo_commits={repo: [sha, sha.upper()] for repo in repos},
+            commit_trailers={sha.upper(): trailers} if trailers else None,
+        ).record
+        assert store.load_all()[0].deliverable_details == record.deliverable_details
+        if trailers == ["sibling"]:
+            assert not record.deliverables
+            assert not record.deliverable_details
+            continue
+        assert record.deliverables == [sha]
+        (detail,) = record.deliverable_details
+        assert detail["sha"] == sha
+        assert detail["provenance_class"] == "session_trailer_owned"
+        assert "repo" not in detail
+        assert detail["repo_candidates"] == ["org/fork", "org/source"]
+
+
+@pytest.mark.parametrize("recorded", [None, "org/source", "ORG/FORK"])
+@pytest.mark.parametrize("bare", [False, True])
+def test_mirrored_observation_uses_only_recorded_repo(tmp_path: Path, recorded, bare):
+    sha = "c" * 40
+    value = sha if bare else f"work ({sha[:10]})"
+    for repos in [("org/source", "org/fork"), ("org/fork", "org/source")]:
+        result = _post_with_observed_commit(
+            tmp_path, value, {"source": "trajectory", "repo": recorded}, {r: [sha] for r in repos}
+        )
+        assert result.record.deliverables == [value]
+        (detail,) = result.record.deliverable_details
+        assert detail["sha"] == sha
+        assert detail["provenance_class"] == "session_trailer_owned"
+        if recorded:
+            assert detail["repo"] == recorded.lower()
+        else:
+            assert "repo" not in detail
+            assert detail["repo_candidates"] == ["org/fork", "org/source"]
+        assert result.signals["deliverable_details"][0]["provenance_class"] == "session_committed"
+
+
+def test_unqualified_prefix_does_not_consume_two_full_shas(tmp_path: Path):
+    first, second = "abc1234" + "a" * 33, "abc1234" + "b" * 33
+    for repos in [{"org/a": [first], "org/b": [second]}, {"org/b": [second], "org/a": [first]}]:
+        result = _post_with_observed_commit(tmp_path, "work (abc1234)", {}, repos)
+        owned = [
+            (d["sha"], d.get("repo"))
+            for d in result.record.deliverable_details
+            if d["provenance_class"] == "session_trailer_owned"
+        ]
+        assert result.record.deliverables == [first, second]
+        assert owned == [(first, "org/a"), (second, "org/b")]
+        assert result.signals["deliverables"] == ["work (abc1234)"]
+
+
+def test_foreign_prefix_collision_does_not_promote_observation(tmp_path: Path):
+    first, second = "abc1234" + "a" * 33, "abc1234" + "b" * 33
+    for keys in [(second.upper(), second), (second, second.upper())]:
+        result = _post_with_observed_commit(
+            tmp_path,
+            "work (abc1234)",
+            {"source": "trajectory"},
+            {"org/a": [first], "org/b": [second]},
+            {keys[0]: ["sibling"], keys[1]: []},
+        )
+        assert result.record.deliverables == [first]
+        (discovery,) = result.record.deliverable_details
+        assert discovery["evidence"]["source"] == "caller"
+        assert discovery["repo"] == "org/a"
+        assert result.signals["deliverables"] == ["work (abc1234)"]
+
+
+def test_mirrored_discovery_preserves_unrelated_checkout(tmp_path: Path):
+    sha = "a" * 40
+    result = _post_with_observed_commit(
+        tmp_path,
+        sha,
+        {"source": "trajectory", "repo": "org/other"},
+        {"org/b": [sha], "org/a": [sha]},
+    )
+    observed, discovery = result.record.deliverable_details
+    assert observed["evidence"]["repo"] == "org/other"
+    assert observed["provenance_class"] == "session_committed"
+    assert "repo" not in discovery
+    assert discovery["repo_candidates"] == ["org/a", "org/b"]
+    assert discovery["sha"] == sha
+
+
+def test_case_variants_of_one_slug_are_not_mirrors(tmp_path: Path):
+    sha = "a" * 40
+    result = _post_with_observed_commit(
+        tmp_path,
+        "work (aaaaaaa)",
+        {},
+        {"org/a": [sha], "ORG/A": [sha]},
+    )
+    (detail,) = result.record.deliverable_details
+    assert detail["repo"].lower() == "org/a"
+    assert "repo_candidates" not in detail

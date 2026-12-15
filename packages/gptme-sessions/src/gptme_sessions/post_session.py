@@ -151,6 +151,79 @@ def _detail_repo_allows(
     return resolved is not None and resolved.lower() == slug.lower()
 
 
+def _project_repo_commits(
+    details: list[dict[str, Any]],
+    discoveries: Mapping[str, list[str]],
+    trailers: Mapping[str, Sequence[str]] | None,
+) -> list[dict[str, Any]]:
+    """Resolve the object before assigning its repo. Never edit the raw signals."""
+    cache: dict[str, str | None] = {}
+    represented: set[str] = set()
+    projected: list[dict[str, Any]] = []
+    standalone: list[dict[str, Any]] = []
+    caller = {"source": "caller", "validation": "git_session_id_trailer"}
+
+    def owned(detail: dict[str, Any], sha: str, repos: list[str]) -> dict[str, Any]:
+        result = {**detail, "sha": sha, "provenance_class": "session_trailer_owned"}
+        if len(repos) == 1:
+            result["repo"] = repos[0]
+        else:
+            result["repo_candidates"] = repos
+        return result
+
+    for detail in details:
+        value = detail["value"]
+        prefix = detail.get("sha") or parse_commit_deliverable(value)[0]
+        if not isinstance(prefix, str) or not prefix:
+            projected.append(detail)
+            continue
+        prefix = prefix.lower()
+        matches = {}
+        for sha, repos in discoveries.items():
+            if sha.startswith(prefix):
+                allowed = [r for r in repos if _detail_repo_allows(detail, r, cache)]
+                if allowed:
+                    matches[sha] = allowed
+        if value in discoveries and not matches:
+            # The observed bare SHA belongs to another checkout. Preserve it
+            # and give the caller discovery a distinct legacy value.
+            repos = discoveries[value]
+            label = repos[0] if len(repos) == 1 else "trailer-owned"
+            extra = build_deliverable_detail(
+                f"{label} ({value})",
+                provenance_class="session_trailer_owned",
+                evidence=caller,
+                kind="commit",
+            )
+            standalone.append(owned(extra, value, repos))
+        elif len(matches) > 1:
+            # Several distinct commits share the prefix. Keep each full SHA
+            # below, leaving the ambiguous observation in raw signals only.
+            continue
+        elif len(matches) == 1:
+            sha, repos = next(iter(matches.items()))
+            # Filtering foreign discoveries must not make an ambiguous
+            # prefix appear unique. A full SHA remains independently owned.
+            if len(prefix) < 40 and any(
+                other.startswith(prefix) and other not in discoveries for other in trailers or {}
+            ):
+                continue
+            detail = owned(detail, sha, repos)
+            if value == sha:
+                evidence = detail.get("evidence")
+                if isinstance(evidence, Mapping) and evidence.get("source") == "caller":
+                    detail["evidence"] = caller.copy()
+                    standalone.append(detail)
+                    continue
+            if sha in represented:
+                continue
+            represented.add(sha)
+        projected.append(detail)
+
+    # Suppression and enrichment share exactly the same identity decision.
+    return projected + [d for d in standalone if d["sha"] not in represented]
+
+
 def _placeholders_superseded_by_trailers(
     traj_deliverables: Sequence[str],
     traj_details: Sequence[Any],
@@ -599,8 +672,9 @@ def post_session(
     repo_commits:
         Caller-verified trailer-first discoveries, keyed by repository slug.
         Every SHA must have a Git-Session-Id matching this session. These are
-        independent of workspace range SHAs and retain ``repo`` in commit
-        details. Missing/unavailable discovery should be omitted, not guessed.
+        independent of workspace range SHAs. A mirrored SHA is one commit.
+        Without a unique repo match its detail has sorted ``repo_candidates``
+        instead of a ``repo``. Omit missing or unavailable discovery.
     journal_path:
         Path to the journal entry written during the session, if any.
         When ``None`` and a trajectory is available, auto-detected from
@@ -859,9 +933,10 @@ def post_session(
     # normalize once so a mixed-case key cannot hide a foreign trailer (which
     # would let a sibling's commit keep credit) or a discovered one.
     if commit_trailers:
-        commit_trailers = {
-            str(key).strip().lower(): values for key, values in commit_trailers.items()
-        }
+        normalized: dict[str, list[str]] = {}
+        for key, values in commit_trailers.items():
+            normalized.setdefault(str(key).strip().lower(), []).extend(values or [])
+        commit_trailers = normalized
 
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
@@ -922,18 +997,19 @@ def post_session(
 
     # Caller-verified Git-Session-Id discoveries, separate from workspace SHAs.
     # Repository identity is retained explicitly, never inferred from SHA alone.
-    discovered_repos: dict[str, str] = {}
-    for repo, shas in (repo_commits or {}).items():
-        if not session_id or not isinstance(repo, str) or not repo:
-            continue
-        for sha in shas:
+    discovered_repos: dict[str, list[str]] = {}
+    sources = (repo_commits or {}) if session_id else {}
+    for repo in sorted(r for r in sources if isinstance(r, str) and r):
+        for sha in sources[repo]:
             if isinstance(sha, str) and len(sha) == 40 and looks_like_sha(sha):
-                discovered_repos.setdefault(sha.lower(), repo)
+                slugs = discovered_repos.setdefault(sha.lower(), [])
+                if not any(r.lower() == repo.lower() for r in slugs):
+                    slugs.append(repo)
     if discovered_repos and session_id:
         # An explicit contradictory trailer is stronger than caller discovery.
         discovered_repos = {
-            sha: repo
-            for sha, repo in discovered_repos.items()
+            sha: repos
+            for sha, repos in discovered_repos.items()
             if classify_commit_ownership(
                 sha,
                 session_id=session_id,
@@ -1214,32 +1290,6 @@ def post_session(
     if retired_placeholders:
         deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
 
-    # A discovered full SHA and a scraped subject(short-SHA) are one product —
-    # but only when the observed entry may name that repo. Otherwise both are
-    # kept, so the discovered commit's repository identity is not dropped.
-    observed_detail_by_value: dict[str, Mapping[str, Any]] = {}
-    for raw in [
-        *(traj_deliverable_details if isinstance(traj_deliverable_details, list) else []),
-        *extra_deliverable_details,
-    ]:
-        if isinstance(raw, dict) and isinstance(raw.get("value"), str):
-            observed_detail_by_value.setdefault(raw["value"], raw)
-    observed_prefixes = [
-        (prefix, observed_detail_by_value.get(value, {}))
-        for value in (deliverables or [])
-        if value not in discovered_repos and (prefix := parse_commit_deliverable(value)[0])
-    ]
-    repo_resolve_cache: dict[str, str | None] = {}
-    deliverables = [
-        value
-        for value in (deliverables or [])
-        if value not in discovered_repos
-        or not any(
-            value.startswith(prefix)
-            and _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
-            for prefix, detail in observed_prefixes
-        )
-    ]
     deliverable_details = _merge_deliverable_details(
         deliverables=deliverables or [],
         trajectory_details=traj_deliverable_details
@@ -1248,45 +1298,11 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
-    # Exact SHA values were already deduplicated by value. If the surviving
-    # trajectory detail belongs elsewhere, retain a repo-qualified discovery.
-    for detail in list(deliverable_details):
-        value = detail.get("value")
-        if (
-            isinstance(value, str)
-            and value in discovered_repos
-            and not _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
-        ):
-            repo = discovered_repos[value]
-            qualified = f"{repo} ({value})"
-            discovered_detail = build_deliverable_detail(
-                qualified,
-                provenance_class="session_trailer_owned",
-                evidence={"source": "caller", "validation": "git_session_id_trailer"},
-                kind="commit",
-            )
-            discovered_detail["repo"] = repo
-            deliverables.append(qualified)
-            deliverable_details.append(discovered_detail)
-        detail_sha = detail.get("sha")
-        if isinstance(detail_sha, str):
-            matches = [
-                full
-                for full, repo in discovered_repos.items()
-                if full.startswith(detail_sha.lower())
-                and _detail_repo_allows(detail, repo, repo_resolve_cache)
-            ]
-            if len(matches) == 1:
-                detail["sha"] = matches[0]
-                detail["repo"] = discovered_repos[matches[0]]
-                detail["provenance_class"] = "session_trailer_owned"
-                if detail.get("value") in discovered_repos:
-                    # Standalone discoveries are caller-verified by trailer,
-                    # not by a possibly foreign trajectory's matching prefix.
-                    detail["evidence"] = {
-                        "source": "caller",
-                        "validation": "git_session_id_trailer",
-                    }
+    if discovered_repos:
+        deliverable_details = _project_repo_commits(
+            deliverable_details, discovered_repos, commit_trailers
+        )
+        deliverables = [d["value"] for d in deliverable_details]
 
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
