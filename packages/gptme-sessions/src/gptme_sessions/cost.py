@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from inspect import signature
 from typing import TYPE_CHECKING, cast
 
 from .session_identity import id_format
@@ -86,6 +87,14 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
     harness = record.harness or "unknown"
     model = record.model or "unknown"
 
+    # Keep the legacy call shape for records without a write-duration split.
+    hour_writes = record.cache_creation_1h_tokens
+    if (
+        hour_writes
+        and "cache_creation_1h_tokens" not in signature(estimate_session_cost).parameters
+    ):
+        # Older gptme-usage cannot price this split. Leave the estimate unknown.
+        return None
     result = estimate_session_cost(
         harness,
         model,
@@ -95,6 +104,7 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
         cache_read_tokens=record.cache_read_tokens,
         token_count=record.token_count,
         config=config,
+        **({"cache_creation_1h_tokens": hour_writes} if hour_writes else {}),
     )
     return float(result) if result is not None else None
 

@@ -405,6 +405,7 @@ class PostSessionResult:
         input_tokens:          Input tokens from usage breakdown, or ``None`` if not present.
         output_tokens:         Output tokens from usage breakdown, or ``None`` if not present.
         cache_creation_tokens: Cache-write tokens, or ``None`` if not present.
+        cache_creation_1h_tokens: One-hour subset of writes when observed.
         cache_read_tokens:     Cache-read tokens, or ``None`` if not present.
         sys_prompt_tokens:     First-turn input context size, or ``None`` if not present.
         context_peak_tokens:   Largest per-turn input context size, or ``None`` if not present.
@@ -450,6 +451,7 @@ class PostSessionResult:
     reasoning_profile: str | None = None
     reasoning_tokens: int | None = None
     served_model: str | None = None
+    cache_creation_1h_tokens: int | None = None
 
 
 def post_session(
@@ -705,6 +707,7 @@ def post_session(
     cost_usd: float | None = None
     served_model: str | None = None
     served_models: list[str] | None = None
+    cache_creation_1h_tokens: int | None = None
     token_count: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -796,6 +799,7 @@ def post_session(
                 _in = usage.get("input_tokens")
                 _out = usage.get("output_tokens")
                 _cc = usage.get("cache_creation_tokens")
+                cache_creation_1h_tokens = usage.get("cache_creation_1h_tokens")
                 _cr = usage.get("cache_read_tokens")
                 _sys = usage.get("sys_prompt_tokens")
                 _peak = usage.get("context_peak_tokens")
@@ -1583,6 +1587,8 @@ def post_session(
         record_kwargs["output_tokens"] = output_tokens
     if cache_creation_tokens is not None:
         record_kwargs["cache_creation_tokens"] = cache_creation_tokens
+    if cache_creation_1h_tokens is not None:
+        record_kwargs["cache_creation_1h_tokens"] = cache_creation_1h_tokens
     if cache_read_tokens is not None:
         record_kwargs["cache_read_tokens"] = cache_read_tokens
     if sys_prompt_tokens is not None:
@@ -1720,6 +1726,7 @@ def post_session(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         cache_read_tokens=cache_read_tokens,
         sys_prompt_tokens=sys_prompt_tokens,
         context_peak_tokens=context_peak_tokens,

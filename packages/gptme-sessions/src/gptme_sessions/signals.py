@@ -2550,6 +2550,22 @@ def extract_timings_gptme(msgs: list[dict]) -> dict:
     return result
 
 
+def _add_cc_hour_writes(previous: int | None, usage: dict, writes: int) -> int | None:
+    """Track the one-hour subset only while all positive writes have trustworthy TTLs."""
+    if previous is None or not writes:
+        return previous
+    split = usage.get("cache_creation")
+    if not isinstance(split, dict):
+        return None
+    hour = _as_int(split.get("ephemeral_1h_input_tokens"))
+    if hour is None or not 0 <= hour <= writes:
+        return None
+    if "ephemeral_5m_input_tokens" in split:
+        if _as_int(split["ephemeral_5m_input_tokens"]) != writes - hour:
+            return None
+    return previous + hour
+
+
 def extract_usage_cc(msgs: list[dict]) -> dict:
     """Extract cumulative token usage from a Claude Code trajectory.
 
@@ -2580,6 +2596,8 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
     per_turn_input = 0
     per_turn_output = 0
     per_turn_cache_creation = 0
+    per_turn_hour: int | None = 0
+    result_hour: int | None = 0
     per_turn_cache_read = 0
     model: str | None = None
     sys_prompt_tokens: int | None = None
@@ -2631,6 +2649,7 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
                 per_turn_input += turn_input
                 per_turn_output += turn_output
                 per_turn_cache_creation += turn_cache_create
+                per_turn_hour = _add_cc_hour_writes(per_turn_hour, usage, turn_cache_create)
                 per_turn_cache_read += turn_cache_read
             if usage and sys_prompt_tokens is None:
                 sys_prompt_tokens = turn_context
@@ -2671,24 +2690,18 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
                     v = _as_int(r_usage.get(key))
                     if v is not None:
                         result_usage[key] = (result_usage.get(key) or 0) + v
+                        if key == "cache_creation_input_tokens":
+                            result_hour = _add_cc_hour_writes(result_hour, r_usage, v)
 
     # Prefer result-message totals (stream-json) over summed assistant events.
     # Fall back per-field to assistant-derived sums for absent/invalid counters
     # so a partial result record doesn't zero out valid counts.
-    if result_usage:
-        input_tokens = _as_int(result_usage.get("input_tokens")) or per_turn_input
-        output_tokens = _as_int(result_usage.get("output_tokens")) or per_turn_output
-        cache_creation_tokens = (
-            _as_int(result_usage.get("cache_creation_input_tokens")) or per_turn_cache_creation
-        )
-        cache_read_tokens = (
-            _as_int(result_usage.get("cache_read_input_tokens")) or per_turn_cache_read
-        )
-    else:
-        input_tokens = per_turn_input
-        output_tokens = per_turn_output
-        cache_creation_tokens = per_turn_cache_creation
-        cache_read_tokens = per_turn_cache_read
+    final = result_usage or {}
+    input_tokens = final.get("input_tokens", per_turn_input)
+    output_tokens = final.get("output_tokens", per_turn_output)
+    cache_creation_tokens = final.get("cache_creation_input_tokens", per_turn_cache_creation)
+    cache_read_tokens = final.get("cache_read_input_tokens", per_turn_cache_read)
+    hour = result_hour if "cache_creation_input_tokens" in final else per_turn_hour
 
     total_tokens = input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens
     if total_tokens == 0 and model is None:
@@ -2703,6 +2716,8 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
         "sys_prompt_tokens": sys_prompt_tokens,
         "context_peak_tokens": context_peak_tokens,
     }
+    if cache_creation_tokens and hour is not None:
+        result["cache_creation_1h_tokens"] = hour
     if stop_reason is not None:
         result["stop_reason"] = stop_reason
     cc_effort, cc_thinking = _cc_reasoning_telemetry(msgs)
@@ -2729,6 +2744,11 @@ def _combine_cc_usage(parts: list[dict]) -> dict:
     result = {
         field: sum(_as_int(part.get(field)) or 0 for part in parts) for field in additive_fields
     }
+    writers = [part for part in parts if part.get("cache_creation_tokens")]
+    if writers and all(part.get("cache_creation_1h_tokens") is not None for part in writers):
+        result["cache_creation_1h_tokens"] = sum(
+            part["cache_creation_1h_tokens"] for part in writers
+        )
     # Reasoning tokens are additive too, but only when some part observed them —
     # ``None`` must stay distinguishable from "thought zero tokens".
     if any(part.get("reasoning_tokens") is not None for part in parts):

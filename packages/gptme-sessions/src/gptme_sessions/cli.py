@@ -87,6 +87,7 @@ _USAGE_FIELD_MAP: dict[str, str] = {
     "input_tokens": "input_tokens",
     "output_tokens": "output_tokens",
     "cache_creation_tokens": "cache_creation_tokens",
+    "cache_creation_1h_tokens": "cache_creation_1h_tokens",
     "cache_read_tokens": "cache_read_tokens",
     "sys_prompt_tokens": "sys_prompt_tokens",
     "context_peak_tokens": "context_peak_tokens",
