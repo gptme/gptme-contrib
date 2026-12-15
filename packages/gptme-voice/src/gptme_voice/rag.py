@@ -678,7 +678,10 @@ class VoiceRag:
         # Only a sole selected file named exactly by include_paths counts as a
         # read; directory prefixes and multi-file selections keep the anchored
         # snippet so a broad filter cannot inflate the tool output.
-        pinned = set(includes) if filtered and len(paths) == 1 else set()
+        # Keyed on the selected file's own source: a directory prefix that
+        # resolves to one file is not a read of that file.
+        sole = self._relpath(paths[0]) if filtered and len(paths) == 1 else None
+        pinned = {sole} if sole in includes else set()
 
         backend = "recency"
         ranked = list(docs)
@@ -851,11 +854,14 @@ def _format_result(
     if max_chars > _MAX_SNIPPET:
         # Keep the head even when descriptive terms match trailing metadata.
         # Reserve a normal passage for a late match rather than losing either.
+        # Each "…" counts against the budget, so the snippet fits max_chars.
         if min(len(content), start + _MAX_SNIPPET) <= max_chars:
             start = 0
+            if len(content) > max_chars:
+                max_chars -= 1
         else:
-            prefix = content[: max_chars - _MAX_SNIPPET] + "…"
-            max_chars = _MAX_SNIPPET
+            prefix = content[: max_chars - _MAX_SNIPPET - 1] + "…"
+            max_chars = _MAX_SNIPPET - 1
     snippet = content[start : start + max_chars]
     if prefix:
         snippet = prefix + snippet
