@@ -288,3 +288,30 @@ def test_codex_event_cannot_restore_injected_prompt(tmp_path: Path):
     path = write(tmp_path / "session.jsonl", [header, message, event])
     assert [m.role for m in read_transcript(path).messages] == ["system"]
     assert not prompt_report((path,))["groups"]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "available_commands"},
+        {"type": "session.start", "data": {"producer": "copilot-agent"}},
+    ],
+)
+def test_file_accounting_when_report_does_not_support_a_harness(tmp_path: Path, record: dict):
+    extra = write(tmp_path / "events.jsonl", [record])
+    blank = write(tmp_path / "blank.jsonl", [])
+    user = write(tmp_path / "user.jsonl", [{"role": "user", "content": "Go"}])
+    paths = (extra, extra, blank, tmp_path / "missing.jsonl", user)
+    for report in (prompt_report, analyze):
+        scoped = report(paths, harness="codex")
+        assert scoped["file_exclusions"] == {
+            "harness_filtered": 2,
+            "duplicate_files": 1,
+            "empty_files": 1,
+            "unreadable_files": 1,
+        }
+        result = report(paths)
+        assert result["file_exclusions"]["unsupported_files"] == 1
+        assert result["files"] + sum(result["file_exclusions"].values()) == len(paths)
+    assert analyze(paths)["skipped"] == 4
+    assert analyze(paths)["file_exclusions"]["no_observations"] == 1

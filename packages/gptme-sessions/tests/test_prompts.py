@@ -33,6 +33,7 @@ def test_provenance_beats_appearance_and_paste(tmp_path: Path):
     )
     out = prompt_report((f, f))
     assert out["files"] == 1 and out["excluded"] == {
+        "duplicate_files": 1,
         "injected": 3,
         "automation": 1,
         "tool_result": 1,
@@ -296,10 +297,10 @@ def test_harness_filter_precedes_child_and_exclusion_counts(tmp_path: Path):
     paths = (cc, child, codex, cc)
     only_codex = prompt_report(paths, harness="codex")
     assert only_codex["files"] == 1
-    assert only_codex["excluded"] == {"child_files": 1, "harness_filtered": 1}
+    assert only_codex["excluded"] == {"child_files": 1, "harness_filtered": 1, "duplicate_files": 1}
     only_cc = prompt_report(paths, harness="claude-code")
     assert only_cc["files"] == 1 and not only_cc["groups"]
-    assert only_cc["excluded"] == {"injected": 1, "harness_filtered": 2}
+    assert only_cc["excluded"] == {"injected": 1, "harness_filtered": 2, "duplicate_files": 1}
     result = analyze(paths, harness="claude-code")
     assert result["files"] == 1 and result["harness_filtered"] == 2
     assert result["child_files"] == result["skipped"] == 0
@@ -490,6 +491,7 @@ def test_gptme_offset_free_month_and_activity(tmp_path: Path):
 
 def test_input_timezone_keeps_explicit_offsets_and_skips_clock_changes():
     from zoneinfo import ZoneInfo
+
     from gptme_sessions.prompt_cli import _apply_zone, _time
     from gptme_sessions.prompts import Prompt
 

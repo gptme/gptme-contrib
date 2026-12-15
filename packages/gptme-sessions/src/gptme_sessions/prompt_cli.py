@@ -230,18 +230,19 @@ def prompt_report(
     except ZoneInfoNotFoundError as e:
         raise ValueError("Unknown input time zone") from e
     groups: dict[tuple[str, str, str], list[Prompt]] = defaultdict(list)
-    excluded: Counter[str] = Counter()
+    file_exclusions: Counter[str] = Counter()
+    turn_exclusions: Counter[str] = Counter()
     files: dict[int, int] = {}
     analyzed = 0
-    for _, fmt, rows in selected_inputs(paths, harness, excluded):
+    for _, fmt, rows in selected_inputs(paths, harness, file_exclusions):
         try:
             counts: Counter[str] = Counter()
             prompts = list(read_prompts(rows, fmt, counts))
         except (OSError, ValueError, TypeError, AttributeError):
-            excluded["unreadable_files"] += 1
+            file_exclusions["unreadable_files"] += 1
             continue
         analyzed += 1
-        excluded.update(counts)
+        turn_exclusions.update(counts)
         for p in prompts:
             if zone is not None:
                 _apply_zone(p, zone)
@@ -251,7 +252,8 @@ def prompt_report(
     report: dict = {
         "files": analyzed,
         **({"naive_timezone": zone.key} if zone is not None else {}),
-        "excluded": dict(excluded),
+        "file_exclusions": dict(file_exclusions),
+        "excluded": dict(file_exclusions + turn_exclusions),
         "groups": [
             {
                 "harness": h,
