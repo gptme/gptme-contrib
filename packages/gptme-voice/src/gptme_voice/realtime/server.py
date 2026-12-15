@@ -2237,10 +2237,38 @@ class VoiceServer:
         group = self._start_bridge_call_group(caller_id)
         pending_unit = self._pending_post_calls.pop(caller_id, None)
         if pending_unit:
-            await asyncio.get_running_loop().run_in_executor(
-                None, self._cancel_post_call_schedule, pending_unit
-            )
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, self._cancel_post_call_schedule, pending_unit
+                )
+            except BaseException:
+                # No bridge exists yet, so teardown will never release this leg.
+                self._release_call_group_leg(group)
+                self._pending_post_calls.setdefault(caller_id, pending_unit)
+                if not self._active_call_group_legs.get(group):
+                    manifest = self._read_call_group_manifest(group)
+                    if (
+                        manifest
+                        and manifest.get("status") == "open"
+                        and manifest.get("closes_at") is None
+                    ):
+                        try:
+                            self._write_call_group_manifest(
+                                caller_id=caller_id,
+                                call_group_id=group,
+                                record_paths=[],
+                            )
+                        except OSError:
+                            logger.exception("Failed to restore call-group expiry")
+                raise
         return group
+
+    def _release_call_group_leg(self, group: str) -> None:
+        remaining = self._active_call_group_legs.get(group, 0) - 1
+        if remaining > 0:
+            self._active_call_group_legs[group] = remaining
+        else:
+            self._active_call_group_legs.pop(group, None)
 
     async def _consume_recent_call(
         self, caller_id: str | None, *, consume: bool = True
@@ -2673,11 +2701,7 @@ class VoiceServer:
 
         bridge_group = getattr(tool_bridge, "call_group_id", None)
         if bridge_group:
-            remaining = self._active_call_group_legs.get(bridge_group, 0) - 1
-            if remaining > 0:
-                self._active_call_group_legs[bridge_group] = remaining
-            else:
-                self._active_call_group_legs.pop(bridge_group, None)
+            self._release_call_group_leg(bridge_group)
         call_group_id, pending_record_paths = retain_bridge_call_group(
             self,
             caller_id,

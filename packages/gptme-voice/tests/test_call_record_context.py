@@ -2,6 +2,7 @@
 
 import asyncio
 
+import pytest
 from gptme_voice.realtime.tool_bridge import GptmeToolBridge
 
 
@@ -551,6 +552,104 @@ def test_resumed_group_write_failure_does_not_abort_bridge(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "write_text", unwritable)
     assert server._start_bridge_call_group(caller) == group
     assert server._active_call_group_legs[group] == 1
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("no systemctl"), asyncio.CancelledError()]
+)
+def test_browser_group_start_releases_leg_when_schedule_cancel_fails(tmp_path, failure):
+    from gptme_voice.realtime.server import VoiceServer
+
+    server = VoiceServer(workspace=str(tmp_path))
+    server.state_dir = tmp_path
+    caller = "+46700000027"
+    server._pending_post_calls[caller] = "pending-unit"
+
+    def failing_cancel(unit):
+        raise failure
+
+    server._cancel_post_call_schedule = failing_cancel  # type: ignore[method-assign]
+
+    async def scenario():
+        with pytest.raises(type(failure)):
+            await server._start_browser_bridge_call_group(caller)
+
+    asyncio.run(scenario())
+    assert server._active_call_group_legs == {}
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("no systemctl"), asyncio.CancelledError()]
+)
+@pytest.mark.parametrize("overlapping", [False, True])
+def test_browser_group_cancel_failure_restores_manifest_deadline(
+    tmp_path, failure, overlapping
+):
+    from gptme_voice.realtime.server import TranscriptTurn, VoiceServer
+
+    async def scenario():
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+        server.post_call_command = None
+        caller = "local"
+        await server._on_call_end(
+            caller_id=caller,
+            source="local",
+            transcript=[TranscriptTurn(role="user", text="archived leg")],
+            metadata={},
+        )
+        group = server._pending_call_groups[caller]
+        archived = server._read_call_group_manifest(group)["archive_record_paths"]
+        if overlapping:
+            server._start_bridge_call_group(caller)
+        server._pending_post_calls[caller] = "pending-unit"
+
+        def failing_cancel(unit):
+            raise failure
+
+        server._cancel_post_call_schedule = failing_cancel
+        with pytest.raises(type(failure)):
+            await server._start_browser_bridge_call_group(caller)
+        manifest = server._read_call_group_manifest(group)
+        assert manifest["archive_record_paths"] == archived
+        if overlapping:
+            assert manifest["closes_at"] is None
+            assert server._active_call_group_legs == {group: 1}
+        else:
+            assert isinstance(manifest["closes_at"], int | float)
+            assert server._call_group_is_closed(manifest, now=manifest["closes_at"])
+            assert server._active_call_group_legs == {}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("no systemctl"), asyncio.CancelledError()]
+)
+@pytest.mark.parametrize("newer_unit", [None, "newer-unit"])
+def test_browser_group_cancel_failure_retains_pending_unit(
+    tmp_path, failure, newer_unit
+):
+    from gptme_voice.realtime.server import VoiceServer
+
+    async def scenario():
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path
+        caller = "local"
+        server._pending_post_calls[caller] = "pending-unit"
+
+        def failing_cancel(unit):
+            assert unit == "pending-unit"
+            if newer_unit:
+                server._pending_post_calls[caller] = newer_unit
+            raise failure
+
+        server._cancel_post_call_schedule = failing_cancel
+        with pytest.raises(type(failure)):
+            await server._start_browser_bridge_call_group(caller)
+        assert server._pending_post_calls[caller] == (newer_unit or "pending-unit")
+
+    asyncio.run(scenario())
 
 
 def test_manifest_write_failure_preserves_final_archive_and_recent(
