@@ -65,8 +65,9 @@ def tool_pre_execute_hook(
     # Example: Log tool usage
     yield Message("system", f"🔧 About to execute tool: {tool_use.tool}")
 
-    # Example: You could add validation here
-    # if tool_use.tool == "shell" and "rm -rf" in (tool_use.content or ""):
+    # Example: You could add validation here. Read the command through
+    # preview_content: tool-format calls carry it in kwargs and have no content.
+    # if tool_use.tool == "shell" and "rm -rf" in (tool_use.preview_content or ""):
     #     data.deny("Dangerous command blocked!")  # prevents tool execution
 
 

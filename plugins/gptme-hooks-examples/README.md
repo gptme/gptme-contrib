@@ -62,7 +62,9 @@ def session_start_hook(logdir, workspace, initial_msgs):
 
 def warn_rm_rf(data):  # TOOL_EXECUTE_PRE: data is a ToolExecutePreData
     tool_use = data.tool_use
-    if tool_use and tool_use.tool == "shell" and "rm -rf" in (tool_use.content or ""):
+    # preview_content, not content: tool-format calls (@shell(id): {...}) carry
+    # the command in kwargs and have no content.
+    if tool_use and tool_use.tool == "shell" and "rm -rf" in (tool_use.preview_content or ""):
         yield Message("system", "Warning: destructive command about to run")
         yield StopPropagation()  # skip lower-priority TOOL_EXECUTE_PRE hooks
 
