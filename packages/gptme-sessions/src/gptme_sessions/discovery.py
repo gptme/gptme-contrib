@@ -12,6 +12,7 @@ must not move, rewrite, or delete the source files during discovery or sync.
 
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
@@ -1172,6 +1173,86 @@ def discover_grok_sessions(
                 sessions_with_dates.append((modified, path))
     except PermissionError:
         logger.debug("Permission denied reading: %s", grok_dir)
+    return [path for _, path in sorted(sessions_with_dates)]
+
+
+def _get_gptme_extra_logs_dirs() -> list[Path]:
+    """Extra gptme logs dirs from ``GPTME_EXTRA_LOGS_DIRS`` (``os.pathsep``-separated).
+
+    Each entry may be a glob (for example ``~/runs/gptme-logs-*``), so launchers
+    that give every run its own ``GPTME_LOGS_DIR`` can be covered by one pattern.
+    """
+    raw = os.environ.get("GPTME_EXTRA_LOGS_DIRS", "")
+    dirs: list[Path] = []
+    for part in raw.split(os.pathsep):
+        pattern = os.path.expanduser(part.strip())
+        if not pattern:
+            continue
+        if any(ch in pattern for ch in "*?["):
+            dirs.extend(Path(match) for match in sorted(glob.glob(pattern)))
+        else:
+            dirs.append(Path(pattern))
+    return dirs
+
+
+def _strip_date_prefix(name: str) -> str:
+    """Drop a leading ``YYYY-MM-DD-`` prefix from a session name, if present."""
+    try:
+        date.fromisoformat(name[:10])
+    except (ValueError, IndexError):
+        return name
+    if len(name) > 10 and name[10] == "-":
+        return name[11:]
+    return name
+
+
+def discover_gptme_extra_sessions(
+    start: date,
+    end: date,
+    logs_dirs: Sequence[Path] | None = None,
+) -> list[Path]:
+    """Find gptme conversations in extra logs dirs within a date range.
+
+    For launchers that point ``GPTME_LOGS_DIR`` at a per-run directory, so the
+    sessions never land in the default logs dir. Scans conversation dirs
+    directly under each dir from ``GPTME_EXTRA_LOGS_DIRS`` (or *logs_dirs*).
+    Without either, nothing is discovered.
+
+    Per-run conversation names often lack the ``YYYY-MM-DD-`` prefix; those
+    are dated by ``conversation.jsonl``'s modification time (the last write).
+    Eval sessions are excluded, as in :func:`discover_gptme_sessions`.
+
+    Returns sorted list of session directory paths.
+    """
+    if logs_dirs is None:
+        logs_dirs = _get_gptme_extra_logs_dirs()
+    sessions_with_dates: list[tuple[date, Path]] = []
+    for logs_dir in logs_dirs:
+        try:
+            if not logs_dir.is_dir():
+                logger.debug("gptme extra logs directory does not exist: %s", logs_dir)
+                continue
+            for entry in logs_dir.iterdir():
+                try:
+                    if entry.name.startswith(".") or not entry.is_dir():
+                        continue
+                    # Same eval-exclusion semantics as discover_gptme_sessions:
+                    # strip the optional YYYY-MM-DD- prefix (only when the name
+                    # actually carries one), then match the remainder by
+                    # prefix, not substring.
+                    if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
+                        continue
+                    try:
+                        day = date.fromisoformat(entry.name[:10])
+                    except ValueError:
+                        mtime = (entry / "conversation.jsonl").stat().st_mtime
+                        day = datetime.fromtimestamp(mtime).date()
+                    if start <= day <= end:
+                        sessions_with_dates.append((day, entry))
+                except OSError as exc:
+                    logger.debug("Cannot read gptme conversation %s: %s", entry, exc)
+        except OSError as exc:
+            logger.debug("Cannot read gptme extra logs directory %s: %s", logs_dir, exc)
     return [path for _, path in sorted(sessions_with_dates)]
 
 

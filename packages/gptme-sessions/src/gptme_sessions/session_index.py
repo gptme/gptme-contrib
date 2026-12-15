@@ -36,6 +36,7 @@ from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
     discover_copilot_sessions,
+    discover_gptme_extra_sessions,
     discover_gptme_sessions,
     discover_agy_sessions,
     discover_grok_sessions,
@@ -355,6 +356,7 @@ _DISCOVERERS: dict[str, Callable[[date, date], list[Path]]] = {
     "pi": lambda start, end: discover_pi_sessions(start, end),
     "agy": lambda start, end: discover_agy_sessions(start, end),
     "grok": lambda start, end: discover_grok_sessions(start, end),
+    "gptme-extra": lambda start, end: discover_gptme_extra_sessions(start, end),
 }
 
 
