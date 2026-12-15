@@ -329,6 +329,9 @@ class SessionConfig:
     # PCM16 ↔ μ-law and 8k ↔ 24k resampling round on the OpenAI branch.
     # Has no effect on the xAI/Grok client (Grok requires PCM).
     g711_passthrough: bool = False
+    # Recorded in the call record's session block only; never sent to the
+    # provider. Names the context blocks injected into ``instructions``.
+    context_sources: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.g711_passthrough:

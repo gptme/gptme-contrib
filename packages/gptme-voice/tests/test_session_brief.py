@@ -1,0 +1,172 @@
+"""Call records carry a session block and a deduped instructions snapshot (gptme-contrib#3221)."""
+
+import asyncio
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+from gptme_voice.realtime.openai_client import SessionConfig
+from gptme_voice.realtime.receipt_directory import (
+    open_receipt_directory,
+    write_snapshot,
+)
+from gptme_voice.realtime.server import (
+    RecentCallRecord,
+    TranscriptTurn,
+    VoiceServer,
+)
+from gptme_voice.realtime.session_brief import record_session_brief
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_snapshot_holds_exact_instructions_and_is_deduped_by_hash(tmp_path) -> None:
+    instructions = "You are Bob.\n\nStandup: ünïcode brief"
+    cfg = SessionConfig(
+        model="gpt-realtime-2",
+        voice="cedar",
+        instructions=instructions,
+        initial_response_instructions="Greet Erik.",
+        extra_tools=[{"name": "workspace_search"}],
+        context_sources=["standup_brief", "rag", "rag"],
+    )
+
+    block = record_session_brief(tmp_path, cfg, provider="openai")
+
+    assert block["provider"] == "openai"
+    assert block["model"] == "gpt-realtime-2"
+    assert block["voice"] == "cedar"
+    assert block["instructions_sha256"] == _sha(instructions)
+    assert block["instructions_chars"] == len(instructions)
+    assert block["context_sources"] == ["standup_brief", "rag"]
+    assert block["extra_tools"] == ["workspace_search"]
+    snapshot = tmp_path / str(block["brief"])
+    assert snapshot.read_text(encoding="utf-8") == instructions
+    # The file name is the content hash, so the record is verifiable.
+    assert snapshot.name == f"{_sha(instructions)}.md"
+    assert (tmp_path / str(block["initial_response_brief"])).read_text() == (
+        "Greet Erik."
+    )
+    assert (tmp_path / "briefs").stat().st_mode & 0o777 == 0o700
+    assert snapshot.stat().st_mode & 0o777 == 0o600
+
+    # A second leg with the same instructions reuses the snapshot.
+    mtime = snapshot.stat().st_mtime_ns
+    fd = open_receipt_directory(tmp_path / "briefs")
+    try:
+        assert write_snapshot(fd, _sha(instructions), instructions) is False
+    finally:
+        os.close(fd)
+    assert record_session_brief(tmp_path, cfg, provider="openai") == block
+    assert snapshot.stat().st_mtime_ns == mtime
+    assert len(list((tmp_path / "briefs").iterdir())) == 2
+
+
+def test_snapshot_rejects_a_non_hash_name(tmp_path) -> None:
+    fd = open_receipt_directory(tmp_path / "briefs")
+    try:
+        with pytest.raises(ValueError):
+            write_snapshot(fd, "../escape", "x")
+    finally:
+        os.close(fd)
+
+
+def test_symlinked_briefs_dir_is_refused_without_blocking_the_block(
+    tmp_path,
+) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "briefs").symlink_to(target)
+
+    block = record_session_brief(
+        state_dir, SessionConfig(instructions="secret brief"), provider="grok"
+    )
+
+    assert "brief" not in block
+    assert block["instructions_sha256"] == _sha("secret brief")
+    assert list(target.iterdir()) == []
+
+
+def test_on_call_end_archives_session_and_round_trips_through_recent(
+    tmp_path,
+) -> None:
+    server = VoiceServer()
+    server.state_dir = tmp_path
+    server.post_call_command = None
+    caller = "+46700000091"
+    cfg = SessionConfig(instructions="Leg one.", context_sources=["prior_leg"])
+
+    async def _end(text: str, config: SessionConfig | None) -> None:
+        await server._on_call_end(
+            caller_id=caller,
+            source="local",
+            transcript=[TranscriptTurn(role="user", text=text)],
+            metadata={},
+            session_config=config,
+        )
+
+    asyncio.run(_end("first", cfg))
+    loaded = server._load_recent_call(caller)
+    assert loaded is not None and loaded.session is not None
+    assert loaded.session["instructions_sha256"] == _sha("Leg one.")
+    assert loaded.session["context_sources"] == ["prior_leg"]
+
+    # A resumed leg records its own session; the first leg's archive keeps its own.
+    asyncio.run(_end("second", SessionConfig(instructions="Leg two.")))
+    archives = sorted((tmp_path / "archive").glob("*.json"))
+    sessions = [json.loads(p.read_text()).get("session") for p in archives]
+    assert sorted(s["instructions_sha256"] for s in sessions) == sorted(
+        [_sha("Leg one."), _sha("Leg two.")]
+    )
+    for session in sessions:
+        assert (tmp_path / session["brief"]).is_file()
+
+
+def test_record_without_session_keeps_the_old_payload_shape(tmp_path) -> None:
+    server = VoiceServer()
+    server.state_dir = tmp_path
+    record = RecentCallRecord(
+        caller_id="+46700000092",
+        source="twilio",
+        ended_at=1_000.0,
+        transcript=[TranscriptTurn(role="user", text="hi")],
+        metadata={},
+    )
+    payload = json.loads(server._save_recent_call(record).read_text())
+    assert "session" not in payload
+    loaded = server._load_recent_call("+46700000092")
+    assert loaded is not None and loaded.session is None
+
+
+def test_rag_and_bootstrap_sources_reach_the_session_config(tmp_path) -> None:
+    server = VoiceServer()
+    server.state_dir = Path(tmp_path)
+    server._rag.enabled = True
+
+    cfg = server._build_session_config("base", context_sources=["standup_brief"])
+    assert cfg.context_sources == ["standup_brief", "rag"]
+
+    bootstrap = asyncio.run(
+        server._build_session_bootstrap(
+            caller_id="+46700000093", standup_brief="Shipped X."
+        )
+    )
+    assert "standup_brief" in bootstrap.context_sources
+
+    record = RecentCallRecord(
+        caller_id="+46700000094",
+        source="twilio",
+        ended_at=time.time(),
+        transcript=[TranscriptTurn(role="user", text="Earlier question")],
+        metadata={},
+    )
+    server._save_recent_call(record)
+    resumed = asyncio.run(server._build_session_bootstrap(caller_id="+46700000094"))
+    assert "prior_leg" in resumed.context_sources

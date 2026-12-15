@@ -340,6 +340,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             instructions=instructions,
             include_body_tools=body_adapter is not None,
             include_rag_tools=rag_for_ws is not None,
+            context_sources=["bound_conversation"] if live_sink else [],
         )
         on_ai_transcript, on_user_transcript, _browser_hangup = (
             server._make_transcript_callbacks(
@@ -560,6 +561,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                     },
                     tool_bridge=tool_bridge,
                     started_at=started_at,
+                    session_config=getattr(realtime_client, "session_config", None),
                 )
         finally:
             if hangup_task is not None:
