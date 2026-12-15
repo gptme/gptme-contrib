@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import re
-import tempfile
 import time
 import uuid
 import weakref
@@ -26,6 +25,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from .receipt_directory import (
+    open_receipt_directory,
+    read_receipts,
+    validate_request_id,
+    write_receipt,
+)
 from .tool_bridge import ToolResult
 
 logger = logging.getLogger(__name__)
@@ -37,22 +42,27 @@ _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 # Live adapters per receipt directory, process-local. Receipts are shared by
 # every adapter bound to one conversation; a newly constructed adapter must not
 # mistake a live sibling's in-flight receipts for crashed work.
-_LIVE_ADAPTERS: dict[Path, int] = {}
+_LIVE_ADAPTERS: dict[tuple[int, int], int] = {}
 
 
-def _register_live_adapter(path: Path) -> bool:
+def _register_live_adapter(path: tuple[int, int]) -> bool:
     """Register *path*; return True when no other live adapter owns it."""
     count = _LIVE_ADAPTERS.get(path, 0)
     _LIVE_ADAPTERS[path] = count + 1
     return count == 0
 
 
-def _unregister_live_adapter(path: Path) -> None:
+def _unregister_live_adapter(path: tuple[int, int]) -> None:
     count = _LIVE_ADAPTERS.get(path, 0) - 1
     if count > 0:
         _LIVE_ADAPTERS[path] = count
     else:
         _LIVE_ADAPTERS.pop(path, None)
+
+
+def _release_receipt_directory(path: tuple[int, int], fd: int) -> None:
+    _unregister_live_adapter(path)
+    os.close(fd)
 
 
 class HangupPolicy(str, Enum):
@@ -120,38 +130,6 @@ def safe_receipt_segment(value: str) -> str:
 
 def receipt_dir_for(state_dir: Path, call_group_id: str) -> Path:
     return Path(state_dir) / "companion-receipts" / safe_receipt_segment(call_group_id)
-
-
-def _ensure_private_dir(path: Path) -> None:
-    """Create *path* and any missing parents as owner-only directories.
-
-    Receipts carry lookup questions and answers (which can quote file
-    contents), and the documented state dir lives under /tmp. Default umask
-    would make them world-readable on a shared host.
-    """
-    missing: list[Path] = []
-    current = path
-    while not current.exists():
-        missing.append(current)
-        if current.parent == current:
-            break
-        current = current.parent
-    for directory in reversed(missing):
-        directory.mkdir(mode=0o700, exist_ok=True)
-    # Only the receipt directory itself is ours to validate: either we just
-    # created it, or it already existed. Ancestors (e.g. /tmp) are never
-    # chmodded or ownership-checked.
-    owned = list(reversed(missing)) if missing else [path]
-    for directory in owned:
-        if directory.is_symlink():
-            raise PermissionError(f"receipt directory {directory} is a symlink")
-        info = directory.stat()
-        if info.st_uid != os.getuid():
-            raise PermissionError(
-                f"receipt directory {directory} is not owned by this user"
-            )
-        if info.st_mode & 0o077:
-            directory.chmod(0o700)
 
 
 @dataclass
@@ -293,7 +271,6 @@ class CallScopedLookup:
         self.identity = identity
         self.inner = inner
         self.receipt_dir = Path(receipt_dir)
-        _ensure_private_dir(self.receipt_dir)
         self.hangup_policy = hangup_policy or HangupPolicy.from_env()
         self.max_waiting = max_waiting
         self.hangup_grace_s = hangup_grace_s
@@ -308,11 +285,14 @@ class CallScopedLookup:
         self._active: _Request | None = None
         self._waiting: list[_Request] = []
         self._by_id: dict[str, _Request] = {}
-        self._receipt_key = self.receipt_dir.resolve()
+        self._inspection_snapshot: list[RequestReceipt] = []
+        self._receipt_fd = open_receipt_directory(self.receipt_dir)
+        info = os.fstat(self._receipt_fd)
+        self._receipt_key = (info.st_dev, info.st_ino)
         self._closed = False
         first_live = _register_live_adapter(self._receipt_key)
         self._finalizer = weakref.finalize(
-            self, _unregister_live_adapter, self._receipt_key
+            self, _release_receipt_directory, self._receipt_key, self._receipt_fd
         )
         try:
             self._recover_crashed_in_flight(mark_in_flight=first_live)
@@ -325,7 +305,26 @@ class CallScopedLookup:
         if self._closed:
             return
         self._closed = True
-        self._finalizer()
+        self._admission_open = False
+        self._release_if_idle()
+
+    def _release_if_idle(self) -> None:
+        # A cancelled inner task can still have a receipt-finalizing _run.
+        # Keep the fd (and live ownership) until every admitted user is done.
+        if self._closed and not any(
+            not req.done.is_set() for req in self._by_id.values()
+        ):
+            # Preserve rejected and sibling receipts before releasing the only
+            # trusted handle. A closed inspector must never reopen the pathname.
+            try:
+                self._inspection_snapshot = self.inspect()
+            except (OSError, ValueError, TypeError):
+                logger.warning("Could not snapshot lookup receipts", exc_info=True)
+                self._inspection_snapshot = [
+                    row.receipt for row in self._by_id.values()
+                ]
+            finally:
+                self._finalizer()
 
     def allows(self, identity: CompanionIdentity) -> bool:
         return identity == self.identity
@@ -345,13 +344,15 @@ class CallScopedLookup:
         )
 
     def inspect(self) -> list[RequestReceipt]:
-        """Post-call inspector: durable states only; never reruns work."""
+        """Durable states only; freezes at fd release and never reruns work."""
+        if not self._finalizer.alive:
+            return sorted(self._inspection_snapshot, key=lambda row: row.request_id)
         receipts = [row.receipt for row in self._by_id.values()]
         on_disk = {row.request_id: row for row in receipts}
-        for path in sorted(self.receipt_dir.glob("req-*.json")):
+        for data in read_receipts(self._receipt_fd, skip_non_objects=True):
             try:
-                loaded = RequestReceipt.from_dict(json.loads(path.read_text()))
-            except (OSError, ValueError, json.JSONDecodeError):
+                loaded = RequestReceipt.from_dict(data)
+            except (OSError, ValueError, TypeError, OverflowError):
                 continue
             if not self._same_receipt_scope(loaded.identity):
                 continue
@@ -407,11 +408,19 @@ class CallScopedLookup:
         on_progress: Callable[[str, float], None] | None = None,
         on_completed: Callable[[int, float], None] | None = None,
     ) -> ToolResult:
+        if request_id is not None:
+            validate_request_id(request_id)
         async with self._lock:
             reused = self._reuse_locked(request_id)
             if reused is not None:
                 wait_for = reused
             else:
+                if self._closed:
+                    return ToolResult(
+                        success=False,
+                        output="companion closed",
+                        error="companion closed",
+                    )
                 wait_for = None
                 admitted = self._admit_locked(task, request_id)
                 if isinstance(admitted, ToolResult):
@@ -454,6 +463,7 @@ class CallScopedLookup:
                 self._persist(req.receipt)
                 req.result = _result_from_receipt(req.receipt)
                 req.done.set()
+                self._release_if_idle()
                 return
             promoted = self._active is req
         if promoted:
@@ -477,6 +487,7 @@ class CallScopedLookup:
                 req.gate.set()
                 req.done.set()
                 req.result = _result_from_receipt(req.receipt)
+        self._release_if_idle()
         if active is None:
             return
         if self.hangup_policy is HangupPolicy.WRAP_UP:
@@ -726,9 +737,13 @@ class CallScopedLookup:
         while True:
             self._seq += 1
             candidate = f"req-{self._seq:04d}"
-            path = self.receipt_dir / f"{candidate}.json"
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                fd = os.open(
+                    f"{candidate}.json",
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=self._receipt_fd,
+                )
             except FileExistsError:
                 continue
             except OSError:
@@ -740,6 +755,7 @@ class CallScopedLookup:
             return candidate
 
     async def _clear_active(self, req: _Request) -> None:
+        self._release_if_idle()
         async with self._lock:
             if self._active is req:
                 self._active = None
@@ -765,23 +781,10 @@ class CallScopedLookup:
             )
 
     def _write_receipt(self, receipt: RequestReceipt) -> None:
-        path = self.receipt_dir / f"{receipt.request_id}.json"
+        if not self._finalizer.alive:
+            raise OSError("receipt directory is closed")
         payload = json.dumps(receipt.to_dict(), indent=2) + "\n"
-        # Owner-only: receipts quote lookup queries and results, and the
-        # documented state dir is under /tmp on a shared host. mkstemp gives
-        # an unpredictable name with O_CREAT|O_EXCL (no planted symlink) and
-        # mode 0600, unlike a predictable .tmp path.
-        fd, tmp_name = tempfile.mkstemp(
-            dir=self.receipt_dir, prefix=f".{receipt.request_id}.", suffix=".tmp"
-        )
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            tmp.replace(path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        write_receipt(self._receipt_fd, receipt.request_id, payload)
 
     def _recover_crashed_in_flight(self, *, mark_in_flight: bool = True) -> None:
         """In-flight receipts after a restart are interrupted, not complete.
@@ -790,9 +793,9 @@ class CallScopedLookup:
         directory: its requests are running, not crashed, and rewriting them
         would corrupt the durable history without any worker restart.
         """
-        for path in sorted(self.receipt_dir.glob("req-*.json")):
+        for data in read_receipts(self._receipt_fd):
             try:
-                loaded = RequestReceipt.from_dict(json.loads(path.read_text()))
+                loaded = RequestReceipt.from_dict(data)
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
             match = _REQUEST_ID_RE.match(loaded.request_id)
@@ -852,7 +855,7 @@ def maybe_wrap_lookup_runner(
             hangup_policy=hangup_policy,
             transcript_boundary=transcript_boundary,
         )
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, OverflowError, AttributeError):
         logger.warning(
             "Call-scoped lookup unavailable; using conversation lookup", exc_info=True
         )
