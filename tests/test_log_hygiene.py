@@ -187,6 +187,21 @@ def test_uv_prune_calls_force_flag(tmp_path: Path) -> None:
     assert not any("cache clean" in c for c in calls), "must not call uv cache clean"
 
 
+def test_uv_prune_reports_uv_output_without_walking_the_cache(tmp_path: Path) -> None:
+    # `du -sh` on a large cache costs minutes per walk (34G: ~143s each, twice,
+    # against a ~120s prune), which pushed a daily prune past its unit timeout.
+    # The freed size comes from uv's own output instead.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    du_log = tmp_path / "du-calls.log"
+    fake_du = bindir / "du"
+    fake_du.write_text(f'#!/usr/bin/env bash\necho "$@" >> "{du_log}"\n')
+    fake_du.chmod(0o755)
+    out, _ = _prune_uv_cache(tmp_path, dry_run="false")
+    assert "Pruned 12 packages" in out
+    assert not du_log.exists(), f"du was run: {du_log.read_text()}"
+
+
 def test_uv_prune_warns_on_failure(tmp_path: Path) -> None:
     # A failed prune must be a visible WARN, not a silent no-op: callers trust
     # this to reclaim disk, so swallowing the failure would report success while

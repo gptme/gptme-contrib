@@ -119,8 +119,10 @@ hygiene_prune_old_files() {
 # unreachable/unused entries without acquiring the exclusive lock, so it is safe
 # to run at any time with live uv consumers.
 #
-# Reports disk usage before and after. Degrades to a visible no-op when uv is not
-# in PATH (Tier-0 safe).
+# Reports what uv freed from its own "Removed N files (X)" line. It does not
+# `du` the cache: on a 34G cache each walk took ~143s against a ~120s prune,
+# which pushed a daily prune past its unit timeout (Bob, 2026-12-15). Degrades
+# to a visible no-op when uv is not in PATH (Tier-0 safe).
 #
 # Usage: hygiene_prune_uv_cache [dry_run]
 #   e.g. hygiene_prune_uv_cache false
@@ -131,22 +133,6 @@ hygiene_prune_uv_cache() {
         echo "  uv not present — skipping (Tier-0 degrade)"
         return 0
     fi
-
-    local before=""
-    # Neutralize the assignment status: a plain `before=$(...)` fails under
-    # `set -e` if `uv cache dir` exits non-zero (misconfigured cache, wrapper),
-    # aborting this prune AND every subsequent hygiene step in the caller.
-    before=$(uv cache dir 2>/dev/null) || before=""
-    local before_size="unknown"
-    if [[ -n "$before" && -d "$before" ]]; then
-        # Capture the value, then fall back on emptiness: `du | cut || echo` never
-        # reaches the fallback (a pipeline's status is cut's, which exits 0 on
-        # empty input), and `2>/dev/null` hides du's failure — leaving a blank
-        # size that silently masks the error.
-        before_size=$(du -sh "$before" 2>/dev/null | cut -f1)
-        [[ -n "$before_size" ]] || before_size="unknown"
-    fi
-    echo "  uv cache before: ${before_size}"
 
     if [[ "$dry_run" == "true" ]]; then
         echo "  [dry-run] Would run: uv cache prune --force"
@@ -164,11 +150,4 @@ hygiene_prune_uv_cache() {
     if [[ $prune_rc -ne 0 ]]; then
         echo "  WARN: uv cache prune failed (exit ${prune_rc}) — cache not reclaimed"
     fi
-
-    local after_size="unknown"
-    if [[ -n "$before" && -d "$before" ]]; then
-        after_size=$(du -sh "$before" 2>/dev/null | cut -f1)
-        [[ -n "$after_size" ]] || after_size="unknown"
-    fi
-    echo "  uv cache after:  ${after_size}"
 }
