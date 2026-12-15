@@ -488,11 +488,16 @@ def _synthesize_server(chunk: str):
     try:
         response = requests.get(url, params=params, timeout=_request_timeout())
     except requests.exceptions.Timeout:
-        # Not a dead server — the backend (e.g. chatterbox) was slower than the
-        # request timeout. Raise GPTME_TTS_TIMEOUT for slow backends.
+        # Either a slow backend (e.g. chatterbox) or a listener that accepts TCP
+        # but never answers HTTP (is_available() treats a slow /health as
+        # "starting"). Back off for the retry window so a wedged listener costs
+        # one stall per window, not one per sentence. Raise GPTME_TTS_TIMEOUT
+        # for slow backends.
+        _mark_server_failed()
         log.warning(
             f"TTS request timed out after {_request_timeout():.0f}s "
-            f"(slow backend?); skipping chunk. "
+            f"(slow backend?); skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s. "
             f"Set GPTME_TTS_TIMEOUT to increase the limit."
         )
         return None

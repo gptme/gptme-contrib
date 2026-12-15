@@ -790,6 +790,32 @@ def test_synthesize_server_retries_after_cooldown(monkeypatch):
     assert calls == ["One.", "Three."]
 
 
+def test_synthesize_server_timeout_trips_cooldown(monkeypatch):
+    """A listener that accepts TCP but never answers HTTP stalls once per window,
+    not once per sentence (review of #3268). Uses a real silent socket and the
+    real requests.get, as _synthesize_server calls it."""
+    import socket
+    import time
+
+    import gptme_tts.tts as tts_mod
+
+    silent = socket.socket()
+    silent.bind(("localhost", 0))
+    silent.listen(5)  # accepts TCP via the backlog, never reads or replies
+    try:
+        monkeypatch.setattr(tts_mod, "port", silent.getsockname()[1])
+        monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+        monkeypatch.setattr(tts_mod, "_request_timeout", lambda: 0.3)
+        assert tts_mod._server_status() == "starting"  # passes is_available()
+        assert tts_mod._synthesize_server("First sentence.") is None
+        assert tts_mod._server_failed_until > 0.0
+        start = time.monotonic()
+        assert tts_mod._synthesize_server("Second sentence.") is None
+        assert time.monotonic() - start < 0.2  # skipped, no second stall
+    finally:
+        silent.close()
+
+
 def test_server_status_ignores_env_proxy(monkeypatch):
     """The /health probe goes straight to the local server, not via HTTP_PROXY."""
     from http.server import BaseHTTPRequestHandler
