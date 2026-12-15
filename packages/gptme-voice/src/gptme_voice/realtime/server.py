@@ -36,7 +36,12 @@ from starlette.websockets import WebSocketDisconnect
 
 from ..body import body_adapter_from_env, body_tool_schemas
 from ..handoff import HandoffWriter, get_valid_agents
-from ..rag import VoiceRag, rag_instruction_preamble, rag_tool_schema
+from ..rag import (
+    VoiceRag,
+    rag_instruction_preamble,
+    rag_tool_schema,
+    read_tool_schema,
+)
 from ..vision import VisionSessionBridge, vision_tool_schema
 from . import browser_call, sounds
 from .audio import AudioConverter
@@ -3419,6 +3424,7 @@ class VoiceServer:
             extra_tools.append(vision_tool_schema())
         if include_rag_tools and self._rag.enabled:
             extra_tools.append(rag_tool_schema())
+            extra_tools.append(read_tool_schema())
             kwargs["instructions"] = rag_instruction_preamble() + kwargs["instructions"]
             kwargs["context_sources"].append("rag")
         if extra_tools:
