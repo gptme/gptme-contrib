@@ -197,6 +197,38 @@ def test_lint_accepts_supported_waiting_conditions(
     assert "No frontmatter schema violations" in result.output
 
 
+@pytest.mark.parametrize(
+    "reference",
+    ["tasks/dep", "tasks/dep.md", "dep.md", "../other-repo/dep", "archive/dep.md"],
+)
+@pytest.mark.parametrize("dependency_state", ["todo", "done"])
+def test_lint_strict_accepts_task_paths_checkable_by_sweep(
+    tmp_path: Path, monkeypatch, reference: str, dependency_state: str
+) -> None:
+    """Use the same path-shaped waiting_for input through both CLI commands."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    archive = tasks_dir / "archive"
+    archive.mkdir()
+    _write(archive, "dep", f"---\nstate: {dependency_state}\ncreated: 2026-06-01\n---\n")
+    _write(
+        tasks_dir,
+        "waiting",
+        "---\nstate: waiting\ncreated: 2026-06-01\n"
+        f"waiting_for: {reference}\nwaiting_since: 2026-06-01\n---\n# Waiting\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    swept = runner.invoke(cli, ["gate", "sweep", "--json"])
+    assert swept.exit_code == 0, swept.output
+    receipts = json.loads(swept.output)
+    waiting = next(receipt for receipt in receipts if receipt["task"] == "waiting")
+    assert waiting["result"] == ("resolved" if dependency_state == "done" else "waiting")
+    linted = runner.invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
+    assert linted.exit_code == 0, linted.output
+    assert "No frontmatter schema violations" in linted.output
+
+
 def test_lint_strict_flags_prose_only_waiting_task(tmp_path: Path, monkeypatch) -> None:
     """Prose ``waiting_for`` is uncheckable by ``gate sweep``: warn, fail --strict."""
     tasks_dir = tmp_path / "tasks"
