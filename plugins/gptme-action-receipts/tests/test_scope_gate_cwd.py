@@ -259,6 +259,16 @@ def test_graphql_query_read_from_file_is_judged(repos, tmp_path):
     assert allowed.violation is None
 
 
+def test_export_inside_subshell_does_not_reach_the_parent(repos):
+    # The second push runs without GIT_DIR, in gptme: not the allowlisted bob.
+    cmd = (
+        f"cd {repos['gptme']} && "
+        f"(export GIT_DIR={repos['bob'] / '.git'}; git push -f); git push -f"
+    )
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "gptme/gptme" in decision.violation
+
+
 def test_cd_to_unknown_user_home_does_not_fail_closed(repos):
     # ``Path('~nosuchuser').expanduser()`` raises; an ordinary command must not
     # be denied as "scope check failed".

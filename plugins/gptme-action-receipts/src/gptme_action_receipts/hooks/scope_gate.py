@@ -501,7 +501,7 @@ def _sensitive_actions(
         return None
     actions: list[tuple[str, str | None]] = []
     exported: dict[str, str] = {}
-    stack: list[Cwd] = []  # subshell scopes
+    stack: list[tuple[Cwd, dict[str, str]]] = []  # subshell scopes
     dirs: list[Cwd] = []  # pushd stack
     words: list[str] = []
 
@@ -559,9 +559,12 @@ def _sensitive_actions(
             run(words)
             words = []
             if tok == "(":
-                stack.append(cwd)
+                stack.append((cwd, dict(exported)))
             elif tok == ")" and stack:
-                cwd = stack.pop()
+                # A subshell's cd and export do not reach its parent.
+                cwd, saved = stack.pop()
+                exported.clear()
+                exported.update(saved)
         else:
             words.append(tok)
     run(words)
