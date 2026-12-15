@@ -475,3 +475,33 @@ def test_prefix_match_keeps_unresolvable_checkout(tmp_path: Path, hermetic_git: 
     assert detail["sha"] == sha[:10]
     assert detail["provenance_class"] == "session_committed"
     _assert_discovery_kept(result, value, sha)
+
+
+@pytest.mark.parametrize("recorded_repo", ["ActivityWatch/aw-core", "gptme/gptme-contrib"])
+def test_full_sha_observation_preserves_discovered_repo(tmp_path: Path, recorded_repo: str):
+    """An exact value collision cannot erase a discovery in another repo."""
+    sha = "a" * 40
+    result = _post_with_observed_commit(
+        tmp_path,
+        sha,
+        {"source": "trajectory", "repo": recorded_repo},
+        {"gptme/gptme-contrib": [sha]},
+    )
+    details = result.record.deliverable_details
+    if recorded_repo == "gptme/gptme-contrib":
+        assert result.record.deliverables == [sha]
+        assert details[0]["repo"] == recorded_repo
+        assert details[0]["provenance_class"] == "session_trailer_owned"
+    else:
+        qualified = f"gptme/gptme-contrib ({sha})"
+        assert result.record.deliverables == [sha, qualified]
+        assert details[0]["evidence"]["repo"] == recorded_repo
+        assert details[0]["provenance_class"] == "session_committed"
+        assert details[1]["value"] == qualified
+        assert details[1]["sha"] == sha
+        assert details[1]["repo"] == "gptme/gptme-contrib"
+        assert details[1]["provenance_class"] == "session_trailer_owned"
+        assert details[1]["evidence"] == {
+            "source": "caller",
+            "validation": "git_session_id_trailer",
+        }

@@ -1244,7 +1244,26 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
-    for detail in deliverable_details:
+    # Exact SHA values were already deduplicated by value. If the surviving
+    # trajectory detail belongs elsewhere, retain a repo-qualified discovery.
+    for detail in list(deliverable_details):
+        value = detail.get("value")
+        if (
+            isinstance(value, str)
+            and value in discovered_repos
+            and not _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
+        ):
+            repo = discovered_repos[value]
+            qualified = f"{repo} ({value})"
+            discovered_detail = build_deliverable_detail(
+                qualified,
+                provenance_class="session_trailer_owned",
+                evidence={"source": "caller", "validation": "git_session_id_trailer"},
+                kind="commit",
+            )
+            discovered_detail["repo"] = repo
+            deliverables.append(qualified)
+            deliverable_details.append(discovered_detail)
         detail_sha = detail.get("sha")
         if isinstance(detail_sha, str):
             matches = [full for full in discovered_repos if full.startswith(detail_sha.lower())]
