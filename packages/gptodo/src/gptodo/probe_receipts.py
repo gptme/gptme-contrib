@@ -91,7 +91,7 @@ def _index_path(history: Path) -> Path | None:
         base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     except (KeyError, RuntimeError):  # no resolvable home: run uncached
         return None
-    key = hashlib.sha256(str(history.resolve()).encode()).hexdigest()[:16]
+    key = hashlib.sha256(os.fsencode(history.resolve())).hexdigest()[:16]
     return Path(base) / "gptodo" / "probe-receipts" / f"{key}.json"
 
 
@@ -119,6 +119,11 @@ def _load_index(
         or not 0 <= offset <= st.st_size
         or not isinstance(latest, dict)
         or not isinstance(fingerprint, str)
+    ):
+        return empty
+    if any(
+        not isinstance(entry, dict) or _normalize_ts(str(entry.get("ts", ""))) is None
+        for entry in latest.values()
     ):
         return empty
     if _fingerprint(fh, offset) != fingerprint:

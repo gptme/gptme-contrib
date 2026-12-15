@@ -423,3 +423,36 @@ def test_rotation_during_scan_does_not_publish_a_stale_index(
         probe_receipts.last_probe_check(repo, "gated")
     for _ in range(2):
         assert "pass (new)" in (probe_receipts.last_probe_check(repo, "gated") or "")
+
+
+@pytest.mark.parametrize("entry", [None, [], {"ts": "invalid"}])
+def test_invalid_cached_entry_rebuilds_from_history(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, entry: object
+) -> None:
+    import os
+
+    from gptodo import probe_receipts
+
+    (repo / "state").mkdir()
+    (repo / "state" / "probe-history.jsonl").write_text(_receipt("gated", 7, exit_code=0))
+    expected = probe_receipts.last_probe_check(repo, "gated")
+    (index,) = (Path(os.environ["XDG_CACHE_HOME"]) / "gptodo" / "probe-receipts").glob("*.json")
+    data = json.loads(index.read_text())
+    data["latest"]["gated"] = entry
+    index.write_text(json.dumps(data))
+    assert expected is not None
+    assert probe_receipts.last_probe_check(repo, "gated") == expected
+
+
+def test_non_utf8_workspace_path_keeps_receipt_readable(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from gptodo import probe_receipts
+
+    root = repo / os.fsdecode(b"repo-\xff")
+    (root / "state").mkdir(parents=True)
+    (root / "state" / "probe-history.jsonl").write_text(_receipt("gated", 7, exit_code=0))
+    for _ in range(2):
+        assert "7m ago: pass" in (probe_receipts.last_probe_check(root, "gated") or "")
