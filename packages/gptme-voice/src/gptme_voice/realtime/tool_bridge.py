@@ -12,6 +12,7 @@ conversation when ready.
 """
 
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -323,11 +324,15 @@ class GptmeToolBridge:
         on_cancel: Callable[[], Awaitable[None]] | None = None,
         on_activity: Callable[[], Awaitable[None]] | None = None,
         lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
+        call_group_id: str | None = None,
     ):
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
         # Runs lookups instead of a gptme subprocess, with _execute's signature
         # (e.g. conversation_link.ConversationLookup for webui calls).
         self.lookup_runner = lookup_runner
+        self.call_group_id = call_group_id or os.urandom(16).hex()
+        self._log_leg_id = os.urandom(8).hex()
+
         # How the call's transcript tail reaches the subagent. "prompt" (the
         # default) inlines it into the task, which works for any subagent.
         # "flags" passes --transcript-tail-file/--transcript-tail-turns, which
@@ -724,6 +729,12 @@ class GptmeToolBridge:
             return "conversation"  # the conversation's own model runs it
         return self.model_fast if mode == "fast" else self.model_smart
 
+    def subagent_log_name(self, task_id: str) -> str:
+        group = hashlib.sha256(self.call_group_id.encode()).hexdigest()[:16]
+        # Task counters restart on resumed legs. Include a leg identity so a
+        # later task-1 cannot overwrite the first leg's gptme conversation.
+        return f"voice-{group}-{self._log_leg_id}-{task_id}"
+
     async def _run_subagent(self, task_id: str, task: str, mode: str = "fast") -> None:
         """Run a subagent in the background and inject result when done."""
         pending = self._pending_tasks.get(task_id)
@@ -751,6 +762,7 @@ class GptmeToolBridge:
                 on_started=_on_started,
                 on_progress=_on_progress,
                 on_completed=_on_completed,
+                log_name=self.subagent_log_name(task_id),
             )
         except asyncio.CancelledError:
             logger.info(f"Task {task_id} cancelled")
@@ -871,6 +883,7 @@ class GptmeToolBridge:
         on_started: Callable[[float], None] | None = None,
         on_progress: Callable[[str, float], None] | None = None,
         on_completed: Callable[[int, float], None] | None = None,
+        log_name: str | None = None,
     ) -> ToolResult:
         """Execute a gptme subagent and return the result."""
         if self.lookup_runner is not None:
@@ -947,6 +960,8 @@ class GptmeToolBridge:
                 "--transcript-tail-file",
                 str(transcript_tail_file),
             ]
+        if log_name:
+            cmd.extend(["--name", log_name])
         cmd.append(augmented_task)
 
         process: _SubagentProcess | None = None
@@ -1246,7 +1261,9 @@ class GptmeToolBridge:
         self._pending_tasks.pop(task_id, None)
         return {"task_id": task_id, "cancelled": entry.task.cancelled()}
 
-    async def handle_function_call(self, name: str, arguments: dict) -> dict:
+    async def handle_function_call(
+        self, name: str, arguments: dict, *, call_id: str | None = None
+    ) -> dict:
         """Handle an OpenAI function call and record it for the call archive.
 
         Each call becomes one bounded ``tool_calls`` item (time, name,
@@ -1263,6 +1280,8 @@ class GptmeToolBridge:
                 MAX_TOOL_ARGUMENTS_CHARS,
             ),
         }
+        if call_id is not None:
+            item["call_id"] = call_id
         self._tool_calls.append(item)
         try:
             result = await self._dispatch_function_call(name, arguments)
@@ -1287,6 +1306,8 @@ class GptmeToolBridge:
             task_id = result.get("task_id")
             if task_id is not None:
                 item["task_id"] = task_id
+                if self.lookup_runner is None:
+                    item["log"] = self.subagent_log_name(task_id)
                 pending = self._pending_tasks.get(task_id)
                 if pending is not None:
                     item["mode"] = pending.mode

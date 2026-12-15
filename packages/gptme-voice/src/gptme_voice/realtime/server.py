@@ -3139,6 +3139,9 @@ class VoiceServer:
                         return _cb
 
                     tool_bridge = GptmeToolBridge(
+                        call_group_id=self._pending_call_groups.setdefault(
+                            caller_id, f"live-{time.time_ns()}"
+                        ),
                         workspace=self.workspace,
                         on_result=realtime_client.inject_message,
                         on_dispatch=_make_twilio_cue_callback(
@@ -3533,6 +3536,9 @@ class VoiceServer:
             )
 
             tool_bridge = GptmeToolBridge(
+                call_group_id=self._pending_call_groups.setdefault(
+                    caller_id, f"live-{time.time_ns()}"
+                ),
                 workspace=self.workspace,
                 on_result=(
                     wrap_result(realtime_client.inject_message)

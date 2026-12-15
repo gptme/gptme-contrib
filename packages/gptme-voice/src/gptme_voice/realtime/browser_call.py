@@ -392,6 +392,13 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             body_adapter=body_adapter,
             rag=rag_for_ws,
             lookup_runner=lookup_runner,
+            call_group_id=(
+                f"gateway-{uuid.uuid4().hex}"
+                if gateway is not None
+                else server._pending_call_groups.setdefault(
+                    caller_id, f"live-{uuid.uuid4().hex}"
+                )
+            ),
         )
         if gateway is None:
             server._seed_bridge_from_prior_leg(tool_bridge, caller_id)
