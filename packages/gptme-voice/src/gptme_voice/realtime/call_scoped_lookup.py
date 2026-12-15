@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import tempfile
@@ -25,6 +26,8 @@ from pathlib import Path
 from typing import Any
 
 from .tool_bridge import ToolResult
+
+logger = logging.getLogger(__name__)
 
 MAX_WAITING = 2
 _REQUEST_ID_RE = re.compile(r"^req-(\d+)$")
@@ -310,7 +313,11 @@ class CallScopedLookup:
         self._finalizer = weakref.finalize(
             self, _unregister_live_adapter, self._receipt_key
         )
-        self._recover_crashed_in_flight(mark_in_flight=first_live)
+        try:
+            self._recover_crashed_in_flight(mark_in_flight=first_live)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         """Release this adapter's claim on the shared receipt directory."""
@@ -743,6 +750,15 @@ class CallScopedLookup:
                 nxt.gate.set()
 
     def _persist(self, receipt: RequestReceipt) -> None:
+        # Storage failure must not strand the in-memory admission/done gates.
+        try:
+            self._write_receipt(receipt)
+        except OSError:
+            logger.warning(
+                "Could not persist lookup receipt %s", receipt.request_id, exc_info=True
+            )
+
+    def _write_receipt(self, receipt: RequestReceipt) -> None:
         path = self.receipt_dir / f"{receipt.request_id}.json"
         payload = json.dumps(receipt.to_dict(), indent=2) + "\n"
         # Owner-only: receipts quote lookup queries and results, and the
@@ -818,16 +834,23 @@ def maybe_wrap_lookup_runner(
     """Return *inner* unless ``GPTME_VOICE_LOOKUP_MODE=call_scoped``."""
     if not call_scoped_enabled():
         return inner
+    try:
+        adapter = CallScopedLookup(
+            identity=CompanionIdentity(
+                workspace=workspace,
+                call_group_id=call_group_id,
+                conversation_id=conversation_id,
+            ),
+            inner=inner,
+            receipt_dir=receipt_dir,
+            hangup_policy=hangup_policy,
+            transcript_boundary=transcript_boundary,
+        )
+    except (OSError, ValueError, TypeError, AttributeError):
+        logger.warning(
+            "Call-scoped lookup unavailable; using conversation lookup", exc_info=True
+        )
+        return inner
     if getattr(inner, "_retain_session", None) is not None:
         inner._retain_session = True
-    return CallScopedLookup(
-        identity=CompanionIdentity(
-            workspace=workspace,
-            call_group_id=call_group_id,
-            conversation_id=conversation_id,
-        ),
-        inner=inner,
-        receipt_dir=receipt_dir,
-        hangup_policy=hangup_policy,
-        transcript_boundary=transcript_boundary,
-    )
+    return adapter

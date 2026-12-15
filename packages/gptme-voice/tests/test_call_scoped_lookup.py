@@ -727,6 +727,10 @@ def _sse(event: dict) -> bytes:
 
 
 @pytest.mark.parametrize(
+    "fault",
+    [None, "record_error", "record_cancel", "bad_list", "bad_field", "unsafe_dir"],
+)
+@pytest.mark.parametrize(
     ("context_workspace", "context_workspace_known", "expected_workspace"),
     [
         # Unknown workspace: the handler substitutes a fresh temp dir for
@@ -742,6 +746,7 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     context_workspace: str | None,
     context_workspace_known: bool,
     expected_workspace: str,
+    fault: str | None,
 ) -> None:
     from gptme_voice.realtime.conversation_link import ConversationContext
     from gptme_voice.realtime.server import VoiceServer
@@ -792,10 +797,38 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
         server, "_make_client", lambda _cfg, **_kw: _FakeRealtimeClient()
     )
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _RecordingBridge)
-    asyncio.run(server.handle_browser_websocket(websocket))
-    assert bridges
+    directory = receipt_dir_for(server.state_dir, "webui:conv-1")
+    if fault in {"bad_list", "bad_field"}:
+        directory.mkdir(parents=True)
+        payload = [] if fault == "bad_list" else {"turn_boundary": {"invalid": True}}
+        (directory / "req-0001.json").write_text(json.dumps(payload))
+    elif fault == "unsafe_dir":
+        directory.parent.mkdir(parents=True)
+        target = tmp_path / "foreign"
+        target.mkdir()
+        directory.symlink_to(target, target_is_directory=True)
+
+    async def record(*args, **kwargs):
+        if fault == "record_error":
+            raise ValueError("call record failed")
+        if fault == "record_cancel":
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr("gptme_voice.realtime.server.LiveTranscriptSink.close", record)
+    if fault in {"record_error", "record_cancel"}:
+        error = ValueError if fault == "record_error" else asyncio.CancelledError
+        with pytest.raises(error):
+            asyncio.run(server.handle_browser_websocket(websocket))
+    else:
+        asyncio.run(server.handle_browser_websocket(websocket))
+    assert bridges  # The provider and tool bridge still start with bad storage.
     runner = bridges[0]["lookup_runner"]
+    if fault in {"bad_list", "bad_field", "unsafe_dir"}:
+        assert isinstance(runner, ConversationLookup)
+        assert not runner._retain_session
+        return
     assert isinstance(runner, CallScopedLookup)
+    assert runner._closed  # Even when call recording raises or is cancelled.
     assert runner.identity.conversation_id == "conv-1"
     assert runner.identity.call_group_id == "webui:conv-1"
     # An unknown workspace is a fresh mkdtemp per call; it must never reach
@@ -1094,3 +1127,55 @@ def test_hangup_before_inner_start_defers_promoted_request(tmp_path: Path) -> No
     assert result.success is False
     rows = {row.request_id: row for row in adapter.inspect()}
     assert next(iter(rows.values())).state is RequestState.DEFERRED
+
+
+@pytest.mark.parametrize("failure_at", [1, 2, 3, 4, 5, 6])
+def test_receipt_write_error_does_not_wedge_fifo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: int
+) -> None:
+    """Use lookup_runner's real entry point, including retry and FIFO waiters."""
+    import tempfile
+
+    original = tempfile.mkstemp
+    writes = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal writes
+        writes += 1
+        if writes == failure_at:
+            raise OSError(28, "No space left on device")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.call_scoped_lookup.tempfile.mkstemp", fail_once
+    )
+
+    async def run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inner(task: str, **kwargs) -> ToolResult:
+            started.set()
+            await release.wait()
+            return ToolResult(success=True, output=task)
+
+        adapter = _adapter(tmp_path, inner)
+        first = asyncio.create_task(adapter.submit("one", request_id="req-0001"))
+        try:
+            await asyncio.wait_for(started.wait(), 0.2)
+            retry = asyncio.create_task(adapter.submit("one", request_id="req-0001"))
+            second = asyncio.create_task(adapter("two"))
+            await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(first, retry, second), 0.5)
+            assert all(result.success for result in results)
+            assert adapter._active is None
+            assert not adapter._waiting
+            assert writes >= failure_at
+        finally:
+            release.set()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            adapter.close()
+
+    asyncio.run(run())

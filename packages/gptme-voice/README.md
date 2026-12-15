@@ -290,6 +290,7 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 | `GPTME_VOICE_SUBAGENT_PATH` | `gptme` on `PATH` | gptme binary used for subagents |
 | `GPTME_VOICE_LOOKUP_MODE` | `conversation` | Webui calls bound to a conversation run lookups as steps of that conversation (visible in the chat, its model, tools and workspace); `subagent` uses the separate gptme subprocess instead; `call_scoped` is an opt-in experiment that reuses the server session, owns a 1-active + 2-waiting FIFO, and writes durable hangup/result receipts. Phone, local, probe, and gateway calls do not use `call_scoped` (gateway lookups stay conversation-bound with no host receipts) |
 | `GPTME_VOICE_COMPANION_HANGUP_POLICY` | `complete_active` | With `call_scoped`: `complete_active` finishes the running request and defers the queue; `wrap_up` cancels the running request with a partial receipt. Transient socket drops are not hangup |
+
 | `GPTME_VOICE_GATEWAY_REDEEM_URL` | unset | Gateway mode (gptme-cloud's shared voice gateway): `/voice` requires a single-use `?ticket=`, redeemed here for the call's instance URL, token and conversation. Other query parameters are ignored, lookups always run in the conversation, and the gateway's own workspace prompt, call history, handoffs, body/search tools and call records are off. Calls end when the instance answers 401/403/404 to the 30 s heartbeat. A browser that connects with `&resumable=1` can rejoin after losing its connection: its `ready` message carries a single-use `resume_token`, and opening `/voice?resume=<token>` within `resume_grace_seconds` (30) carries on the same provider session and returns the next token. It must hang up with close code 1000; any other close holds the call for the grace period. A refused token closes with 1008 |
 | `GPTME_VOICE_GATEWAY_USAGE_URL` | unset | Gateway mode billing: each finished reply's provider usage (input/output tokens, split into text, audio and cached) is POSTed here with the gateway service token, in order, with `callId`, `conversationId`, `provider`, `model`, `responseId` (stable across retries, for deduplication) and `status`. When set, the redeem response must include `callId`. A `402`, or `{"continue": false}`, ends the call after the current reply and sends the browser `{"type": "ended", "reason": "credits_exhausted"}`; three replies in a row that cannot be reported end it with `billing_unavailable`. Unset: usage is not reported (logged per call) |
 | `GPTME_VOICE_GATEWAY_TOKEN` | unset | Service token sent to the redeem endpoint (`Authorization: Bearer`). Gateway mode refuses calls without it |
@@ -299,6 +300,12 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 | `GPTME_VOICE_POST_CALL_COMMAND` | unset | Command run after a call, given the call record paths as arguments and `GPTME_VOICE_POST_CALL_JSON(S)` / `GPTME_VOICE_CALLER_ID` in its environment |
 | `GPTME_VOICE_POST_CALL_DELAY_SECONDS` | resume window | Intended post-call delay. The server runs the command right away and passes this value in the command's environment; the command is responsible for waiting (e.g. by scheduling a timer) |
 | `GPTME_VOICE_GPTME_SERVER_URL` / `_KEY` | unset | Also post call transcripts to a gptme server conversation |
+
+Call-scoped receipt storage is best-effort: write failures are logged without
+stalling lookup admission or completion. If the adapter cannot initialize its
+receipt directory or recover its receipts, the call falls back to ordinary
+conversation lookup without retained-session mode. Unsafe receipt directories
+are still rejected; the fallback does not write into them.
 
 > **Upgrading a wrapper subagent:** before this setting existed, the bridge always passed `--transcript-tail-file`/`--transcript-tail-turns`. A wrapper that reads those flags must now set `GPTME_VOICE_SUBAGENT_TRANSCRIPT_TAIL_MODE=flags`. Otherwise it gets the tail on stdin, and a wrapper that does not pass its stdin on to gptme drops the tail without an error.
 

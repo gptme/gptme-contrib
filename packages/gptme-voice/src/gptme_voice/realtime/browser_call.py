@@ -504,51 +504,55 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             # here: the transcript flush and call record below must not wait
             # behind a running lookup after the realtime session is gone.
             hangup_task = asyncio.create_task(lookup_runner.hangup())
-        if live_sink is not None:
-            await live_sink.close()
-        if unknown_workspace is not None:
-            if tool_bridge is not None and getattr(tool_bridge, "_pending_tasks", None):
-                # A lookup may still run in it (mkdtemp has no finalizer, so it
-                # really stays); the OS temp cleanup removes it later.
+        try:
+            if live_sink is not None:
+                await live_sink.close()
+            if unknown_workspace is not None:
+                if tool_bridge is not None and getattr(
+                    tool_bridge, "_pending_tasks", None
+                ):
+                    # A lookup may still run in it (mkdtemp has no finalizer, so it
+                    # really stays); the OS temp cleanup removes it later.
+                    _srv.logger.info(
+                        "Leaving %s for a lookup still running", unknown_workspace
+                    )
+                else:
+                    shutil.rmtree(unknown_workspace, ignore_errors=True)
+            if probe or not same_workspace:
+                # Probes leave no trace; a call about another workspace must not
+                # land in this server workspace's call history or post-call runs.
+                # No `return` here: inside `finally` it would discard an error or
+                # cancellation already in flight.
                 _srv.logger.info(
-                    "Leaving %s for a lookup still running", unknown_workspace
+                    "%s call ended (%d turns); no call record",
+                    "Probe" if probe else "Other-workspace",
+                    len(transcript),
                 )
             else:
-                shutil.rmtree(unknown_workspace, ignore_errors=True)
-        if probe or not same_workspace:
-            # Probes leave no trace; a call about another workspace must not
-            # land in this server workspace's call history or post-call runs.
-            # No `return` here: inside `finally` it would discard an error or
-            # cancellation already in flight.
-            _srv.logger.info(
-                "%s call ended (%d turns); no call record",
-                "Probe" if probe else "Other-workspace",
-                len(transcript),
-            )
-        else:
-            await server._on_call_end(
-                caller_id,
-                "browser",
-                transcript,
-                {
-                    "caller_id": caller_id,
-                    "provider": server.provider,
-                    **({"handoff_id": handoff_id} if handoff_id else {}),
-                    # Already posted turn by turn to the real conversation; the
-                    # end-of-call promotion (keyed by caller id) must not repost.
-                    **({"transcript_posted_live": "1"} if live_sink else {}),
-                },
-                tool_bridge=tool_bridge,
-                started_at=started_at,
-            )
-        if hangup_task is not None:
-            try:
-                await hangup_task
-            except Exception:
-                _srv.logger.exception("call-scoped lookup hangup failed")
-            finally:
-                if isinstance(lookup_runner, CallScopedLookup):
-                    lookup_runner.close()
+                await server._on_call_end(
+                    caller_id,
+                    "browser",
+                    transcript,
+                    {
+                        "caller_id": caller_id,
+                        "provider": server.provider,
+                        **({"handoff_id": handoff_id} if handoff_id else {}),
+                        # Already posted turn by turn to the real conversation; the
+                        # end-of-call promotion (keyed by caller id) must not repost.
+                        **({"transcript_posted_live": "1"} if live_sink else {}),
+                    },
+                    tool_bridge=tool_bridge,
+                    started_at=started_at,
+                )
+        finally:
+            if hangup_task is not None:
+                try:
+                    await hangup_task
+                except Exception:
+                    _srv.logger.exception("call-scoped lookup hangup failed")
+                finally:
+                    if isinstance(lookup_runner, CallScopedLookup):
+                        lookup_runner.close()
 
 
 def _ready_message(resumable: ResumableSocket | None) -> dict[str, Any]:
