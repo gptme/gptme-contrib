@@ -4,8 +4,8 @@ Every project-monitoring dispatch writes two ledger rows: a ``controller`` row
 that lists its worker in ``child_session_ids`` and the ``worker`` row for that
 child, usually with an identical ``token_count``. Counting sessions or summing
 tokens over both roughly doubles the monitoring lane (2026-11-12 audit: ~2x in
-October). :func:`load_session_rows` is the loader for any reader that counts
-sessions or sums tokens/cost; pair it with
+October). :func:`execution_rows` combines worker usage and controller attribution.
+Use :func:`load_session_rows` for a single side of each pair. Combine with
 :class:`gptme_sessions.session_identity.SessionIndex` to resolve ids that
 other ledgers store as UUIDs, 8-hex ids or 4-hex labels.
 
@@ -17,10 +17,16 @@ cycles: those need every row.
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from collections.abc import Collection, Iterable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .session_identity import id_format
+from .session_identity import _parse_ts, id_format
+
+if TYPE_CHECKING:
+    from .record import SessionRecord
 
 
 def dedupe_monitoring_pairs(rows: Iterable[dict], *, keep: str = "controller") -> list[dict]:
@@ -113,6 +119,98 @@ def _collapse_duplicate_rows(rows: list[dict], *, include_duplicates: bool) -> l
         if id_format(row.get("session_id")) not in ("uuid", "hex8")
         or last[str(row["session_id"]).strip().lower()] == i
     ]
+
+
+def execution_rows(rows: Iterable[dict], *, since: datetime | None = None) -> list[dict]:
+    """Join dispatch identity to worker usage for read-only reports.
+
+    Supply full history in ledger order (archives first). With a cutoff, only
+    rows timestamped at or after it count, but an older controller can still
+    identify a current worker. Naive times are interpreted as UTC. Resumes
+    retain the last cumulative snapshot. Only an unambiguous single-child
+    controller can transfer its attribution to a worker. Partial or conflicting
+    dispatches stay visible, and retries with distinct IDs remain independent.
+    """
+    since = _parse_ts(since)
+    current: list[dict] = []
+    prior_controllers: list[dict] = []
+    for row in rows:
+        if since is None:
+            current.append(row)
+            continue
+        timestamp = _parse_ts(row.get("timestamp"))
+        if timestamp is None:
+            continue
+        if timestamp >= since:
+            current.append(row)
+        elif row.get("execution_role") == "controller":
+            prior_controllers.append(row)
+
+    # Current snapshots take precedence over older versions of a controller.
+    sources = _collapse_duplicate_rows(prior_controllers + current, include_duplicates=False)
+
+    def stable(value: object) -> str | None:
+        if isinstance(value, str) and id_format(value) in ("uuid", "hex8"):
+            return value.strip().lower()
+        return None
+
+    # Count claims even from incomplete dispatches to avoid stealing a child.
+    claims: dict[str, list[dict]] = defaultdict(list)
+    current = []
+    for row in sources:
+        children = row.get("child_session_ids")
+        if row.get("execution_role") == "controller" and isinstance(children, list):
+            for child in children:
+                if child_id := stable(child):
+                    claims[child_id].append(row)
+        if since is None or (ts := _parse_ts(row.get("timestamp"))) is not None and ts >= since:
+            current.append(row)
+
+    paired: set[str] = set()
+    for i, worker in enumerate(current):
+        worker_id = stable(worker.get("session_id"))
+        if not worker_id or worker.get("execution_role") not in (None, "worker"):
+            continue
+        owners = claims.get(worker_id, [])
+        if len(owners) != 1 or len(owners[0]["child_session_ids"]) != 1:
+            continue
+        controller = owners[0]
+        controller_id = stable(controller.get("session_id"))
+        parents = (worker.get("parent_session_id"), worker.get("controller_session_id"))
+        if not controller_id or any(p and stable(p) != controller_id for p in parents):
+            continue
+        merged = {**worker, "controller_session_id": controller["session_id"]}
+        for field in ("dispatch_cause", "outcome_class"):
+            if controller.get(field):
+                merged[field] = controller[field]
+        current[i] = merged
+        paired.add(controller_id)
+    return [row for row in current if stable(row.get("session_id")) not in paired]
+
+
+def report_rows(records: Iterable[SessionRecord], *, since_days: float | None) -> list[dict]:
+    """Project store records for cost and yield without serializing whole trajectories."""
+    since = (
+        datetime.now(timezone.utc) - timedelta(days=since_days) if since_days is not None else None
+    )
+
+    def project(record: SessionRecord) -> dict:
+        # A missing timestamp gets a synthetic "now" on read. It is not
+        # evidence that the record falls inside the reporting window.
+        timestamp = record.timestamp
+        return {
+            **record._legacy_fields,
+            "session_id": record.session_id,
+            "parent_session_id": record.parent_session_id,
+            "timestamp": None
+            if timestamp == record._store_invented.get("timestamp")
+            else timestamp,
+            "dispatch_cause": record.dispatch_cause,
+            "deliverables": record.deliverables,
+            "_record": record,
+        }
+
+    return execution_rows((project(r) for r in records), since=since)
 
 
 def load_session_rows(

@@ -55,7 +55,7 @@ from .record import (
     trajectory_revision_for,
 )
 from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
-from .session_rows import class_share, load_session_rows_all
+from .session_rows import class_share, load_session_rows_all, report_rows
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -1431,7 +1431,8 @@ def yield_(ctx: click.Context, since: str, outcome_files: tuple[Path, ...], as_j
         raise click.ClickException(str(exc)) from exc
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     since_days = _parse_since(since)
-    report = compute_accepted_yield(store.query(since_days=since_days), outcomes)
+    rows = report_rows(store.iter_all(include_archives=True), since_days=since_days)
+    report = compute_accepted_yield(rows, outcomes)
     window = "all time" if since_days is None else f"last {_fmt_since(since_days)}"
     if as_json:
         click.echo(json.dumps(report, indent=2))
@@ -4028,8 +4029,7 @@ def cost(
         days = 7
 
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
-    records = store.query()
-    summary = analyze_costs(records, days=days)
+    summary = analyze_costs(store.iter_all(include_archives=True), days=days)
 
     if as_json:
         click.echo(
