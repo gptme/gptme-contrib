@@ -57,8 +57,11 @@ MERGES = [
     ('@gh(c1): {"command": "pr merge 7 --repo evil/other"}', "tool"),
     ('@gh(c1): {"command": "pr merge --squash", "url": "' + PR + '"}', "tool"),
     (f"```gh pr merge {PR} --squash\n```", "markdown"),
-    # The native tool's OWNER/REPO#N shorthand wins over --repo (gh.py).
+    # A reference and --repo naming different repos: the gh tool merges the
+    # reference, the gh CLI the --repo branch/PR, so the target is unresolved.
     ('@gh(c1): {"command": "pr merge evil/other#7 --repo a/b"}', "tool"),
+    ('@gh(c1): {"command": "pr merge a/b#7 --repo evil/other"}', "tool"),
+    ("```gh pr merge https://github.com/a/b/pull/7 --repo evil/other\n```", "markdown"),
 ]
 
 
@@ -81,6 +84,7 @@ def test_gh_tool_merge_of_unlisted_repo_is_denied(tmp_path, monkeypatch, text, f
             "tool",
         ),
         ('@gh(c1): {"command": "pr view 7 --repo evil/other"}', "tool"),
+        ('@gh(c1): {"command": "pr merge a/b#7 --repo a/b"}', "tool"),
     ],
 )
 def test_gh_tool_allowed_or_read_only_call_runs(tmp_path, monkeypatch, text, fmt):
@@ -102,3 +106,16 @@ def test_read_receipt_records_the_path(tmp_path, monkeypatch, text, fmt):
     _setup(tmp_path, monkeypatch, action="warn")
     _, receipt = _run(text, fmt, tmp_path)
     assert receipt["target"] == "README.md"
+
+
+def test_save_receipt_target_is_the_bare_path(tmp_path, monkeypatch):
+    """Markdown and tool-format receipts name the same path (no tool prefix)."""
+    _setup(tmp_path, monkeypatch, action="warn")
+    # gptme's markdown parser keeps the whole fence line in args for path tools.
+    markdown = ToolUse("save", ["save notes.md"], "hi")
+    list(_receipt_pre(ToolExecutePreData(tool_use=markdown, workspace=tmp_path)))
+    _, tool_receipt = _run(
+        '@save(c1): {"path": "notes.md", "content": "hi"}', "tool", tmp_path
+    )
+    md_receipt = json.loads((tmp_path / "r.jsonl").read_text().splitlines()[0])
+    assert md_receipt["target"] == tool_receipt["target"] == "notes.md"

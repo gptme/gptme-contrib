@@ -115,7 +115,10 @@ def _target_descriptor(tool_use: object) -> str:
 
     if tool_name in _PATH_TARGET_TOOLS:
         raw = args[0] if args else kwargs.get("path") or kwargs.get("filename")
-        return str(raw or "").strip()
+        # gptme's markdown parser keeps the fence line whole for these tools
+        # (``args == ["save notes.md"]``); record the bare path, as tool format does.
+        target = str(raw or "").strip()
+        return target.removeprefix(f"{tool_name} ").strip()
 
     raw_content = getattr(tool_use, "content", None) or ""
     if not raw_content:

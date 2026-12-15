@@ -317,14 +317,20 @@ def _gh_action(
     if scope_key is None:
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
-    # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself and
-    # wins over ``--repo`` (gh and gptme's gh tool both merge the named PR).
-    if scope_key == "merge_repos" and (m := _PULL_URL_RE.match(selector)):
-        return scope_key, m.group(1)
+    # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself.
+    # gptme's gh tool lets it win over ``--repo``; the gh CLI does not parse the
+    # shorthand at all (it is a branch name there). The executor is not known
+    # here, so when the two name different repos the target is unresolved.
+    named = None
     if scope_key == "merge_repos" and (
-        m := re.fullmatch(r"(" + _REPO_PATTERN + r")#\d+", selector)
+        (m := _PULL_URL_RE.match(selector))
+        or (m := re.fullmatch(r"(" + _REPO_PATTERN + r")#\d+", selector))
     ):
-        return scope_key, m.group(1)
+        named = m.group(1)
+    if named:
+        if flag_repo and flag_repo.lower() != named.lower():
+            return scope_key, _UNRESOLVED.format(f"{selector} with --repo {flag_repo}")
+        return scope_key, named
     if flag_repo:
         return scope_key, flag_repo
     if scope_key == "repo_delete" and re.fullmatch(_REPO_PATTERN, selector):
