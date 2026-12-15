@@ -623,10 +623,16 @@ def insights():
 def insights_list(ctx: click.Context, limit: int, json_output: bool) -> None:
     """List stored insights"""
     storage = InsightStorage()
-    stored = storage.list_pending()[:limit]
+    stored = [
+        insight
+        for summary in storage.list_insights(status="pending")[:limit]
+        if (insight := storage.get_insight(summary["insight_id"])) is not None
+    ]
 
     if json_output:
-        click.echo(json.dumps([s.__dict__ for s in stored], indent=2, default=str))
+        from dataclasses import asdict
+
+        click.echo(json.dumps([asdict(s) for s in stored], indent=2, default=str))
         return
 
     if not stored:
@@ -637,12 +643,12 @@ def insights_list(ctx: click.Context, limit: int, json_output: bool) -> None:
     click.echo("=" * 80)
 
     for insight in stored:
-        click.echo(f"\n📝 {insight.insight_id[:12]}...")
+        click.echo(f"\n📝 {insight.metadata.insight_id[:12]}...")
         click.echo(f"   Category: {insight.category}")
-        click.echo(f"   Session: {insight.source_session}")
-        click.echo(f"   Status: {insight.status}")
-        preview = insight.content[:100] if insight.content else ""
-        if len(insight.content or "") > 100:
+        click.echo(f"   Session: {', '.join(insight.source_sessions)}")
+        click.echo(f"   Status: {insight.metadata.status}")
+        preview = insight.description[:100]
+        if len(insight.description) > 100:
             preview += "..."
         click.echo(f"   Content: {preview}")
 
