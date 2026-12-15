@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ from .deliverables import (
 )
 from .discovery import extract_project, extract_session_name
 from .failure_capture import capture_session_failure
+from .github_refs import resolve_repo_from_dir
 from .lesson_events import load_gptme_lesson_events, load_lesson_events
 from .record import (
     KNOWN_REASONING_EFFORTS,
@@ -116,6 +118,37 @@ def _commit_in_repo(repo: str, sha: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0
+
+
+_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _detail_repo_allows(
+    detail: Mapping[str, Any],
+    slug: str,
+    resolve_cache: dict[str, str | None],
+) -> bool:
+    """Whether a detail may take on the discovered commit's repository ``slug``.
+
+    A short SHA prefix alone does not prove the detail is that commit: the
+    same object can live in a submodule, fork mirror, or vendored tree. A
+    detail with no recorded repository may adopt ``slug``; a detail with one
+    may only when it names the same repository — a top-level ``repo`` slug,
+    or an ``evidence.repo`` slug or local checkout that resolves to it. An
+    unresolvable recorded repository is not a match: a mislabeled repo and
+    an unearned provenance upgrade are worse than a missed one.
+    """
+    recorded = detail.get("repo")
+    if not isinstance(recorded, str) or not recorded:
+        evidence = detail.get("evidence")
+        recorded = evidence.get("repo") if isinstance(evidence, Mapping) else None
+    if not isinstance(recorded, str) or not recorded:
+        return True
+    if not os.path.isabs(recorded) and _REPO_SLUG_RE.fullmatch(recorded):
+        resolved: str | None = recorded
+    else:
+        resolved = resolve_repo_from_dir(recorded, resolve_cache)
+    return resolved is not None and resolved.lower() == slug.lower()
 
 
 def _placeholders_superseded_by_trailers(
@@ -1177,15 +1210,31 @@ def post_session(
     if retired_placeholders:
         deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
 
-    # A discovered full SHA and a scraped subject(short-SHA) are one product.
-    observed_prefixes = _extract_traj_sha_prefixes(
-        [value for value in (deliverables or []) if value not in discovered_repos]
-    )
+    # A discovered full SHA and a scraped subject(short-SHA) are one product —
+    # but only when the observed entry may name that repo. Otherwise both are
+    # kept, so the discovered commit's repository identity is not dropped.
+    observed_detail_by_value: dict[str, Mapping[str, Any]] = {}
+    for raw in [
+        *(traj_deliverable_details if isinstance(traj_deliverable_details, list) else []),
+        *extra_deliverable_details,
+    ]:
+        if isinstance(raw, dict) and isinstance(raw.get("value"), str):
+            observed_detail_by_value.setdefault(raw["value"], raw)
+    observed_prefixes = [
+        (prefix, observed_detail_by_value.get(value, {}))
+        for value in (deliverables or [])
+        if value not in discovered_repos and (prefix := parse_commit_deliverable(value)[0])
+    ]
+    repo_resolve_cache: dict[str, str | None] = {}
     deliverables = [
         value
         for value in (deliverables or [])
         if value not in discovered_repos
-        or not any(value.startswith(prefix) for prefix in observed_prefixes)
+        or not any(
+            value.startswith(prefix)
+            and _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
+            for prefix, detail in observed_prefixes
+        )
     ]
     deliverable_details = _merge_deliverable_details(
         deliverables=deliverables or [],
@@ -1195,14 +1244,45 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
-    for detail in deliverable_details:
+    # Exact SHA values were already deduplicated by value. If the surviving
+    # trajectory detail belongs elsewhere, retain a repo-qualified discovery.
+    for detail in list(deliverable_details):
+        value = detail.get("value")
+        if (
+            isinstance(value, str)
+            and value in discovered_repos
+            and not _detail_repo_allows(detail, discovered_repos[value], repo_resolve_cache)
+        ):
+            repo = discovered_repos[value]
+            qualified = f"{repo} ({value})"
+            discovered_detail = build_deliverable_detail(
+                qualified,
+                provenance_class="session_trailer_owned",
+                evidence={"source": "caller", "validation": "git_session_id_trailer"},
+                kind="commit",
+            )
+            discovered_detail["repo"] = repo
+            deliverables.append(qualified)
+            deliverable_details.append(discovered_detail)
         detail_sha = detail.get("sha")
         if isinstance(detail_sha, str):
-            matches = [full for full in discovered_repos if full.startswith(detail_sha.lower())]
+            matches = [
+                full
+                for full, repo in discovered_repos.items()
+                if full.startswith(detail_sha.lower())
+                and _detail_repo_allows(detail, repo, repo_resolve_cache)
+            ]
             if len(matches) == 1:
                 detail["sha"] = matches[0]
                 detail["repo"] = discovered_repos[matches[0]]
                 detail["provenance_class"] = "session_trailer_owned"
+                if detail.get("value") in discovered_repos:
+                    # Standalone discoveries are caller-verified by trailer,
+                    # not by a possibly foreign trajectory's matching prefix.
+                    detail["evidence"] = {
+                        "source": "caller",
+                        "validation": "git_session_id_trailer",
+                    }
 
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
