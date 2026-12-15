@@ -220,6 +220,7 @@ def test_probe_call_leaves_no_call_record(monkeypatch: pytest.MonkeyPatch) -> No
     websocket.query_params = {"probe": "1"}
     seen = _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
     assert seen == {}  # _on_call_end never ran
+    assert server._pending_call_groups == {}
 
     normal = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
     seen = _run_browser_call(monkeypatch, server, normal, _FakeRealtimeClient())
@@ -811,6 +812,7 @@ def test_call_about_another_workspace_leaves_no_call_record(
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
     asyncio.run(server.handle_browser_websocket(websocket))
     assert ended == []
+    assert server._pending_call_groups == {}
 
 
 @pytest.mark.parametrize(
@@ -908,3 +910,84 @@ def test_local_probe_call_does_not_swallow_an_unexpected_error(
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
     with pytest.raises(RuntimeError, match="boom"):
         asyncio.run(server.handle_local_websocket(websocket))
+
+
+def test_loaded_conversation_starts_new_group_after_deadline(monkeypatch, tmp_path):
+    import time
+
+    from gptme_voice.realtime.conversation_link import ConversationContext
+
+    server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+    server.state_dir = tmp_path
+    server.browser_secret = "s3cret"
+    server.gptme_server_url = "http://127.0.0.1:5700"
+    caller = "webui:conv-1"
+    old_record = tmp_path / "old.json"
+    server._pending_call_groups[caller] = "old-group"
+    server._pending_archive_records[caller] = [old_record]
+    server._write_call_group_manifest(
+        caller_id=caller,
+        call_group_id="old-group",
+        record_paths=[old_record],
+        closes_at=time.time() - 1,
+    )
+
+    async def fetch(*args, **kwargs):
+        return ConversationContext(
+            instructions=None, workspace=str(tmp_path), loaded=True
+        )
+
+    monkeypatch.setattr("gptme_voice.realtime.server.fetch_conversation_context", fetch)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+    websocket.query_params = {"conversation_id": "conv-1"}
+    websocket.headers = {"x-gptme-voice-secret": "s3cret"}
+    websocket.client = None
+    _run_browser_call(monkeypatch, server, websocket, _FakeRealtimeClient())
+    assert server._pending_call_groups[caller] != "old-group"
+    assert caller not in server._pending_archive_records
+
+
+def test_loaded_conversation_cancels_followup_before_provider_connect(
+    monkeypatch, tmp_path
+):
+    from gptme_voice.realtime.conversation_link import ConversationContext
+
+    server = VoiceServer(enable_browser_transport=True, workspace=str(tmp_path))
+    server.state_dir = tmp_path
+    server.browser_secret = "s3cret"
+    server.gptme_server_url = "http://127.0.0.1:5700"
+    caller = "webui:conv-1"
+    server._pending_call_groups[caller] = "resumed-group"
+    server._pending_post_calls[caller] = "previous-unit"
+    server._write_call_group_manifest(
+        caller_id=caller, call_group_id="resumed-group", record_paths=[]
+    )
+    import threading
+
+    cancelled = []
+    loop_thread = threading.get_ident()
+
+    def cancel(unit):
+        assert threading.get_ident() != loop_thread
+        cancelled.append(unit)
+
+    monkeypatch.setattr(server, "_cancel_post_call_schedule", cancel)
+
+    async def fetch(*args, **kwargs):
+        return ConversationContext(
+            instructions=None, workspace=str(tmp_path), loaded=True
+        )
+
+    class Client(_FakeRealtimeClient):
+        async def connect(self):
+            assert cancelled == ["previous-unit"]
+            assert caller not in server._pending_post_calls
+            await super().connect()
+
+    monkeypatch.setattr("gptme_voice.realtime.server.fetch_conversation_context", fetch)
+    websocket = _DummyBrowserWebSocket([{"type": "websocket.disconnect"}])
+    websocket.query_params = {"conversation_id": "conv-1"}
+    websocket.headers = {"x-gptme-voice-secret": "s3cret"}
+    websocket.client = None
+    _run_browser_call(monkeypatch, server, websocket, Client())
+    assert cancelled == ["previous-unit"]

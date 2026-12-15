@@ -392,6 +392,11 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             body_adapter=body_adapter,
             rag=rag_for_ws,
             lookup_runner=lookup_runner,
+            call_group_id=(
+                f"ephemeral-{uuid.uuid4().hex}"
+                if gateway is not None or probe or not same_workspace
+                else await server._start_browser_bridge_call_group(caller_id)
+            ),
         )
         if gateway is None:
             server._seed_bridge_from_prior_leg(tool_bridge, caller_id)

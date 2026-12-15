@@ -1626,9 +1626,22 @@ class OpenAIRealtimeClient:
                 try:
                     arguments = json.loads(event.get("arguments", "{}"))
                     logger.info(f"Function call: {name}({arguments})")
-                    result = await self._call_callback(
-                        self.on_function_call, name, arguments
-                    )
+                    callback = self.on_function_call
+                    # Preserve the public two-argument callback contract. The
+                    # recording bridge opts into provider correlation ids.
+                    from .tool_bridge import GptmeToolBridge
+
+                    owner = getattr(callback, "__self__", None)
+                    if (
+                        isinstance(owner, GptmeToolBridge)
+                        and getattr(callback, "__func__", None)
+                        is GptmeToolBridge.handle_function_call
+                    ):
+                        result = await owner.handle_function_call(
+                            name, arguments, call_id=call_id
+                        )
+                    else:
+                        result = await self._call_callback(callback, name, arguments)
                     output = json.dumps(result) if result else ""
                 except asyncio.CancelledError:
                     raise
