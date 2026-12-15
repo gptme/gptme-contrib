@@ -741,3 +741,27 @@ def test_synthesize_server_error_logs_once_then_stops(monkeypatch, caplog):
     assert len(errors) == 1
     assert "404" in errors[0].getMessage()
     assert "DOCTYPE" not in caplog.text
+
+
+def test_synthesize_server_500_skips_chunk_only(monkeypatch, caplog):
+    """A per-chunk 5xx must not silence the rest of the session (review of #3268)."""
+    import gptme_tts.tts as tts_mod
+
+    calls = []
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(params["text"])
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.content = b"voice 'nope' rejected\n" + b"x" * 1000
+        return resp
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr(tts_mod, "_server_failed", False)
+    with caplog.at_level("DEBUG", logger="gptme_tts.tts"):
+        assert tts_mod._synthesize_server("First sentence.") is None
+        assert tts_mod._synthesize_server("Second sentence.") is None
+    assert calls == ["First sentence.", "Second sentence."]
+    assert tts_mod._server_failed is False
+    assert "voice 'nope' rejected" in caplog.text
+    assert "x" * 300 not in caplog.text

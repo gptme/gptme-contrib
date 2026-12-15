@@ -482,11 +482,20 @@ def _synthesize_server(chunk: str):
         log.warning(f"TTS server unavailable at {url}; TTS off for this session")
         return None
 
-    if response.status_code != 200:
+    if response.status_code == 404:
+        # The wrong-service signature (#3265): /health said healthy but /tts is
+        # gone, so every later sentence would fail the same way.
         _server_failed = True
-        log.error(
-            f"TTS server returned status {response.status_code}; "
-            "TTS off for this session"
+        log.error("TTS server returned status 404 for /tts; TTS off for this session")
+        return None
+
+    if response.status_code != 200:
+        # A per-chunk failure (backend exception, bad parameter): skip this chunk
+        # only, and keep the server's reason, truncated so it cannot dump a page.
+        detail = " ".join(response.content.decode("utf-8", "replace").split())[:200]
+        log.warning(
+            f"TTS server returned status {response.status_code}; skipping chunk"
+            + (f": {detail}" if detail else "")
         )
         return None
 
