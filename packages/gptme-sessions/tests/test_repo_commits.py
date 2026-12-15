@@ -293,3 +293,49 @@ def test_discovered_commit_counts_on_unreliable_trajectory(tmp_path: Path):
         "tool_calls": {"shell": 1},
     }
     assert result.grade == round(grade_signals(expected), 4)
+
+
+@pytest.mark.parametrize("discover_own", [False, True])
+@pytest.mark.parametrize("foreign_bookkeeping", [False, True])
+def test_foreign_exclusion_survives_later_regrades(
+    tmp_path: Path, discover_own: bool, foreign_bookkeeping: bool
+):
+    """Bookkeeping and trailer regrades must not resurrect excluded commits."""
+    from gptme_sessions.signals import grade_signals
+
+    foreign_sha = "a" * 40
+    own_sha = "b" * 40
+    value = f"feat: sibling ({foreign_sha[:10]})"
+    trajectory = tmp_path / "trajectory.jsonl"
+    trajectory.touch()
+    signals = {
+        "session_duration_s": 120,
+        "productive": True,
+        "grade": 0.6,
+        "git_commits": [value],
+        "deliverables": [value],
+        "deliverable_details": [],
+        "file_writes": [],
+        "error_count": 0,
+        "retry_count": 0,
+        "tool_calls": {"shell": 2},
+    }
+    with patch("gptme_sessions.post_session.extract_from_path", return_value=signals):
+        result = post_session(
+            store=SessionStore(sessions_dir=tmp_path / "sessions"),
+            harness="gptme",
+            model="test",
+            session_id="own",
+            duration_seconds=120,
+            trajectory_path=trajectory,
+            commit_trailers={foreign_sha: ["sibling"]},
+            repo_commits={"owner/other": [own_sha]} if discover_own else None,
+            commit_files={foreign_sha: ["journal/today.md"]} if foreign_bookkeeping else None,
+            bookkeeping_path_prefixes=("journal/",),
+        )
+    expected_signals = dict(signals)
+    expected_signals["git_commits"] = [f"(trailer-owned) ({own_sha[:12]})"] if discover_own else []
+    assert result.grade == round(grade_signals(expected_signals), 4)
+    assert result.record.deliverables == ([own_sha] if discover_own else [])
+    assert result.record.outcome == ("productive" if discover_own else "noop")
+    assert result.signals == signals

@@ -1208,13 +1208,13 @@ def post_session(
     # writes, not commits. No-op unless the caller passes prefixes + file info.
     grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     bookkeeping_reclassified = 0
-    if signals is not None and grade is not None:
+    if grading_signals is not None and grade is not None:
         grading_signals, bookkeeping_reclassified = reclassify_bookkeeping_commits(
-            signals, commit_files, bookkeeping_path_prefixes
+            grading_signals, commit_files, bookkeeping_path_prefixes
         )
         if bookkeeping_reclassified:
             regraded = round(
-                grade_signals(grading_signals, category=signals.get("inferred_category")), 4
+                grade_signals(grading_signals, category=grading_signals.get("inferred_category")), 4
             )
             logger.info(
                 "Re-graded %.4f -> %.4f: %d bookkeeping-only commit(s) counted as file writes",
