@@ -325,7 +325,9 @@ class GptmeToolBridge:
         on_activity: Callable[[], Awaitable[None]] | None = None,
         lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
         call_group_id: str | None = None,
+        on_tool_calls_changed: Callable[[], None] | None = None,
     ):
+        self.on_tool_calls_changed = on_tool_calls_changed
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
         # Custom wrappers keep their existing argv unless they explicitly
         # declare support for forwarding gptme's --name option.
@@ -1290,6 +1292,8 @@ class GptmeToolBridge:
         if call_id is not None:
             item["call_id"] = call_id
         self._tool_calls.append(item)
+        if self.on_tool_calls_changed is not None:
+            self.on_tool_calls_changed()
         try:
             result = await self._dispatch_function_call(name, arguments)
         except asyncio.CancelledError:
@@ -1298,29 +1302,32 @@ class GptmeToolBridge:
         except Exception:
             item["status"] = "error"
             raise
+        else:
+            is_error = isinstance(result, dict) and (
+                "error" in result
+                or result.get("status") in ("error", "not_found", "not_supported")
+            )
+            item["status"] = "error" if is_error else "ok"
+            item["result"] = bounded_json(
+                {"redacted": True} if name == "workspace_search" else result,
+                MAX_TOOL_RESULT_CHARS,
+            )
+            if name == "subagent" and isinstance(result, dict):
+                task_id = result.get("task_id")
+                if task_id is not None:
+                    item["task_id"] = task_id
+                    if self.lookup_runner is None and self._subagent_takes_log_name:
+                        item["log"] = self.subagent_log_name(task_id)
+                    pending = self._pending_tasks.get(task_id)
+                    if pending is not None:
+                        item["mode"] = pending.mode
+                        if pending.model is not None:
+                            item["model"] = pending.model
+            return result
         finally:
             item["duration_s"] = round(time.monotonic() - started, 3)
-        is_error = isinstance(result, dict) and (
-            "error" in result
-            or result.get("status") in ("error", "not_found", "not_supported")
-        )
-        item["status"] = "error" if is_error else "ok"
-        item["result"] = bounded_json(
-            {"redacted": True} if name == "workspace_search" else result,
-            MAX_TOOL_RESULT_CHARS,
-        )
-        if name == "subagent" and isinstance(result, dict):
-            task_id = result.get("task_id")
-            if task_id is not None:
-                item["task_id"] = task_id
-                if self.lookup_runner is None and self._subagent_takes_log_name:
-                    item["log"] = self.subagent_log_name(task_id)
-                pending = self._pending_tasks.get(task_id)
-                if pending is not None:
-                    item["mode"] = pending.mode
-                    if pending.model is not None:
-                        item["model"] = pending.model
-        return result
+            if self.on_tool_calls_changed is not None:
+                self.on_tool_calls_changed()
 
     def get_tool_calls(self) -> list[dict[str, object]]:
         """Return a copy of this call's recorded tool-call items.

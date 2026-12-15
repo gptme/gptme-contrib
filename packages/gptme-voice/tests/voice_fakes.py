@@ -110,6 +110,9 @@ class _DummyToolBridge:
     def get_timings(self) -> list[dict[str, object]]:
         return []
 
+    def get_tool_calls(self) -> list[dict[str, object]]:
+        return []
+
 
 class _FakeWebSocket:
     def __init__(self) -> None:

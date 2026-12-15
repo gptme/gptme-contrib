@@ -217,6 +217,100 @@ def test_sink_posts_each_turn_once_with_stable_ids_and_retries_409() -> None:
     assert posts[0]["call_metadata"] == {"source": "webui", "call_sid": "webui-abc"}
 
 
+def test_sink_posts_tool_calls_after_speech_and_reposts_status_changes() -> None:
+    """The realtime model's tool calls follow the speech turns as system turns
+    with stable ids; a status change is posted again, an unchanged call is not,
+    and the private result never leaves the bridge (gptme-contrib#3221)."""
+    posts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(json.loads(request.content)["turns"])
+        return httpx.Response(200, json={})
+
+    transcript = [Turn("user", "check the build")]
+    calls: list[dict] = [
+        {
+            "at": "2026-12-15T09:00:00.000+00:00",
+            "name": "subagent",
+            "arguments": '{"task": "check the build"}',
+            "status": "in_progress",
+            "result": "private output",
+        }
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=c,
+                tool_calls=lambda: [dict(call) for call in calls],
+            )
+            assert await sink.flush() == "ok"
+            assert await sink.flush() == "ok"  # nothing changed: no post
+            calls[0].update(status="ok", duration_s=2.5)
+            await sink.close()
+
+    asyncio.run(run())
+    tool = {
+        "at": "2026-12-15T09:00:00.000+00:00",
+        "name": "subagent",
+        "arguments": '{"task": "check the build"}',
+    }
+    assert posts == [
+        [
+            {"role": "user", "text": "check the build", "turn_id": "webui-abc:0"},
+            {
+                "role": "system",
+                "turn_id": "webui-abc:tool:0",
+                "tool_call": {**tool, "status": "in_progress"},
+            },
+        ],
+        [
+            {
+                "role": "system",
+                "turn_id": "webui-abc:tool:0",
+                "tool_call": {**tool, "status": "ok", "duration_s": 2.5},
+            }
+        ],
+    ]
+
+
+def test_sink_tool_calls_wait_for_a_held_speech_turn() -> None:
+    posts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(json.loads(request.content)["turns"])
+        return httpx.Response(200, json={})
+
+    transcript = [Turn("user", "partial")]
+
+    async def run() -> str:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=c,
+                settle_seconds=60,
+                tool_calls=lambda: [{"name": "look", "status": "ok"}],
+            )
+            sink.notify()
+            result = await sink.flush(force=False)
+            sink._closed = True  # stop the pending settle timer without a flush
+            if sink._timer is not None:
+                sink._timer.cancel()
+            return result
+
+    assert asyncio.run(run()) == "held"
+    assert posts == []
+
+
 def test_immediate_flush_holds_an_unsettled_speech_turn_and_keeps_order() -> None:
     """A typed turn flushes at once, but an earlier speech partial still in its
     settle window is not posted early; both follow once it settles, in order."""
@@ -1032,3 +1126,216 @@ def test_execute_delegates_to_the_lookup_runner() -> None:
 
     asyncio.run(_exercise())
     assert seen == [("the answer", "smart")]
+
+
+def test_sink_interleaves_tools_with_batched_speech_by_start_time() -> None:
+    from gptme_voice.realtime.server import TranscriptTurn
+
+    posts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(json.loads(request.content)["turns"])
+        return httpx.Response(200, json={})
+
+    transcript = [
+        TranscriptTurn("user", "check the build", at="2026-12-15T09:00:00+00:00"),
+        TranscriptTurn("assistant", "let me check", at="2026-12-15T09:00:02+00:00"),
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=client,
+                tool_calls=lambda: [
+                    {
+                        "name": "subagent",
+                        "status": "ok",
+                        "at": "2026-12-15T09:00:01.000+00:00",
+                    }
+                ],
+            )
+            await sink.flush()
+            await sink.close()
+
+    asyncio.run(run())
+    assert [turn["turn_id"] for turn in posts[0]] == [
+        "webui-abc:0",
+        "webui-abc:tool:0",
+        "webui-abc:1",
+    ]
+
+
+@pytest.mark.parametrize("owned_client", [False, True])
+@pytest.mark.parametrize("after_close", [False, True])
+@pytest.mark.parametrize("outcome", ["ok", "error", "cancelled"])
+def test_bridge_changes_post_without_speech(
+    outcome, after_close, owned_client, monkeypatch
+) -> None:
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    async def run() -> None:
+        posts: asyncio.Queue = asyncio.Queue()
+        release = asyncio.Event()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            posts.put_nowait(json.loads(request.content)["turns"])
+            return httpx.Response(200, json={})
+
+        clients = []
+        client_type = httpx.AsyncClient
+
+        def make_client(**kwargs):
+            client = client_type(transport=httpx.MockTransport(handler), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(conversation_link.httpx, "AsyncClient", make_client)
+        async with client_type(transport=httpx.MockTransport(handler)) as client:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=[],
+                client=None if owned_client else client,
+                settle_seconds=0.001,
+            )
+            bridge = GptmeToolBridge(on_tool_calls_changed=sink.notify)
+            sink.tool_calls = bridge.get_tool_calls
+
+            async def dispatch(name, arguments):
+                assert name == "look" and arguments == {"prompt": "Who?"}
+                await release.wait()
+                if outcome == "error":
+                    raise RuntimeError("tool failed")
+                return {"status": "ok"}
+
+            bridge._dispatch_function_call = dispatch
+            task = asyncio.create_task(
+                bridge.handle_function_call("look", {"prompt": "Who?"})
+            )
+            try:
+                initial = await asyncio.wait_for(posts.get(), timeout=1)
+                assert initial[0]["tool_call"]["status"] == "in_progress"
+                if after_close:
+                    # A provider task can outlive disconnect's cancellation grace.
+                    await sink.close()
+                if outcome == "cancelled":
+                    task.cancel()
+                else:
+                    release.set()
+                await asyncio.gather(task, return_exceptions=True)
+                final = await asyncio.wait_for(posts.get(), timeout=1)
+                assert final[0]["tool_call"]["status"] == outcome
+                assert final[0]["turn_id"] == initial[0]["turn_id"]
+                assert "duration_s" in final[0]["tool_call"]
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await sink.close()
+            assert all(c.is_closed for c in clients)
+            assert not client.is_closed  # injected clients remain caller-owned
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("during_close", [False, True])
+def test_late_tool_change_during_final_post_is_not_lost(monkeypatch, during_close):
+    async def run():
+        posts = []
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = [{"name": "look", "status": "in_progress"}]
+        client_type = httpx.AsyncClient
+        clients = []
+
+        async def handler(request):
+            posts.append(json.loads(request.content)["turns"])
+            if len(posts) == 1:
+                entered.set()
+                await release.wait()
+            return httpx.Response(200, json={})
+
+        def make_client(**kwargs):
+            client = client_type(transport=httpx.MockTransport(handler), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(conversation_link.httpx, "AsyncClient", make_client)
+        sink = LiveTranscriptSink(
+            server_url="http://server",
+            api_key="key",
+            conversation_id="conv-1",
+            call_sid="webui-abc",
+            transcript=[],
+            tool_calls=lambda: calls,
+            settle_seconds=0,
+        )
+        if during_close:
+            closing = asyncio.create_task(sink.close())
+            await asyncio.wait_for(entered.wait(), 1)
+        else:
+            sink.notify()
+            await asyncio.wait_for(entered.wait(), 1)
+            closing = asyncio.create_task(sink.close())
+            await asyncio.sleep(0)  # close is waiting for the active POST
+        calls[0]["status"] = "ok"
+        sink.notify()
+        release.set()
+        await asyncio.wait_for(closing, 1)
+        if sink._timer:
+            await asyncio.wait_for(sink._timer, 1)
+        assert [p[0]["tool_call"]["status"] for p in posts] == ["in_progress", "ok"]
+        assert all(c.is_closed for c in clients)
+        assert sink._client is None
+
+    asyncio.run(run())
+
+
+def test_held_speech_does_not_post_a_prefix_ahead_of_earlier_tools() -> None:
+    from gptme_voice.realtime.server import TranscriptTurn
+
+    async def run() -> None:
+        posts = []
+
+        def handler(request):
+            posts.append(json.loads(request.content)["turns"])
+            return httpx.Response(200, json={})
+
+        transcript = [
+            TranscriptTurn("user", "check", at="2026-12-15T09:00:00+00:00"),
+            TranscriptTurn("assistant", "checking", at="2026-12-15T09:00:02+00:00"),
+            TranscriptTurn("user", "also tests", at="2026-12-15T09:00:03+00:00"),
+        ]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=client,
+                tool_calls=lambda: [
+                    {
+                        "name": "subagent",
+                        "status": "ok",
+                        "at": "2026-12-15T09:00:01+00:00",
+                    }
+                ],
+            )
+            sink._settled = lambda index, text, now: index < 2
+            assert await sink.flush(force=False) == "held"
+            assert posts == []
+            await sink.close()
+            assert [turn["turn_id"] for turn in posts[0]] == [
+                "webui-abc:0",
+                "webui-abc:tool:0",
+                "webui-abc:1",
+                "webui-abc:2",
+            ]
+
+    asyncio.run(run())

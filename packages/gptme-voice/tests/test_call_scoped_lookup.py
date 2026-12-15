@@ -792,6 +792,9 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
         def get_timings(self) -> list[dict[str, object]]:
             return []
 
+        def get_tool_calls(self) -> list[dict[str, object]]:
+            return []
+
     async def _build(*, caller_id: str, handoff_id: str | None, **_kw) -> str:
         return "You are Bob."
 

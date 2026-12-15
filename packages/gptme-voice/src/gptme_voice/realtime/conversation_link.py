@@ -26,6 +26,7 @@ import time
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -190,8 +191,15 @@ class LiveTranscriptSink:
         client: httpx.AsyncClient | None = None,
         settle_seconds: float = SETTLE_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
+        tool_calls: Callable[[], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._url = _conversation_url(server_url, conversation_id, "/transcript")
+        # The realtime model's own tool calls (GptmeToolBridge.get_tool_calls),
+        # posted as system turns the server renders (gptme-contrib#3221). A
+        # server without tool-call turns skips them.
+        self.tool_calls = tool_calls
+        # Tool-call index -> the fields last posted (a status change re-posts).
+        self._posted_tools: dict[int, str] = {}
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._call_sid = call_sid
         self._transcript = transcript
@@ -212,10 +220,11 @@ class LiveTranscriptSink:
         # Turns that cannot be revised (typed messages).
         self._final: set[int] = set()
         self._timer: asyncio.Task[None] | None = None
-        self._flushing = False  # the timer task is inside flush()
+        self._flushing = False  # a timer or close() is inside flush()
         self._again: float | None = None  # a notify arrived during that flush
         self._lock = asyncio.Lock()
         self._closed = False
+        self._closing = False
 
     def notify(self, *, immediate: bool = False) -> None:
         """Call after the transcript changed; (re)starts the settle timer.
@@ -227,6 +236,10 @@ class LiveTranscriptSink:
         chat keeps the call's order.
         """
         if self._closed:
+            # Disconnect has a bounded cancellation grace; a surviving tool
+            # can still report its terminal status after the speech sink closes.
+            if self._pending_tool_calls():
+                self._schedule(0)
             return
         self._observe()
         if immediate and self._transcript:
@@ -253,11 +266,11 @@ class LiveTranscriptSink:
         return now - seen[1] >= self._settle_seconds - slack
 
     def _schedule(self, delay: float) -> None:
+        if self._flushing or self._closing:
+            # Never cancel a POST in flight; flush again right after it.
+            self._again = delay if self._again is None else min(self._again, delay)
+            return
         if self._timer is not None and not self._timer.done():
-            if self._flushing:
-                # Never cancel a POST in flight; flush again right after it.
-                self._again = delay if self._again is None else min(self._again, delay)
-                return
             self._timer.cancel()
         self._timer = asyncio.create_task(self._flush_after(delay))
 
@@ -265,12 +278,18 @@ class LiveTranscriptSink:
         await asyncio.sleep(delay)
         self._flushing = True
         try:
-            result = await self.flush(force=False)
+            if self._closed:
+                await self._final_flush()
+                result = "ok"
+            else:
+                result = await self.flush(force=False)
         finally:
             self._flushing = False
-        if self._closed:
-            return
         again, self._again = self._again, None
+        if self._closed:
+            if again is not None:
+                self._schedule(again)
+            return
         if result == "retry":
             # Keep the backoff; turns that arrived meanwhile go with the retry.
             self._schedule(self._retry_seconds)
@@ -302,19 +321,51 @@ class LiveTranscriptSink:
                     held = True
                     break
                 pending.append((i, turn))
-            if not pending:
+            # Keep the whole batch when tools are waiting: posting only its
+            # speech prefix could put that speech ahead of an earlier tool.
+            tools = self._pending_tool_calls()
+            if held and tools:
+                return "held"
+            if not pending and not tools:
                 return "held" if held else "ok"
-            payload = {
+            payload: dict[str, Any] = {
                 "turns": [
                     {
                         "role": turn.role,
                         "text": turn.text,
                         "turn_id": f"{self._call_sid}:{i}",
+                        "at": getattr(turn, "at", None),
                     }
                     for i, turn in pending
+                ]
+                + [
+                    {
+                        "role": "system",
+                        "turn_id": f"{self._call_sid}:tool:{n}",
+                        "tool_call": fields,
+                    }
+                    for n, fields, _key in tools
                 ],
                 "call_metadata": self._call_metadata,
             }
+
+            def started_at(turn: dict[str, Any]) -> datetime:
+                value = turn.get("tool_call", {}).get("at") or turn.get("at") or ""
+                try:
+                    parsed = datetime.fromisoformat(value)
+                    return (
+                        parsed.replace(tzinfo=timezone.utc)
+                        if parsed.tzinfo is None
+                        else parsed
+                    )
+                except (TypeError, ValueError):
+                    return datetime.max.replace(tzinfo=timezone.utc)
+
+            # Legacy turns lack timestamps: retain their speech-first order.
+            if all(getattr(turn, "at", None) for _, turn in pending):
+                payload["turns"].sort(key=started_at)
+            for turn_payload in payload["turns"]:
+                turn_payload.pop("at", None)
             try:
                 resp = await self._get_client().post(
                     self._url, json=payload, headers=self._headers
@@ -335,18 +386,41 @@ class LiveTranscriptSink:
             # malformed request) would fail again, so those turns are dropped
             # rather than re-sent with every later turn.
             self._posted.update((i, turn.text) for i, turn in pending)
+            self._posted_tools.update((n, key) for n, _fields, key in tools)
             if resp.status_code >= 400:
                 logger.warning(
                     "Live transcript post rejected (%d), dropped %d turn(s): %s",
                     resp.status_code,
-                    len(pending),
+                    len(pending) + len(tools),
                     resp.text[:200],
                 )
                 return "error"
             return "held" if held else "ok"
 
+    def _pending_tool_calls(self) -> list[tuple[int, dict[str, Any], str]]:
+        """Tool calls new or changed since last posted: (index, fields, key)."""
+        if self.tool_calls is None:
+            return []
+        try:
+            calls = self.tool_calls()
+        except Exception as exc:  # never let telemetry break the transcript
+            logger.warning("Could not read voice tool calls: %s", exc)
+            return []
+        pending = []
+        for n, call in enumerate(calls):
+            fields = {
+                key: call[key]
+                for key in ("name", "status", "duration_s", "arguments", "at")
+                if call.get(key) is not None
+            }
+            key = json.dumps(fields, sort_keys=True, default=str)
+            if fields.get("name") and self._posted_tools.get(n) != key:
+                pending.append((n, fields, key))
+        return pending
+
     async def close(self) -> None:
-        """Flush everything (retrying briefly) and release the HTTP client."""
+        """Close speech delivery; late tool statuses get bounded final flushes."""
+        self._closing = True
         self._closed = True
         if self._timer is not None and not self._timer.done():
             if not self._flushing:
@@ -354,6 +428,20 @@ class LiveTranscriptSink:
             # A POST in flight runs to completion, so its turns are marked
             # posted (or kept for the final flush) instead of lost.
             await asyncio.gather(self._timer, return_exceptions=True)
+        # A late tool notification during this final POST must wait for client
+        # cleanup too, just like notifications during a timer-driven POST.
+        self._flushing = True
+        try:
+            await self._final_flush()
+        finally:
+            self._flushing = False
+            self._closing = False
+        again, self._again = self._again, None
+        if again is not None:
+            self._schedule(again)
+
+    async def _final_flush(self) -> None:
+        """Bounded final/late-status delivery; no idle client after hangup."""
         try:
             for attempt in range(FINAL_FLUSH_ATTEMPTS):
                 if await self.flush() != "retry":
@@ -368,6 +456,7 @@ class LiveTranscriptSink:
         finally:
             if self._owns_client and self._client is not None:
                 await self._client.aclose()
+                self._client = None
 
 
 # Lookups run as steps of the conversation itself (instead of a separate gptme
