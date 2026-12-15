@@ -440,7 +440,9 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
        id (the Claude Code / Codex id its ``trajectory_path`` is named by); it
        then resolves to that record's session_id.
        When the trailer names a session not present in ``windows`` the metadata
-       fields are left None but ``session_id`` is still set.
+       fields are left None and ``confidence`` is downgraded to ``unmatched``:
+       the trailer still identifies the session id, but no loaded record backs
+       it, and a shared harness-native (launcher) id names no session at all.
     2. Exact window match (distance == 0):
        - Exactly one window → ``exact`` / ``commit-window`` (unchanged behaviour).
        - Two or more windows → ``ambiguous`` / ``commit-window``; ``session_id``
@@ -464,7 +466,7 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
             native_matches[0] if len(native_matches) == 1 else None
         )
         att.method = "trailer"
-        att.confidence = "exact"
+        att.confidence = "exact" if matching else "unmatched"
         att.session_id = att.trailer_session_id
         if matching:
             _fill_from_window(att, matching)

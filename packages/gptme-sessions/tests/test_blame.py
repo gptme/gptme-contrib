@@ -505,7 +505,7 @@ def test_attribute_trailer_wins_over_window():
     attribute(a, [w])
     assert a.session_id == "trailer-sess"
     assert a.method == "trailer"
-    assert a.confidence == "exact"
+    assert a.confidence == "unmatched"
     # Window metadata should not bleed through when trailer names unknown session
     assert a.category is None
     assert a.model is None
@@ -531,7 +531,22 @@ def test_attribute_trailer_no_window():
     attribute(a, [])
     assert a.session_id == "orphan-sess"
     assert a.method == "trailer"
-    assert a.confidence == "exact"
+    assert a.confidence == "unmatched"
+    assert a.category is None
+
+
+def test_attribute_shared_native_trailer_is_not_exact():
+    """An inherited launcher id shared by several records names no session."""
+    w1 = _window(session_id="bob-aaaa")
+    w1.harness_session_id = "launcher-uuid"
+    w2 = _window(session_id="bob-bbbb")
+    w2.harness_session_id = "launcher-uuid"
+    a = _att("2026-06-01T08:00:00+00:00")
+    a.trailer_session_id = "launcher-uuid"
+    attribute(a, [w1, w2])
+    assert a.method == "trailer"
+    assert a.confidence == "unmatched"
+    assert a.session_id == "launcher-uuid"
     assert a.category is None
 
 
