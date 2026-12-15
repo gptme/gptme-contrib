@@ -4,6 +4,7 @@ import sqlite3
 import pytest
 
 from gptme_sessions.prompt_attention import Attention
+from gptme_sessions.prompt_cli import prompt_report
 
 
 def ts(second: int) -> str:
@@ -61,7 +62,8 @@ def test_export_requires_one_matching_device(tmp_path):
         Attention.from_file(path)
 
 
-def test_database(tmp_path):
+@pytest.fixture
+def database(tmp_path):
     path = tmp_path / "local.db"
     db = sqlite3.connect(path)
     db.executescript("""
@@ -79,7 +81,41 @@ def test_database(tmp_path):
     )
     db.commit()
     db.close()
-    aw = Attention.from_file(path, since=ts(8))
+    return path
+
+
+def test_database(database):
+    aw = Attention.from_file(database, since=ts(8))
     assert aw.match(ts(1)) == "unknown"
     assert aw.match(ts(8)) == "active-terminal"
     assert aw.match(ts(15)) == "unknown"
+
+
+@pytest.mark.parametrize("later_human", [False, True])
+def test_weak_sources_have_activity_even_before_first_human(tmp_path, database, later_human):
+    f = tmp_path / "cc.jsonl"
+    rows = [
+        {"type": "user", "message": {"content": "first"}, "timestamp": ts(1)},
+        {
+            "type": "user",
+            "message": {"content": "next"},
+            "timestamp": ts(7),
+            "promptSource": "typed",
+        },
+    ]
+    if later_human:
+        rows.append(
+            {
+                "type": "user",
+                "message": {"content": "later"},
+                "timestamp": "2026-01-01T10:04:00Z",
+                "turnOrigin": "human",
+            }
+        )
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out = prompt_report((f,), aw_file=database)
+    groups = {g["source"]: g for g in out["groups"]}
+    assert groups["unknown"]["at_submission"] == {"active-other": 1}
+    assert groups["likely"]["at_submission"] == {"active-terminal": 1}
+    assert out["activity"]["at_submission"] == ({"unknown": 1} if later_human else {})
+    assert out["activity"]["terminal_seconds_in_preceding_minute_union"] is None

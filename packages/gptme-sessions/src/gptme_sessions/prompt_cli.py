@@ -250,27 +250,30 @@ def prompt_report(
         ],
     }
     if aw_file:
-        human = [p for (_, s, _), items in groups.items() if s in ("human", "reply") for p in items]
-        stamps = [t for p in human if (t := _time(p)) is not None]
-        if stamps:
-            aw = Attention.from_file(
+        # Fetch activity for every reported input, even if none has strong
+        # provenance. Only explicit human submissions and structured replies
+        # contribute to the combined attention estimate.
+        sources = ("human", "reply", "likely", "unknown")
+        inputs = [p for (_, s, _), items in groups.items() if s in sources for p in items]
+        stamps = [t for p in inputs if (t := _time(p)) is not None]
+        aw = (
+            Attention.from_file(
                 aw_file, host=aw_host, since=(min(stamps) - timedelta(seconds=61)).isoformat()
             )
-            report["activity"] = _activity(human, aw)
-            replies = [p for p in human if p.question or p.source == "reply"]
-            report["reply_activity"] = _activity(replies, aw)
-            # Keep weak or missing source labels separate even with perfect
-            # focus evidence. A terminal may belong to a different session.
-            for group in report["groups"]:
-                if group["source"] in ("likely", "unknown", "human", "reply"):
-                    group["at_submission"] = dict(
-                        Counter(
-                            aw.match(p.timestamp)
-                            for p in groups[group["harness"], group["source"], ""]
-                        )
+            if stamps
+            else Attention([])
+        )
+        human = [p for p in inputs if p.source in ("human", "reply")]
+        report["activity"] = _activity(human, aw)
+        replies = [p for p in human if p.question or p.source == "reply"]
+        report["reply_activity"] = _activity(replies, aw)
+        for group in report["groups"]:
+            if group["source"] in sources:
+                group["at_submission"] = dict(
+                    Counter(
+                        aw.match(p.timestamp) for p in groups[group["harness"], group["source"], ""]
                     )
-        else:
-            report["activity"] = {"at_submission": {"unknown": len(human)}}
+                )
     return report
 
 
@@ -290,6 +293,8 @@ def render_prompts(report: dict) -> str:
         if g["pasted_words"]:
             lines.append(f"  Excluded {g['pasted_words']:,} marked paste words")
         lines.append("  Evidence · " + counts(g["evidence"]))
+        if g.get("at_submission"):
+            lines.append("  Activity at submission · " + counts(g["at_submission"]))
         for key, label in (
             ("topic_words", "Topic words"),
             ("style_cues", "Prompts with cues"),
@@ -319,7 +324,8 @@ def render_prompts(report: dict) -> str:
     if "activity" in report:
         a = report["activity"]
         lines.append(
-            "\nHuman-labelled inputs and structured replies · " + counts(a["at_submission"])
+            "\nHuman-labelled inputs and structured replies · "
+            + (counts(a["at_submission"]) or "none")
         )
         seconds = a.get("terminal_seconds_in_preceding_minute_union")
         if seconds is not None:
