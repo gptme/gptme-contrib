@@ -35,6 +35,7 @@ import queue
 import re
 import socket
 import threading
+import urllib.request
 from importlib.util import find_spec
 
 from gptme.tools.base import ToolSpec
@@ -57,6 +58,9 @@ port = 8765
 # gradio service and can take well over the old hardcoded 10s, especially on a
 # cold start. Configurable via GPTME_TTS_TIMEOUT.
 DEFAULT_REQUEST_TIMEOUT = 30.0
+
+# The /health probe runs at startup, so keep it short.
+_HEALTH_TIMEOUT = 1.0
 
 
 def _request_timeout() -> float:
@@ -124,13 +128,36 @@ def is_available() -> bool:
         # No local server needed — just an API key.
         return bool(_get_openrouter_api_key())
 
-    # server backend: available if a server is running on localhost:8765
+    return _server_status() == "ok"
+
+
+# Set after the TTS server fails a request: the rest of the session skips server
+# TTS instead of retrying (and logging) once per queued sentence.
+_server_failed = False
+
+
+def _server_status() -> str:
+    """Classify host:port: 'ok' (tts_server.py), 'absent' or 'not_tts'.
+
+    A TCP connect alone accepts any service on the port, so ask GET /health,
+    which tts_server.py answers with JSON ``{"status": "healthy", ...}``.
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        server_available = sock.connect_ex((host, port)) == 0
+        if sock.connect_ex((host, port)) != 0:
+            return "absent"
     finally:
         sock.close()
-    return server_available
+    try:
+        with urllib.request.urlopen(
+            f"http://{host}:{port}/health", timeout=_HEALTH_TIMEOUT
+        ) as resp:
+            body = json.loads(resp.read())
+    except Exception:
+        return "not_tts"
+    if isinstance(body, dict) and body.get("status") == "healthy":
+        return "ok"
+    return "not_tts"
 
 
 def init() -> ToolSpec:
@@ -158,6 +185,8 @@ def init() -> ToolSpec:
             console.log(f"Using TTS{suffix}")
     elif _backend() == "openrouter":
         console.log("TTS disabled: OPENROUTER_API_KEY not set")
+    elif has_tts_imports and _server_status() == "not_tts":
+        console.log(f"TTS disabled: the service on {host}:{port} is not a TTS server")
     else:
         console.log("TTS disabled: server not available")
     return tool
@@ -420,6 +449,9 @@ def clean_for_speech(content: str) -> str:
 
 def _synthesize_server(chunk: str):
     """Synthesize a chunk via the local tts_server.py. Returns (sample_rate, data)."""
+    global _server_failed
+    if _server_failed:
+        return None
     try:
         import requests
         import scipy.io.wavfile as wavfile
@@ -446,13 +478,16 @@ def _synthesize_server(chunk: str):
         )
         return None
     except requests.exceptions.ConnectionError:
-        log.warning(f"TTS server unavailable at {url}")
+        _server_failed = True
+        log.warning(f"TTS server unavailable at {url}; TTS off for this session")
         return None
 
     if response.status_code != 200:
-        log.error(f"TTS server returned status {response.status_code}")
-        if response.content:
-            log.error(f"Error content: {response.content.decode()} for {chunk}")
+        _server_failed = True
+        log.error(
+            f"TTS server returned status {response.status_code}; "
+            "TTS off for this session"
+        )
         return None
 
     return wavfile.read(io.BytesIO(response.content))
@@ -653,7 +688,8 @@ def speak(text, block=False, interrupt=True, clean=True):
     if clean:
         text = clean_for_speech(text).strip()
 
-    log.info(f"Speaking text ({len(text)} chars)")
+    # debug, not info: an info line lands inside the streamed CLI response.
+    log.debug(f"Speaking text ({len(text)} chars)")
 
     # Stop current speech if requested
     if interrupt:
