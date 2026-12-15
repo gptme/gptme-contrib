@@ -133,6 +133,28 @@ def test_force_push_spellings_detected(repos, command):
     assert decision.violation is not None, command
 
 
+def _core_has(module: str, name: str, attr: str | None = None) -> bool:
+    import importlib
+
+    try:
+        obj = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError):
+        return False
+    return attr is None or hasattr(obj, attr)
+
+
+# The hook can only deny on gptme 0.37+ (ToolExecutePreData.deny), and only
+# follows a cd made in an earlier call where current_workspace() exists.
+_needs_deny = pytest.mark.skipif(
+    not _core_has("gptme.hooks.types", "ToolExecutePreData", "deny"),
+    reason="needs gptme 0.37+ deny()",
+)
+_needs_current_workspace = pytest.mark.skipif(
+    not _core_has("gptme.util.workspace", "current_workspace"),
+    reason="needs gptme current_workspace()",
+)
+
+
 def _pre(tool_use, workspace):
     from gptme.hooks.types import ToolExecutePreData
 
@@ -141,6 +163,8 @@ def _pre(tool_use, workspace):
     return data
 
 
+@_needs_deny
+@_needs_current_workspace
 @pytest.mark.parametrize("command", ["git push --force", "gh pr merge 1175 --squash"])
 def test_hook_follows_persistent_shell_cwd(repos, monkeypatch, command):
     """A `cd` in an earlier call moved the shell; data.workspace did not move.
@@ -156,6 +180,7 @@ def test_hook_follows_persistent_shell_cwd(repos, monkeypatch, command):
     assert data.denied, command
 
 
+@_needs_deny
 def test_hook_tool_format_cd(repos, monkeypatch):
     from gptme.tools.base import ToolUse
 
