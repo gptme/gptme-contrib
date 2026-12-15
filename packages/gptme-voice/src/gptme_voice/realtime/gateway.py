@@ -68,7 +68,11 @@ END_RETRY_SECONDS = 2 * 60 * 60.0
 END_MAX_RETRY_DELAY = 60.0
 # Release reports still retrying; held so the tasks are not garbage collected
 # when the call that scheduled them is gone.
-_pending_ends: set[asyncio.Task[bool]] = set()
+# Releases in flight, by call id. Capped: a redeem outage turns every
+# unauthenticated ?ticket= connection into a retrying release, and the cap keeps
+# that load bounded. Past it the release is dropped (its hold expires on its own).
+MAX_PENDING_ENDS = 256
+_pending_ends: dict[str, asyncio.Task[bool]] = {}
 
 
 class TicketRejected(Exception):
@@ -265,9 +269,23 @@ async def report_call_end(
 
 def schedule_call_end(url: str, service_token: str, call_id: str) -> None:
     """Release *call_id* in the background; the task outlives the call."""
+    if call_id in _pending_ends:
+        return
+    if len(_pending_ends) >= MAX_PENDING_ENDS:
+        logger.error(
+            "Gateway call end for %s dropped: %d releases already pending; its "
+            "hold stays until it expires",
+            call_id,
+            len(_pending_ends),
+        )
+        return
     task = asyncio.create_task(report_call_end(url, service_token, call_id))
-    _pending_ends.add(task)
-    task.add_done_callback(_pending_ends.discard)
+    _pending_ends[call_id] = task
+    task.add_done_callback(
+        lambda t: _pending_ends.pop(call_id, None)
+        if _pending_ends.get(call_id) is t
+        else None
+    )
 
 
 async def heartbeat(

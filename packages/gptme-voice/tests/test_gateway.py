@@ -440,6 +440,40 @@ def test_gateway_does_not_release_a_refused_ticket(
     assert released == []
 
 
+def test_schedule_call_end_dedupes_and_caps_pending_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A redeem outage turns every arbitrary ?ticket= into a release: bound it."""
+    started: list[str] = []
+
+    async def _run() -> None:
+        gate = asyncio.Event()
+
+        async def _report(url: str, token: str, call_id: str, **_k) -> bool:
+            started.append(call_id)
+            await gate.wait()
+            return True
+
+        monkeypatch.setattr(gw, "report_call_end", _report)
+        monkeypatch.setattr(gw, "MAX_PENDING_ENDS", 3)
+        gw._pending_ends.clear()
+        for cid in ["a", "a", "b", "c", "d", "e"]:
+            gw.schedule_call_end("http://op/end", "svc", cid)
+        await asyncio.sleep(0)
+        assert sorted(gw._pending_ends) == ["a", "b", "c"]  # "a" once; d, e dropped
+        assert sorted(started) == ["a", "b", "c"]
+        gate.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert gw._pending_ends == {}
+        gw.schedule_call_end("http://op/end", "svc", "d")  # capacity is back
+        assert list(gw._pending_ends) == ["d"]
+        gate.set()
+        await asyncio.sleep(0)
+
+    asyncio.run(_run())
+
+
 def test_usage_counts_splits_audio_and_text_and_tolerates_totals_only() -> None:
     assert gw.usage_counts(_GA_USAGE) == {
         "input_tokens": 100,
