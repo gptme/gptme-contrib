@@ -64,7 +64,13 @@ def record_session_brief(
     try:
         # Resolve the state dir itself (macOS /tmp is a symlink); briefs/ is
         # still opened without following links.
-        fd = open_receipt_directory(Path(os.path.realpath(state_dir)) / BRIEFS_DIRNAME)
+        resolved_state_dir = Path(os.path.realpath(state_dir))
+        # The server may have created this directory under a permissive umask.
+        # Verify ownership and tighten it before it becomes briefs/' ancestor;
+        # this also repairs state directories from earlier server versions.
+        state_fd = open_receipt_directory(resolved_state_dir)
+        os.close(state_fd)
+        fd = open_receipt_directory(resolved_state_dir / BRIEFS_DIRNAME)
     except OSError as exc:
         logger.warning("Session brief directory unavailable: %s", exc)
     try:

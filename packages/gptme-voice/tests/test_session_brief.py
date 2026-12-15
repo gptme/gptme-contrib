@@ -141,6 +141,46 @@ def test_on_call_end_archives_session_and_round_trips_through_recent(
         assert (tmp_path / session["brief"]).is_file()
 
 
+@pytest.mark.parametrize("umask", [0o002, 0o000, 0o022])
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_server_created_state_dir_snapshots_call_under_permissive_umask(
+    tmp_path, monkeypatch, umask, preexisting
+) -> None:
+    state_dir = tmp_path / "call-state"
+    if preexisting:
+        state_dir.mkdir()
+        state_dir.chmod(0o777 & ~umask)
+    monkeypatch.setenv("GPTME_VOICE_STATE_DIR", str(state_dir))
+    previous_umask = os.umask(umask)
+    try:
+        server = VoiceServer(workspace=str(tmp_path))
+    finally:
+        os.umask(previous_umask)
+    assert server.state_dir == state_dir
+    server.post_call_command = None
+    cfg = SessionConfig(
+        instructions="The session instructions.",
+        initial_response_instructions="The first response instructions.",
+    )
+    asyncio.run(
+        server._on_call_end(
+            caller_id="+46700000093",
+            source="local",
+            transcript=[TranscriptTurn(role="user", text="Hello")],
+            metadata={},
+            session_config=cfg,
+        )
+    )
+    loaded = server._load_recent_call("+46700000093")
+    assert loaded is not None and loaded.session is not None
+    for key, text in (
+        ("brief", cfg.instructions),
+        ("initial_response_brief", cfg.initial_response_instructions),
+    ):
+        assert (state_dir / loaded.session[key]).read_text() == text
+    assert state_dir.stat().st_mode & 0o777 == 0o700
+
+
 def test_record_without_session_keeps_the_old_payload_shape(tmp_path) -> None:
     server = VoiceServer(workspace=str(tmp_path))
     server.state_dir = tmp_path
