@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pytest
 from gptme.hooks import HookType, clear_hooks, get_hooks
 from gptme.plugins.plugin import GptmePlugin
 from gptme_action_receipts import plugin
@@ -198,6 +199,26 @@ class TestDefaultLedgerPath:
         assert str(mod._DEFAULT_LEDGER) == str(tmp_path / "gptme" / "receipts.jsonl")
 
 
+@dataclass
+class _MockDenyingPreData(_MockPreData):
+    """Pre-data with the gptme 0.37+ deny seam, independent of installed gptme."""
+
+    denials: list[str] = field(default_factory=list)
+
+    def deny(self, reason: str) -> None:
+        self.denials.append(reason)
+
+    @property
+    def denied(self) -> bool:
+        return bool(self.denials)
+
+
+def _core_has_deny() -> bool:
+    from gptme.hooks.types import ToolExecutePreData
+
+    return hasattr(ToolExecutePreData, "deny")
+
+
 class TestDeniedCalls:
     """Block mode denies the call, and receipts record whether it was denied."""
 
@@ -216,10 +237,8 @@ class TestDeniedCalls:
         return [json.loads(line) for line in lines]
 
     def test_block_mode_denies_out_of_scope_call(self, tmp_path, monkeypatch):
-        from gptme.hooks.types import ToolExecutePreData
-
         self._scope(tmp_path, monkeypatch, "block")
-        data = ToolExecutePreData(tool_use=_MockToolUse("shell", self._MERGE))  # type: ignore[arg-type]
+        data = _MockDenyingPreData(tool_use=_MockToolUse("shell", self._MERGE))
         list(_receipt_pre(data))
 
         assert data.denied
@@ -227,25 +246,33 @@ class TestDeniedCalls:
         assert self._receipts(tmp_path)[0]["denied"] is True
 
     def test_warn_mode_does_not_deny(self, tmp_path, monkeypatch):
-        from gptme.hooks.types import ToolExecutePreData
-
         self._scope(tmp_path, monkeypatch, "warn")
-        data = ToolExecutePreData(tool_use=_MockToolUse("shell", self._MERGE))  # type: ignore[arg-type]
+        data = _MockDenyingPreData(tool_use=_MockToolUse("shell", self._MERGE))
         list(_receipt_pre(data))
 
         assert not data.denied
         assert self._receipts(tmp_path)[0]["denied"] is False
 
     def test_receipt_marks_call_denied_by_earlier_hook(self, tmp_path, monkeypatch):
-        from gptme.hooks.types import ToolExecutePreData
-
         self._scope(tmp_path, monkeypatch, "warn")
-        data = ToolExecutePreData(tool_use=_MockToolUse("shell", "ls"))  # type: ignore[arg-type]
+        data = _MockDenyingPreData(tool_use=_MockToolUse("shell", "ls"))
         data.deny("guardrail")
         list(_receipt_pre(data))
 
         assert self._receipts(tmp_path)[0]["denied"] is True
 
+    def test_block_mode_without_deny_seam_does_not_crash(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # gptme < 0.37 has no deny(): the violation is logged, not raised.
+        self._scope(tmp_path, monkeypatch, "block")
+        data = _MockPreData(tool_use=_MockToolUse("shell", self._MERGE))
+        list(_receipt_pre(data))
+
+        assert self._receipts(tmp_path)[0]["denied"] is False
+        assert "call not blocked" in caplog.text
+
+    @pytest.mark.skipif(not _core_has_deny(), reason="needs gptme 0.37+ deny()")
     def test_blocked_call_does_not_execute(self, tmp_path, monkeypatch):
         from gptme.hooks import HookRegistry, get_registry, set_registry
         from gptme.message import Message
