@@ -76,6 +76,8 @@ def _foreign_trailer_traj_deliverables(
     session_id: str | None,
     commit_trailers: Mapping[str, Sequence[str]] | None,
     session_aliases: Sequence[str | None] = (),
+    repo_candidates: Mapping[str, list[str]],
+    trajectory_details: Sequence[Any],
 ) -> set[str]:
     """Trajectory commit entries whose Git-Session-Id names only other sessions.
 
@@ -89,13 +91,36 @@ def _foreign_trailer_traj_deliverables(
         return set()
     own = own_session_ids(session_id, session_aliases)
     foreign: set[str] = set()
+    cache: dict[str, str | None] = {}
+    observed = {
+        d["value"]: d
+        for d in trajectory_details
+        if isinstance(d, dict) and isinstance(d.get("value"), str)
+    }
     for entry in traj_deliverables:
+        if observed.get(entry, {}).get("kind") not in (None, "commit", "merge_commit"):
+            continue
         for prefix in _extract_traj_sha_prefixes([entry]):
+            matches = [sha for sha in commit_trailers if sha.startswith(prefix)]
+            # A sibling and our own commit can share an abbreviation.
+            # Only narrow the search if a recorded checkout identifies a match.
+            if len(matches) > 1 and entry in observed:
+                recorded = [
+                    sha
+                    for sha in matches
+                    if any(
+                        _detail_repo_allows(observed[entry], repo, cache)
+                        for repo in repo_candidates.get(sha, [])
+                    )
+                ]
+                if recorded:
+                    matches = [
+                        sha for sha in matches if sha in recorded or sha not in repo_candidates
+                    ]
             ids = {
                 str(v).strip().lower()
-                for full, values in commit_trailers.items()
-                if full.lower().startswith(prefix)
-                for v in values or []
+                for sha in matches
+                for v in commit_trailers[sha] or []
                 if str(v).strip()
             }
             if ids and not (own & ids):
@@ -158,9 +183,9 @@ def _project_repo_commits(
 ) -> list[dict[str, Any]]:
     """Resolve the object before assigning its repo. Never edit the raw signals."""
     cache: dict[str, str | None] = {}
-    represented: set[str] = set()
-    projected: list[dict[str, Any]] = []
-    standalone: list[dict[str, Any]] = []
+    observations: dict[str, list[dict[str, Any]]] = {}
+    projected: list[dict[str, Any] | str] = []
+    standalone: dict[str, dict[str, Any]] = {}
     caller = {"source": "caller", "validation": "git_session_id_trailer"}
 
     def owned(detail: dict[str, Any], sha: str, repos: list[str]) -> dict[str, Any]:
@@ -173,6 +198,9 @@ def _project_repo_commits(
 
     for detail in details:
         value = detail["value"]
+        if detail.get("kind") not in (None, "commit", "merge_commit"):
+            projected.append(detail)
+            continue
         prefix = detail.get("sha") or parse_commit_deliverable(value)[0]
         if not isinstance(prefix, str) or not prefix:
             projected.append(detail)
@@ -195,7 +223,7 @@ def _project_repo_commits(
                 evidence=caller,
                 kind="commit",
             )
-            standalone.append(owned(extra, value, repos))
+            standalone[value] = owned(extra, value, repos)
         elif len(matches) > 1:
             # Several distinct commits share the prefix. Keep each full SHA
             # below, leaving the ambiguous observation in raw signals only.
@@ -208,20 +236,34 @@ def _project_repo_commits(
                 other.startswith(prefix) and other not in discoveries for other in trailers or {}
             ):
                 continue
-            detail = owned(detail, sha, repos)
-            if value == sha:
-                evidence = detail.get("evidence")
-                if isinstance(evidence, Mapping) and evidence.get("source") == "caller":
-                    detail["evidence"] = caller.copy()
-                    standalone.append(detail)
-                    continue
-            if sha in represented:
-                continue
-            represented.add(sha)
+            evidence = detail.get("evidence")
+            if (
+                value == sha
+                and isinstance(evidence, Mapping)
+                and evidence.get("source") == "caller"
+            ):
+                standalone[sha] = owned({**detail, "evidence": caller.copy()}, sha, repos)
+            else:
+                if sha not in observations:
+                    projected.append(sha)
+                observations.setdefault(sha, []).append(owned(detail, sha, repos))
+            continue
         projected.append(detail)
 
-    # Suppression and enrichment share exactly the same identity decision.
-    return projected + [d for d in standalone if d["sha"] not in represented]
+    def resolve(sha: str) -> dict[str, Any]:
+        # A later block can identify a checkout or contradict an earlier block.
+        # Avoid selecting one mirror just because it happened to appear first.
+        entries = observations[sha]
+        specific = [d for d in entries if d.get("repo")]
+        if len({d["repo"] for d in specific}) > 1:
+            raw = build_deliverable_detail(
+                sha, provenance_class="session_trailer_owned", evidence=caller
+            )
+            return owned(raw, sha, discoveries[sha])
+        return min(specific or entries, key=lambda d: d["value"])
+
+    result = [resolve(d) if isinstance(d, str) else d for d in projected]
+    return result + [d for sha, d in standalone.items() if sha not in observations]
 
 
 def _placeholders_superseded_by_trailers(
@@ -1005,6 +1047,7 @@ def post_session(
                 slugs = discovered_repos.setdefault(sha.lower(), [])
                 if not any(r.lower() == repo.lower() for r in slugs):
                     slugs.append(repo)
+    repo_candidates = discovered_repos
     if discovered_repos and session_id:
         # An explicit contradictory trailer is stronger than caller discovery.
         discovered_repos = {
@@ -1033,6 +1076,8 @@ def post_session(
         session_id=session_id,
         commit_trailers=commit_trailers,
         session_aliases=own_aliases,
+        repo_candidates=repo_candidates,
+        trajectory_details=traj_deliverable_details or [],
     )
     if foreign_traj:
         logger.warning(

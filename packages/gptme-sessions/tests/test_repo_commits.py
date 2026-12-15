@@ -353,10 +353,11 @@ def _post_with_observed_commit(
     evidence: dict[str, Any],
     repo_commits: dict[str, list[str]],
     commit_trailers: dict[str, list[str]] | None = None,
+    kind: str = "commit",
 ):
     """Run post_session on a trajectory commit detail built by the real builder."""
     detail = build_deliverable_detail(
-        value, kind="commit", provenance_class="session_committed", evidence=evidence
+        value, kind=kind, provenance_class="session_committed", evidence=evidence
     )
     trajectory = tmp_path / "trajectory.jsonl"
     trajectory.touch()
@@ -637,3 +638,68 @@ def test_case_variants_of_one_slug_are_not_mirrors(tmp_path: Path):
     (detail,) = result.record.deliverable_details
     assert detail["repo"].lower() == "org/a"
     assert "repo_candidates" not in detail
+
+
+def test_sibling_checkout_with_shared_prefix_is_excluded(tmp_path: Path):
+    first, second = "abc1234" + "a" * 33, "abc1234" + "b" * 33
+    result = _post_with_observed_commit(
+        tmp_path,
+        "work (abc1234)",
+        {"source": "trajectory", "repo": "org/b"},
+        {"org/a": [first], "org/b": [second]},
+        {second: ["sibling"]},
+    )
+    assert result.record.deliverables == [first]
+    assert result.signals["deliverables"] == ["work (abc1234)"]
+
+
+@pytest.mark.parametrize("second", [None, "org/b"])
+def test_mirrored_observations_resolve_together(tmp_path: Path, second):
+    sha = "a" * 40
+    trajectory = tmp_path / "trajectory.jsonl"
+    trajectory.touch()
+    details = [
+        build_deliverable_detail(
+            f"work ({sha[:length]})",
+            provenance_class="session_committed",
+            evidence={"source": "trajectory", "repo": repo},
+        )
+        for length, repo in [(7, "org/a"), (10, second)]
+    ]
+    for ordered in [details, details[::-1]]:
+        values = [d["value"] for d in ordered]
+        signals = {
+            "deliverables": values,
+            "git_commits": values,
+            "deliverable_details": ordered,
+            "productive": True,
+            "grade": 0.6,
+        }
+        with patch("gptme_sessions.post_session.extract_from_path", return_value=signals):
+            result = post_session(
+                store=SessionStore(sessions_dir=tmp_path / "sessions"),
+                harness="gptme",
+                model="test",
+                session_id="own",
+                trajectory_path=trajectory,
+                repo_commits={"org/b": [sha], "org/a": [sha]},
+            )
+        (detail,) = result.record.deliverable_details
+        if second:
+            assert "repo" not in detail
+            assert detail["repo_candidates"] == ["org/a", "org/b"]
+            assert detail["evidence"]["source"] == "caller"
+        else:
+            assert detail["repo"] == "org/a"
+            assert detail["evidence"]["repo"] == "org/a"
+
+
+def test_sha_like_filename_cannot_consume_a_discovery(tmp_path: Path):
+    sha = "a" * 40
+    result = _post_with_observed_commit(
+        tmp_path, sha[:7], {"source": "trajectory"}, {"org/a": [sha]}, kind="file"
+    )
+    observed, discovery = result.record.deliverable_details
+    assert observed["kind"] == "file"
+    assert "sha" not in observed
+    assert discovery["sha"] == sha
