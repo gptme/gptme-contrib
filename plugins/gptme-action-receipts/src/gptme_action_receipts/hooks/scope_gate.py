@@ -297,9 +297,102 @@ def _git_action(
     return "force_push_repos", _parse_repo_from_url(url) if url else None
 
 
+# ``gh api`` reaches the same REST/GraphQL operations as ``gh pr merge``,
+# ``gh repo delete`` and ``gh release delete``; without these the allowlists
+# were bypassed by spelling the call as an API request (shell or gh tool).
+_GH_API_VALUE_FLAGS = {
+    "-X": "method",
+    "--method": "method",
+    "-f": "field",
+    "--raw-field": "field",
+    "-F": "field",
+    "--field": "field",
+    "--input": "input",
+    "-H": None,
+    "--header": None,
+    "-q": None,
+    "--jq": None,
+    "-t": None,
+    "--template": None,
+    "--hostname": None,
+    "-p": None,
+    "--preview": None,
+    "--cache": None,
+}
+_GH_API_REST = [
+    # (method, path regex after optional leading "/" or api.github.com, scope)
+    ("PUT", r"repos/([^/]+/[^/]+)/pulls/[^/]+/merge/?", "merge_repos"),
+    ("POST", r"repos/([^/]+/[^/]+)/merges/?", "merge_repos"),
+    ("DELETE", r"repos/([^/]+/[^/]+)/?", "repo_delete"),
+    ("DELETE", r"repos/([^/]+/[^/]+)/releases/[^/]+/?", "release_delete"),
+]
+_GH_API_GRAPHQL_MERGE = re.compile(
+    r"\b(?:mergePullRequest|enablePullRequestAutoMerge)\b"
+)
+
+
+def _gh_api_action(
+    args: list[str], cwd: Cwd, env: dict[str, str]
+) -> tuple[str, str | None] | None:
+    """(scope_key, repo) for a ``gh api`` call that merges or deletes."""
+    method, endpoint, fields, has_input = None, None, [], False
+    i = 0
+    while i < len(args):
+        word = args[i]
+        opt, eq, value = word.partition("=")
+        kind = _GH_API_VALUE_FLAGS.get(opt, "?") if opt.startswith("-") else "?"
+        if kind == "?" and word[:2] in ("-X", "-f", "-F") and len(word) > 2:
+            opt, eq, value, kind = (
+                word[:2],
+                "=",
+                word[2:],
+                _GH_API_VALUE_FLAGS[word[:2]],
+            )
+        if kind != "?":
+            if not eq:
+                value = args[i + 1] if i + 1 < len(args) else ""
+                i += 1
+            if kind == "method":
+                method = value.upper()
+            elif kind == "field":
+                fields.append(value)
+            elif kind == "input":
+                has_input = True
+        elif not word.startswith("-") and endpoint is None:
+            endpoint = word
+        i += 1
+    if endpoint is None:
+        return None
+    path = re.sub(r"^(?:https?://api\.github\.com)?/*", "", endpoint).split("?")[0]
+    if path == "graphql":
+        if any(_GH_API_GRAPHQL_MERGE.search(f) for f in fields):
+            # A node ID names no repo the gate can check.
+            return "merge_repos", _UNRESOLVED.format("gh api graphql mergePullRequest")
+        return None
+    method = method or ("POST" if fields or has_input else "GET")
+    for want, pattern, scope_key in _GH_API_REST:
+        m = re.fullmatch(pattern, path)
+        if method != want or not m:
+            continue
+        repo = m.group(1)
+        if "{" in repo or "$" in repo:
+            # gh fills {owner}/{repo} from GH_REPO or the checkout it runs in.
+            if "$" in repo:
+                return scope_key, _UNRESOLVED.format(endpoint)
+            if env.get("GH_REPO"):
+                return scope_key, env["GH_REPO"]
+            if isinstance(cwd, str):
+                return scope_key, cwd
+            return scope_key, _gh_default_repo(cwd) if cwd is not None else None
+        return scope_key, repo
+    return None
+
+
 def _gh_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
+    if len(words) > 1 and words[1] == "api":
+        return _gh_api_action(words[2:], cwd, env)
     flag_repo, positionals, i = None, [], 1
     while i < len(words):
         word = words[i]
