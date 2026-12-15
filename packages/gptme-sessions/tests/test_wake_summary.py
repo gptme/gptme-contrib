@@ -222,8 +222,10 @@ def test_sync_signals_backfills_wake_summary_for_known_cc_record(
 ) -> None:
     """A CC record with known outcome and full usage still gets wake_summary.
 
-    Real extraction, no stubs: the record is what a pre-wake_summary sync left
-    in the store, so none of the other re-extract triggers fire.
+    Real extraction of the one CC trajectory: the record is what a
+    pre-wake_summary sync left in the store, so none of the other re-extract
+    triggers fire. Discovery is stubbed for every harness so the host's real
+    sessions never enter the run.
     """
     import sys
 
@@ -235,6 +237,8 @@ def test_sync_signals_backfills_wake_summary_for_known_cc_record(
     monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [traj])
     monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
     monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.cli.discover_pi_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.cli.discover_agy_sessions", lambda *a, **kw: [])
 
     store = SessionStore(sessions_dir=tmp_path / "sessions")
     record = SessionRecord(
@@ -252,7 +256,9 @@ def test_sync_signals_backfills_wake_summary_for_known_cc_record(
     monkeypatch.setattr(sys, "argv", argv)
     assert main() == 0
 
-    loaded = store.load_all()[0]
+    records = store.load_all()
+    assert len(records) == 1
+    loaded = records[0]
     assert loaded.wake_summary is not None
     assert loaded.wake_summary["noop_wakes"] == 1
 
