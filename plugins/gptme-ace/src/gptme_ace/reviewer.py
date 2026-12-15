@@ -155,7 +155,8 @@ class DeltaReviewer:
                 raise ReviewerError(f"Delta {delta_id} has already been applied")
             raise ReviewerError(f"Delta {delta_id} not found in pending/")
 
-        return json.loads(delta_path.read_text())
+        delta: dict = json.loads(delta_path.read_text())
+        return delta
 
     def list_pending_deltas(self) -> list[str]:
         """List all pending delta IDs"""

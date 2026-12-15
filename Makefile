@@ -1,4 +1,4 @@
-.PHONY: help test typecheck typecheck-coverage typecheck-scripts test-packages test-changed-packages typecheck-packages typecheck-fast test-plugin test-plugins test-integration test-unit check-names list-packages list-plugins
+.PHONY: help test typecheck typecheck-coverage typecheck-scripts typecheck-plugins test-packages test-changed-packages typecheck-packages typecheck-fast test-plugin test-plugins test-integration test-unit check-names list-packages list-plugins
 
 # Plugins not yet CI-ready (tests exist but weren't validated before dynamic discovery)
 # TODO: Fix these tests and remove from exclude list - see GitHub issue tracking
@@ -47,7 +47,7 @@ test-unit:  ## Run unit tests (tests/ excluding tests/integration/)
 		-n auto \
 		-v
 
-typecheck: typecheck-packages typecheck-scripts  ## Run all type checks
+typecheck: typecheck-packages typecheck-scripts typecheck-plugins  ## Run all type checks
 
 # Hook scripts are consumed by the brain repo through symlinks and typechecked
 # there with gptme-rag importable. Without this target, a signature drift in an
@@ -173,6 +173,27 @@ typecheck-packages:  ## Run mypy for all packages
 			echo "\n=== Typechecking $$(basename $$pkg) ==="; \
 			$(MAKE) -C "$$pkg" typecheck || failed=1; \
 		fi \
+	done; \
+	if [ -n "$$failed" ]; then exit 1; fi
+
+# Plugins are workspace members but were never type-checked: pre-commit mypy
+# excludes plugins/ and typecheck-packages loops over packages/ only, so a
+# StopPropagation(msg) call that silently disabled the action-receipts scope
+# gate shipped despite a plain mypy call-arg error (gptme/gptme-contrib#3262).
+# One pass per plugin src/ with the root mypy config; src/ dirs without Python
+# files are skipped (mypy aborts on an empty target). Needs `uv sync
+# --all-packages` first: with --ignore-missing-imports an absent gptme would
+# pass silently. unused-ignore is off because the installed gptme version and
+# optional deps (faiss, sentence-transformers) decide whether a compat ignore
+# is used, so that error would flip with the environment.
+typecheck-plugins:  ## Run mypy for each plugin's src/
+	@echo "Running typecheck for plugins..."
+	@failed=; \
+	for plugin in $(PLUGIN_DIRS); do \
+		[ -n "$$(find "$$plugin/src" -name '*.py' -print -quit 2>/dev/null)" ] || continue; \
+		echo "\n=== Typechecking $$(basename $$plugin) ==="; \
+		uv run --no-sync --with mypy --with types-PyYAML --with types-requests python -m mypy \
+			--ignore-missing-imports --disable-error-code=unused-ignore "$$plugin/src" || failed=1; \
 	done; \
 	if [ -n "$$failed" ]; then exit 1; fi
 

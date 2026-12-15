@@ -38,7 +38,8 @@ from gptme.hooks import HookType, register_hook
 try:
     from gptme.hooks import current_session_id
 except ImportError:  # pragma: no cover - compatibility fallback for older gptme.
-    current_session_id: ContextVar[str | None] = ContextVar(
+    # Same name and type as the gptme export; only this fallback defines it.
+    current_session_id: ContextVar[str | None] = ContextVar(  # type: ignore[no-redef]
         "current_session_id", default=None
     )
 

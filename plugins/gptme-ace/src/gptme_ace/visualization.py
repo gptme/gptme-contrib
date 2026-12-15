@@ -13,6 +13,7 @@ Part of gptme-ace plugin (Phase 5: Utilities).
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -37,7 +38,7 @@ def _format_datetime(dt: datetime | str | None) -> str:
 
 def _load_deltas(delta_dir: Path) -> list[Delta]:
     """Load all deltas from directory"""
-    deltas = []
+    deltas: list[Delta] = []
     if not delta_dir.exists():
         return deltas
 
@@ -411,6 +412,12 @@ def metrics_quality(ctx: click.Context, days: int, json_output: bool) -> None:
     insights = db.get_insights(since=since)
 
     if json_output:
+        category_counts: dict[str, dict[str, Any]] = {}
+        for insight in insights:
+            cat = insight.category
+            if cat not in category_counts:
+                category_counts[cat] = {"count": 0, "avg_quality": 0}
+            category_counts[cat]["count"] += 1
         output = {
             "period_days": days,
             "total_insights": len(insights),
@@ -421,13 +428,8 @@ def metrics_quality(ctx: click.Context, days: int, json_output: bool) -> None:
             ),
             "actionable_count": sum(1 for i in insights if i.actionable),
             "novel_count": sum(1 for i in insights if i.novel),
-            "by_category": {},
+            "by_category": category_counts,
         }
-        for insight in insights:
-            cat = insight.category
-            if cat not in output["by_category"]:
-                output["by_category"][cat] = {"count": 0, "avg_quality": 0}
-            output["by_category"][cat]["count"] += 1
         click.echo(json.dumps(output, indent=2))
         return
 

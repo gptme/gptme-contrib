@@ -259,6 +259,34 @@ jobs:
             exit 1
           fi
 
+  # mypy over every plugin's src/ (see `make typecheck-plugins`). One job over
+  # all plugins rather than the discovered subset: a plugin type error can come
+  # from a gptme bump in uv.lock as easily as from the plugin's own files.
+  typecheck:
+    name: Plugins / typecheck
+    needs: changes
+    # Always run on push to master; on PRs and in the merge queue, only when
+    # plugin code changed
+    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.plugins == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: uv sync --all-packages
+
+      - name: Run typecheck
+        run: make typecheck-plugins
+
   # Integration tests (only on master push, with API keys). One job: few
   # plugins have tests/integration, and the old one-job-per-plugin matrix
   # spent a runner on every discovered plugin just to print "No integration
@@ -373,7 +401,7 @@ jobs:
   # out on purpose.
   required:
     name: Plugins / required
-    needs: [changes, discover, test]
+    needs: [changes, discover, test, typecheck]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
