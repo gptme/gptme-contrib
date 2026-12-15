@@ -248,15 +248,15 @@ def test_lsp_command_returns_generator():
     """Test that the lsp command returns a generator."""
     from unittest.mock import MagicMock
 
+    from gptme.commands.base import CommandContext
     from gptme_lsp.tools.lsp_tool import _lsp_command
 
-    # Create a mock CommandContext
-    mock_ctx = MagicMock()
-    mock_ctx.args = ["status"]
-    mock_ctx.confirm = lambda *args, **kwargs: True
+    # A real CommandContext: a MagicMock hid that it has no `confirm`, so the
+    # handler crashed with AttributeError on every /lsp call.
+    ctx = CommandContext(args=["status"], full_args="status", manager=MagicMock())
 
     # Call the command and ensure it's a generator
-    result = _lsp_command(mock_ctx)
+    result = _lsp_command(ctx)
     import types
 
     assert isinstance(result, types.GeneratorType)

@@ -1455,12 +1455,8 @@ def _lsp_command(ctx: "CommandContext") -> Generator[Message, None, None]:
         args = ["status"]
 
     # Use the execute function with the parsed args
-    result = execute(
-        code=None,
-        args=args,
-        kwargs=None,
-        confirm=ctx.confirm,
-    )
+    # CommandContext has no confirm; execute() does not need one here.
+    result = execute(code=None, args=args, kwargs=None)
     yield result
 
 
