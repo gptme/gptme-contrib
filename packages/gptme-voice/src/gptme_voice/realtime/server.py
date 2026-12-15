@@ -2222,6 +2222,22 @@ class VoiceServer:
             except BaseException:
                 # No bridge exists yet, so teardown will never release this leg.
                 self._release_call_group_leg(group)
+                self._pending_post_calls.setdefault(caller_id, pending_unit)
+                if not self._active_call_group_legs.get(group):
+                    manifest = self._read_call_group_manifest(group)
+                    if (
+                        manifest
+                        and manifest.get("status") == "open"
+                        and manifest.get("closes_at") is None
+                    ):
+                        try:
+                            self._write_call_group_manifest(
+                                caller_id=caller_id,
+                                call_group_id=group,
+                                record_paths=[],
+                            )
+                        except OSError:
+                            logger.exception("Failed to restore call-group expiry")
                 raise
         return group
 
