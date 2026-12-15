@@ -35,12 +35,16 @@ def config(harness: str, model: str) -> HarnessQuotaConfig:
     )
 
 
+def _cached_price(model: str) -> float:
+    return 0.20 if model in {"gpt-6.1-sol", "gpt-6.2-sol"} else 2.0
+
+
 def test_total_only_uses_subscription_heuristic(
     harness: str, model: str, config: HarnessQuotaConfig
 ) -> None:
     assert estimate_session_cost(
         harness, model, token_count=1_000_000, config=config
-    ) == pytest.approx(2.0)
+    ) == pytest.approx(_cached_price(model))
 
 
 def test_duration_tokens_use_subscription_heuristic(
@@ -50,17 +54,18 @@ def test_duration_tokens_use_subscription_heuristic(
     assert tokens == 60_000
     assert estimate_session_cost(
         harness, model, token_count=tokens, config=config
-    ) == pytest.approx(0.12)
+    ) == pytest.approx(0.06 * _cached_price(model))
 
 
 def test_observed_breakdown_discounts_only_cache_reads(
     harness: str, model: str, config: HarnessQuotaConfig
 ) -> None:
-    # $4 input + $20 output + $4 cache creation + $2 cache reads.
+    # $4 input + $20 output + model-specific cache writes and reads.
     # An inconsistent total must not override the observed breakdown.
     # codex input_tokens already include the 1M cache reads, so its uncached
     # input is 0 and the full-price $4 must not be charged again.
-    expected = 26.0 if harness == "codex" else 30.0
+    write = 5.0 if model in {"gpt-6.1-sol", "gpt-6.2-sol"} else 4.0
+    expected = (20.0 if harness == "codex" else 24.0) + write + _cached_price(model)
     assert estimate_session_cost(
         harness,
         model,
@@ -79,4 +84,4 @@ def test_provider_route_uses_same_cost(
     routed_model = f"openai-subscription/{model}" if harness == "gptme" else model
     assert estimate_session_cost(
         harness, routed_model, cache_read_tokens=1_000_000, config=config
-    ) == pytest.approx(2.0)
+    ) == pytest.approx(_cached_price(model))

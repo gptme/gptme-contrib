@@ -628,6 +628,8 @@ class SessionRecord:
     # Kept at the tail so positional constructors and CSV column order of the
     # earlier fields stay unchanged.
     wake_summary: dict[str, Any] | None = None
+    # Subset of cache_creation_tokens, absent when write duration is unknown.
+    cache_creation_1h_tokens: int | None = None
     # Values ``SessionStore`` invented while loading a row that lacked them
     # (field name -> invented value). ``SessionStore.rewrite`` omits a field
     # whose value is still the invented one, so a legacy id-less row is not

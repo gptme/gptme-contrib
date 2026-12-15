@@ -452,9 +452,11 @@ def harness_cost_rows() -> list[HarnessCostRow]:
 
 
 # --- Cache pricing multipliers ---
-# Anthropic: cache reads = 0.1x input, cache creation = 1.25x input.
+# Legacy provider defaults. Standard short-context exceptions below.
 #   Source: https://docs.anthropic.com/en/docs/about-claude/pricing
-# OpenAI: cached input = 0.5x input, no separate creation cost.
+# OpenAI Sol 6.1 and 6.2: 5% reads and 1.25x standard writes.
+#   https://developers.openai.com/api/docs/models/gpt-6.1-sol
+#   https://developers.openai.com/api/docs/models/gpt-6.2-sol
 #   Source: https://platform.openai.com/docs/pricing
 # OpenRouter/others: configure explicit per-model rates via cache_read_prices.
 # Without a verified rate, retain the regular-input estimate (not a free rate).
@@ -464,7 +466,7 @@ CACHE_READ_MULTIPLIER: dict[str, float] = {
 }
 CACHE_CREATION_MULTIPLIER: dict[str, float] = {
     "anthropic": 1.25,  # Opus/Sonnet cache writes
-    "openai": 1.0,  # OpenAI has no separate cache creation cost
+    "openai": 1.0,
 }
 
 # Map harness keys to cache pricing provider.
@@ -514,11 +516,15 @@ def estimate_session_cost(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     cache_creation_tokens: int | None = None,
+    cache_creation_1h_tokens: int | None = None,
     cache_read_tokens: int | None = None,
     token_count: int | None = None,
     config: HarnessQuotaConfig | None = None,
 ) -> float | None:
-    """Estimate real USD cost from observed token breakdown.
+    """Estimate standard list cost in USD from observed token breakdown.
+
+    One-hour Anthropic writes are a subset of cache_creation_tokens. Without
+    a valid split, use the standard short write rate for the entire count.
 
     Returns None if pricing is unknown or all token counts are None.
     Uses cache-aware pricing when available; falls back to treating
@@ -554,8 +560,15 @@ def estimate_session_cost(
         # Claude Code only serves Anthropic models, so a version missing from
         # the table above still gets Anthropic cache pricing.
         provider = "anthropic"
+    # Preserve the requested version even when its base price comes from
+    # a family row. Explicit version/family rates (including zero) win.
+    version = resolve_cc_version(model) if harness == "claude-code" else key[1]
+    sol = provider == "openai" and version in {"gpt-6.1-sol", "gpt-6.2-sol"}
+    claude55 = provider == "anthropic" and version in {"opus-5-5", "sonnet-5-5"}
     configured_cache_read_price = (
-        config.cache_read_price_table.get(key) if config is not None else None
+        config.cache_read_price_table.get((harness, version))
+        if config is not None
+        else None
     )
     if configured_cache_read_price is None and config is not None:
         # A versioned row with its own price but no cache rate of its own
@@ -564,7 +577,10 @@ def estimate_session_cost(
         configured_cache_read_price = config.cache_read_price_table.get(family_key)
     cache_read_price = configured_cache_read_price
     if cache_read_price is None:
-        cache_read_price = input_price * CACHE_READ_MULTIPLIER.get(provider or "", 1.0)
+        multiplier = (
+            0.05 if sol or claude55 else CACHE_READ_MULTIPLIER.get(provider or "", 1.0)
+        )
+        cache_read_price = input_price * multiplier
 
     inp = input_tokens or 0
     out = output_tokens or 0
@@ -585,7 +601,12 @@ def estimate_session_cost(
                 return round(cost_usd, 6)
         return None
 
-    cache_create_rate = CACHE_CREATION_MULTIPLIER.get(provider or "", 1.0)
+    cache_create_rate = (
+        1.25 if sol else CACHE_CREATION_MULTIPLIER.get(provider or "", 1.0)
+    )
+    hour_writes = cache_creation_1h_tokens or 0
+    if provider != "anthropic" or not 0 <= hour_writes <= cache_create:
+        hour_writes = 0
 
     if harness in _INPUT_INCLUDES_CACHE_READ:
         # Codex records map OpenAI usage directly: ``input_tokens`` already
@@ -612,7 +633,8 @@ def estimate_session_cost(
     cost_usd = (
         inp * input_price
         + out * output_price
-        + cache_create * input_price * cache_create_rate
+        + (cache_create - hour_writes) * input_price * cache_create_rate
+        + hour_writes * input_price * 2
         + cache_read * cache_read_price
     ) / 1_000_000
 
