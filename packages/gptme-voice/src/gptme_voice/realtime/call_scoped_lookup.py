@@ -318,7 +318,7 @@ class CallScopedLookup:
             # trusted handle. A closed inspector must never reopen the pathname.
             try:
                 self._inspection_snapshot = self.inspect()
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 logger.warning("Could not snapshot lookup receipts", exc_info=True)
                 self._inspection_snapshot = [
                     row.receipt for row in self._by_id.values()
@@ -352,7 +352,7 @@ class CallScopedLookup:
         for data in read_receipts(self._receipt_fd):
             try:
                 loaded = RequestReceipt.from_dict(data)
-            except (OSError, ValueError, json.JSONDecodeError):
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
             if not self._same_receipt_scope(loaded.identity):
                 continue

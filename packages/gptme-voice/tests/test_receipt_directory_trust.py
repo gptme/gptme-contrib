@@ -340,3 +340,15 @@ def test_directory_receipt_scan_closes_descriptors(tmp_path: Path, monkeypatch) 
                 os.close(fd)
             except OSError:
                 pass
+
+
+def test_close_ignores_late_malformed_receipt(tmp_path: Path) -> None:
+    path = tmp_path / "receipts"
+    lookup = adapter(path)
+    asyncio.run(lookup.submit("valid"))
+    data = json.loads(forged_receipt())
+    data["request_id"] = "req-0002"
+    data["turn_boundary"] = {"invalid": True}
+    (path / "req-0002.json").write_text(json.dumps(data))
+    lookup.close()
+    assert [row.query for row in lookup.inspect()] == ["valid"]
