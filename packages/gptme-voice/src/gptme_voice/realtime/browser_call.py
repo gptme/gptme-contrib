@@ -400,6 +400,8 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
         )
         if gateway is None:
             server._seed_bridge_from_prior_leg(tool_bridge, caller_id)
+        if live_sink is not None:
+            live_sink.tool_calls = tool_bridge.get_tool_calls
         realtime_client.on_function_call = tool_bridge.handle_function_call
         # A rejected session.update must end the call instead of leaving
         # the caller with an unconfigured (or silent) provider session.

@@ -217,6 +217,100 @@ def test_sink_posts_each_turn_once_with_stable_ids_and_retries_409() -> None:
     assert posts[0]["call_metadata"] == {"source": "webui", "call_sid": "webui-abc"}
 
 
+def test_sink_posts_tool_calls_after_speech_and_reposts_status_changes() -> None:
+    """The realtime model's tool calls follow the speech turns as system turns
+    with stable ids; a status change is posted again, an unchanged call is not,
+    and the private result never leaves the bridge (gptme-contrib#3221)."""
+    posts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(json.loads(request.content)["turns"])
+        return httpx.Response(200, json={})
+
+    transcript = [Turn("user", "check the build")]
+    calls: list[dict] = [
+        {
+            "at": "2026-12-15T09:00:00.000+00:00",
+            "name": "subagent",
+            "arguments": '{"task": "check the build"}',
+            "status": "in_progress",
+            "result": "private output",
+        }
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=c,
+                tool_calls=lambda: [dict(call) for call in calls],
+            )
+            assert await sink.flush() == "ok"
+            assert await sink.flush() == "ok"  # nothing changed: no post
+            calls[0].update(status="ok", duration_s=2.5)
+            await sink.close()
+
+    asyncio.run(run())
+    tool = {
+        "at": "2026-12-15T09:00:00.000+00:00",
+        "name": "subagent",
+        "arguments": '{"task": "check the build"}',
+    }
+    assert posts == [
+        [
+            {"role": "user", "text": "check the build", "turn_id": "webui-abc:0"},
+            {
+                "role": "system",
+                "turn_id": "webui-abc:tool:0",
+                "tool_call": {**tool, "status": "in_progress"},
+            },
+        ],
+        [
+            {
+                "role": "system",
+                "turn_id": "webui-abc:tool:0",
+                "tool_call": {**tool, "status": "ok", "duration_s": 2.5},
+            }
+        ],
+    ]
+
+
+def test_sink_tool_calls_wait_for_a_held_speech_turn() -> None:
+    posts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append(json.loads(request.content)["turns"])
+        return httpx.Response(200, json={})
+
+    transcript = [Turn("user", "partial")]
+
+    async def run() -> str:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            sink = LiveTranscriptSink(
+                server_url="http://server",
+                api_key="key",
+                conversation_id="conv-1",
+                call_sid="webui-abc",
+                transcript=transcript,
+                client=c,
+                settle_seconds=60,
+                tool_calls=lambda: [{"name": "look", "status": "ok"}],
+            )
+            sink.notify()
+            result = await sink.flush(force=False)
+            sink._closed = True  # stop the pending settle timer without a flush
+            if sink._timer is not None:
+                sink._timer.cancel()
+            return result
+
+    assert asyncio.run(run()) == "held"
+    assert posts == []
+
+
 def test_immediate_flush_holds_an_unsettled_speech_turn_and_keeps_order() -> None:
     """A typed turn flushes at once, but an earlier speech partial still in its
     settle window is not posted early; both follow once it settles, in order."""

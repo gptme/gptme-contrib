@@ -190,8 +190,15 @@ class LiveTranscriptSink:
         client: httpx.AsyncClient | None = None,
         settle_seconds: float = SETTLE_SECONDS,
         retry_seconds: float = RETRY_SECONDS,
+        tool_calls: Callable[[], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._url = _conversation_url(server_url, conversation_id, "/transcript")
+        # The realtime model's own tool calls (GptmeToolBridge.get_tool_calls),
+        # posted as system turns the server renders (gptme-contrib#3221). A
+        # server without tool-call turns skips them.
+        self.tool_calls = tool_calls
+        # Tool-call index -> the fields last posted (a status change re-posts).
+        self._posted_tools: dict[int, str] = {}
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._call_sid = call_sid
         self._transcript = transcript
@@ -302,7 +309,9 @@ class LiveTranscriptSink:
                     held = True
                     break
                 pending.append((i, turn))
-            if not pending:
+            # A tool call waits for any held speech turn, keeping the order.
+            tools = [] if held else self._pending_tool_calls()
+            if not pending and not tools:
                 return "held" if held else "ok"
             payload = {
                 "turns": [
@@ -312,6 +321,14 @@ class LiveTranscriptSink:
                         "turn_id": f"{self._call_sid}:{i}",
                     }
                     for i, turn in pending
+                ]
+                + [
+                    {
+                        "role": "system",
+                        "turn_id": f"{self._call_sid}:tool:{n}",
+                        "tool_call": fields,
+                    }
+                    for n, fields, _key in tools
                 ],
                 "call_metadata": self._call_metadata,
             }
@@ -335,15 +352,37 @@ class LiveTranscriptSink:
             # malformed request) would fail again, so those turns are dropped
             # rather than re-sent with every later turn.
             self._posted.update((i, turn.text) for i, turn in pending)
+            self._posted_tools.update((n, key) for n, _fields, key in tools)
             if resp.status_code >= 400:
                 logger.warning(
                     "Live transcript post rejected (%d), dropped %d turn(s): %s",
                     resp.status_code,
-                    len(pending),
+                    len(pending) + len(tools),
                     resp.text[:200],
                 )
                 return "error"
             return "held" if held else "ok"
+
+    def _pending_tool_calls(self) -> list[tuple[int, dict[str, Any], str]]:
+        """Tool calls new or changed since last posted: (index, fields, key)."""
+        if self.tool_calls is None:
+            return []
+        try:
+            calls = self.tool_calls()
+        except Exception as exc:  # never let telemetry break the transcript
+            logger.warning("Could not read voice tool calls: %s", exc)
+            return []
+        pending = []
+        for n, call in enumerate(calls):
+            fields = {
+                key: call[key]
+                for key in ("name", "status", "duration_s", "arguments", "at")
+                if call.get(key) is not None
+            }
+            key = json.dumps(fields, sort_keys=True, default=str)
+            if fields.get("name") and self._posted_tools.get(n) != key:
+                pending.append((n, fields, key))
+        return pending
 
     async def close(self) -> None:
         """Flush everything (retrying briefly) and release the HTTP client."""
