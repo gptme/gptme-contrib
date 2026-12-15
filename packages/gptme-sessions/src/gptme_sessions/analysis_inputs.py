@@ -39,16 +39,19 @@ def selected_inputs(
         try:
             path = (path / "conversation.jsonl" if path.is_dir() else path).resolve()
             if path in seen:
+                excluded["duplicate_files"] += 1
                 continue
             seen.add(path)
             source = read_transcript_source(path)
             if not source.rows:
-                raise ValueError("Empty file")
+                excluded["empty_files"] += 1
+                continue
             name = source.harness
-            if name not in DISCOVER:
-                raise ValueError("Unsupported transcript")
             if harness and name != harness:
                 excluded["harness_filtered"] += 1
+                continue
+            if name not in DISCOVER:
+                excluded["unsupported_files"] += 1
                 continue
             if source.is_child:
                 excluded["child_files"] += 1
