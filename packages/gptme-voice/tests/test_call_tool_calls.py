@@ -365,3 +365,71 @@ def test_reconnect_does_not_reuse_prior_connection_turn_start(monkeypatch) -> No
         assert transcript[0].at == "new-session"
 
     asyncio.run(exercise())
+
+
+def test_id_less_turn_starts_do_not_cross_contaminate(monkeypatch) -> None:
+    """Two id-less provider turns must not share the ``("user", None)`` slot.
+
+    Providers that omit ``item_id`` used to store every start under one key, so
+    a delayed completion inherited the most recent unrelated start instead of
+    falling back to its own arrival time.
+    """
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    now = {"at": "2026-12-14T19:00:00+00:00"}
+    monkeypatch.setattr(
+        "gptme_voice.realtime.call_record.utc_now_iso", lambda: now["at"]
+    )
+
+    async def exercise():
+        transcript = []
+        _, user, _ = VoiceServer()._make_transcript_callbacks(
+            transcript=transcript, websocket=AsyncMock(), source="local", call_sid=None
+        )
+        client = OpenAIRealtimeClient(api_key="test-key", on_user_transcript=user)
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        now["at"] = "2026-12-14T19:00:05+00:00"
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        now["at"] = "2026-12-14T19:00:09+00:00"
+        await client._handle_event(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "transcript": "Late answer to the first speech",
+            }
+        )
+        # A's completion falls back to its own arrival, not speech B's start.
+        assert transcript[-1].at == "2026-12-14T19:00:09+00:00"
+
+    asyncio.run(exercise())
+
+
+def test_running_tool_call_is_archived_as_in_progress() -> None:
+    """A call still running at snapshot time carries ``status: in_progress``.
+
+    ``disconnect()`` waits only the cancel grace, so a slow tool (for example a
+    ``subagent_cancel`` draining its process tree) is snapshotted before it
+    returns. The record must not carry a status-less item.
+    """
+    bridge = GptmeToolBridge(workspace="/fake/workspace")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_dispatch(name: str, arguments: dict) -> dict:
+        started.set()
+        await release.wait()
+        return {"status": "ok"}
+
+    bridge._dispatch_function_call = slow_dispatch  # type: ignore[method-assign]
+
+    async def exercise():
+        task = asyncio.create_task(bridge.handle_function_call("look", {"prompt": "x"}))
+        await started.wait()
+        (running,) = bridge.get_tool_calls()
+        assert running["status"] == "in_progress"
+        assert "duration_s" not in running
+        release.set()
+        await task
+        (done,) = bridge.get_tool_calls()
+        assert done["status"] == "ok"
+
+    asyncio.run(exercise())

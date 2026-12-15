@@ -1493,21 +1493,25 @@ class OpenAIRealtimeClient:
         kind = event.get("type", "")
         key = None
         if kind == "input_audio_buffer.speech_started":
-            key = ("user", event.get("item_id"))
+            item_id = event.get("item_id")
+            key = ("user", item_id) if item_id else None
         elif kind == "response.created":
-            key = ("assistant", event.get("response", {}).get("id"))
+            response_id = event.get("response", {}).get("id")
+            key = ("assistant", response_id) if response_id else None
         if key is not None:
             self._turn_starts[key] = call_record.utc_now_iso()
             # Keep recent IDs for ASR continuations, without retaining a whole call.
             if len(self._turn_starts) > 256:
                 self._turn_starts.pop(next(iter(self._turn_starts)))
         if kind == "conversation.item.input_audio_transcription.completed":
-            key = ("user", event.get("item_id"))
+            item_id = event.get("item_id")
+            key = ("user", item_id) if item_id else None
         elif kind in (
             "response.audio_transcript.done",
             "response.output_audio_transcript.done",
         ):
-            key = ("assistant", event.get("response_id"))
+            response_id = event.get("response_id")
+            key = ("assistant", response_id) if response_id else None
         at = self._turn_starts.get(key) if key is not None else None
         with call_record.transcript_start(at):
             await self._dispatch_event(event)

@@ -1292,8 +1292,16 @@ class GptmeToolBridge:
         return result
 
     def get_tool_calls(self) -> list[dict[str, object]]:
-        """Return a copy of this call's recorded tool-call items."""
-        return [dict(item) for item in self._tool_calls]
+        """Return a copy of this call's recorded tool-call items.
+
+        A call that is still running when the record is snapshotted (for
+        example one outliving the disconnect grace) has no ``status`` yet;
+        report it as ``in_progress`` rather than as a status-less entry.
+        """
+        calls = [dict(item) for item in self._tool_calls]
+        for call in calls:
+            call.setdefault("status", "in_progress")
+        return calls
 
     async def _dispatch_function_call(self, name: str, arguments: dict) -> dict:
         """Dispatch one OpenAI function call.
