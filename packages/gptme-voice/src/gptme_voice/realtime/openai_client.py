@@ -333,6 +333,16 @@ class SessionConfig:
     # provider. Names the context blocks injected into ``instructions``.
     context_sources: list[str] = field(default_factory=list)
 
+    @property
+    def effective_instructions(self) -> str:
+        """The session instructions sent to the provider, including the default."""
+        return self.instructions or _DEFAULT_INSTRUCTIONS
+
+    @property
+    def effective_initial_response_instructions(self) -> str:
+        """The normalized startup-response instructions sent to the provider."""
+        return self.initial_response_instructions.strip()
+
     def __post_init__(self) -> None:
         if self.g711_passthrough:
             self.input_format = "g711_ulaw"
@@ -867,7 +877,7 @@ class OpenAIRealtimeClient:
             url = self._get_ws_url()
             self._ws = await websockets.connect(url, additional_headers=headers)
 
-        instructions = self.session_config.instructions or _DEFAULT_INSTRUCTIONS
+        instructions = self.session_config.effective_instructions
         logger.info(
             f"Session instructions ({len(instructions)} chars): {instructions[:100]}..."
         )
@@ -1305,7 +1315,7 @@ class OpenAIRealtimeClient:
 
     async def _send_initial_response_if_needed(self) -> None:
         """Trigger a one-shot startup response once the provider session is ready."""
-        instructions = self.session_config.initial_response_instructions.strip()
+        instructions = self.session_config.effective_initial_response_instructions
         if (
             self._initial_response_sent
             or not instructions

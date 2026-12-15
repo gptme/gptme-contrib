@@ -49,12 +49,14 @@ def record_session_brief(
     Snapshot failures never block call archival: the block still carries the
     hashes, just without the ``brief`` path.
     """
+    instructions = cfg.effective_instructions
+    initial_instructions = cfg.effective_initial_response_instructions
     block: dict[str, object] = {
         "provider": provider,
         "model": cfg.model,
         "voice": cfg.voice,
-        "instructions_sha256": text_sha256(cfg.instructions),
-        "instructions_chars": len(cfg.instructions),
+        "instructions_sha256": text_sha256(instructions),
+        "instructions_chars": len(instructions),
         "context_sources": list(dict.fromkeys(cfg.context_sources)),
     }
     tool_names = [str(tool.get("name")) for tool in cfg.extra_tools if tool.get("name")]
@@ -74,14 +76,12 @@ def record_session_brief(
     except OSError as exc:
         logger.warning("Session brief directory unavailable: %s", exc)
     try:
-        brief = _snapshot(fd, cfg.instructions)
+        brief = _snapshot(fd, instructions)
         if brief:
             block["brief"] = brief
-        if cfg.initial_response_instructions:
-            block["initial_response_sha256"] = text_sha256(
-                cfg.initial_response_instructions
-            )
-            initial = _snapshot(fd, cfg.initial_response_instructions)
+        if initial_instructions:
+            block["initial_response_sha256"] = text_sha256(initial_instructions)
+            initial = _snapshot(fd, initial_instructions)
             if initial:
                 block["initial_response_brief"] = initial
     finally:

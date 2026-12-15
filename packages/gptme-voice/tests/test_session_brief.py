@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
-from gptme_voice.realtime.openai_client import SessionConfig
+from gptme_voice.realtime.openai_client import OpenAIRealtimeClient, SessionConfig
 from gptme_voice.realtime.receipt_directory import (
     open_receipt_directory,
     write_snapshot,
@@ -19,6 +19,9 @@ from gptme_voice.realtime.server import (
     VoiceServer,
 )
 from gptme_voice.realtime.session_brief import record_session_brief
+from gptme_voice.realtime.xai_client import XAIRealtimeClient
+
+from .voice_fakes import _FakeWebSocket
 
 
 def _sha(text: str) -> str:
@@ -65,6 +68,46 @@ def test_snapshot_holds_exact_instructions_and_is_deduped_by_hash(tmp_path) -> N
     assert record_session_brief(tmp_path, cfg, provider="openai") == block
     assert snapshot.stat().st_mtime_ns == mtime
     assert len(list((tmp_path / "briefs").iterdir())) == 2
+
+
+@pytest.mark.parametrize("client_class", [OpenAIRealtimeClient, XAIRealtimeClient])
+@pytest.mark.parametrize("instructions", ["", "  Exact session instructions.  "])
+@pytest.mark.parametrize("initial", ["  Greet Erik.  ", "   "])
+def test_snapshots_match_provider_payloads(
+    tmp_path, monkeypatch, client_class, instructions, initial
+) -> None:
+    ws = _FakeWebSocket()
+
+    async def connect(*args, **kwargs):
+        return ws
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client.websockets.connect", connect
+    )
+    cfg = SessionConfig(
+        instructions=instructions, initial_response_instructions=initial
+    )
+    client = client_class(api_key="test-key", session_config=cfg)
+
+    async def exercise():
+        await client.connect()
+        await client._handle_event({"type": "session.updated"})
+        await client.disconnect()
+
+    asyncio.run(exercise())
+    block = record_session_brief(tmp_path, client.session_config, provider="test")
+    sent_instructions = ws.sent[0]["session"]["instructions"]
+    assert block["instructions_sha256"] == _sha(sent_instructions)
+    assert block["instructions_chars"] == len(sent_instructions)
+    assert (tmp_path / block["brief"]).read_text() == sent_instructions
+    responses = [event for event in ws.sent if event["type"] == "response.create"]
+    if responses:
+        sent_initial = responses[0]["response"]["instructions"]
+        assert block["initial_response_sha256"] == _sha(sent_initial)
+        assert (tmp_path / block["initial_response_brief"]).read_text() == sent_initial
+    else:
+        assert "initial_response_sha256" not in block
+        assert "initial_response_brief" not in block
 
 
 def test_snapshot_rejects_a_non_hash_name(tmp_path) -> None:
