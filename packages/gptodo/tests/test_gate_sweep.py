@@ -564,3 +564,14 @@ def test_gate_sweep_imports_without_fcntl() -> None:
             [sys.executable, "-c", code], cwd=tmp, env=env, capture_output=True, text=True
         )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_long_prose_wait_does_not_abort_sweep_receipts(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-prose", waiting_for="time_gate: " + "later " * 100)
+    _write(tasks, "z-time", gate={"kind": "time", "deadline": PAST})
+    receipts = sweep(tasks, now=NOW)
+    by_task = {r.task: r for r in receipts}
+    assert by_task["a-prose"].result == "uncheckable"
+    assert by_task["z-time"].result == "resolved"
+    assert set(load_receipts(receipts_path(tasks))) == {"a-prose", "z-time"}

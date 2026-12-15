@@ -295,3 +295,19 @@ def test_authored_probe_runs_from_workspace_root(tmp_path: Path) -> None:
     )
     watch = resolve_watch(path, tasks)
     assert watch is not None and watch.check()[0] is True
+
+
+@pytest.mark.parametrize("ref", ["time_gate: " + "later " * 100, "待" * 100, "bad\x00ref"])
+def test_prose_wait_is_not_required_to_be_a_valid_filename(tmp_path: Path, ref: str) -> None:
+    tasks = tmp_path / "tasks"
+    path = _write_task(tasks, "t", waiting_for=ref)
+    assert resolve_watch(path, tasks) is None
+
+
+@pytest.mark.parametrize("ref", ["x" * 300, "待" * 100])
+def test_explicit_invalid_task_ref_remains_waiting(tmp_path: Path, ref: str) -> None:
+    tasks = tmp_path / "tasks"
+    path = _write_task(tasks, "t", waiting_for={"type": "task", "ref": ref})
+    watch = resolve_watch(path, tasks)
+    assert watch is not None
+    assert watch.check()[0] is False
