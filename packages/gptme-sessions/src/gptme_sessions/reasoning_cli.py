@@ -40,6 +40,36 @@ TOPICS = {
 WORD = re.compile(r"\b\w+\b")
 
 
+# Count literal mentions separately. Ambiguous forms stay unclassified.
+_WARCRAFT = re.compile(
+    r"\b(?:world of warcraft|warcraft|azeroth|wowhead|wotlk|wow classic|classic wow)\b",
+    re.IGNORECASE,
+)
+_WOW_OPEN = re.compile(r"(?:^|[.!?…]\s+|\n\s*)(?:oh[, ]+)?$", re.IGNORECASE)
+_WOW_FOLLOW = re.compile(r"(?:[!,?…]|\.(?:\s|$)|\s+[—–-]\s|$)")
+
+
+def wow_usage(text: str, hit: re.Match[str]) -> str:
+    """Conservative disambiguation of a single whole-word wow match."""
+    start, end = hit.span()
+    if _WARCRAFT.search(text[max(0, start - 80) : end + 80]):
+        return "warcraft_context"
+    left, right = text[:start], text[end:]
+    if (
+        re.search(r"[/\\#@._`-]$", left)
+        or re.match(r"[/\\_`-]|\.\w", right)
+        or re.match(
+            r"\s+(?:factor|task|project|issue|demo|queue|list|repo)\b", right, re.IGNORECASE
+        )
+    ):
+        return "identifier_or_label"
+    if hit.group() == "WoW":
+        return "mixed_case"
+    if _WOW_OPEN.search(left) and _WOW_FOLLOW.match(right):
+        return "interjection"
+    return "ambiguous"
+
+
 def patterns(entries: dict[str, str]) -> dict[str, re.Pattern[str]]:
     return {k: re.compile(r"\b(?:" + v + r")\b", re.IGNORECASE) for k, v in entries.items()}
 
@@ -108,6 +138,7 @@ class Group:
     visible: Bucket = field(default_factory=Bucket)
     topics: dict[str, Bucket] = field(default_factory=dict)
     hits: Counter[str] = field(default_factory=Counter)
+    wow_mentions: Counter[str] = field(default_factory=Counter)
     matches: dict[str, Bucket] = field(default_factory=dict)
     nearby: dict[str, Counter[str]] = field(default_factory=dict)
     examples: dict[str, list[str]] = field(default_factory=dict)
@@ -156,6 +187,11 @@ class Group:
         for label, pattern in signals.items():
             first = True
             for hit in pattern.finditer(text):
+                if label == "enthusiasm" and hit.group().lower() == "wow":
+                    usage = wow_usage(text, hit)
+                    self.wow_mentions[usage] += 1
+                    if usage != "interjection":
+                        continue
                 if first:
                     self.matches.setdefault(label, Bucket()).add(words, obs.tokens)
                     first = False
@@ -177,6 +213,7 @@ class Group:
         words = self.visible.words
         return dict(
             sessions=self.sessions,
+            wow_mentions=dict(self.wow_mentions),
             units=self.units,
             hidden=self.hidden,
             unmarked=self.units - self.hidden - self.visible.units,
@@ -310,6 +347,9 @@ def render(result: dict) -> str:
         lines.append(
             f"{v['words']:,} visible words · median {g['median_visible_words']} per visible unit"
         )
+        if g.get("wow_mentions"):
+            breakdown = ", ".join(f"{k} {v}" for k, v in sorted(g["wow_mentions"].items()))
+            lines.append(f"Wow mentions · {breakdown}")
         if g.get("terms"):
             lines.append(
                 "Terms by visible unit count · "

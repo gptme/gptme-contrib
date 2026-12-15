@@ -223,3 +223,32 @@ def test_empty_and_malformed(tmp_path: Path):
     broken = tmp_path / "broken.jsonl"
     broken.write_bytes(b"\xff")
     assert analyze([p, broken])["skipped"] == 2
+
+
+def test_wow_interjections_are_separate_from_identifiers_and_games(tmp_path: Path):
+    texts = [
+        "WoW! World of Warcraft looks good.",
+        "Check tasks/wow.md and the wow-factor.",
+        "WoW! Another update.",
+        "Check the wow task. Some wow elsewhere.",
+        "Wow, that worked. Oh wow! Impressive.",
+    ]
+    path = write(
+        tmp_path / "conversation.jsonl",
+        {"role": "user", "content": "Wow!"},
+        *({"role": "assistant", "content": f"<think>{s}</think>"} for s in texts),
+    )
+    result = analyze([path], examples=3)
+    g = result["groups"][0]
+    assert g["wow_mentions"] == {
+        "warcraft_context": 1,
+        "identifier_or_label": 3,
+        "mixed_case": 1,
+        "ambiguous": 1,
+        "interjection": 2,
+    }
+    cue = g["signals"]["enthusiasm"]
+    assert cue["hits"] == 3 and cue["units"] == 1
+    assert "warcraft_context 1" in render(result)
+    raw = analyze([path], match="wow")["groups"][0]
+    assert raw["signals"]["match"]["hits"] == 8

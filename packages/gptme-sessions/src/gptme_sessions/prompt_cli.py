@@ -39,6 +39,68 @@ def _time(p: Prompt) -> datetime | None:
     return None
 
 
+# Count prompts containing each cue once. A prompt can have several.
+DESIGN = patterns(
+    {
+        "prior_work": (
+            r"(?:prior|earlier|previous|past) (?:work|sessions?|decisions?|attempts?|implementation|commits?)"
+            r"|(?:inspect|search|check|grep|look (?:through|at|up)) (?:the )?(?:git )?(?:logs?|history|commits?)"
+            r"|(?:existing|similar|other) (?:tools?|systems?|implementations?|solutions?|helpers?|scripts?|projects?)"
+            r"|already (?:exists?|(?:have|does|do) (?:a|an|this|that|something)|support\w*|implement\w*)"
+            r"|(?:done|tried|evaluated|benchmarked) (?:this|that|it) before"
+            r"|(?:what|which) other (?:places|tools|systems)|existing (?:workflows?|playbooks?|libraries)"
+        ),
+        "reuse": (
+            r"re-?us(?:e|es|ed|ing)|share (?:the |a )?(?:code|logic|implementation|helper)"
+            r"|shared (?:code|logic|implementation|helper|constant|library|component)"
+            r"|(?:share|sharing) (?:the )?same|(?:not |avoid )?duplicating (?:the |all )?features"
+            r"|(?:avoid|stop) duplicat\w*|dedup(?:e|licat\w*)?|consolidat\w*|unify(?:ing)?|unification|reinvent\w*"
+            r"|(?:hook|plug) into (?:the |our )?existing|(?:extend|build on) (?:the |our )?existing"
+            r"|(?:other|any) (?:places|callers|places in the code) [^.?!]{0,80}(?:should use|use the same)"
+        ),
+        "placement": (
+            r"belong(?:s)? (?:in|under|to|here|there)|(?:proper|right|better|wrong) (?:place|repo|location|layer|package)"
+            r"|upstream(?:ing|ed)?|(?:put|move|extract|port) [^.?!]{0,65}?(?:to|into|in|under) "
+            r"(?:the )?(?:[\w-]+(?:-core|-contrib)|core|contrib|[\w-]+ (?:repo|package|module))"
+        ),
+        "retirement": (
+            r"deprecat\w*|obsolete|redundant|supersed\w*|retire (?:the |this |that )?\w+"
+            r"|(?:remove|drop|replace|clean up|delete) (?:the )?(?:old|legacy|duplicate|unused|stale|existing)"
+            r"|(?:still )?need both|(?:stale|obsolete) (?:tools?|scripts?|folders?|packages?)"
+            r"|(?:remove|drop|replace) (?:the )?[\w-]+ (?:fallbacks?|workarounds?)"
+        ),
+        "redesign": (
+            r"refactor\w*|re-?writ(?:e|ing|ten)\w*|re-?wrote|redesign\w*|restructur\w*"
+            r"|(?:simplify|rethink) (?:the |this |our )?(?:architecture|design|approach|implementation|things)"
+            r"|(?:start|build|implement) (?:it |this )?from scratch|technical debt"
+        ),
+    }
+)
+
+
+def _monthly(items: list[Prompt], files: dict[int, int]) -> list[dict]:
+    months: dict[str, list[Prompt]] = defaultdict(list)
+    for p in items:
+        stamp = _time(p)
+        months[stamp.strftime("%Y-%m") if stamp else "undated"].append(p)
+    return [
+        {
+            "month": month,
+            "files": len({files[id(p)] for p in rows}),
+            "count": len(rows),
+            "words": sum(len(WORD.findall(p.text)) for p in rows if p.text),
+            "design_cues": dict(_design_counts(rows)),
+        }
+        for month, rows in sorted(months.items())
+    ]
+
+
+def _design_counts(items: list[Prompt]) -> Counter[str]:
+    return Counter(
+        name for p in items if p.text for name, pat in DESIGN.items() if pat.search(p.text)
+    )
+
+
 def _summary(items: list[Prompt], terms: int, examples: int) -> dict:
     sizes = [len(WORD.findall(p.text)) for p in items if p.text]
     topics: Counter[str] = Counter()
@@ -62,6 +124,7 @@ def _summary(items: list[Prompt], terms: int, examples: int) -> dict:
         "evidence": dict(Counter(p.evidence for p in items)),
         "topic_words": dict(topics.most_common()),
         "style_cues": dict(styles),
+        "design_cues": dict(_design_counts(items)),
         "following_questions": sum(bool(p.question) for p in items),
         "preceding_question_topic_words": dict(questions.most_common()),
         **({"terms": dict(words.most_common(terms))} if terms else {}),
@@ -103,9 +166,11 @@ def prompt_report(
     examples: int = 0,
     aw_file: Path | None = None,
     aw_host: str | None = None,
+    monthly: bool = False,
 ) -> dict:
     groups: dict[tuple[str, str, str], list[Prompt]] = defaultdict(list)
     excluded: Counter[str] = Counter()
+    files: dict[int, int] = {}
     seen = set()
     for path in paths:
         path = (path / "conversation.jsonl" if path.is_dir() else path).resolve()
@@ -125,6 +190,8 @@ def prompt_report(
             continue
         excluded.update(counts)
         for p in prompts:
+            if monthly:
+                files[id(p)] = len(seen)
             groups[p.harness, p.source, p.model].append(p)
     report: dict = {
         "files": len(seen),
@@ -135,6 +202,7 @@ def prompt_report(
                 "source": s,
                 "parent_model": m or None,
                 **_summary(items, terms, examples),
+                **({"monthly": _monthly(items, files)} if monthly else {}),
             }
             for (h, s, m), items in sorted(groups.items())
         ],
@@ -183,10 +251,15 @@ def render_prompts(report: dict) -> str:
         for key, label in (
             ("topic_words", "Topic words"),
             ("style_cues", "Prompts with cues"),
+            ("design_cues", "Design and maintenance cues"),
             ("terms", "Terms"),
         ):
             if g.get(key):
                 lines.append(f"  {label} · " + counts(g[key]))
+        for month in g.get("monthly", []):
+            volume = f"{month['count']} inputs · {month['files']} files · {month['words']} words"
+            cues = counts(month["design_cues"])
+            lines.append(f"  {month['month']} · {volume}" + (f" · {cues}" if cues else ""))
         if g["following_questions"]:
             lines.append(
                 f"  {g['following_questions']} after a question · preceding question words by topic · "
@@ -232,6 +305,9 @@ def render_prompts(report: dict) -> str:
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Local ActivityWatch export or Python v2 SQLite database.",
 )
+@click.option(
+    "--monthly", is_flag=True, help="Break down counts and design cues by UTC input month."
+)
 @click.option("--aw-host", help="Device used for input when ActivityWatch covers multiple hosts.")
 @click.option("--json", "as_json", is_flag=True)
 def prompts_cmd(
@@ -242,6 +318,7 @@ def prompts_cmd(
     examples: int,
     aw_file: Path | None,
     aw_host: str | None,
+    monthly: bool,
     as_json: bool,
 ) -> None:
     """Compare input provenance, question follow-ups and subagent assignments.
@@ -253,7 +330,13 @@ def prompts_cmd(
         raise click.UsageError("--aw-host requires --aw")
     try:
         report = prompt_report(
-            paths or discover_paths(days, harness), harness, terms, examples, aw_file, aw_host
+            paths or discover_paths(days, harness),
+            harness,
+            terms,
+            examples,
+            aw_file,
+            aw_host,
+            monthly,
         )
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc

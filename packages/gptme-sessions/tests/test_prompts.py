@@ -156,3 +156,43 @@ def test_cli_answer_focus_and_uncertain_input(tmp_path: Path):
     assert human["preceding_question_topic_words"] == {"tests": 2}
     assert reply["source"] == "reply" and reply["words"] is None
     assert unknown["source"] == "unknown" and unknown["at_submission"] == {"active-terminal": 1}
+
+
+def test_monthly_design_cues_use_input_time_and_separate_authors(tmp_path: Path):
+    def row(stamp, text, **extra):
+        return dict(type="user", timestamp=stamp, message={"content": text}, **extra)
+
+    f = write(
+        tmp_path / "cc.jsonl",
+        row(
+            "2026-03-01T00:30:00+01:00", "Reuse the existing helper. Reuse it!", turnOrigin="human"
+        ),
+        row(
+            "2026-03-01T00:00:00Z",
+            "Does it belong in core? Remove the old version.",
+            turnOrigin="human",
+        ),
+        row("2026-03-02T00:00:00Z", "Search previous work before a rewrite.", turnOrigin="human"),
+        row(None, "Refactor this.", turnOrigin="human"),
+        row("2026-02-01T10:00:00Z", "Consolidate.", promptSource="typed"),
+        row("2026-02-02T10:00:00Z", "Rewrite!", promptSource="sdk"),
+    )
+    out = prompt_report((f, f), monthly=True)
+    human, likely = out["groups"]
+    assert human["design_cues"] == {
+        "prior_work": 2,
+        "reuse": 1,
+        "placement": 1,
+        "retirement": 1,
+        "redesign": 2,
+    }
+    feb, mar, missing = human["monthly"]
+    assert feb["month"] == "2026-02" and feb["count"] == 1
+    assert feb["files"] == mar["files"] == 1
+    assert mar["month"] == "2026-03" and mar["count"] == 2
+    assert missing["month"] == "undated" and missing["count"] == 1
+    assert sum(m["words"] for m in human["monthly"]) == human["words"]
+    assert likely["monthly"][0]["design_cues"] == {"reuse": 1}
+    assert "monthly" not in prompt_report((f,))["groups"][0]
+    result = CliRunner().invoke(cli, ["prompts", "--monthly", str(f)])
+    assert result.exit_code == 0 and "2026-03 · 2 inputs" in result.output

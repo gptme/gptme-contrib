@@ -186,6 +186,7 @@ gptme-sessions reasoning --days 14 --harness claude-code
 gptme-sessions reasoning session.jsonl --match 'not sure' --topic 'compiler' --examples 3
 gptme-sessions reasoning --model flash --terms 8 --json
 gptme-sessions prompts --days 7
+gptme-sessions prompts --days 365 --monthly --json
 gptme-sessions prompts --aw export.json --aw-host laptop --json
 ```
 
@@ -203,6 +204,10 @@ text counts as hidden. Unmarked responses may have no reasoning or no record.
   A mention can be quoted, negated or unrelated to the harness. Compare
   the post-tool breakdown for Claude Code, agy and Pi. An error means at
   least one result explicitly failed. Other results may lack a status.
+- Only likely interjections such as “Wow, that worked!” count toward enthusiasm.
+  The separate `wow_mentions` breakdown also covers identifiers, nearby Warcraft
+  vocabulary, mixed-case WoW and ambiguous mentions. Casing alone cannot
+  establish a game reference. Use `--match wow` for raw substring matches.
 - Each 40-word passage goes to its most frequently mentioned topic. Ties
   go to mixed and unmatched passages to other. The topic token estimates
   (`topics.*.tokens` in JSON) split each metered response in proportion to these
@@ -229,6 +234,15 @@ Delegation counts come from parent tool calls. Initial assignments and later
 messages are separate, grouped by the calling model. Opaque arguments supply
 counts only. Style cues count prompts with matching words, once per category.
 Use JSON for the complete breakdown and per-group activity evidence.
+
+Design cues flag prior work, reuse, placement, retirement and redesign.
+Each cue counts at most once per input. Overlap is possible. Review the
+surrounding conversation before treating a cue as a correction.
+`--monthly` groups by UTC input timestamp within each harness and source.
+It reports inputs, distinct files, words and design cues. Inputs without a
+usable timestamp are undated. A file can contribute to several months.
+Absent months indicate missing observations. Discovery selects files, so
+long sessions may include inputs outside the discovery window.
 
 `--aw` accepts a combined ActivityWatch JSON export or a read-only Python
 aw-server v2 SQLite database. Select the input device with `--aw-host`.
