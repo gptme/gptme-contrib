@@ -2070,9 +2070,13 @@ def _execute_plan(
     # one executor-scoped identity while preserving the per-item session id
     # (AGENT_SESSION_ID / BOB_SESSION_ID) used by trajectories and receipts.
     # Sequential items therefore refresh the same marker holder instead of
-    # seeing a live foreign holder.
-    env["BOB_AUTONOMOUS_AGENT_ID"] = executor_agent_id()
-    env["BOB_SESSION_PID"] = str(os.getpid())
+    # seeing a live foreign holder. worktree_guard reads the neutral spellings
+    # (AGENT_ID, AGENT_SESSION_PID) first, so set both: a leftover neutral
+    # value from the parent environment would otherwise override occupancy.
+    executor_id = executor_agent_id()
+    executor_pid = str(os.getpid())
+    env["AGENT_ID"] = env["BOB_AUTONOMOUS_AGENT_ID"] = executor_id
+    env["AGENT_SESSION_PID"] = env["BOB_SESSION_PID"] = executor_pid
     exit_code = 0
     with ExitStack() as stack:
         ack_future = None

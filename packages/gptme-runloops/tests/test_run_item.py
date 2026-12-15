@@ -3498,6 +3498,10 @@ def test_execute_plan_runner_base_environment(
         "AMBIENT_ONLY": "ambient",
         "ENV_PRECEDENCE": "ambient",
         "AGENT_SESSION_ID": "ambient-session",
+        # Leftover neutral identity from the parent environment
+        # (gptme/gptme-contrib#2541): worktree_guard reads these first.
+        "AGENT_ID": "leftover-parent-agent",
+        "AGENT_SESSION_PID": "leftover-parent-pid",
     }
     base = (
         {
@@ -3506,6 +3510,8 @@ def test_execute_plan_runner_base_environment(
             "AGENT_SESSION_ID": "base-session",
             "BOB_AUTONOMOUS_AGENT_ID": "base-holder",
             "BOB_SESSION_PID": "base-pid",
+            "AGENT_ID": "base-neutral-holder",
+            "AGENT_SESSION_PID": "base-neutral-pid",
         }
         if base_mode == "mapping"
         else {}
@@ -3534,6 +3540,8 @@ def test_execute_plan_runner_base_environment(
     expected.update(plan.runner_env)
     expected["BOB_AUTONOMOUS_AGENT_ID"] = f"project-monitoring-{os.getpid()}"
     expected["BOB_SESSION_PID"] = str(os.getpid())
+    expected["AGENT_ID"] = expected["BOB_AUTONOMOUS_AGENT_ID"]
+    expected["AGENT_SESSION_PID"] = expected["BOB_SESSION_PID"]
     assert runner_env == expected
     assert runner_env["AGENT_SESSION_ID"] == plan.session_id
     assert runner_env["BOB_SESSION_ID"] == plan.session_id
