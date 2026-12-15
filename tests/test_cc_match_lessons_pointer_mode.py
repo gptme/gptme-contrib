@@ -333,6 +333,35 @@ def test_skill_pointer_fetch_is_receipted_in_full_mode(
     assert fetch["render_mode"] == "full"
 
 
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "PreToolUse"])
+def test_memory_named_skill_keeps_body(hook, pointer, event):
+    memory = _lesson("/ws/memory/SKILL.md", is_memory=True)
+    context = hook.format_lessons([memory], set(), event_type=event)
+    assert "CONTEXT TEXT" in context
+    assert "(skill pointer)" not in context
+
+
+def test_prompt_rechecks_pointer_committed_after_snapshot(
+    hook, pointer, tmp_path, monkeypatch, capsys
+):
+    lesson = _lesson(str(tmp_path / "lessons" / "demo.md"))
+    _patch_main(hook, tmp_path, monkeypatch, [lesson])
+    original = hook.get_already_injected
+
+    def concurrent_commit(*args, **kwargs):
+        snapshot = original(*args, **kwargs)
+        # The tool hook commits its pointer after the prompt's snapshot but
+        # before the prompt reserves budget and takes its locked claim.
+        hook.update_session_state(
+            "race", lambda state: state.update(pointed=[lesson["path"]])
+        )
+        return snapshot
+
+    monkeypatch.setattr(hook, "get_already_injected", concurrent_commit)
+    assert _run(hook, monkeypatch, capsys, _prompt("race", "trigger please")) == ""
+    assert hook.load_session_state("race")["budget_bytes"] == 0
+
+
 def test_missing_helper_renders_full(hook, pointer, monkeypatch):
     """A copied hook without lesson_pointer.py falls back to the default."""
     monkeypatch.setattr(hook, "_lp", None)

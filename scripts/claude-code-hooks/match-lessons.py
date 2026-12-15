@@ -1838,6 +1838,8 @@ def _renders_as_lesson_pointer(m: dict) -> bool:
 
 def _renders_as_pointer(m: dict, event_type: str) -> bool:
     """True if this match is emitted as a pointer rather than its body."""
+    if pointer_mode() and m.get("is_memory"):
+        return False
     if _is_skill_path(m["path"]):
         return event_type == "PreToolUse" or pointer_mode()
     return _renders_as_lesson_pointer(m)
@@ -2014,7 +2016,8 @@ def claim_inflight_lessons(
             and stamp - t < max(2 * HOOK_BUDGET_SECONDS, 16)
         }
         taken = set(state.get("injected", [])) | set(live)
-        taken |= set(state.get("pointed", [])) if event_type == "PreToolUse" else set()
+        if event_type == "PreToolUse" or pointer_mode():
+            taken |= set(state.get("pointed", []))
         owners = state.setdefault("inflight_owners", {})
         kept.extend(m for m in matches if release or m["path"] not in taken)
         for m in kept:
