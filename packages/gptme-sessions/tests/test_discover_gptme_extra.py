@@ -49,6 +49,18 @@ def test_glob_covers_per_run_logs_dirs_and_dates_undated_names_by_mtime(tmp_path
     assert discover_gptme_extra_sessions(date(2026, 12, 9), date(2026, 12, 31)) == [new]
 
 
+def test_eval_filter_matches_prefix_not_substring(tmp_path, monkeypatch):
+    # Mirror discover_gptme_sessions semantics: only names whose remainder
+    # after the 11-char date prefix *starts with* gptme-evals- are excluded;
+    # a name merely containing the substring must still be discovered.
+    kept = _conversation(
+        tmp_path / "gptme-logs-a", "2026-12-08-compare-gptme-evals-results", date(2026, 12, 8)
+    )
+    _conversation(tmp_path / "gptme-logs-a", "2026-12-08-gptme-evals-x", date(2026, 12, 8))
+    monkeypatch.setenv("GPTME_EXTRA_LOGS_DIRS", str(tmp_path / "gptme-logs-*"))
+    assert discover_gptme_extra_sessions(date(2026, 12, 1), date(2026, 12, 31)) == [kept]
+
+
 def test_plain_dirs_and_missing_entries(tmp_path, monkeypatch):
     one = _conversation(tmp_path / "one", "run-x", date(2026, 12, 1))
     two = _conversation(tmp_path / "two", "run-y", date(2026, 12, 2))

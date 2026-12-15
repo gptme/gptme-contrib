@@ -1225,7 +1225,10 @@ def discover_gptme_extra_sessions(
                 try:
                     if entry.name.startswith(".") or not entry.is_dir():
                         continue
-                    if "gptme-evals-" in entry.name:
+                    # Same eval-exclusion semantics as discover_gptme_sessions:
+                    # strip the optional YYYY-MM-DD- prefix, then match the
+                    # remainder by prefix, not substring.
+                    if entry.name[11:].startswith("gptme-evals-"):
                         continue
                     try:
                         day = date.fromisoformat(entry.name[:10])
