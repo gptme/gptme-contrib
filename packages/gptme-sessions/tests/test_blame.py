@@ -889,3 +889,34 @@ def test_load_windows_prefers_transcript_id_over_inherited_cc_uuid(tmp_path: Pat
     )
     [window] = load_windows(records)
     assert window.harness_session_id == "0f2c9a1e-1111-4222-8333-944455556666"
+
+
+def test_attribute_shared_native_id_resolves_to_no_record():
+    """An inherited launcher id on several records names none of them."""
+    a1 = _window(session_id="nested-1")
+    a2 = _window(session_id="nested-2")
+    a1.harness_session_id = a2.harness_session_id = "outer-uuid"
+    a = _att("2026-06-01T08:00:00+00:00")
+    a.trailer_session_id = "outer-uuid"
+    attribute(a, [a1, a2])
+    assert a.session_id == "outer-uuid"
+    assert a.method == "trailer"
+    assert a.category is None
+
+
+def test_load_windows_ignores_cc_uuid_of_rejected_transcript(tmp_path: Path):
+    records = tmp_path / "session-records.jsonl"
+    records.write_text(
+        json.dumps(
+            {
+                "session_id": "nested-1",
+                "timestamp": "2026-06-01T10:30:00+00:00",
+                "duration_seconds": 600,
+                "cc_session_uuid": "outer-uuid",
+                "trajectory_rejection": {"reason": "session id mismatch"},
+            }
+        )
+        + "\n"
+    )
+    [window] = load_windows(records)
+    assert window.harness_session_id is None

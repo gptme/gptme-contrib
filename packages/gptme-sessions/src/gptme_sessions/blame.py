@@ -407,10 +407,15 @@ def load_windows(records_path: Path) -> list[SessionWindow]:
                         journal_path=rec.get("journal_path"),
                         model=rec.get("model"),
                         # The transcript name is bound to this session;
-                        # cc_session_uuid may be an inherited launcher id.
+                        # cc_session_uuid may be an inherited launcher id,
+                        # and is no evidence once the transcript was rejected.
                         harness_session_id=(
                             native_id_from_trajectory(rec.get("trajectory_path"))
-                            or rec.get("cc_session_uuid")
+                            or (
+                                rec.get("cc_session_uuid")
+                                if not rec.get("trajectory_rejection")
+                                else None
+                            )
                         ),
                     )
                 )
@@ -454,13 +459,15 @@ def attribute(att: Attribution, windows: list[SessionWindow]) -> Attribution:
     if att.trailer_session_id:
         trailer = att.trailer_session_id
         native = trailer.strip().lower()
-        matching = next((w for w in windows if w.session_id == trailer), None) or next(
-            (
-                w
-                for w in windows
-                if w.harness_session_id and w.harness_session_id.strip().lower() == native
-            ),
-            None,
+        # A native id shared by several records (an inherited launcher id)
+        # names none of them: resolve only a unique match.
+        native_matches = [
+            w
+            for w in windows
+            if w.harness_session_id and w.harness_session_id.strip().lower() == native
+        ]
+        matching = next((w for w in windows if w.session_id == trailer), None) or (
+            native_matches[0] if len(native_matches) == 1 else None
         )
         att.method = "trailer"
         att.confidence = "exact"
