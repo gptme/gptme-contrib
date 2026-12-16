@@ -222,7 +222,9 @@ def _core_has_deny() -> bool:
 class TestDeniedCalls:
     """Block mode denies the call, and receipts record whether it was denied."""
 
-    _MERGE = "gh pr merge 1175 --squash --repo gptme/gptme-contrib"
+    # A repo that does not exist: if deny() or the get_tool patch ever stops
+    # holding, test_blocked_call_does_not_execute must not merge a real PR.
+    _MERGE = "gh pr merge 1 --squash --repo example-invalid/not-a-repo"
 
     def _scope(self, tmp_path, monkeypatch, action: str) -> None:
         manifest = tmp_path / "scope.yaml"
