@@ -1687,3 +1687,47 @@ def test_audio_delta_handled_for_ga_and_beta_event_names(event_type: str) -> Non
         assert received == [b"\x01\x02"]
 
     asyncio.run(_exercise())
+
+
+def test_reply_over_its_audio_budget_is_cancelled_once() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = OpenAIRealtimeClient(api_key="test-key")
+        client._ws = fake_ws
+        client.max_reply_audio_bytes = 10
+        chunk = {
+            "type": "response.output_audio.delta",
+            "delta": base64.b64encode(b"\x00" * 6).decode(),
+        }
+        for _ in range(2):  # two replies: the budget resets per reply
+            await client._handle_event({"type": "response.created"})
+            await client._handle_event(chunk)
+            assert not any(e["type"] == "response.cancel" for e in fake_ws.sent)
+            sent_before = len(fake_ws.sent)
+            await client._handle_event(chunk)  # 12 > 10
+            await client._handle_event(chunk)  # already cancelled
+            cancels = [
+                e for e in fake_ws.sent[sent_before:] if e["type"] == "response.cancel"
+            ]
+            assert len(cancels) == 1
+            await client._handle_event({"type": "response.done", "response": {}})
+            fake_ws.sent.clear()
+
+    asyncio.run(_exercise())
+
+
+def test_reply_budget_is_off_by_default() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = OpenAIRealtimeClient(api_key="test-key")
+        client._ws = fake_ws
+        await client._handle_event({"type": "response.created"})
+        await client._handle_event(
+            {
+                "type": "response.output_audio.delta",
+                "delta": base64.b64encode(b"\x00" * 100_000).decode(),
+            }
+        )
+        assert not any(e["type"] == "response.cancel" for e in fake_ws.sent)
+
+    asyncio.run(_exercise())

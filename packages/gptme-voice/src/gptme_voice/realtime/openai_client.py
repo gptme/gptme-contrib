@@ -535,6 +535,13 @@ class OpenAIRealtimeClient:
         # Metadata tag of the typed reply being waited for, so an injected
         # reply's response.created isn't taken for it. None: accept any.
         self._typed_response_tag: str | None = None
+        # Gateway mode: the most output audio (bytes) one reply may stream
+        # before it is cancelled. It bounds what one reply can bill, which the
+        # credit hold is sized against; xAI has no per-reply output cap of its
+        # own. None: unbounded.
+        self.max_reply_audio_bytes: int | None = None
+        self._reply_audio_bytes = 0
+        self._reply_budget_cancelled = False
 
         # Audio arriving before the session is ready would be forwarded to a
         # session that is not configured yet, causing silent calls (observed on
@@ -1213,6 +1220,25 @@ class OpenAIRealtimeClient:
                     continue
                 return
 
+    async def _enforce_reply_budget(self, nbytes: int) -> None:
+        """Cancel the current reply once its output audio exceeds the budget.
+
+        The cancel makes the provider stop generating and still send
+        response.done with the usage so far, so the reply stays billed.
+        """
+        if self.max_reply_audio_bytes is None or self._reply_budget_cancelled:
+            return
+        self._reply_audio_bytes += nbytes
+        if self._reply_audio_bytes <= self.max_reply_audio_bytes:
+            return
+        self._reply_budget_cancelled = True
+        logger.warning(
+            "Reply exceeded its output budget (%d > %d audio bytes); cancelling",
+            self._reply_audio_bytes,
+            self.max_reply_audio_bytes,
+        )
+        await self._send_event("response.cancel", {})
+
     async def _cancel_unfinished_reply_for_usage(self) -> None:
         """Cancel a reply that is still running when the drain cap is reached.
 
@@ -1541,10 +1567,10 @@ class OpenAIRealtimeClient:
 
         # Audio output chunk (handle both old and new event names)
         if event_type in ("response.audio.delta", "response.output_audio.delta"):
+            audio_data = base64.b64decode(event.get("delta", ""))
             if self.on_audio:
-                audio_b64 = event.get("delta", "")
-                audio_data = base64.b64decode(audio_b64)
                 await self._call_callback(self.on_audio, audio_data)
+            await self._enforce_reply_budget(len(audio_data))
 
         # Audio output finished
         elif event_type in ("response.audio.done", "response.output_audio.done"):
@@ -1605,6 +1631,8 @@ class OpenAIRealtimeClient:
         # Response lifecycle — mute mic while responding
         elif event_type == "response.created":
             self._responding = True
+            self._reply_audio_bytes = 0
+            self._reply_budget_cancelled = False
             self._response_requested = False
             self._response_idle.clear()
             if self._typed_response_tag in (None, _typed_response_tag(event)):
