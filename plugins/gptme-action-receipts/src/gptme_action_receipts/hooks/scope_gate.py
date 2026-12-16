@@ -631,6 +631,15 @@ def _branch_name(ref: str) -> str:
     return ref
 
 
+def _destination_names(dst: str) -> list[str]:
+    """The branch names a push destination can mean. ``heads/x`` is
+    ``refs/heads/x`` when the remote has it, else the branch ``heads/x``."""
+    names = [_branch_name(dst)]
+    if dst.startswith("heads/"):
+        names.append(dst)
+    return names
+
+
 def _default_push_remote(git_args: list[str], branch: str | None) -> str:
     """The remote ``git push`` picks when none is named: the branch's
     ``pushRemote``, ``remote.pushDefault``, the branch's remote, then origin."""
@@ -800,7 +809,7 @@ def _push_ref_actions(
                 )
             )
         else:
-            out.append((_REFS_KEY, _branch_name(dst)))
+            out += [(_REFS_KEY, name) for name in _destination_names(dst)]
     return out
 
 

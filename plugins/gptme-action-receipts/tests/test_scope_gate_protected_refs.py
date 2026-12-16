@@ -421,3 +421,25 @@ def test_option_value_mirror_does_not_force_an_unforced_push(feature, monkeypatc
         is None
     )
     assert _decide("git push --mirror origin", feature).violation is not None
+
+
+def test_heads_prefixed_destination_may_be_a_branch_of_that_name(
+    feature, monkeypatch, tmp_path
+):
+    """If the remote has no ``refs/heads/stable``, ``HEAD:heads/stable``
+    updates the branch literally named ``heads/stable``."""
+    manifest = tmp_path / "heads.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["heads/*"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert _decide("git push -f origin HEAD:heads/stable", feature).violation
+    assert _decide("git push -f origin HEAD:stable", feature).violation is None
