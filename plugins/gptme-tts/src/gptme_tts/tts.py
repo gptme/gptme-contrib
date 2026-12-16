@@ -579,6 +579,11 @@ def _synthesize_server(chunk: str):
         )
         return None
     except requests.exceptions.ConnectionError:
+        # A refused connection means the listener is gone (restart/crash), so
+        # any timeout streak belongs to the old process. Keep it would let a
+        # restart after one timeout carry that stale count forward and turn the
+        # new process's first cold-start timeout into an immediate cooldown.
+        _server_consecutive_timeouts = 0
         _mark_server_failed()
         log.warning(
             f"TTS server unavailable at {url}; skipping server TTS for "

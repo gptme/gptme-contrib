@@ -944,6 +944,41 @@ def test_synthesize_server_single_timeout_keeps_next_chunk(monkeypatch):
     assert tts_mod._server_failed_until == 0.0
 
 
+def test_synthesize_server_connection_error_resets_timeout_streak(monkeypatch):
+    """A refused connection after one timeout must not carry that streak into
+    the restarted server's first cold-start timeout (#3280 review)."""
+    import gptme_tts.tts as tts_mod
+    import requests
+
+    answers = iter(["timeout", "refused", "timeout"])
+
+    def fake_get(self, url, params=None, timeout=None):
+        answer = next(answers)
+        if answer == "timeout":
+            raise requests.exceptions.Timeout("slow")
+        raise requests.exceptions.ConnectionError("refused")
+
+    monkeypatch.setattr("requests.Session.get", fake_get)
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+    monkeypatch.setattr(tts_mod, "_server_consecutive_timeouts", 0)
+
+    # One timeout: no cooldown, streak is 1.
+    assert tts_mod._synthesize_server("One.") is None
+    assert tts_mod._server_consecutive_timeouts == 1
+    assert tts_mod._server_failed_until == 0.0
+
+    # Server restart: refused connection starts the cooldown, and the stale
+    # streak from the old listener must not survive.
+    assert tts_mod._synthesize_server("Two.") is None
+    assert tts_mod._server_consecutive_timeouts == 0
+
+    # Window over; the restarted server's first chunk is a cold-start timeout.
+    # With the stale streak this would trip the cooldown immediately.
+    monkeypatch.setattr(tts_mod, "_server_failed_until", 0.0)
+    assert tts_mod._synthesize_server("Three.") is None
+    assert tts_mod._server_failed_until == 0.0
+
+
 def test_synthesize_server_success_clears_cooldown(monkeypatch):
     """A successful /tts resets the failure state (#3277)."""
     import io
