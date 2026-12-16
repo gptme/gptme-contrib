@@ -519,7 +519,8 @@ def evaluate_matcher(
     details: list[dict[str, Any]] = []
 
     for q in selected:
-        preds = match_fn(q.prompt)[:k]
+        raw_preds = match_fn(q.prompt)
+        preds = raw_preds[:k]
         if q.kind == "negative":
             n_neg += 1
             if preds:
@@ -532,8 +533,9 @@ def evaluate_matcher(
 
         exp = set(q.expected)
         hits = [p for p in dict.fromkeys(preds) if p in exp]
+        raw_hits = [p for p in dict.fromkeys(raw_preds) if p in exp]
         prec = len(hits) / k
-        ret_prec = len(hits) / len(preds) if preds else 0.0
+        ret_prec = len(raw_hits) / len(raw_preds) if raw_preds else 0.0
         rec = len(hits) / len(exp) if exp else 0.0
         rr = 0.0
         for rank, p in enumerate(preds, 1):

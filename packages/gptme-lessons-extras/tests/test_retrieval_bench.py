@@ -75,6 +75,13 @@ def test_evaluate_matcher_perfect_and_false_injection() -> None:
     assert m_dup_k3.mrr == pytest.approx(1 / 3, abs=1e-4)
     assert m_dup_k3.returned_precision == pytest.approx(1 / 3, abs=1e-4)
 
+    # Excess injections past k still lower returned_precision even when P@1=1.0
+    m_over_k1, _ = evaluate_matcher(
+        lambda p: ["a", "x", "y"] if p == "q1" else [], qs, split="train", k=1
+    )
+    assert m_over_k1.precision_at_k == 1.0
+    assert m_over_k1.returned_precision == pytest.approx(1 / 3, abs=1e-4)
+
     qs_three = (
         BenchQuery("p1", "train", "semantic", "q1", ("a", "b", "c")),
         BenchQuery("n1", "train", "negative", "q2", ()),
