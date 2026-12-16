@@ -88,11 +88,25 @@ def test_fallback_pr_url_and_repo_flag_disagree_is_unresolved(in_scope):
         "gh pr merge 5 -sR=evil/x",
         "timeout 60 gh pr merge -sR evil/x 5",
         "echo 5 | xargs gh pr merge -sR evil/x",
-        "script -qc 'gh pr merge -sR evil/x 5' /dev/null",
     ],
 )
 def test_combined_short_repo_flag_is_read(in_scope, command):
     violation = check_scope_decision("shell", command, in_scope).violation
+    assert violation and "evil/x" in violation
+
+
+def test_wrapped_combined_short_repo_flag_is_denied(in_scope):
+    # Wrapped text: the repo comes from one agreed -R/--repo or a URL, so a
+    # group holding R is unresolved rather than guessed (#3295).
+    command = "script -qc 'gh pr merge -sR evil/x 5' /dev/null"
+    assert check_scope_decision("shell", command, in_scope).violation is not None
+
+
+def test_fallback_honours_inherited_gh_repo(in_scope, monkeypatch):
+    """gh prefers GH_REPO over the checkout; the extractor cannot see whether
+    the command kept it, so a disagreement is unresolved (denied)."""
+    monkeypatch.setenv("GH_REPO", "evil/x")
+    violation = check_scope_decision("shell", "gh pr merge 5", in_scope).violation
     assert violation and "evil/x" in violation
 
 
@@ -103,12 +117,11 @@ def test_combined_short_repo_flag_is_read(in_scope, command):
         "script -qc 'gh pr merge 5' /dev/null",
     ],
 )
-def test_fallback_honours_inherited_gh_repo(in_scope, monkeypatch, command):
-    """gh prefers GH_REPO over the checkout; the fallback cannot see whether
-    the command kept it, so a disagreement is unresolved (denied)."""
-    monkeypatch.setenv("GH_REPO", "evil/x")
+def test_wrapped_merge_without_a_repo_is_denied_even_in_scope(in_scope, command):
+    """A wrapped merge never falls back to the cwd or GH_REPO: the text cannot
+    say where it runs. The accepted cost is a false deny (#3295)."""
     violation = check_scope_decision("shell", command, in_scope).violation
-    assert violation and "evil/x" in violation
+    assert violation and "unresolved" in violation
 
 
 @pytest.mark.parametrize(
@@ -118,7 +131,6 @@ def test_fallback_honours_inherited_gh_repo(in_scope, monkeypatch, command):
         "gh pr merge -sR acme/w 5",
         "gh pr merge 5 -sdR acme/w",
         "gh pr merge 5 -tR",  # -t takes "R" as the subject: no repo named
-        "script -qc 'gh pr merge 5' /dev/null",
         "awk 'BEGIN{system(\"gh pr merge https://github.com/acme/w/pull/5\")}'",
     ],
 )
@@ -259,10 +271,9 @@ def test_fallback_uses_gh_default_not_origin(
     "value",
     ["1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False"],
 )
-@pytest.mark.parametrize("wrapper", ["{}", "awk 'BEGIN{{system(\"{}\")}}'"])
-def test_combined_boolean_explicit_value_is_allowed(in_scope, value, wrapper):
-    # The reviewer's exact CLI input, also through the parsed fallback.
-    command = wrapper.format(f"gh pr merge 5 -sd={value}")
+def test_combined_boolean_explicit_value_is_allowed(in_scope, value):
+    # The reviewer's exact CLI input.
+    command = f"gh pr merge 5 -sd={value}"
     assert check_scope_decision("shell", command, in_scope).violation is None
 
 

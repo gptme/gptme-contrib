@@ -22,9 +22,34 @@ import re
 import shlex
 import subprocess
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
+    _DIR_CHANGE_RE,
+    _GH_SHORT_BOOL,
+    _GH_SHORT_VALUE,
+    _HASH,
+    _NL,
+    _OPERATORS,
+    _OPERATORS_LONGEST,
+    _REDIRECTS,
+    _SEGMENT_END_RE,
+    _SEPARATORS,
+    _UNRESOLVED,
+    _mark_newlines,
+    _protect_hashes,
+    _quote_walk,
+    _repo_before_quote_debris,
+    _selector_words,
+    _short_group_repo,
+    _split_operators,
+    _strip_heredoc_bodies,
+    _tokenize,
+    _without_stray_quote,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,45 +73,105 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
       ``--repo`` flag (also inside a combined short-flag group), a PR URL or
       ``OWNER/REPO#N`` selector, a ``repo delete`` positional. Comments and
       flag values (``--body``, ``-t``) are not selectors.
-    - Unparseable text, or words in which the parser finds no scoped ``gh``
-      command: a ``-R``/``--repo`` flag or a positional repo as before; a PR
-      URL or a combined group holding ``R`` cannot be placed, so the target is
-      unresolved.
+    - Unparseable text: a ``-R``/``--repo`` flag or a positional repo as
+      before; a PR URL or a combined group holding ``R`` cannot be placed, so
+      the target is unresolved.
 
     With ``workspace`` (an implicit target): the same default-remote resolver
     as the walk. The gate cannot see whether the command dropped an inherited
     ``GH_REPO`` (``env -u``, ``env -i``), so disagreement is unresolved.
-    Hash-containing fallback text is unresolved: the tokenizer loses quoting
-    information and may discard a quoted hash and all following arguments.
     """
-    if "#" in command:
-        return _UNRESOLVED.format("hash in fallback text")
-    words = _first_command_words(command)
-    read_as_text = True
-    if words and "gh" in words:
-        gh_words = list(words[words.index("gh") :])
-        parsed = _gh_action(gh_words, None, {})
-        if parsed is not None and parsed[1] is not None:
-            return parsed[1]
-        # The parse is inconclusive when it reads no scoped command in words
-        # that still spell one (``gh x pr merge -R o/r``): read the text as
-        # unparsed. Words that do not (``gh repo view o/r``, matched only
-        # because the pattern spans a pipe into ``grep 'pr merge'``) are not
-        # a merge, and their repo or URL is not its target.
-        read_as_text = parsed is None and any(
-            tuple(gh_words[i : i + 2]) in _GH_SCOPES for i in range(len(gh_words) - 1)
-        )
-    if read_as_text:
-        if re.search(_PULL_URL_SEARCH, command):
-            return _UNRESOLVED.format(f"PR URL in unparsed text: {command.strip()}")
+    try:
+        # No comment handling: shlex ends a word at any ``#``, even mid-word
+        # (``fix#12``, a URL fragment), where bash keeps a literal, and that
+        # would drop a real ``-R`` after it. A comment naming a second repo
+        # is caught by the two-repo rule below.
+        words = shlex.split(command)
+    except ValueError:
+        words = None
+    if words is None:
+        # Unparseable text cannot say which ``-R`` is the real one: body text
+        # (an apostrophe, an escaped quote) can name a repo too. Fail closed.
         if re.search(r"(?<![\w-])-[A-Za-z]+R", command):
             return _UNRESOLVED.format(
                 f"short flag group in unparsed text: {command.strip()}"
             )
+        flag = r"(?:^|\s)(?:--repo|-R)(?:\s|=|(?=[A-Za-z0-9_]))"
+        if re.search(flag, command):
+            named = sorted(set(re.findall(flag + r"(" + _REPO_PATTERN + r")", command)))
+            return _UNRESOLVED.format(f"--repo in unparseable text {named}")
+    if words is not None:
+        # Read the parsed words, not the raw text: ``--body 'see -R a/b'`` is one
+        # word whose text names no repo.
+        flag_repos: set[str] = set()  # lowercased: GitHub repo names are
+        flag_repo: str | None = None
+        positionals: list[str] = []
+        i = 0
+        while i < len(words):
+            word = words[i]
+            opt, eq, value = word.partition("=")
+            if opt in ("-R", "--repo"):
+                if not eq and i + 1 < len(words):
+                    value, i = words[i + 1], i + 1
+                flag_repo = value
+                flag_repos.add(value.lower())
+            elif word.startswith("-R") and len(word) > 2:
+                flag_repo = word[2:]
+                flag_repos.add(flag_repo.lower())
+            elif re.match(r"-[A-Za-z]{2,}", word):
+                # A combined group (``-yR evil/x``): read it as the walk does.
+                group_repo, take_next = _short_group_repo(word)
+                if take_next and i + 1 < len(words):
+                    if take_next == "repo":
+                        group_repo = words[i + 1]
+                    i += 1
+                if group_repo:
+                    if group_repo.startswith("<unresolved"):
+                        return group_repo
+                    flag_repo = group_repo
+                    flag_repos.add(group_repo.lower())
+            elif opt in _GH_FLAGS_WITH_VALUE:
+                i += 0 if eq else 1  # its value is text, not a repo or selector
+            elif not word.startswith("-"):
+                positionals.append(word)
+            i += 1
+        if len(flag_repos) > 1:
+            # Escaped quotes can leave body text parsed as flags, and the last
+            # one would win: more than one distinct repo is unresolved.
+            return _UNRESOLVED.format(f"--repo names {sorted(flag_repos)}")
+        if (
+            positionals[:3] == ["gh", "pr", "merge"]
+            and len(positionals) > 3
+            and (
+                _PULL_URL_RE.match(positionals[3])
+                or re.fullmatch(r"(" + _REPO_PATTERN + r")#\d+", positionals[3])
+                or "$" in positionals[3]
+                or "`" in positionals[3]
+            )
+        ):
+            # A shell selector is a branch name, not gptme's native-tool
+            # shorthand. Do not authorize it against the apparent prefix.
+            if re.fullmatch(r"(" + _REPO_PATTERN + r")#\d+", positionals[3]):
+                return _UNRESOLVED.format("ambiguous shell PR selector")
+            # Keep URL resolution identical to the walk, including conflicts
+            # with --repo and unknown shell expansions.
+            action = _gh_action(words, None, {})
+            if action is not None and action[1] is not None:
+                return action[1]
+        if flag_repo is not None:
+            if re.fullmatch(_REPO_PATTERN, flag_repo):
+                return flag_repo
+            return _UNRESOLVED.format(f"--repo {flag_repo}")
+        # Positional owner/repo: gh repo delete / gh release delete / gh repo view
+        for word, nxt in zip(positionals, positionals[1:]):
+            if word in ("delete", "view", "clone", "archive") and re.fullmatch(
+                _REPO_PATTERN, nxt
+            ):
+                return nxt
+    else:
         m = re.search(r"(?:--repo|-R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
         if m:
             return m.group(1)
-        # Positional owner/repo: gh repo delete / gh release delete
         m = re.search(
             r"(?:delete|view|clone|archive)\s+(" + _REPO_PATTERN + r")", command
         )
@@ -115,17 +200,17 @@ def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:
         return repo
 
     if workspace:
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(workspace), "remote", "get-url", "--push", remote],
-                capture_output=True,
-                text=True,
-                timeout=_EXTRACT_TIMEOUT,
-            )
-            if result.returncode == 0:
-                return _parse_repo_from_url(result.stdout.strip())
-        except Exception:
-            pass
+        urls = _git_push_urls(["-C", str(workspace)], remote)
+        parsed = [_parse_repo_from_url(u) for u in urls or []]
+        if None in parsed:
+            # A pushurl that names no repo is a push to somewhere unknown.
+            return _UNRESOLVED.format(f"push to {remote} has an unparseable pushurl")
+        repos = {r for r in parsed if r}
+        if len(repos) > 1:
+            # A push goes to every pushurl; one repo cannot stand for them all.
+            return _UNRESOLVED.format(f"push to {remote} reaches {sorted(repos)}")
+        if repos:
+            return repos.pop()
     return None
 
 
@@ -182,11 +267,6 @@ def _parse_repo_from_url(url: str) -> str | None:
 # ``cd -``) yields an ``<unresolved ...>`` repo, which no allowlist entry but
 # ``*`` matches, so block mode denies rather than guessing.
 
-_UNRESOLVED = "<unresolved: {}>"
-_SEPARATORS = {";", "&&", "||", "|", "&", "|&", ";;", ";&"}
-_REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"}
-_OPERATORS = _SEPARATORS | _REDIRECTS | {"(", ")"}
-_OPERATORS_LONGEST = sorted(_OPERATORS, key=len, reverse=True)
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
 _RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
 _WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
@@ -224,7 +304,15 @@ _INERT_TEXT_COMMANDS = {
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "cat",
     "head", "tail", "less", "more", "wc", "man", "which", "type",
 }  # fmt: skip
-_INERT_GIT_SUBCOMMANDS = {"grep", "log", "show", "diff", "blame", "shortlog"}
+_INERT_GIT_SUBCOMMANDS = {
+    "grep", "log", "show", "diff", "blame", "shortlog", "commit", "tag",
+}  # fmt: skip
+# ``gh`` subcommands whose text arguments are a message or body: a command name
+# inside them is prose, not an action (``gh pr comment 7 --body "run ..."``).
+_INERT_GH_SUBCOMMANDS = {
+    ("pr", "comment"), ("pr", "create"), ("pr", "edit"), ("pr", "review"),
+    ("issue", "comment"), ("issue", "create"), ("issue", "edit"),
+}  # fmt: skip
 # Prefixes that run the next command in the same directory. ``sudo`` also
 # resets the environment (so ``GH_REPO`` is lost). Anything else is unknown.
 _SAME_DIR_PREFIXES = {"timeout", "nice", "ionice", "stdbuf", "setsid", "chrt"}
@@ -333,6 +421,8 @@ def _is_inert_text(text: str, pos: int) -> bool:
     first = os.path.basename(words[0])
     if first == "git":
         return any(w in _INERT_GIT_SUBCOMMANDS for w in words[1:3])
+    if first == "gh":
+        return tuple(words[1:3]) in _INERT_GH_SUBCOMMANDS
     return first in _INERT_TEXT_COMMANDS
 
 
@@ -388,113 +478,6 @@ _GH_SCOPES = {
 }
 
 Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
-
-
-_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
-_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-
-
-def _split_operators(tok: str) -> list[str]:
-    """shlex fuses adjacent operator characters (``);``, ``)&&``) into one
-    token; split it into the operators the walk knows, longest first."""
-    if not tok or any(c not in "();<>|&" for c in tok) or tok in _OPERATORS:
-        return [tok]
-    out: list[str] = []
-    while tok:
-        op = next((o for o in _OPERATORS_LONGEST if tok.startswith(o)), tok[0])
-        out.append(op)
-        tok = tok[len(op) :]
-    return out
-
-
-_NL = "\x00NL\x00"  # an unquoted newline between simple commands
-
-
-def _strip_heredoc_bodies(command: str) -> str:
-    """Drop the body (and terminator line) of each heredoc: it is data to its
-    command, not shell, so a ``cd /`` in it must not move the walk. (A heredoc
-    fed to a shell is reported by ``_hidden_text``.)"""
-    heredocs: list[tuple[str, bool]] = []  # (delimiter, tab-stripped) awaiting a body
-    kept: list[str] = []
-    for line in command.split("\n"):
-        if heredocs:
-            delim, strip = heredocs[0]
-            if (line.lstrip("\t") if strip else line) == delim:
-                heredocs.pop(0)
-            continue
-        heredocs.extend(
-            (m.group(3), bool(m.group(1))) for m in _HEREDOC_RE.finditer(line)
-        )
-        kept.append(line)
-    return "\n".join(kept)
-
-
-def _mark_newlines(command: str) -> str:
-    """Replace each newline outside quotes with a sentinel word, so a quoted
-    string (``--body "line one\\nline two"``) can span lines while a newline
-    between commands still separates them."""
-    out: list[str] = []
-    quote = ""
-    i = 0
-    while i < len(command):
-        c = command[i]
-        if quote:
-            if c == quote:
-                quote = ""
-            elif c == "\\" and quote == '"' and i + 1 < len(command):
-                out.append(c)
-                i += 1
-                c = command[i]
-        elif c in "'\"":
-            quote = c
-        elif c == "\\" and i + 1 < len(command):
-            out.append(c)
-            i += 1
-            c = command[i]
-        elif c == "\n":
-            c = f" {_NL} "
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def _tokenize(command: str) -> list[str] | None:
-    """Split shell text into words and operators; None if it does not parse."""
-    # bash joins a backslash-newline into one line (``git push origin main \``
-    # then ``--force``); per-line shlex raised on it and lost the flag.
-    command = _mark_newlines(
-        _strip_heredoc_bodies(_CONTINUATION_RE.sub(r"\1", command))
-    )
-    tokens: list[str] = []
-    try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        # shlex ends a line at any ``#``, even mid-word (``echo a#b``),
-        # where bash keeps a literal. Dropping the rest of the line would
-        # hide a later ``cd``/``--repo``/push from the walk, so read ``#``
-        # as an ordinary character: a real trailing comment only adds
-        # words, it never hides a command.
-        lex.commenters = ""
-        in_comment = False
-        for tok in lex:
-            if tok == _NL:
-                in_comment = False
-                tokens.append(";")
-            elif in_comment:
-                continue
-            # A word that starts with ``#`` begins a comment (``git push
-            # --force # note``): bash drops the rest of the line, and the
-            # comment's words must not be read as push arguments. A quoted
-            # ``"# x"`` is cut the same way; the pattern fallback still
-            # checks anything the walk then misses.
-            elif tok.startswith("#"):
-                in_comment = True
-            else:
-                tokens.extend(_split_operators(tok))
-    except ValueError:  # unbalanced quotes
-        return None
-    tokens.append(";")
-    return tokens
 
 
 def _chdir(cwd: Cwd, arg: str | None) -> Cwd:
@@ -1271,54 +1254,6 @@ def _gh_api_action(
     return None
 
 
-# Single-letter flags of the scoped gh commands (``pr merge``, ``repo delete``,
-# ``release delete``), for reading a combined group the way pflag does.
-_GH_SHORT_BOOL = set("dmrsy")
-_GH_SHORT_VALUE = set("btFA")
-
-
-def _short_group_repo(word: str) -> tuple[str | None, str | None]:
-    """Read a combined short-flag group (``-sR``, ``-sRx/y``, ``-sb``) like pflag.
-
-    Returns ``(repo, take_next)``. A boolean letter continues; a value letter
-    (``-t``, ``-b``) takes the rest of the word as its value (``-tRacme/w`` is a
-    subject, not a repo) or, when nothing follows, the next word; ``R`` takes the
-    rest of the word, or the next word when nothing follows. ``take_next`` is
-    ``"repo"`` or ``"value"`` when the next word belongs to the group's last
-    letter. An unknown letter is unresolved rather than guessed.
-    """
-    for i, ch in enumerate(word[1:], start=1):
-        rest = word[i + 1 :]
-        if ch == "R":
-            if rest == "=":
-                return _UNRESOLVED.format("empty attached repository"), None
-            rest = rest.removeprefix("=")
-            return (rest, None) if rest else (None, "repo")
-        if ch in _GH_SHORT_VALUE:
-            return None, None if rest else "value"
-        if ch not in _GH_SHORT_BOOL:
-            return _UNRESOLVED.format(f"short flag group {word}"), None
-        if rest.startswith("="):
-            # pflag consumes the entire remainder as this boolean's value.
-            if rest[1:] in (
-                "1",
-                "t",
-                "T",
-                "TRUE",
-                "true",
-                "True",
-                "0",
-                "f",
-                "F",
-                "FALSE",
-                "false",
-                "False",
-            ):
-                return None, None
-            return _UNRESOLVED.format(f"short flag group {word}"), None
-    return None, None
-
-
 def _gh_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
@@ -1573,7 +1508,14 @@ def _first_command_words(text: str) -> tuple[str, ...] | None:
 
     A match cut out of a quoted string (``bash -c 'gh ...'``) still carries the
     closing quote and brackets, so those are dropped when it will not parse."""
-    for candidate in (text, text.rstrip("'\")} \n")):
+    candidates = [text]
+    # Drop trailing closers one at a time: ``... --subject "x y"'`` must lose
+    # the outer ``'`` but keep the ``"`` that closes ``"x y"``.
+    trimmed = text
+    while trimmed and trimmed[-1] in "'\")} \n":
+        trimmed = trimmed[:-1]
+        candidates.append(trimmed)
+    for candidate in candidates:
         tokens = _tokenize(candidate)
         if tokens is None:
             continue
@@ -1596,9 +1538,101 @@ def _first_command_words(text: str) -> tuple[str, ...] | None:
 
 _CMD_HEAD_RE = re.compile(r"(?<![\w./-])(?:git|gh)(?=\s)")
 _ENV_RETARGET_RE = re.compile(r"(?:^|[\s;&|(\"'])(?:GH_REPO|GIT_DIR)=")
-# End of one shell command: the fallback reads each pattern match up to here.
-_DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
-_SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
+
+
+def _selector_urls(cut: str) -> list[str] | None:
+    """Repos of the PR URLs in unparsed merge text that gh would read as the
+    selector. A URL that is a flag's value (``--body URL``, ``-sb URL``) or sits
+    after a possible shell comment is text, not the target. ``None`` when the
+    text does not parse and names a URL: it cannot be placed."""
+    words = _selector_words(cut)
+    if words is None:
+        return None if _PULL_URL_RE.search(cut) else []
+    found: list[str] = []
+    take_next = False
+    for word in words:
+        if word.startswith("#"):
+            break
+        if take_next:
+            take_next = False
+            continue
+        bare = word.strip("\"'")
+        opt, eq, _ = bare.partition("=")
+        if opt in _GH_FLAGS_WITH_VALUE:
+            take_next = not eq
+        elif re.fullmatch(r"-[A-Za-z]{2,}", bare):
+            take_next = _short_group_repo(bare)[1] == "value"
+        elif m := _PULL_URL_RE.match(bare):
+            found.append(m.group(1))
+    return found
+
+
+def _unparsed_merge_repo(
+    segment: str, plain: str, extractor: Callable[[str, Path | None], str | None]
+) -> str:
+    """The repo of a ``gh pr merge`` the shell walk did not parse (wrapped in
+    ``ssh``, ``script -c`` and the like), read from the two command cuts.
+
+    Structural rule, not a pile of cut patches: a PR URL selector names the
+    repo; otherwise exactly one explicit ``-R``/``--repo`` that both cuts read
+    the same. Anything else (none, two, or the cuts disagree) is unresolved.
+    Never the current directory or the workspace remote: the text cannot say
+    which directory the wrapped command runs in."""
+    results = []
+    for cut in dict.fromkeys((segment, plain)):
+        # A word starting with ``#`` may be a comment to the remote shell, so
+        # a repo flag after it is text, not an argument.
+        comment = re.search(r"(?:^|\s)#", cut)
+        if comment and re.search(
+            r"(?:^|\s)(?:--repo|-R)(?:\s|=|(?=[A-Za-z0-9_]))", cut[comment.end() :]
+        ):
+            return _UNRESOLVED.format("--repo after a possible shell comment")
+        found = extractor(cut, None)
+        if found is not None and found.startswith("<unresolved"):
+            # A malformed single repo may be debris from a wrapper's closing
+            # quote: recover the prefix before it. Two repos, or a flag in
+            # unparseable text, are conflicting evidence and stay unresolved.
+            reason = found[len("<unresolved: ") :]
+            if cut is plain and not reason.startswith(
+                ("--repo names", "--repo in unparseable")
+            ):
+                found = _repo_before_quote_debris(plain, extractor, None) or found
+            if found.startswith("<unresolved"):
+                return found
+        results.append(found)
+    cut_urls = [_selector_urls(cut) for cut in dict.fromkeys((segment, plain))]
+    if any(found_urls is None for found_urls in cut_urls):
+        return _UNRESOLVED.format("pull URL in unparseable merge text")
+    urls = {
+        u.lower(): u for found_urls in cut_urls for u in found_urls or ()
+    }  # lowercased -> as written
+    if len(urls) > 1:
+        return _UNRESOLVED.format(f"merge names pull URLs {sorted(urls)}")
+    if urls:
+        ((url_repo, written),) = urls.items()
+        flagged = {r.lower() for r in results if r is not None}
+        if flagged - {url_repo}:
+            return _UNRESOLVED.format(f"pull URL {url_repo} with --repo {flagged}")
+        return written
+    if results and results[0] is not None and all(r == results[0] for r in results):
+        return results[0]
+    return _UNRESOLVED.format(f"wrapped merge without one agreed --repo: {results}")
+
+
+def _segment_and_words(
+    text: str, ambient: str = ""
+) -> tuple[str, tuple[str, ...] | None]:
+    """The command segment at the start of ``text`` and its words: cut at an
+    unquoted separator if that parses, else at the first separator. ``ambient``
+    is the quote that is open where ``text`` starts (``_quote_walk`` of what
+    precedes it)."""
+    segment = text[: _quote_walk(text, ambient)[0]]
+    words = _first_command_words(segment)
+    if words is None:
+        segment = _SEGMENT_END_RE.split(text, maxsplit=1)[0]
+        words = _first_command_words(segment)
+    return segment, words
+
 
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
@@ -1800,8 +1834,8 @@ def _check_scope_inner(
             # ``git``/``gh`` word before its keyword.
             starts = list(_CMD_HEAD_RE.finditer(target, m.start(), m.end()))
             start = starts[-1].start() if starts else m.start()
-            segment = _SEGMENT_END_RE.split(target[start:], maxsplit=1)[0]
-            words = _first_command_words(segment)
+            _, ambient = _quote_walk(_strip_heredoc_bodies(target[:start]), cut=False)
+            segment, words = _segment_and_words(target[start:], ambient)
             if words is not None and seen[words] > 0:
                 seen[words] -= 1
                 continue
@@ -1809,7 +1843,31 @@ def _check_scope_inner(
             # run it. Not when something hidden could run the text.
             if not opaque and _is_inert_text(target, start):
                 continue
+            # The quote walk can misplace the cut (an apostrophe in a comment
+            # or heredoc reads as an open quote, so the real ``-R`` is cut
+            # off). Cut at the first plain separator too.
+            plain = _without_stray_quote(
+                _SEGMENT_END_RE.split(target[start:], maxsplit=1)[0]
+            )
+            if scope_key == "merge_repos":
+                lowered = [w.lower() for w in words or ()]
+                if "gh" in lowered and ("pr", "merge") not in zip(lowered, lowered[1:]):
+                    continue  # the words spell no merge: ``--body`` text, ``grep 'pr merge'``
+                # A merge the walk did not parse: never guess, never judge it
+                # against the current directory.
+                actions.append(
+                    (scope_key, _unparsed_merge_repo(segment, plain, extractor))
+                )
+                continue
             repo = extractor(segment, None)  # an explicit repo or URL
+            if plain != segment:
+                plain_repo = extractor(plain, None)
+                if plain_repo is not None and plain_repo.startswith("<unresolved"):
+                    plain_repo = _repo_before_quote_debris(plain, extractor, repo)
+                # A plain cut that lost the flag to a quoted separator
+                # (``--body "a; b" -R x/y``) reads None: the quote-aware cut wins.
+                if plain_repo is not None and plain_repo != repo:
+                    repo = _UNRESOLVED.format(f"cuts disagree: {repo} vs {plain_repo}")
             if repo is None:
                 # Judging against ``base`` is only right if nothing moved
                 # the shell first; after a cd the directory is unknown.
