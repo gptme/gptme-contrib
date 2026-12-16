@@ -1,0 +1,37 @@
+[project]
+name = "gptme-session-adapters"
+version = "0.1.0"
+description = "Harness adapters that let gptme list, read and message running Claude Code and Codex sessions (chats peers/read/send, the chats tool, gptme-server's external steer route)"
+authors = [
+    {name = "gptme contributors", email = "gptme@superuserlabs.org"}
+]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["gptme", "ai-agents", "claude-code", "codex", "sessions", "hooks"]
+dependencies = [
+    "gptme-sessions>=0.2.0",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0",
+]
+
+[project.entry-points."gptme.session_adapters"]
+claude-code = "gptme_session_adapters.adapters:ClaudeCodeAdapter"
+codex = "gptme_session_adapters.adapters:CodexHookAdapter"
+
+[project.urls]
+Homepage = "https://github.com/gptme/gptme-contrib"
+Repository = "https://github.com/gptme/gptme-contrib"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gptme_session_adapters"]
+
+[tool.uv.sources]
+gptme-sessions = { workspace = true }

@@ -53,6 +53,8 @@ members = [
     "gptme-retrieval",
     "gptme-review",
     "gptme-runloops",
+    "gptme-session-adapters",
+    "gptme-session-router",
     "gptme-sessions",
     "gptme-subscription",
     "gptme-tooloutput-trimmer",
@@ -2524,6 +2526,51 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0.0" },
 ]
 provides-extras = ["dev"]
+
+[[package]]
+name = "gptme-session-adapters"
+version = "0.1.0"
+source = { editable = "packages/gptme-session-adapters" }
+dependencies = [
+    { name = "gptme-sessions" },
+]
+
+[package.optional-dependencies]
+test = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "gptme-sessions", editable = "packages/gptme-sessions" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
+]
+provides-extras = ["test"]
+
+[[package]]
+name = "gptme-session-router"
+version = "0.1.0"
+source = { editable = "packages/gptme-session-router" }
+dependencies = [
+    { name = "click" },
+    { name = "gptme-session-adapters" },
+    { name = "gptme-sessions" },
+]
+
+[package.optional-dependencies]
+test = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "click", specifier = ">=8.0" },
+    { name = "gptme-session-adapters", editable = "packages/gptme-session-adapters" },
+    { name = "gptme-sessions", editable = "packages/gptme-sessions" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.0" },
+]
+provides-extras = ["test"]
 
 [[package]]
 name = "gptme-sessions"
