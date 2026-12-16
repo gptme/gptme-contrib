@@ -154,9 +154,22 @@ def enclosing_worktree(path: Path) -> Path | None:
     Resolves symlinks first: the whole point is that the *physical* location
     may sit inside a repo even when the configured path looks inert.
     """
-    for parent in [path.resolve(), *path.resolve().parents]:
+    resolved = path.resolve()
+    for parent in [resolved, *resolved.parents]:
         if (parent / ".git").exists():
-            return parent
+            # Only a repo that ignores the path is inert. Untracked, non-ignored
+            # files are still removed by `git stash -u` / `git clean`, and
+            # overwritten by `git checkout -f` onto a branch that tracks them.
+            # Residual risk, accepted: an ignored path can still be overwritten by
+            # `git checkout -f` onto a branch that tracks it. Flagging every
+            # ignored path would make a $HOME dotfiles repo a permanent CRITICAL.
+            # check-ignore exits 0 only for an ignored, untracked path; an error
+            # (128) fails closed.
+            ignored = subprocess.run(
+                ["git", "-C", str(parent), "check-ignore", "-q", "--", str(resolved)],
+                capture_output=True,
+            )
+            return None if ignored.returncode == 0 else parent
     return None
 
 
@@ -229,7 +242,10 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         )
 
     # 1. The root cause: hooks served out of a live working tree.
-    wt = enclosing_worktree(hooks_dir)
+    # Check the whole install root too: the hooks import the package and guards
+    # installed beside hooks_dir, so an enclosing repo that tracks those but
+    # ignores hooks_dir still changes the fleet's hooks.
+    wt = enclosing_worktree(hooks_dir) or enclosing_worktree(install_root)
     info["enclosing_worktree"] = str(wt) if wt else None
     if wt is not None:
         findings.append(
@@ -302,7 +318,14 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
     # 3. Tampering: installed content vs what we recorded installing.
     for rel, expected in manifest.get("files", {}).items():
         f = install_root / rel
-        if f.is_symlink():
+        if any((install_root / d).is_symlink() for d in [*Path(rel).parents][:-1]):
+            findings.append(
+                (
+                    "CRITICAL",
+                    f"a directory above an installed file is a symlink: {rel}",
+                )
+            )
+        elif f.is_symlink():
             findings.append(
                 (
                     "CRITICAL",
@@ -385,22 +408,30 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 "reinstall with install-global-hooks.sh --allowed-repos-ref HEAD",
             )
         )
+    # Compare against the ref the install came from, not always master. A
+    # value git would parse as an option falls back to the default.
+    source_ref = manifest.get("source_ref")
+    if not isinstance(source_ref, str) or not source_ref or source_ref.startswith("-"):
+        source_ref = "origin/master"
     for rel, installed_hash in manifest.get("files", {}).items():
         if rel in overlay_dests or rel in machine_local:
             continue
         if rel in pinned or Path(rel).name in unversioned:
             continue
-        blob_hash = blob_sha256(CONTRIB_DIR, f"origin/master:{rel}")
+        blob_hash = blob_sha256(CONTRIB_DIR, f"{source_ref}:{rel}")
         if blob_hash is None:
             findings.append(
-                ("WARN", f"{rel} is installed but no longer exists on contrib master")
+                (
+                    "WARN",
+                    f"{rel} is installed but no longer exists on contrib {source_ref}",
+                )
             )
             continue
         if blob_hash != installed_hash:
             findings.append(
                 (
                     "WARN",
-                    f"stale vs contrib origin/master: {rel} — re-run the installer",
+                    f"stale vs contrib {source_ref}: {rel} — re-run the installer",
                 )
             )
 
@@ -417,7 +448,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 "-r",
                 "-z",
                 "--name-only",
-                "origin/master",
+                source_ref,
                 "--",
                 source_dir,
             ],
@@ -432,20 +463,20 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 findings.append(
                     (
                         "WARN",
-                        f"added on contrib origin/master but not installed: {rel} — re-run the installer",
+                        f"added on contrib {source_ref} but not installed: {rel} — re-run the installer",
                     )
                 )
 
     # 6. Deviations we chose, which should not become permanent.
     for pin in pins:
         rel, ref = pin.split("=", 1)
-        blob_hash = blob_sha256(CONTRIB_DIR, f"origin/master:{rel}")
+        blob_hash = blob_sha256(CONTRIB_DIR, f"{source_ref}:{rel}")
         installed = manifest["files"].get(rel)
         if blob_hash is not None and blob_hash == installed:
             findings.append(
                 (
                     "WARN",
-                    f"pin no longer needed — master now matches: {rel} (drop --pin {pin})",
+                    f"pin no longer needed — {source_ref} now matches: {rel} (drop --pin {pin})",
                 )
             )
         else:

@@ -230,6 +230,22 @@ if [ -f "$INSTALL_ROOT/manifest.json" ] && [ "$DROP_PINS" -eq 0 ]; then
             || die "reinstall would drop recorded pin $recorded — re-pass it with --pin, or pass --drop-pins if the replacement is verified"
     done <<< "$recorded_pins"
 fi
+# Dropping deletes the retention ref $REF_NAMESPACE/session-trailer in
+# WORKSPACE_DIR: both must match the recorded overlay, or the real ref is orphaned.
+if [ -f "$INSTALL_ROOT/manifest.json" ] && [ "$DROP_SESSION_HOOK" -eq 1 ]; then
+    recorded=$(python3 -c 'import json, sys
+hook = json.load(open(sys.argv[1])).get("session_hook") or {}
+print(hook.get("source_repo", ""))
+print(hook.get("ref_namespace", ""))' "$INSTALL_ROOT/manifest.json") \
+        || die "cannot read the recorded session hook from $INSTALL_ROOT/manifest.json"
+    # Manifests written before ref_namespace was recorded print one line; the
+    # second read then hits EOF, which must not trip set -e.
+    { IFS= read -r recorded_repo || true; IFS= read -r recorded_ns || true; } <<< "$recorded"
+    [ -z "$recorded_repo" ] || [ "$recorded_repo" = "$WORKSPACE_DIR" ] \
+        || die "recorded session hook comes from $recorded_repo, not ${WORKSPACE_DIR:-(no workspace)}: pass --workspace $recorded_repo"
+    [ -z "$recorded_ns" ] || [ "$recorded_ns" = "$REF_NAMESPACE" ] \
+        || die "recorded session hook retention ref is under $recorded_ns, not $REF_NAMESPACE: pass --ref-namespace $recorded_ns"
+fi
 if [ -f "$INSTALL_ROOT/manifest.json" ]; then
     if [ "$DROP_SESSION_HOOK" -eq 0 ] && [ -z "$SESSION_HOOK_REF" ]; then
         SESSION_HOOK_REF=$(recorded_overlay_sha session_hook "$SESSION_HOOK_PATH" "session hook")
@@ -298,8 +314,8 @@ trap 'rm -rf "$STAGE"' EXIT
 
 # --- 1. Extract the source ref into a staging tree (never the working tree) ---
 for p in "${SOURCE_PATHS[@]}"; do
-    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$FROM_REF:$p" >/dev/null \
-        || die "$FROM_REF does not contain $p"
+    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$SOURCE_SHA:$p" >/dev/null \
+        || die "$FROM_REF ($SOURCE_SHA) does not contain $p"
     mkdir -p "$STAGE/$(dirname "$p")"
     git -C "$CONTRIB_DIR" archive "$SOURCE_SHA" "$p" | tar -x -C "$STAGE"
 done
@@ -315,13 +331,17 @@ for pin in "${PINS[@]+"${PINS[@]}"}"; do
     pin_path="${pin%%=*}"
     pin_ref="${pin#*=}"
     [ "$pin_path" != "$pin" ] || die "--pin needs PATH=REF, got: $pin"
-    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$pin_ref:$pin_path" >/dev/null \
+    # Resolve once: a ref that advances between show and ls-tree would pair
+    # one commit's bytes with another commit's mode.
+    pin_sha="$(git -C "$CONTRIB_DIR" rev-parse --verify --quiet --end-of-options "$pin_ref^{commit}")" \
+        || die "no such pin ref: $pin_ref"
+    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$pin_sha:$pin_path" >/dev/null \
         || die "pin ref $pin_ref has no $pin_path"
     mkdir -p "$STAGE/$(dirname "$pin_path")"
-    git -C "$CONTRIB_DIR" show "$pin_ref:$pin_path" > "$STAGE/$pin_path"
+    git -C "$CONTRIB_DIR" show "$pin_sha:$pin_path" > "$STAGE/$pin_path"
     # git show drops the mode, and the redirection keeps the extracted file's
     # bits: apply the pinned blob's mode explicitly in both directions.
-    mode="$(git -C "$CONTRIB_DIR" ls-tree "$pin_ref" -- "$pin_path" | awk '{print $1}')"
+    mode="$(git -C "$CONTRIB_DIR" ls-tree "$pin_sha" -- "$pin_path" | awk '{print $1}')"
     if [ "$mode" = "100755" ]; then
         chmod 755 "$STAGE/$pin_path"
     else
@@ -452,7 +472,7 @@ manifest = {
 PY
 
 record_overlay() {  # KEY SOURCE_PATH REF SHA
-    python3 - "$MANIFEST" "$1" "$WORKSPACE_DIR" "$2" "$3" "$4" <<'PY'
+    python3 - "$MANIFEST" "$1" "$WORKSPACE_DIR" "$2" "$3" "$4" "$REF_NAMESPACE" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -460,7 +480,8 @@ from pathlib import Path
 path = Path(sys.argv[1])
 manifest = json.loads(path.read_text())
 manifest[sys.argv[2]] = dict(zip(
-    ("source_repo", "source_path", "source_ref", "source_sha"), sys.argv[3:]
+    ("source_repo", "source_path", "source_ref", "source_sha", "ref_namespace"),
+    sys.argv[3:],
 ))
 path.write_text(json.dumps(manifest, indent=2) + "\n")
 PY
