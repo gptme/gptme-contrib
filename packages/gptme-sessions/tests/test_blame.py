@@ -664,7 +664,7 @@ def test_render_text_unmatched_trailer_legend_does_not_say_unattributable():
     assert "· 2026-06-01" in out
     assert "session=rotated-away" in out
     assert "unattributable" not in out
-    assert "· unmatched (no record, or several share its native id" in out
+    assert "· unmatched (no record or none within 30m, or several share its native id" in out
 
 
 def test_render_text_shared_native_trailer_legend_names_ambiguous_case():
@@ -681,6 +681,18 @@ def test_render_text_shared_native_trailer_legend_names_ambiguous_case():
     assert "· 2026-06-01" in out
     assert "no loaded record" not in out
     assert "several share its native id" in out
+
+
+def test_render_text_too_far_legend_names_the_30m_case():
+    """A trailer-less commit more than 30m from every loaded window is unmatched
+    with records present: the legend must name that case, not only a missing
+    record (gptme-contrib#3303 review)."""
+    a = _att("2026-06-01T08:00:00+00:00")
+    attribute(a, [_window()])
+    assert a.confidence == "unmatched"
+    out = render_text(BlameResult(path="scripts/foo.py", line=None, attributions=[a]))
+    assert "· 2026-06-01" in out
+    assert "none within 30m" in out
 
 
 # ---------------------------------------------------------------------------
