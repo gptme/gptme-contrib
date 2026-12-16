@@ -1149,6 +1149,20 @@ def test_checker_flags_an_enclosing_repo_that_tracks_only_the_install_root(
     assert checker.enclosing_worktree(root) == repo.resolve()
 
 
+def test_drop_session_hook_accepts_a_manifest_without_a_recorded_namespace(
+    installation,
+):
+    """Manifests written before ref_namespace was recorded must still drop."""
+    bob, _, _, installed, install, _ = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    manifest = installed / "manifest.json"
+    data = json.loads(manifest.read_text())
+    del data["session_hook"]["ref_namespace"]
+    manifest.write_text(json.dumps(data))
+    result = install("--drop-session-hook")
+    assert result.returncode == 0, result.stderr
+
+
 def test_drop_session_hook_refuses_a_ref_namespace_the_overlay_did_not_use(
     installation,
 ):

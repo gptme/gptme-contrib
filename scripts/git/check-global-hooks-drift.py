@@ -160,6 +160,9 @@ def enclosing_worktree(path: Path) -> Path | None:
             # Only a repo that ignores the path is inert. Untracked, non-ignored
             # files are still removed by `git stash -u` / `git clean`, and
             # overwritten by `git checkout -f` onto a branch that tracks them.
+            # Residual risk, accepted: an ignored path can still be overwritten by
+            # `git checkout -f` onto a branch that tracks it. Flagging every
+            # ignored path would make a $HOME dotfiles repo a permanent CRITICAL.
             # check-ignore exits 0 only for an ignored, untracked path; an error
             # (128) fails closed.
             ignored = subprocess.run(
