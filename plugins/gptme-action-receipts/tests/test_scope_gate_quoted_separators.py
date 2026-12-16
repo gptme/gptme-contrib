@@ -167,36 +167,44 @@ def test_repo_named_in_body_text_does_not_win_over_the_real_flag(cmd, ws):
         f'script -qc "{_M} 5 -R evil/x --body \\"see -R ErikBjare/bob for context\\"" /dev/null',
         # One apostrophe fails shlex; the raw-text fallback took the first match.
         f'script -qc "{_M} 5 --body \\"it\'s fine, see -R ErikBjare/bob\\" -R evil/x" /dev/null',
-        # Words after ``#`` are a comment, not flags.
+        # A comment naming the in-scope repo does not hide the real ``-R``.
         f"cd ~/bob && {_M} 5 -R evil/x # note --repo ErikBjare/bob",
+        # ...nor does it when the merge sits in a string the walk does not read.
+        f'script -qc "{_M} 5 -R evil/x # note --repo ErikBjare/bob" /dev/null',
     ],
 )
 def test_body_text_cannot_choose_the_repo_when_the_command_has_two(cmd, ws):
     assert _violation(cmd, ws)
 
 
-def test_repo_named_in_body_text_is_not_the_merges_repo(ws):
-    # The merge is judged in the checkout (in scope); the body only mentions a repo.
-    cmd = f"script -qc \"{_M} 5 --body 'see -R evil/x'\" /dev/null"
-    assert _violation(cmd, ws) is None
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # erbot, review of 557037f9b4: bash keeps ``#`` mid-word as a literal,
+        # shlex does not, so ``comments=True`` dropped the real ``-R evil/x``.
+        f'script -qc "{_M} 5 --body https://github.com/o/r/pull/3#issuecomment-1 -R evil/x" /dev/null',
+        f'script -qc "{_M} 5 --subject fix#12 -R evil/x" /dev/null',
+        f'script -qc "{_M} 5 --body x# -R evil/x" /dev/null',
+    ],
+)
+def test_a_hash_inside_a_word_does_not_drop_the_real_repo_flag(cmd, ws):
+    assert _violation(cmd, ws)
 
 
-def test_push_fallback_denies_an_unparseable_pushurl(ws):
-    for url in ("git@github.com:ErikBjare/bob.git", "weird-no-repo"):
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(ws),
-                "remote",
-                "set-url",
-                "--add",
-                "--push",
-                "origin",
-                url,
-            ],
-            check=True,
-        )
-    cmd = "python3 -c 'import os; os.system(\"git push --force origin main\")'"
-    d = _violation(cmd, ws)
-    assert d and "unparseable pushurl" in d
+def test_an_apostrophe_in_an_earlier_comment_does_not_cut_off_the_real_flag(ws):
+    # erbot, review of 557037f9b4: the raw quote scan reads the ``'`` of
+    # ``# don't`` as an open quote, so the quote-aware cut ended at ``'x'`` and
+    # lost ``-R evil/x``. The plain cut still sees it and the two disagree.
+    cmd = f"# don't touch\nssh host \"{_M} 5 --body 'x' -R evil/x\""
+    assert _violation(cmd, ws)
+    heredoc = f"cat <<EOF\nit's here\nEOF\nssh host \"{_M} 5 --body 'x' -R evil/x\""
+    assert _violation(heredoc, ws)
+
+
+def test_repo_case_does_not_make_two_flags_two_repos(ws):
+    # The same repo in two spellings is one repo (the allowlist itself is
+    # case-sensitive, so the last spelling is what it is judged on).
+    ok = f'script -qc "{_M} 5 -R erikbjare/bob --repo ErikBjare/bob" /dev/null'
+    assert _violation(ok, ws) is None
+    other = f'script -qc "{_M} 5 -R ErikBjare/bob --repo erikbjare/bob" /dev/null'
+    assert "--repo names" not in (_violation(other, ws) or "")

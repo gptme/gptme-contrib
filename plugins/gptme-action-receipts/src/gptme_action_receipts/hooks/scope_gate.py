@@ -47,8 +47,11 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     3. Workspace git remote origin fallback
     """
     try:
-        # comments=True: words after an unquoted ``#`` are not flags.
-        words = shlex.split(command, comments=True)
+        # No comment handling: shlex ends a word at any ``#``, even mid-word
+        # (``fix#12``, a URL fragment), where bash keeps a literal, and that
+        # would drop a real ``-R`` after it. A comment naming a second repo
+        # is caught by the two-repo rule below.
+        words = shlex.split(command)
     except ValueError:
         words = None
     if words is None:
@@ -61,7 +64,7 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     if words is not None:
         # Read the parsed words, not the raw text: ``--body 'see -R a/b'`` is one
         # word whose text names no repo.
-        flag_repos: set[str] = set()
+        flag_repos: set[str] = set()  # lowercased: GitHub repo names are
         flag_repo: str | None = None
         positionals: list[str] = []
         i = 0
@@ -72,10 +75,10 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
                 if not eq and i + 1 < len(words):
                     value, i = words[i + 1], i + 1
                 flag_repo = value
-                flag_repos.add(value)
+                flag_repos.add(value.lower())
             elif word.startswith("-R") and len(word) > 2:
                 flag_repo = word[2:]
-                flag_repos.add(flag_repo)
+                flag_repos.add(flag_repo.lower())
             elif opt in _GH_FLAGS_WITH_VALUE:
                 i += 0 if eq else 1  # its value is text, not a repo or selector
             elif not word.startswith("-"):
@@ -1160,6 +1163,28 @@ def _quote_walk(text: str, ambient: str = "", cut: bool = True) -> tuple[int, st
     return len(text), quote
 
 
+def _without_stray_quote(text: str) -> str:
+    """``text`` up to the quote that never closes, if there is one: the closing
+    quote of a wrapper (``ssh host "gh ... -R x/y"``) reads as an opener when the
+    scan starts inside the wrapper."""
+    quote, opened, i = "", 0, 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote, opened = ch, i
+        elif ch == "\\":
+            i += 2
+            continue
+        i += 1
+    return text[:opened] if quote else text
+
+
 def _segment_and_words(
     text: str, ambient: str = ""
 ) -> tuple[str, tuple[str, ...] | None]:
@@ -1380,6 +1405,19 @@ def _check_scope_inner(
             if not opaque and _is_inert_text(target, start):
                 continue
             repo = extractor(segment, None)  # an explicit repo or URL
+            # The quote walk can misplace the cut (an apostrophe in a comment
+            # or heredoc reads as an open quote, so the real ``-R`` is cut
+            # off). Cut at the first plain separator too: a repo the plain
+            # cut finds and the quote-aware cut disagrees with is unresolved.
+            plain = _without_stray_quote(
+                _SEGMENT_END_RE.split(target[start:], maxsplit=1)[0]
+            )
+            if plain != segment:
+                plain_repo = extractor(plain, None)
+                # A plain cut that lost the flag to a quoted separator
+                # (``--body "a; b" -R x/y``) reads None: the quote-aware cut wins.
+                if plain_repo is not None and plain_repo != repo:
+                    repo = _UNRESOLVED.format(f"cuts disagree: {repo} vs {plain_repo}")
             if repo is None:
                 # Judging against ``base`` is only right if nothing moved
                 # the shell first; after a cd the directory is unknown.

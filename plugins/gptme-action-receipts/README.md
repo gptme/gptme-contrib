@@ -158,6 +158,11 @@ warn → block transition and log interpretation in detail.
   url.<base>.pushInsteadOf=...`, `GIT_CONFIG_*`). Use a sandbox or an
   OS-level permission when a hostile command is in scope. A push resolves to
   its `pushurl`, not only its fetch URL.
+- **An escaped `\"` inside a wrapper's double quotes** (`bash -c "gh pr merge 5
+  --body \"a; b\""`) is not unescaped, so the quote-aware cut can end the
+  command at the `;` in the body: an in-scope merge can be denied, and with a
+  single in-scope `-R` in that body and an out-of-scope current directory, a
+  merge can be allowed. Quote the wrapper with single quotes.
 - **A GraphQL query mixing literal text and a shell variable** (`-f query="mutation { ${OP}(...) }"`)
   is not denied; only a query that is entirely a variable is. Write the
   mutation out in the command.
