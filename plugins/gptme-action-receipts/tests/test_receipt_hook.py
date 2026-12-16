@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pytest
 from gptme.hooks import HookType, clear_hooks, get_hooks
 from gptme.plugins.plugin import GptmePlugin
 from gptme_action_receipts import plugin
@@ -196,3 +197,105 @@ class TestDefaultLedgerPath:
 
         importlib.reload(mod)
         assert str(mod._DEFAULT_LEDGER) == str(tmp_path / "gptme" / "receipts.jsonl")
+
+
+@dataclass
+class _MockDenyingPreData(_MockPreData):
+    """Pre-data with the gptme 0.37+ deny seam, independent of installed gptme."""
+
+    denials: list[str] = field(default_factory=list)
+
+    def deny(self, reason: str) -> None:
+        self.denials.append(reason)
+
+    @property
+    def denied(self) -> bool:
+        return bool(self.denials)
+
+
+def _core_has_deny() -> bool:
+    from gptme.hooks.types import ToolExecutePreData
+
+    return hasattr(ToolExecutePreData, "deny")
+
+
+class TestDeniedCalls:
+    """Block mode denies the call, and receipts record whether it was denied."""
+
+    # A repo that does not exist: if deny() or the get_tool patch ever stops
+    # holding, test_blocked_call_does_not_execute must not merge a real PR.
+    _MERGE = "gh pr merge 1 --squash --repo example-invalid/not-a-repo"
+
+    def _scope(self, tmp_path, monkeypatch, action: str) -> None:
+        manifest = tmp_path / "scope.yaml"
+        manifest.write_text(
+            json.dumps({"violation_action": action, "scopes": {"merge_repos": ["a/b"]}})
+        )
+        monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+        monkeypatch.setenv("GPTME_RECEIPTS_LEDGER", str(tmp_path / "r.jsonl"))
+
+    def _receipts(self, tmp_path) -> list[dict]:
+        lines = (tmp_path / "r.jsonl").read_text().splitlines()
+        return [json.loads(line) for line in lines]
+
+    def test_block_mode_denies_out_of_scope_call(self, tmp_path, monkeypatch):
+        self._scope(tmp_path, monkeypatch, "block")
+        data = _MockDenyingPreData(tool_use=_MockToolUse("shell", self._MERGE))
+        list(_receipt_pre(data))
+
+        assert data.denied
+        assert data.denials[0].startswith("[scope-gate] ")
+        assert self._receipts(tmp_path)[0]["denied"] is True
+
+    def test_warn_mode_does_not_deny(self, tmp_path, monkeypatch):
+        self._scope(tmp_path, monkeypatch, "warn")
+        data = _MockDenyingPreData(tool_use=_MockToolUse("shell", self._MERGE))
+        list(_receipt_pre(data))
+
+        assert not data.denied
+        assert self._receipts(tmp_path)[0]["denied"] is False
+
+    def test_receipt_marks_call_denied_by_earlier_hook(self, tmp_path, monkeypatch):
+        self._scope(tmp_path, monkeypatch, "warn")
+        data = _MockDenyingPreData(tool_use=_MockToolUse("shell", "ls"))
+        data.deny("guardrail")
+        list(_receipt_pre(data))
+
+        assert self._receipts(tmp_path)[0]["denied"] is True
+
+    def test_block_mode_without_deny_seam_does_not_crash(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # gptme < 0.37 has no deny(): the violation is logged, not raised.
+        self._scope(tmp_path, monkeypatch, "block")
+        data = _MockPreData(tool_use=_MockToolUse("shell", self._MERGE))
+        list(_receipt_pre(data))
+
+        assert self._receipts(tmp_path)[0]["denied"] is False
+        assert "call not blocked" in caplog.text
+
+    @pytest.mark.skipif(not _core_has_deny(), reason="needs gptme 0.37+ deny()")
+    def test_blocked_call_does_not_execute(self, tmp_path, monkeypatch):
+        from gptme.hooks import HookRegistry, get_registry, set_registry
+        from gptme.message import Message
+        from gptme.tools.base import ToolSpec, ToolUse
+
+        ran: list[str] = []
+
+        def _execute(code, args, kwargs):
+            ran.append(code)
+            yield Message("system", "ran")
+
+        spec = ToolSpec(name="shell", desc="", execute=_execute, block_types=["shell"])
+        monkeypatch.setattr("gptme.tools.get_tool", {"shell": spec}.get)
+        self._scope(tmp_path, monkeypatch, "block")
+        old = get_registry()
+        set_registry(HookRegistry())
+        register()
+        try:
+            msgs = list(ToolUse("shell", [], self._MERGE).execute(workspace=tmp_path))
+        finally:
+            set_registry(old)
+
+        assert ran == []
+        assert any((m.metadata or {}).get("tool_status") == "denied" for m in msgs)

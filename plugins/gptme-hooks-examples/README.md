@@ -52,7 +52,7 @@ plugins: src-layout plugins found that way only contribute tools.
 ## Writing a hook
 
 ```python
-from gptme.hooks import HookType, StopPropagation, register_hook
+from gptme.hooks import HookType, register_hook
 from gptme.message import Message
 
 
@@ -66,7 +66,6 @@ def warn_rm_rf(data):  # TOOL_EXECUTE_PRE: data is a ToolExecutePreData
     # the command in kwargs and have no content.
     if tool_use and tool_use.tool == "shell" and "rm -rf" in (tool_use.preview_content or ""):
         yield Message("system", "Warning: destructive command about to run")
-        yield StopPropagation()  # skip lower-priority TOOL_EXECUTE_PRE hooks
 
 
 def register():
@@ -79,7 +78,9 @@ def register():
 Hooks are generators; a hook that only observes can `return` without yielding.
 Yielded `Message`s are added to the conversation. `StopPropagation()` (no
 arguments) stops lower-priority hooks of the same type; it does **not** cancel
-the tool call itself. To deny execution from a `TOOL_EXECUTE_PRE` hook, call
+the tool call itself. Don't yield it from a `TOOL_EXECUTE_PRE` hook: it also
+skips lower-priority policy hooks there, such as the action-receipts scope gate
+(priority -50), so the call runs with no receipt and no scope check. To deny execution from a `TOOL_EXECUTE_PRE` hook, call
 `data.deny(reason)` on current gptme master (this API is not available in the
 0.35.1 release). Interactive confirmation goes through `TOOL_CONFIRM` hooks
 returning a `ConfirmationResult`.

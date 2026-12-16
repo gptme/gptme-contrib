@@ -8,13 +8,16 @@ unauthorized self-merge incident at response time.
 
 Phase 1 (this module): ledger + receipt emission.
 Phase 2 (this module): scope-check gate — emits a warning ('warn', default)
-    or yields StopPropagation ('block') when an out-of-scope action is detected.
+    or denies the call ('block') when an out-of-scope action is detected.
     Configure via ``~/.config/gptme/scope.yaml`` or GPTME_SCOPE_MANIFEST.
 
-    Note: 'block' mode yields StopPropagation, which stops lower-priority hooks
-    but does NOT prevent tool execution in current gptme (no pre-execute abort
-    path exists in tools/base.py). Use 'warn' for auditing; true execution
-    blocking requires a gptme-side abort mechanism.
+    'block' mode denies the call through ``ToolExecutePreData.deny()`` (gptme
+    0.37+), so the tool does not run. Older gptme has no such seam; there the
+    violation is only logged.
+
+Each receipt records ``denied``: whether the call was denied at
+TOOL_EXECUTE_PRE (by a higher-priority hook or by this scope gate), so the
+ledger tells an attempted call from one that ran.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import shlex
 from collections.abc import Generator
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -69,6 +73,7 @@ def _make_receipt(
     workspace: Path | None,
     session_id: str | None,
     timestamp: str | None = None,
+    denied: bool = False,
 ) -> dict:
     ts = timestamp or datetime.now(timezone.utc).isoformat(timespec="seconds")
     payload = {
@@ -77,9 +82,10 @@ def _make_receipt(
             os.environ.get("GPTME_MODEL") or os.environ.get("CC_MODEL") or "unknown"
         ),
         "action_type": tool_name,
-        "target": target,
+        "target": target[:512],
         "workspace": str(workspace) if workspace else None,
         "timestamp": ts,
+        "denied": denied,
     }
     # Deterministic hash of the receipt content for accidental-corruption checks.
     blob = json.dumps(payload, sort_keys=True).encode()
@@ -88,15 +94,83 @@ def _make_receipt(
 
 
 def _target_descriptor(tool_use: object) -> str:
-    """Return a bounded action target without logging file-write bodies."""
+    """Return the action target without logging file-write bodies.
+
+    Tool-format (function-calling) calls carry their arguments in ``kwargs``
+    and have neither ``args`` nor ``content``; reading only those two gave an
+    empty target, so the scope gate never saw ``gh pr merge`` from such a call.
+    The full text is returned so the gate checks all of it; the receipt
+    truncates it.
+    """
     tool_name = getattr(tool_use, "tool", "unknown") or "unknown"
     args = getattr(tool_use, "args", None) or []
+    kwargs = getattr(tool_use, "kwargs", None) or {}
+
+    if tool_name == "gh":
+        return _gh_command(args, getattr(tool_use, "content", None), kwargs)
+
+    if tool_name == "read":
+        raw = args[0] if args else kwargs.get("path")
+        return str(raw or getattr(tool_use, "content", None) or "").strip()
 
     if tool_name in _PATH_TARGET_TOOLS:
-        return str(args[0])[:512].strip() if args else ""
+        raw = args[0] if args else kwargs.get("path") or kwargs.get("filename")
+        # gptme's markdown parser keeps the fence line whole for these tools
+        # (``args == ["save notes.md"]``); record the bare path, as tool format does.
+        target = str(raw or "").strip()
+        return target.removeprefix(f"{tool_name} ").strip()
 
-    raw_content = getattr(tool_use, "content", "") or ""
-    return raw_content[:512].strip()
+    raw_content = getattr(tool_use, "content", None) or ""
+    if not raw_content:
+        for key in ("command", "code"):
+            value = kwargs.get(key)
+            if isinstance(value, str) and value:
+                raw_content = value
+                break
+    return raw_content.strip()
+
+
+def _gh_command(args: list, content: str | None, kwargs: dict) -> str:
+    """The ``gh ...`` command line a native ``gh`` tool call runs.
+
+    gptme's ``gh`` tool (``gh pr merge`` included) takes its command from the
+    fence line (``args``), the block body (``content``) or, in tool format, the
+    ``command`` kwarg, with the PR reference optionally in a separate ``url``
+    kwarg. Rebuild it the way the tool does (``tools/gh.py:execute_gh`` and
+    ``_handle_pr_merge``) so the scope gate can judge it like a shell ``gh``.
+    """
+    words: list[str] = [str(a) for a in args]
+    if not words:
+        text = content.strip() if isinstance(content, str) else ""
+        if not text:
+            text = str(kwargs.get("command") or "").strip()
+        text = text.removeprefix("gh ").strip()
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            words = text.split()
+    url = kwargs.get("url")
+    if isinstance(url, str) and url.strip():
+        # The url kwarg is the reference unless the command names one itself.
+        if len(words) <= 2 or words[2].startswith("-"):
+            words = [*words[:2], url.strip(), *words[2:]]
+    return shlex.join(["gh", *words]) if words else ""
+
+
+def _shell_cwd(workspace: Path | None) -> Path | None:
+    """The directory the next shell command starts in.
+
+    gptme's shell is one persistent bash, so a ``cd`` in an earlier call moves
+    later ones; ``data.workspace`` stays the session's initial directory.
+    ``current_workspace()`` follows the shell (server: tracked shell cwd; CLI:
+    the process cwd, which the shell tool keeps in sync).
+    """
+    try:
+        from gptme.util.workspace import current_workspace  # noqa: PLC0415
+
+        return current_workspace()
+    except Exception:  # older gptme, or the cwd was removed
+        return workspace
 
 
 def _receipt_pre(
@@ -109,8 +183,24 @@ def _receipt_pre(
     tool_name = getattr(data.tool_use, "tool", "unknown") or "unknown"
     target = _target_descriptor(data.tool_use)
 
+    # Scope-check gate, decided before the receipt so the receipt records
+    # whether this call will run.
+    decision = check_scope_decision(
+        tool_name, target, data.workspace, cwd=_shell_cwd(data.workspace)
+    )
+    block = bool(decision.violation) and decision.action == "block"
+    deny = getattr(data, "deny", None)  # absent before gptme 0.37
+    if block and deny is not None:
+        deny(f"[scope-gate] {decision.violation}")
+
     session_id = current_session_id.get()
-    receipt = _make_receipt(tool_name, target, data.workspace, session_id)
+    receipt = _make_receipt(
+        tool_name,
+        target,
+        data.workspace,
+        session_id,
+        denied=bool(getattr(data, "denied", False)),
+    )
 
     ledger = _ledger_path()
     try:
@@ -122,19 +212,17 @@ def _receipt_pre(
         # Never crash the agent over an audit write failure — log and move on.
         logger.warning("action-receipts: failed to write receipt: %s", exc)
 
-    # Phase 2: scope-check gate.
-    decision = check_scope_decision(tool_name, target, data.workspace)
-    if decision.violation:
-        if decision.action == "block":
-            from gptme.hooks import StopPropagation  # noqa: PLC0415
-
-            yield StopPropagation(f"[scope-gate] BLOCKED: {decision.violation}")
-            return
-        else:
-            logger.warning(
-                "action-receipts: SCOPE VIOLATION (warn only): %s",
-                decision.violation,
-            )
+    if block and deny is None:
+        logger.warning(
+            "action-receipts: SCOPE VIOLATION (block needs gptme 0.37+, "
+            "call not blocked): %s",
+            decision.violation,
+        )
+    elif decision.violation and not block:
+        logger.warning(
+            "action-receipts: SCOPE VIOLATION (warn only): %s",
+            decision.violation,
+        )
 
     return
     yield  # make this a generator
