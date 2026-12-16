@@ -1,0 +1,463 @@
+"""install-global-hooks.sh and its drift check: ref-sourced installs and immutable workspace overlays."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+INSTALLER = ROOT / "scripts/git/install-global-hooks.sh"
+HOOK = "dotfiles/.config/git/hooks/prepare-commit-msg"
+SOURCE = "scripts/git/prepare-commit-msg-session-trailer"
+RETENTION_REF = "refs/agent-hooks/session-trailer"
+POLICY = "config/git/direct-publish.json"
+POLICY_DEST = "dotfiles/.config/git/direct-publish.json"
+POLICY_REF = "refs/agent-hooks/direct-publish"
+POLICY_TEXT = '{"repositories": []}\n'
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+        text=True,
+    ).strip()
+
+
+def write(repo: Path, path: str, text: str) -> None:
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+    target.chmod(0o755)
+
+
+def commit(repo: Path) -> str:
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "fixture")
+    return git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def installation(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    bob = tmp_path / "bob"
+    contrib = tmp_path / "contrib"
+    for repo in (bob, contrib):
+        repo.mkdir()
+        git(repo, "init", "-q")
+        git(repo, "config", "user.name", "Fixture")
+        git(repo, "config", "user.email", "fixture@example.com")
+    write(bob, SOURCE, "#!/bin/sh\necho committed-session\n")
+    write(bob, POLICY, POLICY_TEXT)
+    (bob / POLICY).chmod(0o644)
+    bob_sha = commit(bob)
+    for path in (
+        HOOK,
+        "dotfiles/.config/git/hooks/pre-push",
+        "dotfiles/.config/git/allowed-repos.conf",
+        "scripts/git/guard-mass-delete.sh",
+        "scripts/git/direct-publish-policy.py",
+        "scripts/hooks/worktree-push-guard",
+        "scripts/hooks/disarm_auto_merge.py",
+    ):
+        write(contrib, path, "#!/bin/sh\necho contrib\n")
+    package = "packages/gptme-coordination/src/gptme_coordination"
+    write(contrib, f"{package}/__init__.py", "")
+    write(contrib, f"{package}/worktree_guard.py", "")
+    contrib_sha = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", contrib_sha)
+    installed = tmp_path / "installed"
+    monkeypatch.setenv("CONTRIB_DIR", str(contrib))
+
+    def install(*args: str, workspace: Path | None = bob):
+        ws = ["--workspace", str(workspace)] if workspace else []
+        return subprocess.run(
+            ["bash", str(INSTALLER), "--install-root", str(installed), *ws, *args],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+            cwd=tmp_path,
+        )
+
+    spec = importlib.util.spec_from_file_location(
+        "check_hooks_overlay", ROOT / "scripts/git/check-global-hooks-drift.py"
+    )
+    assert spec and spec.loader
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    monkeypatch.setattr(checker, "WORKSPACE_DIR", bob)
+    monkeypatch.setattr(checker, "CONTRIB_DIR", contrib)
+    return bob, contrib, bob_sha, installed, install, checker
+
+
+def test_overlay_uses_committed_blob_and_reports_provenance(installation):
+    bob, _, sha, installed, install, checker = installation
+    write(bob, SOURCE, "#!/bin/sh\necho uncommitted\n")
+    result = install("--session-hook-ref", "HEAD", "--activate")
+    assert result.returncode == 0, result.stderr
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho committed-session\n"
+    assert os.access(installed / HOOK, os.X_OK)
+    assert git(bob, "rev-parse", RETENTION_REF) == sha
+    findings, info = checker.check(installed)
+    assert findings == []
+    overlay = info["manifest"]["session_hook"]
+    assert overlay == {
+        "source_repo": str(bob),
+        "source_path": SOURCE,
+        "source_ref": "HEAD",
+        "source_sha": sha,
+    }
+
+
+def test_drop_session_hook_replaces_overlay_with_contrib(installation):
+    bob, _, _, installed, install, checker = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho committed-session\n"
+    result = install("--drop-session-hook")
+    assert result.returncode == 0, result.stderr
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho contrib\n"
+    findings, info = checker.check(installed)
+    assert findings == []
+    assert info["manifest"].get("session_hook") is None
+    assert git(bob, "for-each-ref", "--format=%(refname)", RETENTION_REF) == ""
+    # A later upgrade must not resurrect the dropped overlay.
+    result = install()
+    assert result.returncode == 0, result.stderr
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho contrib\n"
+    assert checker.check(installed)[1]["manifest"].get("session_hook") is None
+
+
+def test_drop_session_hook_rejects_session_hook_ref(installation):
+    _, _, _, installed, install, _ = installation
+    result = install("--drop-session-hook", "--session-hook-ref", "HEAD")
+    assert result.returncode != 0
+    assert "cannot combine" in result.stderr
+    assert not installed.exists()
+
+
+def test_reinstall_preserves_sha_while_upgrading_contrib(installation):
+    bob, contrib, sha, installed, install, checker = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    write(bob, SOURCE, "#!/bin/sh\necho newer-session\n")
+    commit(bob)
+    write(contrib, HOOK, "#!/bin/sh\necho newer-contrib\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    result = install()
+    assert result.returncode == 0, result.stderr
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho committed-session\n"
+    assert checker.check(installed)[1]["manifest"]["session_hook"]["source_sha"] == sha
+    assert git(bob, "rev-parse", RETENTION_REF) == sha
+    assert checker.check(installed)[0] == []
+    assert install("--session-hook-ref", "HEAD").returncode == 0
+    assert git(bob, "rev-parse", RETENTION_REF) == git(bob, "rev-parse", "HEAD")
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho newer-session\n"
+
+
+@pytest.mark.parametrize("ref", ["missing-ref", "--help"])
+def test_bad_ref_does_not_create_install(installation, ref):
+    _, _, _, installed, install, _ = installation
+    result = install("--session-hook-ref", ref)
+    assert result.returncode != 0
+    assert not installed.exists()
+
+
+def test_nonexecutable_source_and_conflicting_pin_rejected(installation):
+    bob, _, _, installed, install, _ = installation
+    result = install("--session-hook-ref", "HEAD", "--pin", f"{HOOK}=HEAD")
+    assert result.returncode != 0
+    assert not installed.exists()
+    (bob / SOURCE).chmod(0o644)
+    sha = commit(bob)
+    result = install("--session-hook-ref", sha)
+    assert result.returncode != 0
+    assert "committed executable" in result.stderr
+    assert not installed.exists()
+
+
+def test_reinstall_refuses_to_silently_drop_a_recorded_pin(installation):
+    _, contrib, _, installed, install, _ = installation
+    hook = "dotfiles/.config/git/hooks/pre-push"
+    base = git(contrib, "rev-parse", "HEAD")
+    write(contrib, hook, "#!/bin/sh\necho guarded\n")
+    pinned = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", base)
+    assert install("--pin", f"{hook}={pinned}").returncode == 0
+
+    for extra in ((), ("--dry-run",)):
+        refused = install(*extra)
+        assert refused.returncode != 0
+        assert "would drop recorded pin" in refused.stderr
+        assert (installed / hook).read_text() == "#!/bin/sh\necho guarded\n"
+
+    kept = install("--pin", f"{hook}={pinned}")
+    assert kept.returncode == 0, kept.stderr
+    assert (installed / hook).read_text() == "#!/bin/sh\necho guarded\n"
+
+    dropped = install("--drop-pins")
+    assert dropped.returncode == 0, dropped.stderr
+    assert (installed / hook).read_text() == "#!/bin/sh\necho contrib\n"
+    assert json.loads((installed / "manifest.json").read_text())["pins"] == []
+
+
+def test_dry_run_and_default_install(installation):
+    bob, _, _, installed, install, checker = installation
+    result = install("--session-hook-ref", "HEAD", "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["session_hook"]
+    assert not installed.exists()
+    assert git(bob, "for-each-ref", "--format=%(refname)", RETENTION_REF) == ""
+    assert install("--activate").returncode == 0
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho contrib\n"
+    assert checker.check(installed)[0] == []
+
+
+def test_overlay_tampering_and_source_mismatch_remain_visible(installation):
+    _, _, _, installed, install, checker = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    (installed / HOOK).write_text("modified")
+    findings, _ = checker.check(installed)
+    assert ("CRITICAL", f"installed file modified since install: {HOOK}") in findings
+    manifest_path = installed / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"][HOOK] = hashlib.sha256(b"modified").hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    findings, _ = checker.check(installed)
+    assert any(
+        "differs from the recorded immutable source" in msg for _, msg in findings
+    )
+
+
+def test_missing_recorded_source_fails_reinstall_before_mutation(installation):
+    _, _, _, installed, install, checker = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    manifest_path = installed / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["session_hook"]["source_sha"] = "a" * 40
+    manifest_path.write_text(json.dumps(manifest))
+    before = (installed / HOOK).read_bytes()
+    result = install()
+    assert result.returncode != 0
+    assert (installed / HOOK).read_bytes() == before
+    findings, _ = checker.check(installed)
+    assert any("source commit is unavailable" in msg for _, msg in findings)
+
+
+def test_install_ships_importable_push_guard_and_drift_flags_its_absence(
+    installation,
+):
+    _, _, _, installed, install, checker = installation
+    assert install("--activate").returncode == 0
+    assert checker.check(installed)[0] == []
+    guard = installed / "scripts/hooks/worktree-push-guard"
+    assert os.access(guard, os.X_OK)
+    package = installed / "packages/gptme-coordination/src/gptme_coordination"
+    assert (package / "worktree_guard.py").is_file()
+    for broken in (lambda: guard.chmod(0o644), guard.unlink):
+        broken()
+        findings = checker.check(installed)[0]
+        assert any(
+            level == "WARN" and "worktree push guard unreachable" in msg
+            for level, msg in findings
+        ), findings
+
+
+def test_publish_policy_overlay_installs_committed_blob_and_survives_reinstall(
+    installation,
+):
+    bob, _, sha, installed, install, checker = installation
+    result = install("--publish-policy-ref", "HEAD", "--activate")
+    assert result.returncode == 0, result.stderr
+    assert (installed / POLICY_DEST).read_text() == POLICY_TEXT
+    assert not os.access(installed / POLICY_DEST, os.X_OK)
+    assert git(bob, "rev-parse", POLICY_REF) == sha
+    findings, info = checker.check(installed)
+    assert findings == []
+    assert info["manifest"]["publish_policy"]["source_sha"] == sha
+    # A newer committed policy is not picked up without an explicit ref.
+    (bob / POLICY).write_text('{"repositories": [{"x": 1}]}\n')
+    commit(bob)
+    assert install().returncode == 0
+    assert (installed / POLICY_DEST).read_text() == POLICY_TEXT
+    assert checker.check(installed)[0] == []
+    (installed / POLICY_DEST).write_text('{"repositories": [{"repo": "evil"}]}')
+    findings, _ = checker.check(installed)
+    assert (
+        "CRITICAL",
+        f"installed file modified since install: {POLICY_DEST}",
+    ) in findings
+
+
+@pytest.mark.parametrize(
+    "text, mode, message",
+    [
+        ("not json", 0o644, "repositories list"),
+        ('{"repos": []}', 0o644, "repositories list"),
+        (POLICY_TEXT, 0o755, "committed regular file"),
+    ],
+)
+def test_publish_policy_rejects_invalid_source(installation, text, mode, message):
+    bob, _, _, installed, install, _ = installation
+    (bob / POLICY).write_text(text)
+    (bob / POLICY).chmod(mode)
+    sha = commit(bob)
+    result = install("--publish-policy-ref", sha)
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not installed.exists()
+
+
+ALLOWED = "dotfiles/.config/git/allowed-repos.conf"
+ALLOWED_TEXT = 'ALLOWED_PATTERNS=(\n    "gptme/gptme-superuser"\n    "ActivityWatch/activitywatch-slop"\n)\n'
+ALLOWED_DRIFT = (
+    "installed allowed-repos.conf differs from the workspace's committed list"
+)
+
+
+def _commit_allowlist(bob: Path, text: str) -> str:
+    (bob / ALLOWED).parent.mkdir(parents=True, exist_ok=True)
+    (bob / ALLOWED).write_text(text)
+    (bob / ALLOWED).chmod(0o644)
+    return commit(bob)
+
+
+def test_allowed_repos_overlay_replaces_contrib_template_and_survives_reinstall(
+    installation,
+):
+    bob, _, _, installed, install, checker = installation
+    sha = _commit_allowlist(bob, ALLOWED_TEXT)
+    # Without the overlay, Bob's committed list is not in effect: say so.
+    assert install("--activate").returncode == 0
+    assert (
+        "WARN",
+        ALLOWED_DRIFT + " — reinstall with install-global-hooks.sh "
+        "--allowed-repos-ref HEAD",
+    ) in checker.check(installed)[0]
+
+    result = install("--allowed-repos-ref", "HEAD", "--activate")
+    assert result.returncode == 0, result.stderr
+    assert (installed / ALLOWED).read_text() == ALLOWED_TEXT
+    assert git(bob, "rev-parse", "refs/agent-hooks/allowed-repos") == sha
+    findings, info = checker.check(installed)
+    assert findings == []
+    assert info["manifest"]["allowed_repos"]["source_sha"] == sha
+    # The hooks source it as a real conf and see Bob's patterns.
+    patterns = subprocess.check_output(
+        [
+            "bash",
+            "-c",
+            'source "$1"; printf "%s\\n" "${ALLOWED_PATTERNS[@]}"',
+            "_",
+            str(installed / ALLOWED),
+        ],
+        text=True,
+    ).split()
+    assert "ActivityWatch/activitywatch-slop" in patterns
+
+    # Reinstall keeps the recorded SHA; a newer committed list is flagged.
+    _commit_allowlist(bob, 'ALLOWED_PATTERNS=("gptme/gptme-superuser")\n')
+    assert install().returncode == 0
+    assert (installed / ALLOWED).read_text() == ALLOWED_TEXT
+    assert any(ALLOWED_DRIFT in msg for _, msg in checker.check(installed)[0])
+
+
+@pytest.mark.parametrize(
+    "text, mode, message",
+    [
+        ("ALLOWED_PATTERNS=()\n", 0o644, "non-empty ALLOWED_PATTERNS"),
+        ('exit 0\nALLOWED_PATTERNS=("x")\n', 0o644, "non-empty ALLOWED_PATTERNS"),
+        ("# no array\n", 0o644, "non-empty ALLOWED_PATTERNS"),
+    ],
+)
+def test_allowed_repos_rejects_invalid_source(installation, text, mode, message):
+    bob, _, _, installed, install, _ = installation
+    sha = _commit_allowlist(bob, text)
+    (bob / ALLOWED).chmod(mode)
+    result = install("--allowed-repos-ref", sha)
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not installed.exists()
+
+
+def _write_config(bob: Path, config: dict) -> None:
+    path = bob / "config/git/global-hooks.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config))
+
+
+def test_config_chooses_overlay_source_and_ref_namespace(installation):
+    bob, _, _, installed, install, checker = installation
+    custom = "hooks/session-trailer"
+    write(bob, custom, "#!/bin/sh\necho configured-session\n")
+    _write_config(
+        bob,
+        {
+            "ref_namespace": "refs/my-hooks",
+            "overlays": {"session_hook": {"source": custom}},
+        },
+    )
+    sha = commit(bob)
+    result = install("--session-hook-ref", "HEAD", "--activate")
+    assert result.returncode == 0, result.stderr
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho configured-session\n"
+    assert git(bob, "rev-parse", "refs/my-hooks/session-trailer") == sha
+    assert git(bob, "for-each-ref", "--format=%(refname)", RETENTION_REF) == ""
+    findings, info = checker.check(installed)
+    assert findings == []
+    assert info["manifest"]["session_hook"]["source_path"] == custom
+    # --ref-namespace overrides the config.
+    result = install("--session-hook-ref", "HEAD", "--ref-namespace", "refs/cli-hooks")
+    assert result.returncode == 0, result.stderr
+    assert git(bob, "rev-parse", "refs/cli-hooks/session-trailer") == sha
+
+
+@pytest.mark.parametrize(
+    "config, message",
+    [
+        ({"overlays": {"other": {"source": "x"}}}, "unknown overlay kind"),
+        (
+            {"overlays": {"session_hook": {"source": "../escape"}}},
+            "invalid config value",
+        ),
+        ({"overlays": {"session_hook": {"source": "/abs"}}}, "invalid config value"),
+        ({"ref_namespace": "not-a-ref"}, "must start with refs/"),
+    ],
+)
+def test_invalid_config_is_refused_before_install(installation, config, message):
+    bob, _, _, installed, install, _ = installation
+    _write_config(bob, config)
+    result = install("--session-hook-ref", "HEAD")
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not installed.exists()
+
+
+def test_overlay_needs_a_workspace(installation):
+    _, _, _, installed, install, checker = installation
+    result = install("--session-hook-ref", "HEAD", workspace=None)
+    assert result.returncode != 0
+    assert "needs a workspace" in result.stderr
+    assert not installed.exists()
+    # Without overlays, no workspace is needed at all.
+    result = install("--activate", workspace=None)
+    assert result.returncode == 0, result.stderr
+    assert checker.check(installed)[0] == []
+
+
+def test_recorded_overlay_is_not_verified_without_its_workspace(
+    installation, monkeypatch
+):
+    _, _, _, installed, install, checker = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    monkeypatch.setattr(checker, "WORKSPACE_DIR", None)
+    findings, _ = checker.check(installed)
+    assert any("no workspace was given" in msg for _, msg in findings)
+    # A reinstall from elsewhere must not silently reattribute the overlay.
+    result = install(workspace=None)
+    assert result.returncode != 0
+    assert "must come from this workspace" in result.stderr

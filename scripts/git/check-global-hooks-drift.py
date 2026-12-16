@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Detect divergence between the intended global git hooks and the active ones.
+
+The failure this exists for: core.hooksPath pointed into the gptme-contrib
+*working checkout*, so a `git checkout` in an unrelated session silently changed
+the hooks for every session and timer on the container. Nothing failed loudly.
+Pairs with install-global-hooks.sh, which records the manifest this reads.
+
+Workspace overlays (session hook, publish policy, allowed repos) are checked
+against the immutable workspace commit recorded at install. The workspace is
+--workspace, else $WORKSPACE_DIR, else the git toplevel of the cwd; its optional
+config/git/global-hooks.json names the overlay source paths.
+
+Findings, worst first:
+  CRITICAL  hooks are served from inside a git working tree (the original bug)
+  CRITICAL  an installed hook's content no longer matches the manifest
+  WARN      a hook is active but absent from the manifest
+  WARN      the install is stale vs gptme-contrib origin/master
+  WARN      a pin is still in place (a fix that has not landed upstream)
+  WARN      an active hook exists nowhere in git
+
+Exit: 0 clean, 1 warnings, 2 critical.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# Set by main(); module defaults let tests and importers point them elsewhere.
+WORKSPACE_DIR: Path | None = None
+CONTRIB_DIR = Path(__file__).resolve().parents[2]
+WORKSPACE_CONFIG = "config/git/global-hooks.json"
+DEFAULT_INSTALL_ROOT = Path.home() / ".local/share/git-hooks"
+HOOKS_SUBDIR = "dotfiles/.config/git/hooks"
+SESSION_HOOK_DEST = f"{HOOKS_SUBDIR}/prepare-commit-msg"
+PUBLISH_POLICY_DEST = "dotfiles/.config/git/direct-publish.json"
+ALLOWED_REPOS_DEST = "dotfiles/.config/git/allowed-repos.conf"
+# Manifest key -> (default workspace source path, installed path, label). The
+# defaults match install-global-hooks.sh; the workspace config can override the
+# source. Overlays are checked against their recorded commit, not contrib master.
+DEFAULT_OVERLAYS = {
+    "session_hook": (
+        "scripts/git/prepare-commit-msg-session-trailer",
+        SESSION_HOOK_DEST,
+        "session hook",
+    ),
+    "publish_policy": (
+        "config/git/direct-publish.json",
+        PUBLISH_POLICY_DEST,
+        "publish policy",
+    ),
+    "allowed_repos": (ALLOWED_REPOS_DEST, ALLOWED_REPOS_DEST, "allowed repos"),
+}
+# Hooks that must exist in the *active* hooksPath even if contrib's
+# source tree does not ship them. Missing prepare-commit-msg silently
+# zeros Git-Session-Id coverage (idea #1010, 0/3711 trailers in 7d).
+EXPECTED_HOOKS = ("prepare-commit-msg",)
+
+
+def overlays() -> dict[str, tuple[str, str, str]]:
+    """Overlay table with source paths from the workspace config, if any."""
+    table = dict(DEFAULT_OVERLAYS)
+    if WORKSPACE_DIR is None:
+        return table
+    config_path = WORKSPACE_DIR / WORKSPACE_CONFIG
+    if not config_path.is_file():
+        return table
+    configured = json.loads(config_path.read_text()).get("overlays") or {}
+    for key, (default, dest, label) in DEFAULT_OVERLAYS.items():
+        source = (configured.get(key) or {}).get("source") or default
+        table[key] = (source, dest, label)
+    return table
+
+
+def missing_expected_hooks(hooks_dir: Path) -> list[str]:
+    """Return expected hook names that are not files in *hooks_dir*."""
+    return [name for name in EXPECTED_HOOKS if not (hooks_dir / name).is_file()]
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def git(repo: Path, *args: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    return out.stdout
+
+
+def enclosing_worktree(path: Path) -> Path | None:
+    """Return the git working tree containing path, if any.
+
+    Resolves symlinks first: the whole point is that the *physical* location
+    may sit inside a repo even when the configured path looks inert.
+    """
+    for parent in [path.resolve(), *path.resolve().parents]:
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def overlay_provenance(manifest: dict, key: str) -> str | None:
+    """Validate a workspace overlay against its committed source, never a working file."""
+    source_path, dest, label = overlays()[key]
+    overlay = manifest[key]
+    if not isinstance(overlay, dict):
+        return f"{label} provenance is malformed"
+    if WORKSPACE_DIR is None:
+        return f"{label} is installed but no workspace was given to verify it"
+    if (overlay.get("source_repo"), overlay.get("source_path")) != (
+        str(WORKSPACE_DIR),
+        source_path,
+    ):
+        return f"{label} provenance does not name this workspace's configured source"
+    sha = overlay.get("source_sha", "")
+    if (
+        not isinstance(sha, str)
+        or len(sha) not in (40, 64)
+        or any(c not in "0123456789abcdef" for c in sha)
+    ):
+        return f"{label} provenance has no immutable commit SHA"
+    commit = git(WORKSPACE_DIR, "rev-parse", "--verify", f"{sha}^{{commit}}")
+    if commit is None or commit.strip() != sha:
+        return f"{label} source commit is unavailable: {sha}"
+    blob = git(WORKSPACE_DIR, "show", f"{sha}:{source_path}")
+    if blob is None:
+        return f"{label} source is missing at {sha}:{source_path}"
+    if hashlib.sha256(blob.encode()).hexdigest() != manifest.get("files", {}).get(dest):
+        return f"{label} manifest hash differs from the recorded immutable source"
+    return None
+
+
+def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
+    findings: list[tuple[str, str]] = []
+    info: dict = {}
+
+    configured = (
+        git(Path.cwd(), "config", "--global", "--get", "core.hooksPath") or ""
+    ).strip()
+    info["core_hooksPath"] = configured
+    if not configured:
+        findings.append(
+            ("CRITICAL", "core.hooksPath is unset — no global hooks are active")
+        )
+        return findings, info
+
+    hooks_dir = Path(configured)
+    if not hooks_dir.is_dir():
+        findings.append(("CRITICAL", f"core.hooksPath does not exist: {configured}"))
+        return findings, info
+
+    for name in missing_expected_hooks(hooks_dir):
+        findings.append(
+            (
+                "WARN",
+                f"expected hook {name} is missing from the active hooksPath — "
+                f"repo-local .git/hooks/{name} is shadowed and Git-Session-Id "
+                f"trailers go dark (idea #1010)",
+            )
+        )
+
+    # 1. The root cause: hooks served out of a live working tree.
+    wt = enclosing_worktree(hooks_dir)
+    info["enclosing_worktree"] = str(wt) if wt else None
+    if wt is not None:
+        findings.append(
+            (
+                "CRITICAL",
+                f"hooks are served from inside the git working tree {wt} — a checkout, "
+                f"restore or stash there silently changes the fleet's hooks",
+            )
+        )
+
+    # 2. The hooks' own path walk must still reach the guard.
+    contrib_root = (hooks_dir / "../../../..").resolve()
+    if not (contrib_root / "scripts/git/guard-mass-delete.sh").is_file():
+        findings.append(
+            (
+                "CRITICAL",
+                f"mass-delete guard unreachable: pre-push resolves its root to {contrib_root}, "
+                f"which has no scripts/git/guard-mass-delete.sh (the lookup is -f guarded, "
+                f"so the guard is skipped with no error)",
+            )
+        )
+    push_guard = contrib_root / "scripts/hooks/worktree-push-guard"
+    if not (push_guard.is_file() and os.access(push_guard, os.X_OK)):
+        findings.append(
+            (
+                "WARN",
+                f"worktree push guard unreachable: {contrib_root} has no "
+                f"scripts/hooks/worktree-push-guard, so pushes skip branch claims "
+                f"silently (reinstall with scripts/git/install-global-hooks.sh)",
+            )
+        )
+    if not (hooks_dir / "../allowed-repos.conf").is_file():
+        findings.append(
+            ("WARN", "allowed-repos.conf unreachable from the active hooks dir")
+        )
+
+    manifest_path = install_root / "manifest.json"
+    if not manifest_path.is_file():
+        findings.append(
+            (
+                "WARN",
+                f"no manifest at {manifest_path} — the active hooks were not installed by "
+                f"install-global-hooks.sh, so their intended content is unknown",
+            )
+        )
+        return findings, info
+
+    manifest = json.loads(manifest_path.read_text())
+    info["manifest"] = {
+        k: manifest.get(k)
+        for k in (
+            "source_ref",
+            "source_sha",
+            "installed_at",
+            "pins",
+            "unversioned",
+            "session_hook",
+            "publish_policy",
+            "allowed_repos",
+        )
+    }
+
+    # 3. Tampering: installed content vs what we recorded installing.
+    for rel, expected in manifest.get("files", {}).items():
+        f = install_root / rel
+        if not f.is_file():
+            findings.append(("CRITICAL", f"installed file is missing: {rel}"))
+        elif sha256(f) != expected:
+            findings.append(
+                ("CRITICAL", f"installed file modified since install: {rel}")
+            )
+
+    # 4. Active hooks the manifest never recorded.
+    known = {
+        Path(r).name for r in manifest.get("files", {}) if r.startswith(HOOKS_SUBDIR)
+    }
+    for live in sorted(p for p in hooks_dir.iterdir() if p.is_file()):
+        if live.name not in known:
+            findings.append(("WARN", f"active hook not in the manifest: {live.name}"))
+
+    # 5. Staleness vs upstream, per file — a bumped submodule is not enough.
+    pinned = {p.split("=", 1)[0] for p in manifest.get("pins", [])}
+    unversioned = set(manifest.get("unversioned", []))
+    overlay_dests = set()
+    table = overlays()
+    for key, (_, dest, _) in table.items():
+        if key in manifest:
+            overlay_dests.add(dest)
+            problem = overlay_provenance(manifest, key)
+            if problem:
+                findings.append(("WARN", problem))
+    # A workspace's committed allowlist is the policy; contrib ships a template.
+    committed_allowlist = (
+        git(WORKSPACE_DIR, "show", f"HEAD:{table['allowed_repos'][0]}")
+        if WORKSPACE_DIR is not None
+        else None
+    )
+    installed_allowlist = manifest.get("files", {}).get(ALLOWED_REPOS_DEST)
+    if (
+        committed_allowlist is not None
+        and installed_allowlist is not None
+        and hashlib.sha256(committed_allowlist.encode()).hexdigest()
+        != installed_allowlist
+    ):
+        findings.append(
+            (
+                "WARN",
+                "installed allowed-repos.conf differs from the workspace's committed list — "
+                "reinstall with install-global-hooks.sh --allowed-repos-ref HEAD",
+            )
+        )
+    for rel, installed_hash in manifest.get("files", {}).items():
+        if rel in overlay_dests:
+            continue
+        if rel in pinned or Path(rel).name in unversioned:
+            continue
+        blob = git(CONTRIB_DIR, "show", f"origin/master:{rel}")
+        if blob is None:
+            findings.append(
+                ("WARN", f"{rel} is installed but no longer exists on contrib master")
+            )
+            continue
+        if hashlib.sha256(blob.encode()).hexdigest() != installed_hash:
+            findings.append(
+                (
+                    "WARN",
+                    f"stale vs contrib origin/master: {rel} — re-run the installer",
+                )
+            )
+
+    # 6. Deviations we chose, which should not become permanent.
+    for pin in manifest.get("pins", []):
+        rel, ref = pin.split("=", 1)
+        blob = git(CONTRIB_DIR, "show", f"origin/master:{rel}")
+        installed = manifest["files"].get(rel)
+        if blob is not None and hashlib.sha256(blob.encode()).hexdigest() == installed:
+            findings.append(
+                (
+                    "WARN",
+                    f"pin no longer needed — master now matches: {rel} (drop --pin {pin})",
+                )
+            )
+        else:
+            findings.append(
+                (
+                    "WARN",
+                    f"pinned to unmerged {ref}: {rel} — remove once it lands on master",
+                )
+            )
+
+    for name in manifest.get("unversioned", []):
+        findings.append(
+            (
+                "WARN",
+                f"active hook exists nowhere in git: {name} — commit it to gptme-contrib "
+                f"or it will be lost on the next clean install",
+            )
+        )
+
+    return findings, info
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--install-root", type=Path, default=DEFAULT_INSTALL_ROOT)
+    ap.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="workspace that owns the overlays (default: $WORKSPACE_DIR, else the cwd's git toplevel)",
+    )
+    ap.add_argument(
+        "--contrib-dir",
+        type=Path,
+        default=None,
+        help="gptme-contrib repo to compare against (default: $CONTRIB_DIR, else this script's repo)",
+    )
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    args = ap.parse_args()
+
+    global WORKSPACE_DIR, CONTRIB_DIR
+    workspace = args.workspace or os.environ.get("WORKSPACE_DIR")
+    if workspace is None:
+        toplevel = git(Path.cwd(), "rev-parse", "--show-toplevel")
+        workspace = toplevel.strip() if toplevel else None
+    WORKSPACE_DIR = Path(workspace).resolve() if workspace else None
+    contrib = args.contrib_dir or os.environ.get("CONTRIB_DIR")
+    if contrib:
+        CONTRIB_DIR = Path(contrib).resolve()
+
+    findings, info = check(args.install_root)
+    critical = [f for f in findings if f[0] == "CRITICAL"]
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": not findings,
+                    "critical": len(critical),
+                    "warnings": len(findings) - len(critical),
+                    "findings": [
+                        {"level": lvl, "message": msg} for lvl, msg in findings
+                    ],
+                    "info": info,
+                },
+                indent=2,
+            )
+        )
+    elif not findings:
+        print(f"✓ global git hooks clean — {info.get('core_hooksPath')}")
+        m = info.get("manifest", {})
+        if m:
+            print(
+                f"  installed from {m.get('source_ref')} @ {str(m.get('source_sha'))[:12]} on {m.get('installed_at')}"
+            )
+            for key, (_, _, label) in overlays().items():
+                overlay = m.get(key)
+                if overlay:
+                    print(
+                        f"  {label} from {overlay['source_repo']} "
+                        f"@ {overlay['source_sha']}:{overlay['source_path']}"
+                    )
+    else:
+        print(
+            f"global git hooks: {len(critical)} critical, {len(findings) - len(critical)} warning(s)"
+        )
+        print(f"  core.hooksPath = {info.get('core_hooksPath')}")
+        for lvl, msg in sorted(findings, key=lambda f: f[0] != "CRITICAL"):
+            print(f"  [{lvl}] {msg}")
+
+    return 2 if critical else (1 if findings else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

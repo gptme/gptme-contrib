@@ -158,3 +158,43 @@ lookalikes (userinfo, ports, extra path, other hosts) are rejected.
 The checker classifies *paths and modes only*. Whether prose contains something
 runnable stays the committer's judgment. Tests:
 `tests/test_direct_publish_policy_hooks.py`.
+
+## Global hooks install (`install-global-hooks.sh`, `check-global-hooks-drift.py`)
+
+Agents on one machine share `core.hooksPath`. Pointing it into a working
+checkout of this repo makes every `git checkout` there silently change the
+hooks for every session and timer. `install-global-hooks.sh` installs the hooks,
+the guards they reach by path walk (mass-delete, worktree push guard, auto-merge
+disarm, direct-publish policy) and the `gptme_coordination` package from a git
+**ref** (default `origin/master`) into `~/.local/share/git-hooks`. The swap is
+atomic, the manifest records every hash, and the walk-up is verified. Pass
+`--activate` to set `core.hooksPath`. Run the installer from the same ref it
+installs from:
+
+```bash
+git -C "$CONTRIB_DIR" show origin/master:scripts/git/install-global-hooks.sh > /tmp/install-hooks.sh
+CONTRIB_DIR="$CONTRIB_DIR" bash /tmp/install-hooks.sh --workspace "$AGENT_WORKSPACE" --activate
+```
+
+An agent workspace can overlay three files from an immutable commit of its own
+repo: `--session-hook-ref` (`prepare-commit-msg`), `--publish-policy-ref`
+(`direct-publish.json`) and `--allowed-repos-ref` (`allowed-repos.conf`).
+Reinstalls keep each recorded overlay SHA. The commit is kept reachable under
+`<ref_namespace>/{session-trailer,direct-publish,allowed-repos}` (default
+`refs/agent-hooks`). Optional `config/git/global-hooks.json` in the workspace
+chooses the overlay source paths and namespace. Validation stays in the
+installer, keyed by overlay kind:
+
+```json
+{"ref_namespace": "refs/agent-hooks",
+ "overlays": {"session_hook": {"source": "scripts/git/prepare-commit-msg-session-trailer"},
+              "publish_policy": {"source": "config/git/direct-publish.json"},
+              "allowed_repos": {"source": "dotfiles/.config/git/allowed-repos.conf"}}}
+```
+
+`--pin PATH=REF` takes one path from an unmerged ref. A reinstall refuses to
+drop a recorded pin unless `--drop-pins` is passed.
+`check-global-hooks-drift.py [--workspace DIR] [--json]` reports hooks served
+from a working tree, tampered or missing files, and an unreachable guard as
+critical. Stale files, leftover pins and unversioned hooks are warnings. Exit
+0 means clean, 1 warnings, 2 critical. Tests: `tests/test_global_hooks_install.py`.

@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+# Install the fleet's global git hooks into a stable, non-git location.
+#
+# Why: core.hooksPath used to point (via symlink) into the gptme-contrib
+# *working checkout*, so the globally-active hooks were whatever a concurrent
+# session happened to have on disk. A `git checkout` in that repo silently
+# changed the hooks for every session and every timer on the container.
+#
+# This installs from a git *ref* (never the working tree) into
+#   $INSTALL_ROOT/dotfiles/.config/git/hooks
+# The depth is deliberate: pre-push locates the mass-delete guard with
+#   "$SCRIPT_DIR/../../../.."  ->  $INSTALL_ROOT
+# and allowed-repos.conf with
+#   "$SCRIPT_DIR/../allowed-repos.conf"
+# Flattening the layout silently disables the guard (the lookup is `-f`-guarded).
+#
+# Usage:
+#   install-global-hooks.sh [--from-ref REF] [--install-root DIR]
+#                           [--workspace DIR] [--ref-namespace NS]
+#                           [--pin PATH=REF]... [--session-hook-ref REF]
+#                           [--drop-session-hook] [--publish-policy-ref REF]
+#                           [--allowed-repos-ref REF]
+#                           [--drop-pins] [--activate] [--dry-run]
+#
+#   --from-ref REF     Source ref in gptme-contrib (default: origin/master).
+#                      The contrib repo is $CONTRIB_DIR, else this script's own
+#                      repo. Run the installer itself from a ref too, e.g.
+#                      git -C "$CONTRIB_DIR" show REF:scripts/git/install-global-hooks.sh
+#                      to a temp file: running it from a working checkout brings
+#                      back the volatility this script exists to remove.
+#   --workspace DIR    The agent workspace that owns the overlays below
+#                      (default: $WORKSPACE_DIR, else the git toplevel of the cwd).
+#                      Only needed when an overlay is requested or recorded.
+#                      Optional DIR/config/git/global-hooks.json chooses overlay
+#                      source paths and the ref namespace:
+#                        {"ref_namespace": "refs/agent-hooks",
+#                         "overlays": {"session_hook": {"source": PATH},
+#                                      "publish_policy": {"source": PATH},
+#                                      "allowed_repos": {"source": PATH}}}
+#                      Validators stay in this script, keyed by overlay kind.
+#   --ref-namespace NS Retention refs for installed overlay commits
+#                      (default: config ref_namespace, else refs/agent-hooks)
+#   --pin PATH=REF     Take one path from a different ref (for a fix that is
+#                      merged-pending). Recorded in the manifest as a tracked
+#                      deviation so the drift check can nag about it.
+#   --drop-pins        Allow a reinstall to discard recorded pins. Without it, a
+#                      reinstall that does not re-pass every recorded --pin path
+#                      is refused: a pin can be the only copy of a live guard.
+#   --session-hook-ref REF  Overlay the workspace's session hook from a committed ref.
+#                      Reinstalls preserve its recorded SHA unless overridden
+#                      or --drop-session-hook is passed.
+#   --drop-session-hook  Do not overlay prepare-commit-msg; contrib's copy is
+#                      the live hook. Clears a previously recorded session_hook
+#                      from the new manifest. Incompatible with --session-hook-ref.
+#   --publish-policy-ref REF  Overlay the workspace's direct-publish.json (the path-scoped
+#                      editorial exception read by contrib's hooks) from a
+#                      committed ref. Preserved on reinstall like the session hook.
+#   --allowed-repos-ref REF  Overlay the workspace's allowed-repos.conf (repos where direct
+#                      master commits are allowed) from a committed ref, replacing
+#                      contrib's template list. Preserved on reinstall.
+#   --activate         Point git config --global core.hooksPath at the install
+#   --dry-run          Report what would change, write nothing
+set -euo pipefail
+
+WORKSPACE_DIR="${WORKSPACE_DIR:-}"
+REF_NAMESPACE=""
+INSTALL_ROOT="${INSTALL_ROOT:-$HOME/.local/share/git-hooks}"
+FROM_REF="origin/master"
+ACTIVATE=0
+DRY_RUN=0
+PINS=()
+SESSION_HOOK_REF=""
+DROP_SESSION_HOOK=0
+DROP_PINS=0
+SESSION_HOOK_PATH="scripts/git/prepare-commit-msg-session-trailer"
+SESSION_HOOK_DEST="dotfiles/.config/git/hooks/prepare-commit-msg"
+PUBLISH_POLICY_REF=""
+PUBLISH_POLICY_PATH="config/git/direct-publish.json"
+PUBLISH_POLICY_DEST="dotfiles/.config/git/direct-publish.json"
+ALLOWED_REPOS_REF=""
+# Default workspace source equals the install path: a workspace whose ~/.config
+# is its own dotfiles/.config keeps the list at the same relative path.
+ALLOWED_REPOS_PATH="dotfiles/.config/git/allowed-repos.conf"
+
+# Paths taken from the source ref, relative to the contrib repo root.
+# Keep the guard script here: pre-push falls back to it outside our repos.
+# The worktree push guard needs its stdlib-only package beside it: the guard
+# imports it from <root>/packages/gptme-coordination/src and fails open
+# (silently) when it is missing.
+SOURCE_PATHS=(
+    "dotfiles/.config/git/hooks"
+    "dotfiles/.config/git/allowed-repos.conf"
+    "scripts/git/guard-mass-delete.sh"
+    "scripts/git/direct-publish-policy.py"
+    "scripts/hooks/worktree-push-guard"
+    # pre-push passes silently without it, leaving armed gptme PRs exposed.
+    "scripts/hooks/disarm_auto_merge.py"
+    "packages/gptme-coordination/src/gptme_coordination"
+)
+HOOKS_SUBDIR="dotfiles/.config/git/hooks"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --from-ref) FROM_REF="$2"; shift 2 ;;
+        --workspace) WORKSPACE_DIR="${2:?--workspace requires DIR}"; shift 2 ;;
+        --ref-namespace) REF_NAMESPACE="${2:?--ref-namespace requires NS}"; shift 2 ;;
+        --install-root) INSTALL_ROOT="$2"; shift 2 ;;
+        --pin) PINS+=("$2"); shift 2 ;;
+        --session-hook-ref) SESSION_HOOK_REF="${2:?--session-hook-ref requires REF}"; shift 2 ;;
+        --drop-session-hook) DROP_SESSION_HOOK=1; shift ;;
+        --drop-pins) DROP_PINS=1; shift ;;
+        --publish-policy-ref) PUBLISH_POLICY_REF="${2:?--publish-policy-ref requires REF}"; shift 2 ;;
+        --activate) ACTIVATE=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --allowed-repos-ref) ALLOWED_REPOS_REF="${2:?--allowed-repos-ref requires REF}"; shift 2 ;;
+        -h|--help) sed -n '2,/^set -euo pipefail$/p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+log() { printf '%s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+if [ -z "${CONTRIB_DIR:-}" ]; then
+    CONTRIB_DIR="$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel 2>/dev/null)" \
+        || die "cannot find the gptme-contrib repo: set CONTRIB_DIR"
+fi
+# .git is a file, not a directory, in a submodule checkout.
+[ -e "$CONTRIB_DIR/.git" ] || die "not a git repo: $CONTRIB_DIR"
+if [ -z "$WORKSPACE_DIR" ]; then
+    WORKSPACE_DIR="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+fi
+if [ -n "$WORKSPACE_DIR" ]; then
+    WORKSPACE_DIR="$(git -C "$WORKSPACE_DIR" rev-parse --show-toplevel)" \
+        || die "--workspace is not a git repo: $WORKSPACE_DIR"
+fi
+
+# Overlay source paths and the ref namespace come from the workspace config, so
+# the code holds no agent-specific path. Destinations are fixed by the hooks.
+WORKSPACE_CONFIG="${WORKSPACE_DIR:+$WORKSPACE_DIR/config/git/global-hooks.json}"
+if [ -n "$WORKSPACE_CONFIG" ] && [ -f "$WORKSPACE_CONFIG" ]; then
+    config_values="$(python3 - "$WORKSPACE_CONFIG" <<'PY'
+import json
+import sys
+
+config = json.load(open(sys.argv[1]))
+if not isinstance(config, dict):
+    raise SystemExit("config must be a JSON object")
+overlays = config.get("overlays") or {}
+unknown = set(overlays) - {"session_hook", "publish_policy", "allowed_repos"}
+if unknown:
+    raise SystemExit(f"unknown overlay kind(s): {sorted(unknown)}")
+values = [config.get("ref_namespace", "")]
+for kind in ("session_hook", "publish_policy", "allowed_repos"):
+    values.append((overlays.get(kind) or {}).get("source", ""))
+for value in values:
+    if not isinstance(value, str) or "\n" in value or value.startswith("/") or ".." in value.split("/"):
+        raise SystemExit(f"invalid config value: {value!r}")
+# Trailing sentinel: $(...) would strip empty last values and read would hit EOF.
+print("\n".join([*values, "."]))
+PY
+)" || die "invalid $WORKSPACE_CONFIG"
+    {
+        read -r cfg_ns; read -r cfg_session; read -r cfg_policy; read -r cfg_allowed
+    } <<< "$config_values"
+    [ -n "$REF_NAMESPACE" ] || REF_NAMESPACE="$cfg_ns"
+    [ -z "$cfg_session" ] || SESSION_HOOK_PATH="$cfg_session"
+    [ -z "$cfg_policy" ] || PUBLISH_POLICY_PATH="$cfg_policy"
+    [ -z "$cfg_allowed" ] || ALLOWED_REPOS_PATH="$cfg_allowed"
+fi
+REF_NAMESPACE="${REF_NAMESPACE:-refs/agent-hooks}"
+case "$REF_NAMESPACE" in
+    refs/*) git check-ref-format "$REF_NAMESPACE/x" || die "invalid ref namespace: $REF_NAMESPACE" ;;
+    *) die "ref namespace must start with refs/: $REF_NAMESPACE" ;;
+esac
+git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$FROM_REF^{commit}" >/dev/null \
+    || die "no such ref in $CONTRIB_DIR: $FROM_REF"
+SOURCE_SHA="$(git -C "$CONTRIB_DIR" rev-parse "$FROM_REF")"
+
+[ "$DROP_SESSION_HOOK" -eq 0 ] || [ -z "$SESSION_HOOK_REF" ] \
+    || die "cannot combine --drop-session-hook with --session-hook-ref"
+
+# Keep the tracked workspace overlays across upgrades and repair reinstalls. Resolve
+# refs once, before staging, so an advancing branch cannot change the payload.
+# --drop-session-hook skips restore so contrib's prepare-commit-msg stays live.
+recorded_overlay_sha() {  # KEY SOURCE_PATH LABEL
+    python3 - "$INSTALL_ROOT/manifest.json" "$1" "$3" "$WORKSPACE_DIR" "$2" <<'PY'
+import json
+import sys
+
+manifest = json.load(open(sys.argv[1]))
+key, label = sys.argv[2], sys.argv[3]
+overlay = manifest.get(key)
+if overlay is not None:
+    if (overlay.get("source_repo"), overlay.get("source_path")) != tuple(sys.argv[4:]):
+        raise SystemExit(f"recorded {label} must come from this workspace and its configured source path")
+    sha = overlay.get("source_sha", "")
+    if len(sha) not in (40, 64) or any(c not in "0123456789abcdef" for c in sha):
+        raise SystemExit(f"recorded {label} has no immutable commit SHA")
+    print(sha)
+PY
+}
+# A pinned file can carry a guard that exists on no source ref. Reinstalling
+# from --from-ref alone would silently replace it, and the drift watch would then
+# snapshot the unguarded copy as known-good.
+if [ -f "$INSTALL_ROOT/manifest.json" ] && [ "$DROP_PINS" -eq 0 ]; then
+    recorded_pins=$(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1])).get("pins") or []))' \
+        "$INSTALL_ROOT/manifest.json") || die "cannot read recorded pins from $INSTALL_ROOT/manifest.json"
+    while IFS= read -r recorded; do
+        [ -n "$recorded" ] || continue
+        kept=0
+        for pin in "${PINS[@]+"${PINS[@]}"}"; do
+            [ "${pin%%=*}" != "${recorded%%=*}" ] || kept=1
+        done
+        [ "$kept" -eq 1 ] \
+            || die "reinstall would drop recorded pin $recorded — re-pass it with --pin, or pass --drop-pins if the replacement is verified"
+    done <<< "$recorded_pins"
+fi
+if [ -f "$INSTALL_ROOT/manifest.json" ]; then
+    if [ "$DROP_SESSION_HOOK" -eq 0 ] && [ -z "$SESSION_HOOK_REF" ]; then
+        SESSION_HOOK_REF=$(recorded_overlay_sha session_hook "$SESSION_HOOK_PATH" "session hook")
+    fi
+    if [ -z "$PUBLISH_POLICY_REF" ]; then
+        PUBLISH_POLICY_REF=$(recorded_overlay_sha publish_policy "$PUBLISH_POLICY_PATH" "publish policy")
+    fi
+    if [ -z "$ALLOWED_REPOS_REF" ]; then
+        ALLOWED_REPOS_REF=$(recorded_overlay_sha allowed_repos "$ALLOWED_REPOS_PATH" "allowed repos")
+    fi
+fi
+if [ -n "$SESSION_HOOK_REF$PUBLISH_POLICY_REF$ALLOWED_REPOS_REF" ] && [ -z "$WORKSPACE_DIR" ]; then
+    die "an overlay needs a workspace: pass --workspace DIR"
+fi
+SESSION_HOOK_SHA=""
+if [ -n "$SESSION_HOOK_REF" ]; then
+    SESSION_HOOK_SHA="$(git -C "$WORKSPACE_DIR" rev-parse --verify --end-of-options "$SESSION_HOOK_REF^{commit}")" \
+        || die "no such session hook commit: $SESSION_HOOK_REF"
+    [ "$(git -C "$WORKSPACE_DIR" ls-tree "$SESSION_HOOK_SHA" -- "$SESSION_HOOK_PATH" | awk '{print $1}')" = "100755" ] \
+        || die "session hook must be a committed executable file: $SESSION_HOOK_PATH"
+    for pin in "${PINS[@]+"${PINS[@]}"}"; do
+        [ "${pin%%=*}" != "$SESSION_HOOK_DEST" ] \
+            || die "cannot combine a session hook overlay with a pin for $SESSION_HOOK_DEST"
+    done
+fi
+PUBLISH_POLICY_SHA=""
+if [ -n "$PUBLISH_POLICY_REF" ]; then
+    PUBLISH_POLICY_SHA="$(git -C "$WORKSPACE_DIR" rev-parse --verify --end-of-options "$PUBLISH_POLICY_REF^{commit}")" \
+        || die "no such publish policy commit: $PUBLISH_POLICY_REF"
+    [ "$(git -C "$WORKSPACE_DIR" ls-tree "$PUBLISH_POLICY_SHA" -- "$PUBLISH_POLICY_PATH" | awk '{print $1}')" = "100644" ] \
+        || die "publish policy must be a committed regular file: $PUBLISH_POLICY_PATH"
+    git -C "$WORKSPACE_DIR" show "$PUBLISH_POLICY_SHA:$PUBLISH_POLICY_PATH" \
+        | python3 -c 'import json, sys; c = json.load(sys.stdin); assert isinstance(c.get("repositories"), list)' \
+        || die "publish policy is not a direct-publish.json with a repositories list"
+    for pin in "${PINS[@]+"${PINS[@]}"}"; do
+        [ "${pin%%=*}" != "$PUBLISH_POLICY_DEST" ] \
+            || die "cannot combine a publish policy overlay with a pin for $PUBLISH_POLICY_DEST"
+    done
+fi
+ALLOWED_REPOS_SHA=""
+if [ -n "$ALLOWED_REPOS_REF" ]; then
+    ALLOWED_REPOS_SHA="$(git -C "$WORKSPACE_DIR" rev-parse --verify --end-of-options "$ALLOWED_REPOS_REF^{commit}")" \
+        || die "no such allowed repos commit: $ALLOWED_REPOS_REF"
+    case "$(git -C "$WORKSPACE_DIR" ls-tree "$ALLOWED_REPOS_SHA" -- "$ALLOWED_REPOS_PATH" | awk '{print $1}')" in
+        100644|100755) ;;
+        *) die "allowed repos must be a committed regular file: $ALLOWED_REPOS_PATH" ;;
+    esac
+    # The hooks source this file and fail closed on an empty list; refuse to
+    # install one that would block every direct commit (or stop the hook early).
+    # Judge by output, not exit status: an `exit 0` in the file must not pass.
+    allowed_count="$(git -C "$WORKSPACE_DIR" show "$ALLOWED_REPOS_SHA:$ALLOWED_REPOS_PATH" \
+        | bash -c 'set +e; source /dev/stdin; echo "${#ALLOWED_PATTERNS[@]}"' 2>/dev/null || true)"
+    [ "${allowed_count:-0}" -gt 0 ] 2>/dev/null \
+        || die "allowed repos is not an allowed-repos.conf with a non-empty ALLOWED_PATTERNS"
+    for pin in "${PINS[@]+"${PINS[@]}"}"; do
+        [ "${pin%%=*}" != "$ALLOWED_REPOS_PATH" ] \
+            || die "cannot combine an allowed repos overlay with a pin for $ALLOWED_REPOS_PATH"
+    done
+fi
+
+# The currently-active hooks, so we can detect hooks that exist only on disk.
+ACTIVE_HOOKS_DIR="$(git config --global --get core.hooksPath || true)"
+
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/global-hooks-install.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+
+# --- 1. Extract the source ref into a staging tree (never the working tree) ---
+for p in "${SOURCE_PATHS[@]}"; do
+    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$FROM_REF:$p" >/dev/null \
+        || die "$FROM_REF does not contain $p"
+    mkdir -p "$STAGE/$(dirname "$p")"
+    git -C "$CONTRIB_DIR" archive "$FROM_REF" "$p" | tar -x -C "$STAGE"
+done
+
+# --- 2. Apply explicit pins (a fix that is not on the source ref yet) ---
+for pin in "${PINS[@]+"${PINS[@]}"}"; do
+    pin_path="${pin%%=*}"
+    pin_ref="${pin#*=}"
+    [ "$pin_path" != "$pin" ] || die "--pin needs PATH=REF, got: $pin"
+    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$pin_ref:$pin_path" >/dev/null \
+        || die "pin ref $pin_ref has no $pin_path"
+    mkdir -p "$STAGE/$(dirname "$pin_path")"
+    git -C "$CONTRIB_DIR" show "$pin_ref:$pin_path" > "$STAGE/$pin_path"
+    # git show drops the mode; hooks must stay executable.
+    mode="$(git -C "$CONTRIB_DIR" ls-tree "$pin_ref" -- "$pin_path" | awk '{print $1}')"
+    [ "$mode" = "100755" ] && chmod +x "$STAGE/$pin_path"
+    log "pinned $pin_path <- $pin_ref"
+done
+
+# Overlays are the only paths sourced from the workspace, always at the resolved SHA.
+if [ -n "$SESSION_HOOK_SHA" ]; then
+    git -C "$WORKSPACE_DIR" show "$SESSION_HOOK_SHA:$SESSION_HOOK_PATH" > "$STAGE/$SESSION_HOOK_DEST"
+    chmod +x "$STAGE/$SESSION_HOOK_DEST"
+    log "session hook <- $WORKSPACE_DIR@$SESSION_HOOK_SHA:$SESSION_HOOK_PATH"
+fi
+if [ -n "$PUBLISH_POLICY_SHA" ]; then
+    git -C "$WORKSPACE_DIR" show "$PUBLISH_POLICY_SHA:$PUBLISH_POLICY_PATH" > "$STAGE/$PUBLISH_POLICY_DEST"
+    log "publish policy <- $WORKSPACE_DIR@$PUBLISH_POLICY_SHA:$PUBLISH_POLICY_PATH"
+fi
+if [ -n "$ALLOWED_REPOS_SHA" ]; then
+    git -C "$WORKSPACE_DIR" show "$ALLOWED_REPOS_SHA:$ALLOWED_REPOS_PATH" > "$STAGE/$ALLOWED_REPOS_PATH"
+    chmod 644 "$STAGE/$ALLOWED_REPOS_PATH"
+    log "allowed repos <- $WORKSPACE_DIR@$ALLOWED_REPOS_SHA:$ALLOWED_REPOS_PATH"
+fi
+
+# --- 3. Carry over hooks that are live but absent from the source ref ---
+# Dropping these would silently disable a guard, which is the same failure class
+# this script exists to fix. Preserve them, but record them as unversioned so
+# the drift check keeps nagging until they are committed upstream.
+UNVERSIONED=()
+if [ -n "$ACTIVE_HOOKS_DIR" ] && [ -d "$ACTIVE_HOOKS_DIR" ]; then
+    while IFS= read -r -d '' live; do
+        name="$(basename "$live")"
+        if [ ! -e "$STAGE/$HOOKS_SUBDIR/$name" ]; then
+            cp -p "$live" "$STAGE/$HOOKS_SUBDIR/$name"
+            UNVERSIONED+=("$name")
+            log "WARNING: $name is active but not in $FROM_REF — preserved as unversioned"
+        fi
+        # -L: the active hooks dir is often itself a symlink.
+    done < <(find -L "$ACTIVE_HOOKS_DIR" -maxdepth 1 -type f -print0)
+fi
+
+# --- 4. Manifest: what we installed, from where, and every hash ---
+MANIFEST="$STAGE/manifest.json"
+{
+    printf '{\n'
+    printf '  "source_repo": "gptme/gptme-contrib",\n'
+    printf '  "source_ref": "%s",\n' "$FROM_REF"
+    printf '  "source_sha": "%s",\n' "$SOURCE_SHA"
+    printf '  "installed_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '  "install_root": "%s",\n' "$INSTALL_ROOT"
+    printf '  "pins": ['
+    first=1
+    for pin in "${PINS[@]+"${PINS[@]}"}"; do
+        [ $first -eq 1 ] || printf ', '
+        printf '"%s"' "$pin"; first=0
+    done
+    printf '],\n'
+    printf '  "unversioned": ['
+    first=1
+    for u in "${UNVERSIONED[@]+"${UNVERSIONED[@]}"}"; do
+        [ $first -eq 1 ] || printf ', '
+        printf '"%s"' "$u"; first=0
+    done
+    printf '],\n'
+    printf '  "files": {\n'
+    first=1
+    while IFS= read -r -d '' f; do
+        rel="${f#"$STAGE"/}"
+        [ "$rel" = "manifest.json" ] && continue
+        [ $first -eq 1 ] || printf ',\n'
+        printf '    "%s": "%s"' "$rel" "$(sha256sum "$f" | cut -d' ' -f1)"
+        first=0
+    done < <(find "$STAGE" -type f -print0 | sort -z)
+    printf '\n  }\n}\n'
+} > "$MANIFEST"
+
+record_overlay() {  # KEY SOURCE_PATH REF SHA
+    python3 - "$MANIFEST" "$1" "$WORKSPACE_DIR" "$2" "$3" "$4" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+manifest = json.loads(path.read_text())
+manifest[sys.argv[2]] = dict(zip(
+    ("source_repo", "source_path", "source_ref", "source_sha"), sys.argv[3:]
+))
+path.write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+}
+if [ -n "$SESSION_HOOK_SHA" ]; then
+    record_overlay session_hook "$SESSION_HOOK_PATH" "$SESSION_HOOK_REF" "$SESSION_HOOK_SHA"
+fi
+if [ -n "$PUBLISH_POLICY_SHA" ]; then
+    record_overlay publish_policy "$PUBLISH_POLICY_PATH" "$PUBLISH_POLICY_REF" "$PUBLISH_POLICY_SHA"
+fi
+if [ -n "$ALLOWED_REPOS_SHA" ]; then
+    record_overlay allowed_repos "$ALLOWED_REPOS_PATH" "$ALLOWED_REPOS_REF" "$ALLOWED_REPOS_SHA"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    log "--- dry run: would install to $INSTALL_ROOT ---"
+    cat "$MANIFEST"
+    exit 0
+fi
+
+# Keep the installed source reachable even if its branch is later squashed.
+if [ -n "$SESSION_HOOK_SHA" ]; then
+    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/session-trailer" "$SESSION_HOOK_SHA"
+elif [ "$DROP_SESSION_HOOK" -eq 1 ]; then
+    git -C "$WORKSPACE_DIR" update-ref -d "$REF_NAMESPACE/session-trailer" >/dev/null 2>&1 || true
+fi
+if [ -n "$PUBLISH_POLICY_SHA" ]; then
+    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/direct-publish" "$PUBLISH_POLICY_SHA"
+fi
+if [ -n "$ALLOWED_REPOS_SHA" ]; then
+    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/allowed-repos" "$ALLOWED_REPOS_SHA"
+fi
+
+# --- 5. Atomic swap: build beside the target, then rename ---
+NEW="$INSTALL_ROOT.new.$$"
+OLD="$INSTALL_ROOT.old.$$"
+rm -rf "$NEW"
+mkdir -p "$(dirname "$INSTALL_ROOT")"
+cp -a "$STAGE" "$NEW"
+if [ -d "$INSTALL_ROOT" ]; then
+    mv "$INSTALL_ROOT" "$OLD"
+fi
+mv "$NEW" "$INSTALL_ROOT"
+rm -rf "$OLD"
+log "installed $FROM_REF ($SOURCE_SHA) -> $INSTALL_ROOT"
+
+# --- 6. Verify the walk-up the hooks actually perform ---
+# `cd` is logical by default, so a symlinked path resolves to the wrong root.
+# This is the check that would have caught the guard being silently skipped.
+HOOKS_DIR="$INSTALL_ROOT/$HOOKS_SUBDIR"
+resolved="$(cd "$HOOKS_DIR/../../../.." && pwd)"
+[ "$resolved" = "$INSTALL_ROOT" ] \
+    || die "walk-up check failed: hooks resolve contrib root to '$resolved', expected '$INSTALL_ROOT'"
+[ -f "$resolved/scripts/git/guard-mass-delete.sh" ] \
+    || die "mass-delete guard not reachable from installed hooks"
+[ -f "$HOOKS_DIR/../allowed-repos.conf" ] \
+    || die "allowed-repos.conf not reachable from installed hooks"
+[ -x "$resolved/scripts/hooks/worktree-push-guard" ] \
+    || die "worktree push guard not reachable from installed hooks"
+[ -x "$resolved/scripts/hooks/disarm_auto_merge.py" ] \
+    || die "auto-merge disarm not reachable from installed hooks"
+[ -f "$resolved/scripts/git/direct-publish-policy.py" ] \
+    || die "direct-publish policy checker not reachable from installed hooks"
+python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import gptme_coordination.worktree_guard' \
+    "$resolved/packages/gptme-coordination/src" \
+    || die "worktree push guard package not importable from installed hooks"
+log "verified: guards + allowed-repos.conf reachable via the hooks' own path walk"
+
+if [ "$ACTIVATE" -eq 1 ]; then
+    git config --global core.hooksPath "$HOOKS_DIR"
+    log "activated: core.hooksPath = $HOOKS_DIR"
+else
+    log "not activated (pass --activate). Current: ${ACTIVE_HOOKS_DIR:-<unset>}"
+fi
