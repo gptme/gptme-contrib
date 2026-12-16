@@ -196,10 +196,27 @@ warn → block transition and log interpretation in detail.
 - **A GraphQL query mixing literal text and a shell variable** (`-f query="mutation { ${OP}(...) }"`)
   is not denied; only a query that is entirely a variable is. Write the
   mutation out in the command.
-- **State from an earlier call is invisible.** gptme's shell is one persistent
-  bash, but the gate sees one call at a time. A `GH_REPO` exported, or a
-  function or alias defined, in a previous call is not known. Set such things in
-  the same call as the command they affect, or do not use them.
+- **State from an earlier call is mostly invisible.** gptme's shell is one
+  persistent bash, but the gate sees one call at a time. The exception is
+  `GH_REPO` and `GIT_DIR`. Once a call that ran contains either name, other than
+  as a plain `$VAR` / `${VAR}` read, that variable is tainted for the rest of the
+  session (`GH_REPO` retargets `gh`; `GIT_DIR` retargets `git` and the checkout
+  `gh` reads). The gate does not model which command wrote it, so `export`,
+  `declare`, `read`, `printf -v`, `eval`, a pipeline stage or `VAR=x cmd` all
+  taint, and so does any longer name containing one (`MY_GH_REPO`) or a commit
+  message that mentions them. After that, a command that relies on the variable
+  (a PR merge with no repo, a force push with no remote URL) is judged
+  `<unresolved>`; only an explicit `--repo`, PR URL or remote URL resolves it.
+  Assigning the variable again in the same call does not make it known: whether
+  that assignment reaches the shell depends on subshells, pipeline stages and
+  background jobs. A push with no force flag stays judged by what the checkout's
+  git config says, as for any unreadable `GIT_DIR`. A call that does not run
+  (denied by the gate in block mode, or by another hook) taints nothing. The
+  per-session table is not bounded: forgetting a session would make the gate
+  trust a checkout the live shell no longer matches. A `source`d file, a function
+  or alias defined earlier, or a name built at runtime that sets them is still
+  not known. Set such things in the same call as the command they affect, or do
+  not use them.
 - **A quoted command name is data only for print/search commands.**
   `rg "<command>" dir/` is allowed; the same text after `ssh`, `xargs` or a pipe
   to a shell is not.

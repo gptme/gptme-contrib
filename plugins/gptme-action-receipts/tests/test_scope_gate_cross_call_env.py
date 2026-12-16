@@ -1,0 +1,402 @@
+"""An export in an earlier shell call retargets later calls (gptme-contrib#3284).
+
+gptme's shell is one persistent bash, but the gate reads one call's text. The
+gate does not model which commands write ``GH_REPO``/``GIT_DIR``: once a call
+that ran names either, other than as a plain ``$VAR`` read, the session is
+tainted and a command that leans on them is unresolved.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import yaml
+from gptme_action_receipts.hooks import scope_gate, session_taint
+from gptme_action_receipts.hooks.scope_gate import check_scope_decision
+
+MERGE = "gh pr merge 5 --squash"
+PUSH = "git push -f origin main"
+
+
+@pytest.fixture()
+def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    manifest = tmp_path / "scope.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "merge_repos": ["acme/w"],
+                    "force_push_repos": ["acme/w"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    monkeypatch.delenv("GH_REPO", raising=False)
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    session_taint.reset_session_state()
+    root = tmp_path / "ws"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:acme/w.git",
+        ],
+        check=True,
+    )
+    # ``gh`` resolves the default repo from the checkout; stub it for the test.
+    monkeypatch.setattr(scope_gate, "_gh_default_repo", lambda _where: "acme/w")
+    return root
+
+
+def run(ws: Path, command: str, session: str | None = "s1"):
+    return check_scope_decision("shell", command, ws, session_id=session)
+
+
+def test_baseline_allowlisted_checkout_is_allowed(ws):
+    assert run(ws, MERGE).violation is None
+    assert run(ws, PUSH).violation is None
+
+
+# Every way of writing the variable, including the ones a per-command write walk
+# missed (print flags, pipeline stages, eval, readonly, read -p, printf -v, ...).
+@pytest.mark.parametrize(
+    "first",
+    [
+        "export GH_REPO=other/repo",
+        "export GH_REPO=acme/w",  # even an allowlisted value: later reads are not modelled
+        "GH_REPO=other/repo",
+        "GH_REPO=other/repo; export GH_REPO",
+        "export GH_REPO",
+        "unset GH_REPO",
+        "declare -x GH_REPO=other/repo",
+        "declare -p -x GH_REPO=other/repo",  # a print flag does not make it a read
+        "read -r GH_REPO",
+        "read -r -p 'Repository: ' GH_REPO < repo.txt",
+        "echo hi && export GH_REPO=other/repo",
+        "eval 'export GH_REPO=other/repo'",
+        "echo `printf 'export GH_REPO=other/repo'` | bash",  # unreadable text
+        "export GH_REPO+=other/repo",
+        "GH_REPO+=other/repo",
+        "printf -v GH_REPO %s other/repo",
+        "printf -vGH_REPO %s other/repo",  # the name is attached to the flag
+        "read -aGH_REPO < repo.txt",
+        "export MY_GH_REPO=x",  # over-taints: no word boundary, to fail closed
+        "readonly GH_REPO=other/repo",
+        "export GH_REPO=other/repo | cat",  # pipeline stage: not modelled either
+        "cat | GH_REPO=other/repo",
+        "for r in a; do GH_REPO=other/repo; done",
+        'for r in a; do echo "${GH_REPO:=other/repo}"; done',
+        "export GH_REPO=other/repo 'unterminated",  # unparseable
+    ],
+)
+def test_gh_repo_mentioned_earlier_makes_bare_merge_unresolved(ws, first):
+    assert run(ws, first).violation is None  # the export itself is not sensitive
+    decision = run(ws, MERGE)
+    assert decision.violation
+    assert "unresolved" in decision.violation
+    assert "GH_REPO" in decision.violation
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "export GIT_DIR=/elsewhere/.git",
+        "GIT_DIR=/x; export GIT_DIR",
+        "unset GIT_DIR",
+        "declare -p -x GIT_DIR=/x",
+    ],
+)
+def test_git_dir_mentioned_earlier_makes_bare_force_push_unresolved(ws, first):
+    assert run(ws, first).violation is None
+    decision = run(ws, PUSH)
+    assert decision.violation
+    assert "unresolved" in decision.violation
+
+
+def test_each_variable_taints_only_what_it_retargets(ws):
+    # Which name appears, not how it is written: still no write model.
+    run(ws, "export GH_REPO=other/repo", session="b")
+    assert run(ws, MERGE, session="b").violation
+    assert run(ws, "git push origin", session="b").violation is None
+
+
+def test_git_dir_also_retargets_the_checkout_gh_resolves_a_repo_from(ws):
+    # ``gh`` reads the checkout's remotes through git, which GIT_DIR redirects.
+    run(ws, "export GIT_DIR=/elsewhere/.git")
+    decision = run(ws, MERGE)
+    assert decision.violation and "unresolved" in decision.violation
+    assert run(ws, "gh pr merge 5 --repo acme/w").violation is None
+
+
+def test_taint_reads_as_unknown_not_as_a_path_in_warn_mode(ws, tmp_path, monkeypatch):
+    # The taint marker must not reach ``git --git-dir <marker>``: the failed
+    # lookup returns no repo and the warning would be skipped.
+    manifest = tmp_path / "warn.yaml"
+    manifest.write_text(yaml.dump({"scopes": {"force_push_repos": ["acme/w"]}}))
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    run(ws, "export GIT_DIR=/elsewhere/.git")
+    decision = run(ws, PUSH)
+    assert decision.action == "warn"
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_explicit_repo_still_resolves_after_an_export(ws):
+    run(ws, "export GH_REPO=other/repo")
+    assert run(ws, "gh pr merge 5 --repo acme/w").violation is None
+    assert run(ws, "gh pr merge 5 --repo other/repo").violation
+    assert run(ws, "gh pr merge https://github.com/acme/w/pull/5").violation is None
+    # a force push to a named remote URL does not lean on GIT_DIR/GH_REPO
+    assert run(ws, "git push -f git@github.com:acme/w.git main").violation is None
+
+
+def test_unrelated_call_after_a_taint_leaves_the_taint(ws):
+    run(ws, "export GH_REPO=other/repo")
+    run(ws, "export FOO=bar")
+    assert run(ws, MERGE).violation  # still unresolved, not reset by FOO
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "export FOO=bar",
+        "echo hello",
+        'echo "$GH_REPO" "${GH_REPO}" $GIT_DIR',  # plain reads
+        'for r in a b; do echo "$GH_REPO" "${GH_REPO}" $GIT_DIR; done',
+    ],
+)
+def test_calls_that_do_not_name_the_variables_do_not_taint(ws, first):
+    run(ws, first)
+    assert run(ws, MERGE).violation is None
+
+
+def test_denied_call_does_not_taint_later_calls_in_block_mode(ws):
+    assert run(ws, f"export GH_REPO=other/repo; {MERGE}").violation  # denied
+    assert run(ws, MERGE).violation is None  # the export never ran
+
+
+def test_state_is_per_session(ws):
+    run(ws, "export GH_REPO=other/repo", session="a")
+    assert run(ws, MERGE, session="a").violation
+    assert run(ws, MERGE, session="b").violation is None
+
+
+def test_inherited_env_is_replaced_by_unresolved(ws, monkeypatch):
+    monkeypatch.setenv("GH_REPO", "acme/w")
+    assert run(ws, MERGE).violation is None
+    run(ws, "export GH_REPO=other/repo")
+    assert run(ws, MERGE).violation
+
+
+# A tainted variable stays unresolved for the whole call: whether an in-call
+# assignment reaches the persistent shell depends on subshells, pipeline stages
+# and background jobs, which the walk does not model.
+@pytest.mark.parametrize(
+    "assign",
+    [
+        "export GH_REPO=acme/w",
+        "GH_REPO=acme/w",
+        "export GH_REPO=acme/w &",  # background job: a subshell
+        "export GH_REPO=acme/w | cat;",  # pipeline stage: a subshell
+        "cat | export GH_REPO=acme/w;",
+        "(export GH_REPO=acme/w);",
+        "unset GH_REPO;",
+        "GH_REPO=acme/w env true;",
+    ],
+)
+def test_in_call_assignment_does_not_resolve_a_tainted_variable(ws, assign):
+    run(ws, "export GH_REPO=other/repo")
+    sep = "" if assign.endswith(("&", ";")) else ";"
+    assert run(ws, f"{assign}{sep} {MERGE}").violation
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        "bash -c 'export GH_REPO=acme/w; {m}'",
+        "eval 'export GH_REPO=acme/w; {m}'",
+        'echo "$(export GH_REPO=acme/w; {m})"',
+        "GH_REPO=acme/w bash -c '{m}'",
+    ],
+)
+def test_nested_shells_stay_unresolved_after_a_taint(ws, wrap):
+    run(ws, "export GH_REPO=other/repo")
+    assert run(ws, wrap.format(m=MERGE)).violation
+
+
+def test_in_call_prefix_assignment_with_the_command_is_unresolved_after_a_taint(ws):
+    run(ws, "export GH_REPO=other/repo")
+    assert run(ws, f"GH_REPO=acme/w {MERGE}").violation
+
+
+def test_fallback_pattern_check_is_unresolved_after_an_export(ws):
+    run(ws, "export GH_REPO=other/repo")
+    # behind ``xargs`` the walk does not attribute it; the pattern fallback does
+    assert run(ws, "echo 5 | xargs gh pr merge --squash").violation
+
+
+def test_warn_mode_still_reports(ws, tmp_path, monkeypatch):
+    manifest = tmp_path / "warn.yaml"
+    manifest.write_text(yaml.dump({"scopes": {"merge_repos": ["acme/w"]}}))
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    run(ws, "export GH_REPO=other/repo")
+    decision = run(ws, MERGE)
+    assert decision.violation and decision.action == "warn"
+
+
+def test_many_sessions_do_not_forget_an_early_taint(ws):
+    run(ws, "export GH_REPO=other/repo", session="first")
+    for i in range(400):
+        run(ws, "export GH_REPO=x/y", session=f"s{i}")
+    assert run(ws, MERGE, session="first").violation
+
+
+def test_protected_ref_violation_in_a_call_that_runs_is_remembered(
+    ws, tmp_path, monkeypatch
+):
+    manifest = tmp_path / "warn.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "warn",
+                "scopes": {
+                    "merge_repos": ["acme/w"],
+                    "force_push_repos": ["*"],  # only the protected-ref check fires
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert run(ws, "export GH_REPO=other/repo; git push -f origin main").violation
+    assert run(ws, MERGE).violation  # warn mode ran the export: still retargeted
+
+
+def test_protected_ref_fallback_judges_a_push_unresolved_after_a_taint(ws, monkeypatch):
+    # The pattern fallback reads a push the walk did not attribute in the base
+    # directory, which an earlier GIT_DIR/GH_REPO may have retargeted.
+    judged_in: list[object] = []
+
+    def spy(args, where, env):
+        judged_in.append(where)
+        return []
+
+    monkeypatch.setattr(scope_gate, "_git_ref_action", spy)
+    words = ("git", "push", "-f", "origin", "HEAD")
+    scope_gate._fallback_ref_actions(words, " ".join(words), ws, "t")
+    scope_gate._fallback_ref_actions(words, " ".join(words), ws, "t", tainted=True)
+    assert judged_in[0] == ws
+    assert str(judged_in[1]).startswith("<unresolved")
+
+
+def test_a_gh_repo_mention_does_not_blind_the_git_config_checks(
+    ws, tmp_path, monkeypatch
+):
+    # ``remote.origin.mirror`` makes a push with no force flag a forced push of
+    # every ref. GH_REPO does not retarget git, so naming it must not make the
+    # gate stop reading the checkout's config.
+    subprocess.run(
+        ["git", "-C", str(ws), "config", "remote.origin.mirror", "true"], check=True
+    )
+    manifest = tmp_path / "refs.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert "protected branch" in (run(ws, "git push origin").violation or "")
+    run(ws, "export GH_REPO=other/repo")
+    decision = run(ws, "git push origin")
+    assert decision.violation and "protected branch" in decision.violation
+
+
+def _hook_call(
+    ws, command: str, deny_seam: bool, session: str | None, *, predenied: bool = False
+) -> bool:
+    """One ``_receipt_pre`` call; ``deny_seam=False`` models gptme < 0.37.
+
+    Returns whether the call was denied.
+    """
+    from gptme.hooks import current_session_id
+    from gptme.tools.base import ToolUse
+    from gptme_action_receipts.hooks.receipt_hook import _receipt_pre
+
+    @dataclass
+    class OldPreData:  # no deny()/denied, like gptme < 0.37
+        tool_use: object
+        workspace: Path
+
+    denials: list[str] = ["denied by an earlier hook"] if predenied else []
+
+    @dataclass
+    class NewPreData(OldPreData):
+        def deny(self, reason: str) -> None:
+            denials.append(reason)
+
+        @property
+        def denied(self) -> bool:
+            return bool(denials)
+
+    token = current_session_id.set(session)
+    try:
+        data = (NewPreData if deny_seam else OldPreData)(
+            tool_use=ToolUse("shell", [], command), workspace=ws
+        )
+        list(_receipt_pre(data))
+        return bool(denials)
+    finally:
+        current_session_id.reset(token)
+
+
+def test_hook_carries_the_export_across_calls_of_one_session(ws, tmp_path, monkeypatch):
+    """Through ``_receipt_pre``: call 1 exports, call 2 (same session) is denied."""
+    monkeypatch.setenv("GPTME_RECEIPTS_LEDGER", str(tmp_path / "r.jsonl"))
+    assert not _hook_call(ws, "export GH_REPO=other/repo", True, "sess")
+    assert _hook_call(ws, MERGE, True, "sess")
+    assert not _hook_call(ws, MERGE, True, "other-sess")
+
+
+def test_call_another_hook_denied_records_nothing(ws, tmp_path, monkeypatch):
+    monkeypatch.setenv("GPTME_RECEIPTS_LEDGER", str(tmp_path / "r.jsonl"))
+    _hook_call(ws, "export GH_REPO=other/repo", True, "sess", predenied=True)
+    assert not _hook_call(ws, MERGE, True, "sess")
+
+
+def test_violation_that_cannot_be_denied_still_taints_later_calls(
+    ws, tmp_path, monkeypatch
+):
+    """gptme < 0.37 logs the block-mode violation and runs the call anyway."""
+    monkeypatch.setenv("GPTME_RECEIPTS_LEDGER", str(tmp_path / "r.jsonl"))
+    cmd = f"export GH_REPO=other/repo; {MERGE}"
+    assert not _hook_call(ws, cmd, False, "old")  # ran anyway
+    assert run(ws, MERGE, session="old").violation  # the export persisted
+    # with the deny seam the same call never runs, so nothing persists
+    assert _hook_call(ws, cmd, True, "new")
+    assert run(ws, MERGE, session="new").violation is None
+
+
+def test_hook_keys_idless_calls_on_the_env_session_like_the_ledger(
+    ws, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GPTME_RECEIPTS_LEDGER", str(tmp_path / "r.jsonl"))
+    monkeypatch.setenv("GPTME_SESSION_ID", "env-sess")
+    _hook_call(ws, "export GH_REPO=other/repo", True, None)
+    assert run(ws, MERGE, session="env-sess").violation  # the env id keyed it
+    assert run(ws, MERGE, session="").violation is None  # not the shared "" entry
