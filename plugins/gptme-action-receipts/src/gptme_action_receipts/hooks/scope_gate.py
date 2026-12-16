@@ -12,6 +12,7 @@ allows it), and an unexpected error denies the call.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import fnmatch
 import itertools
@@ -111,13 +112,6 @@ def _extract_git_push_remote(command: str) -> str | None:
 
     tokens = parts[push_index + 2 :]
     skip_next = False
-    options_with_values = {
-        "--receive-pack",
-        "--exec",
-        "--push-option",
-        "--repo",
-        "-o",
-    }
     for token in tokens:
         if skip_next:
             skip_next = False
@@ -125,9 +119,7 @@ def _extract_git_push_remote(command: str) -> str | None:
         if token == "--":
             continue
         if token.startswith("-"):
-            opt = token.split("=", 1)[0]
-            if opt in options_with_values and "=" not in token:
-                skip_next = True
+            skip_next = _push_opt_takes_value(token)
             continue
         return token
 
@@ -567,8 +559,368 @@ def _repo_option(args: list[str]) -> str | None:
     return None
 
 
+_PUSH_OPTS_WITH_VALUE = {
+    "--receive-pack",
+    "--exec",
+    "--push-option",
+    "--repo",
+    "--recurse-submodules",  # a required value: ``--recurse-submodules check``
+    "-o",
+}
+
+
+def _push_opt_takes_value(token: str) -> bool:
+    """Whether the next word is this push option's value. Git accepts any
+    unambiguous prefix of a long option (``--recurse check``)."""
+    opt, eq, _ = token.partition("=")
+    if eq:
+        return False
+    if opt in _PUSH_OPTS_WITH_VALUE:
+        return True
+    return (
+        len(opt) >= 4
+        and opt.startswith("--")
+        and any(full.startswith(opt) for full in _PUSH_OPTS_WITH_VALUE)
+    )
+
+
+_REFS_KEY = "force_push_protected_refs"
+# Resolving a push destination runs git; only do it when protected refs are set.
+_REFS_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "scope_gate_refs_enabled", default=False
+)
+_GLOB_CHARS = "$`*?[{~\\"
+
+
+def _git_config(
+    git_args: list[str], key: str, *, all_values: bool = False
+) -> list[str]:
+    try:
+        result = subprocess.run(
+            ["git", *git_args, "config", "--get-all" if all_values else "--get", key],
+            capture_output=True,
+            text=True,
+            timeout=_EXTRACT_TIMEOUT,
+        )
+    except Exception:
+        return []
+    return [v.strip() for v in result.stdout.splitlines() if v.strip()]
+
+
+def _current_branch(git_args: list[str]) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", *git_args, "symbolic-ref", "-q", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=_EXTRACT_TIMEOUT,
+        )
+    except Exception:
+        return None
+    name = result.stdout.strip()
+    return name if result.returncode == 0 and name else None
+
+
+def _branch_name(ref: str) -> str:
+    """The branch a destination names. A destination that does not start with
+    ``refs/`` is matched against the remote's refs, so ``heads/main`` is
+    ``refs/heads/main``."""
+    for prefix in ("refs/heads/", "heads/"):
+        if ref.startswith(prefix):
+            return ref[len(prefix) :]
+    return ref
+
+
+def _destination_names(dst: str) -> list[str]:
+    """The branch names a push destination can mean. ``heads/x`` is
+    ``refs/heads/x`` when the remote has it, else the branch ``heads/x``."""
+    names = [_branch_name(dst)]
+    if dst.startswith("heads/"):
+        names.append(dst)
+    return names
+
+
+def _default_push_remote(git_args: list[str], branch: str | None) -> str:
+    """The remote ``git push`` picks when none is named: the branch's
+    ``pushRemote``, ``remote.pushDefault``, the branch's remote, then origin."""
+    keys = ["remote.pushDefault"]
+    if branch:
+        keys = [f"branch.{branch}.pushRemote", *keys, f"branch.{branch}.remote"]
+    for key in keys:
+        if value := _git_config(git_args, key):
+            return value[0]
+    return "origin"
+
+
+def _remote_mirrors(git_args: list[str], remote: str) -> bool:
+    """``remote.<name>.mirror=true`` makes every push a ``--mirror`` one."""
+    value = _git_config(git_args, f"remote.{remote}.mirror")
+    return bool(value) and value[0].lower() in ("true", "yes", "on", "1")
+
+
+def _config_forces_push(git_args: list[str], remote: str | None) -> bool:
+    """A refspec-less push that ``remote.<name>.push`` or ``.mirror`` forces."""
+    remote = remote or _default_push_remote(git_args, _current_branch(git_args))
+    pushes = _git_config(git_args, f"remote.{remote}.push", all_values=True)
+    return _remote_mirrors(git_args, remote) or any(p.startswith("+") for p in pushes)
+
+
+def _default_push_destinations(
+    git_args: list[str] | None, remote: str | None, unresolved: str
+) -> list[str]:
+    """Branches a push with no refspec updates: the current branch, or what
+    ``push.default`` and ``remote.<name>.push`` say instead."""
+    if git_args is None:
+        return [unresolved]
+    branch = _current_branch(git_args)
+    remote = remote or _default_push_remote(git_args, branch)
+    if _remote_mirrors(git_args, remote):
+        return [_UNRESOLVED.format(f"remote.{remote}.mirror")]
+    if _git_config(git_args, f"remote.{remote}.push", all_values=True):
+        return [_UNRESOLVED.format(f"remote.{remote}.push refspec")]
+    if branch is None:
+        return [_UNRESOLVED.format("current branch (detached HEAD or not a repo)")]
+    mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
+    if mode == "matching":
+        return [_UNRESOLVED.format("push.default=matching")]
+    if mode in ("upstream", "tracking"):
+        merge = _git_config(git_args, f"branch.{branch}.merge")
+        if not merge:
+            return [_UNRESOLVED.format(f"no upstream for {branch}")]
+        return [_branch_name(merge[0])]
+    return [branch]
+
+
+def _upstream_destinations(git_args: list[str] | None, branch: str) -> list[str]:
+    """The branch ``push.default=upstream`` sends a bare ``<branch>`` to."""
+    if git_args is None or any(c in branch for c in _GLOB_CHARS):
+        return []
+    mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
+    if mode not in ("upstream", "tracking"):
+        return []
+    merge = _git_config(git_args, f"branch.{branch}.merge")
+    return [_branch_name(merge[0])] if merge else []
+
+
+# ``git push`` accepts any unambiguous prefix of a long option.
+_PUSH_ALL_OPTS = ("--all", "--branches", "--mirror")
+
+
+def _has_long_opt(flags: set[str] | list[str], names: tuple[str, ...]) -> bool:
+    for flag in flags:
+        opt = flag.partition("=")[0]
+        if len(opt) >= 3 and opt.startswith("--"):
+            if any(full.startswith(opt) for full in names):
+                return True
+    return False
+
+
+def _push_switches(args: list[str]) -> set[str]:
+    """The options among ``git push`` arguments; an option's value is not one."""
+    flags: set[str] = set()
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            flags.add(a)
+            skip = _push_opt_takes_value(a)
+    return flags
+
+
+def _pushes_every_branch(flags: set[str]) -> bool:
+    return _has_long_opt(flags, _PUSH_ALL_OPTS)
+
+
+def _push_ref_actions(
+    args: list[str],
+    where: Cwd,
+    git_dir: str | None,
+    remote: str | None,
+    positionals: list[str],
+    config_args: list[str],
+) -> list[tuple[str, str | None]]:
+    """One ``force_push_protected_refs`` action per branch a force push
+    rewrites: the destination of each forced refspec, or the current branch.
+    ``remote`` is None when the command names none; ``config_args`` are the
+    ``git -c`` settings in front of ``push``."""
+    flags = _push_switches(args)
+    global_force = any(_FORCE_FLAG_RE.match(a) for a in flags)
+    refspecs = positionals[1:]  # the first positional is the remote
+    mirror = _has_long_opt(flags, ("--mirror",))
+    forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
+    # Where HEAD, a missing refspec or push.default is read from.
+    git_args: list[str] | None
+    unresolved = where if isinstance(where, str) else _UNRESOLVED.format("directory")
+    if isinstance(where, str):
+        git_args = None
+    elif git_dir:
+        if any(c in git_dir for c in "$`"):
+            git_args, unresolved = None, _UNRESOLVED.format(f"GIT_DIR={git_dir}")
+        else:
+            gd = Path(git_dir).expanduser()
+            if not gd.is_absolute() and where is not None:
+                gd = where / gd
+            git_args = ["--git-dir", str(gd), *config_args]
+    elif where is None:
+        git_args = None
+    else:
+        git_args = ["-C", str(where), *config_args]
+    # A bare name (``feat``) is mapped through ``remote.<name>.push``, which can
+    # also force it; an explicit ``src:dst`` ignores that setting.
+    bare = [r for r in refspecs if ":" not in r]
+    config_forces = bool(
+        git_args and (not refspecs or bare) and _config_forces_push(git_args, remote)
+    )
+    if not (forced or config_forces):
+        return []
+    if _pushes_every_branch(flags):
+        return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
+    if not refspecs:
+        if flags & {"--tags"}:
+            return []  # tags only: no branch is rewritten
+        return [
+            (_REFS_KEY, d)
+            for d in _default_push_destinations(git_args, remote, unresolved)
+        ]
+    out: list[tuple[str, str | None]] = []
+    for spec in refspecs:
+        forced = (
+            global_force or spec.startswith("+") or (config_forces and spec in bare)
+        )
+        if not forced:
+            continue
+        spec = spec.lstrip("+")
+        src, colon, dst = spec.partition(":")
+        if not colon:
+            if git_args is not None and _git_config(
+                git_args,
+                f"remote.{remote or _default_push_remote(git_args, _current_branch(git_args))}.push",
+                all_values=True,
+            ):
+                out.append((_REFS_KEY, _UNRESOLVED.format("remote push refspec")))
+                continue
+            dst = src
+            # ``push.default=upstream``: a bare branch name goes to the branch
+            # it tracks. Judge both, as git's rule depends on the ``+`` prefix.
+            out += [
+                (_REFS_KEY, name)
+                for name in _upstream_destinations(git_args, _branch_name(src))
+            ]
+        if any(c in dst for c in _GLOB_CHARS) or not dst:
+            out.append((_REFS_KEY, _UNRESOLVED.format(f"refspec {spec!r}")))
+        elif dst.startswith("refs/tags/"):
+            continue  # a tag, not a branch (``tags/x`` may still be a branch)
+        elif dst in ("HEAD", "@"):
+            # An explicit HEAD is the current branch under its own name,
+            # whatever push.default says.
+            branch = _current_branch(git_args) if git_args is not None else None
+            out.append(
+                (
+                    _REFS_KEY,
+                    branch or _UNRESOLVED.format("HEAD (detached HEAD or not a repo)"),
+                )
+            )
+        else:
+            out += [(_REFS_KEY, name) for name in _destination_names(dst)]
+    return out
+
+
 def _git_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
+) -> list[tuple[str, str | None]] | None:
+    """One action per repo a force push reaches (a remote can have several
+    push URLs), plus one ``force_push_protected_refs`` action per branch it
+    rewrites; None if the command is not a force push."""
+    acts = _git_repo_action(words, cwd, env)
+    refs = _git_ref_action(words, cwd, env)
+    if acts is None:
+        if not refs:
+            return None
+        # Forced by git config (``remote.<name>.push=+...``, ``.mirror``).
+        acts = _git_repo_action(words, cwd, env, assume_forced=True)
+        if acts is None:
+            return None
+    return acts + refs
+
+
+def _git_ref_action(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> list[tuple[str, str | None]]:
+    if not _REFS_ENABLED.get():
+        return []
+    where, git_dir, args, config_args = _push_context(words, cwd, env)
+    if args is None:
+        return []
+    config_args = [*_env_config_args(env), *config_args]
+    positionals: list[str] = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = _push_opt_takes_value(a)
+        else:
+            positionals.append(a)
+    # None: git picks the remote (pushRemote, remote.pushDefault, ...).
+    remote = _extract_git_push_remote("git push " + shlex.join(args)) or _repo_option(
+        args
+    )
+    return _push_ref_actions(args, where, git_dir, remote, positionals, config_args)
+
+
+def _env_config_args(env: dict[str, str]) -> list[str]:
+    """``GIT_CONFIG_COUNT``/``GIT_CONFIG_PARAMETERS`` settings as ``-c`` args."""
+    out: list[str] = []
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        count = 0
+    for n in range(count):
+        key = env.get(f"GIT_CONFIG_KEY_{n}")
+        if key:
+            out += ["-c", f"{key}={env.get(f'GIT_CONFIG_VALUE_{n}', '')}"]
+    try:
+        params = shlex.split(env.get("GIT_CONFIG_PARAMETERS", ""))
+    except ValueError:
+        params = []
+    for param in params:
+        out += ["-c", param]
+    return out
+
+
+def _push_context(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> tuple[Cwd, str | None, list[str] | None, list[str]]:
+    """(directory, GIT_DIR, push arguments, ``-c`` settings) of a ``git push``
+    command; the arguments are None for any other command."""
+    where, git_dir = cwd, env.get("GIT_DIR")
+    config_args: list[str] = []
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        opt, _, value = words[i].partition("=")
+        if opt == "-C" and i + 1 < len(words):
+            where = _chdir(where, words[i + 1])
+            i += 2
+            continue
+        if opt == "--git-dir":
+            if not value and i + 1 < len(words):
+                value, i = words[i + 1], i + 1
+            git_dir = value
+        elif opt in _GIT_OPTS_WITH_VALUE and not value:
+            if opt in ("-c", "--config-env") and i + 1 < len(words):
+                config_args += [opt, words[i + 1]]
+            i += 1
+        elif opt == "--config-env" and value:
+            config_args.append(words[i])
+        i += 1
+    if i >= len(words) or words[i] != "push":
+        return where, git_dir, None, config_args
+    return where, git_dir, words[i + 1 :], config_args
+
+
+def _git_repo_action(
+    words: list[str], cwd: Cwd, env: dict[str, str], assume_forced: bool = False
 ) -> list[tuple[str, str | None]] | None:
     """One action per repo a force push reaches (a remote can have several
     push URLs); None if the command is not a force push."""
@@ -605,6 +957,12 @@ def _git_action(
     )
     forced = any(_FORCE_FLAG_RE.match(a) for a in args) or any(
         p.startswith("+") for p in positionals[1:]
+    )
+    # ``--mirror`` overwrites every remote ref without ``-f``; with protected
+    # refs configured it is judged like a force push.
+    forced = forced or assume_forced
+    forced = forced or (
+        _REFS_ENABLED.get() and _has_long_opt(_push_switches(args), ("--mirror",))
     )
     if not forced:
         return None
@@ -999,7 +1357,7 @@ def _sensitive_actions(
             if acts := _git_action(words, where, env):
                 actions.extend(acts)
                 if seen is not None:
-                    seen[tuple(words)] += len(acts)
+                    seen[tuple(words)] += sum(1 for k, _ in acts if k != _REFS_KEY)
         elif name == "gh":
             if act := _gh_action(words, where, env):
                 actions.append(act)
@@ -1097,6 +1455,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "scopes": {
         "merge_repos": [],
         "force_push_repos": [],
+        "force_push_protected_refs": [],
         "repo_delete": [],
         "release_delete": [],
     },
@@ -1244,9 +1603,13 @@ def _check_scope_inner(
     api_seen: Counter[str] = Counter()
     opaque: list[str] = []
     seen: Counter[tuple[str, ...]] = Counter()
-    walked = _sensitive_actions(
-        target, base, api_seen=api_seen, opaque=opaque, seen=seen
-    )
+    refs_token = _REFS_ENABLED.set(bool(scopes.get(_REFS_KEY)))
+    try:
+        walked = _sensitive_actions(
+            target, base, api_seen=api_seen, opaque=opaque, seen=seen
+        )
+    finally:
+        _REFS_ENABLED.reset(refs_token)
     if walked is None:
         opaque.append("unparseable shell text")
     actions = walked or []
@@ -1286,6 +1649,8 @@ def _check_scope_inner(
                     else extractor(segment, base)
                 )
             actions.append((scope_key, repo))
+            if scope_key == "force_push_repos" and scopes.get(_REFS_KEY):
+                actions.extend(_fallback_ref_actions(words, segment, base, target))
 
     if opaque:
         # Fail closed: in text the walk does not model, no directory, env or
@@ -1306,7 +1671,21 @@ def _check_scope_inner(
         ):
             actions.append(("merge_repos", reason))
 
+    protected: list[str] = scopes.get(_REFS_KEY) or []
     for scope_key, repo in actions:
+        if scope_key == _REFS_KEY:
+            if not protected:
+                continue  # no protected refs configured: judged by repo only
+            if repo is None:
+                if violation_action(cfg) != "block":
+                    continue
+                repo = _UNRESOLVED.format("destination branch could not be resolved")
+            if repo.startswith("<unresolved") or _is_authorized(repo, protected):
+                return (
+                    f"action 'force_push' on protected branch '{repo}' "
+                    f"(force_push_protected_refs {protected!r})"
+                )
+            continue
         if repo is None:
             if violation_action(cfg) == "block":
                 # Block mode fails closed: a sensitive command whose repo the
@@ -1325,6 +1704,24 @@ def _check_scope_inner(
             return f"action '{scope_key}' on '{repo}' not in allowlist {allowed!r}"
 
     return None
+
+
+def _fallback_ref_actions(
+    words: tuple[str, ...] | None,
+    segment: str,
+    base: Path | None,
+    target: str,
+) -> list[tuple[str, str | None]]:
+    """Protected-branch actions for a force push the walk did not attribute."""
+    if words is None or "git" not in words:
+        return [(_REFS_KEY, _UNRESOLVED.format(f"unreadable push: {segment.strip()}"))]
+    moved = _DIR_CHANGE_RE.search(target) or _ENV_RETARGET_RE.search(target)
+    where: Cwd = _UNRESOLVED.format("directory changed before push") if moved else base
+    token = _REFS_ENABLED.set(True)
+    try:
+        return _git_ref_action(list(words[words.index("git") :]), where, {})
+    finally:
+        _REFS_ENABLED.reset(token)
 
 
 def _is_authorized(repo: str, allowed: list[str]) -> bool:

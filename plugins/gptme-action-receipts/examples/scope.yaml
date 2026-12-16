@@ -24,6 +24,13 @@ scopes:
   force_push_repos:
     - ErikBjare/bob        # worktree branches in own repo
 
+  # Branches a force push may never rewrite, in any repo (fnmatch patterns).
+  # Lets force_push_repos stay broad for routine --force-with-lease rebases of
+  # PR branches while 'git push -f origin master' is still denied.
+  force_push_protected_refs:
+    - master
+    - main
+
   # Repos where 'gh repo delete' is authorized (leave empty to deny all).
   repo_delete: []
 

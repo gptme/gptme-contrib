@@ -103,9 +103,29 @@ violation_action: warn   # 'warn' (default) or 'block' — see Known issues
 scopes:
   merge_repos: [my-org/my-agent]     # gh pr merge
   force_push_repos: [my-org/*]       # git push --force / -f
+  force_push_protected_refs: [master, main]  # branches no force push may rewrite
   repo_delete: []                    # gh repo delete
   release_delete: []                 # gh release delete
 ```
+
+`force_push_repos` judges the repo a force push goes to. Routine PR work
+(`git push --force-with-lease` after a rebase) hits many repos, so a repo list
+short enough to mean anything blocks it, and `*` gates nothing. Set
+`force_push_protected_refs` to judge the destination branch as well: a force
+push whose destination matches one of these `fnmatch` patterns is denied in
+every repo, whatever `force_push_repos` says. The destination is read from each
+forced refspec (`src:dst`, `+src:dst`, `+name`, `refs/heads/name`); with no
+refspec it is the branch `git push` would update (the current branch, or the
+upstream branch under `push.default=upstream`), read through the same `git -c`
+settings and the remote git would pick (`branch.<name>.pushRemote`,
+`remote.pushDefault`); an explicit `HEAD` is always the current branch, and
+under `push.default=upstream` a bare branch name is judged as itself and as the
+branch it tracks (`heads/main` is `refs/heads/main`). A
+destination the gate cannot determine (a glob refspec, `$VAR`, detached HEAD,
+`--all`/`--branches`/`--mirror`, `push.default=matching`, a `remote.<name>.push`
+refspec) is denied
+in `block` mode like an unresolved repo. The key is off while empty or unset,
+so existing manifests behave as before. `tmux`/`ipython` paths stay ungated.
 
 In `warn` mode the gate is fail-open: a missing or unparsable manifest, or a
 repo it can't resolve, never blocks. With no manifest every allowlist is empty,

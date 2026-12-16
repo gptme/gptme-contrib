@@ -43,7 +43,8 @@ audit failure.
 | Scope key | Trigger command |
 |---|---|
 | `merge_repos` | `gh pr merge` |
-| `force_push_repos` | `git push --force` (or `-f`) |
+| `force_push_repos` | `git push --force` (or `-f`), judged by repo |
+| `force_push_protected_refs` | `git push --force` (or `+refspec`) whose destination branch matches; a deny-list that applies in every repo (off while empty) |
 | `repo_delete` | `gh repo delete` |
 | `release_delete` | `gh release delete` |
 
