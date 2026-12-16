@@ -934,7 +934,8 @@ def session_date_from_path(harness: str, path: Path) -> date | None:
 
     Uses fast, no-I/O extraction where possible:
 
-    - **gptme**: parse from session directory name (``YYYY-MM-DD-…``)
+    - **gptme**: parse from session directory name (``YYYY-MM-DD-…``), else the
+      mtime of ``conversation.jsonl`` for undated names
     - **codex**: parse from directory structure (``…/YYYY/MM/DD/file.jsonl``)
     - **claude-code**, **copilot**, **pi**: read first timestamp from the JSONL file
 
@@ -942,11 +943,8 @@ def session_date_from_path(harness: str, path: Path) -> date | None:
     """
     if harness == "gptme":
         # path is either the session dir or a .jsonl inside it
-        dir_name = path.parent.name if path.suffix == ".jsonl" else path.name
-        try:
-            return date.fromisoformat(dir_name[:10])
-        except (ValueError, AttributeError):
-            return None
+        # Undated names (``--name``) fall back to conversation.jsonl's mtime.
+        return _gptme_conversation_day(path.parent if path.suffix == ".jsonl" else path)
     elif harness == "agy":
         dt = _quick_datetime_from_jsonl(path, "created_at")
         return dt.date() if dt else None
@@ -1343,8 +1341,9 @@ ROOT_ENV_HELP = (
 def parse_root_specs(specs: Sequence[str]) -> dict[str, list[Path]]:
     """Parse repeatable ``HARNESS=PATH`` specs; PATH may be a glob.
 
-    Raises :class:`ValueError` for a malformed spec or unknown harness. A glob
-    matching nothing yields no roots for that spec (not an error).
+    Raises :class:`ValueError` for a malformed spec, unknown harness, or a PATH
+    naming a file. A glob matching nothing yields no roots for that spec (not an
+    error); a glob drops non-directory matches.
     """
     roots: dict[str, list[Path]] = {}
     for spec in specs:
@@ -1357,11 +1356,13 @@ def parse_root_specs(specs: Sequence[str]) -> dict[str, list[Path]]:
                 f"unknown harness {harness!r} in {spec!r}; choose from {', '.join(ROOT_HARNESSES)}"
             )
         pattern = os.path.expanduser(raw.strip())
-        paths = (
-            [Path(m) for m in sorted(glob.glob(pattern))]
-            if any(ch in pattern for ch in "*?[")
-            else [Path(pattern)]
-        )
+        if any(ch in pattern for ch in "*?["):
+            # A glob can also match stray files (notes, logs): roots are dirs.
+            paths = [Path(m) for m in sorted(glob.glob(pattern)) if os.path.isdir(m)]
+        elif os.path.isfile(pattern):
+            raise ValueError(f"root is not a directory: {spec!r}")
+        else:
+            paths = [Path(pattern)]
         roots.setdefault(harness, []).extend(paths)
     return roots
 

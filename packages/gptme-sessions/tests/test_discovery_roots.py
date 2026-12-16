@@ -18,6 +18,7 @@ from gptme_sessions.discovery import (
     discover_gptme_sessions,
     discover_harness_sessions,
     parse_root_specs,
+    session_date_from_path,
 )
 
 TODAY = date.today()
@@ -176,3 +177,60 @@ def test_sync_cli_root_option_imports_isolated_run(
         if line
     ]
     assert any("space-v1-astra-gptme" in (r.get("trajectory_path") or "") for r in records)
+
+
+def test_undated_gptme_conversation_keeps_its_date_in_discover_and_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The date found by discovery must reach `discover` output and the sync timestamp."""
+    monkeypatch.setenv("GPTME_LOGS_DIR", str(tmp_path / "empty"))
+    when = datetime.now() - timedelta(days=3)
+    conv = _gptme_conv(tmp_path / "arm", "space-v1-astra-gptme", when)
+    # An unreadable transcript timestamp forces sync onto the session_date fallback.
+    (conv / "conversation.jsonl").write_text("not json\n")
+    os.utime(conv / "conversation.jsonl", (when.timestamp(), when.timestamp()))
+    assert session_date_from_path("gptme", conv) == when.date()
+    assert session_date_from_path("gptme", conv / "conversation.jsonl") == when.date()
+
+    runner = CliRunner()
+    base = ["--sessions-dir", str(tmp_path / "store")]
+    out = runner.invoke(
+        cli,
+        [*base, "discover", "--harness", "gptme", "--json", "--root", f"gptme={tmp_path}/arm"],
+    )
+    assert out.exit_code == 0, out.output
+    assert when.date().isoformat() in out.output
+    assert '"session_date": null' not in out.output
+
+    sync = runner.invoke(
+        cli, [*base, "sync", "--harness", "gptme", "--root", f"gptme={tmp_path}/arm"]
+    )
+    assert sync.exit_code == 0, sync.output
+    stamps = [
+        json.loads(line)["timestamp"]
+        for f in (tmp_path / "store").glob("*.jsonl")
+        for line in f.read_text().splitlines()
+        if line
+    ]
+    assert stamps and all(t.startswith(when.date().isoformat()) for t in stamps)
+
+
+def test_root_glob_skips_files_and_explicit_file_is_a_usage_error(tmp_path: Path) -> None:
+    (tmp_path / "arm-a").mkdir()
+    (tmp_path / "arm-notes.txt").write_text("not a run")
+    assert parse_root_specs([f"gptme={tmp_path}/arm-*"]) == {"gptme": [tmp_path / "arm-a"]}
+    with pytest.raises(ValueError, match="not a directory"):
+        parse_root_specs([f"gptme={tmp_path}/arm-notes.txt"])
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--sessions-dir",
+            str(tmp_path / "store"),
+            "discover",
+            "--root",
+            f"gptme={tmp_path}/arm-notes.txt",
+        ],
+    )
+    assert result.exit_code == 2
+    assert "not a directory" in result.output
