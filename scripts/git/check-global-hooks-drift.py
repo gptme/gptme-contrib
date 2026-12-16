@@ -61,6 +61,12 @@ DEFAULT_OVERLAYS = {
 # source tree does not ship them. Missing prepare-commit-msg silently
 # zeros Git-Session-Id coverage (idea #1010, 0/3711 trailers in 7d).
 EXPECTED_HOOKS = ("prepare-commit-msg",)
+# Directories the installer extracts whole: a file added upstream under one of
+# them is installable even though no manifest entry names it yet.
+SOURCE_DIRS = (
+    HOOKS_SUBDIR,
+    "packages/gptme-coordination/src/gptme_coordination",
+)
 # Guards the hooks run by path; they are skipped silently when not executable.
 EXECUTABLE_GUARDS = (
     "scripts/hooks/worktree-push-guard",
@@ -389,6 +395,36 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                     f"stale vs contrib origin/master: {rel} — re-run the installer",
                 )
             )
+
+    # Additions: the loop above only visits files already recorded, so a hook or
+    # module that upstream added since the install would otherwise pass clean.
+    installed_files = manifest.get("files", {})
+    for source_dir in SOURCE_DIRS:
+        listing = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(CONTRIB_DIR),
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "origin/master",
+                "--",
+                source_dir,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if listing.returncode != 0:
+            continue
+        for rel in listing.stdout.splitlines():
+            if rel not in installed_files and rel not in overlay_dests:
+                findings.append(
+                    (
+                        "WARN",
+                        f"added on contrib origin/master but not installed: {rel} — re-run the installer",
+                    )
+                )
 
     # 6. Deviations we chose, which should not become permanent.
     for pin in pins:

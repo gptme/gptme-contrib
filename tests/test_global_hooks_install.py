@@ -914,3 +914,52 @@ def test_failed_retention_ref_leaves_the_live_install_untouched(installation):
     assert result.returncode != 0
     assert (installed / "manifest.json").read_text() == before
     assert (installed / HOOKS / "pre-push").read_text() == "#!/bin/sh\necho contrib\n"
+
+
+def test_install_refuses_a_hook_that_lost_its_execute_bit_and_keeps_the_live_tree(
+    installation,
+):
+    """git skips a non-executable hook, so activating one disables its enforcement."""
+    _, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    before = json.loads((installed / "manifest.json").read_text())["source_sha"]
+    (contrib / HOOK).chmod(0o644)  # mode 100755 -> 100644 in the source commit
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+
+    result = install()
+    assert result.returncode != 0
+    assert "not executable" in result.stderr
+    assert json.loads((installed / "manifest.json").read_text())["source_sha"] == before
+    assert os.access(installed / HOOK, os.X_OK)
+
+
+def test_failed_install_restores_retention_refs_it_already_moved(installation):
+    """A later failure must not leave the live manifest's recorded SHA unreachable."""
+    bob, _, first, installed, install, _ = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    assert git(bob, "rev-parse", RETENTION_REF) == first
+    write(bob, SOURCE, "#!/bin/sh\necho second\n")
+    commit(bob)
+    # refs/agent-hooks/direct-publish can no longer be created (D/F conflict),
+    # and it is written after the session-trailer ref.
+    git(bob, "update-ref", f"{POLICY_REF}/blocker", first)
+
+    result = install("--session-hook-ref", "HEAD", "--publish-policy-ref", "HEAD")
+    assert result.returncode != 0
+    assert git(bob, "rev-parse", RETENTION_REF) == first
+
+
+def test_checker_warns_when_upstream_added_a_hook_the_install_lacks(installation):
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    assert _run_checker(installed, contrib, bob).returncode == 0
+    # Every previously installed file is unchanged; only an addition lands.
+    write(contrib, f"{HOOKS}/post-merge", "#!/bin/sh\necho new\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+
+    result = _run_checker(installed, contrib, bob)
+    assert result.returncode == 1, result.stdout
+    assert any(
+        "post-merge" in f["message"] and f["level"] == "WARN"
+        for f in json.loads(result.stdout)["findings"]
+    )

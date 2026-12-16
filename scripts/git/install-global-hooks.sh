@@ -392,6 +392,11 @@ if [ -n "$ACTIVE_HOOKS_DIR" ] && [ -d "$ACTIVE_HOOKS_DIR" ]; then
         if grep -qxF -- "$name" <<< "$PREVIOUS_INSTALLED"; then
             continue
         fi
+        if [ ! -x "$live" ]; then
+            # git never runs a non-executable hook, so dropping it disables nothing.
+            log "skipping non-executable file in the active hooks dir: $name"
+            continue
+        fi
         if [ ! -e "$STAGE/$HOOKS_SUBDIR/$name" ]; then
             cp -p "$live" "$STAGE/$HOOKS_SUBDIR/$name"
             UNVERSIONED+=("$name")
@@ -480,7 +485,27 @@ fi
 # the wrong root; this is the check that catches a silently skipped guard.
 NEW="$INSTALL_ROOT.new.$$"
 
-trap 'rm -rf "$STAGE" "$NEW"' EXIT
+# Retention refs move before the swap so a ref that cannot be created fails with
+# the live tree intact. If anything later fails, put each one back: the live
+# manifest still records the old SHA, which must stay reachable.
+SWAPPED=0
+RETENTION_UNDO=()
+cleanup() {
+    local entry ref old
+    rm -rf "$STAGE" "$NEW"
+    if [ "$SWAPPED" -eq 0 ]; then
+        for entry in "${RETENTION_UNDO[@]+"${RETENTION_UNDO[@]}"}"; do
+            ref="${entry%%|*}"
+            old="${entry#*|}"
+            if [ -n "$old" ]; then
+                git -C "$WORKSPACE_DIR" update-ref "$ref" "$old" >/dev/null 2>&1 || true
+            else
+                git -C "$WORKSPACE_DIR" update-ref -d "$ref" >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+}
+trap cleanup EXIT
 rm -rf "$NEW"
 mkdir -p "$(dirname "$INSTALL_ROOT")"
 cp -a "$STAGE" "$NEW"
@@ -494,6 +519,13 @@ verify_tree() {  # ROOT
         || die "mass-delete guard not reachable from installed hooks"
     [ -f "$hooks/../allowed-repos.conf" ] \
         || die "allowed-repos.conf not reachable from installed hooks"
+    # git silently skips a hook without the execute bit, which disables that
+    # enforcement everywhere hooksPath applies (e.g. a source commit that
+    # changed a hook from mode 100755 to 100644).
+    local hook
+    while IFS= read -r -d '' hook; do
+        [ -x "$hook" ] || die "hook is not executable (git would skip it): ${hook#"$root"/}"
+    done < <(find "$hooks" -maxdepth 1 -type f -print0)
     [ -x "$resolved/scripts/hooks/worktree-push-guard" ] \
         || die "worktree push guard not reachable from installed hooks"
     [ -x "$resolved/scripts/hooks/disarm_auto_merge.py" ] \
@@ -508,18 +540,26 @@ verify_tree "$NEW"
 log "verified: guards + allowed-repos.conf reachable via the hooks' own path walk"
 
 # Retention refs keep each overlay commit alive even if its branch is squashed.
-# Written before the swap: a ref that cannot be created (e.g. a namespace whose
-# parent is an existing branch) must fail while the live tree is still intact.
+retain() {  # REF SHA   (empty SHA deletes)
+    local ref="$1" sha="$2" old
+    old="$(git -C "$WORKSPACE_DIR" rev-parse --verify --quiet "$ref" || true)"
+    if [ -n "$sha" ]; then
+        git -C "$WORKSPACE_DIR" update-ref "$ref" "$sha"
+    else
+        git -C "$WORKSPACE_DIR" update-ref -d "$ref" >/dev/null 2>&1 || true
+    fi
+    RETENTION_UNDO+=("$ref|$old")
+}
 if [ -n "$SESSION_HOOK_SHA" ]; then
-    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/session-trailer" "$SESSION_HOOK_SHA"
+    retain "$REF_NAMESPACE/session-trailer" "$SESSION_HOOK_SHA"
 elif [ "$DROP_SESSION_HOOK" -eq 1 ] && [ -n "$WORKSPACE_DIR" ]; then
-    git -C "$WORKSPACE_DIR" update-ref -d "$REF_NAMESPACE/session-trailer" >/dev/null 2>&1 || true
+    retain "$REF_NAMESPACE/session-trailer" ""
 fi
 if [ -n "$PUBLISH_POLICY_SHA" ]; then
-    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/direct-publish" "$PUBLISH_POLICY_SHA"
+    retain "$REF_NAMESPACE/direct-publish" "$PUBLISH_POLICY_SHA"
 fi
 if [ -n "$ALLOWED_REPOS_SHA" ]; then
-    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/allowed-repos" "$ALLOWED_REPOS_SHA"
+    retain "$REF_NAMESPACE/allowed-repos" "$ALLOWED_REPOS_SHA"
 fi
 
 # --- 6. Atomic swap, then keep the installed sources reachable ---
@@ -551,6 +591,7 @@ else:
         raise OSError(error, os.strerror(error))
 # The old tree now occupies NEW and is removed by the EXIT trap.
 PY
+SWAPPED=1
 log "installed $FROM_REF ($SOURCE_SHA) -> $INSTALL_ROOT"
 HOOKS_DIR="$INSTALL_ROOT/$HOOKS_SUBDIR"
 
