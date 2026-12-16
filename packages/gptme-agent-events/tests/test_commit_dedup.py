@@ -807,3 +807,57 @@ def test_candidate_ref_shell_push_rejects_reflog_push_of_another_tip(repo, monke
     assert by_ref["mirror/main"].session != "s"
     assert by_ref["origin/main"].session == "s"
     assert len(pushes) == 2
+
+
+def test_multi_branch_push_resolves_each_sha_once_per_pass(repo, monkeypatch):
+    """`git push origin a b c d` must not fork rev-parse per reflog x shell pair.
+
+    The shell push has candidate refs (a URL mirror shares) and a printed tip, so
+    every pending reflog push is compared with it; resolving each sha afresh made
+    that O(N^2) forks (gptme/gptme-contrib#3301 review).
+    """
+    from gptme_agent_events import follow
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    git("fetch", "-q", "mirror", cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    branches = [f"b{i}" for i in range(6)]
+    for name in branches:
+        git("checkout", "-q", "-b", name, "main", cwd=repo)
+        commit(repo, name)
+    git("checkout", "-q", "main", cwd=repo)
+    command = "git push origin " + " ".join(branches)
+    output = subprocess.run(
+        command.split(),
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", command, str(repo), output),
+    )
+
+    resolved: list[str] = []
+    real_git = follow._git
+
+    def counting_git(args, *a, **kw):
+        if "rev-parse" in args:
+            resolved.append(args[-1])
+        return real_git(args, *a, **kw)
+
+    monkeypatch.setattr(follow, "_git", counting_git)
+    follower = Follower([], git=watcher, clock=lambda: 100.0)
+    follower._with_git([shell], True)
+    assert resolved, "scenario never reached the tip comparison"
+    assert len(resolved) == len(set(resolved))
