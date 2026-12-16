@@ -375,7 +375,7 @@ if [ -n "$_GUARD_SCRIPT" ]; then
     #
     # Queried lazily (only when the conservative range would exceed the limit),
     # once per invocation, against the push URL git supplied. Bounded by
-    # timeout(1) where it exists and by ssh's ConnectTimeout, never prompts,
+    # timeout(1) where it exists and by ssh's ConnectTimeout/ServerAlive*, never prompts,
     # discards stderr (an error can echo a credentialed URL). Any failure
     # yields no tips, i.e. today's scan-or-block behaviour.
     _live_dest_tips=""
@@ -408,7 +408,9 @@ if [ -n "$_GUARD_SCRIPT" ]; then
         local ssh_prog="${ssh_cmd%% *}"
         case "${ssh_prog##*/}:${GIT_SSH_VARIANT:-ssh}" in
             ssh:ssh | ssh.exe:ssh)
-                batch_ssh_cmd="$ssh_cmd -o BatchMode=yes -o ConnectTimeout=$timeout_s"
+                # OpenSSH keeps the FIRST value it sees for an option, so put
+                # ours right after the program, ahead of any user -o options.
+                batch_ssh_cmd="$ssh_prog -o BatchMode=yes -o ConnectTimeout=$timeout_s -o ServerAliveInterval=$timeout_s -o ServerAliveCountMax=1${ssh_cmd#"$ssh_prog"}"
                 ;;
         esac
         out="$(
