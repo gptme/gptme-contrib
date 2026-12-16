@@ -121,16 +121,36 @@ def _get_openrouter_api_key() -> str | None:
         return None
 
 
-def is_available() -> bool:
-    """Check whether TTS can run with the active backend."""
+def _unavailable_reason() -> str | None:
+    """Why TTS cannot run with the active backend, or None if it can.
+
+    Probes the local server at most once, so callers that need both the verdict
+    and the reason (``init``) do not hit ``/health`` twice.
+    """
     if not has_tts_imports or not is_audio_available():
-        return False
+        return "audio dependencies (numpy/scipy) or audio output unavailable"
 
     if _backend() == "openrouter":
         # No local server needed — just an API key.
-        return bool(_get_openrouter_api_key())
+        if _get_openrouter_api_key():
+            return None
+        return "OPENROUTER_API_KEY not set"
 
-    return _server_status() == "ok"
+    # No cooldown check here: ``available`` is evaluated when tools load, and a
+    # False there leaves TTS (and its hooks) out for the whole session, while the
+    # retry window is only 60s. The cooldown is enforced per chunk in
+    # ``_synthesize_server`` instead, so a blip never disables the tool.
+    status = _server_status()
+    if status == "ok":
+        return None
+    if status == "not_tts":
+        return f"the service on {host}:{port} is not a TTS server"
+    return "server not available"
+
+
+def is_available() -> bool:
+    """Check whether TTS can run with the active backend."""
+    return _unavailable_reason() is None
 
 
 # After the TTS server fails a request, skip server TTS until this monotonic
@@ -138,6 +158,17 @@ def is_available() -> bool:
 # so a restart or a transient refusal recovers on its own.
 _SERVER_RETRY_SECONDS = 60.0
 _server_failed_until = 0.0
+
+# A single slow chunk (e.g. a chatterbox cold start) is not a wedged server:
+# only this many consecutive /tts timeouts start the cooldown. Only an HTTP
+# answer clears the count, so a server still wedged after the window re-trips
+# the cooldown on its first timeout.
+_SERVER_TIMEOUTS_BEFORE_COOLDOWN = 2
+_server_consecutive_timeouts = 0
+
+
+def _server_in_cooldown() -> bool:
+    return time.monotonic() < _server_failed_until
 
 
 def _mark_server_failed() -> None:
@@ -176,6 +207,12 @@ def _error_detail(content: bytes) -> str:
         elif isinstance(error, str):
             text = error
     return " ".join(text.split())[:_ERROR_DETAIL_MAX_CHARS]
+
+
+def _mark_server_ok() -> None:
+    global _server_failed_until, _server_consecutive_timeouts
+    _server_failed_until = 0.0
+    _server_consecutive_timeouts = 0
 
 
 # The server is always local; never route the probe through an env proxy.
@@ -225,19 +262,15 @@ def init() -> ToolSpec:
         except ValueError:
             console.log(f"Warning: Invalid GPTME_TTS_SPEED={speed_env}, using default")
 
-    if is_available():
-        backend = _backend()
+    reason = _unavailable_reason()
+    if reason is None:
         suffix = f" (speed: {current_speed:.2f}x)" if speed_env else ""
-        if backend == "openrouter":
+        if _backend() == "openrouter":
             console.log(f"Using TTS via OpenRouter [{_openrouter_model()}]{suffix}")
         else:
             console.log(f"Using TTS{suffix}")
-    elif _backend() == "openrouter":
-        console.log("TTS disabled: OPENROUTER_API_KEY not set")
-    elif has_tts_imports and _server_status() == "not_tts":
-        console.log(f"TTS disabled: the service on {host}:{port} is not a TTS server")
     else:
-        console.log("TTS disabled: server not available")
+        console.log(f"TTS disabled: {reason}")
     return tool
 
 
@@ -498,7 +531,8 @@ def clean_for_speech(content: str) -> str:
 
 def _synthesize_server(chunk: str):
     """Synthesize a chunk via the local tts_server.py. Returns (sample_rate, data)."""
-    if time.monotonic() < _server_failed_until:
+    global _server_consecutive_timeouts
+    if _server_in_cooldown():
         log.debug("Server TTS in retry cooldown; skipping chunk")
         return None
     try:
@@ -516,12 +550,26 @@ def _synthesize_server(chunk: str):
         params["voice"] = voice
 
     try:
-        response = requests.get(url, params=params, timeout=_request_timeout())
+        # The server is always local: like the /health probe, never route /tts
+        # through HTTP_PROXY/ALL_PROXY, or a proxy without a localhost NO_PROXY
+        # entry would fail synthesis while is_available() says yes.
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(url, params=params, timeout=_request_timeout())
     except requests.exceptions.Timeout:
-        # Either a slow backend (e.g. chatterbox) or a listener that wedged after
-        # the /health probe passed. Back off for the retry window so it costs one
-        # stall per window, not one per sentence. Raise GPTME_TTS_TIMEOUT for slow
-        # backends.
+        # Either a slow backend (e.g. chatterbox cold start) or a listener that
+        # wedged after the /health probe passed. One slow chunk only drops that
+        # chunk; consecutive timeouts back off for the retry window so a wedged
+        # server costs a bounded number of stalls per window, not one per
+        # sentence. Raise GPTME_TTS_TIMEOUT for slow backends.
+        _server_consecutive_timeouts += 1
+        if _server_consecutive_timeouts < _SERVER_TIMEOUTS_BEFORE_COOLDOWN:
+            log.warning(
+                f"TTS request timed out after {_request_timeout():.0f}s "
+                f"(slow backend?); skipping chunk. "
+                f"Set GPTME_TTS_TIMEOUT to increase the limit."
+            )
+            return None
         _mark_server_failed()
         log.warning(
             f"TTS request timed out after {_request_timeout():.0f}s "
@@ -531,12 +579,20 @@ def _synthesize_server(chunk: str):
         )
         return None
     except requests.exceptions.ConnectionError:
+        # A refused connection means the listener is gone (restart/crash), so
+        # any timeout streak belongs to the old process. Keep it would let a
+        # restart after one timeout carry that stale count forward and turn the
+        # new process's first cold-start timeout into an immediate cooldown.
+        _server_consecutive_timeouts = 0
         _mark_server_failed()
         log.warning(
             f"TTS server unavailable at {url}; skipping server TTS for "
             f"{_SERVER_RETRY_SECONDS:.0f}s"
         )
         return None
+
+    # Any HTTP answer, even an error status, means the server is not wedged.
+    _server_consecutive_timeouts = 0
 
     if response.status_code == 404:
         # The wrong-service signature (#3265): /health said healthy but /tts is
@@ -558,6 +614,7 @@ def _synthesize_server(chunk: str):
         )
         return None
 
+    _mark_server_ok()
     return wavfile.read(io.BytesIO(response.content))
 
 
