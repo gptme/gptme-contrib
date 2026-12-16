@@ -364,9 +364,34 @@ identity_ok="$(bash -c '
 # this script exists to fix. Preserve them, but record them as unversioned so
 # the drift check keeps nagging until they are committed upstream.
 UNVERSIONED=()
+# When the active hooks dir is our own previous install, files the manifest
+# records as installed from a ref or pin are not "live only on disk": they are
+# absent from this stage because the ref dropped them or --drop-pins ended the
+# pin. Carrying them over would resurrect them forever and mislabel them.
+PREVIOUS_INSTALLED=""
+if [ -n "$ACTIVE_HOOKS_DIR" ] && [ -d "$ACTIVE_HOOKS_DIR" ] \
+    && [ -f "$INSTALL_ROOT/manifest.json" ] \
+    && [ "$(cd "$ACTIVE_HOOKS_DIR" && pwd -P)" = "$(cd "$INSTALL_ROOT/$HOOKS_SUBDIR" 2>/dev/null && pwd -P)" ]; then
+    PREVIOUS_INSTALLED=$(python3 - "$INSTALL_ROOT/manifest.json" "$HOOKS_SUBDIR" <<'PY'
+import json
+import sys
+
+manifest = json.load(open(sys.argv[1]))
+prefix = sys.argv[2].rstrip("/") + "/"
+carried = set(manifest.get("unversioned") or [])
+for rel in manifest.get("files") or {}:
+    name = rel[len(prefix):] if rel.startswith(prefix) else ""
+    if name and "/" not in name and name not in carried:
+        print(name)
+PY
+    ) || die "cannot read installed hooks from $INSTALL_ROOT/manifest.json"
+fi
 if [ -n "$ACTIVE_HOOKS_DIR" ] && [ -d "$ACTIVE_HOOKS_DIR" ]; then
     while IFS= read -r -d '' live; do
         name="$(basename "$live")"
+        if grep -qxF -- "$name" <<< "$PREVIOUS_INSTALLED"; then
+            continue
+        fi
         if [ ! -e "$STAGE/$HOOKS_SUBDIR/$name" ]; then
             cp -p "$live" "$STAGE/$HOOKS_SUBDIR/$name"
             UNVERSIONED+=("$name")

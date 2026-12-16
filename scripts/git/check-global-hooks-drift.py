@@ -63,10 +63,31 @@ DEFAULT_OVERLAYS = {
 EXPECTED_HOOKS = ("prepare-commit-msg",)
 
 
-def overlays() -> dict[str, tuple[str, str, str]]:
-    """Overlay table with source paths from the workspace config, if any."""
-    table = dict(DEFAULT_OVERLAYS)
+def workspace_config_problem() -> str | None:
+    """Why the workspace's overlay config cannot be used, or None if it is fine."""
     if WORKSPACE_DIR is None:
+        return None
+    config_path = WORKSPACE_DIR / WORKSPACE_CONFIG
+    if not config_path.is_file():
+        return None
+    try:
+        configured = json.loads(config_path.read_text()).get("overlays") or {}
+    except (OSError, ValueError, AttributeError) as exc:
+        return f"{config_path} is unreadable or not a JSON object: {exc}"
+    if not isinstance(configured, dict) or not all(
+        isinstance(v, dict) for v in configured.values()
+    ):
+        return f"{config_path}: 'overlays' must map names to objects"
+    return None
+
+
+def overlays() -> dict[str, tuple[str, str, str]]:
+    """Overlay table with source paths from the workspace config, if any.
+
+    An unusable config falls back to the defaults; check() reports it as a finding.
+    """
+    table = dict(DEFAULT_OVERLAYS)
+    if WORKSPACE_DIR is None or workspace_config_problem():
         return table
     config_path = WORKSPACE_DIR / WORKSPACE_CONFIG
     if not config_path.is_file():
@@ -74,7 +95,7 @@ def overlays() -> dict[str, tuple[str, str, str]]:
     configured = json.loads(config_path.read_text()).get("overlays") or {}
     for key, (default, dest, label) in DEFAULT_OVERLAYS.items():
         source = (configured.get(key) or {}).get("source") or default
-        table[key] = (source, dest, label)
+        table[key] = (source if isinstance(source, str) else default, dest, label)
     return table
 
 
@@ -307,9 +328,16 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             findings.append(("WARN", f"active hook not in the manifest: {live.name}"))
 
     # 5. Staleness vs upstream, per file — a bumped submodule is not enough.
-    pinned = {p.split("=", 1)[0] for p in manifest.get("pins", [])}
+    raw_pins = manifest.get("pins") or []
+    pins = [p for p in raw_pins if isinstance(p, str) and "=" in p]
+    if not isinstance(raw_pins, list) or len(pins) != len(raw_pins):
+        findings.append(("CRITICAL", "install manifest has malformed pins"))
+    pinned = {p.split("=", 1)[0] for p in pins}
     unversioned = set(manifest.get("unversioned", []))
     overlay_dests = set()
+    config_problem = workspace_config_problem()
+    if config_problem:
+        findings.append(("WARN", f"workspace overlay config ignored: {config_problem}"))
     table = overlays()
     for key, (_, dest, _) in table.items():
         if key in manifest:
@@ -356,7 +384,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             )
 
     # 6. Deviations we chose, which should not become permanent.
-    for pin in manifest.get("pins", []):
+    for pin in pins:
         rel, ref = pin.split("=", 1)
         blob_hash = blob_sha256(CONTRIB_DIR, f"origin/master:{rel}")
         installed = manifest["files"].get(rel)
@@ -423,7 +451,11 @@ def main() -> int:
     if contrib:
         CONTRIB_DIR = Path(contrib).resolve()
 
-    findings, info = check(args.install_root)
+    try:
+        findings, info = check(args.install_root)
+    except Exception as exc:  # exit 1 means "warnings"; a crash must not read as that
+        findings = [("CRITICAL", f"drift check crashed: {type(exc).__name__}: {exc}")]
+        info = {}
     critical = [f for f in findings if f[0] == "CRITICAL"]
 
     if args.json:

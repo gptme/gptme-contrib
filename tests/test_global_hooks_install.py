@@ -188,6 +188,58 @@ def test_nonexecutable_source_and_conflicting_pin_rejected(installation):
     assert not installed.exists()
 
 
+def test_drop_pins_removes_a_pinned_file_that_master_lacks(installation):
+    """After --activate the live dir is the previous install: its pinned-only
+    file must not be carried over as an unversioned hook (review finding)."""
+    _, contrib, _, installed, install, _ = installation
+    hook = f"{HOOKS}/post-checkout"
+    base = git(contrib, "rev-parse", "HEAD")
+    write(contrib, hook, "#!/bin/sh\necho pinned-only\n")
+    pinned = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", base)
+
+    first = install("--pin", f"{hook}={pinned}", "--activate")
+    assert first.returncode == 0, first.stderr
+    assert (installed / hook).is_file()
+
+    dropped = install("--drop-pins", "--activate")
+    assert dropped.returncode == 0, dropped.stderr
+    assert not (installed / hook).exists()
+    assert json.loads((installed / "manifest.json").read_text())["unversioned"] == []
+
+
+def test_hook_deleted_on_master_is_removed_on_reinstall(installation):
+    _, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    assert (installed / HOOKS / "pre-push").is_file()
+
+    git(contrib, "rm", "-q", f"{HOOKS}/pre-push")
+    new_master = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", new_master)
+
+    again = install("--activate")
+    assert again.returncode == 0, again.stderr
+    assert not (installed / HOOKS / "pre-push").exists()
+    assert json.loads((installed / "manifest.json").read_text())["unversioned"] == []
+
+
+def test_hook_added_by_hand_after_install_is_still_carried_over(installation):
+    _, _, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    write(installed, f"{HOOKS}/post-merge", "#!/bin/sh\necho local\n")
+
+    again = install("--activate")
+    assert again.returncode == 0, again.stderr
+    assert (installed / HOOKS / "post-merge").read_text() == "#!/bin/sh\necho local\n"
+    assert json.loads((installed / "manifest.json").read_text())["unversioned"] == [
+        "post-merge"
+    ]
+
+    third = install("--activate")
+    assert third.returncode == 0, third.stderr
+    assert (installed / HOOKS / "post-merge").is_file()
+
+
 def test_reinstall_refuses_to_silently_drop_a_recorded_pin(installation):
     _, contrib, _, installed, install, _ = installation
     hook = "dotfiles/.config/git/hooks/pre-push"
@@ -612,24 +664,23 @@ def test_unusable_identity_refuses_activation_and_preserves_install(installation
     assert (installed / "manifest.json").read_bytes() == before
 
 
-def test_upgrade_never_moves_the_live_directory_aside(
-    installation, tmp_path, monkeypatch
+def test_reinstall_over_active_install_leaves_no_staging_directories(
+    installation,
 ):
+    """The swap is a single renameat2/renamex_np exchange inside Python, so the
+    live path is never absent. A shell-level shim cannot observe that, so this
+    only asserts the observable result: success and nothing left beside the root."""
     _, _, _, installed, install, _ = installation
     assert install("--activate").returncode == 0
-    # The real install previously called mv twice. Fail the second rename, as
-    # a filesystem error would, and verify there is never a missing live path.
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    write(
-        bin_dir,
-        "mv",
-        '#!/bin/sh\ncase "$1" in *.new.*) exit 73;; esac\nexec /bin/mv "$@"\n',
-    )
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     result = install()
-    assert (installed / "manifest.json").is_file(), result.stderr
     assert result.returncode == 0, result.stderr
+    assert (installed / "manifest.json").is_file()
+    leftovers = [
+        p.name
+        for p in installed.parent.iterdir()
+        if ".new." in p.name or ".old." in p.name
+    ]
+    assert leftovers == []
 
 
 def test_checker_rejects_another_active_installation(installation, tmp_path):
@@ -748,3 +799,63 @@ def test_drift_hashes_raw_bytes(installation):
     git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
     assert install("--activate").returncode == 0
     assert checker.check(installed)[0] == []
+
+
+def _run_checker(installed: Path, contrib: Path, bob: Path):
+    """The exact invocation a timer or monitor uses: CLI, --json, exit status."""
+    return subprocess.run(
+        [
+            "python3",
+            str(ROOT / "scripts/git/check-global-hooks-drift.py"),
+            "--install-root",
+            str(installed),
+            "--contrib-dir",
+            str(contrib),
+            "--workspace",
+            str(bob),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "config_text",
+    ["{not json", '{"overlays": ["x"]}', '{"overlays": {"allowed_repos": "x"}}'],
+)
+def test_checker_reports_unusable_workspace_config_instead_of_crashing(
+    installation, config_text
+):
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    config = bob / "config/git/global-hooks.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(config_text)
+
+    result = _run_checker(installed, contrib, bob)
+    assert "Traceback" not in result.stderr, result.stderr
+    report = json.loads(result.stdout)
+    assert result.returncode == 1  # a warning, not a crash
+    assert any(
+        "overlay config ignored" in f["message"] for f in report["findings"]
+    ), report
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [{"pins": [1]}, {"pins": "x"}, {"pins": ["no-equals"]}, {"files": []}],
+)
+def test_checker_exits_critical_on_malformed_manifest_shapes(installation, mutation):
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    manifest_path = installed / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(mutation)
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = _run_checker(installed, contrib, bob)
+    assert "Traceback" not in result.stderr, result.stderr
+    report = json.loads(result.stdout)
+    assert result.returncode == 2, result.stdout
+    assert report["critical"] >= 1
