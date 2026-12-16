@@ -60,7 +60,7 @@ def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def run(ws: Path, command: str, session: str | None = "s1"):
-    return check_scope_decision("shell", command, ws, session_id=session)
+    return check_scope_decision("shell", command, ws, session_id=session, remember=True)
 
 
 def test_baseline_allowlisted_checkout_is_allowed(ws):
@@ -400,3 +400,27 @@ def test_hook_keys_idless_calls_on_the_env_session_like_the_ledger(
     _hook_call(ws, "export GH_REPO=other/repo", True, None)
     assert run(ws, MERGE, session="env-sess").violation  # the env id keyed it
     assert run(ws, MERGE, session="").violation is None  # not the shared "" entry
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "export GIT_DIR=/other/.git; " + MERGE,  # same call, literal path
+        "GIT_DIR=/other/.git " + MERGE,
+    ],
+)
+def test_git_dir_retargets_gh_in_the_same_call(ws, command):
+    decision = run(ws, command)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_git_dir_retargets_the_api_owner_repo_placeholders(ws):
+    run(ws, "export GIT_DIR=/other/.git")
+    cmd = "gh api -X PUT " + "repos/{owner}/{repo}/pulls/5/" + "mer" + "ge"
+    decision = run(ws, cmd)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_a_check_that_does_not_opt_in_records_nothing(ws):
+    check_scope_decision("shell", "git commit -m 'fix GH_REPO handling'", ws)
+    assert run(ws, MERGE, session="").violation is None

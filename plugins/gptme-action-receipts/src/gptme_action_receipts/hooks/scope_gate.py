@@ -1154,6 +1154,8 @@ def _gh_api_action(
                 return scope_key, _UNRESOLVED.format(endpoint)
             if env.get("GH_REPO"):
                 return scope_key, env["GH_REPO"]
+            if env.get("GIT_DIR"):  # gh reads the checkout through git
+                return scope_key, _unknown_git_dir(env["GIT_DIR"])
             if isinstance(cwd, str):
                 return scope_key, cwd
             return scope_key, _gh_default_repo(cwd) if cwd is not None else None
@@ -1226,8 +1228,8 @@ def _gh_action(
     if env.get("GH_REPO"):
         return scope_key, env["GH_REPO"]
     # ``gh`` finds the checkout's remotes through git, which GIT_DIR redirects.
-    if (git_dir := env.get("GIT_DIR", "")).startswith("<unresolved"):
-        return scope_key, git_dir
+    if env.get("GIT_DIR"):
+        return scope_key, _unknown_git_dir(env["GIT_DIR"])
     if isinstance(cwd, str):
         return scope_key, cwd
     return scope_key, _gh_default_repo(cwd) if cwd is not None else None
@@ -1654,7 +1656,7 @@ def check_scope(
     workspace: Path | None,
     cwd: Path | None = None,
     session_id: str | None = None,
-    remember: bool = True,
+    remember: bool = False,
     denies: bool = True,
 ) -> str | None:
     """Check whether a tool action is within authorized scope.
@@ -1678,7 +1680,7 @@ def check_scope_decision(
     workspace: Path | None,
     cwd: Path | None = None,
     session_id: str | None = None,
-    remember: bool = True,
+    remember: bool = False,
     denies: bool = True,
 ) -> ScopeDecision:
     """Check scope and return the violation action from the same config read.
@@ -1718,7 +1720,7 @@ def _check_scope_inner(
     cfg: dict[str, Any],
     cwd: Path | None = None,
     session_id: str | None = None,
-    remember: bool = True,
+    remember: bool = False,
     denies: bool = True,
 ) -> str | None:
     """Inner scope check — may raise; callers should wrap in try/except.
