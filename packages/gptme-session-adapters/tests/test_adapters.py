@@ -613,3 +613,121 @@ def test_plain_spaces_and_unicode_letters_still_allowed(inbox_state, monkeypatch
     _hook("SessionStart")
     assert inbox.allowed_senders("codex", "th-1") == {"åsa lind", "bob"}
     inbox.enqueue("codex", "th-1", "hi", sender="ÅSA LIND")
+
+
+# ------------------------------- files written by others: never block, never open
+
+
+POISON = [
+    "[]",
+    "null",
+    '"x"',
+    "1",
+    '{"version": 1, "sender": "s"}',
+    '{"version": 1, "id": 3, "message": "m"}',
+]
+
+
+def test_poisoned_files_do_not_block_the_queue(inbox_state):
+    box = inbox_state / "inbox" / "codex" / "th-1"
+    box.mkdir(parents=True)
+    for n, text in enumerate(POISON):
+        (box / f"000{n}-bad.json").write_text(text)
+    good = inbox.enqueue("codex", "th-1", "the real message", sender="s")
+    out = json.loads(_hook("Stop"))["reason"]
+    assert "the real message" in out and good["id"] in out
+    rejected = sorted((box / "rejected").glob("*.json"))
+    assert len(rejected) == len(POISON)
+    assert all(
+        json.loads(r.read_text())["reason"].startswith("malformed record")
+        for r in rejected
+    )
+    assert inbox.pending("codex", "th-1") == []
+
+
+def test_undecodable_file_waits_then_is_rejected(inbox_state):
+    import os as _os
+
+    box = inbox_state / "inbox" / "codex" / "th-1"
+    box.mkdir(parents=True)
+    torn = box / "0000-torn.json"
+    torn.write_text('{"version": 1, "id": "m-t", "mess')
+    inbox.enqueue("codex", "th-1", "after the torn one", sender="s")
+    # Young: may still be being written by a non-atomic writer, so it stays,
+    # and it does not block the message after it.
+    assert "after the torn one" in json.loads(_hook("Stop"))["reason"]
+    assert torn.exists()
+    old = torn.stat().st_mtime - inbox.UNREADABLE_GRACE_S - 1
+    _os.utime(torn, (old, old))
+    assert _hook("Stop") == ""
+    (rejected,) = (box / "rejected").glob("*.json")
+    assert json.loads(rejected.read_text())["reason"] == "unreadable"
+
+
+@pytest.mark.parametrize(
+    "content", ['{"version": 1, "allowed_senders": ["erik"', "[]", "null"]
+)
+def test_unreadable_registry_record_stays_closed(inbox_state, monkeypatch, content):
+    reg = inbox_state / "registry" / "codex"
+    reg.mkdir(parents=True)
+    (reg / "th-1.json").write_text(content)
+    # Reading it: closed, not open.
+    assert inbox.allowed_senders("codex", "th-1") == set()
+    with pytest.raises(PermissionError):
+        inbox.enqueue("codex", "th-1", "hi", sender="erik")
+    # Re-registering (no setting): the bad file is quarantined and the new
+    # record allows nobody until it is deleted on purpose.
+    monkeypatch.delenv(inbox.ALLOWED_SENDERS_ENV, raising=False)
+    _hook("UserPromptSubmit")
+    rec = json.loads((reg / "th-1.json").read_text())
+    assert rec["allowed_senders"] == [] and "unreadable" in rec["allowed_senders_error"]
+    assert len(list((reg / "quarantine").iterdir())) == 1
+    with pytest.raises(PermissionError):
+        inbox.enqueue("codex", "th-1", "hi", sender="erik")
+    # SessionEnd leaves a restricted (here: closed) record in place.
+    _hook("SessionEnd")
+    assert (reg / "th-1.json").exists()
+
+
+def test_junk_registry_files_do_not_break_listing(inbox_state, cc_home):
+    me = os.getpid()
+    _record(cc_home, me, "sid-good")
+    (cc_home / "sessions" / "1.json").write_text("[]")
+    (cc_home / "sessions" / "2.json").write_text(
+        json.dumps({"pid": me, "sessionId": "s2", "status": ["x"], "tmux": 5})
+    )
+    reg = inbox_state / "registry" / "codex"
+    reg.mkdir(parents=True)
+    (reg / "a.json").write_text("null")
+    (reg / "b.json").write_text(json.dumps({"version": 1, "pid": me, "session_id": 7}))
+    (reg / "c.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "pid": me,
+                "session_id": "c",
+                "tmux_pane": 3,
+                "updated_at": "soon",
+                "status": ["x"],
+            }
+        )
+    )
+    ids = {s.session_id for s in live.list_live_sessions(fresh=True)}
+    assert ids == {"sid-good", "s2", "c"}
+    by_id = {s.session_id: s for s in live.list_live_sessions(fresh=True)}
+    assert (
+        not by_id["s2"].steerable and not by_id["c"].steerable
+    )  # bad status: not steerable
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "[]",
+        '"x"',
+        '{"hook_event_name": "Stop", "session_id": 5}',
+        '{"hook_event_name": 1, "session_id": "a"}',
+    ],
+)
+def test_hook_ignores_malformed_payloads(inbox_state, payload):
+    assert inbox.hook("codex", payload) == ""

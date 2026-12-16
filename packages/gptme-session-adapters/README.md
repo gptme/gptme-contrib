@@ -98,7 +98,12 @@ the session's own hook:
 | `tmux_socket`, `tmux_pane` | str or null | where it runs, if in tmux |
 | `allowed_senders` | null or list of str | sender allowlist, below |
 
-A session counts as live while `pid` is a running process. On `SessionEnd` the
+A session counts as live while `pid` is a running process. A record that
+exists but cannot be read, or is not a JSON object, counts as **closed**
+(nobody may queue), never as open: on the next registration it is moved to
+`registry/<harness>/quarantine/` and replaced by a record that allows nobody,
+until someone deletes that record on purpose. Readers skip registry files with
+the wrong shape or field types instead of failing. On `SessionEnd` the
 record is deleted, or kept with `status: "ended"` when it has an allowlist, so
 a resumed session keeps its policy.
 
@@ -117,7 +122,9 @@ message, oldest first by name:
 The hook moves each message it injects to `delivered/` (adding `delivered_at`
 and `via`: `PostToolUse` or `Stop`) and each message it refuses to `rejected/`
 (adding `rejected_at` and `reason`: `sender not allowed`, `unknown format
-version` or `message too large`). One hook call injects only as many whole
+version`, `message too large`, `malformed record` for valid JSON that is not a
+message object, or `unreadable` for a file that is still not valid JSON a
+minute after it was written). A bad file never blocks the messages after it. One hook call injects only as many whole
 messages as fit in 8,000 characters; the rest stay queued for the next call.
 Nothing is truncated. The receiving agent sees each message framed as coming
 from an untrusted peer, never as the user's words or an approval.

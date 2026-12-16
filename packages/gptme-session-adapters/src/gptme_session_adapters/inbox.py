@@ -135,13 +135,11 @@ def allowed_senders(harness: str, session_id: str) -> set[str] | None:
     """The session's sender allowlist, with gptmail's semantics: ``None`` means
     unrestricted; otherwise only these (normalized) sender names may queue.
     A malformed policy fails closed (an empty set allows nobody)."""
-    path = state_root() / "registry" / harness / f"{session_id}.json"
-    try:
-        rec = json.loads(path.read_text())
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        return set()
+    rec, exists = _read_record(
+        state_root() / "registry" / harness / f"{session_id}.json"
+    )
+    if rec is None:
+        return set() if exists else None  # an unreadable record fails closed
     raw = rec.get("allowed_senders")
     if raw is None:
         return None
@@ -189,6 +187,42 @@ def enqueue(
     return rec
 
 
+UNREADABLE_GRACE_S = 60.0
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _message_problem(text: str) -> str | None:
+    """Why a queued file cannot be a message, or None. Bad files are rejected
+    rather than left in place: the oldest file must never block the rest."""
+    try:
+        rec = json.loads(text)
+    except ValueError:
+        return "unreadable"
+    if not isinstance(rec, dict):
+        return "malformed record: not a JSON object"
+    if not isinstance(rec.get("message"), str) or not isinstance(rec.get("id"), str):
+        return "malformed record: message and id must be strings"
+    return None
+
+
+def _read_record(path: Path) -> tuple[dict | None, bool]:
+    """A JSON-object file written by someone else: (record, exists). An
+    existing but unreadable or non-object file is (None, True)."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError):
+        return None, True
+    return (data, True) if isinstance(data, dict) else (None, True)
+
+
 def _settle(box: Path, f: Path, outcome: str, rec: dict, **fields: object) -> bool:
     """Move a queued file to ``delivered/`` or ``rejected/`` with a receipt.
     The rename is atomic, so two hooks never settle the same message."""
@@ -198,7 +232,12 @@ def _settle(box: Path, f: Path, outcome: str, rec: dict, **fields: object) -> bo
     except OSError:
         return False  # another hook took it
     rec.update(fields)
-    write_json_atomic(target, rec)
+    if not rec.get("id"):
+        rec["file"] = f.name  # a rejected bad file keeps a pointer to itself
+    try:
+        write_json_atomic(target, rec)
+    except OSError:
+        pass  # the message is settled; only its receipt could not be written
     return True
 
 
@@ -214,11 +253,18 @@ def drain(harness: str, session_id: str, *, via: str) -> list[dict]:
     out: list[dict] = []
     used = 0
     for f in sorted(box.glob("*.json")):
-        try:
-            rec = json.loads(f.read_text())
-        except (OSError, ValueError):
-            continue  # partially visible or unreadable: leave it for later
         now = time.time()
+        try:
+            text = f.read_text()
+        except OSError:
+            continue  # not a readable file (a directory, permissions): skip it
+        problem = _message_problem(text)
+        if problem == "unreadable" and now - _mtime(f) < UNREADABLE_GRACE_S:
+            continue  # may be mid-write by a non-atomic writer: retry later
+        if problem:
+            _settle(box, f, "rejected", {}, rejected_at=now, reason=problem)
+            continue
+        rec = json.loads(text)
         if rec.get("version") != FORMAT_VERSION:
             _settle(
                 box,
@@ -253,9 +299,11 @@ def pending(harness: str, session_id: str) -> list[dict]:
     out = []
     for f in sorted(box.glob("*.json")) if box.is_dir() else []:
         try:
-            out.append(json.loads(f.read_text()))
-        except (OSError, ValueError):
+            text = f.read_text()
+        except OSError:
             continue
+        if _message_problem(text) is None:
+            out.append(json.loads(text))
     return out
 
 
@@ -320,14 +368,33 @@ def _next_policy(
     return [s for s in incoming if s in before], None
 
 
+def _quarantine(path: Path) -> None:
+    target = _dir(*path.parent.relative_to(state_root()).parts, "quarantine")
+    try:
+        path.rename(target / f"{path.name}.{time.time_ns()}")
+    except OSError:
+        pass
+
+
 def _register(harness: str, payload: dict, status: str) -> None:
     """Create or refresh a session's registry record. The pid is re-resolved
     every time: a resumed session (same id, new process) stays listed."""
     sid = payload["session_id"]
     path = _dir("registry", harness) / f"{sid}.json"
-    try:
-        rec = json.loads(path.read_text())
-    except (OSError, ValueError):
+    stored_rec, exists = _read_record(path)
+    if stored_rec is not None:
+        rec = stored_rec
+    elif exists:
+        # An existing record we cannot read may have held an allowlist: never
+        # fall back to open. Keep the bad file aside and register with nobody
+        # allowed until the record is deleted on purpose.
+        _quarantine(path)
+        rec = {
+            "started_at": time.time(),
+            "allowed_senders": [],
+            "allowed_senders_error": "previous registry record was unreadable",
+        }
+    else:
         rec = {"started_at": time.time()}
     tmux = os.environ.get("TMUX")
     pid = _harness_pid(harness)
@@ -348,7 +415,8 @@ def _register(harness: str, payload: dict, status: str) -> None:
         tmux_socket=tmux.split(",")[0] if tmux else rec.get("tmux_socket"),
         tmux_pane=os.environ.get("TMUX_PANE") or rec.get("tmux_pane"),
         allowed_senders=policy,
-        allowed_senders_error=policy_error,
+        # Keep why a session was closed until its record is deleted.
+        allowed_senders_error=policy_error or rec.get("allowed_senders_error"),
     )
     write_json_atomic(path, rec)
 
@@ -359,16 +427,19 @@ def hook(harness: str, stdin_text: str) -> str:
         payload = json.loads(stdin_text or "{}")
     except ValueError:
         return ""
+    if not isinstance(payload, dict):
+        return ""
     event = payload.get("hook_event_name")
     sid = payload.get("session_id")
-    if not sid or not event or "/" in sid or sid.startswith("."):
+    if not isinstance(sid, str) or not isinstance(event, str):
+        return ""
+    if not sid or "/" in sid or sid.startswith("."):
         return ""
     if event == "SessionEnd":
         path = state_root() / "registry" / harness / f"{sid}.json"
-        try:
-            rec = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return ""
+        rec, _ = _read_record(path)
+        if rec is None:
+            return ""  # missing, or unreadable: left as is (it reads as closed)
         if rec.get("allowed_senders") is None:
             path.unlink(missing_ok=True)
         else:  # keep the allowlist for a resume, as gptmail does; just mark it ended

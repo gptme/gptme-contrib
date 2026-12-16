@@ -74,6 +74,28 @@ def claude_home() -> Path:
     return Path(env).expanduser() if env else Path.home() / ".claude"
 
 
+def _num(value: object) -> float | None:
+    return (
+        float(value)
+        if isinstance(value, int | float) and not isinstance(value, bool)
+        else None
+    )
+
+
+def _str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _read_object(path: Path) -> dict | None:
+    """A JSON object written by someone else, or None if it is not one: a bad
+    file is skipped, never allowed to break listing."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -106,21 +128,20 @@ def claude_code_sessions(cc_home: Path | None = None) -> list[LiveSession]:
     for f in sorted((cc_home / "sessions").glob("*.json")):
         if not f.stem.isdigit():
             continue
-        try:
-            d = json.loads(f.read_text())
-        except (OSError, ValueError):
+        d = _read_object(f)
+        if d is None:
             continue
         pid, sid = d.get("pid"), d.get("sessionId")
         if not isinstance(pid, int) or not isinstance(sid, str) or not _pid_alive(pid):
             continue
-        if d.get("entrypoint") == "sdk-cli" or d.get("spare"):
+        if _str(d.get("entrypoint")) == "sdk-cli" or d.get("spare"):
             continue
-        tmux = d.get("tmux") or ""
+        tmux = _str(d.get("tmux")) or ""
         target, _, pane = (
             tmux.rpartition(".") if "%" in tmux else (tmux or None, "", None)
         )
-        sock = d.get("messagingSocketPath")
-        status = d.get("status")
+        sock = _str(d.get("messagingSocketPath"))
+        status = _str(d.get("status"))
         steer = (
             "claude-code-peer"
             if sock and d.get("peerProtocol") and status in CC_STEERABLE_STATUSES
@@ -131,10 +152,10 @@ def claude_code_sessions(cc_home: Path | None = None) -> list[LiveSession]:
                 harness="claude-code",
                 session_id=sid,
                 pid=pid,
-                name=d.get("name"),
-                cwd=d.get("cwd"),
+                name=_str(d.get("name")),
+                cwd=_str(d.get("cwd")),
                 status=status,
-                kind=d.get("kind"),
+                kind=_str(d.get("kind")),
                 tmux_target=target or None,
                 tmux_pane=pane or None,
                 transcript_path=_cc_transcript_path(cc_home, sid),
@@ -180,28 +201,34 @@ def hook_registry_sessions(root: Path | None = None) -> list[LiveSession]:
     reg = (root or state_root()) / "registry"
     out: list[LiveSession] = []
     for f in sorted(reg.glob("*/*.json")) if reg.is_dir() else []:
-        try:
-            d = json.loads(f.read_text())
-        except (OSError, ValueError):
+        d = _read_object(f)
+        if d is None:
             continue
-        pid = d.get("pid")
-        if d.get("version", 1) != 1 or not isinstance(pid, int) or not _pid_alive(pid):
+        pid, sid = d.get("pid"), d.get("session_id")
+        if (
+            d.get("version", 1) != 1
+            or not isinstance(sid, str)
+            or not isinstance(pid, int)
+            or not _pid_alive(pid)
+        ):
             continue
-        status = d.get("status")
-        pane = d.get("tmux_pane")
+        status = _str(d.get("status"))
+        pane = _str(d.get("tmux_pane"))
         out.append(
             LiveSession(
-                harness=d.get("harness") or f.parent.name,
-                session_id=d["session_id"],
+                harness=_str(d.get("harness")) or f.parent.name,
+                session_id=sid,
                 pid=pid,
-                cwd=d.get("cwd"),
+                cwd=_str(d.get("cwd")),
                 status=status,
                 kind="interactive",
-                tmux_target=_tmux_window(d.get("tmux_socket"), pane) if pane else None,
+                tmux_target=_tmux_window(_str(d.get("tmux_socket")), pane)
+                if pane
+                else None,
                 tmux_pane=pane,
-                transcript_path=d.get("transcript_path"),
-                started_at=d.get("started_at"),
-                updated_at=d.get("updated_at"),
+                transcript_path=_str(d.get("transcript_path")),
+                started_at=_num(d.get("started_at")),
+                updated_at=_num(d.get("updated_at")),
                 steer_method="hook-inbox" if status in CC_STEERABLE_STATUSES else None,
             )
         )
