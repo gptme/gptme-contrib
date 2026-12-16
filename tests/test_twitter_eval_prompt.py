@@ -1417,6 +1417,44 @@ def test_retargeted_reply_review_does_not_get_the_old_conversation(
     assert "belongs to a different tweet" not in prompt
 
 
+def test_retargeted_quote_review_does_not_get_the_old_conversation(
+    llm_module: types.ModuleType,
+) -> None:
+    """A quote retargeted from tweet 1 to 2 publishes as a quote of 2, so tweet
+    1's saved context must not be presented as its source."""
+    draft: dict[str, Any] = {
+        "text": "Worth reading: the denominator matters here.",
+        "type": "quote",
+        "quote_tweet_id": "2",
+        "context": {
+            "original_tweet": {
+                "id": "1",
+                "author": "alice",
+                "text": "OLD-CONVERSATION-MARKER",
+                "thread_context": [{"author": "alice", "text": "OLD-THREAD-MARKER"}],
+            }
+        },
+    }
+    config: dict[str, Any] = {"review": {"required_checks": []}}
+    prompt = llm_module.create_review_prompt(draft, config)
+    assert "OLD-CONVERSATION-MARKER" not in prompt
+    assert "OLD-THREAD-MARKER" not in prompt
+    assert "belongs to a different tweet" in prompt
+
+    # Publication drops in_reply_to for a quote, so a reply target that still
+    # matches the old context does not make that context current.
+    both = {**draft, "type": "reply", "in_reply_to": "1"}
+    prompt = llm_module.create_review_prompt(both, config)
+    assert "OLD-THREAD-MARKER" not in prompt
+    assert "belongs to a different tweet" in prompt
+
+    # Context captured for the quoted tweet is still shown.
+    current = {**draft, "quote_tweet_id": "1"}
+    prompt = llm_module.create_review_prompt(current, config)
+    assert "OLD-THREAD-MARKER" in prompt
+    assert "belongs to a different tweet" not in prompt
+
+
 def test_x_weighted_length_counts_dashes_and_quotes_once(
     llm_module: types.ModuleType,
 ) -> None:

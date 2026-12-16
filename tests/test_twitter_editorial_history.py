@@ -39,14 +39,30 @@ def test_review_history_survives_edit_and_yaml_roundtrip(workflow_module, tmp_pa
 
 
 def test_changing_reply_into_original_invalidates_saved_review(workflow_module):
+    # The gate (review(), auto(), _defer_stale_review) compares scored_digest
+    # with approval_digest(), so exercise that, not the raw helper.
     draft = workflow_module.TweetDraft(
         text="Agreed, exactly that.", type="reply", in_reply_to="123", quality_score=3
     )
-    draft.scored_digest = workflow_module.draft_content_digest(
-        draft.text, draft.thread, draft.type
-    )
+    draft.scored_digest = draft.approval_digest()
     draft.type = "tweet"
     draft.in_reply_to = None
-    assert draft.scored_digest != workflow_module.draft_content_digest(
-        draft.text, draft.thread, draft.type
+    assert draft.scored_digest != draft.approval_digest()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"type": "quote"},  # same reply target, different publication type
+        {"in_reply_to": "456"},  # reply retargeted
+        {"quote_tweet_id": "789"},  # reply turned into a quote
+    ],
+)
+def test_each_approval_binding_invalidates_saved_review(workflow_module, change):
+    draft = workflow_module.TweetDraft(
+        text="Agreed, exactly that.", type="reply", in_reply_to="123", quality_score=3
     )
+    draft.scored_digest = draft.approval_digest()
+    for key, value in change.items():
+        setattr(draft, key, value)
+    assert draft.scored_digest != draft.approval_digest()
