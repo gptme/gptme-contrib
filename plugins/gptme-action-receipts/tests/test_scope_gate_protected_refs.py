@@ -443,3 +443,24 @@ def test_heads_prefixed_destination_may_be_a_branch_of_that_name(
     monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
     assert _decide("git push -f origin HEAD:heads/stable", feature).violation
     assert _decide("git push -f origin HEAD:stable", feature).violation is None
+
+
+@pytest.mark.parametrize(
+    ("config", "command"),
+    [
+        # git maps a bare ``feat`` through remote.origin.push: feat -> master.
+        ("+refs/heads/feat:refs/heads/master", "git push origin feat"),
+        ("+refs/heads/feat:refs/heads/master", "git push -f origin feat"),
+        ("refs/heads/feat:refs/heads/master", "git push -f origin feat"),
+        ("refs/heads/feat:refs/heads/master", "git push origin +feat"),
+    ],
+)
+def test_bare_branch_name_is_mapped_through_configured_push(feature, config, command):
+    _git(feature, "config", "remote.origin.push", config)
+    assert _decide(command, feature).violation is not None, command
+
+
+def test_configured_push_does_not_touch_explicit_refspecs_or_unforced_pushes(feature):
+    _git(feature, "config", "remote.origin.push", "refs/heads/feat:refs/heads/master")
+    assert _decide("git push -f origin feat:feat", feature).violation is None
+    assert _decide("git push origin feat", feature).violation is None

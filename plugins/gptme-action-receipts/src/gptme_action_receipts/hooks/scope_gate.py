@@ -766,9 +766,13 @@ def _push_ref_actions(
         git_args = None
     else:
         git_args = ["-C", str(where), *config_args]
-    if not (
-        forced or (not refspecs and git_args and _config_forces_push(git_args, remote))
-    ):
+    # A bare name (``feat``) is mapped through ``remote.<name>.push``, which can
+    # also force it; an explicit ``src:dst`` ignores that setting.
+    bare = [r for r in refspecs if ":" not in r]
+    config_forces = bool(
+        git_args and (not refspecs or bare) and _config_forces_push(git_args, remote)
+    )
+    if not (forced or config_forces):
         return []
     if _pushes_every_branch(flags):
         return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
@@ -781,12 +785,21 @@ def _push_ref_actions(
         ]
     out: list[tuple[str, str | None]] = []
     for spec in refspecs:
-        forced = global_force or spec.startswith("+")
+        forced = (
+            global_force or spec.startswith("+") or (config_forces and spec in bare)
+        )
         if not forced:
             continue
         spec = spec.lstrip("+")
         src, colon, dst = spec.partition(":")
         if not colon:
+            if git_args is not None and _git_config(
+                git_args,
+                f"remote.{remote or _default_push_remote(git_args, _current_branch(git_args))}.push",
+                all_values=True,
+            ):
+                out.append((_REFS_KEY, _UNRESOLVED.format("remote push refspec")))
+                continue
             dst = src
             # ``push.default=upstream``: a bare branch name goes to the branch
             # it tracks. Judge both, as git's rule depends on the ``+`` prefix.
