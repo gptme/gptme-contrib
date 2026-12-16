@@ -52,11 +52,14 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
       before; a PR URL or a combined group holding ``R`` cannot be placed, so
       the target is unresolved.
 
-    With ``workspace`` (an implicit target): the workspace's ``origin``, or an
-    inherited ``GH_REPO``, which gh prefers. The gate cannot see whether the
-    command dropped ``GH_REPO`` (``env -u``, ``env -i``), so when the two
-    disagree the target is unresolved.
+    With ``workspace`` (an implicit target): the same default-remote resolver
+    as the walk. The gate cannot see whether the command dropped an inherited
+    ``GH_REPO`` (``env -u``, ``env -i``), so disagreement is unresolved.
+    Hash-containing fallback text is unresolved: the tokenizer loses quoting
+    information and may discard a quoted hash and all following arguments.
     """
+    if "#" in command:
+        return _UNRESOLVED.format("hash in fallback text")
     words = _first_command_words(command)
     if words and "gh" in words:
         parsed = _gh_action(list(words[words.index("gh") :]), None, {})
@@ -80,23 +83,14 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
             return m.group(1)
     if not workspace:
         return None
-    origin = None
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(workspace), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            timeout=_EXTRACT_TIMEOUT,
-        )
-        if result.returncode == 0:
-            origin = _parse_repo_from_url(result.stdout.strip())
-    except Exception:
-        pass
+    default_repo = _gh_default_repo(workspace)
     inherited = os.environ.get("GH_REPO")
-    if inherited and origin and inherited.lower() != origin.lower():
-        return _UNRESOLVED.format(f"inherited GH_REPO {inherited} with origin {origin}")
-    # No origin: gh would use another remote, which GH_REPO cannot vouch for.
-    return origin
+    if inherited and default_repo and inherited.lower() != default_repo.lower():
+        return _UNRESOLVED.format(
+            f"inherited GH_REPO {inherited} with default repo {default_repo}"
+        )
+    # No known default: an inherited GH_REPO alone cannot vouch for the target.
+    return default_repo
 
 
 def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:

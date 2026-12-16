@@ -207,11 +207,49 @@ def test_value_letter_group_value_is_not_a_selector_in_scope(in_scope):
 def test_inherited_gh_repo_without_origin_is_not_trusted(
     tmp_path, monkeypatch, command
 ):
-    """No ``origin`` (e.g. only ``upstream``): gh without GH_REPO would use that
-    remote, so an allowlisted inherited GH_REPO does not vouch for it."""
-    ws = _checkout(tmp_path, monkeypatch, "acme/w")
+    """An inherited allowlisted GH_REPO cannot vouch for an unlisted upstream."""
+    ws = _checkout(tmp_path, monkeypatch, "evil/x")
     subprocess.run(
         ["git", "-C", str(ws), "remote", "rename", "origin", "upstream"], check=True
     )
     monkeypatch.setenv("GH_REPO", "acme/w")
     assert check_scope_decision("shell", command, ws).violation is not None
+
+
+# --- review round 3 on gptme/gptme-contrib#3308 ---------------------------------
+
+
+@pytest.mark.parametrize("body", ["'#note'", '"#note"', r"\#note", "''#note"])
+def test_quoted_hash_body_preserves_following_repo(in_scope, body):
+    # Text is inspected, never executed. The wrapper is the reviewer's caller.
+    command = f'script -qc "gh pr merge 5 --body {body} -R evil/x"'
+    assert check_scope_decision("shell", command, in_scope).violation is not None
+
+
+@pytest.mark.parametrize("remote", ["upstream", "github", "chosen"])
+@pytest.mark.parametrize("environment", ["absent", "inherited", "removed", "empty"])
+def test_fallback_uses_gh_default_not_origin(
+    in_scope, monkeypatch, remote, environment
+):
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(in_scope),
+            "remote",
+            "add",
+            remote,
+            "git@github.com:evil/x.git",
+        ],
+        check=True,
+    )
+    if remote == "chosen":
+        subprocess.run(
+            ["git", "-C", str(in_scope), "config", "remote.chosen.gh-resolved", "base"],
+            check=True,
+        )
+    if environment != "absent":
+        monkeypatch.setenv("GH_REPO", "acme/w")
+    prefix = {"removed": "env -u GH_REPO ", "empty": "env -i "}.get(environment, "")
+    command = prefix + "script -qc 'gh pr merge 5' /dev/null"
+    assert check_scope_decision("shell", command, in_scope).violation is not None
