@@ -620,8 +620,6 @@ class OpenAIRealtimeClient:
 
     def _build_tools(self) -> list[dict]:
         """Function tools advertised to the realtime model (shared by providers)."""
-        if self.session_config.exclusive_tools is not None:
-            return list(self.session_config.exclusive_tools)
         handoff_targets = ", ".join(
             _display_name(a) for a in self.session_config.available_agents
         )
@@ -778,6 +776,11 @@ class OpenAIRealtimeClient:
                 },
             },
         ]
+        if self.session_config.exclusive_tools is not None:
+            # Operator mode replaces workspace tools, not call controls.
+            return [t for t in tools if t["name"] == "hangup"] + list(
+                self.session_config.exclusive_tools
+            )
         if not self.session_config.available_agents:
             # No handoff targets (handoff disabled or unregistered identity):
             # drop the tool instead of advertising an empty enum.

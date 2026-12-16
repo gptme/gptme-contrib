@@ -1145,6 +1145,7 @@ def test_operator_rejects_unbound_calls(monkeypatch, conversation, key, probe):
     server.gptme_server_url = "http://127.0.0.1:5700"
     server.gptme_server_key = key
     ws = _PeerWebSocket("127.0.0.1")
+    ws.send_text = _DummyBrowserWebSocket([]).send_text
     ws.headers = {"x-gptme-voice-secret": "fixture"}
     ws.query_params = {"conversation_id": conversation}
     if probe:
@@ -1154,3 +1155,20 @@ def test_operator_rejects_unbound_calls(monkeypatch, conversation, key, probe):
     )
     asyncio.run(server.handle_browser_websocket(ws))
     assert ws.close_code == 1008
+
+
+@pytest.mark.parametrize(
+    "config",
+    ["not-json", "{}", '{"conversation":"c","owner":"me","targets":{"codex:abc":42}}'],
+)
+def test_operator_invalid_config_closes_explicitly(monkeypatch, config):
+    monkeypatch.setenv("GPTME_VOICE_OPERATOR", config)
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = "fixture"
+    server.gptme_server_key = "authenticated"
+    ws = _PeerWebSocket("127.0.0.1")
+    ws.send_text = _DummyBrowserWebSocket([]).send_text
+    ws.headers = {"x-gptme-voice-secret": "fixture"}
+    ws.query_params = {"conversation_id": "c"}
+    asyncio.run(server.handle_browser_websocket(ws))
+    assert ws.close_code == 1011

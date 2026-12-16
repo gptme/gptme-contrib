@@ -1405,7 +1405,7 @@ class GptmeToolBridge:
 
         Dispatches subagent tasks asynchronously and returns immediately.
         """
-        if self.operator is not None:
+        if self.operator is not None and name != "hangup":
             return await self.operator.tool(name, arguments)
         # Activity means an attempt, not success. Keep polling and hangup
         # silent, and leave subagent dispatch to its existing lifecycle cue.

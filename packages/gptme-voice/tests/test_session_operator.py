@@ -23,6 +23,8 @@ def call(monkeypatch):
             transcript_path="/private/fixture",
             status="busy",
             steerable=True,
+            address=None,
+            steer_method="hook-inbox",
         )
 
     rows = [row("aa", 1), row("bb", 2), row("foreign", 3)]
@@ -45,7 +47,7 @@ def call(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "gptme_session_adapters.steer",
-        SimpleNamespace(steer_live_session=queued),
+        SimpleNamespace(ADAPTERS={"hook-inbox": SimpleNamespace(steer=queued)}),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -59,7 +61,11 @@ def call(monkeypatch):
         frames.append(json.loads(text))
 
     cfg = json.dumps(
-        dict(owner="local", targets={"codex:aa": "Blue", "codex:bb": "Amber"})
+        dict(
+            owner="local",
+            conversation="operator",
+            targets={"codex:aa": "Blue", "codex:bb": "Amber"},
+        )
     )
     return SessionOperator(cfg, emit), frames, queued, rows
 
@@ -93,7 +99,7 @@ async def test_selected_slot_survives_reorder_and_requires_click(call):
     await op.decide(confirm)
     await op.decide(confirm)
     assert "error" in await run("session_draft", args)
-    queued.assert_called_once_with("bb", "green light", expect_pid=2)
+    queued.assert_called_once_with(rows[1], "green light", sender="voice-operator")
     assert frames[-1]["status"] == "queued"
     assert "DATA" not in str(bridge.get_tool_calls())
     assert "green light" not in str(bridge.get_tool_calls())
@@ -150,7 +156,7 @@ async def test_uncertain_delivery_is_not_retried(call):
 
 @pytest.mark.asyncio
 async def test_unanswered_expired_draft_can_be_replaced(call, monkeypatch):
-    op, frames, queued, _ = call
+    op, frames, queued, rows = call
     await op.tool("session_list", {})
     await op.tool("session_draft", {"title": "Amber", "message": "first"})
     first = frames[0]["id"]
@@ -162,4 +168,27 @@ async def test_unanswered_expired_draft_can_be_replaced(call, monkeypatch):
     await op.decide({"id": first, "approve": True})
     queued.assert_not_called()
     await op.decide({"id": frames[2]["id"], "approve": True})
-    queued.assert_called_once_with("bb", "second", expect_pid=2)
+    queued.assert_called_once_with(rows[1], "second", sender="voice-operator")
+
+
+@pytest.mark.asyncio
+async def test_operator_retains_hangup_but_no_workspace_tools(call):
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient, SessionConfig
+    from gptme_voice.realtime.session_operator import TOOLS
+
+    op, *_ = call
+    client = OpenAIRealtimeClient(
+        api_key="fixture", session_config=SessionConfig(exclusive_tools=TOOLS)
+    )
+    assert {t["name"] for t in client._build_tools()} == {
+        "session_list",
+        "session_read",
+        "session_draft",
+        "hangup",
+    }
+    bridge = GptmeToolBridge()
+    bridge.operator = op
+    # Without a hangup callback, reaching the normal handler returns not_supported.
+    assert (await bridge.handle_function_call("hangup", {}))[
+        "status"
+    ] == "not_supported"

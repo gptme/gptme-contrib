@@ -271,11 +271,18 @@ async def _handle_browser_call(
                 or not conversation_id
                 or probe
                 or resumable is not None
-                or conversation_id != json.loads(raw)["conversation"]
             ):
                 await websocket.close(code=1008)
                 return
-            operator = _operator.SessionOperator(raw, websocket.send_text)
+            try:
+                operator = _operator.SessionOperator(raw, websocket.send_text)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                _srv.logger.error("Invalid GPTME_VOICE_OPERATOR configuration")
+                await websocket.close(code=1011)
+                return
+            if conversation_id != operator.conversation:
+                await websocket.close(code=1008)
+                return
         context = None
         if (
             conversation_id

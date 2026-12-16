@@ -446,7 +446,8 @@ for evaluation. This mode is off by default, not a way to restrict other server
 APIs, and not meant for a gateway, probe, resumable call or phone call.
 
 The selected WebUI call replaces general tools with list, latest assistant
-answer (800 characters max) and draft. A call freezes the first list. Only
+answer (800 characters max) and draft. Spoken hangup remains available.
+For hook inboxes the sender is `voice-operator`, not the display label. A call freezes the first list. Only
 the active browser can accept a draft, within 60 seconds; clicking Queue sends
 the original text after a fresh identity and liveness check. Silence or spoken
 confirmation does not send. The registered harness decides when to pick it up.
