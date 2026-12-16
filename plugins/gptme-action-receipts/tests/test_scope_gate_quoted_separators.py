@@ -246,9 +246,15 @@ def test_repo_recovery_keeps_an_unresolved_longest_parseable_prefix():
 def test_fallback_reads_an_explicit_in_scope_pr_selector(ws):
     from gptme_action_receipts.hooks.scope_gate import _extract_gh_repo
 
-    for selector in ("https://github.com/ErikBjare/bob/pull/5", "ErikBjare/bob#5"):
+    for selector in ("https://github.com/ErikBjare/bob/pull/5",):
         assert _extract_gh_repo(f"{_M} {selector}", None) == "ErikBjare/bob"
         assert _violation(f'ssh host "{_M} {selector}"', ws) is None
+
+
+def test_shell_shorthand_selector_does_not_assume_native_tool_semantics(ws):
+    from gptme_action_receipts.hooks.scope_gate import _extract_gh_repo
+
+    assert _extract_gh_repo(f"{_M} ErikBjare/bob#5", None).startswith("<unresolved")
 
 
 def test_a_wrappers_output_file_does_not_hide_a_lost_repo_flag(ws):

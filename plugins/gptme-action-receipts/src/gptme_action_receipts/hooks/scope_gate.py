@@ -99,8 +99,12 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
                 or "`" in positionals[3]
             )
         ):
-            # Keep URL/shorthand selector resolution identical to the walk,
-            # including conflicts with --repo and unknown shell expansions.
+            # A shell selector is a branch name, not gptme's native-tool
+            # shorthand. Do not authorize it against the apparent prefix.
+            if re.fullmatch(r"(" + _REPO_PATTERN + r")#\d+", positionals[3]):
+                return _UNRESOLVED.format("ambiguous shell PR selector")
+            # Keep URL resolution identical to the walk, including conflicts
+            # with --repo and unknown shell expansions.
             action = _gh_action(words, None, {})
             if action is not None and action[1] is not None:
                 return action[1]
