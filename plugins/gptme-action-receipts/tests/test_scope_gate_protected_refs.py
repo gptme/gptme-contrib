@@ -6,6 +6,7 @@ while a force push that rewrites ``master``/``main`` is denied in every repo.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -244,6 +245,153 @@ def test_environment_config_overrides_saved_destination(feature):
     assert _decide("git push -f origin", feature).violation is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "PD=upstream git --config-env push.default=PD push -f origin feat",
+        "PD=upstream git --config-env=push.default=PD push -f origin feat",
+        "export PD=upstream; git --config-env push.default=PD push -f origin",
+    ],
+)
+def test_config_env_is_read_from_the_command_environment(feature, command):
+    """``--config-env name=VAR`` takes the value from the command's VAR, which
+    the gate's own git subprocess does not have (real git: upstream mode sends
+    ``feat`` to the master it tracks)."""
+    _track_master(feature, "simple")
+    assert _decide(command, feature).violation, command
+    plain = command.replace("upstream", "simple")
+    assert _decide(plain, feature).violation is None, plain
+
+
+def test_config_env_from_an_unknown_variable_is_unresolved(feature, monkeypatch):
+    monkeypatch.delenv("BOB_SCOPE_NO_SUCH_VAR", raising=False)
+    _track_master(feature, "simple")
+    cmd = "git --config-env push.default=BOB_SCOPE_NO_SUCH_VAR push -f origin feat"
+    decision = _decide(cmd, feature)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "export MODE=upstream; PD=$MODE git --config-env push.default=PD push -f origin feat",
+        "MODE=upstream; PD=$(echo $MODE) git --config-env push.default=PD push -f origin feat",
+        "PD=`echo upstream` git --config-env=push.default=PD push -f origin feat",
+        'PD="$MODE" git --config-env push.default=PD push -f origin feat',
+    ],
+)
+def test_config_env_value_needing_shell_expansion_is_unresolved(
+    feature, command, monkeypatch
+):
+    """The walk keeps ``PD=$MODE`` verbatim; read literally it is not
+    ``upstream``, yet the shell hands git ``upstream`` and the push rewrites
+    the tracked master."""
+    # The unquoted $(...) case is tokenized separately; keep the host's PD
+    # from supplying an unrelated fallback value.
+    monkeypatch.delenv("PD", raising=False)
+    _track_master(feature, "simple")
+    decision = _decide(command, feature)
+    assert decision.violation and "unresolved" in decision.violation, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "M=simple; git -c push.default=$M push -f origin feat",
+        "M=simple; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default "
+        "GIT_CONFIG_VALUE_0=$M git push -f origin feat",
+        "M=simple; GIT_CONFIG_PARAMETERS=push.default=$M git push -f origin feat",
+    ],
+)
+def test_other_config_sources_needing_expansion_are_unresolved(feature, command):
+    """Unexpanded command text is not a known Git setting, even when its
+    eventual value would be harmless. No shell expansion is executed here."""
+    decision = _decide(command, feature)
+    assert decision.violation and "unresolved" in decision.violation, command
+    # Known literal settings retain the ordinary feature-branch verdict.
+    assert _decide(command.replace("$M", "simple"), feature).violation is None
+
+
+def test_config_env_expanded_spec_is_unresolved_without_force_flag(feature):
+    decision = _decide(
+        "export KEY=SPEC; export SPEC=simple; "
+        "git --config-env push.default=$KEY push origin feat:feat",
+        feature,
+    )
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_config_env_inherited_value_is_already_literal(feature, monkeypatch):
+    monkeypatch.setenv("AUTHOR_NAME", "Dev $Tools")
+    assert (
+        _decide(
+            "git --config-env user.name=AUTHOR_NAME push origin feat:feat", feature
+        ).violation
+        is None
+    )
+
+
+def test_expanded_config_cannot_hide_a_config_forced_push(feature):
+    _git(feature, "config", "remote.origin.push", "+HEAD:main")
+    decision = _decide('git -c user.name="$USER" push origin', feature)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_force_push_from_not_yet_created_checkout_is_unresolved(feature, tmp_path):
+    future = tmp_path / "not-created"
+    command = (
+        f"git worktree add {future} feat && cd {future} && git push -f origin feat"
+    )
+    decision = _decide(command, feature)
+    assert decision.violation and "unresolved" in decision.violation
+    # An explicit destination does not require the future checkout's config.
+    assert (
+        _decide(command.replace("origin feat", "origin feat:feat"), feature).violation
+        is None
+    )
+
+
+def test_option_value_that_looks_like_force_is_not_forcing_when_git_config_fails(
+    feature, monkeypatch
+):
+    """``--push-option --mirror`` is data, so an unreadable config must not
+    turn the push into an unresolved forced one."""
+    from gptme_action_receipts.hooks import scope_gate
+
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if "config" in cmd and any(k.startswith("remote.origin.") for k in cmd):
+            raise subprocess.TimeoutExpired(cmd, 2.0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(scope_gate.subprocess, "run", run)
+    for cmd in (
+        "git push --push-option --mirror origin feat",
+        "git push -o -f origin feat",
+    ):
+        assert _decide(cmd, feature).violation is None, cmd
+    # A real force next to the option value is still denied.
+    assert _decide("git push -o x --mirror origin feat", feature).violation
+
+
+def test_failing_git_config_is_not_read_as_unset(feature, monkeypatch):
+    """Only exit 1 means "key unset"; a git error or timeout is unknown."""
+    from gptme_action_receipts.hooks import scope_gate
+
+    _track_master(feature, "upstream")
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if "config" in cmd and "push.default" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 2.0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(scope_gate.subprocess, "run", run)
+    decision = _decide("git push -f origin feat", feature)
+    assert decision.violation and "unresolved" in decision.violation
+
+
 def test_mirror_without_protected_refs_keeps_repo_only_behaviour(
     feature, tmp_path, monkeypatch
 ):
@@ -257,18 +405,25 @@ def test_mirror_without_protected_refs_keeps_repo_only_behaviour(
 
 def test_git_syntax_the_gate_need_not_model(feature):
     """Git rejects an attached ``-c`` and takes ``--repo=X master`` as repo
-    ``master`` (no refspec), so neither pushes a protected branch."""
+    ``master`` (no refspec), so neither pushes a protected branch, and the
+    gate lets both through."""
     _git(feature, "config", "branch.feat.remote", "origin")
     _git(feature, "config", "branch.feat.merge", "refs/heads/master")
     assert _git_rc(feature, "-cpush.default=upstream", "push", "-f", "origin") == 129
+    assert (
+        _decide("git -cpush.default=upstream push -f origin", feature).violation is None
+    )
     result = subprocess.run(
         ["git", "-C", str(feature), "push", "-f", "--repo=origin", "master"],
         capture_output=True,
         text=True,
+        # Git's messages are translated; pin them to the untranslated ones.
+        env={**os.environ, "LC_ALL": "C", "LANGUAGE": ""},
     )
     # ``master`` is the repository and the current branch is what gets pushed.
     assert "failed to push some refs to 'master'" in result.stderr, result.stderr
     assert "src refspec refs/heads/feat" in result.stderr, result.stderr
+    assert _decide("git push -f --repo=origin master", feature).violation is None
 
 
 @pytest.mark.parametrize("command", ["git push origin", "git push", "git push -f"])

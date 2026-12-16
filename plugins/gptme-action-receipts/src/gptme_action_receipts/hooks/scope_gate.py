@@ -592,9 +592,19 @@ _REFS_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _GLOB_CHARS = "$`*?[{~\\"
 
 
+class _GitUnknown(Exception):
+    """A setting the push destination depends on could not be read."""
+
+
+class _GitConfigExpansion(_GitUnknown):
+    """Command config is unknown and may itself turn on force pushing."""
+
+
 def _git_config(
     git_args: list[str], key: str, *, all_values: bool = False
 ) -> list[str]:
+    """Values of ``key``; [] only when git says it is unset (exit 1). Any other
+    failure, a timeout included, raises: it is not evidence the key is unset."""
     try:
         result = subprocess.run(
             ["git", *git_args, "config", "--get-all" if all_values else "--get", key],
@@ -602,8 +612,10 @@ def _git_config(
             text=True,
             timeout=_EXTRACT_TIMEOUT,
         )
-    except Exception:
-        return []
+    except Exception as e:
+        raise _GitUnknown(f"git config {key}: {type(e).__name__}") from e
+    if result.returncode not in (0, 1):
+        raise _GitUnknown(f"git config {key}: exit {result.returncode}")
     return [v.strip() for v in result.stdout.splitlines() if v.strip()]
 
 
@@ -849,10 +861,49 @@ def _git_ref_action(
 ) -> list[tuple[str, str | None]]:
     if not _REFS_ENABLED.get():
         return []
+    try:
+        return _resolve_ref_actions(words, cwd, env)
+    except _GitUnknown as e:
+        # Fail closed for explicit force or unexpanded command config, which
+        # may itself force the push. Other unreadable settings retain the
+        # repo-gate verdict when the command has no force marker.
+        if _args_force(words) or isinstance(e, _GitConfigExpansion):
+            return [(_REFS_KEY, _UNRESOLVED.format(str(e)))]
+        return []
+
+
+def _args_force(words: list[str]) -> bool:
+    """Whether the arguments after ``push`` force it (``-f``, ``--mirror``, ``+``).
+    An option's value is not one (``--push-option --mirror`` is data)."""
+    if "push" not in words:
+        return False
+    args = words[words.index("push") + 1 :]
+    switches = _push_switches(args)
+    if any(_FORCE_FLAG_RE.match(a) for a in switches) or _has_long_opt(
+        switches, ("--mirror",)
+    ):
+        return True
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = _push_opt_takes_value(a)
+        elif a.startswith("+"):
+            return True
+    return False
+
+
+def _resolve_ref_actions(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> list[tuple[str, str | None]]:
     where, git_dir, args, config_args = _push_context(words, cwd, env)
     if args is None:
         return []
-    config_args = [*_env_config_args(env), *config_args]
+    env_args = _env_config_args(env)
+    if any("$" in arg or "`" in arg for arg in env_args):
+        raise _GitConfigExpansion("git config argument needs shell expansion")
+    config_args = [*env_args, *config_args]
     positionals: list[str] = []
     skip = False
     for a in args:
@@ -908,15 +959,39 @@ def _push_context(
                 value, i = words[i + 1], i + 1
             git_dir = value
         elif opt in _GIT_OPTS_WITH_VALUE and not value:
-            if opt in ("-c", "--config-env") and i + 1 < len(words):
+            if opt == "-c" and i + 1 < len(words):
+                if "$" in words[i + 1] or "`" in words[i + 1]:
+                    raise _GitConfigExpansion(
+                        "git config argument needs shell expansion"
+                    )
                 config_args += [opt, words[i + 1]]
+            elif opt == "--config-env" and i + 1 < len(words):
+                config_args += _config_env_arg(words[i + 1], env)
             i += 1
         elif opt == "--config-env" and value:
-            config_args.append(words[i])
+            config_args += _config_env_arg(value, env)
         i += 1
     if i >= len(words) or words[i] != "push":
         return where, git_dir, None, config_args
     return where, git_dir, words[i + 1 :], config_args
+
+
+def _config_env_arg(spec: str, env: dict[str, str]) -> list[str]:
+    """``--config-env name=VAR`` as ``-c name=value``. The gate's own git runs
+    in gptme's environment, not the command's, so replaying the option there
+    reads the wrong VAR or fails. A VAR set by neither, or set to a value the
+    shell still has to expand, is unresolved."""
+    if "$" in spec or "`" in spec:
+        raise _GitConfigExpansion("--config-env specification needs shell expansion")
+    name, eq, var = spec.partition("=")
+    value = env.get(var, os.environ.get(var)) if eq and var else None
+    if not name or value is None:
+        raise _GitUnknown(f"--config-env {spec}")
+    if var in env and ("$" in value or "`" in value):
+        # The walk stores assignments unexpanded (``PD=$MODE``); the shell
+        # expands them before git sees the value, so it is not known here.
+        raise _GitConfigExpansion(f"--config-env {spec} (value needs shell expansion)")
+    return ["-c", f"{name}={value}"]
 
 
 def _git_repo_action(
