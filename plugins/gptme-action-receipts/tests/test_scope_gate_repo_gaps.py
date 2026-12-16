@@ -92,8 +92,12 @@ def test_fallback_pr_url_and_repo_flag_disagree_is_unresolved(in_scope):
     ],
 )
 def test_combined_short_repo_flag_is_read(in_scope, command):
+    # An unresolved message can echo evil/x too, so pin the read form: a walk
+    # that stopped parsing the group (e.g. after a positional PR number) would
+    # fail closed as <unresolved ...> and still contain "evil/x".
     violation = check_scope_decision("shell", command, in_scope).violation
-    assert violation and "evil/x" in violation
+    assert violation and "on 'evil/x'" in violation
+    assert "<unresolved" not in violation
 
 
 @pytest.mark.parametrize(
@@ -140,6 +144,7 @@ def test_wrapped_merge_without_a_repo_is_denied_even_in_scope(in_scope, command)
         "gh pr merge 5 --squash",
         "gh pr merge -sR acme/w 5",
         "gh pr merge 5 -sdR acme/w",
+        "gh pr merge 5 -sR acme/w",  # PR number before the group (#3316)
         "gh pr merge 5 -tR",  # -t takes "R" as the subject: no repo named
         # Wrapped, an allowlisted -sR is read, not refused (#3316).
         "script -qc 'gh pr merge -sR acme/w 5' /dev/null",
