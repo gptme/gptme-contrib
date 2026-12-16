@@ -1049,3 +1049,128 @@ def test_checker_flags_an_installed_hook_swapped_for_an_identical_symlink(
         "symlink" in f["message"] and f["level"] == "CRITICAL"
         for f in json.loads(result.stdout)["findings"]
     )
+
+
+# --- gptme-contrib#3300: follow-ups from the #3285 review -------------------
+
+
+def _git_wrapper(bin_dir: Path, body: str) -> None:
+    """A git on PATH that runs ``body`` (bash, with $real set) around real git."""
+    import shutil
+
+    real_git = shutil.which("git")
+    assert real_git
+    write(bin_dir, "git", f'#!/bin/bash\nreal="{real_git}"\n{body}\n')
+
+
+def test_path_check_uses_the_frozen_sha_when_the_ref_moves(
+    installation, tmp_path, monkeypatch
+):
+    """A fetch mid-install that deletes a later source path must not abort it."""
+    _, contrib, _, installed, install, _ = installation
+    original = git(contrib, "rev-parse", "origin/master")
+    git(contrib, "rm", "-q", "scripts/hooks/disarm_auto_merge.py")
+    git(contrib, "commit", "-qm", "delete a later source path")
+    later = git(contrib, "rev-parse", "HEAD")
+    bin_dir = tmp_path / "bin"
+    _git_wrapper(
+        bin_dir,
+        f'[[ " $* " == *" archive "* ]] && "$real" -C "{contrib}" '
+        f"update-ref refs/remotes/origin/master {later}\n"
+        'exec "$real" "$@"',
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    result = install()
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((installed / "manifest.json").read_text())
+    assert manifest["source_sha"] == original
+
+
+def test_checker_compares_against_the_recorded_source_ref(installation):
+    """An install from a tag must not read as stale against master forever."""
+    _, contrib, _, installed, install, checker = installation
+    git(contrib, "tag", "v1")
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho newer-master\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    result = install("--from-ref", "v1", "--activate")
+    assert result.returncode == 0, result.stderr
+    findings, _ = checker.check(installed)
+    assert findings == [], findings
+
+
+def test_drop_session_hook_refuses_a_workspace_the_overlay_did_not_come_from(
+    installation, tmp_path
+):
+    """Dropping from an unrelated repo would orphan the real retention ref."""
+    bob, _, sha, installed, install, _ = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    other = tmp_path / "other"
+    other.mkdir()
+    git(other, "init", "-q")
+    result = install("--drop-session-hook", workspace=other)
+    assert result.returncode != 0
+    assert f"pass --workspace {bob}" in result.stderr
+    assert git(bob, "rev-parse", RETENTION_REF) == sha
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho committed-session\n"
+
+
+def test_enclosing_worktree_ignores_a_repo_that_does_not_track_the_hooks(
+    installation, tmp_path
+):
+    """A dotfiles repo at $HOME that does not track the hooks is not the hazard."""
+    *_, checker = installation
+    dotfiles = tmp_path / "dotfiles-home"
+    dotfiles.mkdir()
+    git(dotfiles, "init", "-q")
+    hooks = dotfiles / ".local/share/git-hooks"
+    write(dotfiles, ".local/share/git-hooks/pre-push", "#!/bin/sh\n")
+    assert checker.enclosing_worktree(hooks) is None
+    git(dotfiles, "add", ".")
+    assert checker.enclosing_worktree(hooks) == dotfiles.resolve()
+
+
+def test_checker_flags_an_installed_directory_swapped_for_a_symlink(
+    installation, tmp_path
+):
+    """Identical copies behind a symlinked directory pass every per-file check."""
+    import shutil
+
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    directory = installed / "scripts/hooks"
+    copy = tmp_path / "external-hooks"
+    shutil.copytree(directory, copy, symlinks=True)
+    shutil.rmtree(directory)
+    directory.symlink_to(copy)
+    result = _run_checker(installed, contrib, bob)
+    assert result.returncode == 2, result.stdout
+    assert any(
+        "directory above an installed file is a symlink" in f["message"]
+        for f in json.loads(result.stdout)["findings"]
+    )
+
+
+def test_pin_takes_bytes_and_mode_from_one_commit(installation, tmp_path, monkeypatch):
+    """A pin ref that advances between show and ls-tree must not mix commits."""
+    _, contrib, _, installed, install, _ = installation
+    base = git(contrib, "rev-parse", "HEAD")
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho pinned\n")
+    git(contrib, "update-ref", "refs/heads/pin", commit(contrib))
+    (contrib / HOOKS / "pre-push").chmod(0o644)
+    later = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", base)
+    marker = tmp_path / "moved"
+    bin_dir = tmp_path / "bin"
+    _git_wrapper(
+        bin_dir,
+        '"$real" "$@"; rc=$?\n'
+        f'if [[ " $* " == *" show "* ]] && [ ! -e "{marker}" ]; then\n'
+        f'  touch "{marker}"; "$real" -C "{contrib}" update-ref refs/heads/pin {later}\n'
+        'fi\nexit "$rc"',
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    result = install("--pin", f"{HOOKS}/pre-push=pin", "--activate")
+    assert result.returncode == 0, result.stderr
+    assert marker.exists()
+    assert (installed / HOOKS / "pre-push").read_text() == "#!/bin/sh\necho pinned\n"
+    assert os.access(installed / HOOKS / "pre-push", os.X_OK)

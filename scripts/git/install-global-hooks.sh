@@ -230,6 +230,14 @@ if [ -f "$INSTALL_ROOT/manifest.json" ] && [ "$DROP_PINS" -eq 0 ]; then
             || die "reinstall would drop recorded pin $recorded — re-pass it with --pin, or pass --drop-pins if the replacement is verified"
     done <<< "$recorded_pins"
 fi
+# Dropping deletes the retention ref in WORKSPACE_DIR: it must be the workspace
+# the recorded overlay came from, or the real one keeps an orphaned ref.
+if [ -f "$INSTALL_ROOT/manifest.json" ] && [ "$DROP_SESSION_HOOK" -eq 1 ]; then
+    recorded_repo=$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("session_hook") or {}).get("source_repo", ""))' \
+        "$INSTALL_ROOT/manifest.json") || die "cannot read the recorded session hook from $INSTALL_ROOT/manifest.json"
+    [ -z "$recorded_repo" ] || [ "$recorded_repo" = "$WORKSPACE_DIR" ] \
+        || die "recorded session hook comes from $recorded_repo, not ${WORKSPACE_DIR:-(no workspace)}: pass --workspace $recorded_repo"
+fi
 if [ -f "$INSTALL_ROOT/manifest.json" ]; then
     if [ "$DROP_SESSION_HOOK" -eq 0 ] && [ -z "$SESSION_HOOK_REF" ]; then
         SESSION_HOOK_REF=$(recorded_overlay_sha session_hook "$SESSION_HOOK_PATH" "session hook")
@@ -298,8 +306,8 @@ trap 'rm -rf "$STAGE"' EXIT
 
 # --- 1. Extract the source ref into a staging tree (never the working tree) ---
 for p in "${SOURCE_PATHS[@]}"; do
-    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$FROM_REF:$p" >/dev/null \
-        || die "$FROM_REF does not contain $p"
+    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$SOURCE_SHA:$p" >/dev/null \
+        || die "$FROM_REF ($SOURCE_SHA) does not contain $p"
     mkdir -p "$STAGE/$(dirname "$p")"
     git -C "$CONTRIB_DIR" archive "$SOURCE_SHA" "$p" | tar -x -C "$STAGE"
 done
@@ -315,13 +323,17 @@ for pin in "${PINS[@]+"${PINS[@]}"}"; do
     pin_path="${pin%%=*}"
     pin_ref="${pin#*=}"
     [ "$pin_path" != "$pin" ] || die "--pin needs PATH=REF, got: $pin"
-    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$pin_ref:$pin_path" >/dev/null \
+    # Resolve once: a ref that advances between show and ls-tree would pair
+    # one commit's bytes with another commit's mode.
+    pin_sha="$(git -C "$CONTRIB_DIR" rev-parse --verify --quiet --end-of-options "$pin_ref^{commit}")" \
+        || die "no such pin ref: $pin_ref"
+    git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$pin_sha:$pin_path" >/dev/null \
         || die "pin ref $pin_ref has no $pin_path"
     mkdir -p "$STAGE/$(dirname "$pin_path")"
-    git -C "$CONTRIB_DIR" show "$pin_ref:$pin_path" > "$STAGE/$pin_path"
+    git -C "$CONTRIB_DIR" show "$pin_sha:$pin_path" > "$STAGE/$pin_path"
     # git show drops the mode, and the redirection keeps the extracted file's
     # bits: apply the pinned blob's mode explicitly in both directions.
-    mode="$(git -C "$CONTRIB_DIR" ls-tree "$pin_ref" -- "$pin_path" | awk '{print $1}')"
+    mode="$(git -C "$CONTRIB_DIR" ls-tree "$pin_sha" -- "$pin_path" | awk '{print $1}')"
     if [ "$mode" = "100755" ]; then
         chmod 755 "$STAGE/$pin_path"
     else
