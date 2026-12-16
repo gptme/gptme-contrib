@@ -281,3 +281,64 @@ def test_unforced_push_is_untouched_by_protected_refs(feature):
     assert _decide("git push origin", feature).violation is None
     assert _decide("git push --all origin", feature).violation is None
     assert _decide("git push origin master", feature).violation is None
+
+
+def _track_master(repo: Path, mode: str) -> None:
+    _git(repo, "config", "push.default", mode)
+    _git(repo, "config", "branch.feat.remote", "origin")
+    _git(repo, "config", "branch.feat.merge", "refs/heads/master")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push -f origin feat",  # git sends a bare name to its upstream
+        "git push --force-with-lease origin feat",
+        "git push -f origin refs/heads/feat",
+        "git push -f origin feat release/1",
+    ],
+)
+@pytest.mark.parametrize("mode", ["upstream", "tracking"])
+def test_bare_branch_name_follows_upstream_push_default(feature, mode, command):
+    """``push.default=upstream`` with ``feat`` tracking ``origin/master``:
+    ``git push -f origin feat`` updates master (checked against real git)."""
+    _track_master(feature, mode)
+    assert _decide(command, feature).violation is not None, command
+
+
+def test_bare_branch_name_stays_itself_without_upstream_mode(feature):
+    _track_master(feature, "simple")
+    assert _decide("git push -f origin feat", feature).violation is None
+    _track_master(feature, "upstream")
+    _git(feature, "config", "branch.feat.merge", "refs/heads/feat")
+    assert _decide("git push -f origin feat", feature).violation is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push -f origin feat:heads/main",  # ``heads/main`` is refs/heads/main
+        "git push -f origin feat:heads/master",
+        "git push origin +feat:heads/release/1.0",
+        "git push -f origin heads/main",
+    ],
+)
+def test_short_destination_spelling_is_judged_as_the_branch(feature, command):
+    assert _decide(command, feature).violation is not None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Real git takes ``check`` as the value of --recurse-submodules, so the
+        # remote is origin and the (absent) refspec is the current branch.
+        "git push -f --recurse-submodules check origin",
+        "git push -f --recurse-submodules on-demand origin",
+        "git push -f --recurse check origin",
+    ],
+)
+def test_option_value_is_not_read_as_the_remote(feature, command):
+    _git(feature, "symbolic-ref", "HEAD", "refs/heads/master")
+    assert _decide(command, feature).violation is not None, command
+    _git(feature, "symbolic-ref", "HEAD", "refs/heads/feat")
+    assert _decide(command, feature).violation is None, command

@@ -118,7 +118,9 @@ forced refspec (`src:dst`, `+src:dst`, `+name`, `refs/heads/name`); with no
 refspec it is the branch `git push` would update (the current branch, or the
 upstream branch under `push.default=upstream`), read through the same `git -c`
 settings and the remote git would pick (`branch.<name>.pushRemote`,
-`remote.pushDefault`); an explicit `HEAD` is always the current branch. A
+`remote.pushDefault`); an explicit `HEAD` is always the current branch, and
+under `push.default=upstream` a bare branch name is judged as itself and as the
+branch it tracks (`heads/main` is `refs/heads/main`). A
 destination the gate cannot determine (a glob refspec, `$VAR`, detached HEAD,
 `--all`/`--branches`/`--mirror`, `push.default=matching`, a `remote.<name>.push`
 refspec) is denied

@@ -112,13 +112,6 @@ def _extract_git_push_remote(command: str) -> str | None:
 
     tokens = parts[push_index + 2 :]
     skip_next = False
-    options_with_values = {
-        "--receive-pack",
-        "--exec",
-        "--push-option",
-        "--repo",
-        "-o",
-    }
     for token in tokens:
         if skip_next:
             skip_next = False
@@ -126,9 +119,7 @@ def _extract_git_push_remote(command: str) -> str | None:
         if token == "--":
             continue
         if token.startswith("-"):
-            opt = token.split("=", 1)[0]
-            if opt in options_with_values and "=" not in token:
-                skip_next = True
+            skip_next = _push_opt_takes_value(token)
             continue
         return token
 
@@ -568,7 +559,31 @@ def _repo_option(args: list[str]) -> str | None:
     return None
 
 
-_PUSH_OPTS_WITH_VALUE = {"--receive-pack", "--exec", "--push-option", "--repo", "-o"}
+_PUSH_OPTS_WITH_VALUE = {
+    "--receive-pack",
+    "--exec",
+    "--push-option",
+    "--repo",
+    "--recurse-submodules",  # a required value: ``--recurse-submodules check``
+    "-o",
+}
+
+
+def _push_opt_takes_value(token: str) -> bool:
+    """Whether the next word is this push option's value. Git accepts any
+    unambiguous prefix of a long option (``--recurse check``)."""
+    opt, eq, _ = token.partition("=")
+    if eq:
+        return False
+    if opt in _PUSH_OPTS_WITH_VALUE:
+        return True
+    return (
+        len(opt) >= 4
+        and opt.startswith("--")
+        and any(full.startswith(opt) for full in _PUSH_OPTS_WITH_VALUE)
+    )
+
+
 _REFS_KEY = "force_push_protected_refs"
 # Resolving a push destination runs git; only do it when protected refs are set.
 _REFS_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -607,7 +622,13 @@ def _current_branch(git_args: list[str]) -> str | None:
 
 
 def _branch_name(ref: str) -> str:
-    return ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
+    """The branch a destination names. A destination that does not start with
+    ``refs/`` is matched against the remote's refs, so ``heads/main`` is
+    ``refs/heads/main``."""
+    for prefix in ("refs/heads/", "heads/"):
+        if ref.startswith(prefix):
+            return ref[len(prefix) :]
+    return ref
 
 
 def _default_push_remote(git_args: list[str], branch: str | None) -> str:
@@ -659,6 +680,17 @@ def _default_push_destinations(
             return [_UNRESOLVED.format(f"no upstream for {branch}")]
         return [_branch_name(merge[0])]
     return [branch]
+
+
+def _upstream_destinations(git_args: list[str] | None, branch: str) -> list[str]:
+    """The branch ``push.default=upstream`` sends a bare ``<branch>`` to."""
+    if git_args is None or any(c in branch for c in _GLOB_CHARS):
+        return []
+    mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
+    if mode not in ("upstream", "tracking"):
+        return []
+    merge = _git_config(git_args, f"branch.{branch}.merge")
+    return [_branch_name(merge[0])] if merge else []
 
 
 # ``git push`` accepts any unambiguous prefix of a long option.
@@ -734,6 +766,12 @@ def _push_ref_actions(
         src, colon, dst = spec.partition(":")
         if not colon:
             dst = src
+            # ``push.default=upstream``: a bare branch name goes to the branch
+            # it tracks. Judge both, as git's rule depends on the ``+`` prefix.
+            out += [
+                (_REFS_KEY, name)
+                for name in _upstream_destinations(git_args, _branch_name(src))
+            ]
         if any(c in dst for c in _GLOB_CHARS) or not dst:
             out.append((_REFS_KEY, _UNRESOLVED.format(f"refspec {spec!r}")))
         elif dst in ("HEAD", "@"):
@@ -784,7 +822,7 @@ def _git_ref_action(
         if skip:
             skip = False
         elif a.startswith("-"):
-            skip = a in _PUSH_OPTS_WITH_VALUE
+            skip = _push_opt_takes_value(a)
         else:
             positionals.append(a)
     # None: git picks the remote (pushRemote, remote.pushDefault, ...).
