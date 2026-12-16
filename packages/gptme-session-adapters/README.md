@@ -71,6 +71,66 @@ once). Use the absolute path of `inbox.py` in your install:
 }}
 ```
 
+## File format (version 1)
+
+The registry and the inbox are plain files, so other tools (for example
+gptmail, which is stdlib + click only) can list sessions and queue messages
+without importing this package. `inbox.py` uses only the standard library;
+`write_json_atomic` and `enqueue` there are a reference implementation.
+
+Root: `$GPTME_SESSION_ADAPTERS_STATE`, default `~/.local/state/gptme-session-adapters`.
+Directories are mode 0700, files 0600. Every file is written atomically: a
+unique temp file in the same directory, then `rename`. Readers ignore files
+that fail to parse (they may be mid-write by a non-atomic writer) and records
+whose `version` they do not know.
+
+**Registry** `registry/<harness>/<session_id>.json`, one per session, written by
+the session's own hook:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | int | `1` |
+| `harness`, `session_id` | str | the session; `session_id` has no `/` and does not start with `.` |
+| `pid` | int or null | the harness process; re-resolved on every registration, null once ended |
+| `status` | str | `idle`, `busy` (a turn is running) or `ended` |
+| `started_at`, `updated_at` | float | Unix time |
+| `cwd`, `transcript_path` | str or null | |
+| `tmux_socket`, `tmux_pane` | str or null | where it runs, if in tmux |
+| `allowed_senders` | null or list of str | sender allowlist, below |
+
+A session counts as live while `pid` is a running process. On `SessionEnd` the
+record is deleted, or kept with `status: "ended"` when it has an allowlist, so
+a resumed session keeps its policy.
+
+**Inbox** `inbox/<harness>/<session_id>/<time_ns>-<id>.json`, one per queued
+message, oldest first by name:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | int | `1` |
+| `id` | str | message id, e.g. `m-1a2b3c4d5e6f` (the sender's receipt) |
+| `harness`, `session_id` | str | the target |
+| `sender` | str | who sent it; shown to the receiving agent and checked against the allowlist |
+| `message` | str | at most 6,000 characters |
+| `queued_at` | float | Unix time |
+
+The hook moves each message it injects to `delivered/` (adding `delivered_at`
+and `via`: `PostToolUse` or `Stop`) and each message it refuses to `rejected/`
+(adding `rejected_at` and `reason`: `sender not allowed`, `unknown format
+version` or `message too large`). One hook call injects only as many whole
+messages as fit in 8,000 characters; the rest stay queued for the next call.
+Nothing is truncated. The receiving agent sees each message framed as coming
+from an untrusted peer, never as the user's words or an approval.
+
+**Sender allowlist**, with gptmail's `allowed_senders` semantics: `null` means
+any sender; otherwise only the listed names may queue (compared stripped and
+lowercased; a message with no usable sender is refused). A malformed policy
+fails closed. A session sets it through the environment its hooks run in,
+`GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS=erik,bob`. Re-registration may keep or
+narrow a stored list, never widen or drop it. Both the writer (`enqueue`) and
+the hook check it, so a writer that skips the check is still refused. Claude
+Code sessions use Claude Code's own messaging and permission mode instead.
+
 ## Rules every adapter follows
 
 - **Stable binding.** Choices bind to the session id (and pid); delivery re-reads

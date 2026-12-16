@@ -74,7 +74,9 @@ class SteerResult:
 class SteerAdapter(Protocol):
     method: str
 
-    def steer(self, session: LiveSession, message: str) -> SteerResult: ...
+    def steer(
+        self, session: LiveSession, message: str, *, sender: str | None = None
+    ) -> SteerResult: ...
 
 
 # --------------------------------------------------------------- Claude Code
@@ -101,44 +103,58 @@ def _claude_bin() -> str:
     return found
 
 
+def _events(stream: str) -> list[dict]:
+    out = []
+    for line in stream.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+def _blocks(events: list[dict], ev_type: str, block_type: str) -> list[dict]:
+    return [
+        b
+        for ev in events
+        if ev.get("type") == ev_type
+        for b in (ev.get("message") or {}).get("content") or []
+        if isinstance(b, dict) and b.get("type") == block_type
+    ]
+
+
 def _sent_messages(stream: str) -> list[dict]:
-    """SendMessage tool inputs from a ``--output-format stream-json`` run."""
-    sent = []
-    for line in stream.splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        if ev.get("type") != "assistant":
-            continue
-        for block in (ev.get("message") or {}).get("content") or []:
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "tool_use"
-                and block.get("name") == "SendMessage"
-            ):
-                sent.append(block.get("input") or {})
-    return sent
+    """SendMessage tool calls (``{"id", "input"}``) from a stream-json run."""
+    return [
+        {"id": b.get("id"), "input": b.get("input") or {}}
+        for b in _blocks(_events(stream), "assistant", "tool_use")
+        if b.get("name") == "SendMessage"
+    ]
 
 
-def _delivery_errors(stream: str) -> list[str]:
-    errs = []
-    for line in stream.splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
+def _send_result(stream: str, tool_use_id: str | None) -> dict | None:
+    """The parsed result of that SendMessage call: Claude Code returns a JSON
+    text block ``{"success": true, "message": ..., "msg_id": ...}``. None when
+    there is no result, it is an error, or it does not parse."""
+    for b in _blocks(_events(stream), "user", "tool_result"):
+        if b.get("tool_use_id") != tool_use_id or b.get("is_error"):
             continue
-        if ev.get("type") != "user":
-            continue
-        for block in (ev.get("message") or {}).get("content") or []:
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "tool_result"
-                and block.get("is_error")
-            ):
-                c = block.get("content")
-                errs.append(c if isinstance(c, str) else json.dumps(c)[:300])
-    return errs
+        content = b.get("content")
+        texts = (
+            [content]
+            if isinstance(content, str)
+            else [c.get("text", "") for c in content or [] if isinstance(c, dict)]
+        )
+        for text in texts:
+            try:
+                data = json.loads(text)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(data, dict):
+                return data
+    return None
 
 
 class ClaudeCodePeerAdapter:
@@ -147,7 +163,11 @@ class ClaudeCodePeerAdapter:
     def __init__(self, runner=subprocess.run) -> None:
         self._run = runner
 
-    def steer(self, session: LiveSession, message: str) -> SteerResult:
+    def steer(
+        self, session: LiveSession, message: str, *, sender: str | None = None
+    ) -> SteerResult:
+        # Claude Code shows its own sender identity (the courier); ``sender`` is
+        # carried in the text by callers that need it.
         if not session.address:
             raise SteerError("not_supported", "session has no messaging socket")
         nonce = uuid.uuid4().hex[:12]
@@ -203,7 +223,8 @@ class ClaudeCodePeerAdapter:
             raise SteerError(
                 "delivery_failed", f"courier called SendMessage {len(sent)} times"
             )
-        got = sent[0]
+        call = sent[0]
+        got = call["input"]
         if got.get("to") != session.address:
             raise SteerError("delivery_failed", "courier addressed a different session")
         if (got.get("message") or "").strip() != message.strip():
@@ -211,15 +232,18 @@ class ClaudeCodePeerAdapter:
                 "delivery_mismatch",
                 "courier changed the text; it may have been delivered altered",
             )
-        errors = _delivery_errors(proc.stdout or "")
-        if errors:
-            raise SteerError("delivery_failed", errors[-1][:300])
+        # Only Claude Code's own confirmation counts: the tool call succeeded
+        # and its result says so. Anything else is a failure.
+        result = _send_result(proc.stdout or "", call["id"])
+        if not result or result.get("success") is not True:
+            detail = (result or {}).get("message") or "no successful SendMessage result"
+            raise SteerError("delivery_failed", str(detail)[:300])
         return SteerResult(
             status="queued",
             harness=session.harness,
             session_id=session.session_id,
             method=self.method,
-            receipt=nonce,
+            receipt=str(result.get("msg_id") or nonce),
             detail=f"queued for {session.name or session.session_id}",
         )
 
@@ -233,12 +257,22 @@ class HookInboxAdapter:
 
     method = "hook-inbox"
 
-    def steer(self, session: LiveSession, message: str) -> SteerResult:
+    def steer(
+        self, session: LiveSession, message: str, *, sender: str | None = None
+    ) -> SteerResult:
         from .inbox import enqueue
 
-        rec = enqueue(
-            session.harness, session.session_id, message, sender="session-router"
-        )
+        try:
+            rec = enqueue(
+                session.harness,
+                session.session_id,
+                message,
+                sender=sender or "session-router",
+            )
+        except PermissionError as e:
+            raise SteerError("sender_not_allowed", str(e)) from e
+        except ValueError as e:
+            raise SteerError("invalid_message", str(e)) from e
         when = (
             "after its next tool call or at the end of the current turn"
             if session.status == "busy"
@@ -261,7 +295,11 @@ ADAPTERS: dict[str, SteerAdapter] = {
 
 
 def steer_live_session(
-    session_id: str, message: str, *, expect_pid: int | None = None
+    session_id: str,
+    message: str,
+    *,
+    expect_pid: int | None = None,
+    sender: str | None = None,
 ) -> SteerResult:
     """Queue ``message`` into the live session with this id.
 
@@ -280,4 +318,4 @@ def steer_live_session(
             "not_steerable",
             f"{session.harness} session in state {session.status!r} cannot take messages",
         )
-    return ADAPTERS[session.steer_method].steer(session, message)
+    return ADAPTERS[session.steer_method].steer(session, message, sender=sender)

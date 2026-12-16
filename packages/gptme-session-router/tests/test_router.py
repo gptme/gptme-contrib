@@ -11,11 +11,19 @@ import pytest
 from gptme_session_router import cards, config, hook, llm, records, router
 
 
-@pytest.fixture(autouse=True)
-def state(tmp_path, monkeypatch):
-    monkeypatch.setenv("SESSION_ROUTER_STATE", str(tmp_path / "state"))
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    return tmp_path / "state"
+def test_state_is_isolated(isolated_paths):
+    """Guard: no test may resolve the real state dirs or Claude home."""
+    from pathlib import Path as _Path
+
+    from gptme_session_adapters import inbox, live
+
+    for path in (
+        config.state_dir(),
+        inbox.state_root(),
+        live.claude_home(),
+        _Path.home(),
+    ):
+        assert isolated_paths in path.parents, path
 
 
 def fake_reply(text: str, seen: list | None = None):
@@ -233,3 +241,113 @@ def test_pending_for_new_session_by_pane():
         "r-n"
     ]
     assert records.pending_for(session_id="whatever", pane="%1") == []
+
+
+# --------------------------------------------------------- review regressions
+
+from gptme_session_adapters.live import LiveSession  # noqa: E402
+from gptme_session_adapters.steer import SteerResult  # noqa: E402
+from gptme_session_router import actions, cli  # noqa: E402
+
+
+def _live(sid: str = "sid", transcript: str | None = None) -> LiveSession:
+    return LiveSession(
+        harness="claude-code", session_id=sid, pid=4242, status="idle",
+        steer_method="claude-code-peer", transcript_path=transcript,
+    )  # fmt: skip
+
+
+def test_answer_during_delivery_is_kept(monkeypatch):
+    """The turn-end hook can see the answer before the courier returns."""
+    monkeypatch.setattr(actions, "find_live_session", lambda **kw: _live())
+    rec = records.save(
+        {
+            "id": "r-race",
+            "created_at": 1,
+            "text": "q",
+            "status": "routed",
+            "session_id": "sid",
+        }
+    )
+
+    def courier(session_id, message, expect_pid=None):
+        current = records.load("r-race")
+        assert current is not None and current["status"] == "sending"
+        assert [r["id"] for r in records.pending_for(session_id="sid", pane=None)] == [
+            "r-race"
+        ]
+        current.update(status="answered", reply_excerpt="fast")  # what the hook does
+        records.save(current)
+        return SteerResult("queued", "claude-code", session_id, "m", "cc-1")
+
+    monkeypatch.setattr(actions, "steer_live_session", courier)
+    out = actions.deliver(rec)
+    assert out["status"] == "answered" and out["receipt"] == "cc-1"
+
+
+def test_failed_delivery_is_failed(monkeypatch):
+    from gptme_session_adapters.steer import SteerError
+
+    monkeypatch.setattr(actions, "find_live_session", lambda **kw: _live())
+
+    def courier(*a, **kw):
+        raise SteerError("delivery_failed", "no result")
+
+    monkeypatch.setattr(actions, "steer_live_session", courier)
+    rec = records.save(
+        {
+            "id": "r-f",
+            "created_at": 1,
+            "text": "q",
+            "status": "routed",
+            "session_id": "sid",
+        }
+    )
+    assert actions.deliver(rec)["status"] == "failed"
+
+
+def test_card_building_is_time_bounded(monkeypatch):
+    import threading
+
+    release = threading.Event()
+
+    def build(session, **kw):
+        if session.session_id == "slow":
+            release.wait(10)
+        return {"session_id": session.session_id, "summary": "ok"}
+
+    monkeypatch.setattr(cards, "build_card", build)
+    t0 = time.monotonic()
+    ready = cli._build_summaries([_live("fast"), _live("slow")], 0.5)
+    assert time.monotonic() - t0 < 2
+    assert list(ready) == ["fast"]
+    release.set()
+
+
+def test_refresh_forces_a_new_summary(tmp_path):
+    t = tmp_path / "t.jsonl"
+    t.write_text(
+        json.dumps({"type": "user", "message": {"content": "hello there"}}) + "\n"
+    )
+    calls: list = []
+
+    def transport(url, headers, body, timeout):
+        calls.append(1)
+        return {"content": [{"type": "text", "text": f"Topic: v{len(calls)}"}]}
+
+    llm.set_transport(transport)
+    s = _live("sid", str(t))
+    assert cards.build_card(s)["summary"] == "Topic: v1"
+    assert cards.build_card(s)["summary"] == "Topic: v1"  # unchanged and debounced
+    assert cards.build_card(s, force=True)["summary"] == "Topic: v2"
+
+
+def test_typed_requests_use_claude_config_dir(isolated_paths):
+    from gptme_session_adapters.live import claude_home
+
+    hist = claude_home() / "history.jsonl"
+    hist.parent.mkdir(parents=True, exist_ok=True)
+    hist.write_text(
+        json.dumps({"sessionId": "z", "display": "from the configured home"})
+    )
+    assert cards.typed_requests("z") == ["from the configured home"]

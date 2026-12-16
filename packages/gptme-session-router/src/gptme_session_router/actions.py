@@ -42,33 +42,41 @@ def _tmux(*args: str, socket: str | None = None) -> subprocess.CompletedProcess:
 
 
 def deliver(rec: dict) -> dict:
-    """Queue the request into its chosen session (bound by session id and pid)."""
+    """Queue the request into its chosen session (bound by session id and pid).
+
+    The record is saved as ``sending`` with its target before the message is
+    handed over, so the session's turn-end hook can match an answer that
+    arrives before the courier returns. Afterwards, an answer the hook already
+    recorded is kept."""
     session = find_live_session(session_id=rec["session_id"], fresh=True)
     if session is None:
         rec.update(status="failed", error="the chosen session is no longer running")
         return records.save(rec)
-    try:
-        res = steer_live_session(
-            session.session_id,
-            message_for(rec),
-            expect_pid=rec.get("pid") or session.pid,
-        )
-    except SteerError as e:
-        rec.update(status="failed", error=str(e))
-        return records.save(rec)
     rec.update(
-        status="queued",
-        queued_at=time.time(),
-        receipt=res.receipt,
-        method=res.method,
-        pid=session.pid,
+        status="sending",
+        pid=rec.get("pid") or session.pid,
         name=session.name,
         tmux_target=session.tmux_target,
         tmux_pane=session.tmux_pane,
         tmux_socket=rec.get("tmux_socket") or tmux_socket(),
         error=None,
     )
-    return records.save(rec)
+    records.save(rec)
+    try:
+        res = steer_live_session(
+            session.session_id, message_for(rec), expect_pid=rec["pid"]
+        )
+    except SteerError as e:
+        latest = records.load(rec["id"]) or rec
+        if latest.get("status") == "answered":
+            return latest  # it was delivered after all; the session answered
+        latest.update(status="failed", error=str(e))
+        return records.save(latest)
+    latest = records.load(rec["id"]) or rec
+    latest.update(receipt=res.receipt, method=res.method, queued_at=time.time())
+    if latest.get("status") == "sending":
+        latest["status"] = "queued"
+    return records.save(latest)
 
 
 def start_new(

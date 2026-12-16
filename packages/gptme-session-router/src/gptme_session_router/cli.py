@@ -8,11 +8,11 @@ session-router jump r-1a2b3c4d                            # go to where it was a
 
 from __future__ import annotations
 
-import concurrent.futures as cf
 import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import click
@@ -44,13 +44,36 @@ def _fresh_cards(sessions: list[LiveSession]) -> list[dict]:
         if not card.get("summary") and s.transcript_path:
             need.append(s)
     if need:
-        with cf.ThreadPoolExecutor(6) as ex:
-            futs = {ex.submit(cards.build_card, s): s for s in need}
-            done, _ = cf.wait(futs, timeout=CARD_BUILD_BUDGET_S)
-            for f in done:
-                if not f.exception():
-                    out[futs[f].session_id] = f.result()
+        out.update(_build_summaries(need, CARD_BUILD_BUDGET_S))
     return [out[s.session_id] for s in sessions]
+
+
+def _build_summaries(sessions: list[LiveSession], budget_s: float) -> dict[str, dict]:
+    """Build cards with summaries in daemon threads (at most 6 at a time) and
+    return those ready within ``budget_s``. Routing goes ahead with the rest
+    unsummarized; unfinished threads are abandoned, not waited for, and their
+    card files are written atomically if they finish later."""
+    ready: dict[str, dict] = {}
+    lock = threading.Lock()
+    slots = threading.Semaphore(6)
+
+    def work(s: LiveSession) -> None:
+        with slots:
+            try:
+                card = cards.build_card(s)
+            except Exception:
+                return
+        with lock:
+            ready[s.session_id] = card
+
+    threads = [threading.Thread(target=work, args=(s,), daemon=True) for s in sessions]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + budget_s
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    with lock:
+        return dict(ready)
 
 
 def _label(card: dict | None, session_id: str | None) -> str:

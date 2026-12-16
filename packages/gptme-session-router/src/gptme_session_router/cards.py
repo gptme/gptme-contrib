@@ -19,7 +19,8 @@ import re
 import time
 from pathlib import Path
 
-from gptme_session_adapters.live import LiveSession
+from gptme_session_adapters.inbox import write_json_atomic
+from gptme_session_adapters.live import LiveSession, claude_home
 
 from . import config, llm
 
@@ -75,7 +76,7 @@ def typed_requests(
     ``history.jsonl`` records only what the user typed), slash commands skipped.
     The history tail is parsed once per process and file version."""
     global _HISTORY_INDEX
-    history = history or Path.home() / ".claude" / "history.jsonl"
+    history = history or claude_home() / "history.jsonl"
     try:
         key = (str(history), history.stat().st_mtime)
     except OSError:
@@ -96,7 +97,12 @@ def typed_requests(
 
 
 def transcript_meta(path: str | None) -> dict:
-    """Title (user-set wins over generated) and git branch from the transcript tail."""
+    """Title (user-set wins over generated) and git branch from the transcript tail.
+
+    TEMPORARY: a minimal reader of Claude Code's raw ``ai-title``/``custom-title``
+    records and ``gitBranch`` field, because gptme-sessions does not expose them
+    yet. Replace with gptme-sessions once gptme/gptme-contrib#3323 lands.
+    """
     meta: dict = {"title": None, "branch": None}
     if not path:
         return meta
@@ -166,11 +172,9 @@ def load_card(session_id: str) -> dict | None:
 
 
 def save_card(card: dict) -> None:
-    path = cards_dir() / f"{card['session_id']}.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(card, indent=1))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    # Unique temp file + atomic rename: the hook worker and a route can write
+    # the same card at once.
+    write_json_atomic(cards_dir() / f"{card['session_id']}.json", card)
 
 
 def build_card(
@@ -199,8 +203,11 @@ def build_card(
         "requests": typed_requests(session.session_id),
         **transcript_meta(session.transcript_path),
     }
-    stale = size != old.get("summary_size") and (
-        force or time.time() - (old.get("summary_at") or 0) >= config.CARD_DEBOUNCE_S
+    # Remake the summary when forced (``card --refresh``), when there is none
+    # yet, or when the transcript grew and the last one is older than the debounce.
+    stale = force or (
+        size != old.get("summary_size")
+        and time.time() - (old.get("summary_at") or 0) >= config.CARD_DEBOUNCE_S
     )
     if (
         summarize

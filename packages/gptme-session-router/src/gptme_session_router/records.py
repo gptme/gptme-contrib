@@ -1,7 +1,8 @@
 """Request records: what was sent where, and whether the session answered.
 
 One JSON file per request under the state dir. Status moves
-``routed`` (decided, waiting for a pick) -> ``queued`` (in the session's inbox)
+``routed`` (decided, waiting for a pick) -> ``sending`` (handed to the session)
+-> ``queued`` (in the session's inbox)
 or ``started`` (new session) -> ``answered`` (that session ended a turn after
 reading it), or ``failed``.
 """
@@ -9,10 +10,11 @@ reading it), or ``failed``.
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import time
 from pathlib import Path
+
+from gptme_session_adapters.inbox import write_json_atomic
 
 from . import config
 
@@ -35,11 +37,7 @@ def marker(rid: str) -> str:
 
 def save(rec: dict) -> dict:
     rec["updated_at"] = time.time()
-    path = records_dir() / f"{rec['id']}.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rec, indent=1))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    write_json_atomic(records_dir() / f"{rec['id']}.json", rec)
     return rec
 
 
@@ -66,7 +64,9 @@ def pending_for(*, session_id: str | None, pane: str | None) -> list[dict]:
     whose id was not known yet, from this tmux pane)."""
     out = []
     for r in all_records():
-        if r.get("status") not in ("queued", "started"):
+        # "sending": handed to the session, courier not finished yet. A fast
+        # answer can arrive (and its turn end fire) before the courier exits.
+        if r.get("status") not in ("sending", "queued", "started"):
             continue
         if session_id and r.get("session_id") == session_id:
             out.append(r)

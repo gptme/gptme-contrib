@@ -47,11 +47,22 @@ class _LiveSessionAdapter:
             for s in self._sessions()
         ]
 
+    # Where the sender goes: in the message text (Claude Code shows the courier
+    # as sender) or in the inbox record (checked against the allowlist).
+    sender_in_text = True
+
     def send(
         self, session_id: str, message: str, *, sender: str | None
     ) -> dict[str, Any]:
-        text = f"(from gptme conversation {sender!r})\n{message}" if sender else message
-        res = steer_live_session(session_id, text)
+        if self.sender_in_text:
+            text = (
+                f"(from gptme conversation {sender!r})\n{message}"
+                if sender
+                else message
+            )
+            res = steer_live_session(session_id, text)
+        else:
+            res = steer_live_session(session_id, message, sender=sender)
         return {**res.to_dict(), "message_id": res.receipt}
 
     def read(self, session_id: str, limit: int) -> list[dict[str, Any]]:
@@ -86,3 +97,4 @@ class ClaudeCodeAdapter(_LiveSessionAdapter):
 
 class CodexHookAdapter(_LiveSessionAdapter):
     harness = "codex"
+    sender_in_text = False

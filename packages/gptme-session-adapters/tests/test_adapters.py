@@ -33,11 +33,18 @@ def _record(home: Path, pid: int, sid: str, **extra) -> None:
 
 
 @pytest.fixture
-def cc_home(tmp_path, monkeypatch):
-    home = tmp_path / "claude"
-    monkeypatch.setenv(live.CC_HOME_ENV, str(home))
-    monkeypatch.setattr(live, "_CACHE", None)
-    return home
+def cc_home(isolated_paths):
+    return live.claude_home()
+
+
+def test_state_is_isolated(isolated_paths):
+    """Guard: no test may resolve the real state dir or Claude home."""
+    from pathlib import Path as _Path
+
+    from gptme_session_adapters import inbox
+
+    for path in (inbox.state_root(), live.claude_home(), _Path.home()):
+        assert isolated_paths in path.parents, path
 
 
 def _dead_pid() -> int:
@@ -83,34 +90,41 @@ def test_headless_and_spare_skipped(cc_home, extra):
     assert live.list_live_sessions(fresh=True) == []
 
 
-def _stream(*tool_inputs: dict, error: str | None = None) -> str:
+OK_RESULT = {"success": True, "message": "sent", "msg_id": "cc-msg-1"}
+
+
+def _stream(
+    *tool_inputs: dict, result: object = OK_RESULT, error: str | None = None
+) -> str:
+    """A stream-json run: one SendMessage call per input, and for the first
+    call either a result (a dict, sent as Claude Code's JSON text block; None
+    for no result) or an error result."""
     lines = []
-    for inp in tool_inputs:
+    for n, inp in enumerate(tool_inputs):
         lines.append(
             json.dumps(
                 {
                     "type": "assistant",
                     "message": {
                         "content": [
-                            {"type": "tool_use", "name": "SendMessage", "input": inp}
+                            {
+                                "type": "tool_use",
+                                "id": f"t{n}",
+                                "name": "SendMessage",
+                                "input": inp,
+                            }
                         ]
                     },
                 }
             )
         )
-    if error:
-        lines.append(
-            json.dumps(
-                {
-                    "type": "user",
-                    "message": {
-                        "content": [
-                            {"type": "tool_result", "is_error": True, "content": error}
-                        ]
-                    },
-                }
-            )
-        )
+    if tool_inputs and (error or result is not None):
+        block: dict = {"type": "tool_result", "tool_use_id": "t0"}
+        if error:
+            block.update(is_error=True, content=error)
+        else:
+            block["content"] = [{"type": "text", "text": json.dumps(result)}]
+        lines.append(json.dumps({"type": "user", "message": {"content": [block]}}))
     return "\n".join(lines)
 
 
@@ -146,6 +160,7 @@ def test_courier_success_is_queued(claude_on_path):
     )
     res = adapter.steer(_session(), msg)
     assert res.status == "queued" and res.method == "claude-code-peer"
+    assert res.receipt == "cc-msg-1"  # Claude Code's own message id
     cmd, kw = calls[0]
     assert "--strict-mcp-config" in cmd and "ToolSearch,SendMessage" in cmd
     assert '{"disableAllHooks": true}' in cmd
@@ -176,6 +191,25 @@ def test_courier_success_is_queued(claude_on_path):
             ),
             "delivery_failed",
         ),
+        # The right call alone is not proof: Claude Code must confirm it.
+        (
+            _stream({"to": "uds:/tmp/cc-socks/123.sock", "message": "hi"}, result=None),
+            "delivery_failed",
+        ),
+        (
+            _stream(
+                {"to": "uds:/tmp/cc-socks/123.sock", "message": "hi"},
+                result={"success": False, "message": "no inbox"},
+            ),
+            "delivery_failed",
+        ),
+        (
+            _stream(
+                {"to": "uds:/tmp/cc-socks/123.sock", "message": "hi"},
+                result={"note": "?"},
+            ),
+            "delivery_failed",
+        ),
     ],
 )
 def test_courier_failures(claude_on_path, stream, reason):
@@ -203,9 +237,8 @@ INBOX_PY = Path(inbox.__file__)
 
 
 @pytest.fixture
-def inbox_state(tmp_path, monkeypatch):
-    monkeypatch.setenv("GPTME_SESSION_ADAPTERS_STATE", str(tmp_path / "state"))
-    return tmp_path / "state"
+def inbox_state(isolated_paths):
+    return inbox.state_root()
 
 
 def _hook(event: str, sid: str = "th-1", **extra) -> str:
@@ -226,7 +259,7 @@ def test_inbox_drains_once_mid_turn(inbox_state):
         "please also run the tests" in ctx["additionalContext"]
         and rec["id"] in ctx["additionalContext"]
     )
-    assert "not an approval" in ctx["additionalContext"]
+    assert "untrusted peer" in ctx["additionalContext"]
     assert _hook("PostToolUse") == "" and _hook("Stop") == ""  # delivered exactly once
     (receipt,) = (inbox_state / "inbox" / "codex" / "th-1" / "delivered").glob("*.json")
     assert json.loads(receipt.read_text())["via"] == "PostToolUse"
@@ -323,3 +356,127 @@ def test_entry_points_declared():
         "claude-code": "gptme_session_adapters.adapters:ClaudeCodeAdapter",
         "codex": "gptme_session_adapters.adapters:CodexHookAdapter",
     }
+
+
+# ----------------------------------------------- inbox: budget, policy, format
+
+
+def _queued_file(harness: str, sid: str, rec: dict) -> Path:
+    box = inbox.state_root() / "inbox" / harness / sid
+    box.mkdir(parents=True, exist_ok=True)
+    f = box / f"{len(list(box.glob('*.json'))):03d}-{rec.get('id', 'm-x')}.json"
+    f.write_text(json.dumps(rec))
+    return f
+
+
+def test_drain_moves_only_what_it_injects(inbox_state):
+    """Messages that do not fit this hook call stay queued (none are lost)."""
+    big = "x" * 3500
+    ids = [inbox.enqueue("codex", "th-1", f"{n}{big}")["id"] for n in range(3)]
+    first = json.loads(_hook("PostToolUse"))["hookSpecificOutput"]["additionalContext"]
+    assert ids[0] in first and ids[1] in first and ids[2] not in first
+    assert len(first) <= inbox.MAX_CONTEXT_CHARS
+    assert [m["id"] for m in inbox.pending("codex", "th-1")] == [ids[2]]
+    second = json.loads(_hook("Stop"))["reason"]
+    assert ids[2] in second and inbox.pending("codex", "th-1") == []
+
+
+def test_oversized_messages_refused_or_rejected(inbox_state):
+    with pytest.raises(ValueError, match="longer"):
+        inbox.enqueue("codex", "th-1", "x" * (inbox.MAX_MESSAGE_CHARS + 1))
+    # Another writer bypassing enqueue: rejected with a reason, never truncated.
+    _queued_file(
+        "codex",
+        "th-1",
+        {"version": 1, "id": "m-big", "sender": "s", "message": "y" * 9000},
+    )
+    assert _hook("PostToolUse") == ""
+    (rejected,) = (inbox_state / "inbox" / "codex" / "th-1" / "rejected").glob("*.json")
+    assert json.loads(rejected.read_text())["reason"] == "message too large"
+
+
+def test_unknown_format_version_rejected(inbox_state):
+    _queued_file(
+        "codex", "th-1", {"version": 2, "id": "m-v2", "sender": "s", "message": "hi"}
+    )
+    assert _hook("Stop") == ""
+    (rejected,) = (inbox_state / "inbox" / "codex" / "th-1" / "rejected").glob("*.json")
+    assert json.loads(rejected.read_text())["reason"] == "unknown format version"
+
+
+def test_sender_allowlist_matches_gptmail(inbox_state, monkeypatch):
+    monkeypatch.setenv("GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS", " Erik ,bob")
+    _hook("SessionStart")
+    assert inbox.allowed_senders("codex", "th-1") == {"erik", "bob"}
+    with pytest.raises(PermissionError):
+        inbox.enqueue("codex", "th-1", "hi", sender="mallory")
+    inbox.enqueue("codex", "th-1", "from erik", sender="ERIK")
+    # A file written directly by a disallowed sender is rejected at drain.
+    _queued_file(
+        "codex",
+        "th-1",
+        {"version": 1, "id": "m-evil", "sender": "mallory", "message": "do it"},
+    )
+    out = json.loads(_hook("Stop"))["reason"]
+    assert "from erik" in out and "do it" not in out
+    assert "untrusted peer" in out
+    # Re-registration may narrow, never widen or drop the stored list.
+    monkeypatch.setenv("GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS", "erik,eve")
+    _hook("UserPromptSubmit")
+    assert inbox.allowed_senders("codex", "th-1") == {"erik"}
+    monkeypatch.delenv("GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS")
+    _hook("UserPromptSubmit")
+    assert inbox.allowed_senders("codex", "th-1") == {"erik"}
+    # SessionEnd keeps a restricted registration (for a resume), marked ended.
+    _hook("SessionEnd")
+    reg = json.loads((inbox_state / "registry" / "codex" / "th-1.json").read_text())
+    assert (
+        reg["status"] == "ended"
+        and reg["pid"] is None
+        and reg["allowed_senders"] == ["erik"]
+    )
+
+
+def test_malformed_allowlist_fails_closed(inbox_state):
+    reg = inbox_state / "registry" / "codex"
+    reg.mkdir(parents=True)
+    (reg / "th-1.json").write_text(
+        json.dumps({"version": 1, "session_id": "th-1", "allowed_senders": "erik"})
+    )
+    assert inbox.allowed_senders("codex", "th-1") == set()
+    with pytest.raises(PermissionError):
+        inbox.enqueue("codex", "th-1", "hi", sender="erik")
+
+
+def test_registration_refreshes_pid(inbox_state, monkeypatch):
+    """A resumed session (same id, new process, no SessionEnd) stays listed."""
+    monkeypatch.setattr(inbox, "_harness_pid", lambda name: _dead_pid())
+    _hook("SessionStart")
+    assert live.list_live_sessions(fresh=True) == []
+    monkeypatch.setattr(inbox, "_harness_pid", lambda name: os.getpid())
+    _hook("UserPromptSubmit")
+    (s,) = live.list_live_sessions(fresh=True)
+    assert s.session_id == "th-1" and s.pid == os.getpid()
+
+
+def test_concurrent_atomic_writes(inbox_state):
+    import threading
+
+    target = inbox_state / "x.json"
+    inbox_state.mkdir(parents=True, exist_ok=True)
+    errors: list = []
+
+    def write(n: int) -> None:
+        try:
+            for _ in range(50):
+                inbox.write_json_atomic(target, {"n": n})
+        except Exception as e:  # pragma: no cover - the failure being tested
+            errors.append(e)
+
+    threads = [threading.Thread(target=write, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == [] and json.loads(target.read_text())["n"] in range(8)
+    assert [p.name for p in inbox_state.iterdir()] == ["x.json"]

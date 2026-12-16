@@ -68,7 +68,8 @@ class LiveSession:
         return d
 
 
-def _cc_home() -> Path:
+def claude_home() -> Path:
+    """Claude Code's config dir: ``$CLAUDE_CONFIG_DIR`` or ``~/.claude``."""
     env = os.environ.get(CC_HOME_ENV)
     return Path(env).expanduser() if env else Path.home() / ".claude"
 
@@ -100,7 +101,7 @@ def claude_code_sessions(cc_home: Path | None = None) -> list[LiveSession]:
     Headless runs (``claude -p``: entrypoint ``sdk-cli``) and pre-started spare
     background processes are skipped: nobody converses with them.
     """
-    cc_home = cc_home or _cc_home()
+    cc_home = cc_home or claude_home()
     out: list[LiveSession] = []
     for f in sorted((cc_home / "sessions").glob("*.json")):
         if not f.stem.isdigit():
@@ -184,7 +185,7 @@ def hook_registry_sessions(root: Path | None = None) -> list[LiveSession]:
         except (OSError, ValueError):
             continue
         pid = d.get("pid")
-        if not isinstance(pid, int) or not _pid_alive(pid):
+        if d.get("version", 1) != 1 or not isinstance(pid, int) or not _pid_alive(pid):
             continue
         status = d.get("status")
         pane = d.get("tmux_pane")
