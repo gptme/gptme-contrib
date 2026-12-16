@@ -79,17 +79,13 @@ def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:
         return repo
 
     if workspace:
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(workspace), "remote", "get-url", "--push", remote],
-                capture_output=True,
-                text=True,
-                timeout=_EXTRACT_TIMEOUT,
-            )
-            if result.returncode == 0:
-                return _parse_repo_from_url(result.stdout.strip())
-        except Exception:
-            pass
+        urls = _git_push_urls(["-C", str(workspace)], remote)
+        repos = {r for r in map(_parse_repo_from_url, urls or []) if r}
+        if len(repos) > 1:
+            # A push goes to every pushurl; one repo cannot stand for them all.
+            return _UNRESOLVED.format(f"push to {remote} reaches {sorted(repos)}")
+        if repos:
+            return repos.pop()
     return None
 
 
@@ -1043,7 +1039,14 @@ def _first_command_words(text: str) -> tuple[str, ...] | None:
 
     A match cut out of a quoted string (``bash -c 'gh ...'``) still carries the
     closing quote and brackets, so those are dropped when it will not parse."""
-    for candidate in (text, text.rstrip("'\")} \n")):
+    candidates = [text]
+    # Drop trailing closers one at a time: ``... --subject "x y"'`` must lose
+    # the outer ``'`` but keep the ``"`` that closes ``"x y"``.
+    trimmed = text
+    while trimmed and trimmed[-1] in "'\")} \n":
+        trimmed = trimmed[:-1]
+        candidates.append(trimmed)
+    for candidate in candidates:
         tokens = _tokenize(candidate)
         if tokens is None:
             continue
@@ -1069,6 +1072,44 @@ _ENV_RETARGET_RE = re.compile(r"(?:^|[\s;&|(\"'])(?:GH_REPO|GIT_DIR)=")
 # End of one shell command: the fallback reads each pattern match up to here.
 _DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
 _SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
+
+
+def _unquoted_segment(text: str) -> str:
+    """``text`` up to the first separator that is not inside quotes, so
+    ``--body "a; b"`` and ``--subject "R&D"`` stay in one command. An unclosed
+    quote (the text starts inside ``bash -c '...'``) swallows the rest; the
+    caller falls back to the plain cut when this one does not parse."""
+    quote = ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            i += 2
+            continue
+        elif _SEGMENT_END_RE.match(text, i):
+            return text[:i]
+        i += 1
+    return text
+
+
+def _segment_and_words(text: str) -> tuple[str, tuple[str, ...] | None]:
+    """The command segment at the start of ``text`` and its words: cut at an
+    unquoted separator if that parses, else at the first separator."""
+    segment = _unquoted_segment(text)
+    words = _first_command_words(segment)
+    if words is None:
+        segment = _SEGMENT_END_RE.split(text, maxsplit=1)[0]
+        words = _first_command_words(segment)
+    return segment, words
+
 
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
@@ -1265,8 +1306,7 @@ def _check_scope_inner(
             # ``git``/``gh`` word before its keyword.
             starts = list(_CMD_HEAD_RE.finditer(target, m.start(), m.end()))
             start = starts[-1].start() if starts else m.start()
-            segment = _SEGMENT_END_RE.split(target[start:], maxsplit=1)[0]
-            words = _first_command_words(segment)
+            segment, words = _segment_and_words(target[start:])
             if words is not None and seen[words] > 0:
                 seen[words] -= 1
                 continue

@@ -158,6 +158,9 @@ warn → block transition and log interpretation in detail.
   url.<base>.pushInsteadOf=...`, `GIT_CONFIG_*`). Use a sandbox or an
   OS-level permission when a hostile command is in scope. A push resolves to
   its `pushurl`, not only its fetch URL.
+- **A GraphQL query mixing literal text and a shell variable** (`-f query="mutation { ${OP}(...) }"`)
+  is not denied; only a query that is entirely a variable is. Write the
+  mutation out in the command.
 - **State from an earlier call is invisible.** gptme's shell is one persistent
   bash, but the gate sees one call at a time. A `GH_REPO` exported, or a
   function or alias defined, in a previous call is not known. Set such things in
