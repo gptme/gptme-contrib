@@ -59,7 +59,7 @@ def _package_imports(module: str) -> set[str]:
             if node.level == 1 and node.module:
                 found.add(node.module.split(".")[0])
             elif node.level == 1:
-                found.update(alias.name for alias in node.names)
+                found.update(reexports.get(a.name, a.name) for a in node.names)
             elif node.module == "gptme_sessions":
                 found.update(reexports.get(a.name, a.name) for a in node.names)
             elif node.module and node.module.startswith("gptme_sessions."):
@@ -118,6 +118,15 @@ def test_closure_resolves_package_reexports(tmp_path, monkeypatch) -> None:
     """``from gptme_sessions import SessionStore`` reaches the module defining it."""
     (tmp_path / "__init__.py").write_text("from .store import SessionStore\n")
     (tmp_path / "a.py").write_text("from gptme_sessions import SessionStore\n")
+    (tmp_path / "store.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert "store" in _closure({"a"})
+
+
+def test_closure_resolves_relative_package_reexports(tmp_path, monkeypatch) -> None:
+    """``from . import SessionStore`` is the relative spelling of the same edge."""
+    (tmp_path / "__init__.py").write_text("from .store import SessionStore\n")
+    (tmp_path / "a.py").write_text("from . import SessionStore\n")
     (tmp_path / "store.py").write_text("")
     monkeypatch.setitem(globals(), "PKG", tmp_path)
     assert "store" in _closure({"a"})
