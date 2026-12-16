@@ -6,8 +6,24 @@ module for identity and model lookups, and this one needs ``NormalizedMessage``.
 
 from __future__ import annotations
 
+import re
+
 from .agy import is_agy_wrapper_meta
 from .transcript import NormalizedMessage
+
+_USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def unwrap_user_request(content: str) -> str:
+    """The user's words from an agy ``<USER_REQUEST>`` turn.
+
+    agy wraps each typed request and appends harness metadata
+    (``<ADDITIONAL_METADATA>``, the local time and so on). The wrapper and that
+    metadata are dropped so the turn compares with other harnesses' user turns.
+    Unwrapped content passes through unchanged.
+    """
+    match = _USER_REQUEST.search(content)
+    return match.group(1) if match else content
 
 
 def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
@@ -23,7 +39,7 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
             ts = record.get("recorded_at") if isinstance(record.get("recorded_at"), str) else None
             if record.get("type") == "user":
                 content = record.get("content")
-                if isinstance(content, str) and content:
+                if isinstance(content, str) and (content := unwrap_user_request(content)):
                     messages.append(NormalizedMessage(role="user", content=content, timestamp=ts))
             elif record.get("type") == "result":
                 response = record.get("response")
@@ -43,8 +59,8 @@ def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:
         ts = record.get("created_at") if isinstance(record.get("created_at"), str) else None
         content = record.get("content") if isinstance(record.get("content"), str) else ""
         if rec_type == "USER_INPUT":
-            if content:
-                messages.append(NormalizedMessage(role="user", content=content, timestamp=ts))
+            if request := unwrap_user_request(str(content)):
+                messages.append(NormalizedMessage(role="user", content=request, timestamp=ts))
         elif rec_type == "SYSTEM_MESSAGE":
             if content:
                 messages.append(NormalizedMessage(role="system", content=content, timestamp=ts))

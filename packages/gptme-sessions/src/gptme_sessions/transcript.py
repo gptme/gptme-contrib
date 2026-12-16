@@ -72,6 +72,13 @@ class NormalizedMessage:
         True for reasoning deltas, separate from user-facing assistant text.
     is_error : bool
         True when this message represents a tool error / failed tool result.
+    origin : str | None
+        Who produced a user-side turn, where the harness records it:
+        ``"human"`` (typed), ``"peer"`` (delivered by another session),
+        ``"injected"`` (caveats, compaction summaries, scheduled or
+        auto-continuation prompts), or the harness's own ``origin.kind``
+        (e.g. ``"task-notification"``). Every non-``"human"`` turn is
+        emitted as ``system``: it is not the user's request.
     """
 
     role: str
@@ -85,6 +92,7 @@ class NormalizedMessage:
     is_reasoning: bool = False
     usage: dict | None = None
     cwd: str | None = None
+    origin: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict (omits ``None`` and ``False`` values)."""
@@ -178,6 +186,17 @@ class SessionTranscript:
         ``"view_transcript"`` when messages were successfully read.
     messages : list[NormalizedMessage]
         Normalized transcript messages in chronological order.
+    title : str | None
+        Session title shown in the harness UI (Claude Code). A user-set
+        ``custom-title`` wins over the generated ``ai-title``; the last record
+        of the winning kind is used.
+    title_source : str | None
+        ``"custom"`` or ``"ai"``, matching ``title``.
+    pr_links : list[dict]
+        PRs the session linked (Claude Code ``pr-link`` records), deduplicated
+        by URL in first-seen order: ``{"url", "number", "repo"}``.
+    git_branch : str | None
+        Latest ``gitBranch`` recorded on a message (Claude Code).
     """
 
     schema_version: int
@@ -197,6 +216,10 @@ class SessionTranscript:
     usage: dict[str, object] | None = None
     cost: float | None = None
     session_end: dict[str, Any] | None = None
+    title: str | None = None
+    title_source: str | None = None
+    pr_links: list[dict[str, Any]] = field(default_factory=list)
+    git_branch: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize to JSON-compatible dict."""
@@ -576,6 +599,57 @@ def _normalize_gptme(
     return normalized
 
 
+def _cc_origin(record: dict) -> str:
+    """Who produced a Claude Code user record (see ``NormalizedMessage.origin``)."""
+    origin = record.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind == "peer" or record.get("turnOrigin") == "peer":
+        return "peer"
+    if isinstance(kind, str) and kind and kind != "human":
+        return kind
+    if claude_injected(record):
+        return "injected"
+    return "human"
+
+
+def cc_session_metadata(msgs: list[dict]) -> dict[str, Any]:
+    """Title, linked PRs and latest git branch from Claude Code records. Pure."""
+    titles: dict[str, str] = {}
+    pr_links: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    branch: str | None = None
+    for record in msgs:
+        rec_type = record.get("type")
+        if rec_type == "custom-title" and isinstance(record.get("customTitle"), str):
+            titles["custom"] = record["customTitle"]
+        elif rec_type == "ai-title" and isinstance(record.get("aiTitle"), str):
+            titles["ai"] = record["aiTitle"]
+        elif rec_type == "pr-link" and isinstance(record.get("prUrl"), str):
+            url = record["prUrl"]
+            if url not in seen:
+                seen.add(url)
+                number = record.get("prNumber")
+                pr_links.append(
+                    {
+                        "url": url,
+                        "number": number if isinstance(number, int) else None,
+                        "repo": record.get("prRepository")
+                        if isinstance(record.get("prRepository"), str)
+                        else None,
+                    }
+                )
+        git_branch = record.get("gitBranch")
+        if isinstance(git_branch, str) and git_branch:
+            branch = git_branch
+    source = "custom" if titles.get("custom") else ("ai" if titles.get("ai") else None)
+    return {
+        "title": titles[source] if source else None,
+        "title_source": source,
+        "pr_links": pr_links,
+        "git_branch": branch,
+    }
+
+
 def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[NormalizedMessage]:
     """Normalize Claude Code .jsonl messages.
 
@@ -641,7 +715,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
 
         elif rec_type == "user":
             content_list = record.get("message", {}).get("content", [])
-            injected = claude_injected(record)
+            origin = _cc_origin(record)
+            injected = origin != "human"
             if isinstance(content_list, str):
                 # A typed prompt (and `claude -p` input) is a bare string.
                 # Caveats and compaction summaries share the shape; nobody typed those.
@@ -651,6 +726,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                             role="system" if injected else "user",
                             content=content_list,
                             timestamp=ts,
+                            origin=origin,
                         )
                     )
                 continue
@@ -683,7 +759,10 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     if text:
                         normalized.append(
                             NormalizedMessage(
-                                role="system" if injected else "user", content=text, timestamp=ts
+                                role="system" if injected else "user",
+                                content=text,
+                                timestamp=ts,
+                                origin=origin,
                             )
                         )
 
@@ -1624,6 +1703,7 @@ def read_transcript(path: Path, *, include_reasoning: bool = False) -> SessionTr
         capabilities=capabilities,
         messages=norm_msgs,
         session_end=parse_session_end_block(msgs) if fmt == "gptme" else None,
+        **(cc_session_metadata(msgs) if fmt == "claude_code" else {}),
     )
 
 
