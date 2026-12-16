@@ -363,13 +363,15 @@ if [ -n "$_GUARD_SCRIPT" ]; then
     done < <(git for-each-ref --format='%(refname) %(objectname) %(symref)' refs/ 2>/dev/null)
 
 
-    # Live default-branch baseline for new-branch pushes.
+    # Live default-branch baseline for over-limit pushes.
     #
     # Cached destination tracking refs cannot prove the server still holds
     # their history (gptme/gptme-contrib#1950). A live advertisement can: ask
     # the push destination once for its current master/main tips. Any tip that
     # exists locally is history the server already has, so excluding it from a
-    # NEW branch's scan range hides nothing we are about to publish.
+    # pushed branch's scan range hides nothing we are about to publish. That
+    # holds for an existing branch too: force-pushing a PR branch rebased onto
+    # master otherwise rescans every master commit since the old base.
     #
     # Queried lazily (only when the conservative range would exceed the limit),
     # once per invocation, against the push URL git supplied. Bounded by a
@@ -417,14 +419,14 @@ if [ -n "$_GUARD_SCRIPT" ]; then
         # excluding it would hide the destructive commit from the scan.
         if [ "$remote_sha" != "$ZERO" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
             range="$local_sha --not $remote_sha${_other_remotes:+ $_other_remotes}"
-            _new_branch_range=false
+            _live_range_base="$local_sha --not $remote_sha"
         else
             # Git advertises the old tip without downloading it. If it is not
             # available locally, scan conservatively as for a new branch.
             # Cached destination refs cannot prove the server still has their
             # history, even when they are strict ancestors of the pushed tip.
             range="$local_sha${_other_remotes:+ --not $_other_remotes}"
-            _new_branch_range=true
+            _live_range_base="$local_sha --not"
         fi
 
         # O(N) protection: block an over-limit scan, never silently skip it.
@@ -461,14 +463,14 @@ if [ -n "$_GUARD_SCRIPT" ]; then
             echo "PUSH BLOCKED: cannot enumerate mass-delete scan range" >&2
             exit 1
         fi
-        # A new branch over the limit: retry against the destination's live
-        # default-branch tips (see _load_live_dest_tips above).
+        # Over the limit: retry against the destination's live default-branch
+        # tips (see _load_live_dest_tips above).
         _live_baseline_note=""
-        if [ "$_new_branch_range" = true ] && [ "$_range_limit" -ne 0 ] \
+        if [ "$_range_limit" -ne 0 ] \
             && [ "$_range_count" -gt "$_range_limit" ]; then
             _load_live_dest_tips
             if [ -n "$_live_dest_tips" ]; then
-                range="$local_sha --not$_live_dest_tips${_other_remotes:+ $_other_remotes}"
+                range="$_live_range_base$_live_dest_tips${_other_remotes:+ $_other_remotes}"
                 if ! _range_count=$(_range_revisions | git rev-list --count --stdin); then
                     echo "PUSH BLOCKED: cannot enumerate mass-delete scan range" >&2
                     exit 1

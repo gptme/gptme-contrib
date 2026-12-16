@@ -1785,3 +1785,57 @@ def test_live_tip_missing_locally_falls_back_to_range_block(tmp_path: Path) -> N
     )
     assert RANGE_BLOCKED in proc.stderr, proc.stderr
     assert proc.returncode == 1
+
+
+def _rebased_existing_branch(
+    tmp_path: Path, *, delete: bool
+) -> tuple[Path, str, str, str]:
+    """A published topic branch, force-pushed after rebasing onto newer master.
+
+    Returns (repo, server_url, old_topic_tip, new_topic_tip).
+    """
+    repo, server_url, _published = _repo_with_live_server(tmp_path, history=1)
+    _git(repo, "checkout", "-q", "-b", "topic")
+    old_tip = _commit(repo, "topic.txt")
+    _git(repo, "push", "--no-verify", "-q", "origin", "topic")
+    # Master moves on by five commits, published to the server.
+    _git(repo, "checkout", "-q", "master")
+    for i in range(5):
+        _commit(repo, f"later{i}.txt")
+    _git(repo, "push", "--no-verify", "-q", "origin", "master")
+    _git(repo, "checkout", "-q", "topic")
+    _git(repo, "rebase", "-q", "master")
+    if delete:
+        _git(repo, "rm", "-q", "a.txt", "b.txt", "c.txt")
+        _git(repo, "commit", "--no-verify", "-qm", "delete everything")
+    return repo, server_url, old_tip, _git(repo, "rev-parse", "HEAD")
+
+
+def test_rebased_existing_branch_on_live_tip_scans_only_its_commits(
+    tmp_path: Path,
+) -> None:
+    """A PR branch rebased onto master must not rescan master's published commits."""
+    repo, server_url, old_tip, tip = _rebased_existing_branch(tmp_path, delete=False)
+    proc = _run_hook(
+        repo,
+        f"refs/heads/topic {tip} refs/heads/topic {old_tip}\n",
+        "origin",
+        server_url,
+        env={"MASS_DELETE_COMMIT_RANGE_LIMIT": "2", "MASS_DELETE_THRESHOLD": "1"},
+    )
+    assert RANGE_BLOCKED not in proc.stderr, proc.stderr
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
+def test_rebased_existing_branch_deletion_still_blocks(tmp_path: Path) -> None:
+    """The live baseline narrows an existing branch's scan; it does not skip it."""
+    repo, server_url, old_tip, tip = _rebased_existing_branch(tmp_path, delete=True)
+    proc = _run_hook(
+        repo,
+        f"refs/heads/topic {tip} refs/heads/topic {old_tip}\n",
+        "origin",
+        server_url,
+        env={"MASS_DELETE_COMMIT_RANGE_LIMIT": "2", "MASS_DELETE_THRESHOLD": "1"},
+    )
+    assert MASS_DELETE_BLOCKED in proc.stderr, proc.stderr
+    assert proc.returncode == 1
