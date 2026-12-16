@@ -160,6 +160,15 @@ _OPERATORS_LONGEST = sorted(_OPERATORS, key=len, reverse=True)
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
 _RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
 _WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
+# Control flow and grouping: whether a ``cd`` inside them ran, and where a
+# function body runs, is not known from the text, so the walk does not model them.
+_KEYWORDS = {
+    "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for",
+    "case", "esac", "select", "function", "coproc", "{", "}", "!", "[[", "]]",
+}  # fmt: skip
+# Text the walk cannot see into: a heredoc body or a substitution can run a
+# command (``bash <<EOF``, ``$(gh pr merge 1)``) in a directory it does not know.
+_OPAQUE_TEXT_RE = re.compile(r"(?<!<)<<(?!<)|\$\(|`|[<>]\(")
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _PULL_URL_RE = re.compile(
     r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
@@ -565,9 +574,23 @@ def _sensitive_actions(
     depth: int = 0,
     api_seen: Counter[str] | None = None,
     exported: dict[str, str] | None = None,
+    opaque: list[str] | None = None,
 ) -> list[tuple[str, str | None]] | None:
     """(scope_key, repo) for each sensitive git/gh command, each judged in the
-    directory it runs in. None if the text cannot be tokenized."""
+    directory it runs in. None if the text cannot be tokenized.
+
+    The modelled subset is simple commands joined by ``; && || | &``,
+    ``( ... )`` subshells, redirections, ``VAR=x`` prefixes, the wrappers in
+    ``_WRAPPERS`` (``env`` only without options), ``cd``/``pushd``/``popd``,
+    ``export`` and ``bash -c``/``eval`` text. Anything else fails closed
+    instead of being approximated:
+
+    - a command behind an unknown prefix (``sudo``, ``timeout 60``, ``env -i``,
+      ``ssh host``) is judged with no known directory and no environment, so
+      only an explicit ``--repo``, PR URL or remote URL resolves;
+    - a shell keyword (``if``, ``for``, ``{``, ...) is appended to ``opaque``;
+      the caller then treats every action in the command as unresolved.
+    """
     tokens = _tokenize(command)
     if tokens is None:
         return None
@@ -583,17 +606,29 @@ def _sensitive_actions(
     def run(words: list[str]) -> None:
         nonlocal cwd
         env = dict(exported)
+        where = cwd
         while words and (words[0] in _WRAPPERS or _ASSIGN_RE.match(words[0])):
+            # ``env -i``/``-u``/``-C`` change the environment or directory;
+            # leave them as an unknown prefix below.
+            if words[0] == "env" and len(words) > 1 and words[1].startswith("-"):
+                break
             if m := _ASSIGN_RE.match(words[0]):
                 env[m.group(1)] = m.group(2)
             words = words[1:]
         if not words:
             return
+        if words[0] in _KEYWORDS and opaque is not None:
+            opaque.append(f"shell keyword {words[0]!r}")
         if words[0] not in _WALKED:
-            # An unknown prefix (sudo, timeout 60, xargs -n1, ...) still runs
-            # the git/gh/shell command after it, in this directory.
+            # An unknown prefix (sudo, timeout 60, xargs -n1, env -i, ssh
+            # host, ...) may still run a git/gh/shell command after it, but
+            # it can change the user, environment, directory or host first.
+            # Judge that command with neither known: only an explicit repo
+            # resolves.
             for i, word in enumerate(words[1:], 1):
                 if word in _RUN_THROUGH:
+                    where = _UNRESOLVED.format(f"behind {shlex.join(words[:i])}")
+                    env = {}
                     words = words[i:]
                     break
         name, args = words[0], [w for w in words[1:] if w not in ("--", "-L", "-P")]
@@ -614,22 +649,25 @@ def _sensitive_actions(
         elif name in ("bash", "sh", "zsh") and "-c" in args and depth < 3:
             idx = args.index("-c")
             if idx + 1 < len(args):
+                inner = env if where is not cwd else exported
                 actions.extend(
                     _sensitive_actions(
-                        args[idx + 1], cwd, depth + 1, api_seen, exported
+                        args[idx + 1], where, depth + 1, api_seen, inner, opaque
                     )
                     or []
                 )
         elif name == "eval" and depth < 3:
             actions.extend(
-                _sensitive_actions(" ".join(args), cwd, depth + 1, api_seen, exported)
+                _sensitive_actions(
+                    " ".join(args), where, depth + 1, api_seen, exported, opaque
+                )
                 or []
             )
         elif name == "git":
-            if act := _git_action(words, cwd, env):
+            if act := _git_action(words, where, env):
                 actions.append(act)
         elif name == "gh":
-            if act := _gh_action(words, cwd, env):
+            if act := _gh_action(words, where, env):
                 actions.append(act)
                 if api_seen is not None and len(words) > 1 and words[1] == "api":
                     api_seen[act[0]] += 1
@@ -823,7 +861,13 @@ def _check_scope_inner(
     base = cwd or workspace
 
     api_seen: Counter[str] = Counter()
-    actions = _sensitive_actions(target, base, api_seen=api_seen) or []
+    opaque: list[str] = []
+    walked = _sensitive_actions(target, base, api_seen=api_seen, opaque=opaque)
+    if walked is None:
+        opaque.append("unparseable shell text")
+    actions = walked or []
+    if m := _OPAQUE_TEXT_RE.search(target):
+        opaque.append(f"{m.group(0)!r} (heredoc or substitution)")
     # ``gh api`` actions are attributed but no porcelain pattern matches them,
     # so they must not offset a pattern match the walk did not attribute.
     attributed = Counter(scope_key for scope_key, _ in actions) - api_seen
@@ -848,6 +892,12 @@ def _check_scope_inner(
                         else extractor(segment, base)
                     )
                 actions.append((scope_key, repo))
+
+    if opaque:
+        # Fail closed: in text the walk does not model, no directory, env or
+        # explicit repo it read can be trusted, so every action is unresolved.
+        reason = _UNRESOLVED.format(f"unmodelled shell: {opaque[0]}")
+        actions = [(scope_key, reason) for scope_key, _ in actions]
 
     for scope_key, repo in actions:
         if repo is None:

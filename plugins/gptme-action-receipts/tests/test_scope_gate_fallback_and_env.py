@@ -75,11 +75,11 @@ def test_force_push_still_denied(unlisted, command):
     ],
 )
 def test_heredoc_body_does_not_move_the_walk(unlisted, command):
-    """A ``cd /`` inside a heredoc is text, not a command: the push after it
-    still runs from the workspace, an unlisted repo."""
+    """A heredoc is text the walk does not model (it may feed a shell), so a
+    push in the same command fails closed instead of being judged anywhere."""
     decision = check_scope_decision("shell", command, unlisted)
     assert decision.violation is not None
-    assert "acme/w" in decision.violation  # judged in the workspace, not in ``/``
+    assert "unresolved: unmodelled shell" in decision.violation
 
 
 def test_here_string_is_not_a_heredoc(

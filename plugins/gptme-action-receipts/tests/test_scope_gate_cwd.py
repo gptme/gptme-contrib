@@ -223,17 +223,18 @@ def test_mid_word_hash_does_not_hide_the_rest_of_the_line(repos):
     assert decision.violation and "gptme/gptme" in decision.violation
 
 
-def test_wrapped_merge_after_cd_is_judged_where_it_runs(repos):
-    # Behind sudo the merge has no --repo; it runs in gptme, not in bob.
-    cmd = f"cd {repos['gptme']} && sudo {_MERGE} 2"
+def test_wrapped_merge_without_repo_is_unresolved(repos):
+    # Behind sudo the merge has no --repo; sudo may change the directory and
+    # environment, so it is not judged in bob (or anywhere): it fails closed.
+    cmd = f"cd {repos['bob']} && sudo {_MERGE} 2"
     decision = check_scope_decision("shell", cmd, repos["bob"])
-    assert decision.violation and "gptme/gptme" in decision.violation
+    assert decision.violation and "unresolved: behind sudo" in decision.violation
 
 
 def test_force_push_inside_wrapped_bash_c_is_judged(repos):
-    cmd = f"sudo bash -c 'cd {repos['gptme']} && git push -f'"
+    cmd = f"sudo bash -c 'cd {repos['bob']} && git push -f'"
     decision = check_scope_decision("shell", cmd, repos["bob"])
-    assert decision.violation and "gptme/gptme" in decision.violation
+    assert decision.violation and "unresolved: behind sudo" in decision.violation
 
 
 def test_bare_pushd_swaps_back_instead_of_going_home(repos):
@@ -274,3 +275,47 @@ def test_cd_to_unknown_user_home_does_not_fail_closed(repos):
     # be denied as "scope check failed".
     decision = check_scope_decision("shell", "cd ~nosuchuser-xyz && ls", repos["bob"])
     assert decision.violation is None
+
+
+# Fail closed on shell the walk does not model (gptme/gptme-contrib#3262 rethink).
+
+
+def test_env_i_drops_inherited_gh_repo(repos, monkeypatch):
+    # ``env -i`` clears GH_REPO, so the merge runs against the checkout's
+    # repo, not the allowlisted GH_REPO the walk inherited.
+    monkeypatch.setenv("GH_REPO", "ErikBjare/bob")
+    decision = check_scope_decision("shell", f"env -i {_MERGE} 7", repos["gptme"])
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_env_i_with_explicit_allowlisted_repo_is_allowed(repos):
+    cmd = f"env -i {_MERGE} 7 --repo ErikBjare/bob"
+    assert check_scope_decision("shell", cmd, repos["gptme"]).violation is None
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        # The cd behind a keyword was invisible, so the push was judged in bob.
+        "if cd {gptme}; then git push -f origin master; fi",
+        "{{ cd {gptme}; git push -f origin master; }}",
+        "for d in x; do cd {gptme}; git push -f origin master; done",
+        "echo $(cd {gptme} && git push -f origin master)",
+        "echo `cd {gptme} && git push -f origin master`",
+        "bash <<EOF\ncd {gptme}\ngit push -f origin master\nEOF",
+        "git push -f origin master 'unterminated",
+    ],
+)
+def test_unmodelled_shell_fails_closed(repos, template):
+    cmd = template.format(gptme=repos["gptme"])
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_unmodelled_shell_without_a_sensitive_action_is_allowed(repos):
+    cmd = "cat > notes.txt <<EOF\ngit push -f is text here\nEOF"
+    # The pattern fallback sees the push inside the heredoc body; failing
+    # closed denies it. Plain heredocs with no git/gh text stay allowed.
+    assert check_scope_decision("shell", cmd, repos["bob"]).violation is not None
+    plain = "cat > notes.txt <<EOF\nhello $(date)\nEOF"
+    assert check_scope_decision("shell", plain, repos["bob"]).violation is None
