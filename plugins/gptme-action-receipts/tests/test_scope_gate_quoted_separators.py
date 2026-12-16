@@ -225,6 +225,32 @@ def test_a_wrappers_output_file_is_not_part_of_the_repo(cmd, ws):
     assert _violation(cmd, ws) is None
 
 
+def test_heredoc_data_does_not_change_the_next_commands_quote_state(ws):
+    cmd = f"cd ~/bob && cat > n.md <<EOF\nit's done\nEOF\n{_M} 5 --squash --subject 'Release'"
+    assert _violation(cmd, ws) is None
+
+
+def test_repo_recovery_keeps_an_unresolved_longest_parseable_prefix():
+    from gptme_action_receipts.hooks.scope_gate import _repo_before_quote_debris
+
+    def extract(text, workspace):
+        if text == "first 'body' final":
+            return "<unresolved: conflicting repositories>"
+        return "owner/repo"
+
+    assert _repo_before_quote_debris(
+        "first 'body' final\" \"output.log", extract, "owner/repo"
+    ).startswith("<unresolved")
+
+
+def test_fallback_reads_an_explicit_in_scope_pr_selector(ws):
+    from gptme_action_receipts.hooks.scope_gate import _extract_gh_repo
+
+    for selector in ("https://github.com/ErikBjare/bob/pull/5", "ErikBjare/bob#5"):
+        assert _extract_gh_repo(f"{_M} {selector}", None) == "ErikBjare/bob"
+        assert _violation(f'ssh host "{_M} {selector}"', ws) is None
+
+
 def test_a_wrappers_output_file_does_not_hide_a_lost_repo_flag(ws):
     # The same debris must not let a flag the quote-aware cut lost through.
     cmd = f'# don\'t touch\nscript -qc "{_M} 5 --body \'x\' -R evil/x" "session.log"'

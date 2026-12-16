@@ -89,6 +89,21 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
             # Escaped quotes can leave body text parsed as flags, and the last
             # one would win: more than one distinct repo is unresolved.
             return _UNRESOLVED.format(f"--repo names {sorted(flag_repos)}")
+        if (
+            positionals[:3] == ["gh", "pr", "merge"]
+            and len(positionals) > 3
+            and (
+                _PULL_URL_RE.match(positionals[3])
+                or re.fullmatch(r"(" + _REPO_PATTERN + r")#\d+", positionals[3])
+                or "$" in positionals[3]
+                or "`" in positionals[3]
+            )
+        ):
+            # Keep URL/shorthand selector resolution identical to the walk,
+            # including conflicts with --repo and unknown shell expansions.
+            action = _gh_action(words, None, {})
+            if action is not None and action[1] is not None:
+                return action[1]
         if flag_repo is not None:
             if re.fullmatch(_REPO_PATTERN, flag_repo):
                 return flag_repo
@@ -1189,20 +1204,21 @@ def _without_stray_quote(text: str) -> str:
 def _repo_before_quote_debris(
     plain: str, extractor: Callable[[str, Path | None], str | None], repo: str | None
 ) -> str:
-    """The plain cut ran past the wrapper's closing quote into its next argument
-    (``script -qc "gh pr merge 5 -R a/b" "session.log"``), so the repo reads as
-    one malformed word. Read the text up to each quote too: a well-formed repo
-    that is not ``repo`` is the real disagreement; if every one matches (or none
-    parses), the original reading stands: ``repo`` or unresolved."""
-    found = set()
-    for m in re.finditer(r"[\"']", plain):
-        candidate = extractor(plain[: m.start()], None)
-        if candidate is not None and not candidate.startswith("<unresolved"):
-            found.add(candidate)
-    if not found:
-        return extractor(plain, None) or ""
-    other = sorted(found - {repo or ""})
-    return other[0] if other else (repo or "")
+    """Recover a command prefix before wrapper quote debris, preserving
+    unresolved results rather than preferring an earlier allowlisted repo."""
+    # The longest parseable prefix retains the complete command before the
+    # wrapper's closing quote. An unresolved result there is evidence too:
+    # never discard conflicting flags in favour of an earlier allowed prefix.
+    for m in reversed(list(re.finditer(r"[\"']", plain))):
+        prefix = plain[: m.start()]
+        try:
+            shlex.split(prefix)
+        except ValueError:
+            continue
+        candidate = extractor(prefix, None)
+        if candidate is not None:
+            return candidate
+    return extractor(plain, None) or ""
 
 
 def _segment_and_words(
@@ -1415,7 +1431,7 @@ def _check_scope_inner(
             # ``git``/``gh`` word before its keyword.
             starts = list(_CMD_HEAD_RE.finditer(target, m.start(), m.end()))
             start = starts[-1].start() if starts else m.start()
-            _, ambient = _quote_walk(target[:start], cut=False)
+            _, ambient = _quote_walk(_strip_heredoc_bodies(target[:start]), cut=False)
             segment, words = _segment_and_words(target[start:], ambient)
             if words is not None and seen[words] > 0:
                 seen[words] -= 1
