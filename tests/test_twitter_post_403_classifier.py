@@ -97,6 +97,7 @@ def _load_workflow_module() -> tuple[Any, dict[str, Any]]:
     trusted_users_stub.is_trusted_user = lambda *args, **kwargs: False
 
     twitter_pkg_stub = _make_pkg("twitter")
+    twitter_pkg_stub.__path__ = [str(WORKFLOW_PATH.parent)]
     twitter_llm_stub: Any = types.ModuleType("twitter.llm")
     twitter_llm_stub.EvaluationResponse = type("EvaluationResponse", (), {})
     twitter_llm_stub.TweetResponse = type("TweetResponse", (), {})

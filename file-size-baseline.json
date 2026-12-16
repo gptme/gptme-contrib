@@ -34,7 +34,7 @@
     "scripts/github/activity-gate.sh": 2930,
     "scripts/github/self-merge-check.py": 5199,
     "scripts/twitter/twitter.py": 2019,
-    "scripts/twitter/workflow.py": 3366,
+    "scripts/twitter/workflow.py": 3355,
     "tests/test_cc_match_lessons.py": 3270,
     "tests/test_git_safe_commit.py": 3186,
     "tests/test_greptile_helper.py": 2389,

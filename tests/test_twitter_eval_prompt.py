@@ -259,7 +259,7 @@ def test_response_prompt_forbids_reply_when_not_allowed(
 
     assert "Reply constraint" not in allowed
     assert "cannot reply to or quote" in blocked
-    assert '"type" to "tweet"' in blocked
+    assert "Skip it. Do not convert an answer into a standalone post" in blocked
 
 
 def test_standalone_constraint_names_the_subject_without_mentioning_author(
@@ -275,9 +275,9 @@ def test_standalone_constraint_names_the_subject_without_mentioning_author(
     blocked = llm_module.create_response_prompt(
         tweet, {"action": "respond"}, {"templates": {"examples": []}}, allow_reply=False
     )
-    assert "Do not @-mention or address the original author" in blocked
-    assert "name what you are discussing" in blocked
-    assert "Do not address or name the original author" not in blocked
+    assert "independent editorial selection" in blocked
+    assert "concrete evidence or firsthand experience" in blocked
+    assert "self-contained context" in blocked
 
 
 def test_openrouter_key_resolution_prefers_twitter_specific_key(
@@ -843,9 +843,17 @@ def test_style_decision_can_approve_clear_prose_with_or_without_a_dash(
         recommendation="approve",
         improvements=[],
         reasoning="Good",
+        editorial_decision="publish",
+    )
+    monkeypatch.setattr(
+        llm_module,
+        "load_config",
+        lambda: {"review": {"required_checks": ["Natural writing style"]}},
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
-    approved, _ = llm_module.verify_draft({"text": text, "type": "reply"})
+    approved, _ = llm_module.verify_draft(
+        {"text": text, "type": "reply", "in_reply_to": "123"}
+    )
     assert approved is True
 
 
@@ -889,10 +897,20 @@ def test_explicit_style_decision_accepts_normal_criterion_key_formats(
         recommendation="approve",
         improvements=[],
         reasoning="Clear",
+        editorial_decision="publish",
+    )
+    monkeypatch.setattr(
+        llm_module,
+        "load_config",
+        lambda: {"review": {"required_checks": ["Natural writing style"]}},
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
     approved, _ = llm_module.verify_draft(
-        {"text": "It took 60 seconds — exactly the timeout.", "type": "reply"}
+        {
+            "text": "It took 60 seconds — exactly the timeout.",
+            "type": "reply",
+            "in_reply_to": "123",
+        }
     )
     assert approved
     assert set(response.criteria_results) == {"Natural writing style"}
@@ -1180,3 +1198,263 @@ def test_openrouter_model_with_scoped_key_keeps_direct_path(
     assert result.content == "direct"
     assert sent["api_key"] == "twitter-key"
     assert sent["model"] == api_model
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "Accurate technical information",
+        "Adds value to discussion",
+        "Under 280 characters",
+    ],
+)
+def test_every_required_review_check_must_be_present(llm_module, monkeypatch, missing):
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
+    result = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="checked", passed=True)
+            for key in checks
+            if key != missing
+        },
+        recommendation="approve",
+        editorial_decision="publish",
+        improvements=[],
+        reasoning="ok",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
+    approved, result = llm_module.verify_draft(
+        {"text": "A factual update.", "type": "tweet"}
+    )
+    assert not approved
+    assert not result.criteria_results[missing].passed
+
+
+def test_string_false_is_not_a_passing_review(llm_module):
+    assert not llm_module.ReviewResult.from_dict(
+        {"notes": "no", "passed": "false"}
+    ).passed
+
+
+def test_blocked_reply_is_not_automatically_rewritten_as_original(
+    llm_module, monkeypatch
+):
+    evaluation = llm_module.EvaluationResponse.example()
+    evaluation.action = "respond"
+    monkeypatch.setattr(
+        llm_module,
+        "_reply_with_max_tokens",
+        lambda *a: pytest.fail("must skip before drafting"),
+    )
+    assert (
+        llm_module.generate_response(
+            _base_tweet("Useful discussion"), evaluation, allow_reply=False
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("decision", ["publish", "skip", "rework"])
+def test_editor_skip_overrides_full_style_approval(llm_module, monkeypatch, decision):
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
+    result = llm_module.ReviewResponse.from_dict(
+        {
+            "criteria_results": {
+                key: {"notes": "checked", "passed": True} for key in checks
+            },
+            "recommendation": "approve",
+            "editorial_decision": decision,
+            "improvements": [],
+            "reasoning": "Polished but nothing worth saying",
+        }
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
+    assert llm_module.verify_draft(
+        {"text": "Agents are changing software.", "type": "tweet"}
+    )[0] is (decision == "publish")
+
+
+def test_rendered_length_overrides_model_approval(llm_module, monkeypatch):
+    checks = llm_module.load_config()["review"]["required_checks"]
+    result = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="ok", passed=True) for key in checks
+        },
+        recommendation="approve",
+        editorial_decision="publish",
+        improvements=[],
+        reasoning="ok",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
+    assert llm_module.verify_draft(
+        {"text": "x" * 280, "type": "reply", "in_reply_to": "123"}
+    )[0]
+    assert not llm_module.verify_draft(
+        {"text": "x" * 281, "type": "reply", "in_reply_to": "123"}
+    )[0]
+
+
+@pytest.mark.parametrize("decision", [None, "publish"])
+def test_missing_editorial_decision_never_approves(llm_module, monkeypatch, decision):
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
+    result = llm_module.ReviewResponse.from_dict(
+        {
+            "criteria_results": {
+                key: {"notes": "ok", "passed": True} for key in checks
+            },
+            "recommendation": "approve",
+            "improvements": [],
+            "reasoning": "ok",
+        }
+    )
+    if decision:
+        result.editorial_decision = decision
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
+    assert llm_module.verify_draft({"text": "A short post", "type": "tweet"})[0] is (
+        decision == "publish"
+    )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [None, "Names subject", "Evidence or firsthand experience", "Stands alone"],
+)
+def test_original_requires_all_three_editorial_checks(llm_module, monkeypatch, missing):
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
+    response = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="specific evidence", passed=True)
+            for key in checks
+            if key != missing
+        },
+        recommendation="approve",
+        editorial_decision="publish",
+        improvements=[],
+        reasoning="Our measured incident with a link",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
+    approved, _ = llm_module.verify_draft(
+        {
+            "text": "My route planner found 954 edges the renderer rejected.",
+            "type": "tweet",
+        }
+    )
+    assert approved is (missing is None)
+
+
+def test_targetless_reply_cannot_escape_original_checks(llm_module, monkeypatch):
+    checks = llm_module.load_config()["review"]["required_checks"]
+    response = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="ok", passed=True) for key in checks
+        },
+        recommendation="approve",
+        editorial_decision="publish",
+        improvements=[],
+        reasoning="ok",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
+    assert not llm_module.verify_draft({"text": "Yes, exactly", "type": "reply"})[0]
+
+
+def test_targetless_reply_is_asked_for_the_original_checks_it_must_pass(
+    llm_module: types.ModuleType,
+) -> None:
+    draft: dict[str, Any] = {
+        "text": "A post.",
+        "type": "reply",
+        "in_reply_to": None,
+        "context": {},
+    }
+    prompt = llm_module.create_review_prompt(draft, {"review": {"required_checks": []}})
+    assert all(check in prompt for check in llm_module.ORIGINAL_CHECKS)
+    targeted = {**draft, "in_reply_to": "123"}
+    prompt = llm_module.create_review_prompt(
+        targeted, {"review": {"required_checks": []}}
+    )
+    assert "Stands alone" not in prompt
+
+
+def test_retargeted_reply_review_does_not_get_the_old_conversation(
+    llm_module: types.ModuleType,
+) -> None:
+    """A reply hand-retargeted from tweet 1 to 2 keeps tweet 1's saved context."""
+    draft: dict[str, Any] = {
+        "text": "Agreed, same here.",
+        "type": "reply",
+        "in_reply_to": "2",
+        "context": {
+            "original_tweet": {
+                "id": "1",
+                "author": "alice",
+                "text": "OLD-CONVERSATION-MARKER",
+                "thread_context": [{"author": "alice", "text": "OLD-THREAD-MARKER"}],
+            }
+        },
+    }
+    config: dict[str, Any] = {"review": {"required_checks": []}}
+    prompt = llm_module.create_review_prompt(draft, config)
+    assert "OLD-CONVERSATION-MARKER" not in prompt
+    assert "OLD-THREAD-MARKER" not in prompt
+    assert '(in_reply_to): "2"' in prompt
+    assert "belongs to a different tweet" in prompt
+
+    # Context captured for the current target is still shown.
+    current = {**draft, "in_reply_to": "1"}
+    prompt = llm_module.create_review_prompt(current, config)
+    assert "OLD-THREAD-MARKER" in prompt
+    assert "belongs to a different tweet" not in prompt
+
+
+def test_x_weighted_length_counts_dashes_and_quotes_once(
+    llm_module: types.ModuleType,
+) -> None:
+    assert llm_module.x_weighted_length("a—b–c“d”′") == 9
+    assert llm_module.x_weighted_length("界🎉") == 4
+    assert llm_module.x_weighted_length("x" * 270 + "—" * 10) == 280
+
+
+def test_x_weighted_length_charges_trailing_url_punctuation_separately(
+    llm_module: types.ModuleType,
+) -> None:
+    # The URL weighs 23; the sentence punctuation after it is ordinary text,
+    # exactly as workflow.count_tweet_chars charges it.
+    assert llm_module.x_weighted_length("x" * 256 + " https://example.com.") == 281
+    assert llm_module.x_weighted_length("x" * 256 + " https://example.com/a.") == 281
+    assert llm_module.x_weighted_length("(see https://example.com/a),") == 5 + 23 + 2
+    assert llm_module.x_weighted_length("x" * 256 + " https://example.com") == 280
+
+
+def test_quote_with_a_reply_target_still_needs_the_original_checks(
+    llm_module: types.ModuleType,
+) -> None:
+    # Draft.to_dict() emits both keys; publication drops in_reply_to for a quote.
+    draft = {"type": "reply", "in_reply_to": "123", "quote_tweet_id": "456"}
+    assert llm_module.needs_original_checks(draft)
+    assert not llm_module.needs_original_checks({"type": "reply", "in_reply_to": "123"})
+
+
+def test_review_prompt_carries_only_the_latest_prior_reviews(
+    llm_module: types.ModuleType,
+) -> None:
+    history = [{"text": f"edit-{i}-marker"} for i in range(10)]
+    draft = {
+        "text": "A post.",
+        "type": "tweet",
+        "context": {},
+        "review_history": history,
+    }
+    prompt = llm_module.create_review_prompt(draft, {"review": {"required_checks": []}})
+    assert "edit-9-marker" in prompt and "edit-7-marker" in prompt
+    assert "edit-6-marker" not in prompt

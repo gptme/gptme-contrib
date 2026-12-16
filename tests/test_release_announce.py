@@ -146,7 +146,7 @@ def test_compose_fits_and_headlines():
     text = ra.compose_announcement("v0.33.0", NOTES, "gptme/gptme")
     assert text.startswith("gptme v0.33.0 is out")
     assert len(text) <= ra.MAX_TWEET
-    assert "add `gptme explain`" in text
+    assert "Release notes in the reply." in text
     assert "—" not in text, "em dash bullets render wide and read as an AI tell"
 
 
@@ -160,8 +160,8 @@ def test_bullet_emoji_matches_vibe_and_has_default():
 def test_compose_items_use_emoji_not_dashes():
     body = "* feat: add MCP plugin support\n* feat: speed up cache\n"
     text = ra.compose_announcement("v1.0.0", body, "gptme/gptme")
-    assert "🔌 add MCP plugin support" in text
-    assert "⚡ speed up cache" in text
+    assert "Release notes in the reply." in text
+    assert "MCP plugin support" not in text
     assert "—" not in text and "–" not in text
 
 
@@ -175,8 +175,8 @@ def test_emoji_bullets_preserve_features_at_character_limit(topic):
 
     text = ra.compose_announcement("v1.0.0", body, "gptme/gptme")
 
-    assert len(text) == ra.MAX_TWEET
-    assert all(feature in text for feature in features)
+    assert len(text) <= ra.MAX_TWEET
+    assert not any(feature in text for feature in features)
     assert "—" not in text
 
 
@@ -1366,3 +1366,83 @@ def test_main_retries_known_unsent_step_without_reposting_completed_steps(
     assert not any(field.endswith("_pending_at") for field in record)
     assert ra.main() == 0
     assert len(retry_calls) == len(steps) - len(completed)
+
+
+def test_release_editorial_benefit_beats_changelog_order():
+    body = (
+        NOTES
+        + "\n## User benefit\nAsk a second model for an opinion without leaving your coding agent.\n\n## Details\nOther notes.\n"
+    )
+    text = ra.compose_announcement("v0.39.0", body, "gptme/gptme")
+    assert "Ask a second model" in text
+    assert "add `gptme explain`" not in text
+    assert len(text) <= ra.MAX_TWEET
+
+
+def test_release_without_verified_benefit_uses_factual_fallback():
+    text = ra.compose_announcement("v0.39.0", NOTES, "gptme/gptme")
+    assert text == "gptme v0.39.0 is out 🎉\n\nRelease notes in the reply."
+
+
+def test_oversized_editorial_benefit_is_not_truncated_mid_claim():
+    text = ra.compose_announcement(
+        "v0.39.0", "## User benefit\n" + "Long benefit. " * 60, "gptme/gptme"
+    )
+    assert text.endswith("Release notes in the reply.")
+
+
+def test_wide_character_benefit_is_measured_by_x_weight():
+    # 140 CJK characters pass len() but exceed 280 once X weighs them as two.
+    text = ra.compose_announcement(
+        "v0.39.0", "## User benefit\n" + "界" * 140, "gptme/gptme"
+    )
+    assert text.endswith("Release notes in the reply.")
+    assert ra.weighted_length("界🎉") == 4
+    assert ra.weighted_length("a\u2014b") == 3
+    assert ra.weighted_length("see https://example.com/" + "x" * 80) == 27
+
+
+def test_weighted_length_charges_trailing_url_punctuation():
+    assert ra.weighted_length("see https://example.com.") == 4 + 23 + 1
+    text = ra.compose_announcement(
+        "v1.0.0",
+        "## User benefit\n" + "a" * 222 + " https://example.com" + "." * 20,
+        "gptme/gptme",
+    )
+    assert ra.weighted_length(text) <= 280
+    assert text.endswith("Release notes in the reply.")
+
+
+def test_empty_release_benefit_uses_factual_fallback():
+    text = ra.compose_announcement(
+        "v0.39.0", "## User benefit\n\n## Details\nOnly fixes.", "gptme/gptme"
+    )
+    assert text.endswith("Release notes in the reply.")
+
+
+def test_discord_fallback_does_not_promise_nonexistent_reply(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ra, "load_state", lambda: {})
+    sent = []
+
+    def discord(args, state, key, record, text):
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(ra, "_discord_step", discord)
+    args = SimpleNamespace(
+        repo="gptme/gptme",
+        force=False,
+        discord_channel=["123"],
+        dry_run=False,
+        skip_x=True,
+    )
+    rel = {
+        "tagName": "v0.39.0",
+        "body": NOTES,
+        "url": "https://github.com/gptme/gptme/releases/tag/v0.39.0",
+    }
+    assert ra._main(args, rel) == 0
+    assert "in the reply" not in sent[0]
+    assert rel["url"] in sent[0]

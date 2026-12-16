@@ -103,6 +103,32 @@ _CLIFF_LINK_TRAIL_RE = re.compile(r"\s+\(\[(?:#\d+|`[0-9a-f]{7,40}`)\]\([^)\s]*\
 
 MAX_TWEET = 270  # headroom under 280
 
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def weighted_length(text: str) -> int:
+    """X's weighted length: URLs weigh 23; code points outside X's weight-1
+    ranges weigh 2. ``len()`` undercounts CJK and emoji; emoji ZWJ sequences
+    are charged per code point here, which overcounts, never undercounts.
+    """
+    urls = _URL_RE.findall(text)
+    # Trailing sentence punctuation is ordinary text, charged on top of the 23.
+    rest = _URL_RE.sub(
+        lambda m: m.group(0)[len(m.group(0).rstrip(".,!?);:>\"'")) :], text
+    )
+    return 23 * len(urls) + sum(
+        1
+        if (
+            ord(char) <= 0x10FF
+            or 0x2000 <= ord(char) <= 0x200D
+            or 0x2010 <= ord(char) <= 0x201F
+            or 0x2032 <= ord(char) <= 0x2037
+        )
+        else 2
+        for char in rest
+    )
+
+
 # X rejects a quote-tweet when the quoting account is neither the author of nor
 # mentioned in the quoted post. Every cross-account announcement hits this, so
 # it is a permanent property of the lane rather than a transient failure.
@@ -309,17 +335,17 @@ def bullet_emoji(feature: str) -> str:
 
 def compose_announcement(tag: str, body: str, repo: str) -> str:
     version = tag.lstrip("v")
-    feats = extract_features(body)
     header = f"{product_name(repo)} v{version} is out 🎉"
-    if not feats:
-        return f"{header}\n\nRelease notes in the reply."
-    lines = [header, ""]
-    for f in feats:
-        candidate = lines + [f"{bullet_emoji(f)} {f}"]
-        if len("\n".join(candidate)) > MAX_TWEET:
-            break
-        lines = candidate
-    return "\n".join(lines)
+    # Release-author editorial copy, not a model's guess at which five commit
+    # subjects matter. Missing/oversized copy keeps the factual fallback.
+    benefit = re.search(
+        r"^## User benefit[^\S\n]*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL
+    )
+    if benefit:
+        text = f"{header}\n\n{benefit.group(1).strip()}"
+        if benefit.group(1).strip() and weighted_length(text) <= MAX_TWEET:
+            return text
+    return f"{header}\n\nRelease notes in the reply."
 
 
 def compose_quote(tag: str, repo: str) -> str:
@@ -541,7 +567,9 @@ def _main(args: argparse.Namespace, rel: dict) -> int:
     record = state.get(key, {}) if not args.force else {}
     discord_ok = True
     if args.discord_channel and not args.dry_run:
-        text = f"{compose_announcement(tag, rel.get('body', ''), args.repo)}\n\n{rel['url']}"
+        announcement = compose_announcement(tag, rel.get("body", ""), args.repo)
+        announcement = announcement.removesuffix("\n\nRelease notes in the reply.")
+        text = f"{announcement}\n\n{rel['url']}"
         if not _discord_step(args, state, key, record, text):
             # Discord is an independent channel: a failure here must not
             # suppress the X announcement. Record it so the exit code still
