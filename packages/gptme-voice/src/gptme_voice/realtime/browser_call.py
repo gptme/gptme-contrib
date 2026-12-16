@@ -32,6 +32,7 @@ from . import gateway as _gw
 from . import server as _srv
 from .call_scoped_lookup import (
     CallScopedLookup,
+    call_scoped_enabled,
     maybe_wrap_lookup_runner,
     receipt_dir_for,
 )
@@ -201,7 +202,9 @@ async def _handle_browser_call(
     call_scoped_browser = (
         gateway is None
         and bool(server.browser_secret)
-        and os.environ.get("GPTME_VOICE_LOOKUP_MODE") == "call_scoped"
+        # Same parsing as the adapter (strip + lower), so a call that gets a
+        # CallScopedLookup also gets the resumable transport that keeps it.
+        and call_scoped_enabled()
     )
     if call_scoped_browser and (resume_token := str(query_params.get("resume") or "")):
         await _rejoin(server, websocket, resume_token)

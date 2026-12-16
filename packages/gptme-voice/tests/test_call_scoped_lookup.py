@@ -1294,3 +1294,43 @@ def test_inspection_prefers_memory_after_completion_write_failure(
             adapter.close()
 
     asyncio.run(run())
+
+
+def test_cancelled_complete_active_hangup_reraises_after_cancelling_inner(
+    tmp_path: Path,
+) -> None:
+    """Shutdown cancelling the hangup must not be swallowed.
+
+    Only the grace timeout is absorbed; an outer cancel cancels the active
+    lookup and then propagates, so the awaiting handler sees it too.
+    """
+    started = asyncio.Event()
+    inner_cancelled = asyncio.Event()
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            inner_cancelled.set()
+            raise
+        return ToolResult(success=True, output="never")  # pragma: no cover
+
+    adapter = _adapter(
+        tmp_path, inner, policy=HangupPolicy.COMPLETE_ACTIVE, hangup_grace_s=30.0
+    )
+
+    async def run():
+        active = asyncio.create_task(adapter("long"))
+        await started.wait()
+        hangup = asyncio.create_task(adapter.hangup())
+        await asyncio.sleep(0.01)
+        hangup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await hangup
+        await asyncio.wait_for(inner_cancelled.wait(), 1)
+        await asyncio.gather(active, return_exceptions=True)
+
+    asyncio.run(run())
