@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1880,6 +1881,8 @@ def test_live_tip_lookup_never_prompts_over_ssh(
         "MASS_DELETE_COMMIT_RANGE_LIMIT": "2",
         "MASS_DELETE_THRESHOLD": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        # A host /etc/gitconfig core.sshCommand would bypass the fake ssh.
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_SSH_COMMAND": "",
         "GIT_SSH": "",
         "GIT_SSH_VARIANT": "",
@@ -1928,6 +1931,8 @@ def test_live_tip_lookup_options_beat_conflicting_user_options(
         "MASS_DELETE_COMMIT_RANGE_LIMIT": "2",
         "MASS_DELETE_THRESHOLD": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        # A host /etc/gitconfig core.sshCommand would bypass the fake ssh.
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_SSH_COMMAND": "",
         "GIT_SSH": "",
         "GIT_SSH_VARIANT": "",
@@ -1951,3 +1956,31 @@ def test_live_tip_lookup_options_beat_conflicting_user_options(
         name = ours.split("=")[0]
         first = next(a for a in args if a.startswith(name + "="))
         assert first == ours, (name, args)
+
+
+def test_live_tip_lookup_is_bounded_without_timeout(tmp_path: Path) -> None:
+    """No timeout(1) (stock macOS): a watchdog still ends a hung lookup.
+
+    gptme-contrib#3299 review: sshd answers keepalives, so they miss a hung upload-pack.
+    """
+    repo, _server_url, _published = _repo_with_live_server(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "topic")
+    tip = _commit(repo, "new.txt")
+    bin_dir = tmp_path / "bin"  # the host PATH, minus timeout(1)
+    bin_dir.mkdir()
+    for directory in filter(os.path.isdir, os.environ["PATH"].split(os.pathsep)):
+        for name in set(os.listdir(directory)) - {"timeout", "ssh"}:
+            if not (bin_dir / name).is_symlink():
+                (bin_dir / name).symlink_to(Path(directory) / name)
+    (bin_dir / "ssh").write_text("#!/bin/sh\nexec sleep 40\n")
+    (bin_dir / "ssh").chmod(0o755)
+    env = {"MASS_DELETE_COMMIT_RANGE_LIMIT": "2", "MASS_DELETE_THRESHOLD": "1"}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    env |= {"PATH": str(bin_dir)}
+    env |= {"GIT_SSH_COMMAND": "", "GIT_SSH": "", "MASS_DELETE_LS_REMOTE_TIMEOUT": "2"}
+    started = time.monotonic()
+    stdin = f"refs/heads/topic {tip} refs/heads/topic {ZERO}\n"
+    url = "ssh://git@example.invalid/repo.git"
+    proc = _run_hook(repo, stdin, "origin", url, env=env)
+    assert time.monotonic() - started < 20, proc.stderr
+    assert RANGE_BLOCKED in proc.stderr, proc.stderr
