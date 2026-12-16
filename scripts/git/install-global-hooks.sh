@@ -118,6 +118,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Absolute and lexically normal (symlinks kept): the walk-up check compares the
+# hooks' logical `cd ../../../..` against this path literally.
+INSTALL_ROOT="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$INSTALL_ROOT")"
+
 log() { printf '%s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
@@ -403,10 +407,54 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
-# Keep the installed source reachable even if its branch is later squashed.
+# --- 5. Verify the built tree BEFORE it goes live ---
+# core.hooksPath may already point here from an earlier --activate, so a tree
+# that fails verification must never replace the known-good install. Build it
+# beside the target (same parent, same depth) and check the walk-up the hooks
+# actually perform. `cd` is logical by default, so a symlinked path resolves to
+# the wrong root; this is the check that catches a silently skipped guard.
+NEW="$INSTALL_ROOT.new.$$"
+OLD="$INSTALL_ROOT.old.$$"
+trap 'rm -rf "$STAGE" "$NEW"' EXIT
+rm -rf "$NEW"
+mkdir -p "$(dirname "$INSTALL_ROOT")"
+cp -a "$STAGE" "$NEW"
+verify_tree() {  # ROOT
+    local root="$1" hooks resolved
+    hooks="$root/$HOOKS_SUBDIR"
+    resolved="$(cd "$hooks/../../../.." && pwd)"
+    [ "$resolved" = "$root" ] \
+        || die "walk-up check failed: hooks resolve contrib root to '$resolved', expected '$root'"
+    [ -f "$resolved/scripts/git/guard-mass-delete.sh" ] \
+        || die "mass-delete guard not reachable from installed hooks"
+    [ -f "$hooks/../allowed-repos.conf" ] \
+        || die "allowed-repos.conf not reachable from installed hooks"
+    [ -x "$resolved/scripts/hooks/worktree-push-guard" ] \
+        || die "worktree push guard not reachable from installed hooks"
+    [ -x "$resolved/scripts/hooks/disarm_auto_merge.py" ] \
+        || die "auto-merge disarm not reachable from installed hooks"
+    [ -f "$resolved/scripts/git/direct-publish-policy.py" ] \
+        || die "direct-publish policy checker not reachable from installed hooks"
+    python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import gptme_coordination.worktree_guard' \
+        "$resolved/packages/gptme-coordination/src" \
+        || die "worktree push guard package not importable from installed hooks"
+}
+verify_tree "$NEW"
+log "verified: guards + allowed-repos.conf reachable via the hooks' own path walk"
+
+# --- 6. Atomic swap, then keep the installed sources reachable ---
+if [ -d "$INSTALL_ROOT" ]; then
+    mv "$INSTALL_ROOT" "$OLD"
+fi
+mv "$NEW" "$INSTALL_ROOT"
+rm -rf "$OLD"
+log "installed $FROM_REF ($SOURCE_SHA) -> $INSTALL_ROOT"
+HOOKS_DIR="$INSTALL_ROOT/$HOOKS_SUBDIR"
+
+# Retention refs keep each overlay commit alive even if its branch is squashed.
 if [ -n "$SESSION_HOOK_SHA" ]; then
     git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/session-trailer" "$SESSION_HOOK_SHA"
-elif [ "$DROP_SESSION_HOOK" -eq 1 ]; then
+elif [ "$DROP_SESSION_HOOK" -eq 1 ] && [ -n "$WORKSPACE_DIR" ]; then
     git -C "$WORKSPACE_DIR" update-ref -d "$REF_NAMESPACE/session-trailer" >/dev/null 2>&1 || true
 fi
 if [ -n "$PUBLISH_POLICY_SHA" ]; then
@@ -415,41 +463,6 @@ fi
 if [ -n "$ALLOWED_REPOS_SHA" ]; then
     git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/allowed-repos" "$ALLOWED_REPOS_SHA"
 fi
-
-# --- 5. Atomic swap: build beside the target, then rename ---
-NEW="$INSTALL_ROOT.new.$$"
-OLD="$INSTALL_ROOT.old.$$"
-rm -rf "$NEW"
-mkdir -p "$(dirname "$INSTALL_ROOT")"
-cp -a "$STAGE" "$NEW"
-if [ -d "$INSTALL_ROOT" ]; then
-    mv "$INSTALL_ROOT" "$OLD"
-fi
-mv "$NEW" "$INSTALL_ROOT"
-rm -rf "$OLD"
-log "installed $FROM_REF ($SOURCE_SHA) -> $INSTALL_ROOT"
-
-# --- 6. Verify the walk-up the hooks actually perform ---
-# `cd` is logical by default, so a symlinked path resolves to the wrong root.
-# This is the check that would have caught the guard being silently skipped.
-HOOKS_DIR="$INSTALL_ROOT/$HOOKS_SUBDIR"
-resolved="$(cd "$HOOKS_DIR/../../../.." && pwd)"
-[ "$resolved" = "$INSTALL_ROOT" ] \
-    || die "walk-up check failed: hooks resolve contrib root to '$resolved', expected '$INSTALL_ROOT'"
-[ -f "$resolved/scripts/git/guard-mass-delete.sh" ] \
-    || die "mass-delete guard not reachable from installed hooks"
-[ -f "$HOOKS_DIR/../allowed-repos.conf" ] \
-    || die "allowed-repos.conf not reachable from installed hooks"
-[ -x "$resolved/scripts/hooks/worktree-push-guard" ] \
-    || die "worktree push guard not reachable from installed hooks"
-[ -x "$resolved/scripts/hooks/disarm_auto_merge.py" ] \
-    || die "auto-merge disarm not reachable from installed hooks"
-[ -f "$resolved/scripts/git/direct-publish-policy.py" ] \
-    || die "direct-publish policy checker not reachable from installed hooks"
-python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import gptme_coordination.worktree_guard' \
-    "$resolved/packages/gptme-coordination/src" \
-    || die "worktree push guard package not importable from installed hooks"
-log "verified: guards + allowed-repos.conf reachable via the hooks' own path walk"
 
 if [ "$ACTIVATE" -eq 1 ]; then
     git config --global core.hooksPath "$HOOKS_DIR"

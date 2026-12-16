@@ -100,6 +100,22 @@ def git(repo: Path, *args: str) -> str | None:
     return out.stdout
 
 
+def blob_sha256(repo: Path, spec: str) -> str | None:
+    """sha256 of a blob's raw bytes, matching the installer's sha256sum.
+
+    Decoding as text would translate CR bytes and crash on non-UTF-8 content.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "show", spec],
+            capture_output=True,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    return hashlib.sha256(out.stdout).hexdigest()
+
+
 def enclosing_worktree(path: Path) -> Path | None:
     """Return the git working tree containing path, if any.
 
@@ -135,10 +151,10 @@ def overlay_provenance(manifest: dict, key: str) -> str | None:
     commit = git(WORKSPACE_DIR, "rev-parse", "--verify", f"{sha}^{{commit}}")
     if commit is None or commit.strip() != sha:
         return f"{label} source commit is unavailable: {sha}"
-    blob = git(WORKSPACE_DIR, "show", f"{sha}:{source_path}")
-    if blob is None:
+    blob_hash = blob_sha256(WORKSPACE_DIR, f"{sha}:{source_path}")
+    if blob_hash is None:
         return f"{label} source is missing at {sha}:{source_path}"
-    if hashlib.sha256(blob.encode()).hexdigest() != manifest.get("files", {}).get(dest):
+    if blob_hash != manifest.get("files", {}).get(dest):
         return f"{label} manifest hash differs from the recorded immutable source"
     return None
 
@@ -267,7 +283,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 findings.append(("WARN", problem))
     # A workspace's committed allowlist is the policy; contrib ships a template.
     committed_allowlist = (
-        git(WORKSPACE_DIR, "show", f"HEAD:{table['allowed_repos'][0]}")
+        blob_sha256(WORKSPACE_DIR, f"HEAD:{table['allowed_repos'][0]}")
         if WORKSPACE_DIR is not None
         else None
     )
@@ -275,8 +291,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
     if (
         committed_allowlist is not None
         and installed_allowlist is not None
-        and hashlib.sha256(committed_allowlist.encode()).hexdigest()
-        != installed_allowlist
+        and committed_allowlist != installed_allowlist
     ):
         findings.append(
             (
@@ -290,13 +305,13 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             continue
         if rel in pinned or Path(rel).name in unversioned:
             continue
-        blob = git(CONTRIB_DIR, "show", f"origin/master:{rel}")
-        if blob is None:
+        blob_hash = blob_sha256(CONTRIB_DIR, f"origin/master:{rel}")
+        if blob_hash is None:
             findings.append(
                 ("WARN", f"{rel} is installed but no longer exists on contrib master")
             )
             continue
-        if hashlib.sha256(blob.encode()).hexdigest() != installed_hash:
+        if blob_hash != installed_hash:
             findings.append(
                 (
                     "WARN",
@@ -307,9 +322,9 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
     # 6. Deviations we chose, which should not become permanent.
     for pin in manifest.get("pins", []):
         rel, ref = pin.split("=", 1)
-        blob = git(CONTRIB_DIR, "show", f"origin/master:{rel}")
+        blob_hash = blob_sha256(CONTRIB_DIR, f"origin/master:{rel}")
         installed = manifest["files"].get(rel)
-        if blob is not None and hashlib.sha256(blob.encode()).hexdigest() == installed:
+        if blob_hash is not None and blob_hash == installed:
             findings.append(
                 (
                     "WARN",

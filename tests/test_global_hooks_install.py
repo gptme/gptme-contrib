@@ -46,6 +46,8 @@ def commit(repo: Path) -> str:
 def installation(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # Agent environments export it; tests that omit --workspace must not see it.
+    monkeypatch.delenv("WORKSPACE_DIR", raising=False)
     bob = tmp_path / "bob"
     contrib = tmp_path / "contrib"
     for repo in (bob, contrib):
@@ -461,3 +463,34 @@ def test_recorded_overlay_is_not_verified_without_its_workspace(
     result = install(workspace=None)
     assert result.returncode != 0
     assert "must come from this workspace" in result.stderr
+
+
+def test_failed_verification_keeps_the_previous_install_live(installation, tmp_path):
+    _, contrib, _, installed, install, checker = installation
+    assert install("--activate").returncode == 0
+    before = json.loads((installed / "manifest.json").read_text())["source_sha"]
+    disarm = contrib / "scripts/hooks/disarm_auto_merge.py"
+    disarm.chmod(0o644)
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    result = install()
+    assert result.returncode != 0
+    assert "auto-merge disarm not reachable" in result.stderr
+    # The known-good tree is still the one core.hooksPath points at.
+    assert json.loads((installed / "manifest.json").read_text())["source_sha"] == before
+    assert os.access(installed / "scripts/hooks/disarm_auto_merge.py", os.X_OK)
+    assert [p.name for p in tmp_path.iterdir() if ".new." in p.name] == []
+
+
+def test_relative_install_root_passes_the_walk_up(installation, tmp_path):
+    _, _, _, _, install, _ = installation
+    result = install("--install-root", "./rel/hooks/")
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "rel/hooks" / HOOK).is_file()
+
+
+def test_drift_hashes_raw_bytes(installation):
+    _, contrib, _, installed, install, checker = installation
+    (contrib / HOOK).write_bytes(b"#!/bin/sh\r\necho crlf\r\n\xff\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    assert install("--activate").returncode == 0
+    assert checker.check(installed)[0] == []
