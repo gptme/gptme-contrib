@@ -63,8 +63,15 @@ URL_TRAILING_PUNCT = ".,!?);:>\"'"
 
 
 def needs_original_checks(draft: Dict) -> bool:
-    """A draft without a reply target publishes as an original, whatever its type."""
-    return draft.get("type") != "reply" or not draft.get("in_reply_to")
+    """A draft without a reply target publishes as an original, whatever its type.
+
+    A quote wins over a reply target at publication (the target is dropped), so
+    it is an original too."""
+    return (
+        bool(draft.get("quote_tweet_id"))
+        or draft.get("type") != "reply"
+        or not draft.get("in_reply_to")
+    )
 
 
 def x_weighted_length(text: str) -> int:

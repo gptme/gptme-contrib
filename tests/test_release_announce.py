@@ -1402,6 +1402,17 @@ def test_wide_character_benefit_is_measured_by_x_weight():
     assert ra.weighted_length("see https://example.com/" + "x" * 80) == 27
 
 
+def test_weighted_length_charges_trailing_url_punctuation():
+    assert ra.weighted_length("see https://example.com.") == 4 + 23 + 1
+    text = ra.compose_announcement(
+        "v1.0.0",
+        "## User benefit\n" + "a" * 222 + " https://example.com" + "." * 20,
+        "gptme/gptme",
+    )
+    assert ra.weighted_length(text) <= 280
+    assert text.endswith("Release notes in the reply.")
+
+
 def test_empty_release_benefit_uses_factual_fallback():
     text = ra.compose_announcement(
         "v0.39.0", "## User benefit\n\n## Details\nOnly fixes.", "gptme/gptme"

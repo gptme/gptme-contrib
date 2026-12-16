@@ -1405,6 +1405,15 @@ def test_x_weighted_length_charges_trailing_url_punctuation_separately(
     assert llm_module.x_weighted_length("x" * 256 + " https://example.com") == 280
 
 
+def test_quote_with_a_reply_target_still_needs_the_original_checks(
+    llm_module: types.ModuleType,
+) -> None:
+    # Draft.to_dict() emits both keys; publication drops in_reply_to for a quote.
+    draft = {"type": "reply", "in_reply_to": "123", "quote_tweet_id": "456"}
+    assert llm_module.needs_original_checks(draft)
+    assert not llm_module.needs_original_checks({"type": "reply", "in_reply_to": "123"})
+
+
 def test_review_prompt_carries_only_the_latest_prior_reviews(
     llm_module: types.ModuleType,
 ) -> None:

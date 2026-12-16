@@ -112,7 +112,10 @@ def weighted_length(text: str) -> int:
     are charged per code point here, which overcounts, never undercounts.
     """
     urls = _URL_RE.findall(text)
-    rest = _URL_RE.sub("", text)
+    # Trailing sentence punctuation is ordinary text, charged on top of the 23.
+    rest = _URL_RE.sub(
+        lambda m: m.group(0)[len(m.group(0).rstrip(".,!?);:>\"'")) :], text
+    )
     return 23 * len(urls) + sum(
         1
         if (
