@@ -721,3 +721,76 @@ def test_spools_of_other_sessions_are_left_alone(tmp_path, monkeypatch):
     mine.write_text(json.dumps({"session_id": "sid", "transcript_path": None}))
     hook.worker(str(mine))
     assert other.exists() and not mine.exists()
+
+
+def test_partially_written_spool_is_skipped_then_processed(tmp_path, monkeypatch):
+    t, _, second = _answer_transcript(tmp_path, records.marker("r-pw"))
+    records.save(
+        {
+            "id": "r-pw",
+            "created_at": 1,
+            "text": "q",
+            "status": "queued",
+            "session_id": "sid",
+        }
+    )
+    notes: list = []
+    monkeypatch.setattr(actions, "notify", lambda rec, title, msg: notes.append(msg))
+    monkeypatch.setattr(
+        "gptme_session_adapters.live.find_live_session", lambda **kw: None
+    )
+    full = json.dumps(
+        {"session_id": "sid", "transcript_path": str(t), "_transcript_size": second}
+    )
+    partial = _spool_path(1)
+    partial.write_text(full[: len(full) // 2])  # a writer still in flight
+    trigger = _spool_path(2)
+    trigger.write_text(json.dumps({"session_id": "sid", "transcript_path": None}))
+    hook.worker(str(trigger))
+    assert partial.exists()  # young and unreadable: skipped, not deleted
+    rec = records.load("r-pw")
+    assert rec is not None and rec["status"] == "queued"
+    partial.write_text(full)  # the write completes
+    trigger2 = _spool_path(3)
+    trigger2.write_text(json.dumps({"session_id": "sid", "transcript_path": None}))
+    hook.worker(str(trigger2))
+    done = records.load("r-pw")
+    assert done is not None and done["status"] == "answered" and notes == ["answer B"]
+    assert not partial.exists()
+
+
+def test_old_unreadable_spool_is_dropped(monkeypatch):
+    import os as _os
+
+    monkeypatch.setattr(
+        "gptme_session_adapters.live.find_live_session", lambda **kw: None
+    )
+    junk = _spool_path(1)
+    junk.write_text('{"session_id": "sid", "transcr')
+    old = junk.stat().st_mtime - hook.UNREADABLE_SPOOL_GRACE_S - 1
+    _os.utime(junk, (old, old))
+    trigger = _spool_path(2)
+    trigger.write_text(json.dumps({"session_id": "sid", "transcript_path": None}))
+    hook.worker(str(trigger))
+    assert not junk.exists() and not trigger.exists()
+
+
+def test_spool_temp_name_never_matches_the_drain_glob(tmp_path, monkeypatch):
+    """turn_end writes through write_json_atomic: its temp file must not be
+    picked up by the drainer while it is being written."""
+    from gptme_session_adapters import inbox
+
+    spool = config.state_dir() / "spool"
+    spool.mkdir(exist_ok=True)
+    seen: list = []
+    real_replace = inbox.os.replace
+
+    def look_before_rename(src, dst):
+        seen.extend(p.name for p in spool.glob("*.sid.*.json"))
+        return real_replace(src, dst)
+
+    target = _spool_path(7)
+    with monkeypatch.context() as mp:
+        mp.setattr(inbox.os, "replace", look_before_rename)
+        inbox.write_json_atomic(target, {"session_id": "sid"})
+    assert seen == [] and target.exists()

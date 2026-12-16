@@ -22,6 +22,8 @@ import sys
 import time
 from pathlib import Path
 
+from gptme_session_adapters.inbox import write_json_atomic
+
 from . import config
 
 LOCK_STALE_S = 300
@@ -50,7 +52,9 @@ def turn_end(stdin_text: str) -> int:
             spool
             / f"{time.time_ns():020d}.{_safe(str(payload['session_id']))}.{os.getpid()}.json"
         )
-        f.write_text(json.dumps(payload))
+        # Atomic: a temp name the drainer's glob never matches, then rename, so
+        # a worker never reads a half-written Stop.
+        write_json_atomic(f, payload)
         log = open(config.state_dir() / "worker.log", "a")
         subprocess.Popen(
             [sys.executable, "-m", "gptme_session_router", "worker", str(f)],
@@ -108,6 +112,7 @@ def _routed_turn(
 
 
 TURN_LOCK_WAIT_S = 30.0
+UNREADABLE_SPOOL_GRACE_S = 10.0
 
 
 def _safe(sid: str) -> str:
@@ -194,7 +199,15 @@ def _drain_spools(sid: str) -> dict | None:
         try:
             payload = json.loads(f.read_text())
         except (OSError, ValueError):
-            f.unlink(missing_ok=True)  # unreadable: nothing to process
+            # Writers are atomic, but never delete what might still be in
+            # flight: a young unreadable spool is left for the next drain.
+            try:
+                young = time.time() - f.stat().st_mtime < UNREADABLE_SPOOL_GRACE_S
+            except OSError:
+                continue
+            if not young:
+                print(f"dropping unreadable spool {f.name}", file=sys.stderr)
+                f.unlink(missing_ok=True)
             continue
         if not isinstance(payload, dict) or payload.get("session_id") != sid:
             continue
