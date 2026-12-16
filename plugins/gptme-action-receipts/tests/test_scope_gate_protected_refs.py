@@ -312,6 +312,12 @@ def test_other_config_sources_needing_expansion_are_unresolved(feature, command)
     assert _decide(command.replace("$M", "simple"), feature).violation is None
 
 
+def test_expanded_config_cannot_hide_a_config_forced_push(feature):
+    _git(feature, "config", "remote.origin.push", "+HEAD:main")
+    decision = _decide('git -c user.name="$USER" push origin', feature)
+    assert decision.violation and "unresolved" in decision.violation
+
+
 def test_force_push_from_not_yet_created_checkout_is_unresolved(feature, tmp_path):
     future = tmp_path / "not-created"
     command = (

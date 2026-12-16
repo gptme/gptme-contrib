@@ -123,9 +123,11 @@ under `push.default=upstream` a bare branch name is judged as itself and as the
 branch it tracks (`heads/main` is `refs/heads/main`). A
 destination the gate cannot determine (a glob refspec, `$VAR`, detached HEAD,
 `--all`/`--branches`/`--mirror`, `push.default=matching`, a `remote.<name>.push`
-refspec, a `--config-env` variable or `git config` call it cannot read, or
-command-text config arguments needing shell expansion on a push the command
-forces) is denied in `block` mode like an unresolved repo. This includes a
+refspec, or a `--config-env` variable or `git config` call it cannot read on a
+push the command forces) is denied in `block` mode like an unresolved repo.
+Command-text config arguments needing shell expansion are also unresolved,
+even without a force flag, since the config may itself force the push.
+The unreadable-config restriction includes a
 concrete checkout path that does not exist yet (create the checkout in a
 separate call before pushing, or give an explicit `src:dst` refspec).
 One case is judged on its name alone: a bare branch name pushed from a directory

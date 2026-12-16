@@ -596,6 +596,10 @@ class _GitUnknown(Exception):
     """A setting the push destination depends on could not be read."""
 
 
+class _GitConfigExpansion(_GitUnknown):
+    """Command config is unknown and may itself turn on force pushing."""
+
+
 def _git_config(
     git_args: list[str], key: str, *, all_values: bool = False
 ) -> list[str]:
@@ -860,9 +864,10 @@ def _git_ref_action(
     try:
         return _resolve_ref_actions(words, cwd, env)
     except _GitUnknown as e:
-        # Fail closed for a push the command itself forces; one that only a
-        # setting could force stays as the repo gate judged it.
-        if _args_force(words):
+        # Fail closed for explicit force or unexpanded command config, which
+        # may itself force the push. Other unreadable settings retain the
+        # repo-gate verdict when the command has no force marker.
+        if _args_force(words) or isinstance(e, _GitConfigExpansion):
             return [(_REFS_KEY, _UNRESOLVED.format(str(e)))]
         return []
 
@@ -899,7 +904,7 @@ def _resolve_ref_actions(
     # All command-text config sources need the same check as --config-env:
     # passing unexpanded text to our git does not reveal the shell's value.
     if any("$" in arg or "`" in arg for arg in config_args):
-        raise _GitUnknown("git config argument needs shell expansion")
+        raise _GitConfigExpansion("git config argument needs shell expansion")
     positionals: list[str] = []
     skip = False
     for a in args:
@@ -980,7 +985,7 @@ def _config_env_arg(spec: str, env: dict[str, str]) -> list[str]:
     if var in env and ("$" in value or "`" in value):
         # The walk stores assignments unexpanded (``PD=$MODE``); the shell
         # expands them before git sees the value, so it is not known here.
-        raise _GitUnknown(f"--config-env {spec} (value needs shell expansion)")
+        raise _GitConfigExpansion(f"--config-env {spec} (value needs shell expansion)")
     return ["-c", f"{name}={value}"]
 
 
