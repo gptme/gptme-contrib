@@ -886,6 +886,28 @@ def test_reviewer_receives_authored_followups_not_only_aggregate_counts(
     assert "unsupported claim" in prompt
 
 
+@pytest.mark.parametrize(
+    ("in_reply_to", "quote_tweet_id", "expect_note"),
+    [("111", "222", True), ("111", None, False), (None, "222", False)],
+)
+def test_review_prompt_says_quote_overrides_reply_only_when_both_set(
+    llm_module: types.ModuleType,
+    in_reply_to: str | None,
+    quote_tweet_id: str | None,
+    expect_note: bool,
+) -> None:
+    draft: dict[str, Any] = {
+        "text": "Quoting this.",
+        "type": "reply",
+        "in_reply_to": in_reply_to,
+        "quote_tweet_id": quote_tweet_id,
+        "context": {},
+    }
+    prompt = llm_module.create_review_prompt(draft, {"review": {"required_checks": []}})
+    note = "ignores in_reply_to; judge the draft as a quote"
+    assert (note in prompt) is expect_note
+
+
 @pytest.mark.parametrize("key", ["natural_writing_style", "Natural Writing Style"])
 def test_explicit_style_decision_accepts_normal_criterion_key_formats(
     llm_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, key: str

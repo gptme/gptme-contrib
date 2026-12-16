@@ -543,6 +543,7 @@ def create_review_prompt(draft: Dict, config: Dict) -> str:
     # (workflow._create_tweet_kwargs), so compare against that one.
     stale_context = False
     target = draft.get("quote_tweet_id") or draft.get("in_reply_to")
+    both_targets = bool(draft.get("quote_tweet_id") and draft.get("in_reply_to"))
     if isinstance(ctx, dict) and target:
         captured = ctx.get("original_tweet")
         captured_id = captured.get("id") if isinstance(captured, dict) else None
@@ -587,6 +588,7 @@ Authored thread follow-ups: {json.dumps(draft.get("thread") or [])}
 Type: {draft["type"]}
 Reply target (in_reply_to): {json.dumps(draft.get("in_reply_to"))}
 Quote target (quote_tweet_id): {json.dumps(draft.get("quote_tweet_id"))}
+{"NOTE: both targets are set, but publication posts a quote of quote_tweet_id and ignores in_reply_to; judge the draft as a quote, not as a reply." if both_targets else ""}
 {"NOTE: the saved original_tweet context belongs to a different tweet than the reply/quote target and was removed; the target conversation is unseen, so do not approve a draft that depends on it." if stale_context else ""}
 Context: {json.dumps(ctx if isinstance(ctx, dict) else draft.get("context", {}), indent=2)}
 Prior reviews (latest {PROMPT_REVIEW_HISTORY}): {json.dumps((draft.get("review_history") or [])[-PROMPT_REVIEW_HISTORY:], indent=2)}
