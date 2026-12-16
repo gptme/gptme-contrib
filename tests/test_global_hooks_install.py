@@ -1099,6 +1099,44 @@ def test_checker_compares_against_the_recorded_source_ref(installation):
     assert findings == [], findings
 
 
+def test_pin_on_a_tag_install_reports_when_the_fix_lands_on_master(installation):
+    """The pin check asks whether the fix reached master, not the frozen tag."""
+    _, contrib, _, installed, install, checker = installation
+    git(contrib, "tag", "v1")
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho fix\n")
+    fix = commit(contrib)
+    result = install(
+        "--from-ref", "v1", "--pin", f"{HOOKS}/pre-push={fix}", "--activate"
+    )
+    assert result.returncode == 0, result.stderr
+    findings, _ = checker.check(installed)
+    assert any("pinned to unmerged" in m for _, m in findings), findings
+
+    git(contrib, "update-ref", "refs/remotes/origin/master", fix)
+    findings, _ = checker.check(installed)
+    messages = [m for _, m in findings]
+    assert any("pin no longer needed" in m for m in messages), messages
+    assert not any("pinned to unmerged" in m for m in messages), messages
+    # v1 still holds the old blob: dropping the pin and reinstalling from v1
+    # would revert the fix, so the advice must say to move the install ref.
+    advice = next(m for m in messages if "pin no longer needed" in m)
+    assert "reinstall from origin/master, not v1" in advice, advice
+
+
+def test_checker_falls_back_to_master_when_the_source_ref_is_gone(installation):
+    """A deleted install branch is one warning, not a false 'removed upstream' per file."""
+    _, contrib, _, installed, install, checker = installation
+    git(contrib, "branch", "fix/foo")
+    result = install("--from-ref", "fix/foo", "--activate")
+    assert result.returncode == 0, result.stderr
+    git(contrib, "branch", "-D", "fix/foo")
+    findings, _ = checker.check(installed)
+    assert len(findings) == 1, findings
+    level, message = findings[0]
+    assert level == "WARN"
+    assert "fix/foo" in message and "origin/master" in message
+
+
 def test_drop_session_hook_refuses_a_workspace_the_overlay_did_not_come_from(
     installation, tmp_path
 ):

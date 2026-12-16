@@ -1291,7 +1291,7 @@ def _gh_action(
 ) -> tuple[str, str | None] | None:
     if len(words) > 1 and words[1] == "api":
         return _gh_api_action(words[2:], cwd, env)
-    flag_repo, positionals, i = None, [], 1
+    flag_repo, positionals, flags, i = None, [], [], 1
     while i < len(words):
         word = words[i]
         opt, eq, value = word.partition("=")
@@ -1311,16 +1311,23 @@ def _gh_action(
                 flag_repo = group_repo
         elif opt in _GH_FLAGS_WITH_VALUE:
             i += 0 if eq else 1  # its value is not a PR selector
+        elif word.startswith("-") and len(word) > 2 and word[1] in _GH_SHORT_VALUE:
+            pass  # ``-b"$MSG"``: the rest of the word is the flag's value
         elif not word.startswith("-"):
             positionals.append(word)
+        else:
+            flags.append(word)
         i += 1
     scope_key = _GH_SCOPES.get(tuple(positionals[:2]))  # type: ignore[arg-type]
     if scope_key is None:
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
     # The shell fills these in before gh runs, so the text names no repo
-    # (a PR URL held in a variable, passed as "$U").
-    for value in (selector, flag_repo or ""):
+    # (a PR URL held in a variable, passed as "$U"). Any argument does: an
+    # unquoted ``$ARGS`` or ``$(...)`` after the selector, or in a flag word
+    # (``--squash=$OPTS``, ``--$O``), can word-split into ``-R other/repo``.
+    # Values of the flags above are skipped.
+    for value in (*positionals[2:], *flags, flag_repo or ""):
         if "$" in value or "`" in value:
             return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
     # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself.
@@ -1868,6 +1875,9 @@ def _check_scope_inner(
                 _SEGMENT_END_RE.split(target[start:], maxsplit=1)[0]
             )
             if scope_key == "merge_repos":
+                lowered = [w.lower() for w in words or ()]
+                if "gh" in lowered and ("pr", "merge") not in zip(lowered, lowered[1:]):
+                    continue  # the words spell no merge: ``--body`` text, ``grep 'pr merge'``
                 # A merge the walk did not parse: never guess, never judge it
                 # against the current directory.
                 actions.append(
