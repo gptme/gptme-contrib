@@ -230,13 +230,19 @@ if [ -f "$INSTALL_ROOT/manifest.json" ] && [ "$DROP_PINS" -eq 0 ]; then
             || die "reinstall would drop recorded pin $recorded — re-pass it with --pin, or pass --drop-pins if the replacement is verified"
     done <<< "$recorded_pins"
 fi
-# Dropping deletes the retention ref in WORKSPACE_DIR: it must be the workspace
-# the recorded overlay came from, or the real one keeps an orphaned ref.
+# Dropping deletes the retention ref $REF_NAMESPACE/session-trailer in
+# WORKSPACE_DIR: both must match the recorded overlay, or the real ref is orphaned.
 if [ -f "$INSTALL_ROOT/manifest.json" ] && [ "$DROP_SESSION_HOOK" -eq 1 ]; then
-    recorded_repo=$(python3 -c 'import json, sys; print((json.load(open(sys.argv[1])).get("session_hook") or {}).get("source_repo", ""))' \
-        "$INSTALL_ROOT/manifest.json") || die "cannot read the recorded session hook from $INSTALL_ROOT/manifest.json"
+    recorded=$(python3 -c 'import json, sys
+hook = json.load(open(sys.argv[1])).get("session_hook") or {}
+print(hook.get("source_repo", ""))
+print(hook.get("ref_namespace", ""))' "$INSTALL_ROOT/manifest.json") \
+        || die "cannot read the recorded session hook from $INSTALL_ROOT/manifest.json"
+    { read -r recorded_repo; read -r recorded_ns; } <<< "$recorded"
     [ -z "$recorded_repo" ] || [ "$recorded_repo" = "$WORKSPACE_DIR" ] \
         || die "recorded session hook comes from $recorded_repo, not ${WORKSPACE_DIR:-(no workspace)}: pass --workspace $recorded_repo"
+    [ -z "$recorded_ns" ] || [ "$recorded_ns" = "$REF_NAMESPACE" ] \
+        || die "recorded session hook retention ref is under $recorded_ns, not $REF_NAMESPACE: pass --ref-namespace $recorded_ns"
 fi
 if [ -f "$INSTALL_ROOT/manifest.json" ]; then
     if [ "$DROP_SESSION_HOOK" -eq 0 ] && [ -z "$SESSION_HOOK_REF" ]; then
@@ -464,7 +470,7 @@ manifest = {
 PY
 
 record_overlay() {  # KEY SOURCE_PATH REF SHA
-    python3 - "$MANIFEST" "$1" "$WORKSPACE_DIR" "$2" "$3" "$4" <<'PY'
+    python3 - "$MANIFEST" "$1" "$WORKSPACE_DIR" "$2" "$3" "$4" "$REF_NAMESPACE" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -472,7 +478,8 @@ from pathlib import Path
 path = Path(sys.argv[1])
 manifest = json.loads(path.read_text())
 manifest[sys.argv[2]] = dict(zip(
-    ("source_repo", "source_path", "source_ref", "source_sha"), sys.argv[3:]
+    ("source_repo", "source_path", "source_ref", "source_sha", "ref_namespace"),
+    sys.argv[3:],
 ))
 path.write_text(json.dumps(manifest, indent=2) + "\n")
 PY

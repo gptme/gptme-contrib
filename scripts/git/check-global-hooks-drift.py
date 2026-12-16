@@ -157,13 +157,16 @@ def enclosing_worktree(path: Path) -> Path | None:
     resolved = path.resolve()
     for parent in [resolved, *resolved.parents]:
         if (parent / ".git").exists():
-            # A repo that does not track the hooks (a dotfiles repo at $HOME)
-            # cannot checkout, restore or stash them.
-            tracked = subprocess.run(
-                ["git", "-C", str(parent), "ls-files", "-z", "--", str(resolved)],
+            # Only a repo that ignores the path is inert. Untracked, non-ignored
+            # files are still removed by `git stash -u` / `git clean`, and
+            # overwritten by `git checkout -f` onto a branch that tracks them.
+            # check-ignore exits 0 only for an ignored, untracked path; an error
+            # (128) fails closed.
+            ignored = subprocess.run(
+                ["git", "-C", str(parent), "check-ignore", "-q", "--", str(resolved)],
                 capture_output=True,
             )
-            return parent if tracked.returncode != 0 or tracked.stdout else None
+            return None if ignored.returncode == 0 else parent
     return None
 
 
@@ -236,7 +239,10 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         )
 
     # 1. The root cause: hooks served out of a live working tree.
-    wt = enclosing_worktree(hooks_dir)
+    # Check the whole install root too: the hooks import the package and guards
+    # installed beside hooks_dir, so an enclosing repo that tracks those but
+    # ignores hooks_dir still changes the fleet's hooks.
+    wt = enclosing_worktree(hooks_dir) or enclosing_worktree(install_root)
     info["enclosing_worktree"] = str(wt) if wt else None
     if wt is not None:
         findings.append(

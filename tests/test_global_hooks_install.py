@@ -127,6 +127,7 @@ def test_overlay_uses_committed_blob_and_reports_provenance(installation):
         "source_path": SOURCE,
         "source_ref": "HEAD",
         "source_sha": sha,
+        "ref_namespace": "refs/agent-hooks",
     }
 
 
@@ -1114,19 +1115,58 @@ def test_drop_session_hook_refuses_a_workspace_the_overlay_did_not_come_from(
     assert (installed / HOOK).read_text() == "#!/bin/sh\necho committed-session\n"
 
 
-def test_enclosing_worktree_ignores_a_repo_that_does_not_track_the_hooks(
+def test_enclosing_worktree_only_ignores_a_repo_that_ignores_the_hooks(
     installation, tmp_path
 ):
-    """A dotfiles repo at $HOME that does not track the hooks is not the hazard."""
+    """Untracked, non-ignored hooks are still lost to `git stash -u` / `git clean`."""
     *_, checker = installation
     dotfiles = tmp_path / "dotfiles-home"
     dotfiles.mkdir()
     git(dotfiles, "init", "-q")
     hooks = dotfiles / ".local/share/git-hooks"
     write(dotfiles, ".local/share/git-hooks/pre-push", "#!/bin/sh\n")
-    assert checker.enclosing_worktree(hooks) is None
-    git(dotfiles, "add", ".")
-    assert checker.enclosing_worktree(hooks) == dotfiles.resolve()
+    assert checker.enclosing_worktree(hooks) == dotfiles.resolve()  # untracked
+    (dotfiles / ".gitignore").write_text(".local/\n")
+    assert checker.enclosing_worktree(hooks) is None  # ignored: inert
+    git(dotfiles, "add", "-f", ".")
+    assert checker.enclosing_worktree(hooks) == dotfiles.resolve()  # tracked
+
+
+def test_checker_flags_an_enclosing_repo_that_tracks_only_the_install_root(
+    installation, tmp_path, monkeypatch
+):
+    """The guards and package beside hooks_dir count, not hooks_dir alone."""
+    *_, checker = installation
+    repo = tmp_path / "enclosing"
+    root = repo / "install"
+    (root / "scripts/hooks").mkdir(parents=True)
+    (root / "scripts/hooks/worktree-push-guard").write_text("#!/bin/sh\n")
+    (root / "hooks").mkdir()
+    (repo / ".gitignore").write_text("install/hooks/\n")
+    git(repo, "init", "-q")
+    git(repo, "add", "-f", "install/scripts", ".gitignore")
+    assert checker.enclosing_worktree(root / "hooks") is None
+    assert checker.enclosing_worktree(root) == repo.resolve()
+
+
+def test_drop_session_hook_refuses_a_ref_namespace_the_overlay_did_not_use(
+    installation,
+):
+    """The retention ref lives under the install's namespace; the default misses it."""
+    bob, _, sha, installed, install, _ = installation
+    ns = "refs/cli-hooks"
+    assert (
+        install(
+            "--session-hook-ref", "HEAD", "--ref-namespace", ns, "--activate"
+        ).returncode
+        == 0
+    )
+    assert git(bob, "rev-parse", f"{ns}/session-trailer") == sha
+    result = install("--drop-session-hook")
+    assert result.returncode != 0
+    assert f"pass --ref-namespace {ns}" in result.stderr
+    assert git(bob, "rev-parse", f"{ns}/session-trailer") == sha
+    assert install("--drop-session-hook", "--ref-namespace", ns).returncode == 0
 
 
 def test_checker_flags_an_installed_directory_swapped_for_a_symlink(
