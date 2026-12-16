@@ -29,6 +29,8 @@ from typing import Any
 
 from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
     _DIR_CHANGE_RE,
+    _GH_SHORT_BOOL,
+    _GH_SHORT_VALUE,
     _HASH,
     _NL,
     _OPERATORS,
@@ -36,10 +38,13 @@ from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
     _REDIRECTS,
     _SEGMENT_END_RE,
     _SEPARATORS,
+    _UNRESOLVED,
     _mark_newlines,
     _protect_hashes,
     _quote_walk,
     _repo_before_quote_debris,
+    _selector_words,
+    _short_group_repo,
     _split_operators,
     _strip_heredoc_bodies,
     _tokenize,
@@ -113,6 +118,18 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
             elif word.startswith("-R") and len(word) > 2:
                 flag_repo = word[2:]
                 flag_repos.add(flag_repo.lower())
+            elif re.match(r"-[A-Za-z]{2,}", word):
+                # A combined group (``-yR evil/x``): read it as the walk does.
+                group_repo, take_next = _short_group_repo(word)
+                if take_next and i + 1 < len(words):
+                    if take_next == "repo":
+                        group_repo = words[i + 1]
+                    i += 1
+                if group_repo:
+                    if group_repo.startswith("<unresolved"):
+                        return group_repo
+                    flag_repo = group_repo
+                    flag_repos.add(group_repo.lower())
             elif opt in _GH_FLAGS_WITH_VALUE:
                 i += 0 if eq else 1  # its value is text, not a repo or selector
             elif not word.startswith("-"):
@@ -250,7 +267,6 @@ def _parse_repo_from_url(url: str) -> str | None:
 # ``cd -``) yields an ``<unresolved ...>`` repo, which no allowlist entry but
 # ``*`` matches, so block mode denies rather than guessing.
 
-_UNRESOLVED = "<unresolved: {}>"
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
 _RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
 _WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
@@ -1238,54 +1254,6 @@ def _gh_api_action(
     return None
 
 
-# Single-letter flags of the scoped gh commands (``pr merge``, ``repo delete``,
-# ``release delete``), for reading a combined group the way pflag does.
-_GH_SHORT_BOOL = set("dmrsy")
-_GH_SHORT_VALUE = set("btFA")
-
-
-def _short_group_repo(word: str) -> tuple[str | None, str | None]:
-    """Read a combined short-flag group (``-sR``, ``-sRx/y``, ``-sb``) like pflag.
-
-    Returns ``(repo, take_next)``. A boolean letter continues; a value letter
-    (``-t``, ``-b``) takes the rest of the word as its value (``-tRacme/w`` is a
-    subject, not a repo) or, when nothing follows, the next word; ``R`` takes the
-    rest of the word, or the next word when nothing follows. ``take_next`` is
-    ``"repo"`` or ``"value"`` when the next word belongs to the group's last
-    letter. An unknown letter is unresolved rather than guessed.
-    """
-    for i, ch in enumerate(word[1:], start=1):
-        rest = word[i + 1 :]
-        if ch == "R":
-            if rest == "=":
-                return _UNRESOLVED.format("empty attached repository"), None
-            rest = rest.removeprefix("=")
-            return (rest, None) if rest else (None, "repo")
-        if ch in _GH_SHORT_VALUE:
-            return None, None if rest else "value"
-        if ch not in _GH_SHORT_BOOL:
-            return _UNRESOLVED.format(f"short flag group {word}"), None
-        if rest.startswith("="):
-            # pflag consumes the entire remainder as this boolean's value.
-            if rest[1:] in (
-                "1",
-                "t",
-                "T",
-                "TRUE",
-                "true",
-                "True",
-                "0",
-                "f",
-                "F",
-                "FALSE",
-                "false",
-                "False",
-            ):
-                return None, None
-            return _UNRESOLVED.format(f"short flag group {word}"), None
-    return None, None
-
-
 def _gh_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
@@ -1572,13 +1540,17 @@ _CMD_HEAD_RE = re.compile(r"(?<![\w./-])(?:git|gh)(?=\s)")
 _ENV_RETARGET_RE = re.compile(r"(?:^|[\s;&|(\"'])(?:GH_REPO|GIT_DIR)=")
 
 
-def _selector_urls(cut: str) -> list[str]:
+def _selector_urls(cut: str) -> list[str] | None:
     """Repos of the PR URLs in unparsed merge text that gh would read as the
     selector. A URL that is a flag's value (``--body URL``, ``-sb URL``) or sits
-    after a possible shell comment is text, not the target."""
+    after a possible shell comment is text, not the target. ``None`` when the
+    text does not parse and names a URL: it cannot be placed."""
+    words = _selector_words(cut)
+    if words is None:
+        return None if _PULL_URL_RE.search(cut) else []
     found: list[str] = []
     take_next = False
-    for word in cut.split():
+    for word in words:
         if word.startswith("#"):
             break
         if take_next:
@@ -1628,8 +1600,11 @@ def _unparsed_merge_repo(
             if found.startswith("<unresolved"):
                 return found
         results.append(found)
+    cut_urls = [_selector_urls(cut) for cut in dict.fromkeys((segment, plain))]
+    if any(found_urls is None for found_urls in cut_urls):
+        return _UNRESOLVED.format("pull URL in unparseable merge text")
     urls = {
-        u.lower(): u for cut in (segment, plain) for u in _selector_urls(cut)
+        u.lower(): u for found_urls in cut_urls for u in found_urls or ()
     }  # lowercased -> as written
     if len(urls) > 1:
         return _UNRESOLVED.format(f"merge names pull URLs {sorted(urls)}")

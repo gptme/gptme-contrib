@@ -244,3 +244,69 @@ def _repo_before_quote_debris(
         if candidate is not None:
             return candidate
     return extractor(plain, None) or ""
+
+
+_UNRESOLVED = "<unresolved: {}>"
+
+# Single-letter flags of the scoped gh commands (``pr merge``, ``repo delete``,
+# ``release delete``), for reading a combined group the way pflag does.
+_GH_SHORT_BOOL = set("dmrsy")
+_GH_SHORT_VALUE = set("btFA")
+
+
+def _short_group_repo(word: str) -> tuple[str | None, str | None]:
+    """Read a combined short-flag group (``-sR``, ``-sRx/y``, ``-sb``) like pflag.
+
+    Returns ``(repo, take_next)``. A boolean letter continues; a value letter
+    (``-t``, ``-b``) takes the rest of the word as its value (``-tRacme/w`` is a
+    subject, not a repo) or, when nothing follows, the next word; ``R`` takes the
+    rest of the word, or the next word when nothing follows. ``take_next`` is
+    ``"repo"`` or ``"value"`` when the next word belongs to the group's last
+    letter. An unknown letter is unresolved rather than guessed.
+    """
+    for i, ch in enumerate(word[1:], start=1):
+        rest = word[i + 1 :]
+        if ch == "R":
+            if rest == "=":
+                return _UNRESOLVED.format("empty attached repository"), None
+            rest = rest.removeprefix("=")
+            return (rest, None) if rest else (None, "repo")
+        if ch in _GH_SHORT_VALUE:
+            return None, None if rest else "value"
+        if ch not in _GH_SHORT_BOOL:
+            return _UNRESOLVED.format(f"short flag group {word}"), None
+        if rest.startswith("="):
+            # pflag consumes the entire remainder as this boolean's value.
+            if rest[1:] in (
+                "1",
+                "t",
+                "T",
+                "TRUE",
+                "true",
+                "True",
+                "0",
+                "f",
+                "F",
+                "FALSE",
+                "false",
+                "False",
+            ):
+                return None, None
+            return _UNRESOLVED.format(f"short flag group {word}"), None
+    return None, None
+
+
+def _selector_words(cut: str) -> list[str] | None:
+    """The shell words of unparsed merge text, so a quoted multi-word value
+    (``--body 'See https://...'``) is one word and its URL is not a selector.
+
+    A wrapper's closing quote can leave the text unbalanced (the cut ends in
+    ``'x y'" /dev/null``): drop one stray quote, last first, until it parses.
+    ``None`` when no reading parses."""
+    stray = [m.start() for m in re.finditer(r"[\"']", cut)]
+    for text in (cut, *(cut[:i] + cut[i + 1 :] for i in reversed(stray))):
+        try:
+            return shlex.split(text)
+        except ValueError:
+            continue
+    return None
