@@ -500,9 +500,17 @@ class CallScopedLookup:
             await asyncio.wait_for(
                 asyncio.shield(active.inner_task), timeout=self.hangup_grace_s
             )
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except asyncio.TimeoutError:
             if not active.inner_task.done():
                 active.inner_task.cancel()
+        except asyncio.CancelledError:
+            if not active.inner_task.done():
+                active.inner_task.cancel()
+            # A cancelled inner task surfaces here too; only an outer cancel
+            # (shutdown, task-group teardown) must propagate to the caller.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
         except Exception:
             # _run already recorded the failure and released the slot; the
             # teardown must not surface the inner error again.

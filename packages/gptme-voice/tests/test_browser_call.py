@@ -1090,3 +1090,31 @@ def test_loaded_conversation_cancels_followup_before_provider_connect(
     websocket.client = None
     _run_browser_call(monkeypatch, server, websocket, Client())
     assert cancelled == ["previous-unit"]
+
+
+@pytest.mark.parametrize("mode", ["call_scoped", "Call_Scoped", "call_scoped \n"])
+def test_call_scoped_resume_routes_to_rejoin_for_any_mode_spelling(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """The resume path must use the same mode parsing as the lookup adapter.
+
+    ``call_scoped_enabled()`` strips and lowercases the env value, so a
+    ``call_scoped `` line from an env file still installs the call-scoped
+    adapter. The browser transport must agree, or a transient drop ends the
+    call and closes admission instead of rejoining.
+    """
+    monkeypatch.setenv("GPTME_VOICE_LOOKUP_MODE", mode)
+    server = VoiceServer(enable_browser_transport=True)
+    server.browser_secret = "s3cret"
+    rejoined: list[str] = []
+
+    async def _rejoin(_server, _websocket, token: str) -> None:
+        rejoined.append(token)
+
+    monkeypatch.setattr("gptme_voice.realtime.browser_call._rejoin", _rejoin)
+    websocket = _DummyBrowserWebSocket([])
+    websocket.query_params = {"resume": "tok-1"}
+    websocket.headers = {"x-gptme-voice-secret": "s3cret"}
+    websocket.client = None
+    asyncio.run(server.handle_browser_websocket(websocket))
+    assert rejoined == ["tok-1"]
