@@ -55,6 +55,10 @@ WRITING_STYLE_CHECK = "Natural writing style"
 ORIGINAL_CHECKS = ["Names subject", "Evidence or firsthand experience", "Stands alone"]
 
 
+# The draft keeps its full review history; the prompt sees only the latest few.
+PROMPT_REVIEW_HISTORY = 3
+
+
 def needs_original_checks(draft: Dict) -> bool:
     """A draft without a reply target publishes as an original, whatever its type."""
     return draft.get("type") != "reply" or not draft.get("in_reply_to")
@@ -554,7 +558,7 @@ Draft Tweet: "{draft["text"]}"
 Authored thread follow-ups: {json.dumps(draft.get("thread") or [])}
 Type: {draft["type"]}
 Context: {json.dumps(draft.get("context", {}), indent=2)}
-Prior reviews: {json.dumps(draft.get("review_history", []), indent=2)}
+Prior reviews (latest {PROMPT_REVIEW_HISTORY}): {json.dumps((draft.get("review_history") or [])[-PROMPT_REVIEW_HISTORY:], indent=2)}
 {thread_context}
 
 Review Criteria (return EVERY named key, with a boolean passed and notes):

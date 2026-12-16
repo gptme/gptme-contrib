@@ -1392,3 +1392,18 @@ def test_x_weighted_length_counts_dashes_and_quotes_once(
     assert llm_module.x_weighted_length("a—b–c“d”′") == 9
     assert llm_module.x_weighted_length("界🎉") == 4
     assert llm_module.x_weighted_length("x" * 270 + "—" * 10) == 280
+
+
+def test_review_prompt_carries_only_the_latest_prior_reviews(
+    llm_module: types.ModuleType,
+) -> None:
+    history = [{"text": f"edit-{i}-marker"} for i in range(10)]
+    draft = {
+        "text": "A post.",
+        "type": "tweet",
+        "context": {},
+        "review_history": history,
+    }
+    prompt = llm_module.create_review_prompt(draft, {"review": {"required_checks": []}})
+    assert "edit-9-marker" in prompt and "edit-7-marker" in prompt
+    assert "edit-6-marker" not in prompt
