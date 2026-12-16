@@ -36,13 +36,16 @@ def call(monkeypatch):
         role="assistant", content="DATA", is_reasoning=False, tool_name=None
     )
     monkeypatch.setitem(sys.modules, "gptme_sessions", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "gptme_session_adapters", SimpleNamespace())
     monkeypatch.setitem(
         sys.modules,
-        "gptme_sessions.live",
+        "gptme_session_adapters.live",
         SimpleNamespace(list_live_sessions=lambda fresh: rows),
     )
     monkeypatch.setitem(
-        sys.modules, "gptme_sessions.steer", SimpleNamespace(steer_live_session=queued)
+        sys.modules,
+        "gptme_session_adapters.steer",
+        SimpleNamespace(steer_live_session=queued),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -55,7 +58,9 @@ def call(monkeypatch):
     async def emit(text):
         frames.append(json.loads(text))
 
-    cfg = json.dumps(dict(owner="local", targets={"aa": "Blue", "bb": "Amber"}))
+    cfg = json.dumps(
+        dict(owner="local", targets={"codex:aa": "Blue", "codex:bb": "Amber"})
+    )
     return SessionOperator(cfg, emit), frames, queued, rows
 
 
@@ -118,3 +123,26 @@ async def test_refuse_stale_or_cancelled(call, reason, monkeypatch):
     await op.decide({"id": frames[0]["id"], "approve": reason != "discard"})
     assert frames[-1]["status"] in ("expired", "discarded")
     queued.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_other_harness_cannot_claim_an_enrolled_id(call):
+    op, _, queued, rows = call
+    rows[1].harness = "claude-code"
+    listed = await op.tool("session_list", {})
+    assert [s["title"] for s in listed["sessions"]] == ["Blue"]
+    assert "error" in await op.tool("session_read", {"title": "Amber"})
+    queued.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_uncertain_delivery_is_not_retried(call):
+    op, frames, queued, _ = call
+    queued.side_effect = TimeoutError()
+    await op.tool("session_list", {})
+    draft = {"title": "Amber", "message": "check"}
+    await op.tool("session_draft", draft)
+    await op.decide({"id": frames[0]["id"], "approve": True})
+    assert frames[-1]["status"] == "unknown"
+    assert "error" in await op.tool("session_draft", draft)
+    assert queued.call_count == 1

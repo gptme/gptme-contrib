@@ -430,14 +430,14 @@ payload/order and level limits, while handset audibility needs a natural call.
 ### Experimental: review a session message in WebUI
 
 On a **dedicated authenticated single-user sidecar**, install the matching
-`gptme-sessions` live and steer modules and use a WebUI with the draft review
+`gptme-session-adapters` package (including its `gptme-sessions` dependency) and use a WebUI with the draft review
 panel. Set `GPTME_VOICE_OPERATOR` on that server process only, for example:
 
 ```json
-{"conversation":"operator","owner":"Personal","targets":{"example-live-session-id":"Amber"}}
+{"conversation":"operator","owner":"Personal","targets":{"codex:example-live-session-id":"Amber"}}
 ```
 
-These are exact registry IDs on this host, not pane numbers or titles. Choose
+Use `codex:<id>` or `claude-code:<id>`. These are exact registry IDs on this host, not pane numbers or titles. Choose
 distinct short aliases. Each operator must have its **own OS account or isolated
 instance**, logs and registry. The label is for display, not authorization.
 Never use a shared account, grant access based on a phone number, or expose a

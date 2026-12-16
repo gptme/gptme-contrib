@@ -1689,7 +1689,7 @@ class OpenAIRealtimeClient:
                 name = event.get("name", "")
                 try:
                     arguments = json.loads(event.get("arguments", "{}"))
-                    logger.info(f"Function call: {name}({arguments})")
+                    logger.info("Function call: %s", name)
                     callback = self.on_function_call
                     # Preserve the public two-argument callback contract. The
                     # recording bridge opts into provider correlation ids.

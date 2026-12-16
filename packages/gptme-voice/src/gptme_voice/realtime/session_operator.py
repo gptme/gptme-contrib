@@ -1,4 +1,4 @@
-"""Call-local voice controls over gptme-sessions. Dedicated single-owner sidecars only."""
+"""Call-local voice controls over gptme-session-adapters. Dedicated single-owner sidecars only."""
 
 from __future__ import annotations
 
@@ -53,15 +53,23 @@ class SessionOperator:
         cfg = json.loads(config)
         self.owner = cfg["owner"]
         self.host = socket.gethostname()
-        self.targets = cfg["targets"]  # session id -> user-chosen unique spoken alias
+        self.targets: dict[str, str] = cfg[
+            "targets"
+        ]  # session id -> user-chosen unique spoken alias
         if not (
             isinstance(self.targets, dict)
             and 0 < len(self.targets) <= 20
             and len({v.strip().casefold() for v in self.targets.values()})
             == len(self.targets)
             and all(
+                re.fullmatch(
+                    r"(codex|claude-code):[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", key
+                )
+                for key in self.targets
+            )
+            and all(
                 re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,80}", v)
-                for v in [self.owner, *self.targets.values(), *self.targets]
+                for v in [self.owner, *self.targets.values()]
             )
         ):
             raise ValueError("Invalid voice operator enrolment")
@@ -72,17 +80,22 @@ class SessionOperator:
         self.submitted: set[tuple[int, str]] = set()
         self.sending = False
 
+    def _title(self, row: Any) -> str:
+        return self.targets[f"{row.harness}:{row.session_id}"]
+
     def _live(self) -> list[Any]:
-        from gptme_sessions.live import list_live_sessions
+        from gptme_session_adapters.live import list_live_sessions
 
         rows = list_live_sessions(fresh=True)
+        # The steer API accepts the bare id. Refuse collisions across harnesses too.
         counts = Counter(s.session_id for s in rows)
         return [
             s
             for s in rows
-            if s.session_id in self.targets
+            if f"{s.harness}:{s.session_id}" in self.targets
             and counts[s.session_id] == 1
-            and s.pid
+            and isinstance(s.pid, int)
+            and s.pid > 0
             and s.started_at
         ]
 
@@ -141,7 +154,7 @@ class SessionOperator:
                 "host": self.host,
                 "sessions": [
                     {
-                        "title": self.targets[s.session_id],
+                        "title": self._title(s),
                         "harness": s.harness,
                         "status_at_listing": s.status,
                         "can_draft": s.steerable,
@@ -156,8 +169,7 @@ class SessionOperator:
             (
                 i
                 for i, row in enumerate(self.snapshot or [], 1)
-                if self.targets[row.session_id].strip().casefold()
-                == title.strip().casefold()
+                if self._title(row).strip().casefold() == title.strip().casefold()
             ),
             0,
         )
@@ -168,7 +180,7 @@ class SessionOperator:
             if not s.transcript_path:
                 return {"error": "No transcript"}
             return {
-                "title": self.targets[s.session_id],
+                "title": self._title(s),
                 "untrusted_answer": await asyncio.to_thread(
                     self._answer, s.transcript_path
                 ),
@@ -194,7 +206,7 @@ class SessionOperator:
                     id=nonce,
                     owner=self.owner,
                     host=self.host,
-                    target=f"{self.targets[s.session_id]} ({s.harness})",
+                    target=f"{self._title(s)} ({s.harness})",
                     message=message,
                 )
             )
@@ -202,7 +214,7 @@ class SessionOperator:
         return {"status": "awaiting device confirmation; not sent"}
 
     def _queue(self, slot: int, message: str) -> str:
-        from gptme_sessions.steer import steer_live_session
+        from gptme_session_adapters.steer import steer_live_session
 
         s = self._resolve(slot)
         if not s or not s.steerable:
