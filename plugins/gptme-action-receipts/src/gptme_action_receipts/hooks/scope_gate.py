@@ -4,8 +4,10 @@ Runs synchronously after the ledger write (Phase 1) and before tool execution.
 Returns a violation description string when an out-of-scope action is detected,
 or None when the action is permitted.
 
-The gate is intentionally conservative and fail-open: any extraction or config
-error falls back to warn-mode with no crash.
+In ``warn`` mode the gate is fail-open: an extraction or config error never
+crashes or blocks. In ``block`` mode it fails closed: a sensitive command whose
+repo cannot be resolved is judged as ``<unresolved: ...>`` (only a ``*`` entry
+allows it), and an unexpected error denies the call.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # Timeout for subprocess repo-extraction calls (ms → s).
-_EXTRACT_TIMEOUT = 0.2
+_EXTRACT_TIMEOUT = 2.0
 
 
 # --------------------------------------------------------------------------- #
@@ -172,7 +174,138 @@ _GH_API_WRITE_HINT_RE = re.compile(
     r"\bgh\s+(?:\S+\s+)*?api\b[^\n;&|]*?\s(?:-X|--method|-f|-F|--field|--raw-field|--input)\b"
     r"|\bgh\s+(?:\S+\s+)*?api\s+graphql\b"
 )
-_OPAQUE_TEXT_RE = re.compile(r"(?<!<)<<(?!<)|\$\(|`|[<>]\(")
+# ``$(...)`` is not here: the walk recurses into it (``_substitutions``). What
+# stays opaque is text it cannot see into: a backtick or process substitution,
+# and a heredoc that may be fed to a shell (``_hidden_text``).
+_HEREDOC_OPEN_RE = re.compile(r"(?<!<)<<(?!<)")
+_BACKTICK_RE = re.compile(r"`|[<>]\(")
+# A hidden ``gh api`` write is only treated as a merge when the hidden text says
+# merge or reads a body the gate cannot see (a file, stdin, ``$(cat ...)``).
+_MERGE_WORD_RE = re.compile(r"merge", re.IGNORECASE)
+_HIDDEN_INPUT_RE = re.compile(
+    r"--input\b|(?:-F|--field|-f|--raw-field)\s+\S*=@|\$\(\s*(?:cat\b|<)"
+)
+# Something later in the command line that runs text it was given.
+_SHELL_SINK_RE = re.compile(
+    r"\|&?\s*(?:\S+\s+)*?(?:bash|sh|zsh|dash|xargs|source|eval)\b|\b(?:source|eval)\b"
+)
+# Commands that only print or search the text they are given, so a quoted
+# command name in their arguments is data, not an action. Not ``find``,
+# ``awk`` or ``sed``: those can run a command.
+_INERT_TEXT_COMMANDS = {
+    "grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "cat",
+    "head", "tail", "less", "more", "wc", "man", "which", "type",
+}  # fmt: skip
+_INERT_GIT_SUBCOMMANDS = {"grep", "log", "show", "diff", "blame", "shortlog"}
+# Prefixes that run the next command in the same directory. ``sudo`` also
+# resets the environment (so ``GH_REPO`` is lost). Anything else is unknown.
+_SAME_DIR_PREFIXES = {"timeout", "nice", "ionice", "stdbuf", "setsid", "chrt"}
+_USER_PREFIXES = {"sudo", "doas"}
+_PREFIX_VALUE_FLAGS = {
+    "-n", "-s", "-k", "-u", "-g", "-p", "--signal", "--kill-after", "--user",
+    "--group", "--adjustment",
+}  # fmt: skip
+_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
+_PREFIX_WORD_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _prefix_kind(prefix: list[str]) -> str | None:
+    """``"same-dir"``, ``"user"`` or None for the words before a git/gh command.
+
+    Only a prefix made of the wrapper and plain options or option values keeps
+    the directory known; ``timeout 60 ssh host git ...`` is not one."""
+    name = os.path.basename(prefix[0])
+    if name in _USER_PREFIXES:
+        kind = "user"
+    elif name in _SAME_DIR_PREFIXES:
+        kind = "same-dir"
+    else:
+        return None
+    for i, word in enumerate(prefix[1:], 1):
+        if word.startswith("-"):
+            if kind == "user" and (
+                word in ("-i", "-s", "-E", "--login", "--shell")
+                or word.startswith(("-D", "--chdir", "--preserve-env"))
+            ):
+                return None  # moves the directory or keeps the environment
+            continue
+        if _DURATION_RE.match(word):
+            continue
+        if prefix[i - 1] in _PREFIX_VALUE_FLAGS and _PREFIX_WORD_RE.match(word):
+            continue
+        return None
+    return kind
+
+
+def _substitutions(word: str) -> list[str] | None:
+    """Inner text of each ``$(...)`` in a word; None if one is unbalanced."""
+    out: list[str] = []
+    i = 0
+    while (start := word.find("$(", i)) != -1:
+        depth, j, quote = 1, start + 2, ""
+        while j < len(word) and depth:
+            c = word[j]
+            if quote:
+                if c == quote:
+                    quote = ""
+                elif c == "\\" and quote == '"':
+                    j += 1
+            elif c in "'\"":
+                quote = c
+            elif c == "\\":
+                j += 1
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            j += 1
+        if depth:
+            return None
+        out.append(word[start + 2 : j - 1])
+        i = j
+    return out
+
+
+def _segment_words(text: str, pos: int) -> list[str]:
+    """Words of the simple command containing ``pos``, up to ``pos``."""
+    start = max((e.end() for e in _SEGMENT_END_RE.finditer(text, 0, pos)), default=0)
+    head = text[start:pos]
+    if "$(" in head:  # ``--body "$(cat <<EOF``: the command inside the substitution
+        head = head.rsplit("$(", 1)[1]
+    words = head.split()
+    while words and (
+        _ASSIGN_RE.match(words[0]) or words[0] in _WRAPPERS or words[0] == "("
+    ):
+        words.pop(0)
+    return words
+
+
+def _is_inert_text(text: str, pos: int) -> bool:
+    """Is the match at ``pos`` an argument of a command that only prints or
+    searches it (``rg "<command>" plugins/``), and nothing runs it later?"""
+    words = _segment_words(text, pos)
+    if not words or "--pre" in words or _SHELL_SINK_RE.search(text[pos:]):
+        return False
+    first = os.path.basename(words[0])
+    if first == "git":
+        return any(w in _INERT_GIT_SUBCOMMANDS for w in words[1:3])
+    return first in _INERT_TEXT_COMMANDS
+
+
+def _hidden_text(text: str) -> str | None:
+    """Why part of ``text`` is invisible to the walk, or None."""
+    if m := _BACKTICK_RE.search(text):
+        return f"{m.group(0)!r} (backtick or process substitution)"
+    for m in _HEREDOC_OPEN_RE.finditer(text):
+        # ``cat <<EOF`` prints its body; any other command may run it.
+        words = _segment_words(text, m.start())
+        if not words or os.path.basename(words[0]) != "cat":
+            return "'<<' (heredoc fed to a command that may run it)"
+        if _SHELL_SINK_RE.search(text[m.end() :]):
+            return "'<<' (heredoc piped to a shell)"
+    return None
+
+
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _PULL_URL_RE = re.compile(
     r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
@@ -226,46 +359,93 @@ def _split_operators(tok: str) -> list[str]:
     return out
 
 
+_NL = "\x00NL\x00"  # an unquoted newline between simple commands
+
+
+def _strip_heredoc_bodies(command: str) -> str:
+    """Drop the body (and terminator line) of each heredoc: it is data to its
+    command, not shell, so a ``cd /`` in it must not move the walk. (A heredoc
+    fed to a shell is reported by ``_hidden_text``.)"""
+    heredocs: list[tuple[str, bool]] = []  # (delimiter, tab-stripped) awaiting a body
+    kept: list[str] = []
+    for line in command.split("\n"):
+        if heredocs:
+            delim, strip = heredocs[0]
+            if (line.lstrip("\t") if strip else line) == delim:
+                heredocs.pop(0)
+            continue
+        heredocs.extend(
+            (m.group(3), bool(m.group(1))) for m in _HEREDOC_RE.finditer(line)
+        )
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _mark_newlines(command: str) -> str:
+    """Replace each newline outside quotes with a sentinel word, so a quoted
+    string (``--body "line one\\nline two"``) can span lines while a newline
+    between commands still separates them."""
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == quote:
+                quote = ""
+            elif c == "\\" and quote == '"' and i + 1 < len(command):
+                out.append(c)
+                i += 1
+                c = command[i]
+        elif c in "'\"":
+            quote = c
+        elif c == "\\" and i + 1 < len(command):
+            out.append(c)
+            i += 1
+            c = command[i]
+        elif c == "\n":
+            c = f" {_NL} "
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _tokenize(command: str) -> list[str] | None:
     """Split shell text into words and operators; None if it does not parse."""
-    tokens: list[str] = []
-    heredocs: list[tuple[str, bool]] = []  # (delimiter, tab-stripped) awaiting a body
     # bash joins a backslash-newline into one line (``git push origin main \``
     # then ``--force``); per-line shlex raised on it and lost the flag.
-    command = _CONTINUATION_RE.sub(r"\1", command)
+    command = _mark_newlines(
+        _strip_heredoc_bodies(_CONTINUATION_RE.sub(r"\1", command))
+    )
+    tokens: list[str] = []
     try:
-        for line in command.splitlines():
-            if heredocs:
-                # A heredoc body is data to its command, not shell commands:
-                # a ``cd /`` in it must not move the walk. (If the command
-                # feeds it to a shell, the pattern fallback still sees it.)
-                delim, strip = heredocs[0]
-                if (line.lstrip("\t") if strip else line) == delim:
-                    heredocs.pop(0)
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        # shlex ends a line at any ``#``, even mid-word (``echo a#b``),
+        # where bash keeps a literal. Dropping the rest of the line would
+        # hide a later ``cd``/``--repo``/push from the walk, so read ``#``
+        # as an ordinary character: a real trailing comment only adds
+        # words, it never hides a command.
+        lex.commenters = ""
+        in_comment = False
+        for tok in lex:
+            if tok == _NL:
+                in_comment = False
+                tokens.append(";")
+            elif in_comment:
                 continue
-            heredocs.extend(
-                (m.group(3), bool(m.group(1))) for m in _HEREDOC_RE.finditer(line)
-            )
-            lex = shlex.shlex(line, posix=True, punctuation_chars=True)
-            lex.whitespace_split = True
-            # shlex ends a line at any ``#``, even mid-word (``echo a#b``),
-            # where bash keeps a literal. Dropping the rest of the line would
-            # hide a later ``cd``/``--repo``/push from the walk, so read ``#``
-            # as an ordinary character: a real trailing comment only adds
-            # words, it never hides a command.
-            lex.commenters = ""
-            for tok in lex:
-                # A word that starts with ``#`` begins a comment (``git push
-                # --force # note``): bash drops the rest of the line, and the
-                # comment's words must not be read as push arguments. A quoted
-                # ``"# x"`` is cut the same way; the pattern fallback still
-                # checks anything the walk then misses.
-                if tok.startswith("#"):
-                    break
+            # A word that starts with ``#`` begins a comment (``git push
+            # --force # note``): bash drops the rest of the line, and the
+            # comment's words must not be read as push arguments. A quoted
+            # ``"# x"`` is cut the same way; the pattern fallback still
+            # checks anything the walk then misses.
+            elif tok.startswith("#"):
+                in_comment = True
+            else:
                 tokens.extend(_split_operators(tok))
-            tokens.append(";")
-    except ValueError:  # unbalanced quotes, e.g. a multi-line string
+    except ValueError:  # unbalanced quotes
         return None
+    tokens.append(";")
     return tokens
 
 
@@ -274,6 +454,10 @@ def _chdir(cwd: Cwd, arg: str | None) -> Cwd:
         return cwd
     if arg is None:
         return Path.home()
+    if arg.startswith(("$HOME", "${HOME}")) and os.environ.get("HOME"):
+        rest = arg.split("}", 1)[1] if arg.startswith("${") else arg[5:]
+        if not rest or rest.startswith("/"):
+            arg = os.environ["HOME"] + rest
     if arg == "-" or any(c in arg for c in "$`*?[{"):
         return _UNRESOLVED.format(f"cd {arg}")
     try:
@@ -450,6 +634,9 @@ def _read_api_file(ref: str, cwd: Cwd) -> str | None:
             return None
         path = cwd / path
     try:
+        # A FIFO, ``/dev/stdin`` or a tty would block the read: not a file.
+        if not path.is_file():
+            return None
         with path.open(encoding="utf-8", errors="replace") as f:
             return f.read(1 << 20)
     except OSError:
@@ -546,6 +733,11 @@ def _gh_action(
     if scope_key is None:
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
+    # The shell fills these in before gh runs, so the text names no repo
+    # (a PR URL held in a variable, passed as "$U").
+    for value in (selector, flag_repo or ""):
+        if "$" in value or "`" in value:
+            return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
     # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself.
     # gptme's gh tool lets it win over ``--repo``; the gh CLI does not parse the
     # shorthand at all (it is a branch name there). The executor is not known
@@ -615,6 +807,23 @@ def _sensitive_actions(
         nonlocal cwd
         env = dict(exported)
         where = cwd
+        for word in words:
+            if "$(" not in word:
+                continue
+            # ``"$(...)"`` in a word (an unquoted one parses as a subshell):
+            # walk what it runs, here, before this command's own cd.
+            inner_cmds = _substitutions(word) if depth < 3 else None
+            if inner_cmds is None:
+                if opaque is not None:
+                    opaque.append(f"unbalanced or deeply nested '$(' in {word[:40]!r}")
+                continue
+            for inner in inner_cmds:
+                actions.extend(
+                    _sensitive_actions(
+                        inner, cwd, depth + 1, api_seen, dict(exported), opaque
+                    )
+                    or []
+                )
         while words and (words[0] in _WRAPPERS or _ASSIGN_RE.match(words[0])):
             # ``env -i``/``-u``/``-C`` change the environment or directory;
             # leave them as an unknown prefix below.
@@ -635,8 +844,12 @@ def _sensitive_actions(
             # resolves.
             for i, word in enumerate(words[1:], 1):
                 if word in _RUN_THROUGH:
-                    where = _UNRESOLVED.format(f"behind {shlex.join(words[:i])}")
-                    env = {}
+                    kind = _prefix_kind(words[:i])
+                    if kind is None:
+                        where = _UNRESOLVED.format(f"behind {shlex.join(words[:i])}")
+                        env = {}
+                    elif kind == "user":
+                        env = {}  # sudo resets the environment, not the directory
                     words = words[i:]
                     break
         name, args = words[0], [w for w in words[1:] if w not in ("--", "-L", "-P")]
@@ -885,8 +1098,8 @@ def _check_scope_inner(
     if walked is None:
         opaque.append("unparseable shell text")
     actions = walked or []
-    if m := _OPAQUE_TEXT_RE.search(target):
-        opaque.append(f"{m.group(0)!r} (heredoc or substitution)")
+    if reason := _hidden_text(target):
+        opaque.append(reason)
     # ``gh api`` actions are attributed but no porcelain pattern matches them,
     # so they must not offset a pattern match the walk did not attribute.
     attributed = Counter(scope_key for scope_key, _ in actions) - api_seen
@@ -900,6 +1113,10 @@ def _check_scope_inner(
         matches = list(re.finditer(pattern, target, re.IGNORECASE))
         if len(matches) > attributed[scope_key]:
             for m in matches:
+                # ``rg "<command>" plugins/`` names the command, it does not
+                # run it. Not when something hidden could run the text.
+                if not opaque and _is_inert_text(target, m.start()):
+                    continue
                 segment = _SEGMENT_END_RE.split(target[m.start() :], maxsplit=1)[0]
                 repo = extractor(segment, None)  # an explicit repo or URL
                 if repo is None:
@@ -917,18 +1134,28 @@ def _check_scope_inner(
         # explicit repo it read can be trusted, so every action is unresolved.
         reason = _UNRESOLVED.format(f"unmodelled shell: {opaque[0]}")
         actions = [(scope_key, reason) for scope_key, _ in actions]
-        if _GH_API_WRITE_HINT_RE.search(target):
-            # A writing ``gh api`` call hidden from the walk (in a substitution,
-            # a heredoc fed to a shell, or unparseable text) may be a merge.
+        if _GH_API_WRITE_HINT_RE.search(target) and (
+            _MERGE_WORD_RE.search(target) or _HIDDEN_INPUT_RE.search(target)
+        ):
+            # A writing ``gh api`` call hidden from the walk (a heredoc fed to
+            # a shell, a backtick or unparseable text) that says merge, or reads
+            # a body the gate cannot see, may be a merge. A thread reply or a
+            # read-only query in the same call is not.
             actions.append(("merge_repos", reason))
 
     for scope_key, repo in actions:
         if repo is None:
-            logger.debug(
-                "action-receipts scope-gate: could not extract repo for %s — skipping check",
-                scope_key,
-            )
-            continue
+            if violation_action(cfg) == "block":
+                # Block mode fails closed: a sensitive command whose repo the
+                # gate could not resolve (git lookup timed out, no remote) is
+                # judged as unresolved, which only a ``*`` entry allows.
+                repo = _UNRESOLVED.format("repo could not be resolved")
+            else:
+                logger.debug(
+                    "action-receipts scope-gate: could not extract repo for %s — skipping check",
+                    scope_key,
+                )
+                continue
 
         allowed: list[str] = scopes.get(scope_key, [])
         if not _is_authorized(repo, allowed):

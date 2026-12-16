@@ -223,18 +223,26 @@ def test_mid_word_hash_does_not_hide_the_rest_of_the_line(repos):
     assert decision.violation and "gptme/gptme" in decision.violation
 
 
-def test_wrapped_merge_without_repo_is_unresolved(repos):
-    # Behind sudo the merge has no --repo; sudo may change the directory and
-    # environment, so it is not judged in bob (or anywhere): it fails closed.
-    cmd = f"cd {repos['bob']} && sudo {_MERGE} 2"
-    decision = check_scope_decision("shell", cmd, repos["bob"])
-    assert decision.violation and "unresolved: behind sudo" in decision.violation
+def test_sudo_merge_without_repo_is_judged_in_the_directory(repos):
+    # sudo keeps the directory: in bob the merge is allowlisted, in gptme not.
+    ok = f"cd {repos['bob']} && sudo {_MERGE} 2"
+    assert check_scope_decision("shell", ok, repos["gptme"]).violation is None
+    bad = f"cd {repos['gptme']} && sudo {_MERGE} 2"
+    decision = check_scope_decision("shell", bad, repos["bob"])
+    assert decision.violation and "gptme/gptme" in decision.violation
 
 
-def test_force_push_inside_wrapped_bash_c_is_judged(repos):
-    cmd = f"sudo bash -c 'cd {repos['bob']} && git push -f'"
+def test_sudo_that_moves_the_directory_or_keeps_env_is_unresolved(repos):
+    for opts in ("-i", "-D /", "-E", "--preserve-env"):
+        cmd = f"cd {repos['bob']} && sudo {opts} {_MERGE} 2"
+        decision = check_scope_decision("shell", cmd, repos["bob"])
+        assert decision.violation and "unresolved" in decision.violation, opts
+
+
+def test_force_push_inside_sudo_bash_c_is_judged_in_the_directory(repos):
+    cmd = f"sudo bash -c 'cd {repos['gptme']} && git push -f'"
     decision = check_scope_decision("shell", cmd, repos["bob"])
-    assert decision.violation and "unresolved: behind sudo" in decision.violation
+    assert decision.violation and "gptme/gptme" in decision.violation
 
 
 def test_bare_pushd_swaps_back_instead_of_going_home(repos):
@@ -300,7 +308,6 @@ def test_env_i_with_explicit_allowlisted_repo_is_allowed(repos):
         "if cd {gptme}; then git push -f origin master; fi",
         "{{ cd {gptme}; git push -f origin master; }}",
         "for d in x; do cd {gptme}; git push -f origin master; done",
-        "echo $(cd {gptme} && git push -f origin master)",
         "echo `cd {gptme} && git push -f origin master`",
         "bash <<EOF\ncd {gptme}\ngit push -f origin master\nEOF",
         "git push -f origin master 'unterminated",
@@ -310,6 +317,13 @@ def test_unmodelled_shell_fails_closed(repos, template):
     cmd = template.format(gptme=repos["gptme"])
     decision = check_scope_decision("shell", cmd, repos["bob"])
     assert decision.violation and "unresolved" in decision.violation
+
+
+def test_substitution_is_walked_in_its_own_directory(repos):
+    # ``$(...)`` is walked, so the cd inside it is seen and the push judged there.
+    cmd = f"echo $(cd {repos['gptme']} && git push -f origin master)"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "gptme/gptme" in decision.violation
 
 
 def test_unmodelled_shell_without_a_sensitive_action_is_allowed(repos):
@@ -341,9 +355,16 @@ def test_graphql_merge_branch_is_a_merge(repos):
 def test_writing_gh_api_in_unparseable_text_is_judged(repos):
     # 28b4c40e0d00: no porcelain pattern covers gh api, so an unparseable
     # command hid a merge from both the walk and the fallback.
-    cmd = "git commit -m 'a\nb' && gh api -X PUT repos/evil/x/pulls/1/merge"
+    cmd = "gh api -X PUT repos/evil/x/pulls/1/merge 'unterminated"
     decision = check_scope_decision("shell", cmd, repos["bob"])
     assert decision.violation and "unresolved" in decision.violation
+
+
+def test_multiline_quoted_argument_is_parsed_not_opaque(repos):
+    # A quoted string may span lines; the call after it is judged by its repo.
+    cmd = "git commit -m 'a\nb' && gh api -X PUT repos/evil/x/pulls/1/merge"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "evil/x" in decision.violation
 
 
 def test_list_typed_scopes_keeps_block_mode(tmp_path, monkeypatch):

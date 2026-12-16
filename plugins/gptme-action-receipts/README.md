@@ -5,9 +5,10 @@ and checks high-impact shell commands (`gh pr merge`, `git push --force`,
 `gh repo delete`, `gh release delete`) against an operator allowlist of
 repositories.
 
-**Status:** experimental. The ledger format is stable. The scope
-gate is reliable in `warn` mode only — see [Known issues](#known-issues) before
-relying on `block`.
+**Status:** experimental. The ledger format is stable. `warn` mode logs a
+violation; `block` mode denies the call before it runs on gptme 0.37+ (older
+gptme only logs that it could not block) — see [Known issues](#known-issues)
+for what the gate does not model.
 
 ## Why
 
@@ -62,9 +63,15 @@ Each tool call appends one line to `$XDG_DATA_HOME/gptme/receipts.jsonl`
   "target": "gh pr merge --squash 625",
   "workspace": "/path/to/workspace",
   "timestamp": "2026-07-04T18:00:00+00:00",
+  "denied": false,
   "receipt_hash": "sha256:abc123..."
 }
 ```
+
+- `denied` is `true` when the call was denied at `TOOL_EXECUTE_PRE`, by this
+  gate in `block` mode or by a higher-priority hook. It is part of the hashed
+  payload. Receipts written before it existed have no `denied` field and still
+  verify (each line is hashed on its own; there is no chain).
 
 - `target` is the first 512 characters of the tool content (e.g. the shell
   command). For file-writing tools (`save`, `append`, `patch`,
@@ -100,11 +107,16 @@ scopes:
   release_delete: []                 # gh release delete
 ```
 
-The gate is fail-open: a missing or unparsable manifest, or a repo it can't
-resolve, never blocks. With no manifest every allowlist is empty, so in warn
-mode each gated command whose repo it resolves logs a `SCOPE VIOLATION`
-warning (an unresolvable repo is skipped silently). Run in `warn` for a while
-and add legitimate repos to the allowlist.
+In `warn` mode the gate is fail-open: a missing or unparsable manifest, or a
+repo it can't resolve, never blocks. With no manifest every allowlist is empty,
+so each gated command whose repo it resolves logs a `SCOPE VIOLATION` warning
+(an unresolvable repo is skipped silently). In `block` mode it fails closed: a
+sensitive command whose repo can't be resolved is judged as `<unresolved: …>`,
+which only a `*` allowlist entry permits, and an unexpected error denies the
+call. Run in `warn` for a while and add legitimate repos to the allowlist.
+
+Matching is case-sensitive on command names (`GH PR ...` is not a `gh` command)
+and case-insensitive on `violation_action` (`BLOCK` works).
 
 The [operator guide](../../docs/plugins/gptme-action-receipts.md) covers the
 warn → block transition and log interpretation in detail.
@@ -127,11 +139,19 @@ warn → block transition and log interpretation in detail.
 
 ## Known issues
 
-- **`block` mode does not currently stop the command.** gptme's
-  `TOOL_EXECUTE_PRE` hooks cannot cancel a tool call (`StopPropagation` only
-  skips lower-priority hooks), and the hook constructs
-  `StopPropagation(<message>)` although that class takes no arguments, so the
-  resulting error is swallowed by gptme's hook runner. In practice a violation
-  under `block` is not blocked and no warning is logged (the receipt is still
-  written); keep `violation_action: warn`
-  until this is fixed.
+- **`block` needs gptme 0.37+.** It denies through `ToolExecutePreData.deny()`
+  (gptme/gptme#4918). On older gptme the hook logs "not blocked" and the call
+  runs; the receipt records `denied: false`.
+- **The gate reads one shell command's text; it is not a shell.** It walks
+  simple commands, `cd`/`pushd`/`popd`, `export`, subshells, `$(...)`,
+  `bash -c`/`eval`, and `timeout`/`nice`/`sudo` prefixes. Text it cannot see into
+  (backticks, process substitution, a heredoc fed to a shell, control-flow
+  keywords, an unknown prefix such as `ssh host`) is judged as `<unresolved: …>`
+  and denied in `block` mode.
+- **State from an earlier call is invisible.** gptme's shell is one persistent
+  bash, but the gate sees one call at a time. A `GH_REPO` exported, or a
+  function or alias defined, in a previous call is not known. Set such things in
+  the same call as the command they affect, or do not use them.
+- **A quoted command name is data only for print/search commands.**
+  `rg "<command>" dir/` is allowed; the same text after `ssh`, `xargs` or a pipe
+  to a shell is not.
