@@ -741,3 +741,123 @@ def test_proximity_ignores_reflog_push_outside_shell_candidate_refs(repo, tmp_pa
     assert by_ref["upstream/main"].session != "s"
     assert by_ref["origin/main"].session == "s"
     assert len(pushes) == 2
+
+
+def test_candidate_ref_shell_push_rejects_reflog_push_of_another_tip(repo, monkeypatch):
+    """A candidate-ref shell push must not pair with an overlapping push of another tip.
+
+    The agent pushes tip A to origin (whose URL mirror shares), so the shell event
+    carries ``refs`` and a printed ``old..new`` range but no single ``ref``. A
+    sessionless push of tip B to mirror lands first and is unique in proximity;
+    origin's reflog arrives a tick later. The printed tip must break that pair.
+    """
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    git("fetch", "-q", "mirror", cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    commit(repo, "tip a")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert "ref" not in shell.detail
+    assert shell.detail["refs"] == "mirror/main origin/main"
+    assert shell.detail.get("sha")
+    commit(repo, "tip b")
+    git("push", "-q", "mirror", "main", cwd=repo)
+
+    # First batch holds only the mirror reflog; origin's arrives a tick later.
+    real_poll = watcher.poll
+    held: list[AgentEvent] = []
+
+    def poll(**kwargs):
+        out = real_poll(**kwargs) + held
+        held.clear()
+        first = [e for e in out if e.detail.get("ref") == "mirror/main"]
+        if first:
+            held.extend(e for e in out if e not in first)
+            return first
+        return out
+
+    monkeypatch.setattr(watcher, "poll", poll)
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    events = follower._with_git([shell], True)
+    for _ in range(3):
+        now[0] += 3
+        events += follower._with_git([], True)
+    pushes = [e for e in events if e.kind == "push"]
+    by_ref = {e.detail.get("ref"): e for e in pushes if e.detail.get("ref")}
+    assert by_ref["mirror/main"].session != "s"
+    assert by_ref["origin/main"].session == "s"
+    assert len(pushes) == 2
+
+
+def test_multi_branch_push_resolves_each_sha_once_per_pass(repo, monkeypatch):
+    """`git push origin a b c d` must not fork rev-parse per reflog x shell pair.
+
+    The shell push has candidate refs (a URL mirror shares) and a printed tip, so
+    every pending reflog push is compared with it; resolving each sha afresh made
+    that O(N^2) forks (gptme/gptme-contrib#3301 review).
+    """
+    from gptme_agent_events import follow
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    git("fetch", "-q", "mirror", cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    branches = [f"b{i}" for i in range(6)]
+    for name in branches:
+        git("checkout", "-q", "-b", name, "main", cwd=repo)
+        commit(repo, name)
+    git("checkout", "-q", "main", cwd=repo)
+    command = "git push origin " + " ".join(branches)
+    output = subprocess.run(
+        command.split(),
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", command, str(repo), output),
+    )
+
+    resolved: list[str] = []
+    real_git = follow._git
+
+    def counting_git(args, *a, **kw):
+        if "rev-parse" in args:
+            resolved.append(args[-1])
+        return real_git(args, *a, **kw)
+
+    monkeypatch.setattr(follow, "_git", counting_git)
+    follower = Follower([], git=watcher, clock=lambda: 100.0)
+    follower._with_git([shell], True)
+    assert resolved, "scenario never reached the tip comparison"
+    assert len(resolved) == len(set(resolved))

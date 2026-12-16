@@ -315,6 +315,9 @@ class Follower:
         # Tool results can arrive a poll after the corresponding reflog entry.
         self._git_shell: list[tuple[float, Path, AgentEvent]] = []
         self._git_pending: list[tuple[float, Path, AgentEvent]] = []
+        # Resolved commit hashes are immutable; memoized for one _with_git call so
+        # the pairwise tip comparison forks `git rev-parse` once per sha, not per pair.
+        self._sha_memo: dict[tuple[Path, str], str] = {}
         # Recently reported commits (time, common dir, full sha), from the
         # reflog or from shell evidence alone: the other side arriving later,
         # or a second shell report of the same commit, is a duplicate.
@@ -765,6 +768,7 @@ class Follower:
     def _with_git(self, events: list[AgentEvent], rediscover: bool) -> list[AgentEvent]:
         """Use git's reflogs as the source of truth for commits and pushes."""
         assert self.git is not None
+        self._sha_memo.clear()
         for e in events:
             for key in ("dir", "cwd"):
                 if isinstance(e.detail.get(key), str):
@@ -807,21 +811,13 @@ class Follower:
                     e.kind == "commit"
                     or (e.kind == "push" and self._same_push_destination(e, shell))
                 ):
-                    git_sha = self._commit_sha(common, e)
-                    shell_sha = self._commit_sha(common, shell)
-                    if git_sha is not None and shell_sha is not None:
-                        if git_sha != shell_sha:
-                            continue
-                    elif not _same_commit_prefix(
-                        git_sha or str(e.detail.get("sha") or ""),
-                        shell_sha or sha,
-                    ):
-                        # Either hash may be unresolvable (ambiguous prefix,
-                        # transient git failure). The reflog sha is authoritative:
-                        # agreement on the common hex prefix is still sound
-                        # evidence of the same commit; a mismatch breaks the pair.
+                    if not self._same_tip(common, e, shell):
                         continue
                 else:
+                    # Without a single shared ref, proximity decides; a printed
+                    # pushed tip still vetoes a reflog push of another commit.
+                    if e.kind == "push" and sha and not self._same_tip(common, e, shell):
+                        continue
                     if e.session and shell.session != e.session:
                         continue
                     if abs(when - seen) > 5:
@@ -831,7 +827,13 @@ class Follower:
                         for stamp, repo, other in batch
                         if repo == common
                         and other.kind == shell.kind
-                        and (other.kind != "push" or self._push_may_pair(other, shell))
+                        and (
+                            other.kind != "push"
+                            or (
+                                self._push_may_pair(other, shell)
+                                and (not sha or self._same_tip(common, other, shell))
+                            )
+                        )
                         and abs(when - stamp) <= 5
                         and (not other.session or other.session == shell.session)
                     ]
@@ -869,6 +871,20 @@ class Follower:
         self._git_shell = waiting
         return kept
 
+    def _same_tip(self, common: Path, e: AgentEvent, shell: AgentEvent) -> bool:
+        """Whether a reflog event and a shell event name the same commit."""
+        git_sha = self._commit_sha(common, e)
+        shell_sha = self._commit_sha(common, shell)
+        if git_sha is not None and shell_sha is not None:
+            return git_sha == shell_sha
+        # Either hash may be unresolvable (ambiguous prefix, transient git
+        # failure). The reflog sha is authoritative: agreement on the common hex
+        # prefix is still sound evidence of the same commit.
+        return _same_commit_prefix(
+            git_sha or str(e.detail.get("sha") or ""),
+            shell_sha or str(shell.detail.get("sha") or ""),
+        )
+
     def _commit_sha(self, common: Path, e: AgentEvent) -> str | None:
         """Resolve only unambiguous commit hashes, never arbitrary revision syntax.
 
@@ -877,7 +893,15 @@ class Follower:
         sha = str(e.detail.get("sha") or "") if e.kind in ("commit", "push") else ""
         if not 7 <= len(sha) <= 64 or any(c not in "0123456789abcdefABCDEF" for c in sha):
             return None
-        return _git(["--git-dir", str(common), "rev-parse", "--verify", "-q", f"{sha}^{{commit}}"])
+        key = (common, sha)
+        resolved = self._sha_memo.get(key)
+        if resolved is None:
+            resolved = _git(
+                ["--git-dir", str(common), "rev-parse", "--verify", "-q", f"{sha}^{{commit}}"]
+            )
+            if resolved is not None:
+                self._sha_memo[key] = resolved
+        return resolved
 
     def _mark_emitted(self, now: float, common: Path, e: AgentEvent) -> None:
         resolved = self._commit_sha(common, e)
