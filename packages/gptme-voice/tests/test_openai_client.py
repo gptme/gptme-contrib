@@ -1758,3 +1758,22 @@ def test_reply_budget_is_off_by_default() -> None:
         assert not any(e["type"] == "response.cancel" for e in fake_ws.sent)
 
     asyncio.run(_exercise())
+
+
+def test_session_params_send_token_caps_only_when_set() -> None:
+    capped = OpenAIRealtimeClient(
+        api_key="test-key",
+        session_config=SessionConfig(max_output_tokens=4096, input_token_limit=32000),
+    )._build_session_params("You are Bob.", [])
+    assert capped["max_output_tokens"] == 4096
+    assert capped["truncation"] == {
+        "type": "retention_ratio",
+        "retention_ratio": 0.8,
+        "token_limits": {"post_instructions": 32000},
+    }
+
+    default = OpenAIRealtimeClient(
+        api_key="test-key", session_config=SessionConfig()
+    )._build_session_params("You are Bob.", [])
+    assert "max_output_tokens" not in default
+    assert "truncation" not in default

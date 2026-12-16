@@ -308,6 +308,14 @@ class SessionConfig:
 
     model: str = "gpt-realtime-2"
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
+    # Per-response output token cap (OpenAI GA ``max_output_tokens``). Covers
+    # text output too (reasoning, tool-call arguments), which the gateway's
+    # audio-byte budget does not see. None leaves the provider default ("inf").
+    max_output_tokens: int | None = None
+    # Input context bound after the instructions (OpenAI GA ``truncation``
+    # ``token_limits.post_instructions``). None leaves ``truncation: auto``,
+    # i.e. up to the model's whole context window per response.
+    input_token_limit: int | None = None
     voice: str = "echo"
     output_speed: float | None = None
     instructions: str = ""
@@ -836,6 +844,14 @@ class OpenAIRealtimeClient:
         reasoning = self._get_reasoning_config()
         if reasoning is not None:
             session_params["reasoning"] = reasoning
+        if cfg.max_output_tokens is not None:
+            session_params["max_output_tokens"] = cfg.max_output_tokens
+        if cfg.input_token_limit is not None:
+            session_params["truncation"] = {
+                "type": "retention_ratio",
+                "retention_ratio": 0.8,
+                "token_limits": {"post_instructions": cfg.input_token_limit},
+            }
         return session_params
 
     async def connect(self) -> None:

@@ -517,6 +517,23 @@ def max_reply_ms(raw: str | None) -> int:
     return value if value > 0 else DEFAULT_MAX_REPLY_MS
 
 
+# Per-response token caps a gateway call asks OpenAI to enforce (xAI has
+# neither field). The audio budget above bounds output audio only; these bound
+# output text (reasoning, tool arguments) and the re-sent input context, which
+# dominates one reply's worst-case cost.
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+DEFAULT_MAX_INPUT_TOKENS = 32_000
+
+
+def positive_int(raw: str | None, default: int) -> int:
+    """A positive integer from env; unset or invalid -> ``default``."""
+    try:
+        value = int(raw or "")
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 def reply_audio_byte_budget(max_ms: int, output_format: str, sample_rate: int) -> int:
     """Output audio bytes that ``max_ms`` of reply audio occupies.
 
