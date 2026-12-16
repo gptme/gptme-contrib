@@ -424,3 +424,21 @@ def test_git_dir_retargets_the_api_owner_repo_placeholders(ws):
 def test_a_check_that_does_not_opt_in_records_nothing(ws):
     check_scope_decision("shell", "git commit -m 'fix GH_REPO handling'", ws)
     assert run(ws, MERGE, session="").violation is None
+
+
+def test_native_gh_tool_ignores_and_does_not_add_shell_taint(ws):
+    # gptme's native ``gh`` tool does not run in the persistent shell: a shell
+    # export cannot retarget it, and its own text cannot retarget the shell.
+    run(ws, "export GH_REPO=other/repo", session="s2")
+    native = check_scope_decision(
+        "gh", "gh pr merge 5", ws, session_id="s2", remember=True
+    )
+    assert native.violation is None
+    check_scope_decision(
+        "gh",
+        "gh pr comment 5 --body 'note: export GH_REPO=x'",
+        ws,
+        session_id="s3",
+        remember=True,
+    )
+    assert run(ws, MERGE, session="s3").violation is None

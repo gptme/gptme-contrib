@@ -211,7 +211,11 @@ warn → block transition and log interpretation in detail.
   that assignment reaches the shell depends on subshells, pipeline stages and
   background jobs. A push with no force flag stays judged by what the checkout's
   git config says, as for any unreadable `GIT_DIR`. A call that does not run
-  (denied by the gate in block mode, or by another hook) taints nothing. The
+  (denied by the gate in block mode, or by a hook that ran before this one)
+  taints nothing; a hook ordered after it can still veto a call this gate has
+  already recorded, which over-blocks later bare merges rather than letting one
+  through. gptme's native `gh` tool runs outside the persistent shell, so it
+  neither reads nor adds to that taint. The
   per-session table is not bounded: forgetting a session would make the gate
   trust a checkout the live shell no longer matches. A `source`d file, a function
   or alias defined earlier, or a name built at runtime that sets them is still

@@ -1741,7 +1741,11 @@ def _check_scope_inner(
     opaque: list[str] = []
     seen: Counter[tuple[str, ...]] = Counter()
     session = session_id or ""
-    tainted = TAINTED_SESSIONS.get(session, frozenset())
+    # gptme's native ``gh`` tool runs from gptme's own process, not the persistent
+    # shell, so an earlier ``export GH_REPO=...`` cannot retarget it: it neither
+    # reads nor adds to the shell session's taint.
+    shell_call = tool_name != "gh"
+    tainted = TAINTED_SESSIONS.get(session, frozenset()) if shell_call else frozenset()
     refs_token = _REFS_ENABLED.set(bool(scopes.get(_REFS_KEY)))
     try:
         walked = _sensitive_actions(
@@ -1849,6 +1853,7 @@ def _check_scope_inner(
     # violation and runs the call anyway.
     if (
         remember
+        and shell_call
         and not (violation and denies and violation_action(cfg) == "block")
         and (names := inherited_env_mentions(target))
     ):
