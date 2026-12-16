@@ -543,6 +543,16 @@ def positive_int(raw: str | None, default: int, maximum: int | None = None) -> i
     return min(value, maximum) if maximum is not None else value
 
 
+def apply_token_caps(session_cfg: Any, server: Any) -> None:
+    """Set the gateway's per-response token caps on a session config.
+
+    Shared by the call path and the preflight probe, so the probe sends the
+    same ``session.update`` fields a gateway call will.
+    """
+    session_cfg.max_output_tokens = server.gateway_max_output_tokens
+    session_cfg.input_token_limit = server.gateway_max_input_tokens
+
+
 def reply_audio_byte_budget(max_ms: int, output_format: str, sample_rate: int) -> int:
     """Output audio bytes that ``max_ms`` of reply audio occupies.
 

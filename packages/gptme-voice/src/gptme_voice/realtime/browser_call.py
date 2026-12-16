@@ -395,8 +395,7 @@ async def _handle_browser_call(
         if gateway is not None:
             # Bound what one reply can bill so the cloud credit hold can be
             # sized against it. Only the OpenAI GA session shape sends these.
-            session_cfg.max_output_tokens = server.gateway_max_output_tokens
-            session_cfg.input_token_limit = server.gateway_max_input_tokens
+            _gw.apply_token_caps(session_cfg, server)
         realtime_client = server._make_client(
             session_cfg,
             on_audio=lambda audio: server._send_browser_audio(websocket, audio),

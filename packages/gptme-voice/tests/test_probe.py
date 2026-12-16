@@ -1,4 +1,9 @@
-from gptme_voice.realtime.probe import _compare, _summarize_session
+import asyncio
+
+import pytest
+from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+from gptme_voice.realtime.probe import _compare, _summarize_session, run_probe
+from gptme_voice.realtime.server import VoiceServer
 
 
 def test_summarize_session_reads_ga_shape() -> None:
@@ -60,3 +65,33 @@ def test_compare_flags_unapplied_voice_and_dropped_instructions() -> None:
 
 def test_compare_ignores_fields_the_provider_does_not_echo() -> None:
     assert _compare({"voice": "rex", "instructions_chars": 10}, {}) == []
+
+
+class _OfflineClient(OpenAIRealtimeClient):
+    async def connect(self) -> None:
+        await self._handle_event({"type": "session.updated", "session": {}})
+
+    async def disconnect(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize("gateway", [True, False])
+def test_probe_sends_the_gateway_token_caps_only_for_a_gateway_deployment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, gateway: bool
+) -> None:
+    server = VoiceServer(workspace=str(tmp_path))
+    if gateway:
+        server.gateway_redeem_url = "http://fleet-operator/internal/voice/redeem"
+    params: list[dict] = []
+
+    def _make(cfg, **_k):
+        client = _OfflineClient(api_key="test-key", session_config=cfg)
+        params.append(client._build_session_params("You are Bob.", []))
+        return client
+
+    monkeypatch.setattr(server, "_make_client", _make)
+    asyncio.run(run_probe(server, timeout_seconds=1, settle_seconds=0))
+    assert ("max_output_tokens" in params[0]) is gateway
+    assert ("truncation" in params[0]) is gateway
+    if gateway:
+        assert params[0]["max_output_tokens"] == server.gateway_max_output_tokens
