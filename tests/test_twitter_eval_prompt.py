@@ -1394,6 +1394,17 @@ def test_x_weighted_length_counts_dashes_and_quotes_once(
     assert llm_module.x_weighted_length("x" * 270 + "—" * 10) == 280
 
 
+def test_x_weighted_length_charges_trailing_url_punctuation_separately(
+    llm_module: types.ModuleType,
+) -> None:
+    # The URL weighs 23; the sentence punctuation after it is ordinary text,
+    # exactly as workflow.count_tweet_chars charges it.
+    assert llm_module.x_weighted_length("x" * 256 + " https://example.com.") == 281
+    assert llm_module.x_weighted_length("x" * 256 + " https://example.com/a.") == 281
+    assert llm_module.x_weighted_length("(see https://example.com/a),") == 5 + 23 + 2
+    assert llm_module.x_weighted_length("x" * 256 + " https://example.com") == 280
+
+
 def test_review_prompt_carries_only_the_latest_prior_reviews(
     llm_module: types.ModuleType,
 ) -> None:

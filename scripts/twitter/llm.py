@@ -58,6 +58,9 @@ ORIGINAL_CHECKS = ["Names subject", "Evidence or firsthand experience", "Stands 
 # The draft keeps its full review history; the prompt sees only the latest few.
 PROMPT_REVIEW_HISTORY = 3
 
+# Same set as workflow._strip_url_trailing_punct: not part of the t.co URL.
+URL_TRAILING_PUNCT = ".,!?);:>\"'"
+
 
 def needs_original_checks(draft: Dict) -> bool:
     """A draft without a reply target publishes as an original, whatever its type."""
@@ -68,7 +71,13 @@ def x_weighted_length(text: str) -> int:
     """X's weighted length: URLs weigh 23; code points outside X's weight-1
     ranges weigh 2 (CJK, emoji). Emoji ZWJ sequences are charged per code
     point, which overcounts, never undercounts."""
-    rendered = re.sub(r"https?://\S+", "x" * 23, text)
+    rendered = re.sub(
+        r"https?://\S+",
+        # Trailing sentence punctuation is ordinary text, charged on top of
+        # the 23 (matches workflow.count_tweet_chars).
+        lambda m: "x" * 23 + m.group(0)[len(m.group(0).rstrip(URL_TRAILING_PUNCT)) :],
+        text,
+    )
     return sum(
         1
         if (
