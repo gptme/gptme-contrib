@@ -37,9 +37,23 @@ TRANSCRIPT_LAYER = {
 FORBIDDEN = {"judge", "post_session", "record", "signals", "store"}
 
 
+def _reexports() -> dict[str, str]:
+    """Names the package ``__init__`` re-exports, mapped to their defining module."""
+    init = PKG / "__init__.py"
+    if not init.exists():
+        return {}
+    return {
+        alias.asname or alias.name: node.module.split(".")[0]
+        for node in ast.walk(ast.parse(init.read_text()))
+        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module
+        for alias in node.names
+    }
+
+
 def _package_imports(module: str) -> set[str]:
     tree = ast.parse((PKG / f"{module}.py").read_text())
     found: set[str] = set()
+    reexports = _reexports()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             if node.level == 1 and node.module:
@@ -47,7 +61,7 @@ def _package_imports(module: str) -> set[str]:
             elif node.level == 1:
                 found.update(alias.name for alias in node.names)
             elif node.module == "gptme_sessions":
-                found.update(alias.name for alias in node.names)
+                found.update(reexports.get(a.name, a.name) for a in node.names)
             elif node.module and node.module.startswith("gptme_sessions."):
                 found.add(node.module.split(".")[1])
         elif isinstance(node, ast.Import):
@@ -98,3 +112,12 @@ def test_closure_detects_absolute_package_import(tmp_path, monkeypatch) -> None:
     (tmp_path / "trajectory.py").write_text("")
     monkeypatch.setitem(globals(), "PKG", tmp_path)
     assert {"store", "trajectory"} <= set(_closure({"a"}))
+
+
+def test_closure_resolves_package_reexports(tmp_path, monkeypatch) -> None:
+    """``from gptme_sessions import SessionStore`` reaches the module defining it."""
+    (tmp_path / "__init__.py").write_text("from .store import SessionStore\n")
+    (tmp_path / "a.py").write_text("from gptme_sessions import SessionStore\n")
+    (tmp_path / "store.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert "store" in _closure({"a"})
