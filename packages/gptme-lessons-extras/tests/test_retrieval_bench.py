@@ -8,6 +8,7 @@ import pytest
 from gptme_lessons_extras.retrieval_bench import (
     BENCHMARK_QUERIES,
     BenchQuery,
+    build_small_corpus,
     evaluate_matcher,
     load_gptme_lessons,
     main,
@@ -54,10 +55,18 @@ def test_evaluate_matcher_perfect_and_false_injection() -> None:
         lambda p: ["a"] if p == "q1" else [], qs, split="train", k=3
     )
     assert m_single_k3.precision_at_k == pytest.approx(1 / 3, abs=1e-4)
+    assert m_single_k3.returned_precision == 1.0
     assert m_single_k3.recall_at_k == 1.0
     assert m_single_k3.f1_at_k == pytest.approx(0.5, abs=1e-4)
     assert m_single_k3.mrr == 1.0
     assert m_single_k3.false_injection_rate == 0.0
+
+    # Over-injection on a positive query keeps P@3=1/3 but drops returned_precision to 1/3
+    m_noisy_k3, _ = evaluate_matcher(
+        lambda p: ["a", "x", "y"] if p == "q1" else [], qs, split="train", k=3
+    )
+    assert m_noisy_k3.precision_at_k == pytest.approx(1 / 3, abs=1e-4)
+    assert m_noisy_k3.returned_precision == pytest.approx(1 / 3, abs=1e-4)
 
     qs_three = (
         BenchQuery("p1", "train", "semantic", "q1", ("a", "b", "c")),
@@ -116,3 +125,25 @@ def test_load_gptme_lessons_and_cli_reject_invalid_lessons_dir(tmp_path: Path) -
     with pytest.raises(SystemExit) as exc_empty:
         main(["--lessons-dir", str(empty_dir)])
     assert exc_empty.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_sc:
+        main(["--lessons-dir", str(empty_dir), "--small-corpus", "0"])
+    assert exc_sc.value.code == 2
+
+
+def test_build_small_corpus_deterministic_and_includes_expected() -> None:
+    class _FakeLesson:
+        def __init__(self, stem: str) -> None:
+            self.path = Path(f"{stem}.md")
+
+    lessons = [_FakeLesson(f"les-{i}") for i in range(20)]
+    q = BenchQuery("tr-sem-01", "train", "semantic", "prompt", ("les-2", "les-17"))
+
+    sub1 = build_small_corpus(lessons, q, corpus_size=5)
+    sub2 = build_small_corpus(lessons, q, corpus_size=5)
+    assert len(sub1) == 5
+    assert [les.path.stem for les in sub1] == [les.path.stem for les in sub2]
+    assert {"les-2", "les-17"}.issubset({les.path.stem for les in sub1})
+
+    with pytest.raises(ValueError, match="corpus_size must be >= 1"):
+        build_small_corpus(lessons, q, corpus_size=0)

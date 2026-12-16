@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Fast $0 offline benchmark for lesson/memory retrieval (P@k, R@k, MRR, F1, FIR).
 
-Evaluates ``HybridLessonMatcher`` (and parameter grids over BM25/keyword/hybrid
-scoring) on a real public lesson corpus (``lessons/``) using train/val-split
-queries:
-  - semantic positives: realistic paraphrased prompts with little/no literal
-    keyword overlap (short, medium, and long)
-  - mixed positives: realistic prompts mixing task context with domain terms
-  - hard negatives: off-topic prompts sharing common software tokens where
-    injecting a lesson is a false positive (measures False-Injection Rate)
+Evaluates ``HybridLessonMatcher`` in BM25-only (``--mode bm25``) or semantic
+hybrid (``--mode hybrid`` / ``--mode both``) mode on a real public lesson
+corpus (``lessons/``) using 60 single-sentence train/val-split queries:
+  - semantic positives: paraphrased prompts without exact keyword-trigger phrases
+  - mixed positives: developer prompts combining task context with domain terms
+  - hard negatives: off-topic prompts where injecting a lesson is a false positive
 
-Runs in <0.5s per evaluation with $0 API cost.
+Supports full-corpus and ``--small-corpus N`` (e.g., 5–15 lessons) evaluation,
+and reports both standard IR ``precision_at_k`` (``unique_hits / k``) and
+``returned_precision`` (``unique_hits / len(preds)``) so over-injection on
+positive prompts stays visible alongside negative ``false_injection_rate``.
 """
 
 from __future__ import annotations
@@ -479,6 +480,7 @@ class RetrievalMetrics:
     n_mix: int
     n_neg: int
     precision_at_k: float
+    returned_precision: float
     recall_at_k: float
     sem_recall_at_k: float
     mix_recall_at_k: float
@@ -506,6 +508,7 @@ def evaluate_matcher(
     t0 = time.perf_counter()
 
     precisions: list[float] = []
+    returned_precisions: list[float] = []
     recalls: list[float] = []
     sem_recalls: list[float] = []
     mix_recalls: list[float] = []
@@ -528,16 +531,19 @@ def evaluate_matcher(
             continue
 
         exp = set(q.expected)
-        hits = [p for p in dict.fromkeys(preds) if p in exp]
+        unique_preds = list(dict.fromkeys(preds))
+        hits = [p for p in unique_preds if p in exp]
         prec = len(hits) / k
+        ret_prec = len(hits) / len(unique_preds) if unique_preds else 0.0
         rec = len(hits) / len(exp) if exp else 0.0
         rr = 0.0
-        for rank, p in enumerate(preds, 1):
+        for rank, p in enumerate(unique_preds, 1):
             if p in exp:
                 rr = 1.0 / rank
                 break
 
         precisions.append(prec)
+        returned_precisions.append(ret_prec)
         recalls.append(rec)
         if q.kind == "semantic":
             sem_recalls.append(rec)
@@ -549,8 +555,9 @@ def evaluate_matcher(
                 "qid": q.qid,
                 "kind": q.kind,
                 "expected": list(q.expected),
-                "preds": preds,
+                "preds": unique_preds,
                 "p": round(prec, 3),
+                "ret_p": round(ret_prec, 3),
                 "r": round(rec, 3),
                 "rr": round(rr, 3),
             }
@@ -559,6 +566,7 @@ def evaluate_matcher(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     n_pos = len(recalls)
     p_at_k = sum(precisions) / max(n_pos, 1)
+    ret_p = sum(returned_precisions) / max(n_pos, 1)
     r_at_k = sum(recalls) / max(n_pos, 1)
     sem_r = sum(sem_recalls) / max(len(sem_recalls), 1)
     mix_r = sum(mix_recalls) / max(len(mix_recalls), 1)
@@ -581,6 +589,7 @@ def evaluate_matcher(
         n_mix=len(mix_recalls),
         n_neg=n_neg,
         precision_at_k=round(p_at_k, 4),
+        returned_precision=round(ret_p, 4),
         recall_at_k=round(r_at_k, 4),
         sem_recall_at_k=round(sem_r, 4),
         mix_recall_at_k=round(mix_r, 4),
@@ -609,6 +618,60 @@ def load_gptme_lessons(lessons_dir: Path) -> list[Any]:
     return [parse_lesson(p) for p in paths]
 
 
+def build_small_corpus(
+    lessons: list[Any], query: BenchQuery, corpus_size: int
+) -> list[Any]:
+    """Build a deterministic ``corpus_size``-lesson slice for ``query``.
+
+    Includes every expected lesson for ``query`` that exists in ``lessons``,
+    padded deterministically with non-expected lessons so small 3-15 lesson
+    directories can be benchmarked reproducibly.
+    """
+    if corpus_size < 1:
+        raise ValueError(f"corpus_size must be >= 1, got {corpus_size}")
+    if len(lessons) <= corpus_size:
+        return list(lessons)
+    expected_set = set(query.expected)
+    target = [les for les in lessons if les.path.stem in expected_set]
+    distractors = [les for les in lessons if les.path.stem not in expected_set]
+    need = max(0, corpus_size - len(target))
+    if not need or not distractors:
+        return target[:corpus_size]
+    # Rotate start offset deterministically by qid so queries see varied distractors
+    offset = sum(ord(ch) for ch in query.qid) % len(distractors)
+    rotated = distractors[offset:] + distractors[:offset]
+    return target + rotated[:need]
+
+
+def _build_matcher(mode: str) -> Any:
+    from gptme.lessons.hybrid_matcher import HybridConfig, HybridLessonMatcher
+
+    if mode == "bm25":
+        matcher = HybridLessonMatcher(HybridConfig(enable_semantic=False))
+        matcher.embedder = None  # force deterministic BM25+keyword path
+        return matcher
+    if mode == "hybrid":
+        matcher = HybridLessonMatcher(HybridConfig(enable_semantic=True))
+        if matcher.embedder is None:
+            raise RuntimeError(
+                "Hybrid mode requested but no embedder is available "
+                "(install sentence-transformers or use --mode bm25)."
+            )
+        return matcher
+    raise ValueError(f"Unsupported mode: {mode!r}")
+
+
+def _format_summary(label: str, metrics: RetrievalMetrics) -> str:
+    return (
+        f"[{label} {metrics.split} k={metrics.k} {metrics.elapsed_ms:.0f}ms] "
+        f"Composite={metrics.composite:.4f} | P@{metrics.k}={metrics.precision_at_k:.3f} "
+        f"RetP={metrics.returned_precision:.3f} "
+        f"R@{metrics.k}={metrics.recall_at_k:.3f} "
+        f"(sem={metrics.sem_recall_at_k:.3f}, mix={metrics.mix_recall_at_k:.3f}) "
+        f"F1={metrics.f1_at_k:.3f} MRR={metrics.mrr:.3f} FIR={metrics.false_injection_rate:.3f}"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Fast $0 offline lesson retrieval benchmark"
@@ -617,6 +680,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--gptme-src", type=Path, default=None)
     ap.add_argument("--split", choices=["train", "val", "all"], default="all")
     ap.add_argument("--k", type=int, default=3)
+    ap.add_argument(
+        "--mode",
+        choices=["bm25", "hybrid", "both"],
+        default="bm25",
+        help="Matcher path to evaluate (default: bm25)",
+    )
+    ap.add_argument(
+        "--small-corpus",
+        type=int,
+        default=None,
+        help="Optional per-query corpus size (e.g. 5 or 10) to test small lesson directories",
+    )
     ap.add_argument("--json", action="store_true")
     ap.add_argument(
         "--misses",
@@ -626,6 +701,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.k < 1:
         ap.error(f"--k must be >= 1, got {args.k}")
+    if args.small_corpus is not None and args.small_corpus < 1:
+        ap.error(f"--small-corpus must be >= 1, got {args.small_corpus}")
 
     if args.gptme_src is not None:
         sys.path.insert(0, str(args.gptme_src))
@@ -635,34 +712,69 @@ def main(argv: list[str] | None = None) -> int:
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         ap.error(str(exc))
 
-    from gptme.lessons.hybrid_matcher import HybridConfig, HybridLessonMatcher
     from gptme.lessons.matcher import MatchContext
 
-    matcher = HybridLessonMatcher(HybridConfig(enable_semantic=False))
-    matcher.embedder = None  # force deterministic BM25+keyword path
+    modes = ["bm25", "hybrid"] if args.mode == "both" else [args.mode]
+    selected_queries = tuple(
+        q for q in BENCHMARK_QUERIES if args.split == "all" or q.split == args.split
+    )
+    query_by_prompt = {q.prompt: q for q in selected_queries}
+    results_by_mode: dict[str, tuple[RetrievalMetrics, list[dict[str, Any]]]] = {}
 
-    def match_fn(prompt: str) -> list[str]:
-        res = matcher.match(lessons, MatchContext(message=prompt))
-        return [r.lesson.path.stem for r in res]
+    for mode in modes:
+        try:
+            matcher = _build_matcher(mode)
+        except RuntimeError as exc:
+            ap.error(str(exc))
 
-    metrics, details = evaluate_matcher(match_fn, split=args.split, k=args.k)
-    if args.json:
-        print(json.dumps(asdict(metrics), indent=2))
-    else:
-        print(
-            f"[{metrics.split} k={metrics.k} {metrics.elapsed_ms:.0f}ms] "
-            f"Composite={metrics.composite:.4f} | P@{metrics.k}={metrics.precision_at_k:.3f} "
-            f"R@{metrics.k}={metrics.recall_at_k:.3f} (sem={metrics.sem_recall_at_k:.3f}, mix={metrics.mix_recall_at_k:.3f}) "
-            f"F1={metrics.f1_at_k:.3f} MRR={metrics.mrr:.3f} FIR={metrics.false_injection_rate:.3f}"
-        )
-        if args.misses:
-            for d in details:
-                if d["kind"] == "negative" and d["fp"]:
-                    print(f"  FP  {d['qid']}: {d['preds']}")
-                elif d["kind"] != "negative" and d["r"] == 0.0:
-                    print(
-                        f"  MISS {d['qid']} ({d['kind']}): exp={d['expected']} got={d['preds']}"
+        def _make_match_fn(active_matcher: Any) -> Callable[[str], list[str]]:
+            def match_fn(prompt: str) -> list[str]:
+                corpus = (
+                    build_small_corpus(
+                        lessons, query_by_prompt[prompt], args.small_corpus
                     )
+                    if args.small_corpus is not None and prompt in query_by_prompt
+                    else lessons
+                )
+                res = active_matcher.match(corpus, MatchContext(message=prompt))
+                return [r.lesson.path.stem for r in res]
+
+            return match_fn
+
+        results_by_mode[mode] = evaluate_matcher(
+            _make_match_fn(matcher),
+            queries=selected_queries,
+            split=args.split,
+            k=args.k,
+        )
+
+    if args.json:
+        if len(modes) == 1:
+            print(json.dumps(asdict(results_by_mode[modes[0]][0]), indent=2))
+        else:
+            print(
+                json.dumps(
+                    {m: asdict(pair[0]) for m, pair in results_by_mode.items()},
+                    indent=2,
+                )
+            )
+    else:
+        for mode in modes:
+            metrics, details = results_by_mode[mode]
+            label = (
+                f"{mode} N={args.small_corpus}"
+                if args.small_corpus is not None
+                else mode
+            )
+            print(_format_summary(label, metrics))
+            if args.misses:
+                for d in details:
+                    if d["kind"] == "negative" and d["fp"]:
+                        print(f"  FP  {d['qid']}: {d['preds']}")
+                    elif d["kind"] != "negative" and d["r"] == 0.0:
+                        print(
+                            f"  MISS {d['qid']} ({d['kind']}): exp={d['expected']} got={d['preds']}"
+                        )
     return 0
 
 
