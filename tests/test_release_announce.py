@@ -1391,6 +1391,16 @@ def test_oversized_editorial_benefit_is_not_truncated_mid_claim():
     assert text.endswith("Release notes in the reply.")
 
 
+def test_wide_character_benefit_is_measured_by_x_weight():
+    # 140 CJK characters pass len() but exceed 280 once X weighs them as two.
+    text = ra.compose_announcement(
+        "v0.39.0", "## User benefit\n" + "界" * 140, "gptme/gptme"
+    )
+    assert text.endswith("Release notes in the reply.")
+    assert ra.weighted_length("界🎉") == 4
+    assert ra.weighted_length("see https://example.com/" + "x" * 80) == 27
+
+
 def test_empty_release_benefit_uses_factual_fallback():
     text = ra.compose_announcement(
         "v0.39.0", "## User benefit\n\n## Details\nOnly fixes.", "gptme/gptme"

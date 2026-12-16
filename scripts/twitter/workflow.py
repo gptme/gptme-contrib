@@ -2389,8 +2389,9 @@ def process_timeline_tweets(
                 "text": tweet.text,
                 "author": author_username,
                 "created_at": tweet.created_at.isoformat(),
-                # Preserve source metadata, including media pointers/alt text
-                # supplied by the fetcher. A URL is not proof media was viewed.
+                # Preserve source metadata. The fetchers request the
+                # `attachments` field, so this carries media keys (pointers
+                # that media exists), not alt text or the media itself.
                 "media": getattr(tweet, "attachments", None),
                 "entities": getattr(tweet, "entities", None),
                 "context": {
@@ -2734,43 +2735,6 @@ def process_timeline_tweets(
                     console.print("[yellow]Would create draft response:")
                     console.print(f"[white]{draft.text}")
 
-                # If thread needed, create follow-up drafts
-                if response.thread_needed and response.follow_up:
-                    for i, follow_up in enumerate([response.follow_up], 1):
-                        # Assert that eval_result is not None before using asdict()
-                        assert (
-                            eval_result is not None
-                        ), "eval_result should not be None in thread context"
-
-                        thread_draft = TweetDraft(
-                            text=follow_up,
-                            type="thread",
-                            context={
-                                "thread_position": i,
-                                "original_tweet": tweet_data,
-                                "evaluation": asdict(eval_result),  # Convert to dict
-                            },
-                        )
-                        if not dry_run:
-                            thread_path = save_draft(thread_draft, "new")
-                            console.print(
-                                f"[green]Created thread draft {i}: {thread_path}"
-                            )
-                            drafts_generated += 1
-                        else:
-                            console.print(f"[yellow]Would create thread draft {i}:")
-                            console.print(f"[white]{thread_draft.text}")
-
-                        if (
-                            not dry_run
-                            and max_drafts
-                            and drafts_generated >= max_drafts
-                        ):
-                            console.print(
-                                "[yellow]Reached maximum number of drafts, stopping..."
-                            )
-                            return drafts_generated
-
             if times and tweets_processed >= times:
                 console.print(f"[yellow]Processed {times} tweet(s), stopping...")
                 return drafts_generated
@@ -2844,6 +2808,7 @@ def monitor(
                         "reply_settings",
                         "entities",
                         "in_reply_to_user_id",
+                        "attachments",
                     ],
                     expansions=["author_id"],
                     user_fields=["username", "public_metrics"],
@@ -2861,6 +2826,7 @@ def monitor(
                         "reply_settings",
                         "entities",
                         "in_reply_to_user_id",
+                        "attachments",
                     ],
                     expansions=["author_id"],
                     user_fields=["username", "public_metrics"],
@@ -2995,6 +2961,7 @@ def auto(
                     "public_metrics",
                     "conversation_id",
                     "reply_settings",
+                    "attachments",
                 ],
                 expansions=["author_id", "referenced_tweets.id"],
                 user_fields=["username", "public_metrics"],
@@ -3047,6 +3014,7 @@ def auto(
                         "reply_settings",
                         "entities",
                         "in_reply_to_user_id",
+                        "attachments",
                     ],
                     expansions=["author_id"],
                     user_fields=["username", "public_metrics"],
@@ -3064,6 +3032,7 @@ def auto(
                         "reply_settings",
                         "entities",
                         "in_reply_to_user_id",
+                        "attachments",
                     ],
                     expansions=["author_id"],
                     user_fields=["username", "public_metrics"],

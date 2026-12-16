@@ -103,6 +103,19 @@ _CLIFF_LINK_TRAIL_RE = re.compile(r"\s+\(\[(?:#\d+|`[0-9a-f]{7,40}`)\]\([^)\s]*\
 
 MAX_TWEET = 270  # headroom under 280
 
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def weighted_length(text: str) -> int:
+    """Conservative X length: URLs weigh 23, code points above U+10FF weigh 2.
+
+    X counts CJK characters and emoji as two, so ``len()`` undercounts them.
+    """
+    urls = _URL_RE.findall(text)
+    rest = _URL_RE.sub("", text)
+    return 23 * len(urls) + sum(1 if ord(char) <= 0x10FF else 2 for char in rest)
+
+
 # X rejects a quote-tweet when the quoting account is neither the author of nor
 # mentioned in the quoted post. Every cross-account announcement hits this, so
 # it is a permanent property of the lane rather than a transient failure.
@@ -317,7 +330,7 @@ def compose_announcement(tag: str, body: str, repo: str) -> str:
     )
     if benefit:
         text = f"{header}\n\n{benefit.group(1).strip()}"
-        if benefit.group(1).strip() and len(text) <= MAX_TWEET:
+        if benefit.group(1).strip() and weighted_length(text) <= MAX_TWEET:
             return text
     return f"{header}\n\nRelease notes in the reply."
 
