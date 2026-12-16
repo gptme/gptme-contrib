@@ -37,7 +37,6 @@ sys.path.insert(0, str(_Path(__file__).parent))
 sys.path.insert(0, str(_Path(__file__).parent.parent))
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -56,6 +55,7 @@ from typing import (
 import click
 import yaml
 from dotenv import load_dotenv
+from twitter.editorial import draft_content_digest, review_record
 
 # A checkout updated before its venv was re-synced must not lose public_safe: the
 # fallback below is a silent no-op, so offer the source tree first.
@@ -268,27 +268,6 @@ def _parse_markdown_frontmatter(text: str) -> tuple[dict[str, Any], str] | None:
     return metadata, body
 
 
-def draft_content_digest(
-    text: str, thread: List[str] | None = None, draft_type: str = "tweet"
-) -> str:
-    """Digest of the content a quality score was computed for.
-
-    A saved ``quality_score`` only describes the text that was reviewed. Editing
-    the draft file outside the workflow (a hand edit, an external tool) leaves the
-    score behind, so reuse is gated on this digest matching the current content.
-    """
-    # Old scores predate complete criteria and the editorial publish decision.
-    payload = (
-        "editorial-v3\x00"
-        + draft_type
-        + "\x00"
-        + text
-        + "\x00"
-        + "\x00".join(thread or [])
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-
-
 class TweetDraft:
     """Represents a tweet draft with metadata"""
 
@@ -332,7 +311,6 @@ class TweetDraft:
 
     def record_review(self, review_result) -> None:
         """Keep the editor's decision and evidence across edits and queue moves."""
-        from twitter.editorial import review_record
 
         self.review_history.append(
             review_record(
