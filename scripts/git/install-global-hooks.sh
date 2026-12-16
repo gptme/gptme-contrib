@@ -295,7 +295,7 @@ for p in "${SOURCE_PATHS[@]}"; do
     git -C "$CONTRIB_DIR" rev-parse --verify --quiet "$FROM_REF:$p" >/dev/null \
         || die "$FROM_REF does not contain $p"
     mkdir -p "$STAGE/$(dirname "$p")"
-    git -C "$CONTRIB_DIR" archive "$FROM_REF" "$p" | tar -x -C "$STAGE"
+    git -C "$CONTRIB_DIR" archive "$SOURCE_SHA" "$p" | tar -x -C "$STAGE"
 done
 
 # --- 2. Apply explicit pins (a fix that is not on the source ref yet) ---
@@ -372,38 +372,31 @@ fi
 
 # --- 4. Manifest: what we installed, from where, and every hash ---
 MANIFEST="$STAGE/manifest.json"
-{
-    printf '{\n'
-    printf '  "source_repo": "gptme/gptme-contrib",\n'
-    printf '  "source_ref": "%s",\n' "$FROM_REF"
-    printf '  "source_sha": "%s",\n' "$SOURCE_SHA"
-    printf '  "installed_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf '  "install_root": "%s",\n' "$INSTALL_ROOT"
-    printf '  "pins": ['
-    first=1
-    for pin in "${PINS[@]+"${PINS[@]}"}"; do
-        [ $first -eq 1 ] || printf ', '
-        printf '"%s"' "$pin"; first=0
-    done
-    printf '],\n'
-    printf '  "unversioned": ['
-    first=1
-    for u in "${UNVERSIONED[@]+"${UNVERSIONED[@]}"}"; do
-        [ $first -eq 1 ] || printf ', '
-        printf '"%s"' "$u"; first=0
-    done
-    printf '],\n'
-    printf '  "files": {\n'
-    first=1
-    while IFS= read -r -d '' f; do
-        rel="${f#"$STAGE"/}"
-        [ "$rel" = "manifest.json" ] && continue
-        [ $first -eq 1 ] || printf ',\n'
-        printf '    "%s": "%s"' "$rel" "$(sha256sum "$f" | cut -d' ' -f1)"
-        first=0
-    done < <(find "$STAGE" -type f -print0 | sort -z)
-    printf '\n  }\n}\n'
-} > "$MANIFEST"
+python3 - "$STAGE" "$FROM_REF" "$SOURCE_SHA" "$INSTALL_ROOT" "${#PINS[@]}" \
+    "${PINS[@]+"${PINS[@]}"}" "${UNVERSIONED[@]+"${UNVERSIONED[@]}"}" <<'PY'
+import hashlib
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+stage, ref, sha, root, count, *items = sys.argv[1:]
+base = Path(stage)
+manifest = {
+    "source_repo": "gptme/gptme-contrib",
+    "source_ref": ref,
+    "source_sha": sha,
+    "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "install_root": root,
+    "pins": items[:int(count)],
+    "unversioned": items[int(count):],
+    "files": {
+        str(path.relative_to(base)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(base.rglob("*")) if path.is_file()
+    },
+}
+(base / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+PY
 
 record_overlay() {  # KEY SOURCE_PATH REF SHA
     python3 - "$MANIFEST" "$1" "$WORKSPACE_DIR" "$2" "$3" "$4" <<'PY'

@@ -178,6 +178,14 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         findings.append(("CRITICAL", f"core.hooksPath does not exist: {configured}"))
         return findings, info
 
+    if hooks_dir.resolve() != (install_root / HOOKS_SUBDIR).resolve():
+        findings.append(
+            (
+                "CRITICAL",
+                f"core.hooksPath names a different install than {install_root}",
+            )
+        )
+
     for name in missing_expected_hooks(hooks_dir):
         findings.append(
             (

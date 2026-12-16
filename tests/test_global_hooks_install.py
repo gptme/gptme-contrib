@@ -14,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "scripts/git/install-global-hooks.sh"
 HOOK = "dotfiles/.config/git/hooks/prepare-commit-msg"
+HOOKS = "dotfiles/.config/git/hooks"
 SOURCE = "scripts/git/prepare-commit-msg-session-trailer"
 RETENTION_REF = "refs/agent-hooks/session-trailer"
 POLICY = "config/git/direct-publish.json"
@@ -629,6 +630,64 @@ def test_upgrade_never_moves_the_live_directory_aside(
     result = install()
     assert (installed / "manifest.json").is_file(), result.stderr
     assert result.returncode == 0, result.stderr
+
+
+def test_checker_rejects_another_active_installation(installation, tmp_path):
+    import shutil
+
+    _, _, _, installed, install, checker = installation
+    assert install("--activate").returncode == 0
+    other = tmp_path / "other-install"
+    shutil.copytree(installed, other)
+    write(other, HOOK, "#!/bin/sh\necho changed-active-hook\n")
+    subprocess.run(
+        ["git", "config", "--global", "core.hooksPath", str(other / HOOKS)],
+        check=True,
+    )
+    assert any(
+        level == "CRITICAL" and "different install" in message
+        for level, message in checker.check(installed)[0]
+    )
+
+
+def test_install_freezes_ref_before_archive(installation, tmp_path, monkeypatch):
+    _, contrib, _, installed, install, _ = installation
+    original = git(contrib, "rev-parse", "origin/master")
+    write(contrib, HOOK, "#!/bin/sh\necho later-ref\n")
+    later = commit(contrib)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    import shutil
+
+    real_git = shutil.which("git")
+    assert real_git
+    write(
+        bin_dir,
+        "git",
+        f'#!/bin/bash\nfor arg in "$@"; do\n'
+        f'  if [ "$arg" = archive ]; then\n'
+        f'    "{real_git}" -C "{contrib}" update-ref refs/remotes/origin/master {later}\n'
+        f'    break\n  fi\ndone\nexec "{real_git}" "$@"\n',
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    result = install()
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((installed / "manifest.json").read_text())
+    assert manifest["source_sha"] == original
+    assert (installed / HOOK).read_text() == "#!/bin/sh\necho contrib\n"
+
+
+def test_manifest_escapes_install_root_and_hook_names(installation):
+    _, _, _, installed, install, _ = installation
+    quoted_root = installed.with_name('hooks"alice')
+    assert install("--install-root", str(quoted_root), "--activate").returncode == 0
+    write(quoted_root, f'{HOOKS}/custom"hook', "#!/bin/sh\nexit 0\n")
+    result = install("--install-root", str(quoted_root))
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads((quoted_root / "manifest.json").read_text())
+    assert manifest["install_root"] == str(quoted_root)
+    assert 'custom"hook' in manifest["unversioned"]
+    assert f'{HOOKS}/custom"hook' in manifest["files"]
 
 
 def test_drift_hashes_raw_bytes(installation):
