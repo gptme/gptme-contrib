@@ -253,3 +253,21 @@ def test_fallback_uses_gh_default_not_origin(
     prefix = {"removed": "env -u GH_REPO ", "empty": "env -i "}.get(environment, "")
     command = prefix + "script -qc 'gh pr merge 5' /dev/null"
     assert check_scope_decision("shell", command, in_scope).violation is not None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False"],
+)
+@pytest.mark.parametrize("wrapper", ["{}", "awk 'BEGIN{{system(\"{}\")}}'"])
+def test_combined_boolean_explicit_value_is_allowed(in_scope, value, wrapper):
+    # The reviewer's exact CLI input, also through the parsed fallback.
+    command = wrapper.format(f"gh pr merge 5 -sd={value}")
+    assert check_scope_decision("shell", command, in_scope).violation is None
+
+
+@pytest.mark.parametrize("value", ["", "invalid", "falseRacme/w", "falseR"])
+def test_combined_boolean_invalid_value_stays_unresolved(in_scope, value):
+    command = f"gh pr merge 5 -sd={value}"
+    violation = check_scope_decision("shell", command, in_scope).violation
+    assert violation and "unresolved" in violation

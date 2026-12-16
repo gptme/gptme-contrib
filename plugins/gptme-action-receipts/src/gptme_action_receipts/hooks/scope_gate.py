@@ -1210,6 +1210,24 @@ def _short_group_repo(word: str) -> tuple[str | None, str | None]:
             return None, None if rest else "value"
         if ch not in _GH_SHORT_BOOL:
             return _UNRESOLVED.format(f"short flag group {word}"), None
+        if rest.startswith("="):
+            # pflag consumes the entire remainder as this boolean's value.
+            if rest[1:] in (
+                "1",
+                "t",
+                "T",
+                "TRUE",
+                "true",
+                "True",
+                "0",
+                "f",
+                "F",
+                "FALSE",
+                "false",
+                "False",
+            ):
+                return None, None
+            return _UNRESOLVED.format(f"short flag group {word}"), None
     return None, None
 
 
