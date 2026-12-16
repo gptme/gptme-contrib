@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     NamedTuple,
@@ -41,7 +42,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
-from gptodo.gate import parse_gate, validate_gate, validate_value
+from gptodo.gate import checkable_waiting_for, parse_gate, validate_gate, validate_value
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,9 @@ KNOWN_FRONTMATTER_FIELDS: set[str] = {
     "wait",
     # Typed wait gate (gptodo.gate): kind/actor/ref/question/default/deadline
     "gate",
+    # Importance, separate from staleness (gptodo.gate.validate_value):
+    # ``value: {kind: revenue|risk|legal|public|unblocks|internal, note: ...}``
+    "value",
     # Auto-expire (Gordon 2026-07-01): stamped by `gptodo expire` when a
     # long-quiet task auto-transitions to `expired`. `expired_from` records
     # the state we came from so revival (expired → original state) is a
@@ -356,6 +360,7 @@ def resolve_known_frontmatter_fields(repo_root: Path | None = None) -> set[str]:
 def lint_frontmatter_fields(
     metadata: Dict[str, Any],
     known_fields: Optional[Set[str]] = None,
+    task_exists: Optional[Callable[[str], bool]] = None,
 ) -> List[Tuple[str, str, str]]:
     """Return (severity, field, message) tuples for schema violations.
 
@@ -364,6 +369,9 @@ def lint_frontmatter_fields(
         known_fields: accepted field names. Defaults to KNOWN_FRONTMATTER_FIELDS;
             pass ``resolve_known_frontmatter_fields(repo_root)`` to honor
             workspace-registered extras.
+        task_exists: whether a task id has a file, so a bare ``waiting_for``
+            string counts as a condition only when it names a real task (as
+            ``gate sweep`` requires). Omitted, any id-shaped string counts.
 
     Severities:
         "warn-deprecated" — field is on the DEPRECATED_FRONTMATTER_FIELDS list
@@ -383,21 +391,20 @@ def lint_frontmatter_fields(
         # Only fields the sweep actually reads count as a condition. A
         # top-level ``ref``/``deadline`` is not consumed by ``gate sweep`` and
         # is itself an unknown field, so it must not silence this warning.
-        conditions = (
-            "gate",
-            "probe",
-            "wait",
-            "depends",
-            "requires",
-            "waiting_for",
-        )
-        if not any(metadata.get(field) for field in conditions):
+        # Prose ``waiting_for`` ("maintainer reply") is reported by the sweep
+        # as uncheckable, so it does not count either; see
+        # :func:`gptodo.gate.checkable_waiting_for`.
+        conditions = ("gate", "probe", "wait", "depends", "requires")
+        if not any(metadata.get(field) for field in conditions) and not (
+            checkable_waiting_for(metadata.get("waiting_for"), task_exists)
+        ):
             findings.append(
                 (
                     "warn-waiting",
                     "waiting_for",
-                    "Waiting task has no gate, probe or explicit wait condition "
-                    "(top-level ref/deadline are not read; use gate.ref/gate.deadline).",
+                    "Waiting task has no gate, probe or checkable wait condition "
+                    "(prose waiting_for and top-level ref/deadline are not evaluated; "
+                    "use gate.ref/gate.deadline, a decision gate, or probe).",
                 )
             )
         if metadata.get("review_by"):

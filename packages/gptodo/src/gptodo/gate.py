@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import Enum
@@ -252,6 +253,35 @@ def validate_value(metadata: dict[str, Any]) -> list[str]:
     if note is not None and not isinstance(note, str):
         errors.append("value.note must be a string")
     return errors
+
+
+_TASK_ID_RE = re.compile(r"[\w./-]+")
+_CHECKABLE_WAIT_TYPES = frozenset({"pr_ci", "pr_merged", "comment", "time", "task"})
+
+
+def checkable_waiting_for(value: Any, task_exists: Callable[[str], bool] | None = None) -> bool:
+    """Whether ``waiting_for`` names something ``gate sweep`` can evaluate.
+
+    Mirrors ``gate_watch._waiting_for_check``: a structured ``{type, ref}``
+    mapping of a known type, or a bare string naming an existing task (the
+    sweep resolves a bare string only when that task file exists). Prose such
+    as ``"maintainer reply"`` or ``"PR #815 review"`` is uncheckable.
+
+    *task_exists* answers whether a task reference has a file, using the same
+    lookup as the sweep (including paths and archived tasks). Without it (no task
+    tree to consult) an id- or path-shaped string is given the benefit of the
+    doubt, so a one-word prose wait like ``erik`` is only caught when the
+    caller passes it, as ``gptodo lint`` does.
+    """
+    if isinstance(value, list):
+        return any(checkable_waiting_for(item, task_exists) for item in value)
+    if isinstance(value, dict):
+        return str(value.get("type", "task")) in _CHECKABLE_WAIT_TYPES and bool(value.get("ref"))
+    if isinstance(value, str):
+        if task_exists is not None:
+            return task_exists(value)
+        return _TASK_ID_RE.fullmatch(value.strip()) is not None
+    return False
 
 
 def gate_actor(metadata: dict[str, Any]) -> str | None:
