@@ -2618,10 +2618,13 @@ def replay(
 )
 @click.option("--since", default="14d", help="How far back to scan (e.g. 7d, 30d). Default: 14d")
 @click.option(
-    "--signals",
+    "--signals/--no-signals",
     "with_signals",
-    is_flag=True,
-    help="Extract productivity signals from each trajectory (slower but richer)",
+    default=True,
+    show_default=True,
+    help="Extract duration, tokens, model, cost and outcome from each trajectory. "
+    "--no-signals is faster but writes placeholder records (duration 0, no tokens) "
+    "that stats and cost cannot use; a later sync backfills them.",
 )
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
 @click.option(
@@ -2666,13 +2669,15 @@ def sync(
     :class:`~gptme_sessions.record.SessionRecord` for each one not already in
     the store.
 
-    Use ``--signals`` to extract productivity signals (outcome, duration,
-    deliverables) from each trajectory.  This is slower but produces richer
-    records suitable for ``stats`` and ``runs`` analytics.
+    By default each trajectory is read for its signals (outcome, duration,
+    tokens, model, cost, deliverables), so records are ready for ``stats``,
+    ``cost`` and ``runs``.  ``--no-signals`` skips that for a fast index-only
+    import; those records carry placeholder values until a later ``sync``.
 
     Re-running ``sync`` is safe: sessions already in the store (matched by
-    trajectory path) are skipped.  With ``--signals``, existing records that
-    have ``outcome=unknown`` (no signals yet) will be updated in-place.
+    trajectory path) are skipped, except that records missing signals (e.g.
+    ``outcome=unknown`` from an earlier ``--no-signals`` sync) are backfilled
+    in place.
 
     Source trajectories are never copied, moved, rewritten, or deleted. Pi
     native sessions are historical artifacts; retain or back up the source
