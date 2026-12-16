@@ -243,6 +243,123 @@ def test_lint_strict_accepts_task_paths_checkable_by_sweep(
     assert "No frontmatter schema violations" in linted.output
 
 
+def test_lint_and_sweep_accept_explicit_task_ref_with_no_file(tmp_path: Path, monkeypatch) -> None:
+    """``{type: task, ref: missing}`` is checkable by intent in both commands.
+
+    The sweep keeps it ``waiting`` (the file may not exist yet); lint must not
+    call it uncheckable, unlike the bare string ``waiting_for: missing``.
+    """
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    _write(
+        tasks_dir,
+        "waiting",
+        "---\nstate: waiting\ncreated: 2026-06-01\n"
+        "waiting_for:\n- type: task\n  ref: missing\n"
+        "waiting_since: 2026-06-01\n---\n# Waiting\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    swept = runner.invoke(cli, ["gate", "sweep", "--json"])
+    assert swept.exit_code == 0, swept.output
+    waiting = next(r for r in json.loads(swept.output) if r["task"] == "waiting")
+    assert waiting["result"] == "waiting"
+    linted = runner.invoke(cli, ["lint", "--strict", "tasks/waiting.md"])
+    assert linted.exit_code == 0, linted.output
+    assert "waiting-stock warning" not in linted.output
+
+
+def test_lint_scans_the_task_tree_once_per_run(tmp_path: Path, monkeypatch) -> None:
+    """Many waiting tasks naming missing ids share one tree scan."""
+    from gptodo.gate_watch import find_task_file, task_exists_lookup
+
+    tasks_dir = tmp_path / "tasks"
+    (tasks_dir / "archive").mkdir(parents=True)
+    _write(tasks_dir / "archive", "old", "---\nstate: done\n---\n")
+    _write(tasks_dir, "live", "---\nstate: todo\n---\n")
+    scans = 0
+    real_rglob = Path.rglob
+
+    def counting_rglob(self: Path, pattern: str):
+        nonlocal scans
+        scans += 1
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", counting_rglob)
+    exists = task_exists_lookup(tasks_dir)
+    ids = ["live", "old", "old.md", "tasks/live", "../other/live", "gone", "nope", "maintainer"]
+    for _ in range(3):
+        assert [exists(i) for i in ids] == [find_task_file(tasks_dir, i) is not None for i in ids]
+    # The comparison above scans through find_task_file for every id without a
+    # top-level file; the lookup itself scanned once.
+    scans = 0
+    exists = task_exists_lookup(tasks_dir)
+    for _ in range(5):
+        for i in ids:
+            exists(i)
+    assert scans == 1
+
+
+def test_task_exists_lookup_matches_top_level_files_like_find_task_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A case-insensitive filesystem resolves ``Foo`` to ``foo.md`` in both."""
+    from gptodo.gate_watch import find_task_file, task_exists_lookup
+
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    _write(tasks_dir, "foo", "---\nstate: todo\n---\n")
+    real_is_file = Path.is_file
+
+    def case_insensitive_is_file(self: Path) -> bool:
+        if self.parent == tasks_dir:
+            return any(c.name.lower() == self.name.lower() for c in tasks_dir.iterdir())
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", case_insensitive_is_file)
+    for task_id in ["Foo", "FOO", "foo", "Foo.md", "bar"]:
+        assert task_exists_lookup(tasks_dir)(task_id) == (
+            find_task_file(tasks_dir, task_id) is not None
+        )
+    assert task_exists_lookup(tasks_dir)("Foo")
+
+
+def test_lint_command_scan_count_does_not_grow_with_waiting_tasks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``lint`` over many waiting tasks naming missing refs scans no more than over one."""
+
+    def scans_for(n_waiting: int) -> int:
+        root = tmp_path / f"ws{n_waiting}"
+        tasks_dir = root / "tasks"
+        tasks_dir.mkdir(parents=True)
+        for i in range(n_waiting):
+            _write(
+                tasks_dir,
+                f"waiting-{i}",
+                f"---\nstate: waiting\ncreated: 2026-06-01\nwaiting_for: missing-{i}\n"
+                "waiting_since: 2026-06-01\n---\n# Waiting\n",
+            )
+        monkeypatch.chdir(root)
+        scans = 0
+        real_rglob = Path.rglob
+
+        def counting_rglob(self: Path, pattern: str):
+            nonlocal scans
+            scans += 1
+            return real_rglob(self, pattern)
+
+        monkeypatch.setattr(Path, "rglob", counting_rglob)
+        try:
+            result = CliRunner().invoke(cli, ["lint"])
+        finally:
+            monkeypatch.setattr(Path, "rglob", real_rglob)
+        assert result.exit_code == 0, result.output
+        return scans
+
+    assert scans_for(8) == scans_for(1)
+
+
 def test_lint_strict_flags_prose_only_waiting_task(tmp_path: Path, monkeypatch) -> None:
     """Prose ``waiting_for`` is uncheckable by ``gate sweep``: warn, fail --strict."""
     tasks_dir = tmp_path / "tasks"

@@ -449,7 +449,10 @@ uncheckable, so give it a `decision` gate or a `gate.deadline`. Top-level
 warns that the shared sweep does not consume `review_by`; use
 `gate.deadline`/`on_timeout` or retain a workspace consumer. These are warnings
 rather than schema errors, so existing stocks can migrate without breaking
-normal task mutations (`--strict` makes warnings fail).
+normal task mutations (`--strict` makes warnings fail). Since these
+waiting-stock checks were added, `gptodo lint --strict` (and a hook that runs
+it) exits non-zero for a stock of prose-only waiting tasks that it accepted
+before; fix the waits or drop `--strict`.
 
 ## Command reference
 

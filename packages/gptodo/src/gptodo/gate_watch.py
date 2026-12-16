@@ -47,15 +47,46 @@ class Watch:
     check: Callable[[], CheckResult]
 
 
+def _task_name(task_id: str) -> str:
+    """The task basename ``find_task_file`` resolves, without any ``.md``."""
+    name = Path(task_id).name
+    return name[: -len(".md")] if name.endswith(".md") else name
+
+
+def task_exists_lookup(tasks_dir: Path) -> Callable[[str], bool]:
+    """``find_task_file(...) is not None`` with the tree scanned once.
+
+    ``find_task_file`` walks the whole tree for every id that has no top-level
+    file, so a caller checking many ids (``gptodo lint`` over a waiting stock)
+    builds this once and reuses it. Names are read on the first call, so the
+    answer reflects the tree at that moment. A top-level file is checked
+    directly first, as ``find_task_file`` does, so a case-insensitive
+    filesystem matches ``Foo`` to ``foo.md`` the same way in both.
+    """
+    stems: set[str] | None = None
+
+    def exists(task_id: str) -> bool:
+        nonlocal stems
+        name = _task_name(task_id)
+        try:
+            if (tasks_dir / f"{name}.md").is_file():
+                return True
+        except OSError:
+            return False
+        if stems is None:
+            stems = {p.stem for p in tasks_dir.rglob("*.md")}
+        return name in stems
+
+    return exists
+
+
 def find_task_file(tasks_dir: Path, task_id: str) -> Path | None:
     """Locate ``<task_id>.md`` under *tasks_dir* (including archive subdirs).
 
     Only the basename is used, like the rest of gptodo (``show``): a task id
     such as ``../other-repo/x`` must not resolve outside the tasks tree.
     """
-    name = Path(task_id).name
-    if name.endswith(".md"):
-        name = name[: -len(".md")]
+    name = _task_name(task_id)
     direct = tasks_dir / f"{name}.md"
     try:
         if direct.is_file():
