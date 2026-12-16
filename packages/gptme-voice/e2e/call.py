@@ -67,13 +67,18 @@ def check(condition, reason):
         raise AssertionError(reason)
 
 
-def rows(name="operator"):
+def rows(name="operator", *, polling=False):
     path = LOGS / name / "conversation.jsonl"
-    return (
-        [json.loads(line) for line in path.read_text().splitlines()]
-        if path.exists()
-        else []
-    )
+    try:
+        return [json.loads(line) for line in path.read_bytes().splitlines()]
+    except FileNotFoundError:
+        return []
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # Polling can race a partial JSONL write, even within a UTF-8 character.
+        # Retry within until's deadline. Final assertions always parse strictly.
+        if polling:
+            return []
+        raise
 
 
 def queues():
@@ -207,6 +212,7 @@ async def start(proc, api):
                 harness="codex",
                 session_id=name,
                 pid=peers[i % 5].pid,
+                allowed_senders=["voice-operator"],
                 started_at=time.time(),
                 updated_at=time.time(),
                 transcript_path=str(transcript),
@@ -279,7 +285,7 @@ async def drive(browser, token):
             m["role"] == "assistant"
             and m.get("metadata", {}).get("voice_call")
             and BADGE in m["content"].lower()
-            for m in rows()
+            for m in rows(polling=True)
         )
         and any(v > t for v in incoming),
         42,
@@ -341,7 +347,12 @@ async def drive(browser, token):
             "wrong hook inbox",
         )
         receipt = json.loads(queues()[0].read_text())
-        check(receipt["message"] == "green light" and receipt["id"], "bad receipt")
+        check(
+            receipt["sender"] == "voice-operator"
+            and receipt["message"] == "green light"
+            and receipt["id"],
+            "bad receipt",
+        )
         check(
             not any(m["content"].startswith("[Voice call lookup]") for m in rows()),
             "unexpected lookup",
