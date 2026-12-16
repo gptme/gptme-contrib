@@ -47,12 +47,21 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     3. Workspace git remote origin fallback
     """
     try:
-        words = shlex.split(command)
+        # comments=True: words after an unquoted ``#`` are not flags.
+        words = shlex.split(command, comments=True)
     except ValueError:
         words = None
+    if words is None:
+        # Unparseable text cannot say which ``-R`` is the real one: body text
+        # (an apostrophe, an escaped quote) can name a repo too. Fail closed.
+        flag = r"(?:^|\s)(?:--repo|-R)(?:\s|=|(?=[A-Za-z0-9_]))"
+        if re.search(flag, command):
+            named = sorted(set(re.findall(flag + r"(" + _REPO_PATTERN + r")", command)))
+            return _UNRESOLVED.format(f"--repo in unparseable text {named}")
     if words is not None:
         # Read the parsed words, not the raw text: ``--body 'see -R a/b'`` is one
-        # word whose text names no repo, and the last ``-R`` wins, as in gh.
+        # word whose text names no repo.
+        flag_repos: set[str] = set()
         flag_repo: str | None = None
         positionals: list[str] = []
         i = 0
@@ -63,13 +72,19 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
                 if not eq and i + 1 < len(words):
                     value, i = words[i + 1], i + 1
                 flag_repo = value
+                flag_repos.add(value)
             elif word.startswith("-R") and len(word) > 2:
                 flag_repo = word[2:]
+                flag_repos.add(flag_repo)
             elif opt in _GH_FLAGS_WITH_VALUE:
                 i += 0 if eq else 1  # its value is text, not a repo or selector
             elif not word.startswith("-"):
                 positionals.append(word)
             i += 1
+        if len(flag_repos) > 1:
+            # Escaped quotes can leave body text parsed as flags, and the last
+            # one would win: more than one distinct repo is unresolved.
+            return _UNRESOLVED.format(f"--repo names {sorted(flag_repos)}")
         if flag_repo is not None:
             if re.fullmatch(_REPO_PATTERN, flag_repo):
                 return flag_repo

@@ -159,6 +159,22 @@ def test_repo_named_in_body_text_does_not_win_over_the_real_flag(cmd, ws):
     assert _violation(cmd, ws)
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # erbot, review of 284a4a8690: escaped quotes leave the body's ``-R``
+        # last in the parsed words, so last-wins picked the in-scope repo.
+        f'script -qc "{_M} 5 -R evil/x --body \\"see -R ErikBjare/bob for context\\"" /dev/null',
+        # One apostrophe fails shlex; the raw-text fallback took the first match.
+        f'script -qc "{_M} 5 --body \\"it\'s fine, see -R ErikBjare/bob\\" -R evil/x" /dev/null',
+        # Words after ``#`` are a comment, not flags.
+        f"cd ~/bob && {_M} 5 -R evil/x # note --repo ErikBjare/bob",
+    ],
+)
+def test_body_text_cannot_choose_the_repo_when_the_command_has_two(cmd, ws):
+    assert _violation(cmd, ws)
+
+
 def test_repo_named_in_body_text_is_not_the_merges_repo(ws):
     # The merge is judged in the checkout (in scope); the body only mentions a repo.
     cmd = f"script -qc \"{_M} 5 --body 'see -R evil/x'\" /dev/null"
