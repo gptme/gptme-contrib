@@ -189,6 +189,39 @@ def _mark_openrouter_failed() -> None:
 _ERROR_DETAIL_MAX_CHARS = 200
 
 
+# Errors that fail every later request the same way, not just this input.
+_SESSION_WIDE_STATUSES = frozenset({401, 402, 404, 429})
+
+
+def _is_session_wide_error(status: int, detail: str) -> bool:
+    """Whether an OpenRouter error should silence TTS for the retry window.
+
+    A 400/422 is session-wide only when it names the configured voice or model;
+    otherwise it is about this chunk, like a 403 moderation flag or a 413.
+    """
+    if status in _SESSION_WIDE_STATUSES:
+        return True
+    lowered = detail.lower()
+    return status in (400, 422) and ("voice" in lowered or "model" in lowered)
+
+
+def _upstream_reason(content: bytes) -> str:
+    """The upstream provider's reason nested in ``error.metadata.raw``, if any.
+
+    OpenRouter reports a provider rejection as "Provider returned error" and
+    keeps the real reason here. Used only to classify the error, never logged
+    (the raw field can be arbitrarily large).
+    """
+    try:
+        body = json.loads(content.decode("utf-8", "replace"))
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    metadata = error.get("metadata") if isinstance(error, dict) else None
+    raw = metadata.get("raw") if isinstance(metadata, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
 def _error_detail(content: bytes) -> str:
     """One-line, truncated reason from an error response body.
 
@@ -678,11 +711,14 @@ def _synthesize_openrouter(chunk: str):
 
     if response.status_code != 200:
         # Non-200 responses carry a JSON error body (e.g. invalid voice/model).
-        # A 4xx (bad key, no credits, unknown voice/model, rate limit) fails every
-        # later sentence too, so back off; a 5xx may be per-request, so skip only
+        # A session-wide error (bad key, no credits, unknown voice/model, rate
+        # limit) fails every later sentence too, so back off. A per-input 4xx
+        # (moderation 403, oversized 413, malformed 400) and a 5xx skip only
         # this chunk. Either way: one line, no full body (#3265).
         detail = _error_detail(response.content)
-        persistent = 400 <= response.status_code < 500
+        persistent = _is_session_wide_error(
+            response.status_code, f"{detail} {_upstream_reason(response.content)}"
+        )
         if persistent:
             _mark_openrouter_failed()
         action = (

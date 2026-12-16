@@ -344,6 +344,50 @@ def test_synthesize_openrouter_4xx_logs_once_then_backs_off(monkeypatch, caplog)
     assert calls == ["First sentence.", "Third sentence."]
 
 
+@pytest.mark.parametrize(
+    "status,body,backs_off",
+    [
+        (401, b'{"error": {"message": "No auth credentials found"}}', True),
+        (402, b'{"error": {"message": "Insufficient credits"}}', True),
+        (429, b'{"error": {"message": "Rate limit exceeded"}}', True),
+        (400, b'{"error": {"message": "Unknown model foo/bar"}}', True),
+        (
+            400,
+            b'{"error": {"message": "Provider returned error", "code": 400,'
+            b' "metadata": {"raw": "invalid voice \'ringo\'"}}}',
+            True,
+        ),
+        (
+            400,
+            b'{"error": {"message": "Provider returned error", "code": 400,'
+            b' "metadata": {"raw": "input text too long"}}}',
+            False,
+        ),
+        (403, b'{"error": {"message": "Input was flagged by moderation"}}', False),
+        (413, b'{"error": {"message": "Input too long"}}', False),
+        (400, b'{"error": {"message": "Input must not be empty"}}', False),
+    ],
+)
+def test_synthesize_openrouter_per_input_4xx_does_not_silence_later_chunks(
+    monkeypatch, status, body, backs_off
+):
+    """One rejected sentence must not mute the rest of the answer for 60s."""
+    import gptme_tts.tts as tts_mod
+
+    calls = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append(json["input"])
+        return _openrouter_response(status, body)
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr(tts_mod, "_openrouter_failed_until", 0.0)
+    assert tts_mod._synthesize_openrouter("One.") is None
+    assert tts_mod._synthesize_openrouter("Two.") is None
+    assert calls == (["One."] if backs_off else ["One.", "Two."])
+
+
 def test_synthesize_openrouter_5xx_skips_chunk_only(monkeypatch, caplog):
     """A transient 5xx skips that chunk without silencing later sentences."""
     import gptme_tts.tts as tts_mod
