@@ -157,6 +157,13 @@ def test_routed_turn_needs_peer_delivery_with_marker(tmp_path):
     assert hook._routed_turn(t, m, peer_only=True, upto=t.stat().st_size)[0] is False
 
 
+def _spool_path(n: int, sid: str = "sid") -> Path:
+    """Where turn_end spools a Stop: <time_ns>.<session>.<pid>.json."""
+    d = config.state_dir() / "spool"
+    d.mkdir(exist_ok=True)
+    return d / f"{n:020d}.{sid}.1.json"
+
+
 def test_worker_marks_answered_and_notifies(tmp_path, monkeypatch):
     m = records.marker("r-abc")
     t = _transcript(
@@ -201,7 +208,7 @@ def test_worker_marks_answered_and_notifies(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "gptme_session_adapters.live.find_live_session", lambda **kw: None
     )
-    spool = tmp_path / "p.json"
+    spool = _spool_path(1)
     spool.write_text(
         json.dumps(
             {
@@ -497,8 +504,8 @@ def test_record_writers_are_locked_and_forward_only(monkeypatch):
     assert after is not None and after["status"] == "answered"
 
 
-def _spool(tmp_path: Path, transcript: Path, size: int) -> str:
-    f = tmp_path / f"spool-{size}.json"
+def _spool(tmp_path: Path, transcript: Path, size: int, n: int | None = None) -> str:
+    f = _spool_path(n if n is not None else size)
     f.write_text(
         json.dumps(
             {
@@ -608,3 +615,109 @@ def test_partial_last_line_is_ignored(tmp_path):
     )
     t.write_text(full + partial)
     assert hook._routed_turn(t, m, peer_only=True, upto=t.stat().st_size) == (False, "")
+
+
+def _answer_transcript(tmp_path: Path, marker: str) -> tuple[Path, int, int]:
+    """A transcript and two Stop snapshots: before the answer, and after."""
+    t = tmp_path / "overlap.jsonl"
+    t.write_text(
+        json.dumps(
+            {"type": "user", "origin": {"kind": "peer"}, "message": {"content": marker}}
+        )
+        + "\n"
+    )
+    first = t.stat().st_size  # Stop 1: request read, no reply yet
+    with open(t, "a") as f:
+        f.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "answer B"}]},
+                }
+            )
+            + "\n"
+        )
+    return t, first, t.stat().st_size
+
+
+def test_overlapping_workers_check_the_newer_snapshot(tmp_path, monkeypatch):
+    """Two Stops spooled back to back; the second worker finds the lock held.
+    It must not drop its spool: the lock holder drains both, in order, so the
+    answer that only the second snapshot contains is recorded, once."""
+    t, first, second = _answer_transcript(tmp_path, records.marker("r-ov"))
+    records.save(
+        {
+            "id": "r-ov",
+            "created_at": 1,
+            "text": "q",
+            "status": "queued",
+            "session_id": "sid",
+        }
+    )
+    notes: list = []
+    monkeypatch.setattr(actions, "notify", lambda rec, title, msg: notes.append(msg))
+    monkeypatch.setattr(
+        "gptme_session_adapters.live.find_live_session", lambda **kw: None
+    )
+    monkeypatch.setattr(hook, "TURN_LOCK_WAIT_S", 0.2)
+    older = _spool(tmp_path, t, first, n=1)
+    newer = _spool(tmp_path, t, second, n=2)
+    held = hook._lock("turn-sid")  # worker 1 is busy with the session
+    assert held is not None
+    hook.worker(newer)  # worker 2: waits, times out, keeps its spool
+    assert Path(newer).exists()
+    still = records.load("r-ov")
+    assert still is not None and still["status"] == "queued"
+    held.unlink()
+    hook.worker(older)  # worker 1 continues: drains both spools in order
+    done = records.load("r-ov")
+    assert (
+        done is not None
+        and done["status"] == "answered"
+        and done["reply_excerpt"] == "answer B"
+    )
+    assert notes == ["answer B"]
+    assert list((config.state_dir() / "spool").glob("*.json")) == []
+
+
+def test_waiting_worker_processes_its_spool_when_the_lock_frees(tmp_path, monkeypatch):
+    import threading
+
+    t, first, second = _answer_transcript(tmp_path, records.marker("r-w"))
+    records.save(
+        {
+            "id": "r-w",
+            "created_at": 1,
+            "text": "q",
+            "status": "queued",
+            "session_id": "sid",
+        }
+    )
+    notes: list = []
+    monkeypatch.setattr(actions, "notify", lambda rec, title, msg: notes.append(msg))
+    monkeypatch.setattr(
+        "gptme_session_adapters.live.find_live_session", lambda **kw: None
+    )
+    held = hook._lock("turn-sid")
+    assert held is not None
+    newer = _spool(tmp_path, t, second, n=2)
+    w = threading.Thread(target=hook.worker, args=(newer,))
+    w.start()
+    time.sleep(0.3)
+    assert w.is_alive()  # waiting, not skipping
+    held.unlink()
+    w.join(10)
+    done = records.load("r-w")
+    assert done is not None and done["status"] == "answered" and notes == ["answer B"]
+
+
+def test_spools_of_other_sessions_are_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "gptme_session_adapters.live.find_live_session", lambda **kw: None
+    )
+    other = _spool_path(5, sid="other")
+    other.write_text(json.dumps({"session_id": "other", "transcript_path": None}))
+    mine = _spool_path(6)
+    mine.write_text(json.dumps({"session_id": "sid", "transcript_path": None}))
+    hook.worker(str(mine))
+    assert other.exists() and not mine.exists()

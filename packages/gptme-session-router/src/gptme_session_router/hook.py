@@ -14,6 +14,7 @@ The worker then:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -43,7 +44,12 @@ def turn_end(stdin_text: str) -> int:
             payload["_transcript_size"] = None
         spool = config.state_dir() / "spool"
         spool.mkdir(exist_ok=True, mode=0o700)
-        f = spool / f"{time.time_ns()}-{os.getpid()}.json"
+        # Name: <time_ns>.<session>.<pid>.json, so one session's spools sort in
+        # Stop order and can be found by the worker that holds its lock.
+        f = (
+            spool
+            / f"{time.time_ns():020d}.{_safe(str(payload['session_id']))}.{os.getpid()}.json"
+        )
         f.write_text(json.dumps(payload))
         log = open(config.state_dir() / "worker.log", "a")
         subprocess.Popen(
@@ -101,6 +107,28 @@ def _routed_turn(
     return found and bool(reply), reply
 
 
+TURN_LOCK_WAIT_S = 30.0
+
+
+def _safe(sid: str) -> str:
+    """A session id as a file-name part (Claude Code ids are UUIDs already)."""
+    clean = "".join(c for c in sid if c.isalnum() or c == "-")
+    return (
+        clean
+        if clean == sid and clean
+        else hashlib.sha256(sid.encode()).hexdigest()[:32]
+    )
+
+
+def _wait_lock(name: str, timeout_s: float) -> Path | None:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        lock = _lock(name)
+        if lock is not None or time.monotonic() >= deadline:
+            return lock
+        time.sleep(0.05)
+
+
 def _lock(name: str) -> Path | None:
     p = config.state_dir() / f"{name}.lock"
     try:
@@ -156,6 +184,38 @@ def _check_answers(
         actions.notify(after, f"{name} answered", reply)
 
 
+def _drain_spools(sid: str) -> dict | None:
+    """Process every spooled Stop of this session, oldest first, each against
+    its own transcript snapshot; delete a spool only after it was processed.
+    Called with the session's turn lock held. Returns the newest payload."""
+    spool = config.state_dir() / "spool"
+    newest = None
+    for f in sorted(spool.glob(f"*.{_safe(sid)}.*.json")):
+        try:
+            payload = json.loads(f.read_text())
+        except (OSError, ValueError):
+            f.unlink(missing_ok=True)  # unreadable: nothing to process
+            continue
+        if not isinstance(payload, dict) or payload.get("session_id") != sid:
+            continue
+        try:
+            _check_answers(
+                sid,
+                payload.get("transcript_path"),
+                payload.get("_tmux_pane"),
+                (payload.get("_tmux") or "").split(",")[0] or None,
+                payload.get("_transcript_size"),
+            )
+        except Exception as e:  # keep draining; one bad event must not block the rest
+            print(
+                f"turn-end check failed for {f.name}: {type(e).__name__}: {e}",
+                file=sys.stderr,
+            )
+        f.unlink(missing_ok=True)
+        newest = payload
+    return newest
+
+
 def worker(spool_file: str) -> int:
     from gptme_session_adapters.live import find_live_session
 
@@ -164,26 +224,28 @@ def worker(spool_file: str) -> int:
     path = Path(spool_file)
     try:
         payload = json.loads(path.read_text())
-    finally:
+    except (OSError, ValueError):
         path.unlink(missing_ok=True)
-    sid = payload.get("session_id")
-    transcript = payload.get("transcript_path")
-    pane = payload.get("_tmux_pane")
-    socket = (payload.get("_tmux") or "").split(",")[0] or None
+        return 0
+    if not isinstance(payload, dict) or not payload.get("session_id"):
+        path.unlink(missing_ok=True)
+        return 0
+    sid = str(payload["session_id"])
 
-    # One worker per session checks answers at a time (a session can run this
-    # hook more than once per turn end), so nothing is notified twice.
-    turn_lock = _lock(f"turn-{sid}")
-    if turn_lock:
-        try:
-            _check_answers(
-                sid, transcript, pane, socket, payload.get("_transcript_size")
-            )
-        finally:
-            turn_lock.unlink(missing_ok=True)
+    # One worker per session checks answers at a time. A worker that finds the
+    # lock held waits for it (bounded); the holder drains every spool of the
+    # session, so no Stop is dropped. On timeout this spool stays for the next
+    # worker of the session.
+    turn_lock = _wait_lock(f"turn-{sid}", TURN_LOCK_WAIT_S)
+    if turn_lock is None:
+        return 0
+    try:
+        _drain_spools(sid)
+    finally:
+        turn_lock.unlink(missing_ok=True)
 
     lock = _lock(f"card-{sid}")
-    if lock:
+    if lock:  # skipping a card refresh drops nothing: the holder refreshes it
         try:
             live = find_live_session(session_id=sid, fresh=True)
             if live:
