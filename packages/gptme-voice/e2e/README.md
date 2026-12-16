@@ -43,8 +43,8 @@ python live.py
 ```
 
 The client opens one Realtime connection. Only the bound path may also use
-up to seven Responses requests. The driver caps wall time at 155 seconds,
-not a dollar budget. It passes synthetic provider traffic over stdio; no
+up to seven Responses requests. The driver allows 155 seconds for the trial and up to six more for cleanup
+(including killing a stuck Docker or SSH client). This is not a dollar budget. It passes synthetic provider traffic over stdio; no
 API key goes to the test process. Latencies are for diagnosis, not a
 benchmark: first audio may be an acknowledgement, speech end includes
 silence, and the text relay buffers each response. A misheard alias, wrong

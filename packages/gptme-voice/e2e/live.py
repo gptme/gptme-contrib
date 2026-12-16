@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import sys
@@ -14,6 +15,21 @@ from websockets.asyncio.client import connect
 
 VOICE = "gpt-realtime-2.1"
 TEXT = "gpt-6.2-sol"
+
+
+async def stop_driver(proc, grace=2):
+    """Bound even a hung SSH/Docker client, draining its stdout during teardown."""
+    proc.stdin.close()
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.communicate(), timeout=grace)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await asyncio.wait_for(proc.communicate(), timeout=grace)
 
 
 async def main():
@@ -176,12 +192,11 @@ async def main():
         note("lookup requests", n)
         for task in tasks:
             task.cancel()
-        proc.stdin.close()
-        if ws:
-            await ws.close()
-        if proc.returncode is None:
-            proc.terminate()
-            await proc.wait()
+        try:
+            if ws:
+                await asyncio.wait_for(ws.close(), timeout=2)
+        finally:
+            await stop_driver(proc)
 
 
 if __name__ == "__main__":
