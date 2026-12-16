@@ -287,6 +287,11 @@ def test_redeem_requires_a_call_id_when_usage_is_reported() -> None:
     with pytest.raises(gw.TicketRejected) as mismatch:
         asyncio.run(_run({**body, "callId": "call-9"}, False))
     assert mismatch.value.call_id == t1_id  # redeem succeeded: release it
+    assert asyncio.run(_run({**body, "callId": None}, False)).call_id == t1_id
+    for garbled in (42, "", ["x"]):  # present but not the derived id
+        with pytest.raises(gw.TicketRejected) as bad:
+            asyncio.run(_run({**body, "callId": garbled}, False))
+        assert bad.value.call_id == t1_id
 
 
 def test_call_id_is_the_sha256_of_the_ticket_hex_string() -> None:
