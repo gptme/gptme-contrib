@@ -19,7 +19,8 @@ from playwright.async_api import async_playwright
 ROOT = Path("/tmp/demo")
 LOGS = ROOT / "logs"
 URL = "http://127.0.0.1:9411"
-DIRECT = "--direct" in sys.argv
+STALE = "--stale" in sys.argv
+DIRECT = "--direct" in sys.argv or STALE
 REG = ROOT / "registry-state"
 PEERS = ["amber", "blue", "copper", "jade", "pearl"]
 LIVE = "--live" in sys.argv
@@ -317,10 +318,33 @@ async def drive(browser, token):
         note("review visible; no delivery prior to click")
         if "--screenshot" in sys.argv and not LIVE:
             print(base64.b64encode(await panel.screenshot()).decode())
+        if STALE:
+            # The session was replaced during review, even reusing the PID.
+            await page.set_viewport_size(dict(width=375, height=670))
+            box = await panel.bounding_box()
+            check(
+                box
+                and box["x"] >= 0
+                and box["x"] + box["width"] <= 375
+                and box["y"] >= 0
+                and box["y"] + box["height"] <= 670,
+                "review clipped",
+            )
+            path = REG / "registry/codex/amber.json"
+            row = json.loads(path.read_bytes())
+            row["started_at"] += 1
+            path.write_text(json.dumps(row))
         await panel.get_by_role("button", name="Queue message").click()
-        await panel.get_by_text("Queued", exact=True).wait_for()
-    await until(lambda: queues() and any(v > t for v in incoming), 42, "no queue/audio")
-    note("queue and return audio")
+        expected = "Draft expired" if STALE else "Queued"
+        await panel.get_by_text(expected, exact=True).wait_for()
+        if STALE:
+            await panel.get_by_role("button", name="Dismiss").click()
+            await page.set_viewport_size(dict(width=1280, height=720))
+    if not STALE:
+        await until(
+            lambda: queues() and any(v > t for v in incoming), 42, "no queue/audio"
+        )
+        note("queue and return audio")
     await asyncio.sleep(2)
     await end.click()
     await button.wait_for()
@@ -341,6 +365,10 @@ async def drive(browser, token):
         and sum(m["role"] == "user" for m in speech) >= 2,
         "missing speech or split call",
     )
+    if STALE:
+        check(not queues(), "delivery to a replaced session")
+        note("PASS narrow viewport, replaced target, draft expired and zero deliveries")
+        return
     if DIRECT:
         check(
             len(queues()) == 1 and queues()[0].parent == REG / "inbox/codex/amber",
