@@ -388,7 +388,9 @@ def test_report_call_end_gives_up_after_its_retry_window() -> None:
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize("outcome", ["ended", "setup_failed", "redeem_timeout"])
+@pytest.mark.parametrize(
+    "outcome", ["conversation_unloaded", "setup_failed", "redeem_timeout"]
+)
 def test_gateway_releases_the_call_however_it_ends(
     monkeypatch: pytest.MonkeyPatch, tmp_path, outcome: str
 ) -> None:
@@ -422,6 +424,65 @@ def test_gateway_releases_the_call_however_it_ends(
     )
     asyncio.run(server.handle_browser_websocket(_ClosingSocket({"ticket": "t1"})))
     assert released == [(server.gateway_end_url, "svc", call.call_id)]
+
+
+@pytest.mark.parametrize("failure", ["cancelled", "invalid_url"])
+@pytest.mark.parametrize("billed", [False, True])
+def test_gateway_releases_when_redemption_is_interrupted_or_unusable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, failure: str, billed: bool
+) -> None:
+    server = _gateway_server(monkeypatch, tmp_path)
+    server.gateway_usage_url = (
+        "http://fleet-operator/internal/voice/usage" if billed else ""
+    )
+    server.gateway_end_url = "http://fleet-operator/internal/voice/end"
+    ticket = "9f" * 32
+    call_id = gw.call_id_for_ticket(ticket)
+    released: list[tuple] = []
+    real_redeem = gw.redeem_ticket
+    websocket = _ClosingSocket({"ticket": ticket})
+
+    async def _run() -> None:
+        admitted = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url == server.gateway_redeem_url
+            assert json.loads(request.content) == {"ticket": ticket}
+            assert request.headers["authorization"] == "Bearer svc"
+            # Admission has happened, but the response may not arrive intact.
+            admitted.set()
+            if failure == "cancelled":
+                await asyncio.Event().wait()
+            return httpx.Response(
+                200,
+                json={
+                    "instanceUrl": "https://[",
+                    "instanceToken": "x",
+                    "conversationId": "c",
+                    "callId": call_id,
+                },
+            )
+
+        async with _client(handler) as client:
+
+            async def redeem(*args, **kwargs):
+                return await real_redeem(*args, **kwargs, client=client)
+
+            monkeypatch.setattr(gw, "redeem_ticket", redeem)
+            monkeypatch.setattr(gw, "schedule_call_end", lambda *a: released.append(a))
+            task = asyncio.create_task(server.handle_browser_websocket(websocket))
+            await asyncio.wait_for(admitted.wait(), timeout=1)
+            if failure == "cancelled":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+                assert websocket.close_code == 1008
+
+    asyncio.run(_run())
+    assert not websocket.accepted
+    assert released == [(server.gateway_end_url, "svc", call_id)]
 
 
 def test_gateway_does_not_release_a_refused_ticket(
@@ -619,7 +680,18 @@ def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
     redeem_kwargs: list[dict] = []
     reporters: list[gw.UsageReporter] = []
     closed: list[bool] = []
-    client = _FakeRealtimeClient()
+    lifecycle: list[str] = []
+    server.gateway_end_url = "http://fleet-operator/internal/voice/end"
+
+    class _ConnectedClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            lifecycle.append("connected")
+
+        async def disconnect(self, **kwargs) -> None:
+            lifecycle.append("disconnected")
+            await super().disconnect(**kwargs)
+
+    client = _ConnectedClient()
 
     async def _redeem(*_a, **kwargs) -> gw.GatewayCall:
         redeem_kwargs.append(kwargs)
@@ -640,7 +712,14 @@ def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
 
         async def aclose(self, timeout: float = gw.USAGE_FLUSH_SECONDS) -> None:
             closed.append(True)
+            await super().aclose(timeout)
+            lifecycle.append("usage_flushed")
 
+    def _release(url, token, call_id):
+        assert (url, token, call_id) == (server.gateway_end_url, "svc", "call-1")
+        lifecycle.append("released")
+
+    monkeypatch.setattr(gw, "schedule_call_end", _release)
     monkeypatch.setattr(gw, "redeem_ticket", _redeem)
     monkeypatch.setattr(gw, "heartbeat", lambda *_a: asyncio.sleep(3600))
     monkeypatch.setattr(gw, "UsageReporter", _RecordingReporter)
@@ -658,6 +737,8 @@ def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
     (reporter,) = reporters
     assert client.on_response_usage == reporter.report
     assert closed == [True]  # flushed at call end
+    assert json.loads(websocket.text_messages[0])["type"] == "ready"
+    assert lifecycle == ["connected", "disconnected", "usage_flushed", "released"]
 
     # Billing ends the call: the browser learns why before the close.
     asyncio.run(reporter._on_end(gw.REASON_CREDITS))

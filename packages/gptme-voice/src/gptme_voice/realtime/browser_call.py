@@ -655,13 +655,20 @@ async def _redeem_or_close(server: VoiceServer, websocket) -> _gw.GatewayCall | 
         await websocket.close(code=1011)
         return None
     query_params = getattr(websocket, "query_params", {}) or {}
+    ticket = str(query_params.get("ticket") or "")
     try:
         return await _gw.redeem_ticket(
             server.gateway_redeem_url,
             server.gateway_token,
-            str(query_params.get("ticket") or ""),
+            ticket,
             require_call_id=bool(server.gateway_usage_url),
         )
+    except asyncio.CancelledError:
+        # Admission may have committed before cancellation lost the response.
+        # Keep cancellation intact, but release the id known before redeem.
+        if ticket:
+            _schedule_call_end(server, _gw.call_id_for_ticket(ticket))
+        raise
     except _gw.TicketRejected as exc:
         _srv.logger.warning(
             "Rejecting /voice client %s: %s",

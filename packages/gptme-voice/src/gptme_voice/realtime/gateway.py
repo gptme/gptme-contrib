@@ -165,7 +165,7 @@ async def redeem_ticket(
         ) from exc
     try:
         return _parse_redeemed(data, call_id, require_call_id=require_call_id)
-    except TicketRejected as exc:
+    except (TicketRejected, ValueError) as exc:
         # Redeem succeeded, so the call may hold credits: release it.
         raise TicketRejected(str(exc), call_id=call_id) from exc
 
