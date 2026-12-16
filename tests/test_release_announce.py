@@ -1398,6 +1398,7 @@ def test_wide_character_benefit_is_measured_by_x_weight():
     )
     assert text.endswith("Release notes in the reply.")
     assert ra.weighted_length("界🎉") == 4
+    assert ra.weighted_length("a\u2014b") == 3
     assert ra.weighted_length("see https://example.com/" + "x" * 80) == 27
 
 

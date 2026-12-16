@@ -1366,3 +1366,29 @@ def test_targetless_reply_cannot_escape_original_checks(llm_module, monkeypatch)
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
     assert not llm_module.verify_draft({"text": "Yes, exactly", "type": "reply"})[0]
+
+
+def test_targetless_reply_is_asked_for_the_original_checks_it_must_pass(
+    llm_module: types.ModuleType,
+) -> None:
+    draft: dict[str, Any] = {
+        "text": "A post.",
+        "type": "reply",
+        "in_reply_to": None,
+        "context": {},
+    }
+    prompt = llm_module.create_review_prompt(draft, {"review": {"required_checks": []}})
+    assert all(check in prompt for check in llm_module.ORIGINAL_CHECKS)
+    targeted = {**draft, "in_reply_to": "123"}
+    prompt = llm_module.create_review_prompt(
+        targeted, {"review": {"required_checks": []}}
+    )
+    assert "Stands alone" not in prompt
+
+
+def test_x_weighted_length_counts_dashes_and_quotes_once(
+    llm_module: types.ModuleType,
+) -> None:
+    assert llm_module.x_weighted_length("a—b–c“d”′") == 9
+    assert llm_module.x_weighted_length("界🎉") == 4
+    assert llm_module.x_weighted_length("x" * 270 + "—" * 10) == 280

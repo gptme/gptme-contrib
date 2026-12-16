@@ -107,13 +107,23 @@ _URL_RE = re.compile(r"https?://\S+")
 
 
 def weighted_length(text: str) -> int:
-    """Conservative X length: URLs weigh 23, code points above U+10FF weigh 2.
-
-    X counts CJK characters and emoji as two, so ``len()`` undercounts them.
+    """X's weighted length: URLs weigh 23; code points outside X's weight-1
+    ranges weigh 2. ``len()`` undercounts CJK and emoji; emoji ZWJ sequences
+    are charged per code point here, which overcounts, never undercounts.
     """
     urls = _URL_RE.findall(text)
     rest = _URL_RE.sub("", text)
-    return 23 * len(urls) + sum(1 if ord(char) <= 0x10FF else 2 for char in rest)
+    return 23 * len(urls) + sum(
+        1
+        if (
+            ord(char) <= 0x10FF
+            or 0x2000 <= ord(char) <= 0x200D
+            or 0x2010 <= ord(char) <= 0x201F
+            or 0x2032 <= ord(char) <= 0x2037
+        )
+        else 2
+        for char in rest
+    )
 
 
 # X rejects a quote-tweet when the quoting account is neither the author of nor

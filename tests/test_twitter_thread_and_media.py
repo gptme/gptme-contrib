@@ -113,3 +113,18 @@ def test_draft_fetchers_request_media_attachments(workflow_module: Any) -> None:
         source = inspect.getsource(getattr(command, "callback", command))
         fetches = source.count("tweet_fields=[")
         assert fetches and source.count('"attachments",') == fetches, command
+        assert source.count('"entities",') == fetches, command
+
+
+def test_retargeting_a_scored_draft_invalidates_its_approval(
+    workflow_module: Any,
+) -> None:
+    draft = workflow_module.TweetDraft(text="Reply", type="reply", in_reply_to="1")
+    reviewed = draft.approval_digest()
+    draft.in_reply_to = "2"
+    assert draft.approval_digest() != reviewed
+
+    original = workflow_module.TweetDraft(text="Post")
+    reviewed = original.approval_digest()
+    original.type, original.quote_tweet_id = "quote", "3"
+    assert original.approval_digest() != reviewed

@@ -55,6 +55,29 @@ WRITING_STYLE_CHECK = "Natural writing style"
 ORIGINAL_CHECKS = ["Names subject", "Evidence or firsthand experience", "Stands alone"]
 
 
+def needs_original_checks(draft: Dict) -> bool:
+    """A draft without a reply target publishes as an original, whatever its type."""
+    return draft.get("type") != "reply" or not draft.get("in_reply_to")
+
+
+def x_weighted_length(text: str) -> int:
+    """X's weighted length: URLs weigh 23; code points outside X's weight-1
+    ranges weigh 2 (CJK, emoji). Emoji ZWJ sequences are charged per code
+    point, which overcounts, never undercounts."""
+    rendered = re.sub(r"https?://\S+", "x" * 23, text)
+    return sum(
+        1
+        if (
+            ord(char) <= 0x10FF
+            or 0x2000 <= ord(char) <= 0x200D
+            or 0x2010 <= ord(char) <= 0x201F
+            or 0x2032 <= ord(char) <= 0x2037
+        )
+        else 2
+        for char in rendered
+    )
+
+
 class TaskType(Enum):
     """Types of LLM tasks"""
 
@@ -535,7 +558,7 @@ Prior reviews: {json.dumps(draft.get("review_history", []), indent=2)}
 {thread_context}
 
 Review Criteria (return EVERY named key, with a boolean passed and notes):
-{yaml.dump(config["review"]["required_checks"] + (ORIGINAL_CHECKS if draft["type"] != "reply" else []))}
+{yaml.dump(config["review"]["required_checks"] + (ORIGINAL_CHECKS if needs_original_checks(draft) else []))}
 {detailed_criteria}
 
 Authored-text style signals (not quoted context):
@@ -940,7 +963,7 @@ def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
     """Verify a draft tweet"""
     review_result = review_draft(draft)
     required_checks = list(load_config()["review"]["required_checks"])
-    if draft.get("type") != "reply" or not draft.get("in_reply_to"):
+    if needs_original_checks(draft):
         required_checks += ORIGINAL_CHECKS
 
     def normalize(value: str) -> str:
@@ -986,9 +1009,7 @@ def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
     # Check rendered authored text, not just the model's length estimate.
     # URLs are charged as t.co's 23 characters; count wide glyphs conservatively.
     for text in [draft["text"], *(draft.get("thread") or [])]:
-        rendered = re.sub(r"https?://\S+", "x" * 23, text)
-        weighted = sum(1 if ord(char) <= 0x10FF else 2 for char in rendered)
-        if weighted > 280:
+        if x_weighted_length(text) > 280:
             review_result.criteria_results["Under 280 characters"] = ReviewResult(
                 notes="Rendered authored text exceeds 280 weighted characters.",
                 passed=False,

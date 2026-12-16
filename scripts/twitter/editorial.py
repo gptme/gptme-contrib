@@ -22,12 +22,17 @@ def review_record(draft, review_result, digest: str) -> dict:
 
 
 def draft_content_digest(
-    text: str, thread: list[str] | None = None, draft_type: str = "tweet"
+    text: str,
+    thread: list[str] | None = None,
+    draft_type: str = "tweet",
+    in_reply_to: str | None = None,
+    quote_tweet_id: str | None = None,
 ) -> str:
-    """Bind approval to authored text/thread, publication type and policy.
+    """Bind approval to authored text/thread, publication type, targets and policy.
 
-    Hand edits must not reuse a score for different text or a reply converted
-    into an original. Old policy digests intentionally require a fresh review.
+    Hand edits must not reuse a score for different text, a reply converted
+    into an original, or a reply/quote retargeted at a post the editor never
+    saw. Old policy digests intentionally require a fresh review.
     """
     import hashlib
 
@@ -38,5 +43,6 @@ def draft_content_digest(
         + text
         + "\x00"
         + "\x00".join(thread or [])
+        + f"\x00reply:{in_reply_to or ''}\x00quote:{quote_tweet_id or ''}"
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
