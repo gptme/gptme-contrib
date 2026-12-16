@@ -291,7 +291,7 @@ if [ -n "$ALLOWED_REPOS_REF" ]; then
 fi
 
 # The currently-active hooks, so we can detect hooks that exist only on disk.
-ACTIVE_HOOKS_DIR="$(git config --global --get core.hooksPath || true)"
+ACTIVE_HOOKS_DIR="$(git config --global --path --get core.hooksPath || true)"
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/global-hooks-install.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -507,6 +507,21 @@ verify_tree() {  # ROOT
 verify_tree "$NEW"
 log "verified: guards + allowed-repos.conf reachable via the hooks' own path walk"
 
+# Retention refs keep each overlay commit alive even if its branch is squashed.
+# Written before the swap: a ref that cannot be created (e.g. a namespace whose
+# parent is an existing branch) must fail while the live tree is still intact.
+if [ -n "$SESSION_HOOK_SHA" ]; then
+    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/session-trailer" "$SESSION_HOOK_SHA"
+elif [ "$DROP_SESSION_HOOK" -eq 1 ] && [ -n "$WORKSPACE_DIR" ]; then
+    git -C "$WORKSPACE_DIR" update-ref -d "$REF_NAMESPACE/session-trailer" >/dev/null 2>&1 || true
+fi
+if [ -n "$PUBLISH_POLICY_SHA" ]; then
+    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/direct-publish" "$PUBLISH_POLICY_SHA"
+fi
+if [ -n "$ALLOWED_REPOS_SHA" ]; then
+    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/allowed-repos" "$ALLOWED_REPOS_SHA"
+fi
+
 # --- 6. Atomic swap, then keep the installed sources reachable ---
 # Replacing a nonempty directory with two mv calls leaves hooksPath missing
 # between calls (and permanently if the second fails). Exchange directories in
@@ -538,19 +553,6 @@ else:
 PY
 log "installed $FROM_REF ($SOURCE_SHA) -> $INSTALL_ROOT"
 HOOKS_DIR="$INSTALL_ROOT/$HOOKS_SUBDIR"
-
-# Retention refs keep each overlay commit alive even if its branch is squashed.
-if [ -n "$SESSION_HOOK_SHA" ]; then
-    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/session-trailer" "$SESSION_HOOK_SHA"
-elif [ "$DROP_SESSION_HOOK" -eq 1 ] && [ -n "$WORKSPACE_DIR" ]; then
-    git -C "$WORKSPACE_DIR" update-ref -d "$REF_NAMESPACE/session-trailer" >/dev/null 2>&1 || true
-fi
-if [ -n "$PUBLISH_POLICY_SHA" ]; then
-    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/direct-publish" "$PUBLISH_POLICY_SHA"
-fi
-if [ -n "$ALLOWED_REPOS_SHA" ]; then
-    git -C "$WORKSPACE_DIR" update-ref "$REF_NAMESPACE/allowed-repos" "$ALLOWED_REPOS_SHA"
-fi
 
 if [ "$ACTIVATE" -eq 1 ]; then
     git config --global core.hooksPath "$HOOKS_DIR"

@@ -859,3 +859,58 @@ def test_checker_exits_critical_on_malformed_manifest_shapes(installation, mutat
     report = json.loads(result.stdout)
     assert result.returncode == 2, result.stdout
     assert report["critical"] >= 1
+
+
+@pytest.mark.parametrize(
+    "guard",
+    ["scripts/hooks/disarm_auto_merge.py", "scripts/hooks/worktree-push-guard"],
+)
+def test_checker_flags_a_guard_that_lost_its_execute_bit(installation, guard):
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    assert _run_checker(installed, contrib, bob).returncode == 0
+    (installed / guard).chmod(0o644)  # bytes, and so the manifest hash, unchanged
+
+    result = _run_checker(installed, contrib, bob)
+    assert result.returncode == 2, result.stdout
+    assert any(guard in f["message"] for f in json.loads(result.stdout)["findings"])
+
+
+def test_tilde_hookspath_is_expanded_like_git_does(installation, tmp_path):
+    bob, contrib, _, _, install, _ = installation
+    root = tmp_path / "home/.local/share/git-hooks"
+    assert install("--install-root", str(root), "--activate").returncode == 0
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "--global",
+            "core.hooksPath",
+            f"~/.local/share/git-hooks/{HOOKS}",
+        ],
+        check=True,
+    )
+    result = _run_checker(root, contrib, bob)
+    assert result.returncode == 0, result.stdout
+
+    # The installer must see the same active dir, so a hand-added hook survives.
+    write(root, f"{HOOKS}/post-merge", "#!/bin/sh\necho local\n")
+    again = install("--install-root", str(root))
+    assert again.returncode == 0, again.stderr
+    assert (root / HOOKS / "post-merge").is_file()
+
+
+def test_failed_retention_ref_leaves_the_live_install_untouched(installation):
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    before = (installed / "manifest.json").read_text()
+    git(bob, "branch", "feature")  # refs/heads/feature/x can no longer be created
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho changed\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+
+    result = install(
+        "--session-hook-ref", "HEAD", "--ref-namespace", "refs/heads/feature"
+    )
+    assert result.returncode != 0
+    assert (installed / "manifest.json").read_text() == before
+    assert (installed / HOOKS / "pre-push").read_text() == "#!/bin/sh\necho contrib\n"

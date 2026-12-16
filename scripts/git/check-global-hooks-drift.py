@@ -61,6 +61,11 @@ DEFAULT_OVERLAYS = {
 # source tree does not ship them. Missing prepare-commit-msg silently
 # zeros Git-Session-Id coverage (idea #1010, 0/3711 trailers in 7d).
 EXPECTED_HOOKS = ("prepare-commit-msg",)
+# Guards the hooks run by path; they are skipped silently when not executable.
+EXECUTABLE_GUARDS = (
+    "scripts/hooks/worktree-push-guard",
+    "scripts/hooks/disarm_auto_merge.py",
+)
 
 
 def workspace_config_problem() -> str | None:
@@ -185,7 +190,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
     info: dict = {}
 
     configured = (
-        git(Path.cwd(), "config", "--global", "--get", "core.hooksPath") or ""
+        git(Path.cwd(), "config", "--global", "--path", "--get", "core.hooksPath") or ""
     ).strip()
     info["core_hooksPath"] = configured
     if not configured:
@@ -293,7 +298,9 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         f = install_root / rel
         if not f.is_file():
             findings.append(("CRITICAL", f"installed file is missing: {rel}"))
-        elif rel.startswith(HOOKS_SUBDIR + "/") and not os.access(f, os.X_OK):
+        elif (
+            rel.startswith(HOOKS_SUBDIR + "/") or rel in EXECUTABLE_GUARDS
+        ) and not os.access(f, os.X_OK):
             findings.append(("CRITICAL", f"installed hook is not executable: {rel}"))
         elif sha256(f) != expected:
             findings.append(
