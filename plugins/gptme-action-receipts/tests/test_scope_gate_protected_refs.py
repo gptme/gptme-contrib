@@ -6,6 +6,7 @@ while a force push that rewrites ``master``/``main`` is denied in every repo.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -300,18 +301,25 @@ def test_mirror_without_protected_refs_keeps_repo_only_behaviour(
 
 def test_git_syntax_the_gate_need_not_model(feature):
     """Git rejects an attached ``-c`` and takes ``--repo=X master`` as repo
-    ``master`` (no refspec), so neither pushes a protected branch."""
+    ``master`` (no refspec), so neither pushes a protected branch, and the
+    gate lets both through."""
     _git(feature, "config", "branch.feat.remote", "origin")
     _git(feature, "config", "branch.feat.merge", "refs/heads/master")
     assert _git_rc(feature, "-cpush.default=upstream", "push", "-f", "origin") == 129
+    assert (
+        _decide("git -cpush.default=upstream push -f origin", feature).violation is None
+    )
     result = subprocess.run(
         ["git", "-C", str(feature), "push", "-f", "--repo=origin", "master"],
         capture_output=True,
         text=True,
+        # Git's messages are translated; pin them to the untranslated ones.
+        env={**os.environ, "LC_ALL": "C", "LANGUAGE": ""},
     )
     # ``master`` is the repository and the current branch is what gets pushed.
     assert "failed to push some refs to 'master'" in result.stderr, result.stderr
     assert "src refspec refs/heads/feat" in result.stderr, result.stderr
+    assert _decide("git push -f --repo=origin master", feature).violation is None
 
 
 @pytest.mark.parametrize("command", ["git push origin", "git push", "git push -f"])
