@@ -351,6 +351,18 @@ def test_synthesize_openrouter_4xx_logs_once_then_backs_off(monkeypatch, caplog)
         (402, b'{"error": {"message": "Insufficient credits"}}', True),
         (429, b'{"error": {"message": "Rate limit exceeded"}}', True),
         (400, b'{"error": {"message": "Unknown model foo/bar"}}', True),
+        (
+            400,
+            b'{"error": {"message": "Provider returned error", "code": 400,'
+            b' "metadata": {"raw": "invalid voice \'ringo\'"}}}',
+            True,
+        ),
+        (
+            400,
+            b'{"error": {"message": "Provider returned error", "code": 400,'
+            b' "metadata": {"raw": "input text too long"}}}',
+            False,
+        ),
         (403, b'{"error": {"message": "Input was flagged by moderation"}}', False),
         (413, b'{"error": {"message": "Input too long"}}', False),
         (400, b'{"error": {"message": "Input must not be empty"}}', False),

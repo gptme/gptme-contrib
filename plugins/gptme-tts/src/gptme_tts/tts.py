@@ -205,6 +205,23 @@ def _is_session_wide_error(status: int, detail: str) -> bool:
     return status in (400, 422) and ("voice" in lowered or "model" in lowered)
 
 
+def _upstream_reason(content: bytes) -> str:
+    """The upstream provider's reason nested in ``error.metadata.raw``, if any.
+
+    OpenRouter reports a provider rejection as "Provider returned error" and
+    keeps the real reason here. Used only to classify the error, never logged
+    (the raw field can be arbitrarily large).
+    """
+    try:
+        body = json.loads(content.decode("utf-8", "replace"))
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    metadata = error.get("metadata") if isinstance(error, dict) else None
+    raw = metadata.get("raw") if isinstance(metadata, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
 def _error_detail(content: bytes) -> str:
     """One-line, truncated reason from an error response body.
 
@@ -699,7 +716,9 @@ def _synthesize_openrouter(chunk: str):
         # (moderation 403, oversized 413, malformed 400) and a 5xx skip only
         # this chunk. Either way: one line, no full body (#3265).
         detail = _error_detail(response.content)
-        persistent = _is_session_wide_error(response.status_code, detail)
+        persistent = _is_session_wide_error(
+            response.status_code, f"{detail} {_upstream_reason(response.content)}"
+        )
         if persistent:
             _mark_openrouter_failed()
         action = (
