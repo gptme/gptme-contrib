@@ -40,33 +40,57 @@ _REPO_PATTERN = r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+"
 
 
 def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
-    """Extract owner/repo from a gh command.
+    """Extract owner/repo from a gh command (the pattern fallback's reader).
 
-    Resolution order:
-    1. ``--repo OWNER/REPO`` / ``--repo=OWNER/REPO`` flag (explicit)
-    2. First positional ``OWNER/REPO`` argument (e.g. ``gh repo delete OWNER/REPO``)
-    3. Workspace git remote origin fallback
+    Without ``workspace``, only a repo the command names itself:
+
+    - When the text parses, the walk's own ``gh`` parser reads it: a ``-R``/
+      ``--repo`` flag (also inside a combined short-flag group), a PR URL or
+      ``OWNER/REPO#N`` selector, a ``repo delete`` positional. Comments and
+      flag values (``--body``, ``-t``) are not selectors.
+    - Unparseable text: a ``-R``/``--repo`` flag or a positional repo as
+      before; a PR URL or a combined group holding ``R`` cannot be placed, so
+      the target is unresolved.
+
+    With ``workspace`` (an implicit target): the same default-remote resolver
+    as the walk. The gate cannot see whether the command dropped an inherited
+    ``GH_REPO`` (``env -u``, ``env -i``), so disagreement is unresolved.
+    Hash-containing fallback text is unresolved: the tokenizer loses quoting
+    information and may discard a quoted hash and all following arguments.
     """
-    m = re.search(r"(?:--repo|-R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
-    if m:
-        return m.group(1)
-    # Positional owner/repo: gh repo delete / gh release delete / gh repo view
-    m = re.search(r"(?:delete|view|clone|archive)\s+(" + _REPO_PATTERN + r")", command)
-    if m:
-        return m.group(1)
-    if workspace:
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(workspace), "remote", "get-url", "origin"],
-                capture_output=True,
-                text=True,
-                timeout=_EXTRACT_TIMEOUT,
+    if "#" in command:
+        return _UNRESOLVED.format("hash in fallback text")
+    words = _first_command_words(command)
+    if words and "gh" in words:
+        parsed = _gh_action(list(words[words.index("gh") :]), None, {})
+        if parsed is not None and parsed[1] is not None:
+            return parsed[1]
+    else:
+        if re.search(_PULL_URL_SEARCH, command):
+            return _UNRESOLVED.format(f"PR URL in unparsed text: {command.strip()}")
+        if re.search(r"(?<![\w-])-[A-Za-z]+R", command):
+            return _UNRESOLVED.format(
+                f"short flag group in unparsed text: {command.strip()}"
             )
-            if result.returncode == 0:
-                return _parse_repo_from_url(result.stdout.strip())
-        except Exception:
-            pass
-    return None
+        m = re.search(r"(?:--repo|-R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
+        if m:
+            return m.group(1)
+        # Positional owner/repo: gh repo delete / gh release delete
+        m = re.search(
+            r"(?:delete|view|clone|archive)\s+(" + _REPO_PATTERN + r")", command
+        )
+        if m:
+            return m.group(1)
+    if not workspace:
+        return None
+    default_repo = _gh_default_repo(workspace)
+    inherited = os.environ.get("GH_REPO")
+    if inherited and default_repo and inherited.lower() != default_repo.lower():
+        return _UNRESOLVED.format(
+            f"inherited GH_REPO {inherited} with default repo {default_repo}"
+        )
+    # No known default: an inherited GH_REPO alone cannot vouch for the target.
+    return default_repo
 
 
 def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:
@@ -321,9 +345,8 @@ def _hidden_text(text: str) -> str | None:
 
 
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
-_PULL_URL_RE = re.compile(
-    r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
-)
+_PULL_URL_SEARCH = r"https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
+_PULL_URL_RE = re.compile("^" + _PULL_URL_SEARCH)
 _FORCE_FLAG_RE = re.compile(
     r"^(?:--force(?:-[A-Za-z]+)*(?:=.*)?|-[A-Za-z]*f[A-Za-z]*)$"
 )
@@ -1237,6 +1260,54 @@ def _gh_api_action(
     return None
 
 
+# Single-letter flags of the scoped gh commands (``pr merge``, ``repo delete``,
+# ``release delete``), for reading a combined group the way pflag does.
+_GH_SHORT_BOOL = set("dmrsy")
+_GH_SHORT_VALUE = set("btFA")
+
+
+def _short_group_repo(word: str) -> tuple[str | None, str | None]:
+    """Read a combined short-flag group (``-sR``, ``-sRx/y``, ``-sb``) like pflag.
+
+    Returns ``(repo, take_next)``. A boolean letter continues; a value letter
+    (``-t``, ``-b``) takes the rest of the word as its value (``-tRacme/w`` is a
+    subject, not a repo) or, when nothing follows, the next word; ``R`` takes the
+    rest of the word, or the next word when nothing follows. ``take_next`` is
+    ``"repo"`` or ``"value"`` when the next word belongs to the group's last
+    letter. An unknown letter is unresolved rather than guessed.
+    """
+    for i, ch in enumerate(word[1:], start=1):
+        rest = word[i + 1 :]
+        if ch == "R":
+            if rest == "=":
+                return _UNRESOLVED.format("empty attached repository"), None
+            rest = rest.removeprefix("=")
+            return (rest, None) if rest else (None, "repo")
+        if ch in _GH_SHORT_VALUE:
+            return None, None if rest else "value"
+        if ch not in _GH_SHORT_BOOL:
+            return _UNRESOLVED.format(f"short flag group {word}"), None
+        if rest.startswith("="):
+            # pflag consumes the entire remainder as this boolean's value.
+            if rest[1:] in (
+                "1",
+                "t",
+                "T",
+                "TRUE",
+                "true",
+                "True",
+                "0",
+                "f",
+                "F",
+                "FALSE",
+                "false",
+                "False",
+            ):
+                return None, None
+            return _UNRESOLVED.format(f"short flag group {word}"), None
+    return None, None
+
+
 def _gh_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
@@ -1252,6 +1323,14 @@ def _gh_action(
             flag_repo = value
         elif word.startswith("-R") and len(word) > 2:
             flag_repo = word[2:]
+        elif re.match(r"-[A-Za-z]{2,}", word):
+            group_repo, take_next = _short_group_repo(word)
+            if take_next and i + 1 < len(words):
+                if take_next == "repo":
+                    group_repo = words[i + 1]
+                i += 1
+            if group_repo:
+                flag_repo = group_repo
         elif opt in _GH_FLAGS_WITH_VALUE:
             i += 0 if eq else 1  # its value is not a PR selector
         elif not word.startswith("-"):
