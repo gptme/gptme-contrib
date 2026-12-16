@@ -179,13 +179,12 @@ def _parse_redeemed(
     scheme = urllib.parse.urlsplit(server_url).scheme
     if scheme not in ("http", "https"):
         raise TicketRejected("instanceUrl is not http(s)")
-    returned = (
-        _required_str(data, "callId")
-        if require_call_id
-        else (data.get("callId") if isinstance(data.get("callId"), str) else None)
-    )
-    if returned is not None and returned.strip() != call_id:
-        raise TicketRejected("redeem response callId does not match the ticket")
+    # Optional without usage reporting, but a callId that is present must be
+    # the derived id: a garbled one means the gateway holds a different id
+    # than the release will name.
+    if require_call_id or data.get("callId") is not None:
+        if _required_str(data, "callId") != call_id:
+            raise TicketRejected("redeem response callId does not match the ticket")
     return GatewayCall(
         server_url=server_url,
         token=_required_str(data, "instanceToken"),
