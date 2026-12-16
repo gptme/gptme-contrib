@@ -10,6 +10,7 @@ ssh bob 'gptme-agent-events tail --agent bob' | gptme-agent-events sound
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import sys
@@ -110,15 +111,21 @@ def tail(
     )
     try:
         if once:
-            for ev in follower.poll():
+            for ev in follower.poll(final=True):
                 click.echo(ev.to_json())
+            sys.stdout.flush()
             return
         for ev in follower.run(interval):
             # Flush per event: consumers are usually on the far end of a pipe or ssh.
             click.echo(ev.to_json())
             sys.stdout.flush()
-    except (KeyboardInterrupt, BrokenPipeError):
+    except KeyboardInterrupt:
         pass
+    except BrokenPipeError:
+        # The consumer went away. Point stdout at devnull so the interpreter's
+        # final flush of the unwritten buffer doesn't raise again at exit.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
 
 
 def _pairs(values: tuple[str, ...], what: str) -> dict[str, str]:
@@ -178,6 +185,11 @@ def sound(
         factors = {k: float(v) for k, v in _pairs(agent_volume, "--agent-volume").items()}
     except ValueError as e:
         raise click.BadParameter(f"--agent-volume factor must be a number: {e}") from e
+    for key, factor in factors.items():
+        if not math.isfinite(factor) or factor < 0:
+            raise click.BadParameter(
+                f"--agent-volume factor must be a finite number >= 0: {key}={factor}"
+            )
     player = SoundPlayer(
         directory or Path("."),
         mapping=mapping,

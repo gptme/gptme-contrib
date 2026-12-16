@@ -738,8 +738,14 @@ class Follower:
                 events.insert(0, start)
         return events
 
-    def poll(self) -> list[AgentEvent]:
-        """One pass: scan if due, read new lines from followed files, retire idle ones."""
+    def poll(self, final: bool = False) -> list[AgentEvent]:
+        """One pass: scan if due, read new lines from followed files, retire idle ones.
+
+        Commit and push evidence normally waits a few seconds for its counterpart
+        (reflog or shell output) to arrive in a later pass. ``final`` says there
+        is no later pass, as with ``tail --once``: pair what is here and release
+        the rest instead of holding it back.
+        """
         now = self.clock()
         full_scanned = False
         if self._last_full is None or now - self._last_full >= self.full_scan_interval:
@@ -762,12 +768,15 @@ class Follower:
         for e in events:
             self._session_harness[e.session] = e.harness
         if self.git is not None:
-            events = self._with_git(events, rediscover=full_scanned)
+            events = self._with_git(events, rediscover=full_scanned, final=final)
         return events
 
-    def _with_git(self, events: list[AgentEvent], rediscover: bool) -> list[AgentEvent]:
+    def _with_git(
+        self, events: list[AgentEvent], rediscover: bool, final: bool = False
+    ) -> list[AgentEvent]:
         """Use git's reflogs as the source of truth for commits and pushes."""
         assert self.git is not None
+        hold = 0.0 if final else 5.0
         self._sha_memo.clear()
         for e in events:
             for key in ("dir", "cwd"):
@@ -847,7 +856,7 @@ class Follower:
                     e.session, e.harness = shell.session, shell.harness
                     e.tool, e.subagent = shell.tool, shell.subagent
                 self._git_shell.remove(item)
-            elif now - seen < 5:
+            elif now - seen < hold:
                 pending.append((seen, common, e))
                 continue
             e.harness = self._session_harness.get(e.session, e.harness)
@@ -863,7 +872,7 @@ class Follower:
         for seen, common, e in self._git_shell:
             if self._emitted(common, e):
                 continue  # a duplicate shell report, or the reflog already won
-            if now - seen >= 5:
+            if now - seen >= hold:
                 self._mark_emitted(now, common, e)
                 kept.append(e)
             else:

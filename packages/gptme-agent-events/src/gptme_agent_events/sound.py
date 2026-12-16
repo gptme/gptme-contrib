@@ -154,12 +154,19 @@ class SoundPlayer:
             self.last_status = "dry-run"
             return name
         path = self.sounds_dir / f"{name}.wav"
-        volume = self.volume * self.agent_volume.get(event.agent, 1.0)
+        # An agent factor scales the base volume but never past the player's 0-1 range.
+        # Constant-first max() maps NaN to 0.0 (max(nan, 0.0) would return nan).
+        volume = max(0.0, min(self.volume * self.agent_volume.get(event.agent, 1.0), 1.0))
         cmd = player_command(path, volume)
         if cmd is None or not path.exists():
             self.last_status = "unavailable"
             return None
-        proc = self._spawn(cmd)
+        try:
+            proc = self._spawn(cmd)
+        except OSError:
+            # The player vanished or can't start: skip this cue, keep the loop alive.
+            self.last_status = "unavailable"
+            return None
         if proc is not None:
             self._inflight.append(proc)
         self.last_status = "played"
