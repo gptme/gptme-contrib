@@ -77,6 +77,12 @@ def _package_imports(module: str) -> set[str]:
     # Names bound to the package itself by ``import gptme_sessions [as x]``;
     # ``x.signals`` or ``x.SessionStore`` through them is an edge too.
     package_names: set[str] = set()
+    # Local names bound to ``importlib.import_module`` by
+    # ``from importlib import import_module [as x]``.
+    loaders: set[str] = {"import_module"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "importlib":
+            loaders.update(a.asname or a.name for a in node.names if a.name == "import_module")
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             # A sibling is reached only at level 1; anything deeper cannot be
@@ -94,9 +100,12 @@ def _package_imports(module: str) -> set[str]:
             for alias in node.names:
                 if alias.name.startswith("gptme_sessions."):
                     found.add(alias.name.split(".")[1])
+                    # Without ``as``, this also binds the package name itself.
+                    if alias.asname is None:
+                        package_names.add("gptme_sessions")
                 elif alias.name == "gptme_sessions":
                     package_names.add(alias.asname or alias.name)
-        elif isinstance(node, ast.Call) and _is_import_module(node.func):
+        elif isinstance(node, ast.Call) and _is_import_module(node.func, loaders):
             found.add(_import_module_target(module, node))
     for node in ast.walk(tree):
         if (
@@ -108,16 +117,18 @@ def _package_imports(module: str) -> set[str]:
     return {name for name in found if (PKG / f"{name}.py").exists()}
 
 
-def _is_import_module(func: ast.expr) -> bool:
-    """``importlib.import_module`` or a bare ``import_module``."""
+def _is_import_module(func: ast.expr, loaders: set[str]) -> bool:
+    """``importlib.import_module`` or a name bound to it (``loaders``)."""
     if isinstance(func, ast.Attribute):
         return func.attr == "import_module"
-    return isinstance(func, ast.Name) and func.id == "import_module"
+    return isinstance(func, ast.Name) and func.id in loaders
 
 
 def _import_module_target(module: str, call: ast.Call) -> str:
     """The sibling an ``import_module`` call names; refuse what can't be resolved."""
     arg = call.args[0] if call.args else None
+    if arg is None:
+        arg = next((kw.value for kw in call.keywords if kw.arg == "name"), None)
     assert isinstance(arg, ast.Constant) and isinstance(
         arg.value, str
     ), f"{module}.py: import_module with a non-literal name cannot be checked"
@@ -224,6 +235,25 @@ def test_closure_detects_literal_import_module(tmp_path, monkeypatch) -> None:
     (tmp_path / "store.py").write_text("")
     monkeypatch.setitem(globals(), "PKG", tmp_path)
     assert {"signals", "store"} <= set(_closure({"a"}))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # ``import a.b`` without ``as`` also binds the package name.
+        "import gptme_sessions.transcript\ngptme_sessions.signals.extract()\n",
+        "from importlib import import_module as load\nload('gptme_sessions.signals')\n",
+        "from importlib import import_module\nimport_module('.signals', __package__)\n",
+        "import importlib\nimportlib.import_module(name='gptme_sessions.signals')\n",
+    ],
+)
+def test_closure_detects_remaining_edge_spellings(tmp_path, monkeypatch, source) -> None:
+    """Each of these reaches ``signals`` and must be reported as an edge."""
+    (tmp_path / "a.py").write_text(source)
+    (tmp_path / "transcript.py").write_text("")
+    (tmp_path / "signals.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert "signals" in _closure({"a"})
 
 
 @pytest.mark.parametrize(
