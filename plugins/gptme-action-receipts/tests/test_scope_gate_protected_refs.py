@@ -351,18 +351,7 @@ def test_option_value_is_not_read_as_the_remote(feature, command):
     assert _decide(command, feature).violation is None, command
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "git push -f origin v1:refs/tags/v1",
-        "git push -f origin +refs/tags/v1",
-        "git push -f origin v1:tags/v1",
-    ],
-)
-def test_tag_destinations_are_not_protected_branches(
-    feature, monkeypatch, tmp_path, command
-):
-    """With every branch protected, an explicit tag update still passes."""
+def _protect_every_branch(monkeypatch, tmp_path: Path) -> None:
     manifest = tmp_path / "all.yaml"
     manifest.write_text(
         yaml.dump(
@@ -376,6 +365,20 @@ def test_tag_destinations_are_not_protected_branches(
         )
     )
     monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push -f origin v1:refs/tags/v1",
+        "git push -f origin +refs/tags/v1",
+    ],
+)
+def test_tag_destinations_are_not_protected_branches(
+    feature, monkeypatch, tmp_path, command
+):
+    """With every branch protected, an explicit tag update still passes."""
+    _protect_every_branch(monkeypatch, tmp_path)
     assert _decide(command, feature).violation is None, command
     assert _decide("git push -f origin feat", feature).violation is not None
 
@@ -389,3 +392,32 @@ def test_tag_destinations_are_not_protected_branches(
 )
 def test_option_values_are_not_switches(feature, command):
     assert _decide(command, feature).violation is None, command
+
+
+def test_tags_shorthand_may_be_a_branch(feature, monkeypatch, tmp_path):
+    """``tags/x`` is a tag only if the remote has one; otherwise git makes the
+    branch ``refs/heads/tags/x``, so it is judged as a branch."""
+    _protect_every_branch(monkeypatch, tmp_path)
+    assert _decide("git push -f origin feat:tags/release/1", feature).violation
+
+
+def test_option_value_mirror_does_not_force_an_unforced_push(feature, monkeypatch):
+    """``--push-option --mirror`` is an option value, so the push is not
+    forced and an unlisted repo must not be blocked for it."""
+    manifest = Path(feature).parent / "scope.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["other/repo"],
+                    "force_push_protected_refs": ["master"],
+                },
+            }
+        )
+    )
+    assert (
+        _decide("git push --push-option --mirror origin feat", feature).violation
+        is None
+    )
+    assert _decide("git push --mirror origin", feature).violation is not None

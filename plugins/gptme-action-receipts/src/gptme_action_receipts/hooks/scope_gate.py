@@ -706,6 +706,19 @@ def _has_long_opt(flags: set[str] | list[str], names: tuple[str, ...]) -> bool:
     return False
 
 
+def _push_switches(args: list[str]) -> set[str]:
+    """The options among ``git push`` arguments; an option's value is not one."""
+    flags: set[str] = set()
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            flags.add(a)
+            skip = _push_opt_takes_value(a)
+    return flags
+
+
 def _pushes_every_branch(flags: set[str]) -> bool:
     return _has_long_opt(flags, _PUSH_ALL_OPTS)
 
@@ -722,14 +735,7 @@ def _push_ref_actions(
     rewrites: the destination of each forced refspec, or the current branch.
     ``remote`` is None when the command names none; ``config_args`` are the
     ``git -c`` settings in front of ``push``."""
-    flags: set[str] = set()  # switches only: an option's value is not one
-    skip = False
-    for a in args:
-        if skip:
-            skip = False
-        elif a.startswith("-"):
-            flags.add(a)
-            skip = _push_opt_takes_value(a)
+    flags = _push_switches(args)
     global_force = any(_FORCE_FLAG_RE.match(a) for a in flags)
     refspecs = positionals[1:]  # the first positional is the remote
     mirror = _has_long_opt(flags, ("--mirror",))
@@ -781,8 +787,8 @@ def _push_ref_actions(
             ]
         if any(c in dst for c in _GLOB_CHARS) or not dst:
             out.append((_REFS_KEY, _UNRESOLVED.format(f"refspec {spec!r}")))
-        elif dst.startswith(("refs/tags/", "tags/")):
-            continue  # a tag, not a branch
+        elif dst.startswith("refs/tags/"):
+            continue  # a tag, not a branch (``tags/x`` may still be a branch)
         elif dst in ("HEAD", "@"):
             # An explicit HEAD is the current branch under its own name,
             # whatever push.default says.
@@ -933,7 +939,9 @@ def _git_repo_action(
     # ``--mirror`` overwrites every remote ref without ``-f``; with protected
     # refs configured it is judged like a force push.
     forced = forced or assume_forced
-    forced = forced or (_REFS_ENABLED.get() and _has_long_opt(args, ("--mirror",)))
+    forced = forced or (
+        _REFS_ENABLED.get() and _has_long_opt(_push_switches(args), ("--mirror",))
+    )
     if not forced:
         return None
     key = "force_push_repos"
