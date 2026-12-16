@@ -111,7 +111,7 @@ def tail(
     )
     try:
         if once:
-            for ev in follower.poll():
+            for ev in follower.poll(final=True):
                 click.echo(ev.to_json())
             sys.stdout.flush()
             return

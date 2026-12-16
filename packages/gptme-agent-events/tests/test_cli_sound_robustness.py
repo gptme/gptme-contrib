@@ -6,12 +6,29 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from click.testing import CliRunner
 
 from gptme_agent_events.cli import main
 from gptme_agent_events.sound import DEFAULT_SOUNDS
+
+GIT_ENV = {
+    **os.environ,
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+}
+
+
+def _git(*args: str, cwd: Path) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True
+    ).stdout.strip()
 
 
 def _sounds_dir(tmp_path: Path) -> Path:
@@ -40,6 +57,82 @@ def _event_line(kind: str = "turn_end", agent: str = "bob") -> str:
 class _FakeProc:
     def poll(self):
         return 0
+
+
+# --------------------------------------------------------------------------
+# R3-1: `tail --once` silently drops every commit/push when git watching is on
+# --------------------------------------------------------------------------
+
+
+def _cc_commit_trajectory(projects: Path, repo: Path, sha: str) -> None:
+    proj = projects / "p"
+    proj.mkdir(parents=True)
+    rows = [
+        {
+            "type": "assistant",
+            "sessionId": "sess-cc",
+            "cwd": str(repo),
+            "timestamp": "2099-01-01T00:00:00.000Z",
+            "message": {
+                "id": "m1",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "c1",
+                        "name": "Bash",
+                        "input": {"command": "git commit -m 'via agent'"},
+                    }
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "sessionId": "sess-cc",
+            "cwd": str(repo),
+            "timestamp": "2099-01-01T00:00:01.000Z",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "c1",
+                        "content": f"[main {sha[:7]}] via agent",
+                    }
+                ]
+            },
+        },
+    ]
+    (proj / "sess-cc.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_r3_1_tail_once_from_start_keeps_commits_with_git_watching(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    (repo / "f.txt").write_text("x")
+    _git("add", "f.txt", cwd=repo)
+    # The session committed 5 minutes ago: still inside tail's 600 s active
+    # window (so --from-start replays it) but older than GitWatcher's 120 s
+    # registration slack, so the reflog line is (correctly) not re-reported.
+    env = {**GIT_ENV, "GIT_COMMITTER_DATE": f"{int(time.time()) - 300} +0000"}
+    subprocess.run(["git", "commit", "-q", "-m", "via agent"], cwd=repo, env=env, check=True)
+    sha = _git("rev-parse", "HEAD", cwd=repo)
+    repo = repo.resolve()
+    claude_dir = tmp_path / "claude"
+    _cc_commit_trajectory(claude_dir / "projects", repo, sha)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+
+    args = ["tail", "--agent", "bob", "--harness", "claude-code", "--from-start", "--once"]
+    runner = CliRunner()
+    no_git = runner.invoke(main, [*args, "--no-git"])
+    with_git = runner.invoke(main, args)
+    kinds_no_git = [json.loads(line)["kind"] for line in no_git.output.splitlines()]
+    kinds_git = [json.loads(line)["kind"] for line in with_git.output.splitlines()]
+
+    # Sanity: the extractor does see the commit.
+    assert "commit" in kinds_no_git
+    # Defect: the default (git-watching) replay holds the commit back for a
+    # later poll that --once never runs, so it is never printed.
+    assert "commit" in kinds_git, f"--once dropped the commit: {kinds_git}"
 
 
 # --------------------------------------------------------------------------
