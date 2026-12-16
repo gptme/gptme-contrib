@@ -674,3 +674,70 @@ def test_late_reflog_for_ambiguous_destination_reported_once(repo, monkeypatch):
     now[0] += 6
     events += follower._with_git([], True)
     assert len([e for e in events if e.kind == "push"]) == 1
+
+
+def test_proximity_ignores_reflog_push_outside_shell_candidate_refs(repo, tmp_path, monkeypatch):
+    """A shell push with candidate refs must not pair with another remote's push.
+
+    The agent pushes to origin (whose URL mirror shares), so the shell event
+    carries ``refs`` but no single ``ref``. An unrelated sessionless push to
+    upstream is the only reflog push in the batch. Proximity alone used to
+    pair them and give the upstream push the agent's session.
+    """
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    upstream = tmp_path / "upstream.git"
+    git("init", "-q", "--bare", str(upstream), cwd=tmp_path)
+    git("remote", "add", "upstream", str(upstream), cwd=repo)
+    git("push", "-q", "upstream", "main", cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    commit(repo, "next")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert "ref" not in shell.detail
+    assert shell.detail["refs"] == "mirror/main origin/main"
+    git("push", "-q", "upstream", "main", cwd=repo)
+
+    # First batch holds only the upstream reflog; origin's arrives a tick later.
+    real_poll = watcher.poll
+    held: list[AgentEvent] = []
+
+    def poll(**kwargs):
+        out = real_poll(**kwargs) + held
+        held.clear()
+        first = [e for e in out if e.detail.get("ref") == "upstream/main"]
+        if first:
+            held.extend(e for e in out if e not in first)
+            return first
+        return out
+
+    monkeypatch.setattr(watcher, "poll", poll)
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    events = follower._with_git([shell], True)
+    for _ in range(3):
+        now[0] += 3
+        events += follower._with_git([], True)
+    pushes = [e for e in events if e.kind == "push"]
+    by_ref = {e.detail.get("ref"): e for e in pushes if e.detail.get("ref")}
+    assert by_ref["upstream/main"].session != "s"
+    assert by_ref["origin/main"].session == "s"
+    assert len(pushes) == 2

@@ -798,11 +798,7 @@ class Follower:
                 when, repo, shell = item
                 if repo != common or shell.kind != e.kind:
                     continue
-                if (
-                    e.kind == "push"
-                    and "ref" in shell.detail
-                    and not self._same_push_destination(e, shell)
-                ):
+                if e.kind == "push" and not self._push_may_pair(e, shell):
                     continue
                 sha = str(shell.detail.get("sha") or "")
                 # A resolved hash is stronger evidence than proximity, for commits
@@ -835,11 +831,7 @@ class Follower:
                         for stamp, repo, other in batch
                         if repo == common
                         and other.kind == shell.kind
-                        and (
-                            other.kind != "push"
-                            or "ref" not in shell.detail
-                            or self._same_push_destination(other, shell)
-                        )
+                        and (other.kind != "push" or self._push_may_pair(other, shell))
                         and abs(when - stamp) <= 5
                         and (not other.session or other.session == shell.session)
                     ]
@@ -909,6 +901,18 @@ class Follower:
             return frozenset([str(ref)])
         refs = e.detail.get("refs")
         return frozenset(refs.split()) if isinstance(refs, str) else frozenset()
+
+    @classmethod
+    def _push_may_pair(cls, git_push: AgentEvent, shell: AgentEvent) -> bool:
+        """Whether a reflog push can be this shell push's destination.
+
+        A single printed ref must match. Candidate refs (a URL several remotes
+        share) must overlap; only a shell push with neither pairs on proximity.
+        """
+        if "ref" in shell.detail:
+            return cls._same_push_destination(git_push, shell)
+        candidates = cls._push_refs(shell)
+        return not candidates or bool(candidates & cls._push_refs(git_push))
 
     @staticmethod
     def _same_push_destination(a: AgentEvent, b: AgentEvent) -> bool:
