@@ -84,6 +84,7 @@ def test_fallback_pr_url_and_repo_flag_disagree_is_unresolved(in_scope):
     "command",
     [
         "gh pr merge -sR evil/x 5",
+        "gh pr merge 5 -sR evil/x",  # PR number before the group (#3316)
         "gh pr merge 5 -sRevil/x",
         "gh pr merge 5 -sR=evil/x",
         "timeout 60 gh pr merge -sR evil/x 5",
@@ -95,11 +96,18 @@ def test_combined_short_repo_flag_is_read(in_scope, command):
     assert violation and "evil/x" in violation
 
 
-def test_wrapped_combined_short_repo_flag_is_denied(in_scope):
-    # Wrapped text: the repo comes from one agreed -R/--repo or a URL, so a
-    # group holding R is unresolved rather than guessed (#3295).
-    command = "script -qc 'gh pr merge -sR evil/x 5' /dev/null"
-    assert check_scope_decision("shell", command, in_scope).violation is not None
+@pytest.mark.parametrize(
+    "command",
+    [
+        "script -qc 'gh pr merge -sR evil/x 5' /dev/null",
+        "script -qc 'gh pr merge 5 -sR evil/x' /dev/null",
+    ],
+)
+def test_wrapped_combined_short_repo_flag_is_denied(in_scope, command):
+    # Wrapped text that parses has its group read like the walk's (#3295);
+    # only unparseable text fails closed as unresolved.
+    violation = check_scope_decision("shell", command, in_scope).violation
+    assert violation and "evil/x" in violation
 
 
 def test_fallback_honours_inherited_gh_repo(in_scope, monkeypatch):
@@ -131,6 +139,9 @@ def test_wrapped_merge_without_a_repo_is_denied_even_in_scope(in_scope, command)
         "gh pr merge -sR acme/w 5",
         "gh pr merge 5 -sdR acme/w",
         "gh pr merge 5 -tR",  # -t takes "R" as the subject: no repo named
+        # Wrapped, an allowlisted -sR is read, not refused (#3316).
+        "script -qc 'gh pr merge -sR acme/w 5' /dev/null",
+        "script -qc 'gh pr merge 5 -sR acme/w' /dev/null",
         "awk 'BEGIN{system(\"gh pr merge https://github.com/acme/w/pull/5\")}'",
     ],
 )
