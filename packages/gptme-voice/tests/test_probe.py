@@ -80,8 +80,11 @@ def test_probe_sends_the_gateway_token_caps_only_for_a_gateway_deployment(
     monkeypatch: pytest.MonkeyPatch, tmp_path, gateway: bool
 ) -> None:
     server = VoiceServer(workspace=str(tmp_path))
-    if gateway:
-        server.gateway_redeem_url = "http://fleet-operator/internal/voice/redeem"
+    # Set both branches: VoiceServer reads the redeem URL from the env and gptme
+    # config, so a host with a gateway configured would otherwise flip False.
+    server.gateway_redeem_url = (
+        "http://fleet-operator/internal/voice/redeem" if gateway else ""
+    )
     params: list[dict] = []
 
     def _make(cfg, **_k):
