@@ -520,8 +520,8 @@ def max_reply_ms(raw: str | None) -> int:
 def reply_audio_byte_budget(max_ms: int, output_format: str, sample_rate: int) -> int:
     """Output audio bytes that ``max_ms`` of reply audio occupies.
 
-    An unknown format is counted at 2 bytes per sample, the larger case, so
-    the budget never allows more audio than the configured duration.
+    Unknown formats use the smallest supported sample width (1 byte), so
+    a one-byte format cannot receive the larger PCM16 byte ceiling.
     """
-    per_sample = _BYTES_PER_SAMPLE.get(output_format, 2)
+    per_sample = _BYTES_PER_SAMPLE.get(output_format, 1)
     return max_ms * sample_rate * per_sample // 1000

@@ -778,8 +778,16 @@ def test_max_reply_ms_falls_back_to_the_default(raw, expected) -> None:
 def test_reply_audio_byte_budget_by_format() -> None:
     assert gw.reply_audio_byte_budget(1000, "pcm16", 24000) == 48_000
     assert gw.reply_audio_byte_budget(1000, "g711_ulaw", 8000) == 8_000
-    # Unknown formats count at the larger 2 bytes per sample.
-    assert gw.reply_audio_byte_budget(1000, "opus", 8000) == 16_000
+    assert gw.reply_audio_byte_budget(1000, "g711_alaw", 8000) == 8_000
+    # Unknown formats use the smallest supported sample width.
+    assert gw.reply_audio_byte_budget(1000, "opus", 8000) == 8_000
+
+
+@pytest.mark.parametrize("output_format", ["audio/pcmu", "audio/pcma"])
+def test_unknown_one_byte_format_does_not_double_reply_duration(output_format) -> None:
+    # Provider-format aliases pass through _audio_format_config unchanged.
+    # At 8 kHz, 60 s of one-byte samples must not get a 120 s byte ceiling.
+    assert gw.reply_audio_byte_budget(60_000, output_format, 8000) == 480_000
 
 
 def test_gateway_call_sets_the_reply_budget(
