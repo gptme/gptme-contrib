@@ -271,6 +271,48 @@ def test_config_env_from_an_unknown_variable_is_unresolved(feature, monkeypatch)
     assert decision.violation and "unresolved" in decision.violation
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "export MODE=upstream; PD=$MODE git --config-env push.default=PD push -f origin feat",
+        "MODE=upstream; PD=$(echo $MODE) git --config-env push.default=PD push -f origin feat",
+        "PD=`echo upstream` git --config-env=push.default=PD push -f origin feat",
+        'PD="$MODE" git --config-env push.default=PD push -f origin feat',
+    ],
+)
+def test_config_env_value_needing_shell_expansion_is_unresolved(feature, command):
+    """The walk keeps ``PD=$MODE`` verbatim; read literally it is not
+    ``upstream``, yet the shell hands git ``upstream`` and the push rewrites
+    the tracked master."""
+    _track_master(feature, "simple")
+    decision = _decide(command, feature)
+    assert decision.violation and "unresolved" in decision.violation, command
+
+
+def test_option_value_that_looks_like_force_is_not_forcing_when_git_config_fails(
+    feature, monkeypatch
+):
+    """``--push-option --mirror`` is data, so an unreadable config must not
+    turn the push into an unresolved forced one."""
+    from gptme_action_receipts.hooks import scope_gate
+
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if "config" in cmd and any(k.startswith("remote.origin.") for k in cmd):
+            raise subprocess.TimeoutExpired(cmd, 2.0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(scope_gate.subprocess, "run", run)
+    for cmd in (
+        "git push --push-option --mirror origin feat",
+        "git push -o -f origin feat",
+    ):
+        assert _decide(cmd, feature).violation is None, cmd
+    # A real force next to the option value is still denied.
+    assert _decide("git push -o x --mirror origin feat", feature).violation
+
+
 def test_failing_git_config_is_not_read_as_unset(feature, monkeypatch):
     """Only exit 1 means "key unset"; a git error or timeout is unknown."""
     from gptme_action_receipts.hooks import scope_gate

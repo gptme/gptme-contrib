@@ -868,16 +868,25 @@ def _git_ref_action(
 
 
 def _args_force(words: list[str]) -> bool:
-    """Whether the arguments after ``push`` force it (``-f``, ``--mirror``, ``+``)."""
+    """Whether the arguments after ``push`` force it (``-f``, ``--mirror``, ``+``).
+    An option's value is not one (``--push-option --mirror`` is data)."""
     if "push" not in words:
         return False
     args = words[words.index("push") + 1 :]
-    return any(
-        _FORCE_FLAG_RE.match(a)
-        or a.startswith("+")
-        or _has_long_opt([a], ("--mirror",))
-        for a in args
-    )
+    switches = _push_switches(args)
+    if any(_FORCE_FLAG_RE.match(a) for a in switches) or _has_long_opt(
+        switches, ("--mirror",)
+    ):
+        return True
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = _push_opt_takes_value(a)
+        elif a.startswith("+"):
+            return True
+    return False
 
 
 def _resolve_ref_actions(
@@ -958,11 +967,16 @@ def _push_context(
 def _config_env_arg(spec: str, env: dict[str, str]) -> list[str]:
     """``--config-env name=VAR`` as ``-c name=value``. The gate's own git runs
     in gptme's environment, not the command's, so replaying the option there
-    reads the wrong VAR or fails. A VAR set by neither is unresolved."""
+    reads the wrong VAR or fails. A VAR set by neither, or set to a value the
+    shell still has to expand, is unresolved."""
     name, eq, var = spec.partition("=")
     value = env.get(var, os.environ.get(var)) if eq and var else None
     if not name or value is None:
         raise _GitUnknown(f"--config-env {spec}")
+    if var in env and ("$" in value or "`" in value):
+        # The walk stores assignments unexpanded (``PD=$MODE``); the shell
+        # expands them before git sees the value, so it is not known here.
+        raise _GitUnknown(f"--config-env {spec} (value needs shell expansion)")
     return ["-c", f"{name}={value}"]
 
 
