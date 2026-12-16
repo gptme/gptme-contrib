@@ -209,6 +209,17 @@ def _report(rec: dict, label: str, as_json: bool) -> None:
         )
     elif rec["status"] == "started":
         _say(rec, f"started a new session in {rec.get('tmux_target')}", as_json)
+    elif rec["status"] == "answered":
+        # The session read and answered it before the courier returned; the
+        # turn-end hook has already posted the notification.
+        excerpt = (rec.get("reply_excerpt") or "").replace("\n", " ")[:120]
+        _say(
+            rec,
+            f"{label} already answered: {excerpt}"
+            if excerpt
+            else f"{label} already answered",
+            as_json,
+        )
     else:
         _say(rec, f"not sent: {rec.get('error')}", as_json)
         raise SystemExit(1)

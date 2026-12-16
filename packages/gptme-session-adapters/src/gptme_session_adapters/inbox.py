@@ -56,6 +56,10 @@ FRAME = (
 MAX_CONTEXT_CHARS = 8000
 MAX_MESSAGE_CHARS = 6000
 _BAD_NAME_CHARS = ("\n", "\r", "\x00")
+# Sender names are literal. gptmail has no wildcard syntax, so a pattern-looking
+# name is refused rather than ever being read as "match many".
+_WILDCARD_CHARS = ("*", "?", "[", "]")
+ALLOWED_SENDERS_ENV = "GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS"
 
 
 def state_root() -> Path:
@@ -95,15 +99,25 @@ def normalize_sender(sender: object) -> str | None:
 
 
 def parse_allowed_senders(value: str | None) -> list[str] | None:
-    """Comma-separated sender names -> list; None (or empty) means unrestricted."""
-    if not value:
+    """Parse the allowlist setting with gptmail's ``--allowed-senders`` rules.
+
+    ``None`` (the setting is not present) means unrestricted. A present setting
+    must name at least one sender: an empty or whitespace-only value, a name
+    with a control or wildcard character, or nothing but separators raises
+    ``ValueError`` (gptmail rejects the same inputs). Empty items between
+    commas are skipped, as in gptmail; names are stripped and lowercased."""
+    if value is None:
         return None
     seen: list[str] = []
     for item in value.split(","):
+        if any(ch in item for ch in _BAD_NAME_CHARS + _WILDCARD_CHARS):
+            raise ValueError(f"invalid sender name {item!r}")
         sender = normalize_sender(item)
         if sender and sender not in seen:
             seen.append(sender)
-    return seen or None
+    if not seen:
+        raise ValueError("the allowlist setting names no sender")
+    return seen
 
 
 def allowed_senders(harness: str, session_id: str) -> set[str] | None:
@@ -121,6 +135,10 @@ def allowed_senders(harness: str, session_id: str) -> set[str] | None:
     if raw is None:
         return None
     if not isinstance(raw, list) or not raw:
+        return set()
+    if any(
+        not isinstance(s, str) or any(ch in s for ch in _WILDCARD_CHARS) for s in raw
+    ):
         return set()
     out = {normalize_sender(s) for s in raw}
     return set() if None in out else {s for s in out if s}
@@ -259,6 +277,38 @@ def _harness_pid(name: str) -> int | None:
     return None
 
 
+def _next_policy(
+    stored: object, setting: str | None
+) -> tuple[list[str] | None, str | None]:
+    """The allowlist to store on (re-)registration, and an error if any.
+
+    - No setting: keep what is stored (unset never opens a restricted session).
+    - A malformed setting: nobody is allowed (``[]``), the error is recorded.
+      gptmail refuses to register in that case; a hook cannot fail the harness,
+      so it fails closed instead.
+    - A valid setting on an unrestricted session: it becomes the allowlist.
+    - A valid setting on a restricted session: the new list replaces the old one
+      but can only narrow it, as gptmail's re-registration without --force: the
+      result is the names in both. Removed senders are refused from then on;
+      names that were not allowed before are not added (a disjoint list leaves
+      nobody allowed). To widen, delete the registry record and start again.
+    """
+    try:
+        incoming = parse_allowed_senders(setting)
+    except ValueError as e:
+        return [], str(e)
+    if stored is None:
+        return incoming, None
+    if not isinstance(stored, list) or any(
+        not isinstance(x, str) or any(ch in x for ch in _WILDCARD_CHARS) for x in stored
+    ):
+        return [], "stored allowlist is malformed"
+    if incoming is None:
+        return stored, None
+    before = {normalize_sender(x) for x in stored}
+    return [s for s in incoming if s in before], None
+
+
 def _register(harness: str, payload: dict, status: str) -> None:
     """Create or refresh a session's registry record. The pid is re-resolved
     every time: a resumed session (same id, new process) stays listed."""
@@ -272,18 +322,9 @@ def _register(harness: str, payload: dict, status: str) -> None:
     pid = _harness_pid(harness)
     # Like gptmail's re-registration: an allowlist may be set or narrowed by the
     # environment, never widened or dropped once stored.
-    stored = rec.get("allowed_senders")
-    incoming = parse_allowed_senders(
-        os.environ.get("GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS")
+    policy, policy_error = _next_policy(
+        rec.get("allowed_senders"), os.environ.get(ALLOWED_SENDERS_ENV)
     )
-    if stored is None:
-        policy = incoming
-    elif incoming is None:
-        policy = stored
-    else:
-        policy = [
-            s for s in incoming if s in {normalize_sender(x) for x in stored}
-        ] or stored
     rec.update(
         version=FORMAT_VERSION,
         harness=harness,
@@ -296,6 +337,7 @@ def _register(harness: str, payload: dict, status: str) -> None:
         tmux_socket=tmux.split(",")[0] if tmux else rec.get("tmux_socket"),
         tmux_pane=os.environ.get("TMUX_PANE") or rec.get("tmux_pane"),
         allowed_senders=policy,
+        allowed_senders_error=policy_error,
     )
     write_json_atomic(path, rec)
 

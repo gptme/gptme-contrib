@@ -480,3 +480,91 @@ def test_concurrent_atomic_writes(inbox_state):
         t.join()
     assert errors == [] and json.loads(target.read_text())["n"] in range(8)
     assert [p.name for p in inbox_state.iterdir()] == ["x.json"]
+
+
+# -------------------------------------------- allowlist: replace, fail closed
+
+
+def _reg(inbox_state) -> dict:
+    data: dict = json.loads(
+        (inbox_state / "registry" / "codex" / "th-1.json").read_text()
+    )
+    return data
+
+
+def test_disjoint_reregistration_removes_old_senders(inbox_state, monkeypatch):
+    """A new list replaces the old one (narrowing only): removed senders are
+    refused; names that were never allowed are not added."""
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, "erik,bob")
+    _hook("SessionStart")
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, "carol")
+    _hook("UserPromptSubmit")
+    assert inbox.allowed_senders("codex", "th-1") == set()
+    for sender in ("erik", "bob", "carol"):
+        with pytest.raises(PermissionError):
+            inbox.enqueue("codex", "th-1", "hi", sender=sender)
+
+
+def test_narrowing_removes_a_sender(inbox_state, monkeypatch):
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, "erik,bob")
+    _hook("SessionStart")
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, "erik")
+    _hook("UserPromptSubmit")
+    with pytest.raises(PermissionError):
+        inbox.enqueue("codex", "th-1", "hi", sender="bob")
+    inbox.enqueue("codex", "th-1", "hi", sender="erik")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["", "   ", " , ,", "erik,bo\nb", "*", "erik,*", "bo?b", "[ab]"],
+)
+def test_malformed_setting_fails_closed(inbox_state, monkeypatch, setting):
+    """gptmail rejects these as --allowed-senders; a hook cannot fail the
+    harness, so the session is registered with nobody allowed."""
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, setting)
+    _hook("SessionStart")
+    reg = _reg(inbox_state)
+    assert reg["allowed_senders"] == [] and reg["allowed_senders_error"]
+    assert inbox.allowed_senders("codex", "th-1") == set()
+    for sender in ("erik", "*", "", "anyone"):
+        with pytest.raises(PermissionError):
+            inbox.enqueue("codex", "th-1", "hi", sender=sender)
+
+
+def test_malformed_setting_on_restricted_session_fails_closed(inbox_state, monkeypatch):
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, "erik")
+    _hook("SessionStart")
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, "  ")
+    _hook("UserPromptSubmit")
+    assert inbox.allowed_senders("codex", "th-1") == set()
+
+
+def test_unset_setting_is_open_only_for_unrestricted_sessions(inbox_state, monkeypatch):
+    monkeypatch.delenv(inbox.ALLOWED_SENDERS_ENV, raising=False)
+    _hook("SessionStart")
+    assert inbox.allowed_senders("codex", "th-1") is None
+    inbox.enqueue("codex", "th-1", "hi", sender="anyone")
+
+
+def test_sender_matching_is_case_and_whitespace_insensitive_only(
+    inbox_state, monkeypatch
+):
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, " Erik ")
+    _hook("SessionStart")
+    inbox.enqueue("codex", "th-1", "hi", sender="ERIK ")
+    for sender in ("eri", "erik2", "erik bob", " ", "*"):
+        with pytest.raises(PermissionError):
+            inbox.enqueue("codex", "th-1", "hi", sender=sender)
+
+
+@pytest.mark.parametrize("stored", [["*"], ["erik", ""], ["erik", 3], "erik", []])
+def test_malformed_stored_list_fails_closed(inbox_state, stored):
+    reg = inbox_state / "registry" / "codex"
+    reg.mkdir(parents=True)
+    (reg / "th-1.json").write_text(
+        json.dumps({"version": 1, "session_id": "th-1", "allowed_senders": stored})
+    )
+    assert inbox.allowed_senders("codex", "th-1") == set()
+    with pytest.raises(PermissionError):
+        inbox.enqueue("codex", "th-1", "hi", sender="erik")

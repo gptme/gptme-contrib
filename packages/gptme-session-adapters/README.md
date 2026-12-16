@@ -122,14 +122,37 @@ messages as fit in 8,000 characters; the rest stay queued for the next call.
 Nothing is truncated. The receiving agent sees each message framed as coming
 from an untrusted peer, never as the user's words or an approval.
 
-**Sender allowlist**, with gptmail's `allowed_senders` semantics: `null` means
-any sender; otherwise only the listed names may queue (compared stripped and
-lowercased; a message with no usable sender is refused). A malformed policy
-fails closed. A session sets it through the environment its hooks run in,
-`GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS=erik,bob`. Re-registration may keep or
-narrow a stored list, never widen or drop it. Both the writer (`enqueue`) and
-the hook check it, so a writer that skips the check is still refused. Claude
-Code sessions use Claude Code's own messaging and permission mode instead.
+**Sender allowlist**, with gptmail's `allowed_senders` semantics. A session
+sets it through the environment its hooks run in,
+`GPTME_SESSION_ADAPTERS_ALLOWED_SENDERS=erik,bob`.
+
+- **Matching:** names are compared stripped and lowercased, and nothing else:
+  no prefixes, no patterns. A message whose sender is missing or not a usable
+  name is refused when the session is restricted.
+- **Open:** only when no policy exists: the setting was never present for the
+  session (`allowed_senders: null`, or a record without the key). This matches
+  gptmail, where not passing `--allowed-senders` means unrestricted.
+- **Fails closed** (stored as `[]`, nobody allowed, with `allowed_senders_error`
+  recorded): a setting that is present but empty or whitespace-only, names no
+  sender, or contains a control or wildcard character (`* ? [ ]`, which are
+  never patterns). gptmail refuses to register on the same inputs; a hook
+  cannot fail the harness, so it fails closed instead. A stored list that is
+  not a non-empty list of valid names also allows nobody, as does an
+  unreadable registry record.
+- **Re-registration** with a new list replaces the stored one but can only
+  narrow it, as gptmail's re-registration without `--force`: the result is the
+  names in both. Removed senders are refused from then on (including messages
+  already queued, since the hook re-checks); names that were not allowed before
+  are not added, so a disjoint list leaves nobody allowed. Without the setting,
+  the stored list is kept. To widen, delete the registry record and start the
+  session again.
+- **Where it is checked:** both when queuing (`enqueue`) and when the hook
+  drains, so a writer that skips the check is still refused.
+- **Provenance:** the sender name is self-asserted by a local, same-user
+  writer, as in gptmail. It limits accidental and misdirected messages; it is
+  not authentication.
+- **Claude Code sessions** use Claude Code's own messaging and permission mode
+  instead.
 
 ## Rules every adapter follows
 

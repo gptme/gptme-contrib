@@ -351,3 +351,90 @@ def test_typed_requests_use_claude_config_dir(isolated_paths):
         json.dumps({"sessionId": "z", "display": "from the configured home"})
     )
     assert cards.typed_requests("z") == ["from the configured home"]
+
+
+# ------------------------------------------- a fast answer is not an error
+
+
+def _answered(rec: dict) -> dict:
+    rec.update(
+        status="answered", reply_excerpt="done already\nsecond line", session_id="sid"
+    )
+    return records.save(rec)
+
+
+@pytest.fixture
+def one_session(monkeypatch):
+    s = _live("sid")
+    monkeypatch.setattr(cli, "_candidates", lambda scope=None: [s])
+    monkeypatch.setattr(
+        cli,
+        "_fresh_cards",
+        lambda sessions: [{"session_id": "sid", "title": "the session"}],
+    )
+    monkeypatch.setattr(actions, "deliver", _answered)
+    return s
+
+
+def test_route_reports_fast_answer(one_session, monkeypatch):
+    from click.testing import CliRunner
+
+    monkeypatch.setattr(
+        cli,
+        "route_request",
+        lambda text, cards: router.Decision(
+            choice="sid", confidence=0.95, ranked=["sid"]
+        ),
+    )
+    result = CliRunner().invoke(cli.cli, ["route", "do it"])
+    assert result.exit_code == 0, result.output
+    assert "the session already answered: done already second line" in result.output
+
+
+def test_send_reports_fast_answer(one_session):
+    from click.testing import CliRunner
+
+    result = CliRunner().invoke(cli.cli, ["send", "sid", "do it"])
+    assert result.exit_code == 0, result.output
+    assert "already answered" in result.output
+
+
+def test_pick_reports_fast_answer(one_session, monkeypatch, capsys):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/fzf")
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *a, **kw: __import__("subprocess").CompletedProcess(
+            a, 0, "sid\t* the session\n", ""
+        ),
+    )
+    rec = records.save(
+        {
+            "id": "r-p",
+            "created_at": 1,
+            "text": "q",
+            "status": "routed",
+            "confidence": 0.5,
+            "ranked": ["sid"],
+        }
+    )
+    cli._pick_and_send(rec)
+    assert "already answered" in capsys.readouterr().out
+
+
+def test_failure_still_exits_nonzero():
+    with pytest.raises(SystemExit) as e:
+        cli._report(
+            {"status": "failed", "error": "gone", "confidence": 1.0}, "x", False
+        )
+    assert e.value.code == 1
+
+
+def test_raycast_script_prints_the_last_line():
+    """The Raycast command shows the last output line: the fast-answer line."""
+    from pathlib import Path
+
+    script = (
+        Path(__file__).parents[1] / "raycast" / "send-to-agent-session.sh"
+    ).read_text()
+    assert "tail -n 1" in script and "exit $rc" in script
