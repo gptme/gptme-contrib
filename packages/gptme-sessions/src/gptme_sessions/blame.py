@@ -769,7 +769,7 @@ def render_text(result: BlameResult) -> str:
         "  ● exact (commit-window/trajectory/trailer)"
         "  ◐ ambiguous (multiple windows)"
         "  ○ nearest (≤30m)"
-        "  · unattributable"
+        "  · unmatched (no loaded record; a shown session id is an unverified trailer)"
     )
     return "\n".join(lines)
 
