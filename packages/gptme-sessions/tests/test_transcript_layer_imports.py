@@ -13,6 +13,7 @@ eagerly and a runtime ``sys.modules`` check would see all of it.
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[1] / "src" / "gptme_sessions"
@@ -34,7 +35,23 @@ TRANSCRIPT_LAYER = {
 }
 
 # Ledger, analytics/grading and run-loop ops.
-FORBIDDEN = {"judge", "post_session", "record", "signals", "store"}
+FORBIDDEN = {
+    "attribution",
+    "blame",
+    "classification",
+    "cost",
+    "dispatch_cause",
+    "harm_detect",
+    "journal_path",
+    "judge",
+    "lesson_events",
+    "post_session",
+    "record",
+    "signals",
+    "spans",
+    "store",
+    "thompson_sampling",
+}
 
 
 def _reexports() -> dict[str, str]:
@@ -82,6 +99,14 @@ def _closure(start: set[str]) -> dict[str, str]:
                 reached[dep] = module
                 queue.append(dep)
     return reached
+
+
+def test_forbidden_covers_documented_write_side() -> None:
+    readme = (PKG.parents[1] / "README.md").read_text()
+    write_side = readme.split("**Records, analytics and run-loop ops (write).**", 1)[1]
+    write_side = write_side.split("Every command that writes lives", 1)[0]
+    documented = set(re.findall(r"`([a-z_]+)`", write_side))
+    assert documented <= FORBIDDEN, f"unguarded write-side modules: {documented - FORBIDDEN}"
 
 
 def test_transcript_layer_modules_exist() -> None:

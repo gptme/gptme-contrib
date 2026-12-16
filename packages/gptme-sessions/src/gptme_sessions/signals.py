@@ -54,6 +54,23 @@ from .trajectory import (
 from .cc_usage import _served_model_fields, _served_model_value
 from .trajectory import _detect_format as _detect_format  # moved; kept for old importers
 from .pi import _PI_STOP_REASONS, extract_usage_pi
+
+# Compatibility exports retained after moving transcript parsing out of signals.
+from .agy import (
+    is_agy_native as is_agy_native,
+    is_agy_records as is_agy_records,
+    restore_truncated_fields as restore_truncated_fields,
+)
+from .pi import (
+    PiSessionFormatError as PiSessionFormatError,
+    _pi_cost_number as _pi_cost_number,
+    _pi_message_usage as _pi_message_usage,
+    active_pi_records as active_pi_records,
+    is_pi_session_header as is_pi_session_header,
+    parse_finite_json_float as parse_finite_json_float,
+    pi_usage_sources as pi_usage_sources,
+    reject_nonfinite_json as reject_nonfinite_json,
+)
 from .shell_parse import (
     _SHELLS,
     _command_substitutions,
