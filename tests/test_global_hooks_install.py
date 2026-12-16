@@ -14,6 +14,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "scripts/git/install-global-hooks.sh"
 HOOK = "dotfiles/.config/git/hooks/prepare-commit-msg"
+PRE_COMMIT_TEXT = (
+    "#!/bin/sh\nIDENTITY_ALLOWLIST=(\n"
+    '    "bob@superuserlabs.org"\n    "timetobuildbob@gmail.com"\n)\n'
+)
 HOOKS = "dotfiles/.config/git/hooks"
 SOURCE = "scripts/git/prepare-commit-msg-session-trailer"
 RETENTION_REF = "refs/agent-hooks/session-trailer"
@@ -75,6 +79,9 @@ def installation(tmp_path: Path, monkeypatch):
         "scripts/hooks/disarm_auto_merge.py",
     ):
         write(contrib, path, "#!/bin/sh\necho contrib\n")
+    # The installer reads the built-in identity default from this block, in the
+    # layout of the real hook, instead of hard-coding any agent's address.
+    write(contrib, f"{HOOKS}/pre-commit", PRE_COMMIT_TEXT)
     package = "packages/gptme-coordination/src/gptme_coordination"
     write(contrib, f"{package}/__init__.py", "")
     write(contrib, f"{package}/worktree_guard.py", "")
@@ -745,7 +752,13 @@ def test_manifest_escapes_install_root_and_hook_names(installation):
 def test_checker_detects_disabled_hook(installation, name):
     _, contrib, _, installed, install, checker = installation
     rel = f"{HOOKS}/{name}"
-    write(contrib, rel, "#!/bin/sh\nexit 0\n")
+    write(
+        contrib,
+        rel,
+        PRE_COMMIT_TEXT + "# changed\n"
+        if name == "pre-commit"
+        else "#!/bin/sh\nexit 0\n",
+    )
     git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
     assert install("--activate").returncode == 0
     (installed / rel).chmod(0o644)

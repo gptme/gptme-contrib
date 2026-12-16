@@ -354,8 +354,14 @@ fi
 # Match the hooks' default allowlist and fail-closed config semantics. Use the
 # global identity: a workspace-local override does not represent every repo.
 INSTALL_EMAIL="$(git config --global user.email || true)"
+# The built-in default lives in the staged pre-commit hook; read it from there
+# so the installer cannot drift from, or hard-code, any one agent's identity.
+IDENTITY_DEFAULTS="$(sed -n '/^[[:space:]]*IDENTITY_ALLOWLIST=($/,/^[[:space:]]*)$/p' \
+    "$STAGE/$HOOKS_SUBDIR/pre-commit" | grep -o '"[^"]*"' | tr -d '"' || true)"
+[ -n "$IDENTITY_DEFAULTS" ] || die "cannot read the built-in identity allowlist from the staged pre-commit hook"
 identity_ok="$(bash -c '
-    IDENTITY_ALLOWLIST=("bob@superuserlabs.org" "timetobuildbob@gmail.com")
+    IDENTITY_ALLOWLIST=()
+    while IFS= read -r line; do IDENTITY_ALLOWLIST+=("$line"); done <<< "$3"
     if [ -f "$1" ]; then
         source "$1" || exit 1
     fi
@@ -366,7 +372,7 @@ identity_ok="$(bash -c '
         fi
     done
     exit 1
-' bash "$STAGE/$IDENTITIES_DEST" "$INSTALL_EMAIL" 2>/dev/null || true)"
+' bash "$STAGE/$IDENTITIES_DEST" "$INSTALL_EMAIL" "$IDENTITY_DEFAULTS" 2>/dev/null || true)"
 [ "$identity_ok" = "identity-ok" ] \
     || die "global git identity '$INSTALL_EMAIL' is not allowed; configure $IDENTITIES_SOURCE before installing"
 
