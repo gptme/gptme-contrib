@@ -21,6 +21,7 @@ import re
 import shlex
 import subprocess
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1185,6 +1186,25 @@ def _without_stray_quote(text: str) -> str:
     return text[:opened] if quote else text
 
 
+def _repo_before_quote_debris(
+    plain: str, extractor: Callable[[str, Path | None], str | None], repo: str | None
+) -> str:
+    """The plain cut ran past the wrapper's closing quote into its next argument
+    (``script -qc "gh pr merge 5 -R a/b" "session.log"``), so the repo reads as
+    one malformed word. Read the text up to each quote too: a well-formed repo
+    that is not ``repo`` is the real disagreement; if every one matches (or none
+    parses), the original reading stands: ``repo`` or unresolved."""
+    found = set()
+    for m in re.finditer(r"[\"']", plain):
+        candidate = extractor(plain[: m.start()], None)
+        if candidate is not None and not candidate.startswith("<unresolved"):
+            found.add(candidate)
+    if not found:
+        return extractor(plain, None) or ""
+    other = sorted(found - {repo or ""})
+    return other[0] if other else (repo or "")
+
+
 def _segment_and_words(
     text: str, ambient: str = ""
 ) -> tuple[str, tuple[str, ...] | None]:
@@ -1414,6 +1434,8 @@ def _check_scope_inner(
             )
             if plain != segment:
                 plain_repo = extractor(plain, None)
+                if plain_repo is not None and plain_repo.startswith("<unresolved"):
+                    plain_repo = _repo_before_quote_debris(plain, extractor, repo)
                 # A plain cut that lost the flag to a quoted separator
                 # (``--body "a; b" -R x/y``) reads None: the quote-aware cut wins.
                 if plain_repo is not None and plain_repo != repo:

@@ -208,3 +208,24 @@ def test_repo_case_does_not_make_two_flags_two_repos(ws):
     assert _violation(ok, ws) is None
     other = f'script -qc "{_M} 5 -R ErikBjare/bob --repo erikbjare/bob" /dev/null'
     assert "--repo names" not in (_violation(other, ws) or "")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f'script -qc "{_M} 5 -R ErikBjare/bob" session.log',
+        f'script -qc "{_M} 5 -R ErikBjare/bob" "session.log"',
+        f'script -qc "{_M} 5 --repo ErikBjare/bob" "session.log"',
+    ],
+)
+def test_a_wrappers_output_file_is_not_part_of_the_repo(cmd, ws):
+    # Greptile, 430642620: the plain cut kept the wrapper's closing quote and the
+    # next argument, so ``-R ErikBjare/bob" "session.log`` read as one malformed
+    # repo and an in-scope merge was denied as "cuts disagree".
+    assert _violation(cmd, ws) is None
+
+
+def test_a_wrappers_output_file_does_not_hide_a_lost_repo_flag(ws):
+    # The same debris must not let a flag the quote-aware cut lost through.
+    cmd = f'# don\'t touch\nscript -qc "{_M} 5 --body \'x\' -R evil/x" "session.log"'
+    assert _violation(cmd, ws)
