@@ -2865,15 +2865,14 @@ def sync(
             ):
                 existing.trajectory_revision = source_revision
                 needs_update = True
-            resumable_source_changed = (
-                existing.harness in {"pi", "agy"}
-                and source_revision is not None
-                and (
-                    source_revision != existing.trajectory_revision
-                    or (
-                        existing.harness == "pi"
-                        and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
-                    )
+            # Any harness's file can still be growing when a default sync reads
+            # it, so a changed source revision re-extracts monotonically
+            # (gptme-contrib#3334): an in-progress snapshot must not freeze.
+            resumable_source_changed = source_revision is not None and (
+                source_revision != existing.trajectory_revision
+                or (
+                    existing.harness == "pi"
+                    and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
                 )
             )
 
@@ -2890,23 +2889,25 @@ def sync(
                 if not dry_run:
                     try:
                         result = extract_from_path(traj_path)
-                        if existing.harness in {"pi", "agy"}:
+                        if resumable_source_changed or existing.harness in {"pi", "agy"}:
                             needs_update |= _refresh_resumable_extract_result(existing, result)
-                            # Persist the revision captured before extraction.
-                            # If the source appends concurrently, the next sync sees a
-                            # different revision and re-extracts the unseen tail.
-                            if existing.trajectory_revision != source_revision:
-                                existing.trajectory_revision = source_revision
-                                needs_update = True
-                            if (
-                                existing.harness == "pi"
-                                and existing.trajectory_extract_version
-                                != PI_EXTRACTION_SCHEMA_VERSION
-                            ):
-                                existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
-                                needs_update = True
                         else:
+                            # First-time backfill: fill gaps, keep annotations.
                             needs_update |= _apply_extract_result_to_record(existing, result)
+                        # Persist the revision captured before extraction.
+                        # If the source appends concurrently, the next sync sees a
+                        # different revision and re-extracts the unseen tail.
+                        if source_revision is not None and (
+                            existing.trajectory_revision != source_revision
+                        ):
+                            existing.trajectory_revision = source_revision
+                            needs_update = True
+                        if (
+                            existing.harness == "pi"
+                            and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                        ):
+                            existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
+                            needs_update = True
                     except Exception as exc:
                         signal_failures += 1
                         signal_extraction_failed = True
