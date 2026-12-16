@@ -321,3 +321,35 @@ def test_wrapped_two_repos_with_a_trailing_wrapper_argument_stay_unresolved(ws):
     # earlier allowed one.
     cmd = f"script -qc \"{_M} 5 -R ErikBjare/bob --body 'x' -R evil/x\" session.log"
     assert _violation(cmd, ws)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # erbot's post-#3308 review: a quoted word starting with ``#`` is a
+        # word, not a comment, so the ``-R evil/x`` after it still counts.
+        f'{_M} 5 -t "#12 fix" -R evil/x',
+        f"{_M} 5 -t '#12 fix' -R evil/x",
+        f"{_M} 5 -t \\#12 -R evil/x",
+        f'{_M} 5 -t ""#12 -R evil/x',
+    ],
+)
+def test_quoted_hash_word_does_not_hide_a_later_repo_flag(cmd, ws):
+    assert _violation(cmd, ws) is not None
+
+
+def test_unquoted_hash_comment_still_ends_the_command(ws):
+    # bash drops everything after a real comment, so this merges in ``ws``.
+    assert _violation(f"{_M} 5 --squash # -R evil/x", ws) is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # Inert mentions of a merge and a ``#N`` in text that is not a merge.
+        f'git commit -m "docs: run {_M} 5 after #4 lands"',
+        f'gh pr comment 7 --body "run {_M} 5 when #4 is in"',
+    ],
+)
+def test_hash_in_inert_commit_or_comment_text_is_not_denied(cmd, ws):
+    assert _violation(cmd, ws) is None

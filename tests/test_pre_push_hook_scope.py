@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1839,3 +1840,147 @@ def test_rebased_existing_branch_deletion_still_blocks(tmp_path: Path) -> None:
     )
     assert MASS_DELETE_BLOCKED in proc.stderr, proc.stderr
     assert proc.returncode == 1
+
+
+def _fake_ssh(bin_dir: Path, name: str, log: Path) -> Path:
+    """An ssh stand-in that records its argv and fails like an unreachable host."""
+    bin_dir.mkdir(exist_ok=True)
+    fake = bin_dir / name
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nexit 255\n")
+    fake.chmod(0o755)
+    return fake
+
+
+@pytest.mark.parametrize(
+    ("client", "source", "batch"),
+    [
+        ("ssh", "path", True),
+        ("ssh", "env", True),
+        ("ssh", "config", True),
+        ("plink", "env", False),
+    ],
+    ids=["plain-ssh", "git-ssh-command", "core-sshcommand", "plink-untouched"],
+)
+def test_live_tip_lookup_never_prompts_over_ssh(
+    tmp_path: Path, client: str, source: str, batch: bool
+) -> None:
+    """The ls-remote lookup must not prompt: OpenSSH reads /dev/tty, not stdin.
+
+    gptme-contrib#3283 review: a key passphrase or host-key prompt could stall
+    the hook. OpenSSH gets BatchMode and a connect timeout layered on the
+    command git would use; other clients are left alone.
+    """
+    repo, _server_url, _published = _repo_with_live_server(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "topic")
+    tip = _commit(repo, "new.txt")
+    bin_dir = tmp_path / "bin"
+    log = tmp_path / "ssh-args.log"
+    fake = _fake_ssh(bin_dir, client, log)
+    url = "ssh://git@example.invalid/repo.git"
+    env = {
+        "MASS_DELETE_COMMIT_RANGE_LIMIT": "2",
+        "MASS_DELETE_THRESHOLD": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        # A host /etc/gitconfig core.sshCommand would bypass the fake ssh.
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_SSH_COMMAND": "",
+        "GIT_SSH": "",
+        "GIT_SSH_VARIANT": "",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+    }
+    if source == "env":
+        env["GIT_SSH_COMMAND"] = f"{fake} -o IdentitiesOnly=yes"
+    elif source == "config":
+        _git(repo, "config", "core.sshCommand", f"{fake} -o IdentitiesOnly=yes")
+    proc = _run_hook(
+        repo,
+        f"refs/heads/topic {tip} refs/heads/topic {ZERO}\n",
+        "origin",
+        url,
+        env=env,
+    )
+    # The fake host is unreachable, so the scan falls back to the range block.
+    assert RANGE_BLOCKED in proc.stderr, proc.stderr
+    args = log.read_text().splitlines()
+    assert ("BatchMode=yes" in args) is batch, args
+    assert any(a.startswith("ConnectTimeout=") for a in args) is batch, args
+    if source != "path":
+        assert "IdentitiesOnly=yes" in args, args
+
+
+@pytest.mark.parametrize(
+    "source", ["env", "config"], ids=["git-ssh-command", "core-sshcommand"]
+)
+def test_live_tip_lookup_options_beat_conflicting_user_options(
+    tmp_path: Path, source: str
+) -> None:
+    """OpenSSH keeps the first value of an option: ours must come first.
+
+    gptme-contrib#3298 review: a configured `-o BatchMode=no` or a long
+    `-o ConnectTimeout` after our appended options would win and re-enable the
+    prompt or the hang.
+    """
+    repo, _server_url, _published = _repo_with_live_server(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "topic")
+    tip = _commit(repo, "new.txt")
+    bin_dir = tmp_path / "bin"
+    log = tmp_path / "ssh-args.log"
+    fake = _fake_ssh(bin_dir, "ssh", log)
+    user_opts = "-o BatchMode=no -o ConnectTimeout=999 -o ServerAliveInterval=999"
+    env = {
+        "MASS_DELETE_COMMIT_RANGE_LIMIT": "2",
+        "MASS_DELETE_THRESHOLD": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        # A host /etc/gitconfig core.sshCommand would bypass the fake ssh.
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_SSH_COMMAND": "",
+        "GIT_SSH": "",
+        "GIT_SSH_VARIANT": "",
+        "MASS_DELETE_LS_REMOTE_TIMEOUT": "7",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+    }
+    if source == "env":
+        env["GIT_SSH_COMMAND"] = f"{fake} {user_opts}"
+    else:
+        _git(repo, "config", "core.sshCommand", f"{fake} {user_opts}")
+    proc = _run_hook(
+        repo,
+        f"refs/heads/topic {tip} refs/heads/topic {ZERO}\n",
+        "origin",
+        "ssh://git@example.invalid/repo.git",
+        env=env,
+    )
+    assert RANGE_BLOCKED in proc.stderr, proc.stderr
+    args = log.read_text().splitlines()
+    for ours in ("BatchMode=yes", "ConnectTimeout=7", "ServerAliveInterval=7"):
+        name = ours.split("=")[0]
+        first = next(a for a in args if a.startswith(name + "="))
+        assert first == ours, (name, args)
+
+
+def test_live_tip_lookup_is_bounded_without_timeout(tmp_path: Path) -> None:
+    """No timeout(1) (stock macOS): a watchdog still ends a hung lookup.
+
+    gptme-contrib#3299 review: sshd answers keepalives, so they miss a hung upload-pack.
+    """
+    repo, _server_url, _published = _repo_with_live_server(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "topic")
+    tip = _commit(repo, "new.txt")
+    bin_dir = tmp_path / "bin"  # the host PATH, minus timeout(1)
+    bin_dir.mkdir()
+    for directory in filter(os.path.isdir, os.environ["PATH"].split(os.pathsep)):
+        for name in set(os.listdir(directory)) - {"timeout", "ssh"}:
+            if not (bin_dir / name).is_symlink():
+                (bin_dir / name).symlink_to(Path(directory) / name)
+    (bin_dir / "ssh").write_text("#!/bin/sh\nexec sleep 40\n")
+    (bin_dir / "ssh").chmod(0o755)
+    env = {"MASS_DELETE_COMMIT_RANGE_LIMIT": "2", "MASS_DELETE_THRESHOLD": "1"}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    env |= {"PATH": str(bin_dir)}
+    env |= {"GIT_SSH_COMMAND": "", "GIT_SSH": "", "MASS_DELETE_LS_REMOTE_TIMEOUT": "2"}
+    started = time.monotonic()
+    stdin = f"refs/heads/topic {tip} refs/heads/topic {ZERO}\n"
+    url = "ssh://git@example.invalid/repo.git"
+    proc = _run_hook(repo, stdin, "origin", url, env=env)
+    assert time.monotonic() - started < 20, proc.stderr
+    assert RANGE_BLOCKED in proc.stderr, proc.stderr

@@ -1339,3 +1339,22 @@ def test_held_speech_does_not_post_a_prefix_ahead_of_earlier_tools() -> None:
             ]
 
     asyncio.run(run())
+
+
+def test_failing_tool_change_callback_cannot_fail_the_tool_call() -> None:
+    """A raising live-sink notify must not abort or relabel the tool call."""
+    from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+    def boom() -> None:
+        raise RuntimeError("sink broke")
+
+    bridge = GptmeToolBridge(on_tool_calls_changed=boom)
+
+    async def dispatch(name, arguments):
+        assert name == "look" and arguments == {"prompt": "Who?"}
+        return {"status": "ok"}
+
+    bridge._dispatch_function_call = dispatch
+    result = asyncio.run(bridge.handle_function_call("look", {"prompt": "Who?"}))
+    assert result == {"status": "ok"}
+    assert bridge.get_tool_calls()[0]["status"] == "ok"

@@ -374,9 +374,12 @@ if [ -n "$_GUARD_SCRIPT" ]; then
     # master otherwise rescans every master commit since the old base.
     #
     # Queried lazily (only when the conservative range would exceed the limit),
-    # once per invocation, against the push URL git supplied. Bounded by a
-    # timeout, never prompts, discards stderr (an error can echo a credentialed
-    # URL). Any failure yields no tips, i.e. today's scan-or-block behaviour.
+    # once per invocation, against the push URL git supplied. Bounded by
+    # timeout(1), or a shell watchdog where it is missing (stock macOS): ssh
+    # keepalives are answered by sshd, so they cannot catch a hung
+    # upload-pack. Never prompts, discards stderr (an error can echo a
+    # credentialed URL). Any failure yields no tips, i.e. today's
+    # scan-or-block behaviour.
     _live_dest_tips=""
     _live_dest_tips_loaded=false
     _load_live_dest_tips() {
@@ -389,10 +392,50 @@ if [ -n "$_GUARD_SCRIPT" ]; then
         timeout_s="${MASS_DELETE_LS_REMOTE_TIMEOUT:-15}"
         case "$timeout_s" in '' | *[!0-9]* | 0) timeout_s=15 ;; esac
         local -a cmd=(git ls-remote "$_dest_push_url" refs/heads/master refs/heads/main)
+        local has_timeout=false
         if command -v timeout >/dev/null 2>&1; then
             cmd=(timeout "$timeout_s" "${cmd[@]}")
+            has_timeout=true
         fi
-        out="$(GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never "${cmd[@]}" </dev/null 2>/dev/null)" || return 0
+        # OpenSSH reads key passphrases and host-key confirmations from
+        # /dev/tty, not stdin, so </dev/null does not stop it prompting. Layer
+        # BatchMode and a connect timeout on the ssh command git would use
+        # (GIT_SSH_COMMAND, then core.sshCommand, then plain ssh). Leave other
+        # clients alone: plink, a GIT_SSH program, or an unparsed command.
+        local ssh_cmd="${GIT_SSH_COMMAND:-}" batch_ssh_cmd=""
+        if [ -z "$ssh_cmd" ]; then
+            ssh_cmd="$(git config --get core.sshCommand 2>/dev/null)" || ssh_cmd=""
+            if [ -z "$ssh_cmd" ] && [ -z "${GIT_SSH:-}" ]; then
+                ssh_cmd=ssh
+            fi
+        fi
+        local ssh_prog="${ssh_cmd%% *}"
+        case "${ssh_prog##*/}:${GIT_SSH_VARIANT:-ssh}" in
+            ssh:ssh | ssh.exe:ssh)
+                # OpenSSH keeps the FIRST value it sees for an option, so put
+                # ours right after the program, ahead of any user -o options.
+                batch_ssh_cmd="$ssh_prog -o BatchMode=yes -o ConnectTimeout=$timeout_s -o ServerAliveInterval=$timeout_s -o ServerAliveCountMax=1${ssh_cmd#"$ssh_prog"}"
+                ;;
+        esac
+        out="$(
+            if [ -n "$batch_ssh_cmd" ]; then
+                export GIT_SSH_COMMAND="$batch_ssh_cmd"
+            fi
+            export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+            if [ "$has_timeout" = true ]; then
+                "${cmd[@]}" </dev/null 2>/dev/null
+            else
+                "${cmd[@]}" </dev/null 2>/dev/null &
+                lookup_pid=$!
+                # Redirected so the command substitution never waits on it.
+                (sleep "$timeout_s" && kill "$lookup_pid") >/dev/null 2>&1 &
+                watchdog_pid=$!
+                rc=0
+                wait "$lookup_pid" || rc=$?
+                kill "$watchdog_pid" 2>/dev/null || true
+                exit "$rc"
+            fi
+        )" || return 0
         while read -r oid ref; do
             case "$ref" in refs/heads/master | refs/heads/main) ;; *) continue ;; esac
             [[ "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || continue

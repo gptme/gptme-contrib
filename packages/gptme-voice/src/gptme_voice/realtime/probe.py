@@ -32,6 +32,7 @@ from typing import Any
 
 import click
 
+from .gateway import apply_token_caps
 from .server import (
     _PROVIDER_OPENAI,
     _VALID_PROVIDERS,
@@ -146,6 +147,10 @@ async def run_probe(
 ) -> ProbeResult:
     """Send the server's real session.update and report whether it applied."""
     session_cfg = server._build_session_config(server._instructions)
+    if server.gateway_redeem_url:
+        # A gateway deployment sends the token caps on every call; probe them
+        # so a model that rejects them fails here, not on every live call.
+        apply_token_caps(session_cfg, server)
     client = server._make_client(session_cfg)
     requested = _summarize_session(
         client._build_session_params(

@@ -392,6 +392,10 @@ async def _handle_browser_call(
             on_ai_transcript, on_user_transcript, wrap_result = _probe_reporting(
                 websocket, on_ai_transcript, on_user_transcript
             )
+        if gateway is not None:
+            # Bound what one reply can bill so the cloud credit hold can be
+            # sized against it. Only the OpenAI GA session shape sends these.
+            _gw.apply_token_caps(session_cfg, server)
         realtime_client = server._make_client(
             session_cfg,
             on_audio=lambda audio: server._send_browser_audio(websocket, audio),

@@ -1341,8 +1341,7 @@ class GptmeToolBridge:
         if call_id is not None:
             item["call_id"] = call_id
         self._tool_calls.append(item)
-        if self.on_tool_calls_changed is not None:
-            self.on_tool_calls_changed()
+        self._tool_calls_changed()
         try:
             result = await self._dispatch_function_call(name, arguments)
         except asyncio.CancelledError:
@@ -1376,8 +1375,16 @@ class GptmeToolBridge:
             return result
         finally:
             item["duration_s"] = round(time.monotonic() - started, 3)
-            if self.on_tool_calls_changed is not None:
-                self.on_tool_calls_changed()
+            self._tool_calls_changed()
+
+    def _tool_calls_changed(self) -> None:
+        """Tell the live transcript sink; its failure must not fail the tool call."""
+        if self.on_tool_calls_changed is None:
+            return
+        try:
+            self.on_tool_calls_changed()
+        except Exception:
+            logger.warning("on_tool_calls_changed failed", exc_info=True)
 
     def get_tool_calls(self) -> list[dict[str, object]]:
         """Return a copy of this call's recorded tool-call items.

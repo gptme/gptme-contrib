@@ -517,6 +517,42 @@ def max_reply_ms(raw: str | None) -> int:
     return value if value > 0 else DEFAULT_MAX_REPLY_MS
 
 
+# Per-response token caps a gateway call asks OpenAI to enforce (xAI has
+# neither field). The audio budget above bounds output audio only; these bound
+# output text (reasoning, tool arguments) and the re-sent input context, which
+# dominates one reply's worst-case cost.
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+DEFAULT_MAX_INPUT_TOKENS = 32_000
+# OpenAI Realtime accepts session.max_output_tokens only in 1..4096 (or "inf");
+# a larger value makes session.update fail and every gateway call hang up.
+PROVIDER_MAX_OUTPUT_TOKENS = 4096
+
+
+def positive_int(raw: str | None, default: int, maximum: int | None = None) -> int:
+    """A positive integer from env; unset or invalid -> ``default``.
+
+    A value above ``maximum`` is clamped to it, so an operator raising a cap
+    past what the provider accepts cannot break session setup.
+    """
+    try:
+        value = int(raw or "")
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return min(value, maximum) if maximum is not None else value
+
+
+def apply_token_caps(session_cfg: Any, server: Any) -> None:
+    """Set the gateway's per-response token caps on a session config.
+
+    Shared by the call path and the preflight probe, so the probe sends the
+    same ``session.update`` fields a gateway call will.
+    """
+    session_cfg.max_output_tokens = server.gateway_max_output_tokens
+    session_cfg.input_token_limit = server.gateway_max_input_tokens
+
+
 def reply_audio_byte_budget(max_ms: int, output_format: str, sample_rate: int) -> int:
     """Output audio bytes that ``max_ms`` of reply audio occupies.
 

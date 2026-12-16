@@ -12,6 +12,7 @@ allows it), and an unexpected error denies the call.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import fnmatch
 import itertools
@@ -25,6 +26,25 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
+    _DIR_CHANGE_RE,
+    _HASH,
+    _NL,
+    _OPERATORS,
+    _OPERATORS_LONGEST,
+    _REDIRECTS,
+    _SEGMENT_END_RE,
+    _SEPARATORS,
+    _mark_newlines,
+    _protect_hashes,
+    _quote_walk,
+    _repo_before_quote_debris,
+    _split_operators,
+    _strip_heredoc_bodies,
+    _tokenize,
+    _without_stray_quote,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +60,21 @@ _REPO_PATTERN = r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+"
 
 
 def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
-    """Extract owner/repo from a gh command.
+    """Extract owner/repo from a gh command (the pattern fallback's reader).
 
-    Resolution order:
-    1. ``--repo OWNER/REPO`` / ``--repo=OWNER/REPO`` flag (explicit)
-    2. First positional ``OWNER/REPO`` argument (e.g. ``gh repo delete OWNER/REPO``)
-    3. Workspace git remote origin fallback
+    Without ``workspace``, only a repo the command names itself:
+
+    - When the text parses, the walk's own ``gh`` parser reads it: a ``-R``/
+      ``--repo`` flag (also inside a combined short-flag group), a PR URL or
+      ``OWNER/REPO#N`` selector, a ``repo delete`` positional. Comments and
+      flag values (``--body``, ``-t``) are not selectors.
+    - Unparseable text: a ``-R``/``--repo`` flag or a positional repo as
+      before; a PR URL or a combined group holding ``R`` cannot be placed, so
+      the target is unresolved.
+
+    With ``workspace`` (an implicit target): the same default-remote resolver
+    as the walk. The gate cannot see whether the command dropped an inherited
+    ``GH_REPO`` (``env -u``, ``env -i``), so disagreement is unresolved.
     """
     try:
         # No comment handling: shlex ends a word at any ``#``, even mid-word
@@ -58,6 +87,10 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     if words is None:
         # Unparseable text cannot say which ``-R`` is the real one: body text
         # (an apostrophe, an escaped quote) can name a repo too. Fail closed.
+        if re.search(r"(?<![\w-])-[A-Za-z]+R", command):
+            return _UNRESOLVED.format(
+                f"short flag group in unparsed text: {command.strip()}"
+            )
         flag = r"(?:^|\s)(?:--repo|-R)(?:\s|=|(?=[A-Za-z0-9_]))"
         if re.search(flag, command):
             named = sorted(set(re.findall(flag + r"(" + _REPO_PATTERN + r")", command)))
@@ -127,19 +160,16 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
         )
         if m:
             return m.group(1)
-    if workspace:
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(workspace), "remote", "get-url", "origin"],
-                capture_output=True,
-                text=True,
-                timeout=_EXTRACT_TIMEOUT,
-            )
-            if result.returncode == 0:
-                return _parse_repo_from_url(result.stdout.strip())
-        except Exception:
-            pass
-    return None
+    if not workspace:
+        return None
+    default_repo = _gh_default_repo(workspace)
+    inherited = os.environ.get("GH_REPO")
+    if inherited and default_repo and inherited.lower() != default_repo.lower():
+        return _UNRESOLVED.format(
+            f"inherited GH_REPO {inherited} with default repo {default_repo}"
+        )
+    # No known default: an inherited GH_REPO alone cannot vouch for the target.
+    return default_repo
 
 
 def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:
@@ -185,13 +215,6 @@ def _extract_git_push_remote(command: str) -> str | None:
 
     tokens = parts[push_index + 2 :]
     skip_next = False
-    options_with_values = {
-        "--receive-pack",
-        "--exec",
-        "--push-option",
-        "--repo",
-        "-o",
-    }
     for token in tokens:
         if skip_next:
             skip_next = False
@@ -199,9 +222,7 @@ def _extract_git_push_remote(command: str) -> str | None:
         if token == "--":
             continue
         if token.startswith("-"):
-            opt = token.split("=", 1)[0]
-            if opt in options_with_values and "=" not in token:
-                skip_next = True
+            skip_next = _push_opt_takes_value(token)
             continue
         return token
 
@@ -230,10 +251,6 @@ def _parse_repo_from_url(url: str) -> str | None:
 # ``*`` matches, so block mode denies rather than guessing.
 
 _UNRESOLVED = "<unresolved: {}>"
-_SEPARATORS = {";", "&&", "||", "|", "&", "|&", ";;", ";&"}
-_REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"}
-_OPERATORS = _SEPARATORS | _REDIRECTS | {"(", ")"}
-_OPERATORS_LONGEST = sorted(_OPERATORS, key=len, reverse=True)
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
 _RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
 _WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
@@ -271,7 +288,15 @@ _INERT_TEXT_COMMANDS = {
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "echo", "printf", "cat",
     "head", "tail", "less", "more", "wc", "man", "which", "type",
 }  # fmt: skip
-_INERT_GIT_SUBCOMMANDS = {"grep", "log", "show", "diff", "blame", "shortlog"}
+_INERT_GIT_SUBCOMMANDS = {
+    "grep", "log", "show", "diff", "blame", "shortlog", "commit", "tag",
+}  # fmt: skip
+# ``gh`` subcommands whose text arguments are a message or body: a command name
+# inside them is prose, not an action (``gh pr comment 7 --body "run ..."``).
+_INERT_GH_SUBCOMMANDS = {
+    ("pr", "comment"), ("pr", "create"), ("pr", "edit"), ("pr", "review"),
+    ("issue", "comment"), ("issue", "create"), ("issue", "edit"),
+}  # fmt: skip
 # Prefixes that run the next command in the same directory. ``sudo`` also
 # resets the environment (so ``GH_REPO`` is lost). Anything else is unknown.
 _SAME_DIR_PREFIXES = {"timeout", "nice", "ionice", "stdbuf", "setsid", "chrt"}
@@ -380,6 +405,8 @@ def _is_inert_text(text: str, pos: int) -> bool:
     first = os.path.basename(words[0])
     if first == "git":
         return any(w in _INERT_GIT_SUBCOMMANDS for w in words[1:3])
+    if first == "gh":
+        return tuple(words[1:3]) in _INERT_GH_SUBCOMMANDS
     return first in _INERT_TEXT_COMMANDS
 
 
@@ -403,9 +430,8 @@ def _hidden_text(text: str) -> str | None:
 
 
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
-_PULL_URL_RE = re.compile(
-    r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
-)
+_PULL_URL_SEARCH = r"https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
+_PULL_URL_RE = re.compile("^" + _PULL_URL_SEARCH)
 _FORCE_FLAG_RE = re.compile(
     r"^(?:--force(?:-[A-Za-z]+)*(?:=.*)?|-[A-Za-z]*f[A-Za-z]*)$"
 )
@@ -436,113 +462,6 @@ _GH_SCOPES = {
 }
 
 Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
-
-
-_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
-_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-
-
-def _split_operators(tok: str) -> list[str]:
-    """shlex fuses adjacent operator characters (``);``, ``)&&``) into one
-    token; split it into the operators the walk knows, longest first."""
-    if not tok or any(c not in "();<>|&" for c in tok) or tok in _OPERATORS:
-        return [tok]
-    out: list[str] = []
-    while tok:
-        op = next((o for o in _OPERATORS_LONGEST if tok.startswith(o)), tok[0])
-        out.append(op)
-        tok = tok[len(op) :]
-    return out
-
-
-_NL = "\x00NL\x00"  # an unquoted newline between simple commands
-
-
-def _strip_heredoc_bodies(command: str) -> str:
-    """Drop the body (and terminator line) of each heredoc: it is data to its
-    command, not shell, so a ``cd /`` in it must not move the walk. (A heredoc
-    fed to a shell is reported by ``_hidden_text``.)"""
-    heredocs: list[tuple[str, bool]] = []  # (delimiter, tab-stripped) awaiting a body
-    kept: list[str] = []
-    for line in command.split("\n"):
-        if heredocs:
-            delim, strip = heredocs[0]
-            if (line.lstrip("\t") if strip else line) == delim:
-                heredocs.pop(0)
-            continue
-        heredocs.extend(
-            (m.group(3), bool(m.group(1))) for m in _HEREDOC_RE.finditer(line)
-        )
-        kept.append(line)
-    return "\n".join(kept)
-
-
-def _mark_newlines(command: str) -> str:
-    """Replace each newline outside quotes with a sentinel word, so a quoted
-    string (``--body "line one\\nline two"``) can span lines while a newline
-    between commands still separates them."""
-    out: list[str] = []
-    quote = ""
-    i = 0
-    while i < len(command):
-        c = command[i]
-        if quote:
-            if c == quote:
-                quote = ""
-            elif c == "\\" and quote == '"' and i + 1 < len(command):
-                out.append(c)
-                i += 1
-                c = command[i]
-        elif c in "'\"":
-            quote = c
-        elif c == "\\" and i + 1 < len(command):
-            out.append(c)
-            i += 1
-            c = command[i]
-        elif c == "\n":
-            c = f" {_NL} "
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def _tokenize(command: str) -> list[str] | None:
-    """Split shell text into words and operators; None if it does not parse."""
-    # bash joins a backslash-newline into one line (``git push origin main \``
-    # then ``--force``); per-line shlex raised on it and lost the flag.
-    command = _mark_newlines(
-        _strip_heredoc_bodies(_CONTINUATION_RE.sub(r"\1", command))
-    )
-    tokens: list[str] = []
-    try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        # shlex ends a line at any ``#``, even mid-word (``echo a#b``),
-        # where bash keeps a literal. Dropping the rest of the line would
-        # hide a later ``cd``/``--repo``/push from the walk, so read ``#``
-        # as an ordinary character: a real trailing comment only adds
-        # words, it never hides a command.
-        lex.commenters = ""
-        in_comment = False
-        for tok in lex:
-            if tok == _NL:
-                in_comment = False
-                tokens.append(";")
-            elif in_comment:
-                continue
-            # A word that starts with ``#`` begins a comment (``git push
-            # --force # note``): bash drops the rest of the line, and the
-            # comment's words must not be read as push arguments. A quoted
-            # ``"# x"`` is cut the same way; the pattern fallback still
-            # checks anything the walk then misses.
-            elif tok.startswith("#"):
-                in_comment = True
-            else:
-                tokens.extend(_split_operators(tok))
-    except ValueError:  # unbalanced quotes
-        return None
-    tokens.append(";")
-    return tokens
 
 
 def _chdir(cwd: Cwd, arg: str | None) -> Cwd:
@@ -641,8 +560,443 @@ def _repo_option(args: list[str]) -> str | None:
     return None
 
 
+_PUSH_OPTS_WITH_VALUE = {
+    "--receive-pack",
+    "--exec",
+    "--push-option",
+    "--repo",
+    "--recurse-submodules",  # a required value: ``--recurse-submodules check``
+    "-o",
+}
+
+
+def _push_opt_takes_value(token: str) -> bool:
+    """Whether the next word is this push option's value. Git accepts any
+    unambiguous prefix of a long option (``--recurse check``)."""
+    opt, eq, _ = token.partition("=")
+    if eq:
+        return False
+    if opt in _PUSH_OPTS_WITH_VALUE:
+        return True
+    return (
+        len(opt) >= 4
+        and opt.startswith("--")
+        and any(full.startswith(opt) for full in _PUSH_OPTS_WITH_VALUE)
+    )
+
+
+_REFS_KEY = "force_push_protected_refs"
+# Resolving a push destination runs git; only do it when protected refs are set.
+_REFS_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "scope_gate_refs_enabled", default=False
+)
+_GLOB_CHARS = "$`*?[{~\\"
+
+
+class _GitUnknown(Exception):
+    """A setting the push destination depends on could not be read."""
+
+
+class _GitConfigExpansion(_GitUnknown):
+    """Command config is unknown and may itself turn on force pushing."""
+
+
+def _git_config(
+    git_args: list[str], key: str, *, all_values: bool = False
+) -> list[str]:
+    """Values of ``key``; [] only when git says it is unset (exit 1). Any other
+    failure, a timeout included, raises: it is not evidence the key is unset."""
+    try:
+        result = subprocess.run(
+            ["git", *git_args, "config", "--get-all" if all_values else "--get", key],
+            capture_output=True,
+            text=True,
+            timeout=_EXTRACT_TIMEOUT,
+        )
+    except Exception as e:
+        raise _GitUnknown(f"git config {key}: {type(e).__name__}") from e
+    if result.returncode not in (0, 1):
+        raise _GitUnknown(f"git config {key}: exit {result.returncode}")
+    return [v.strip() for v in result.stdout.splitlines() if v.strip()]
+
+
+def _current_branch(git_args: list[str]) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", *git_args, "symbolic-ref", "-q", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=_EXTRACT_TIMEOUT,
+        )
+    except Exception:
+        return None
+    name = result.stdout.strip()
+    return name if result.returncode == 0 and name else None
+
+
+def _branch_name(ref: str) -> str:
+    """The branch a destination names. A destination that does not start with
+    ``refs/`` is matched against the remote's refs, so ``heads/main`` is
+    ``refs/heads/main``."""
+    for prefix in ("refs/heads/", "heads/"):
+        if ref.startswith(prefix):
+            return ref[len(prefix) :]
+    return ref
+
+
+def _destination_names(dst: str) -> list[str]:
+    """The branch names a push destination can mean. ``heads/x`` is
+    ``refs/heads/x`` when the remote has it, else the branch ``heads/x``."""
+    names = [_branch_name(dst)]
+    if dst.startswith("heads/"):
+        names.append(dst)
+    return names
+
+
+def _default_push_remote(git_args: list[str], branch: str | None) -> str:
+    """The remote ``git push`` picks when none is named: the branch's
+    ``pushRemote``, ``remote.pushDefault``, the branch's remote, then origin."""
+    keys = ["remote.pushDefault"]
+    if branch:
+        keys = [f"branch.{branch}.pushRemote", *keys, f"branch.{branch}.remote"]
+    for key in keys:
+        if value := _git_config(git_args, key):
+            return value[0]
+    return "origin"
+
+
+def _remote_mirrors(git_args: list[str], remote: str) -> bool:
+    """``remote.<name>.mirror=true`` makes every push a ``--mirror`` one."""
+    value = _git_config(git_args, f"remote.{remote}.mirror")
+    return bool(value) and value[0].lower() in ("true", "yes", "on", "1")
+
+
+def _config_forces_push(git_args: list[str], remote: str | None) -> bool:
+    """A refspec-less push that ``remote.<name>.push`` or ``.mirror`` forces."""
+    remote = remote or _default_push_remote(git_args, _current_branch(git_args))
+    pushes = _git_config(git_args, f"remote.{remote}.push", all_values=True)
+    return _remote_mirrors(git_args, remote) or any(p.startswith("+") for p in pushes)
+
+
+def _default_push_destinations(
+    git_args: list[str] | None, remote: str | None, unresolved: str
+) -> list[str]:
+    """Branches a push with no refspec updates: the current branch, or what
+    ``push.default`` and ``remote.<name>.push`` say instead."""
+    if git_args is None:
+        return [unresolved]
+    branch = _current_branch(git_args)
+    remote = remote or _default_push_remote(git_args, branch)
+    if _remote_mirrors(git_args, remote):
+        return [_UNRESOLVED.format(f"remote.{remote}.mirror")]
+    if _git_config(git_args, f"remote.{remote}.push", all_values=True):
+        return [_UNRESOLVED.format(f"remote.{remote}.push refspec")]
+    if branch is None:
+        return [_UNRESOLVED.format("current branch (detached HEAD or not a repo)")]
+    mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
+    if mode == "matching":
+        return [_UNRESOLVED.format("push.default=matching")]
+    if mode in ("upstream", "tracking"):
+        merge = _git_config(git_args, f"branch.{branch}.merge")
+        if not merge:
+            return [_UNRESOLVED.format(f"no upstream for {branch}")]
+        return [_branch_name(merge[0])]
+    return [branch]
+
+
+def _upstream_destinations(git_args: list[str] | None, branch: str) -> list[str]:
+    """The branch ``push.default=upstream`` sends a bare ``<branch>`` to."""
+    if git_args is None or any(c in branch for c in _GLOB_CHARS):
+        return []
+    mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
+    if mode not in ("upstream", "tracking"):
+        return []
+    merge = _git_config(git_args, f"branch.{branch}.merge")
+    return [_branch_name(merge[0])] if merge else []
+
+
+# ``git push`` accepts any unambiguous prefix of a long option.
+_PUSH_ALL_OPTS = ("--all", "--branches", "--mirror")
+
+
+def _has_long_opt(flags: set[str] | list[str], names: tuple[str, ...]) -> bool:
+    for flag in flags:
+        opt = flag.partition("=")[0]
+        if len(opt) >= 3 and opt.startswith("--"):
+            if any(full.startswith(opt) for full in names):
+                return True
+    return False
+
+
+def _push_switches(args: list[str]) -> set[str]:
+    """The options among ``git push`` arguments; an option's value is not one."""
+    flags: set[str] = set()
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            flags.add(a)
+            skip = _push_opt_takes_value(a)
+    return flags
+
+
+def _pushes_every_branch(flags: set[str]) -> bool:
+    return _has_long_opt(flags, _PUSH_ALL_OPTS)
+
+
+def _push_ref_actions(
+    args: list[str],
+    where: Cwd,
+    git_dir: str | None,
+    remote: str | None,
+    positionals: list[str],
+    config_args: list[str],
+) -> list[tuple[str, str | None]]:
+    """One ``force_push_protected_refs`` action per branch a force push
+    rewrites: the destination of each forced refspec, or the current branch.
+    ``remote`` is None when the command names none; ``config_args`` are the
+    ``git -c`` settings in front of ``push``."""
+    flags = _push_switches(args)
+    global_force = any(_FORCE_FLAG_RE.match(a) for a in flags)
+    refspecs = positionals[1:]  # the first positional is the remote
+    mirror = _has_long_opt(flags, ("--mirror",))
+    forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
+    # Where HEAD, a missing refspec or push.default is read from.
+    git_args: list[str] | None
+    unresolved = where if isinstance(where, str) else _UNRESOLVED.format("directory")
+    if isinstance(where, str):
+        git_args = None
+    elif git_dir:
+        if any(c in git_dir for c in "$`"):
+            git_args, unresolved = None, _UNRESOLVED.format(f"GIT_DIR={git_dir}")
+        else:
+            gd = Path(git_dir).expanduser()
+            if not gd.is_absolute() and where is not None:
+                gd = where / gd
+            git_args = ["--git-dir", str(gd), *config_args]
+    elif where is None:
+        git_args = None
+    else:
+        git_args = ["-C", str(where), *config_args]
+    # A bare name (``feat``) is mapped through ``remote.<name>.push``, which can
+    # also force it; an explicit ``src:dst`` ignores that setting.
+    bare = [r for r in refspecs if ":" not in r]
+    config_forces = bool(
+        git_args and (not refspecs or bare) and _config_forces_push(git_args, remote)
+    )
+    if not (forced or config_forces):
+        return []
+    if _pushes_every_branch(flags):
+        return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
+    if not refspecs:
+        if flags & {"--tags"}:
+            return []  # tags only: no branch is rewritten
+        return [
+            (_REFS_KEY, d)
+            for d in _default_push_destinations(git_args, remote, unresolved)
+        ]
+    out: list[tuple[str, str | None]] = []
+    for spec in refspecs:
+        forced = (
+            global_force or spec.startswith("+") or (config_forces and spec in bare)
+        )
+        if not forced:
+            continue
+        spec = spec.lstrip("+")
+        src, colon, dst = spec.partition(":")
+        if not colon:
+            if git_args is not None and _git_config(
+                git_args,
+                f"remote.{remote or _default_push_remote(git_args, _current_branch(git_args))}.push",
+                all_values=True,
+            ):
+                out.append((_REFS_KEY, _UNRESOLVED.format("remote push refspec")))
+                continue
+            dst = src
+            # ``push.default=upstream``: a bare branch name goes to the branch
+            # it tracks. Judge both, as git's rule depends on the ``+`` prefix.
+            out += [
+                (_REFS_KEY, name)
+                for name in _upstream_destinations(git_args, _branch_name(src))
+            ]
+        if any(c in dst for c in _GLOB_CHARS) or not dst:
+            out.append((_REFS_KEY, _UNRESOLVED.format(f"refspec {spec!r}")))
+        elif dst.startswith("refs/tags/"):
+            continue  # a tag, not a branch (``tags/x`` may still be a branch)
+        elif dst in ("HEAD", "@"):
+            # An explicit HEAD is the current branch under its own name,
+            # whatever push.default says.
+            branch = _current_branch(git_args) if git_args is not None else None
+            out.append(
+                (
+                    _REFS_KEY,
+                    branch or _UNRESOLVED.format("HEAD (detached HEAD or not a repo)"),
+                )
+            )
+        else:
+            out += [(_REFS_KEY, name) for name in _destination_names(dst)]
+    return out
+
+
 def _git_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
+) -> list[tuple[str, str | None]] | None:
+    """One action per repo a force push reaches (a remote can have several
+    push URLs), plus one ``force_push_protected_refs`` action per branch it
+    rewrites; None if the command is not a force push."""
+    acts = _git_repo_action(words, cwd, env)
+    refs = _git_ref_action(words, cwd, env)
+    if acts is None:
+        if not refs:
+            return None
+        # Forced by git config (``remote.<name>.push=+...``, ``.mirror``).
+        acts = _git_repo_action(words, cwd, env, assume_forced=True)
+        if acts is None:
+            return None
+    return acts + refs
+
+
+def _git_ref_action(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> list[tuple[str, str | None]]:
+    if not _REFS_ENABLED.get():
+        return []
+    try:
+        return _resolve_ref_actions(words, cwd, env)
+    except _GitUnknown as e:
+        # Fail closed for explicit force or unexpanded command config, which
+        # may itself force the push. Other unreadable settings retain the
+        # repo-gate verdict when the command has no force marker.
+        if _args_force(words) or isinstance(e, _GitConfigExpansion):
+            return [(_REFS_KEY, _UNRESOLVED.format(str(e)))]
+        return []
+
+
+def _args_force(words: list[str]) -> bool:
+    """Whether the arguments after ``push`` force it (``-f``, ``--mirror``, ``+``).
+    An option's value is not one (``--push-option --mirror`` is data)."""
+    if "push" not in words:
+        return False
+    args = words[words.index("push") + 1 :]
+    switches = _push_switches(args)
+    if any(_FORCE_FLAG_RE.match(a) for a in switches) or _has_long_opt(
+        switches, ("--mirror",)
+    ):
+        return True
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = _push_opt_takes_value(a)
+        elif a.startswith("+"):
+            return True
+    return False
+
+
+def _resolve_ref_actions(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> list[tuple[str, str | None]]:
+    where, git_dir, args, config_args = _push_context(words, cwd, env)
+    if args is None:
+        return []
+    env_args = _env_config_args(env)
+    if any("$" in arg or "`" in arg for arg in env_args):
+        raise _GitConfigExpansion("git config argument needs shell expansion")
+    config_args = [*env_args, *config_args]
+    positionals: list[str] = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = _push_opt_takes_value(a)
+        else:
+            positionals.append(a)
+    # None: git picks the remote (pushRemote, remote.pushDefault, ...).
+    remote = _extract_git_push_remote("git push " + shlex.join(args)) or _repo_option(
+        args
+    )
+    return _push_ref_actions(args, where, git_dir, remote, positionals, config_args)
+
+
+def _env_config_args(env: dict[str, str]) -> list[str]:
+    """``GIT_CONFIG_COUNT``/``GIT_CONFIG_PARAMETERS`` settings as ``-c`` args."""
+    out: list[str] = []
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        count = 0
+    for n in range(count):
+        key = env.get(f"GIT_CONFIG_KEY_{n}")
+        if key:
+            out += ["-c", f"{key}={env.get(f'GIT_CONFIG_VALUE_{n}', '')}"]
+    try:
+        params = shlex.split(env.get("GIT_CONFIG_PARAMETERS", ""))
+    except ValueError:
+        params = []
+    for param in params:
+        out += ["-c", param]
+    return out
+
+
+def _push_context(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> tuple[Cwd, str | None, list[str] | None, list[str]]:
+    """(directory, GIT_DIR, push arguments, ``-c`` settings) of a ``git push``
+    command; the arguments are None for any other command."""
+    where, git_dir = cwd, env.get("GIT_DIR")
+    config_args: list[str] = []
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        opt, _, value = words[i].partition("=")
+        if opt == "-C" and i + 1 < len(words):
+            where = _chdir(where, words[i + 1])
+            i += 2
+            continue
+        if opt == "--git-dir":
+            if not value and i + 1 < len(words):
+                value, i = words[i + 1], i + 1
+            git_dir = value
+        elif opt in _GIT_OPTS_WITH_VALUE and not value:
+            if opt == "-c" and i + 1 < len(words):
+                if "$" in words[i + 1] or "`" in words[i + 1]:
+                    raise _GitConfigExpansion(
+                        "git config argument needs shell expansion"
+                    )
+                config_args += [opt, words[i + 1]]
+            elif opt == "--config-env" and i + 1 < len(words):
+                config_args += _config_env_arg(words[i + 1], env)
+            i += 1
+        elif opt == "--config-env" and value:
+            config_args += _config_env_arg(value, env)
+        i += 1
+    if i >= len(words) or words[i] != "push":
+        return where, git_dir, None, config_args
+    return where, git_dir, words[i + 1 :], config_args
+
+
+def _config_env_arg(spec: str, env: dict[str, str]) -> list[str]:
+    """``--config-env name=VAR`` as ``-c name=value``. The gate's own git runs
+    in gptme's environment, not the command's, so replaying the option there
+    reads the wrong VAR or fails. A VAR set by neither, or set to a value the
+    shell still has to expand, is unresolved."""
+    if "$" in spec or "`" in spec:
+        raise _GitConfigExpansion("--config-env specification needs shell expansion")
+    name, eq, var = spec.partition("=")
+    value = env.get(var, os.environ.get(var)) if eq and var else None
+    if not name or value is None:
+        raise _GitUnknown(f"--config-env {spec}")
+    if var in env and ("$" in value or "`" in value):
+        # The walk stores assignments unexpanded (``PD=$MODE``); the shell
+        # expands them before git sees the value, so it is not known here.
+        raise _GitConfigExpansion(f"--config-env {spec} (value needs shell expansion)")
+    return ["-c", f"{name}={value}"]
+
+
+def _git_repo_action(
+    words: list[str], cwd: Cwd, env: dict[str, str], assume_forced: bool = False
 ) -> list[tuple[str, str | None]] | None:
     """One action per repo a force push reaches (a remote can have several
     push URLs); None if the command is not a force push."""
@@ -679,6 +1033,12 @@ def _git_action(
     )
     forced = any(_FORCE_FLAG_RE.match(a) for a in args) or any(
         p.startswith("+") for p in positionals[1:]
+    )
+    # ``--mirror`` overwrites every remote ref without ``-f``; with protected
+    # refs configured it is judged like a force push.
+    forced = forced or assume_forced
+    forced = forced or (
+        _REFS_ENABLED.get() and _has_long_opt(_push_switches(args), ("--mirror",))
     )
     if not forced:
         return None
@@ -878,6 +1238,54 @@ def _gh_api_action(
     return None
 
 
+# Single-letter flags of the scoped gh commands (``pr merge``, ``repo delete``,
+# ``release delete``), for reading a combined group the way pflag does.
+_GH_SHORT_BOOL = set("dmrsy")
+_GH_SHORT_VALUE = set("btFA")
+
+
+def _short_group_repo(word: str) -> tuple[str | None, str | None]:
+    """Read a combined short-flag group (``-sR``, ``-sRx/y``, ``-sb``) like pflag.
+
+    Returns ``(repo, take_next)``. A boolean letter continues; a value letter
+    (``-t``, ``-b``) takes the rest of the word as its value (``-tRacme/w`` is a
+    subject, not a repo) or, when nothing follows, the next word; ``R`` takes the
+    rest of the word, or the next word when nothing follows. ``take_next`` is
+    ``"repo"`` or ``"value"`` when the next word belongs to the group's last
+    letter. An unknown letter is unresolved rather than guessed.
+    """
+    for i, ch in enumerate(word[1:], start=1):
+        rest = word[i + 1 :]
+        if ch == "R":
+            if rest == "=":
+                return _UNRESOLVED.format("empty attached repository"), None
+            rest = rest.removeprefix("=")
+            return (rest, None) if rest else (None, "repo")
+        if ch in _GH_SHORT_VALUE:
+            return None, None if rest else "value"
+        if ch not in _GH_SHORT_BOOL:
+            return _UNRESOLVED.format(f"short flag group {word}"), None
+        if rest.startswith("="):
+            # pflag consumes the entire remainder as this boolean's value.
+            if rest[1:] in (
+                "1",
+                "t",
+                "T",
+                "TRUE",
+                "true",
+                "True",
+                "0",
+                "f",
+                "F",
+                "FALSE",
+                "false",
+                "False",
+            ):
+                return None, None
+            return _UNRESOLVED.format(f"short flag group {word}"), None
+    return None, None
+
+
 def _gh_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
@@ -893,6 +1301,14 @@ def _gh_action(
             flag_repo = value
         elif word.startswith("-R") and len(word) > 2:
             flag_repo = word[2:]
+        elif re.match(r"-[A-Za-z]{2,}", word):
+            group_repo, take_next = _short_group_repo(word)
+            if take_next and i + 1 < len(words):
+                if take_next == "repo":
+                    group_repo = words[i + 1]
+                i += 1
+            if group_repo:
+                flag_repo = group_repo
         elif opt in _GH_FLAGS_WITH_VALUE:
             i += 0 if eq else 1  # its value is not a PR selector
         elif not word.startswith("-"):
@@ -1073,7 +1489,7 @@ def _sensitive_actions(
             if acts := _git_action(words, where, env):
                 actions.extend(acts)
                 if seen is not None:
-                    seen[tuple(words)] += len(acts)
+                    seen[tuple(words)] += sum(1 for k, _ in acts if k != _REFS_KEY)
         elif name == "gh":
             if act := _gh_action(words, where, env):
                 actions.append(act)
@@ -1147,82 +1563,29 @@ def _first_command_words(text: str) -> tuple[str, ...] | None:
 
 _CMD_HEAD_RE = re.compile(r"(?<![\w./-])(?:git|gh)(?=\s)")
 _ENV_RETARGET_RE = re.compile(r"(?:^|[\s;&|(\"'])(?:GH_REPO|GIT_DIR)=")
-# End of one shell command: the fallback reads each pattern match up to here.
-_DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
-_SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
 
 
-def _quote_walk(text: str, ambient: str = "", cut: bool = True) -> tuple[int, str]:
-    """Scan ``text`` for quotes: ``(index, open quote)``.
-
-    With ``cut`` the scan stops at the first separator that is not inside
-    quotes, so ``--body "a; b"`` and ``--subject "R&D"`` stay in one command. It
-    also stops at the ``ambient`` quote character, the quote that wraps the
-    text (``bash -c '...'``): its closing quote ends the wrapped command, and
-    is not the opening of a new quoted string."""
-    quote = ""
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == "\\" and quote == '"':
-                i += 2
-                continue
-            if ch == quote:
-                quote = ""
-        elif ch in "'\"":
-            if cut and ch == ambient:
-                return i, ""
-            quote = ch
-        elif ch == "\\":
-            i += 2
+def _selector_urls(cut: str) -> list[str]:
+    """Repos of the PR URLs in unparsed merge text that gh would read as the
+    selector. A URL that is a flag's value (``--body URL``, ``-sb URL``) or sits
+    after a possible shell comment is text, not the target."""
+    found: list[str] = []
+    take_next = False
+    for word in cut.split():
+        if word.startswith("#"):
+            break
+        if take_next:
+            take_next = False
             continue
-        elif cut and _SEGMENT_END_RE.match(text, i):
-            return i, ""
-        i += 1
-    return len(text), quote
-
-
-def _without_stray_quote(text: str) -> str:
-    """``text`` up to the quote that never closes, if there is one: the closing
-    quote of a wrapper (``ssh host "gh ... -R x/y"``) reads as an opener when the
-    scan starts inside the wrapper."""
-    quote, opened, i = "", 0, 0
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == "\\" and quote == '"':
-                i += 2
-                continue
-            if ch == quote:
-                quote = ""
-        elif ch in "'\"":
-            quote, opened = ch, i
-        elif ch == "\\":
-            i += 2
-            continue
-        i += 1
-    return text[:opened] if quote else text
-
-
-def _repo_before_quote_debris(
-    plain: str, extractor: Callable[[str, Path | None], str | None], repo: str | None
-) -> str:
-    """Recover a command prefix before wrapper quote debris, preserving
-    unresolved results rather than preferring an earlier allowlisted repo."""
-    # The longest parseable prefix retains the complete command before the
-    # wrapper's closing quote. An unresolved result there is evidence too:
-    # never discard conflicting flags in favour of an earlier allowed prefix.
-    for m in reversed(list(re.finditer(r"[\"']", plain))):
-        prefix = plain[: m.start()]
-        try:
-            shlex.split(prefix)
-        except ValueError:
-            continue
-        candidate = extractor(prefix, None)
-        if candidate is not None:
-            return candidate
-    return extractor(plain, None) or ""
+        bare = word.strip("\"'")
+        opt, eq, _ = bare.partition("=")
+        if opt in _GH_FLAGS_WITH_VALUE:
+            take_next = not eq
+        elif re.fullmatch(r"-[A-Za-z]{2,}", bare):
+            take_next = _short_group_repo(bare)[1] == "value"
+        elif m := _PULL_URL_RE.match(bare):
+            found.append(m.group(1))
+    return found
 
 
 def _unparsed_merge_repo(
@@ -1259,24 +1622,16 @@ def _unparsed_merge_repo(
                 return found
         results.append(found)
     urls = {
-        m.group(1).lower()
-        for cut in (segment, plain)
-        for word in cut.split()
-        if (m := _PULL_URL_RE.match(word.strip("\"'")))
-    }
+        u.lower(): u for cut in (segment, plain) for u in _selector_urls(cut)
+    }  # lowercased -> as written
     if len(urls) > 1:
         return _UNRESOLVED.format(f"merge names pull URLs {sorted(urls)}")
     if urls:
-        (url_repo,) = urls
+        ((url_repo, written),) = urls.items()
         flagged = {r.lower() for r in results if r is not None}
         if flagged - {url_repo}:
             return _UNRESOLVED.format(f"pull URL {url_repo} with --repo {flagged}")
-        return next(
-            m.group(1)
-            for cut in (segment, plain)
-            for word in cut.split()
-            if (m := _PULL_URL_RE.match(word.strip("\"'")))
-        )
+        return written
     if results and results[0] is not None and all(r == results[0] for r in results):
         return results[0]
     return _UNRESOLVED.format(f"wrapped merge without one agreed --repo: {results}")
@@ -1324,6 +1679,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "scopes": {
         "merge_repos": [],
         "force_push_repos": [],
+        "force_push_protected_refs": [],
         "repo_delete": [],
         "release_delete": [],
     },
@@ -1471,9 +1827,13 @@ def _check_scope_inner(
     api_seen: Counter[str] = Counter()
     opaque: list[str] = []
     seen: Counter[tuple[str, ...]] = Counter()
-    walked = _sensitive_actions(
-        target, base, api_seen=api_seen, opaque=opaque, seen=seen
-    )
+    refs_token = _REFS_ENABLED.set(bool(scopes.get(_REFS_KEY)))
+    try:
+        walked = _sensitive_actions(
+            target, base, api_seen=api_seen, opaque=opaque, seen=seen
+        )
+    finally:
+        _REFS_ENABLED.reset(refs_token)
     if walked is None:
         opaque.append("unparseable shell text")
     actions = walked or []
@@ -1510,8 +1870,9 @@ def _check_scope_inner(
             if scope_key == "merge_repos":
                 # A merge the walk did not parse: never guess, never judge it
                 # against the current directory.
-                repo = _unparsed_merge_repo(segment, plain, extractor)
-                actions.append((scope_key, repo))
+                actions.append(
+                    (scope_key, _unparsed_merge_repo(segment, plain, extractor))
+                )
                 continue
             repo = extractor(segment, None)  # an explicit repo or URL
             if plain != segment:
@@ -1533,6 +1894,8 @@ def _check_scope_inner(
                     else extractor(segment, base)
                 )
             actions.append((scope_key, repo))
+            if scope_key == "force_push_repos" and scopes.get(_REFS_KEY):
+                actions.extend(_fallback_ref_actions(words, segment, base, target))
 
     if opaque:
         # Fail closed: in text the walk does not model, no directory, env or
@@ -1553,7 +1916,21 @@ def _check_scope_inner(
         ):
             actions.append(("merge_repos", reason))
 
+    protected: list[str] = scopes.get(_REFS_KEY) or []
     for scope_key, repo in actions:
+        if scope_key == _REFS_KEY:
+            if not protected:
+                continue  # no protected refs configured: judged by repo only
+            if repo is None:
+                if violation_action(cfg) != "block":
+                    continue
+                repo = _UNRESOLVED.format("destination branch could not be resolved")
+            if repo.startswith("<unresolved") or _is_authorized(repo, protected):
+                return (
+                    f"action 'force_push' on protected branch '{repo}' "
+                    f"(force_push_protected_refs {protected!r})"
+                )
+            continue
         if repo is None:
             if violation_action(cfg) == "block":
                 # Block mode fails closed: a sensitive command whose repo the
@@ -1572,6 +1949,24 @@ def _check_scope_inner(
             return f"action '{scope_key}' on '{repo}' not in allowlist {allowed!r}"
 
     return None
+
+
+def _fallback_ref_actions(
+    words: tuple[str, ...] | None,
+    segment: str,
+    base: Path | None,
+    target: str,
+) -> list[tuple[str, str | None]]:
+    """Protected-branch actions for a force push the walk did not attribute."""
+    if words is None or "git" not in words:
+        return [(_REFS_KEY, _UNRESOLVED.format(f"unreadable push: {segment.strip()}"))]
+    moved = _DIR_CHANGE_RE.search(target) or _ENV_RETARGET_RE.search(target)
+    where: Cwd = _UNRESOLVED.format("directory changed before push") if moved else base
+    token = _REFS_ENABLED.set(True)
+    try:
+        return _git_ref_action(list(words[words.index("git") :]), where, {})
+    finally:
+        _REFS_ENABLED.reset(token)
 
 
 def _is_authorized(repo: str, allowed: list[str]) -> bool:
