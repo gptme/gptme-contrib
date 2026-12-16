@@ -332,6 +332,7 @@ class SessionConfig:
     # Extra function-tool schemas appended to the built-in tool set —
     # e.g. capability-gated body_* tools from gptme_voice.body.
     extra_tools: list[dict] = field(default_factory=list)
+    exclusive_tools: list[dict] | None = None
     # When True, configure the OpenAI session to send/receive G.711 μ-law at
     # 8kHz directly. The Twilio bridge uses this to skip an otherwise-required
     # PCM16 ↔ μ-law and 8k ↔ 24k resampling round on the OpenAI branch.
@@ -775,6 +776,11 @@ class OpenAIRealtimeClient:
                 },
             },
         ]
+        if self.session_config.exclusive_tools is not None:
+            # Operator mode replaces workspace tools, not call controls.
+            return [t for t in tools if t["name"] == "hangup"] + list(
+                self.session_config.exclusive_tools
+            )
         if not self.session_config.available_agents:
             # No handoff targets (handoff disabled or unregistered identity):
             # drop the tool instead of advertising an empty enum.
@@ -1686,7 +1692,7 @@ class OpenAIRealtimeClient:
                 name = event.get("name", "")
                 try:
                     arguments = json.loads(event.get("arguments", "{}"))
-                    logger.info(f"Function call: {name}({arguments})")
+                    logger.info("Function call: %s", name)
                     callback = self.on_function_call
                     # Preserve the public two-argument callback contract. The
                     # recording bridge opts into provider correlation ids.

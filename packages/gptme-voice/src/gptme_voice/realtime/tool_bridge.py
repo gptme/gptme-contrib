@@ -34,6 +34,7 @@ from .call_record import (
     utc_now_iso,
 )
 from .planned_calls import DeferOnce
+from .session_operator import NAMES, SessionOperator
 from .subagent_progress import (
     MAX_PROGRESS_LINES,
     append_progress,
@@ -76,7 +77,7 @@ _DIRECT_TOOL_CUES = {
 DIRECT_TOOL_NAMES = frozenset(_DIRECT_TOOL_CUES)
 
 # Receipts for these tools omit queries, paths and file content.
-_REDACTED_TOOL_NAMES = frozenset({"workspace_search", "workspace_read"})
+_REDACTED_TOOL_NAMES = frozenset({"workspace_search", "workspace_read"}) | NAMES
 # subagent_status carries subagent answers and child stdout, which is workspace
 # content the subagent read. The archive keeps its status metadata only, as the
 # per-call timing record already does ("output text is not in the timing record").
@@ -358,6 +359,7 @@ class GptmeToolBridge:
         on_tool_calls_changed: Callable[[], None] | None = None,
         on_cue: Callable[[str], Awaitable[None]] | None = None,
     ):
+        self.operator: SessionOperator | None = None
         self.on_tool_calls_changed = on_tool_calls_changed
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
         # Custom wrappers keep their existing argv unless they explicitly
@@ -1403,6 +1405,8 @@ class GptmeToolBridge:
 
         Dispatches subagent tasks asynchronously and returns immediately.
         """
+        if self.operator is not None and name != "hangup":
+            return await self.operator.tool(name, arguments)
         # Activity means an attempt, not success. Keep polling and hangup
         # silent, and leave subagent dispatch to its existing lifecycle cue.
         if cue := _DIRECT_TOOL_CUES.get(name):
