@@ -43,17 +43,27 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     """Extract owner/repo from a gh command.
 
     Resolution order:
-    1. ``--repo OWNER/REPO`` / ``--repo=OWNER/REPO`` flag (explicit)
+    1. ``--repo OWNER/REPO`` / ``--repo=OWNER/REPO`` / ``-R`` flag, also inside
+       a combined short flag (``-sR OWNER/REPO``), and a PR URL. When both name
+       a repo and they differ, the target is unresolved (the walk does the same).
     2. First positional ``OWNER/REPO`` argument (e.g. ``gh repo delete OWNER/REPO``)
-    3. Workspace git remote origin fallback
+    3. Only with ``workspace`` (an implicit target): an inherited ``GH_REPO``,
+       which gh prefers over the checkout, then the workspace's ``origin``.
     """
-    m = re.search(r"(?:--repo|-R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
-    if m:
-        return m.group(1)
+    m = re.search(r"(?:--repo|-[A-Za-z]*R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
+    flag_repo = m.group(1) if m else None
+    m = re.search(_PULL_URL_SEARCH, command)
+    url_repo = m.group(1) if m else None
+    if flag_repo and url_repo and flag_repo.lower() != url_repo.lower():
+        return _UNRESOLVED.format(f"PR URL for {url_repo} with --repo {flag_repo}")
+    if flag_repo or url_repo:
+        return flag_repo or url_repo
     # Positional owner/repo: gh repo delete / gh release delete / gh repo view
     m = re.search(r"(?:delete|view|clone|archive)\s+(" + _REPO_PATTERN + r")", command)
     if m:
         return m.group(1)
+    if workspace and os.environ.get("GH_REPO"):
+        return os.environ["GH_REPO"]
     if workspace:
         try:
             result = subprocess.run(
@@ -321,9 +331,8 @@ def _hidden_text(text: str) -> str | None:
 
 
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
-_PULL_URL_RE = re.compile(
-    r"^https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
-)
+_PULL_URL_SEARCH = r"https?://(?:www\.)?github\.com/(" + _REPO_PATTERN + r")/pull/\d+"
+_PULL_URL_RE = re.compile("^" + _PULL_URL_SEARCH)
 _FORCE_FLAG_RE = re.compile(
     r"^(?:--force(?:-[A-Za-z]+)*(?:=.*)?|-[A-Za-z]*f[A-Za-z]*)$"
 )
@@ -1177,6 +1186,13 @@ def _gh_action(
             flag_repo = value
         elif word.startswith("-R") and len(word) > 2:
             flag_repo = word[2:]
+        elif re.match(r"-[A-Za-z]+R", word):
+            # A combined short flag (``-sR x/y``, ``-sRx/y``): ``R`` takes the
+            # rest of the word, or the next word, as its value.
+            value = word[word.index("R") + 1 :].removeprefix("=")
+            if not value and i + 1 < len(words):
+                value, i = words[i + 1], i + 1
+            flag_repo = value
         elif opt in _GH_FLAGS_WITH_VALUE:
             i += 0 if eq else 1  # its value is not a PR selector
         elif not word.startswith("-"):
