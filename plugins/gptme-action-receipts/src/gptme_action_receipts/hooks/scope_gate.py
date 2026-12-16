@@ -722,8 +722,15 @@ def _push_ref_actions(
     rewrites: the destination of each forced refspec, or the current branch.
     ``remote`` is None when the command names none; ``config_args`` are the
     ``git -c`` settings in front of ``push``."""
-    global_force = any(_FORCE_FLAG_RE.match(a) for a in args)
-    flags = {a for a in args if a.startswith("-")}
+    flags: set[str] = set()  # switches only: an option's value is not one
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            flags.add(a)
+            skip = _push_opt_takes_value(a)
+    global_force = any(_FORCE_FLAG_RE.match(a) for a in flags)
     refspecs = positionals[1:]  # the first positional is the remote
     mirror = _has_long_opt(flags, ("--mirror",))
     forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
@@ -774,6 +781,8 @@ def _push_ref_actions(
             ]
         if any(c in dst for c in _GLOB_CHARS) or not dst:
             out.append((_REFS_KEY, _UNRESOLVED.format(f"refspec {spec!r}")))
+        elif dst.startswith(("refs/tags/", "tags/")):
+            continue  # a tag, not a branch
         elif dst in ("HEAD", "@"):
             # An explicit HEAD is the current branch under its own name,
             # whatever push.default says.

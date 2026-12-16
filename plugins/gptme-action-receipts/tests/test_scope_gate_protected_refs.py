@@ -261,7 +261,14 @@ def test_git_syntax_the_gate_need_not_model(feature):
     _git(feature, "config", "branch.feat.remote", "origin")
     _git(feature, "config", "branch.feat.merge", "refs/heads/master")
     assert _git_rc(feature, "-cpush.default=upstream", "push", "-f", "origin") == 129
-    assert _git_rc(feature, "push", "-f", "--repo=origin", "master") != 0
+    result = subprocess.run(
+        ["git", "-C", str(feature), "push", "-f", "--repo=origin", "master"],
+        capture_output=True,
+        text=True,
+    )
+    # ``master`` is the repository and the current branch is what gets pushed.
+    assert "failed to push some refs to 'master'" in result.stderr, result.stderr
+    assert "src refspec refs/heads/feat" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("command", ["git push origin", "git push", "git push -f"])
@@ -341,4 +348,44 @@ def test_option_value_is_not_read_as_the_remote(feature, command):
     _git(feature, "symbolic-ref", "HEAD", "refs/heads/master")
     assert _decide(command, feature).violation is not None, command
     _git(feature, "symbolic-ref", "HEAD", "refs/heads/feat")
+    assert _decide(command, feature).violation is None, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push -f origin v1:refs/tags/v1",
+        "git push -f origin +refs/tags/v1",
+        "git push -f origin v1:tags/v1",
+    ],
+)
+def test_tag_destinations_are_not_protected_branches(
+    feature, monkeypatch, tmp_path, command
+):
+    """With every branch protected, an explicit tag update still passes."""
+    manifest = tmp_path / "all.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["*"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert _decide(command, feature).violation is None, command
+    assert _decide("git push -f origin feat", feature).violation is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push -f -o --all origin feat",  # --all is the push option's value
+        "git push -f --push-option --mirror origin feat",
+    ],
+)
+def test_option_values_are_not_switches(feature, command):
     assert _decide(command, feature).violation is None, command
