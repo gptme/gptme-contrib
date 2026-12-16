@@ -146,3 +146,20 @@ async def test_uncertain_delivery_is_not_retried(call):
     assert frames[-1]["status"] == "unknown"
     assert "error" in await op.tool("session_draft", draft)
     assert queued.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_unanswered_expired_draft_can_be_replaced(call, monkeypatch):
+    op, frames, queued, _ = call
+    await op.tool("session_list", {})
+    await op.tool("session_draft", {"title": "Amber", "message": "first"})
+    first = frames[0]["id"]
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + 61)
+    await op.tool("session_draft", {"title": "Amber", "message": "second"})
+    assert frames[1] == {"type": "session_receipt", "id": first, "status": "expired"}
+    assert frames[2]["message"] == "second" and frames[2]["id"] != first
+    await op.decide({"id": first, "approve": True})
+    queued.assert_not_called()
+    await op.decide({"id": frames[2]["id"], "approve": True})
+    queued.assert_called_once_with("bb", "second", expect_pid=2)

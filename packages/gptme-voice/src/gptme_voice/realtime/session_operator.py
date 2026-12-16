@@ -185,6 +185,16 @@ class SessionOperator:
                     self._answer, s.transcript_path
                 ),
             }
+        # No decision is guaranteed: the browser may simply ignore a proposal.
+        # Release its slot and retire its nonce before accepting a new note.
+        if self.draft and time.monotonic() >= self.draft[3]:
+            expired_id = self.draft[0]
+            self.draft = None
+            await self.emit(
+                json.dumps(
+                    dict(type="session_receipt", id=expired_id, status="expired")
+                )
+            )
         message = args.get("message")
         if (
             not s.steerable
