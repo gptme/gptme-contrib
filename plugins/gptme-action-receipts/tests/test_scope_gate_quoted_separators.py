@@ -261,3 +261,63 @@ def test_a_wrappers_output_file_does_not_hide_a_lost_repo_flag(ws):
     # The same debris must not let a flag the quote-aware cut lost through.
     cmd = f'# don\'t touch\nscript -qc "{_M} 5 --body \'x\' -R evil/x" "session.log"'
     assert _violation(cmd, ws)
+
+
+# erbot, review of e76c027144: a merge the walk does not parse is never judged
+# against the current directory. A PR URL names the repo; otherwise exactly one
+# ``-R``/``--repo`` both cuts read the same; else unresolved.
+
+
+def test_heredoc_apostrophe_does_not_open_an_ambient_quote_for_a_wrapped_merge(ws):
+    # Passed because the ambient quote was computed on text that still held the
+    # heredoc body; neither cut found a repo and the in-scope cwd was used.
+    cmd = f"cat <<EOF\nit's here\nEOF\nssh host \"{_M} 5 --body 'a; b' -R evil/x\""
+    assert _violation(cmd, ws)
+
+
+def test_heredoc_apostrophe_with_an_even_quote_count_still_denies(ws):
+    # Not saved by an odd quote count: two apostrophes in the heredoc body.
+    cmd = f"cat <<EOF\nit's the dev's\nEOF\nssh host \"{_M} 5 --body 'a; b' -R evil/x\""
+    assert _violation(cmd, ws)
+
+
+def test_wrapped_pull_url_is_judged_on_its_own_repo_not_the_cwd(ws):
+    cmd = f'script -qc "{_M} https://github.com/evil/x/pull/5" /dev/null'
+    assert _violation(cmd, ws)
+    ok = f'script -qc "{_M} https://github.com/ErikBjare/bob/pull/5" /dev/null'
+    assert _violation(ok, ws) is None
+
+
+def test_wrapped_merge_without_a_repo_is_unresolved_not_the_cwd(ws):
+    for cmd in (
+        f'script -qc "{_M} 5" /dev/null',
+        f'ssh host "{_M} 5"',
+    ):
+        assert "unresolved" in (_violation(cmd, ws) or "")
+
+
+def test_wrapped_trailing_comment_naming_a_repo_does_not_pick_it(tmp_path, ws):
+    out_of_scope = tmp_path / "elsewhere"
+    out_of_scope.mkdir()
+    subprocess.run(["git", "init", "-q", str(out_of_scope)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(out_of_scope),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/evil/x.git",
+        ],
+        check=True,
+    )
+    cmd = f'ssh host "{_M} 5 # see -R ErikBjare/bob"'
+    assert check_scope_decision("shell", cmd, ws, out_of_scope).violation
+
+
+def test_wrapped_two_repos_with_a_trailing_wrapper_argument_stay_unresolved(ws):
+    # Greptile thread: the debris recovery must not turn two repos into the
+    # earlier allowed one.
+    cmd = f"script -qc \"{_M} 5 -R ErikBjare/bob --body 'x' -R evil/x\" session.log"
+    assert _violation(cmd, ws)

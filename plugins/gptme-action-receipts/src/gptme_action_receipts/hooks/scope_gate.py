@@ -1225,6 +1225,63 @@ def _repo_before_quote_debris(
     return extractor(plain, None) or ""
 
 
+def _unparsed_merge_repo(
+    segment: str, plain: str, extractor: Callable[[str, Path | None], str | None]
+) -> str:
+    """The repo of a ``gh pr merge`` the shell walk did not parse (wrapped in
+    ``ssh``, ``script -c`` and the like), read from the two command cuts.
+
+    Structural rule, not a pile of cut patches: a PR URL selector names the
+    repo; otherwise exactly one explicit ``-R``/``--repo`` that both cuts read
+    the same. Anything else (none, two, or the cuts disagree) is unresolved.
+    Never the current directory or the workspace remote: the text cannot say
+    which directory the wrapped command runs in."""
+    results = []
+    for cut in dict.fromkeys((segment, plain)):
+        # A word starting with ``#`` may be a comment to the remote shell, so
+        # a repo flag after it is text, not an argument.
+        comment = re.search(r"(?:^|\s)#", cut)
+        if comment and re.search(
+            r"(?:^|\s)(?:--repo|-R)(?:\s|=|(?=[A-Za-z0-9_]))", cut[comment.end() :]
+        ):
+            return _UNRESOLVED.format("--repo after a possible shell comment")
+        found = extractor(cut, None)
+        if found is not None and found.startswith("<unresolved"):
+            # A malformed single repo may be debris from a wrapper's closing
+            # quote: recover the prefix before it. Two repos, or a flag in
+            # unparseable text, are conflicting evidence and stay unresolved.
+            reason = found[len("<unresolved: ") :]
+            if cut is plain and not reason.startswith(
+                ("--repo names", "--repo in unparseable")
+            ):
+                found = _repo_before_quote_debris(plain, extractor, None) or found
+            if found.startswith("<unresolved"):
+                return found
+        results.append(found)
+    urls = {
+        m.group(1).lower()
+        for cut in (segment, plain)
+        for word in cut.split()
+        if (m := _PULL_URL_RE.match(word.strip("\"'")))
+    }
+    if len(urls) > 1:
+        return _UNRESOLVED.format(f"merge names pull URLs {sorted(urls)}")
+    if urls:
+        (url_repo,) = urls
+        flagged = {r.lower() for r in results if r is not None}
+        if flagged - {url_repo}:
+            return _UNRESOLVED.format(f"pull URL {url_repo} with --repo {flagged}")
+        return next(
+            m.group(1)
+            for cut in (segment, plain)
+            for word in cut.split()
+            if (m := _PULL_URL_RE.match(word.strip("\"'")))
+        )
+    if results and results[0] is not None and all(r == results[0] for r in results):
+        return results[0]
+    return _UNRESOLVED.format(f"wrapped merge without one agreed --repo: {results}")
+
+
 def _segment_and_words(
     text: str, ambient: str = ""
 ) -> tuple[str, tuple[str, ...] | None]:
@@ -1444,14 +1501,19 @@ def _check_scope_inner(
             # run it. Not when something hidden could run the text.
             if not opaque and _is_inert_text(target, start):
                 continue
-            repo = extractor(segment, None)  # an explicit repo or URL
             # The quote walk can misplace the cut (an apostrophe in a comment
             # or heredoc reads as an open quote, so the real ``-R`` is cut
-            # off). Cut at the first plain separator too: a repo the plain
-            # cut finds and the quote-aware cut disagrees with is unresolved.
+            # off). Cut at the first plain separator too.
             plain = _without_stray_quote(
                 _SEGMENT_END_RE.split(target[start:], maxsplit=1)[0]
             )
+            if scope_key == "merge_repos":
+                # A merge the walk did not parse: never guess, never judge it
+                # against the current directory.
+                repo = _unparsed_merge_repo(segment, plain, extractor)
+                actions.append((scope_key, repo))
+                continue
+            repo = extractor(segment, None)  # an explicit repo or URL
             if plain != segment:
                 plain_repo = extractor(plain, None)
                 if plain_repo is not None and plain_repo.startswith("<unresolved"):
