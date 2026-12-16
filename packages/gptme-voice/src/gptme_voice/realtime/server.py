@@ -966,6 +966,16 @@ class VoiceServer:
         self.gateway_max_reply_ms = _gw.max_reply_ms(
             _get_config_env("GPTME_VOICE_GATEWAY_MAX_REPLY_MS")
         )
+        # OpenAI-only per-response caps for gateway calls (gateway.py).
+        self.gateway_max_output_tokens = _gw.positive_int(
+            _get_config_env("GPTME_VOICE_GATEWAY_MAX_OUTPUT_TOKENS"),
+            _gw.DEFAULT_MAX_OUTPUT_TOKENS,
+            maximum=_gw.PROVIDER_MAX_OUTPUT_TOKENS,
+        )
+        self.gateway_max_input_tokens = _gw.positive_int(
+            _get_config_env("GPTME_VOICE_GATEWAY_MAX_INPUT_TOKENS"),
+            _gw.DEFAULT_MAX_INPUT_TOKENS,
+        )
         # Resume token -> the gateway call it rejoins (see resumable.py).
         self.gateway_resumes: dict[str, ResumableSocket] = {}
         self.state_dir = Path(

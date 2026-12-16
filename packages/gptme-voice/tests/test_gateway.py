@@ -822,3 +822,50 @@ def test_gateway_call_sets_the_reply_budget(
     asyncio.run(server.handle_browser_websocket(websocket))
     # 2 s of the browser transport's 24 kHz PCM16 output.
     assert clients[0].max_reply_audio_bytes == 2 * 24000 * 2
+
+
+def test_gateway_call_sets_the_token_caps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("GPTME_VOICE_GATEWAY_MAX_OUTPUT_TOKENS", "1000")
+    monkeypatch.setenv("GPTME_VOICE_GATEWAY_MAX_INPUT_TOKENS", "not-a-number")
+    server = _gateway_server(monkeypatch, tmp_path)
+    configs: list = []
+
+    async def _redeem(url, token, ticket, *, require_call_id):
+        return _CALL
+
+    async def _fetch(*_a):
+        return ConversationContext(instructions=None, workspace=None)
+
+    async def _build(**_k) -> str:
+        return "You are Bob."
+
+    def _make(cfg, **_k):
+        configs.append(cfg)
+        return _FakeRealtimeClient()
+
+    monkeypatch.setattr(gw, "redeem_ticket", _redeem)
+    monkeypatch.setattr(gw, "heartbeat", lambda *_a: asyncio.sleep(3600))
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.fetch_conversation_context", _fetch
+    )
+    monkeypatch.setattr(server, "_build_session_instructions", _build)
+    monkeypatch.setattr(server, "_make_client", _make)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+    asyncio.run(server.handle_browser_websocket(_ClosingSocket({"ticket": "t1"})))
+    assert configs[0].max_output_tokens == 1000
+    # An invalid value falls back to the default rather than lifting the cap.
+    assert configs[0].input_token_limit == gw.DEFAULT_MAX_INPUT_TOKENS
+
+
+def test_gateway_output_token_cap_is_clamped_to_the_provider_maximum(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # An operator raising the cap past OpenAI's 1..4096 range must not make
+    # session.update fail (the client fails closed and hangs up every call).
+    monkeypatch.setenv("GPTME_VOICE_GATEWAY_MAX_OUTPUT_TOKENS", "8192")
+    server = _gateway_server(monkeypatch, tmp_path)
+    assert server.gateway_max_output_tokens == gw.PROVIDER_MAX_OUTPUT_TOKENS
+    assert gw.positive_int("100", 4096, maximum=4096) == 100
+    assert gw.positive_int("-5", 4096, maximum=4096) == 4096
