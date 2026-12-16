@@ -1,0 +1,179 @@
+"""``force_push_protected_refs``: judge a force push by its destination branch.
+
+Routine ``--force-with-lease`` rebases of PR branches must pass in any repo
+while a force push that rewrites ``master``/``main`` is denied in every repo.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+from gptme_action_receipts.hooks.scope_gate import check_scope_decision
+
+
+def _git(path: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+
+@pytest.fixture()
+def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A checkout of a repo outside force_push_repos, on a feature branch."""
+    manifest = tmp_path / "scope.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["master", "main", "release/*"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "feat", str(repo)], check=True)
+    _git(repo, "remote", "add", "origin", "https://github.com/gptme/gptme.git")
+    return repo
+
+
+def _decide(command: str, cwd: Path):
+    return check_scope_decision("shell", command, cwd)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push --force-with-lease",  # current branch is feat
+        "git push -f origin",
+        "git push --force-with-lease origin feat",
+        "git push origin +feat",
+        "git push origin +HEAD:feat",
+        "git push -f origin HEAD",
+        "git push -f origin HEAD:refs/heads/feat",
+        "git push -f origin feat:pr-branch",
+        "git push -f origin refs/heads/feat",
+        "git push origin main",  # not forced
+        "git push origin master --tags",
+        "git push origin +feat main",  # only feat is forced
+        "git push --force origin --tags",  # tags only
+        "git push -f origin v1.0:refs/tags/v1.0",
+    ],
+)
+def test_pr_branch_force_push_passes(feature, command):
+    decision = _decide(command, feature)
+    assert decision.violation is None, (command, decision.violation)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push -f origin master",
+        "git push --force origin main",
+        "git push origin +HEAD:main",
+        "git push origin +master",
+        "git push --force-with-lease origin feat:master",
+        "git push -f origin refs/heads/master",
+        "git push -f origin HEAD:refs/heads/main",
+        "git push -f origin +feat main",  # global force covers every refspec
+        "git push -f origin feat release/1.0",
+        "git push -f origin :master",  # empty source still rewrites the ref
+        "git push -f origin 'refs/heads/*:refs/heads/*'",  # glob: fail closed
+        "git push -f origin $BRANCH",  # unknown destination: fail closed
+        "git push --force --all origin",
+        "git push --mirror -f origin",
+        "git -C {repo} push -f origin master",
+        "cd {repo} && git push -f origin master",
+        "bash -c 'git push -f origin master'",
+        "sudo git push -f origin master",  # behind a prefix the walk skips
+    ],
+)
+def test_protected_destination_is_denied(feature, command):
+    decision = _decide(command.format(repo=feature), feature)
+    assert decision.violation is not None, command
+    assert decision.action == "block"
+
+
+def test_default_destination_follows_current_branch(feature):
+    _git(feature, "checkout", "-q", "-b", "master")
+    assert _decide("git push -f", feature).violation is not None
+    assert _decide("git push --force-with-lease origin HEAD", feature).violation
+    assert _decide("git push -f origin feat", feature).violation is None
+
+
+def test_detached_head_without_refspec_fails_closed(feature):
+    _git(
+        feature, "-c", "user.name=t", "-c", "user.email=t@t", "-c",
+        "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+        "commit", "-q", "--no-verify", "--allow-empty", "-m", "x",
+    )  # fmt: skip
+    _git(feature, "checkout", "-q", "--detach")
+    assert _decide("git push -f origin", feature).violation is not None
+    assert _decide("git push -f origin HEAD:feat", feature).violation is None
+
+
+def test_upstream_push_default_uses_tracked_branch(feature):
+    _git(feature, "config", "push.default", "upstream")
+    _git(feature, "config", "branch.feat.remote", "origin")
+    _git(feature, "config", "branch.feat.merge", "refs/heads/master")
+    assert _decide("git push -f", feature).violation is not None
+    _git(feature, "config", "branch.feat.merge", "refs/heads/feat")
+    assert _decide("git push -f", feature).violation is None
+
+
+@pytest.mark.parametrize(
+    "setting", ["push.default=matching", "remote.origin.push=refs/heads/*:refs/heads/*"]
+)
+def test_config_driven_destinations_fail_closed(feature, setting):
+    key, value = setting.split("=", 1)
+    _git(feature, "config", key, value)
+    assert _decide("git push -f origin", feature).violation is not None
+
+
+def test_not_configured_keeps_repo_only_behaviour(feature, tmp_path, monkeypatch):
+    manifest = tmp_path / "plain.yaml"
+    manifest.write_text(
+        yaml.dump({"violation_action": "block", "scopes": {"force_push_repos": ["*"]}})
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert _decide("git push -f origin master", feature).violation is None
+
+
+def test_repo_allowlist_still_applies(feature, tmp_path, monkeypatch):
+    manifest = tmp_path / "both.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["ErikBjare/bob"],
+                    "force_push_protected_refs": ["master"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert _decide("git push -f origin feat", feature).violation is not None
+
+
+def test_warn_mode_reports_but_does_not_block(feature, tmp_path, monkeypatch):
+    manifest = tmp_path / "warn.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "warn",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": "master",  # a bare string works
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    decision = _decide("git push -f origin master", feature)
+    assert decision.violation and "protected branch" in decision.violation
+    assert decision.action == "warn"
