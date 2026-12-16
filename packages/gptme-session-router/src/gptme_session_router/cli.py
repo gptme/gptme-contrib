@@ -172,8 +172,7 @@ def route_cmd(
     })  # fmt: skip
     label = _label(by_id.get(decision.choice or ""), decision.choice)
     if dry_run:
-        rec.update(status="dry-run")
-        records.save(rec)
+        _, rec = records.update(rec["id"], status="dry-run")
         _say(
             rec,
             f"would send to {label} ({decision.confidence:.2f}): {decision.reason}",
@@ -272,16 +271,21 @@ def _pick_and_send(rec: dict) -> None:
     )  # fmt: skip
     chosen = out.stdout.strip().split("\t", 1)[0]
     if not chosen:
-        rec.update(status="cancelled")
-        records.save(rec)
+        records.update(rec["id"], status="cancelled")
         click.echo("cancelled")
         return
     if chosen == "new":
-        rec.update(session_id=None, choice=None, picked=True)
+        _, rec = records.update(rec["id"], session_id=None, choice=None, picked=True)
         scopes = rec.get("scope") or [None]
         rec = actions.start_new(rec, tmux_session=scopes[0])
     else:
-        rec.update(session_id=chosen, choice=chosen, pid=live[chosen].pid, picked=True)
+        _, rec = records.update(
+            rec["id"],
+            session_id=chosen,
+            choice=chosen,
+            pid=live[chosen].pid,
+            picked=True,
+        )
         rec = actions.deliver(rec)
     _report(rec, _label(None, rec.get("session_id")), False)
 

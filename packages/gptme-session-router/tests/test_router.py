@@ -143,15 +143,18 @@ def test_routed_turn_needs_peer_delivery_with_marker(tmp_path):
         "message": {"content": [{"type": "text", "text": "done it"}]},
     }
     t = _transcript(tmp_path / "a.jsonl", [peer, reply])
-    assert hook._routed_turn(t, m, peer_only=True) == (True, "done it")
+    assert hook._routed_turn(t, m, peer_only=True, upto=t.stat().st_size) == (
+        True,
+        "done it",
+    )
     t = _transcript(tmp_path / "b.jsonl", [typed, reply])
-    assert hook._routed_turn(t, m, peer_only=True)[0] is False
-    assert hook._routed_turn(t, m, peer_only=False) == (
+    assert hook._routed_turn(t, m, peer_only=True, upto=t.stat().st_size)[0] is False
+    assert hook._routed_turn(t, m, peer_only=False, upto=t.stat().st_size) == (
         True,
         "done it",
     )  # new sessions: typed first prompt
     t = _transcript(tmp_path / "c.jsonl", [reply])
-    assert hook._routed_turn(t, m, peer_only=True)[0] is False
+    assert hook._routed_turn(t, m, peer_only=True, upto=t.stat().st_size)[0] is False
 
 
 def test_worker_marks_answered_and_notifies(tmp_path, monkeypatch):
@@ -206,6 +209,7 @@ def test_worker_marks_answered_and_notifies(tmp_path, monkeypatch):
                 "transcript_path": str(t),
                 "_tmux": "/tmp/sock,1,0",
                 "_tmux_pane": "%3",
+                "_transcript_size": t.stat().st_size,
             }
         )
     )
@@ -438,3 +442,169 @@ def test_raycast_script_prints_the_last_line():
         Path(__file__).parents[1] / "raycast" / "send-to-agent-session.sh"
     ).read_text()
     assert "tail -n 1" in script and "exit $rc" in script
+
+
+# ------------------------------------------------ races between the writers
+
+
+def test_record_writers_are_locked_and_forward_only(monkeypatch):
+    """The courier path and the answer worker interleave: the worker records
+    the answer while deliver is between its reload and its save. The locked
+    update keeps the answer (status and excerpt), and the worker blocks on the
+    lock instead of being overwritten."""
+    import threading
+
+    rid = "r-lock"
+    records.save(
+        {
+            "id": rid,
+            "created_at": 1,
+            "text": "q",
+            "status": "sending",
+            "session_id": "sid",
+        }
+    )
+    worker_done = threading.Event()
+
+    def worker() -> None:
+        records.update(rid, when=lambda r: r.get("status") in ("sending", "queued"),
+                       status="answered", reply_excerpt="the answer")  # fmt: skip
+        worker_done.set()
+
+    real_load = records.load
+    started: list[threading.Thread] = []
+
+    def load_then_let_worker_race(r: str) -> dict | None:
+        rec = real_load(r)
+        if not started:  # inside deliver's update, after its read
+            started.append(threading.Thread(target=worker))
+            started[0].start()
+            assert not worker_done.wait(0.2)  # the worker waits for the lock
+        return rec
+
+    with monkeypatch.context() as mp:
+        mp.setattr(records, "load", load_then_let_worker_race)
+        records.update(rid, status="queued", receipt="cc-1")
+    started[0].join(5)
+    final = records.load(rid)
+    assert final is not None
+    assert final["status"] == "answered" and final["reply_excerpt"] == "the answer"
+    assert final["receipt"] == "cc-1"
+    # And a late writer can never move it back.
+    records.update(rid, status="queued")
+    records.update(rid, status="failed", error="late")
+    after = records.load(rid)
+    assert after is not None and after["status"] == "answered"
+
+
+def _spool(tmp_path: Path, transcript: Path, size: int) -> str:
+    f = tmp_path / f"spool-{size}.json"
+    f.write_text(
+        json.dumps(
+            {
+                "session_id": "sid",
+                "transcript_path": str(transcript),
+                "_transcript_size": size,
+            }
+        )
+    )
+    return str(f)
+
+
+def test_late_stop_does_not_credit_a_running_turn(tmp_path, monkeypatch):
+    """Bob's interleaving: the Stop of an earlier turn is processed after the
+    request was delivered and the next turn has started writing. Only the
+    Stop whose snapshot holds the marker and a reply after it counts, and it
+    notifies once."""
+    m = records.marker("r-late")
+    t = tmp_path / "t.jsonl"
+    reply = {
+        "type": "assistant",
+        "message": {"content": [{"type": "text", "text": "earlier turn"}]},
+    }
+    t.write_text(
+        json.dumps({"type": "user", "message": {"content": "earlier"}})
+        + "\n"
+        + json.dumps(reply)
+        + "\n"
+    )
+    earlier_stop = t.stat().st_size  # Stop of the earlier turn, spooled now
+    with open(t, "a") as f:  # then the request arrives and the next turn runs
+        f.write(
+            json.dumps(
+                {
+                    "type": "user",
+                    "origin": {"kind": "peer"},
+                    "message": {"content": f"q\n{m}"},
+                }
+            )
+            + "\n"
+        )
+        f.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "working on it"}]},
+                }
+            )
+            + "\n"
+        )
+    records.save(
+        {
+            "id": "r-late",
+            "created_at": 1,
+            "text": "q",
+            "status": "queued",
+            "session_id": "sid",
+        }
+    )
+    notes: list = []
+    monkeypatch.setattr(actions, "notify", lambda rec, title, msg: notes.append(msg))
+    monkeypatch.setattr(
+        "gptme_session_adapters.live.find_live_session", lambda **kw: None
+    )
+    early_spool = _spool(tmp_path, t, earlier_stop)
+    hook.worker(early_spool)  # processed late: must not count
+    still = records.load("r-late")
+    assert still is not None and still["status"] == "queued" and notes == []
+    with open(t, "a") as f:
+        f.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [{"type": "text", "text": "the real answer"}]
+                    },
+                }
+            )
+            + "\n"
+        )
+    real_stop = _spool(tmp_path, t, t.stat().st_size)
+    hook.worker(real_stop)
+    done = records.load("r-late")
+    assert (
+        done is not None
+        and done["status"] == "answered"
+        and done["reply_excerpt"] == "the real answer"
+    )
+    hook.worker(_spool(tmp_path, t, t.stat().st_size))  # a duplicate Stop
+    assert notes == ["the real answer"]
+
+
+def test_partial_last_line_is_ignored(tmp_path):
+    m = records.marker("r-x")
+    t = tmp_path / "t.jsonl"
+    full = (
+        json.dumps(
+            {"type": "user", "origin": {"kind": "peer"}, "message": {"content": m}}
+        )
+        + "\n"
+    )
+    partial = json.dumps(
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "half"}]},
+        }
+    )
+    t.write_text(full + partial)
+    assert hook._routed_turn(t, m, peer_only=True, upto=t.stat().st_size) == (False, "")

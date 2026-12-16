@@ -44,15 +44,18 @@ def _tmux(*args: str, socket: str | None = None) -> subprocess.CompletedProcess:
 def deliver(rec: dict) -> dict:
     """Queue the request into its chosen session (bound by session id and pid).
 
-    The record is saved as ``sending`` with its target before the message is
-    handed over, so the session's turn-end hook can match an answer that
-    arrives before the courier returns. Afterwards, an answer the hook already
-    recorded is kept."""
+    Every change goes through ``records.update`` (locked, status only moves
+    forward). The record is ``sending`` with its target before the message is
+    handed over, so the session's turn-end worker can match an answer that
+    arrives before the courier returns; that ``answered`` is never overwritten."""
+    rid = rec["id"]
     session = find_live_session(session_id=rec["session_id"], fresh=True)
     if session is None:
-        rec.update(status="failed", error="the chosen session is no longer running")
-        return records.save(rec)
-    rec.update(
+        return records.update(
+            rid, status="failed", error="the chosen session is no longer running"
+        )[1]
+    _, rec = records.update(
+        rid,
         status="sending",
         pid=rec.get("pid") or session.pid,
         name=session.name,
@@ -61,28 +64,26 @@ def deliver(rec: dict) -> dict:
         tmux_socket=rec.get("tmux_socket") or tmux_socket(),
         error=None,
     )
-    records.save(rec)
     try:
         res = steer_live_session(
             session.session_id, message_for(rec), expect_pid=rec["pid"]
         )
     except SteerError as e:
-        latest = records.load(rec["id"]) or rec
-        if latest.get("status") == "answered":
-            return latest  # it was delivered after all; the session answered
-        latest.update(status="failed", error=str(e))
-        return records.save(latest)
-    latest = records.load(rec["id"]) or rec
-    latest.update(receipt=res.receipt, method=res.method, queued_at=time.time())
-    if latest.get("status") == "sending":
-        latest["status"] = "queued"
-    return records.save(latest)
+        return records.update(rid, status="failed", error=str(e))[1]
+    return records.update(
+        rid,
+        status="queued",
+        receipt=res.receipt,
+        method=res.method,
+        queued_at=time.time(),
+    )[1]
 
 
 def start_new(
     rec: dict, *, cwd: str | None = None, tmux_session: str | None = None
 ) -> dict:
     """Start a new session in a new tmux window with the request as its first prompt."""
+    rid = rec["id"]
     socket = rec.get("tmux_socket") or tmux_socket()
     target = (
         tmux_session or config.NEW_SESSION_TMUX or _current_tmux_session(socket) or ""
@@ -94,14 +95,14 @@ def start_new(
     args += ["-c", str(Path(cwd or Path.home()).expanduser()), "--", *cmd]
     out = _tmux(*args, socket=socket)
     if out.returncode:
-        rec.update(status="failed", error=f"tmux: {out.stderr.strip()[:200]}")
-        return records.save(rec)
+        return records.update(
+            rid, status="failed", error=f"tmux: {out.stderr.strip()[:200]}"
+        )[1]
     win, _, pane = out.stdout.strip().partition(" ")
-    rec.update(
-        status="started", queued_at=time.time(), session_id=None, tmux_target=win,
+    return records.update(
+        rid, status="started", queued_at=time.time(), session_id=None, tmux_target=win,
         tmux_pane=pane, tmux_socket=socket, method="new-session", error=None,
-    )  # fmt: skip
-    return records.save(rec)
+    )[1]  # fmt: skip
 
 
 def _current_tmux_session(socket: str | None) -> str | None:

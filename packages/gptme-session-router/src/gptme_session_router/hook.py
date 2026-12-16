@@ -35,6 +35,12 @@ def turn_end(stdin_text: str) -> int:
             return 0
         payload["_tmux"] = os.environ.get("TMUX")
         payload["_tmux_pane"] = os.environ.get("TMUX_PANE")
+        # The transcript as of THIS Stop event: the worker runs later, detached,
+        # and must judge the turn that ended here, not whatever came after.
+        try:
+            payload["_transcript_size"] = os.stat(payload["transcript_path"]).st_size
+        except (KeyError, TypeError, OSError):
+            payload["_transcript_size"] = None
         spool = config.state_dir() / "spool"
         spool.mkdir(exist_ok=True, mode=0o700)
         f = spool / f"{time.time_ns()}-{os.getpid()}.json"
@@ -49,21 +55,34 @@ def turn_end(stdin_text: str) -> int:
     return 0
 
 
-def _routed_turn(transcript: Path, marker: str, *, peer_only: bool) -> tuple[bool, str]:
-    """Whether a user record carrying ``marker`` is in the transcript, and the
-    last assistant text after it."""
-    found = False
-    reply = ""
+def _routed_turn(
+    transcript: Path, marker: str, *, peer_only: bool, upto: int
+) -> tuple[bool, str]:
+    """Whether the turn that ended at the Stop event answered the request.
+
+    Only the first ``upto`` bytes count (the transcript's size when that Stop
+    was spooled), so a late worker cannot credit a later, still-running turn.
+    Answered means: a user record carrying ``marker`` (a peer delivery, unless
+    ``peer_only`` is false) followed by assistant text, both inside the
+    snapshot. Returns (answered, that reply's last text)."""
     try:
-        lines = transcript.read_text(errors="replace").splitlines()
+        with open(transcript, "rb") as f:
+            data = f.read(upto)
     except OSError:
         return False, ""
+    lines = data.decode("utf8", "replace").split("\n")
+    if not data.endswith(b"\n"):
+        lines = lines[:-1]  # a record still being written at that moment
+    found = False
+    reply = ""
     for line in lines:
         if not found and marker not in line:
             continue
         try:
             d = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(d, dict):
             continue
         if not found:
             if d.get("type") == "user" and (
@@ -79,7 +98,7 @@ def _routed_turn(transcript: Path, marker: str, *, peer_only: bool) -> tuple[boo
                     and b.get("text", "").strip()
                 ):
                     reply = b["text"].strip()
-    return found, reply
+    return found and bool(reply), reply
 
 
 def _lock(name: str) -> Path | None:
@@ -99,33 +118,42 @@ def _lock(name: str) -> Path | None:
 
 
 def _check_answers(
-    sid: str, transcript: str | None, pane: str | None, socket: str | None
+    sid: str,
+    transcript: str | None,
+    pane: str | None,
+    socket: str | None,
+    upto: int | None,
 ) -> None:
     from gptme_session_adapters.live import find_live_session
 
     from . import actions, records
 
+    if not transcript or upto is None:
+        return  # no snapshot of the transcript at this Stop: no evidence
     for rec in records.pending_for(session_id=sid, pane=pane):
-        if not transcript:
-            continue
         is_new = rec.get("method") == "new-session"
-        found, reply = _routed_turn(
-            Path(transcript), records.marker(rec["id"]), peer_only=not is_new
+        answered, reply = _routed_turn(
+            Path(transcript), records.marker(rec["id"]), peer_only=not is_new, upto=upto
         )
-        if not found:
-            continue  # queued but not read yet (e.g. delivered mid-turn after this point)
-        rec.update(
-            status="answered", answered_at=time.time(), session_id=sid,
-            reply_excerpt=reply[:500], tmux_pane=pane or rec.get("tmux_pane"),
-            tmux_socket=socket or rec.get("tmux_socket"),
-        )  # fmt: skip
-        records.save(rec)
+        if not answered:
+            continue  # not read, or read by a turn that had not ended at this Stop
         live = find_live_session(session_id=sid, fresh=True)
-        if live and live.tmux_target:
-            rec["tmux_target"] = live.tmux_target
-            records.save(rec)
-        name = (live.name if live else None) or rec.get("name") or "agent session"
-        actions.notify(rec, f"{name} answered", reply or "(turn ended without text)")
+        before, after = records.update(
+            rec["id"],
+            # Only the first worker to see the answer records it and notifies.
+            when=lambda r: r.get("status") in ("sending", "queued", "started"),
+            status="answered",
+            answered_at=time.time(),
+            session_id=sid,
+            reply_excerpt=reply[:500],
+            tmux_pane=pane or rec.get("tmux_pane"),
+            tmux_socket=socket or rec.get("tmux_socket"),
+            tmux_target=(live.tmux_target if live else None) or rec.get("tmux_target"),
+        )
+        if after is before:
+            continue
+        name = (live.name if live else None) or after.get("name") or "agent session"
+        actions.notify(after, f"{name} answered", reply)
 
 
 def worker(spool_file: str) -> int:
@@ -148,7 +176,9 @@ def worker(spool_file: str) -> int:
     turn_lock = _lock(f"turn-{sid}")
     if turn_lock:
         try:
-            _check_answers(sid, transcript, pane, socket)
+            _check_answers(
+                sid, transcript, pane, socket, payload.get("_transcript_size")
+            )
         finally:
             turn_lock.unlink(missing_ok=True)
 

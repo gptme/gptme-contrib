@@ -9,9 +9,13 @@ reading it), or ``failed``.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import secrets
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from gptme_session_adapters.inbox import write_json_atomic
@@ -35,7 +39,57 @@ def marker(rid: str) -> str:
     return MARKER.format(id=rid)
 
 
+# Status only moves forward: a write that would move a record backwards (an
+# answer recorded by the turn-end worker, then a late "queued" from the
+# courier) keeps the later status. Equal ranks may replace each other.
+STATUS_RANK = {
+    "routed": 0,
+    "dry-run": 1,
+    "sending": 1,
+    "queued": 2,
+    "started": 2,
+    "failed": 2,
+    "cancelled": 2,
+    "answered": 3,
+}
+
+
+@contextmanager
+def _locked(rid: str) -> Iterator[None]:
+    """Exclusive per-request lock shared by every writer (CLI, courier path,
+    turn-end worker), across processes."""
+    fd = os.open(records_dir() / f".{rid}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def update(
+    rid: str, *, when: Callable[[dict], bool] | None = None, **changes: object
+) -> tuple[dict, dict]:
+    """The one way to change an existing request: a locked read-modify-write.
+    Returns (before, after). A status change that would move backwards is
+    dropped (the other fields still apply). With ``when``, nothing is written
+    unless ``when(before)`` holds (checked under the lock)."""
+    with _locked(rid):
+        before = load(rid) or {"id": rid}
+        if when is not None and not when(before):
+            return before, before
+        after = {**before, **changes}
+        new, old = changes.get("status"), before.get("status")
+        if isinstance(new, str) and STATUS_RANK.get(new, 0) < STATUS_RANK.get(
+            str(old), 0
+        ):
+            after["status"] = old
+        return before, save(after)
+
+
 def save(rec: dict) -> dict:
+    """Write a record as is. Use it to create a request; change an existing
+    one with ``update``."""
     rec["updated_at"] = time.time()
     write_json_atomic(records_dir() / f"{rec['id']}.json", rec)
     return rec
