@@ -1,0 +1,97 @@
+"""One Anthropic Messages API call per request, from this process (no harness
+processes). The API key never appears in errors or logs."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from . import config
+
+API_URL = "https://api.anthropic.com/v1/messages"
+
+
+@dataclass
+class Completion:
+    text: str
+    seconds: float
+
+
+Transport = Callable[[str, dict, bytes, float], dict]
+
+
+def _http(url: str, headers: dict, body: bytes, timeout: float) -> dict:
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data: dict = json.loads(resp.read())
+            return data
+    except urllib.error.HTTPError as e:
+        # The response body names the problem; the request (and key) is not echoed.
+        detail = e.read()[:300].decode("utf8", "replace")
+        raise RuntimeError(f"Anthropic API error {e.code}: {detail}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Anthropic API unreachable: {e.reason}") from None
+
+
+_transport: Transport = _http
+
+
+def set_transport(t: Transport) -> None:
+    """Tests replace the HTTP call."""
+    global _transport
+    _transport = t
+
+
+def complete(
+    prompt: str,
+    *,
+    system: str,
+    model: str,
+    max_tokens: int = 2000,
+    timeout: float = 60,
+    no_thinking: bool = False,
+) -> Completion:
+    """``max_tokens`` covers thinking too (models think by default), so keep it
+    well above the expected answer. ``no_thinking`` asks the model to skip
+    thinking (faster for summaries); models that cannot turn it off this way
+    are retried with their default."""
+    req: dict = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": system,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if no_thinking:
+        req["thinking"] = {"type": "disabled"}
+    headers = {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": config.api_key(),
+    }
+    t0 = time.monotonic()
+    try:
+        data = _transport(API_URL, headers, json.dumps(req).encode(), timeout)
+    except RuntimeError as e:
+        if not (no_thinking and "thinking" in str(e)):
+            raise
+        req.pop("thinking")
+        data = _transport(API_URL, headers, json.dumps(req).encode(), timeout)
+    text = "".join(
+        b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text"
+    )
+    return Completion(text=text.strip(), seconds=time.monotonic() - t0)
+
+
+def parse_json(text: str) -> dict:
+    """The first JSON object in a model reply (tolerates code fences)."""
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError("no JSON object in reply")
+    data: dict = json.loads(m.group(0))
+    return data
