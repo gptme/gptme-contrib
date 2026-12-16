@@ -281,3 +281,27 @@ or moving a draft preserves its original score binding. The two queued publisher
 return stale scored approvals to `new/` for fresh review. Explicit manual approval
 of an unscored draft retains its existing behavior. Public-safety, duplicate,
 read-budget and spend-cap gates still apply.
+
+### Editorial selection (before approval)
+
+`respond` means worth answering, not worth broadcasting. A reply-restricted
+source is evaluated and cached but produces no draft; even an old cached
+standalone conversion is suppressed. Propose a fresh original in the draft queue
+from an independently useful subject and evidence instead.
+
+The editor returns `editorial_decision: skip|rework|publish` before recommending
+approval. Every configured required check must be explicitly present and true
+(boolean, not the string `"false"`). Non-reply posts additionally require
+`Names subject`, `Evidence or firsthand experience`, and `Stands alone`.
+Missing decisions stay unapproved. Style alone cannot make a post publishable.
+The authored main post and follow-ups receive a conservative weighted-length
+check. `review_history` retains the exact reviewed text, criterion notes,
+reasoning and improvements across edits; source context and supplied media
+metadata stay with the draft. Media pointers do not prove an image was inspected.
+Old scored approvals are invalidated for re-review under this policy.
+
+Release announcements use a release-author-reviewed `## User benefit` section
+when provided and short enough. Without it they use the factual release/notes
+fallback, not the first five feature commit subjects. The existing stable/age
+checks, per-account delivery ledger, and authorization remain unchanged. Discord
+puts the notes URL inline; X keeps its existing link-reply delivery.

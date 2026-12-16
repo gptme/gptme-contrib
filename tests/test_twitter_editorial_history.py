@@ -36,3 +36,17 @@ def test_review_history_survives_edit_and_yaml_roundtrip(workflow_module, tmp_pa
     assert restored.review_history[0]["text"] == "Original claim"
     assert restored.review_history[0]["editorial_decision"] == "rework"
     assert restored.review_history[0]["criteria_results"]["accuracy"]["passed"] is False
+
+
+def test_changing_reply_into_original_invalidates_saved_review(workflow_module):
+    draft = workflow_module.TweetDraft(
+        text="Agreed, exactly that.", type="reply", in_reply_to="123", quality_score=3
+    )
+    draft.scored_digest = workflow_module.draft_content_digest(
+        draft.text, draft.thread, draft.type
+    )
+    draft.type = "tweet"
+    draft.in_reply_to = None
+    assert draft.scored_digest != workflow_module.draft_content_digest(
+        draft.text, draft.thread, draft.type
+    )

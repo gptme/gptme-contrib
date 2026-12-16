@@ -268,7 +268,9 @@ def _parse_markdown_frontmatter(text: str) -> tuple[dict[str, Any], str] | None:
     return metadata, body
 
 
-def draft_content_digest(text: str, thread: List[str] | None = None) -> str:
+def draft_content_digest(
+    text: str, thread: List[str] | None = None, draft_type: str = "tweet"
+) -> str:
     """Digest of the content a quality score was computed for.
 
     A saved ``quality_score`` only describes the text that was reviewed. Editing
@@ -276,7 +278,14 @@ def draft_content_digest(text: str, thread: List[str] | None = None) -> str:
     score behind, so reuse is gated on this digest matching the current content.
     """
     # Old scores predate complete criteria and the editorial publish decision.
-    payload = "editorial-v2\x00" + text + "\x00" + "\x00".join(thread or [])
+    payload = (
+        "editorial-v3\x00"
+        + draft_type
+        + "\x00"
+        + text
+        + "\x00"
+        + "\x00".join(thread or [])
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -326,7 +335,9 @@ class TweetDraft:
         self.review_history.append(
             {
                 "reviewed_at": datetime.now().isoformat(),
-                "content_digest": draft_content_digest(self.text, self.thread),
+                "content_digest": draft_content_digest(
+                    self.text, self.thread, self.type
+                ),
                 "text": self.text,
                 "thread": list(self.thread),
                 "editorial_decision": getattr(
@@ -1631,7 +1642,7 @@ def review(
                 draft.quality_score is not None
                 and status != "new"
                 and draft.scored_digest
-                == draft_content_digest(draft.text, draft.thread)
+                == draft_content_digest(draft.text, draft.thread, draft.type)
             ):
                 quality_score = draft.quality_score
                 approved = quality_score == 3
@@ -1643,7 +1654,9 @@ def review(
                 if not dry_run:
                     draft.record_review(review_result)
                     draft.quality_score = quality_score
-                    draft.scored_digest = draft_content_digest(draft.text, draft.thread)
+                    draft.scored_digest = draft_content_digest(
+                        draft.text, draft.thread, draft.type
+                    )
                     draft.save(path)  # Persist quality_score to file
 
             # Display review results
@@ -1933,7 +1946,7 @@ def _git_commit_posted(path: Path) -> None:
 def _defer_stale_review(draft: TweetDraft, path: Path, *, dry_run: bool) -> bool:
     """Return old scored approvals to the existing review path before publishing."""
     if draft.quality_score is None or draft.scored_digest == draft_content_digest(
-        draft.text, draft.thread
+        draft.text, draft.thread, draft.type
     ):
         return False
     console.print(
@@ -2658,7 +2671,7 @@ def process_timeline_tweets(
                             draft.record_review(review_result)
                             draft.quality_score = compute_quality_score(review_result)
                             draft.scored_digest = draft_content_digest(
-                                draft.text, draft.thread
+                                draft.text, draft.thread, draft.type
                             )
                             if not approved:
                                 path = save_draft(draft, "review")
@@ -3158,7 +3171,7 @@ def auto(
             # Three stars requires all criteria passed and an approve recommendation.
             # Only when the score still describes the current content.
             if draft.quality_score is not None and draft.scored_digest == (
-                draft_content_digest(draft.text, draft.thread)
+                draft_content_digest(draft.text, draft.thread, draft.type)
             ):
                 if auto_approve and draft.quality_score == 3:
                     if not dry_run:
@@ -3193,7 +3206,9 @@ def auto(
             if not dry_run:
                 draft.record_review(review_result)
                 draft.quality_score = quality_score
-                draft.scored_digest = draft_content_digest(draft.text, draft.thread)
+                draft.scored_digest = draft_content_digest(
+                    draft.text, draft.thread, draft.type
+                )
                 draft.save(path)  # Persist quality_score to file
 
             # Display review results
