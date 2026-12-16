@@ -407,6 +407,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 str(CONTRIB_DIR),
                 "ls-tree",
                 "-r",
+                "-z",
                 "--name-only",
                 "origin/master",
                 "--",
@@ -414,10 +415,11 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             ],
             capture_output=True,
             text=True,
+            errors="surrogateescape",
         )
         if listing.returncode != 0:
             continue
-        for rel in listing.stdout.splitlines():
+        for rel in filter(None, listing.stdout.split("\0")):
             if rel not in installed_files and rel not in overlay_dests:
                 findings.append(
                     (

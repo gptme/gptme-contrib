@@ -313,9 +313,14 @@ for pin in "${PINS[@]+"${PINS[@]}"}"; do
         || die "pin ref $pin_ref has no $pin_path"
     mkdir -p "$STAGE/$(dirname "$pin_path")"
     git -C "$CONTRIB_DIR" show "$pin_ref:$pin_path" > "$STAGE/$pin_path"
-    # git show drops the mode; hooks must stay executable.
+    # git show drops the mode, and the redirection keeps the extracted file's
+    # bits: apply the pinned blob's mode explicitly in both directions.
     mode="$(git -C "$CONTRIB_DIR" ls-tree "$pin_ref" -- "$pin_path" | awk '{print $1}')"
-    [ "$mode" = "100755" ] && chmod +x "$STAGE/$pin_path"
+    if [ "$mode" = "100755" ]; then
+        chmod 755 "$STAGE/$pin_path"
+    else
+        chmod 644 "$STAGE/$pin_path"
+    fi
     log "pinned $pin_path <- $pin_ref"
 done
 
@@ -522,7 +527,11 @@ verify_tree() {  # ROOT
     # git silently skips a hook without the execute bit, which disables that
     # enforcement everywhere hooksPath applies (e.g. a source commit that
     # changed a hook from mode 100755 to 100644).
-    local hook
+    local hook link
+    # A symlink would make globally active enforcement depend on a file outside
+    # the installed (hashed) tree.
+    link="$(find "$root" -type l -print -quit)"
+    [ -z "$link" ] || die "installed tree contains a symlink (not hash-verified): ${link#"$root"/}"
     while IFS= read -r -d '' hook; do
         [ -x "$hook" ] || die "hook is not executable (git would skip it): ${hook#"$root"/}"
     done < <(find "$hooks" -maxdepth 1 -type f -print0)

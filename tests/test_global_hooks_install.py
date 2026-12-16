@@ -963,3 +963,38 @@ def test_checker_warns_when_upstream_added_a_hook_the_install_lacks(installation
         "post-merge" in f["message"] and f["level"] == "WARN"
         for f in json.loads(result.stdout)["findings"]
     )
+
+
+def test_pinned_non_executable_hook_is_refused(installation):
+    """A pin written over an extracted 100755 file must not inherit its mode."""
+    _, contrib, _, installed, install, _ = installation
+    base = git(contrib, "rev-parse", "HEAD")
+    (contrib / HOOKS / "pre-push").chmod(0o644)
+    pinned = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", base)
+
+    result = install("--pin", f"{HOOKS}/pre-push={pinned}", "--activate")
+    assert result.returncode != 0
+    assert "not executable" in result.stderr
+    assert not installed.exists()
+
+
+def test_symlinked_hook_is_refused(installation):
+    _, contrib, _, installed, install, _ = installation
+    (contrib / HOOKS / "commit-msg").symlink_to(contrib / HOOKS / "pre-push")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+
+    result = install("--activate")
+    assert result.returncode != 0
+    assert "symlink" in result.stderr
+    assert not installed.exists()
+
+
+def test_checker_matches_upstream_files_with_unusual_names(installation):
+    bob, contrib, _, installed, install, _ = installation
+    write(contrib, f"{HOOKS}/café-hook", "#!/bin/sh\necho unicode\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    assert install("--activate").returncode == 0
+
+    result = _run_checker(installed, contrib, bob)
+    assert result.returncode == 0, result.stdout
