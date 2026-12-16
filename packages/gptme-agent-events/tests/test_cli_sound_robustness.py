@@ -156,7 +156,7 @@ def test_r3_2_non_finite_agent_volume_does_not_crash_sound_loop(tmp_path, monkey
     assert result.exit_code in (0, 2), repr(result.exception)
 
 
-def test_r3_2b_agent_volume_cannot_exceed_volume_ceiling(tmp_path, monkeypatch):
+def _played_volumes(tmp_path, monkeypatch, *args: str) -> tuple[int, list[float]]:
     media = _sounds_dir(tmp_path)
     monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/afplay" if cmd == "afplay" else None)
     spawned: list[list[str]] = []
@@ -167,18 +167,33 @@ def test_r3_2b_agent_volume_cannot_exceed_volume_ceiling(tmp_path, monkeypatch):
 
     monkeypatch.setattr("gptme_agent_events.sound.SoundPlayer._popen", staticmethod(fake_popen))
     result = CliRunner().invoke(
-        main,
-        ["sound", "--sounds-dir", str(media), "--volume", "0.5", "--agent-volume", "bob=-3", "-q"],
-        input=_event_line(agent="bob"),
+        main, ["sound", "--sounds-dir", str(media), *args, "-q"], input=_event_line(agent="bob")
     )
-    if result.exit_code == 2:  # rejected as a usage error: fixed
-        return
-    # A crash before the sink runs also leaves `spawned` empty, so an
-    # `all()` over it would pass vacuously. Require a successful run first.
-    assert result.exit_code == 0, f"sound run failed: {result.output!r}"
-    assert spawned, "no player invocation: cannot verify the volume ceiling"
-    played = [float(cmd[2]) for cmd in spawned]
-    assert all(0.0 <= v <= 1.0 for v in played), f"player volumes out of [0,1]: {spawned}"
+    # afplay -v VOLUME PATH
+    return result.exit_code, [float(cmd[2]) for cmd in spawned]
+
+
+def test_r3_2b_agent_volume_cannot_exceed_volume_ceiling(tmp_path, monkeypatch):
+    code, played = _played_volumes(
+        tmp_path, monkeypatch, "--volume", "0.5", "--agent-volume", "bob=3"
+    )
+    assert code == 0
+    assert played == [1.0]
+
+
+def test_r3_2c_negative_agent_volume_is_a_usage_error(tmp_path, monkeypatch):
+    code, played = _played_volumes(
+        tmp_path, monkeypatch, "--volume", "0.5", "--agent-volume", "bob=-3"
+    )
+    assert code == 2
+    assert played == []
+
+
+def test_r3_2d_nan_base_volume_plays_silently_instead_of_crashing(tmp_path, monkeypatch):
+    # click.FloatRange accepts nan (its bound checks are comparisons).
+    code, played = _played_volumes(tmp_path, monkeypatch, "--volume", "nan")
+    assert code == 0
+    assert played == [0.0]
 
 
 # --------------------------------------------------------------------------
