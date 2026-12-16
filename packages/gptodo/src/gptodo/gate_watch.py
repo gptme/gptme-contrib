@@ -59,15 +59,23 @@ def task_exists_lookup(tasks_dir: Path) -> Callable[[str], bool]:
     ``find_task_file`` walks the whole tree for every id that has no top-level
     file, so a caller checking many ids (``gptodo lint`` over a waiting stock)
     builds this once and reuses it. Names are read on the first call, so the
-    answer reflects the tree at that moment.
+    answer reflects the tree at that moment. A top-level file is checked
+    directly first, as ``find_task_file`` does, so a case-insensitive
+    filesystem matches ``Foo`` to ``foo.md`` the same way in both.
     """
     stems: set[str] | None = None
 
     def exists(task_id: str) -> bool:
         nonlocal stems
+        name = _task_name(task_id)
+        try:
+            if (tasks_dir / f"{name}.md").is_file():
+                return True
+        except OSError:
+            return False
         if stems is None:
             stems = {p.stem for p in tasks_dir.rglob("*.md")}
-        return _task_name(task_id) in stems
+        return name in stems
 
     return exists
 
