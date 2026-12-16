@@ -147,3 +147,111 @@ def test_build_small_corpus_deterministic_and_includes_expected() -> None:
 
     with pytest.raises(ValueError, match="corpus_size must be >= 1"):
         build_small_corpus(lessons, q, corpus_size=0)
+    with pytest.raises(ValueError, match="smaller than the 2 expected"):
+        build_small_corpus(lessons, q, corpus_size=1)
+
+
+def test_cli_modes_json_and_missing_embedder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    import gptme_lessons_extras.retrieval_bench as rb
+
+    class _FakeLesson:
+        def __init__(self, stem: str) -> None:
+            self.path = Path(f"{stem}.md")
+
+    class _FakeResult:
+        def __init__(self, stem: str) -> None:
+            self.lesson = _FakeLesson(stem)
+
+    class _FakeMatcher:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def match(self, lessons: list[object], _ctx: object) -> list[_FakeResult]:
+            # Return first expected-like lesson stem for bm25, empty for hybrid
+            if self.mode == "bm25":
+                return [_FakeResult("measure-before-optimize")]
+            return []
+
+    lessons_dir = tmp_path / "lessons"
+    lessons_dir.mkdir()
+    (lessons_dir / "measure-before-optimize.md").write_text(
+        "# dummy\n", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        rb,
+        "load_gptme_lessons",
+        lambda _d: [
+            _FakeLesson("measure-before-optimize"),
+            _FakeLesson("other-1"),
+            _FakeLesson("other-2"),
+        ],
+    )
+    monkeypatch.setattr(rb, "_build_matcher", lambda mode: _FakeMatcher(mode))
+
+    # --mode bm25 single JSON object
+    rc = main(
+        [
+            "--lessons-dir",
+            str(lessons_dir),
+            "--split",
+            "train",
+            "--mode",
+            "bm25",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    single_out = json.loads(capsys.readouterr().out)
+    assert single_out["split"] == "train"
+    assert "returned_precision" in single_out
+
+    # --mode both returns keyed JSON dict with both modes
+    rc_both = main(
+        [
+            "--lessons-dir",
+            str(lessons_dir),
+            "--split",
+            "train",
+            "--mode",
+            "both",
+            "--json",
+        ]
+    )
+    assert rc_both == 0
+    both_out = json.loads(capsys.readouterr().out)
+    assert set(both_out.keys()) == {"bm25", "hybrid"}
+    assert both_out["bm25"]["mrr"] >= both_out["hybrid"]["mrr"]
+
+    # --small-corpus smaller than max expected in split exits 2
+    with pytest.raises(SystemExit) as exc_small:
+        main(
+            [
+                "--lessons-dir",
+                str(lessons_dir),
+                "--split",
+                "train",
+                "--small-corpus",
+                "2",
+            ]
+        )
+    assert exc_small.value.code == 2
+
+    # Missing embedder in hybrid mode exits 2 cleanly
+    def _no_embedder(mode: str) -> object:
+        if mode == "hybrid":
+            raise RuntimeError("no embedder available")
+        return _FakeMatcher(mode)
+
+    monkeypatch.setattr(rb, "_build_matcher", _no_embedder)
+    with pytest.raises(SystemExit) as exc_emb:
+        main(
+            ["--lessons-dir", str(lessons_dir), "--split", "train", "--mode", "hybrid"]
+        )
+    assert exc_emb.value.code == 2

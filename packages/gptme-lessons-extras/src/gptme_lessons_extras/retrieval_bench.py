@@ -629,14 +629,19 @@ def build_small_corpus(
     """
     if corpus_size < 1:
         raise ValueError(f"corpus_size must be >= 1, got {corpus_size}")
-    if len(lessons) <= corpus_size:
-        return list(lessons)
     expected_set = set(query.expected)
     target = [les for les in lessons if les.path.stem in expected_set]
+    if corpus_size < len(target):
+        raise ValueError(
+            f"corpus_size={corpus_size} is smaller than the {len(target)} expected "
+            f"lessons for {query.qid}"
+        )
+    if len(lessons) <= corpus_size:
+        return list(lessons)
     distractors = [les for les in lessons if les.path.stem not in expected_set]
     need = max(0, corpus_size - len(target))
     if not need or not distractors:
-        return target[:corpus_size]
+        return target
     # Rotate start offset deterministically by qid so queries see varied distractors
     offset = sum(ord(ch) for ch in query.qid) % len(distractors)
     rotated = distractors[offset:] + distractors[:offset]
@@ -718,6 +723,13 @@ def main(argv: list[str] | None = None) -> int:
     selected_queries = tuple(
         q for q in BENCHMARK_QUERIES if args.split == "all" or q.split == args.split
     )
+    if args.small_corpus is not None:
+        max_expected = max((len(q.expected) for q in selected_queries), default=0)
+        if args.small_corpus < max_expected:
+            ap.error(
+                f"--small-corpus must be >= {max_expected} (max expected lessons in "
+                f"split={args.split!r}), got {args.small_corpus}"
+            )
     query_by_prompt = {q.prompt: q for q in selected_queries}
     results_by_mode: dict[str, tuple[RetrievalMetrics, list[dict[str, Any]]]] = {}
 
