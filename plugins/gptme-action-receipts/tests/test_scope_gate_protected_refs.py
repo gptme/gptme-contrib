@@ -262,3 +262,22 @@ def test_git_syntax_the_gate_need_not_model(feature):
     _git(feature, "config", "branch.feat.merge", "refs/heads/master")
     assert _git_rc(feature, "-cpush.default=upstream", "push", "-f", "origin") == 129
     assert _git_rc(feature, "push", "-f", "--repo=origin", "master") != 0
+
+
+@pytest.mark.parametrize("command", ["git push origin", "git push", "git push -f"])
+def test_configured_refspec_that_forces_is_judged(feature, command):
+    """``remote.origin.push=+HEAD:main`` force-updates main with a bare push."""
+    _git(feature, "config", "remote.origin.push", "+HEAD:main")
+    assert _decide(command, feature).violation, command
+
+
+def test_configured_mirror_is_unresolved(feature):
+    _git(feature, "config", "remote.origin.mirror", "true")
+    assert _decide("git push origin", feature).violation
+    assert _decide("git push -f origin", feature).violation
+
+
+def test_unforced_push_is_untouched_by_protected_refs(feature):
+    assert _decide("git push origin", feature).violation is None
+    assert _decide("git push --all origin", feature).violation is None
+    assert _decide("git push origin master", feature).violation is None

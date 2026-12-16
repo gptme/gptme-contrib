@@ -622,6 +622,19 @@ def _default_push_remote(git_args: list[str], branch: str | None) -> str:
     return "origin"
 
 
+def _remote_mirrors(git_args: list[str], remote: str) -> bool:
+    """``remote.<name>.mirror=true`` makes every push a ``--mirror`` one."""
+    value = _git_config(git_args, f"remote.{remote}.mirror")
+    return bool(value) and value[0].lower() in ("true", "yes", "on", "1")
+
+
+def _config_forces_push(git_args: list[str], remote: str | None) -> bool:
+    """A refspec-less push that ``remote.<name>.push`` or ``.mirror`` forces."""
+    remote = remote or _default_push_remote(git_args, _current_branch(git_args))
+    pushes = _git_config(git_args, f"remote.{remote}.push", all_values=True)
+    return _remote_mirrors(git_args, remote) or any(p.startswith("+") for p in pushes)
+
+
 def _default_push_destinations(
     git_args: list[str] | None, remote: str | None, unresolved: str
 ) -> list[str]:
@@ -631,6 +644,8 @@ def _default_push_destinations(
         return [unresolved]
     branch = _current_branch(git_args)
     remote = remote or _default_push_remote(git_args, branch)
+    if _remote_mirrors(git_args, remote):
+        return [_UNRESOLVED.format(f"remote.{remote}.mirror")]
     if _git_config(git_args, f"remote.{remote}.push", all_values=True):
         return [_UNRESOLVED.format(f"remote.{remote}.push refspec")]
     if branch is None:
@@ -678,10 +693,8 @@ def _push_ref_actions(
     global_force = any(_FORCE_FLAG_RE.match(a) for a in args)
     flags = {a for a in args if a.startswith("-")}
     refspecs = positionals[1:]  # the first positional is the remote
-    if _pushes_every_branch(flags):
-        return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
-    if not (global_force or any(r.startswith("+") for r in refspecs)):
-        return []
+    mirror = _has_long_opt(flags, ("--mirror",))
+    forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
     # Where HEAD, a missing refspec or push.default is read from.
     git_args: list[str] | None
     unresolved = where if isinstance(where, str) else _UNRESOLVED.format("directory")
@@ -699,6 +712,12 @@ def _push_ref_actions(
         git_args = None
     else:
         git_args = ["-C", str(where), *config_args]
+    if not (
+        forced or (not refspecs and git_args and _config_forces_push(git_args, remote))
+    ):
+        return []
+    if _pushes_every_branch(flags):
+        return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
     if not refspecs:
         if flags & {"--tags"}:
             return []  # tags only: no branch is rewritten
@@ -739,9 +758,15 @@ def _git_action(
     push URLs), plus one ``force_push_protected_refs`` action per branch it
     rewrites; None if the command is not a force push."""
     acts = _git_repo_action(words, cwd, env)
+    refs = _git_ref_action(words, cwd, env)
     if acts is None:
-        return None
-    return acts + _git_ref_action(words, cwd, env)
+        if not refs:
+            return None
+        # Forced by git config (``remote.<name>.push=+...``, ``.mirror``).
+        acts = _git_repo_action(words, cwd, env, assume_forced=True)
+        if acts is None:
+            return None
+    return acts + refs
 
 
 def _git_ref_action(
@@ -820,7 +845,7 @@ def _push_context(
 
 
 def _git_repo_action(
-    words: list[str], cwd: Cwd, env: dict[str, str]
+    words: list[str], cwd: Cwd, env: dict[str, str], assume_forced: bool = False
 ) -> list[tuple[str, str | None]] | None:
     """One action per repo a force push reaches (a remote can have several
     push URLs); None if the command is not a force push."""
@@ -860,6 +885,7 @@ def _git_repo_action(
     )
     # ``--mirror`` overwrites every remote ref without ``-f``; with protected
     # refs configured it is judged like a force push.
+    forced = forced or assume_forced
     forced = forced or (_REFS_ENABLED.get() and _has_long_opt(args, ("--mirror",)))
     if not forced:
         return None
