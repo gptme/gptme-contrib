@@ -100,8 +100,8 @@ the session's own hook:
 
 A session counts as live while `pid` is a running process. A record that
 exists but cannot be read, or is not a JSON object, counts as **closed**
-(nobody may queue), never as open: on the next registration it is moved to
-`registry/<harness>/quarantine/` and replaced by a record that allows nobody,
+(nobody may queue), never as open: on the next registration it is copied to
+`registry/<harness>/quarantine/` and atomically replaced by a record that allows nobody,
 until someone deletes that record on purpose. Readers skip registry files with
 the wrong shape or field types instead of failing. On `SessionEnd` the
 record is deleted, or kept with `status: "ended"` when it has an allowlist, so

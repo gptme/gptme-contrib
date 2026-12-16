@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -369,9 +370,12 @@ def _next_policy(
 
 
 def _quarantine(path: Path) -> None:
+    """Keep a COPY of a bad registry record. The original stays in place (and
+    reads as closed) until the caller replaces it atomically, so there is never
+    a moment with no record, which would read as open to all."""
     target = _dir(*path.parent.relative_to(state_root()).parts, "quarantine")
     try:
-        path.rename(target / f"{path.name}.{time.time_ns()}")
+        shutil.copyfile(path, target / f"{path.name}.{time.time_ns()}")
     except OSError:
         pass
 
@@ -386,8 +390,9 @@ def _register(harness: str, payload: dict, status: str) -> None:
         rec = stored_rec
     elif exists:
         # An existing record we cannot read may have held an allowlist: never
-        # fall back to open. Keep the bad file aside and register with nobody
-        # allowed until the record is deleted on purpose.
+        # fall back to open. Copy the bad file aside, then replace it in one
+        # os.replace with a record that allows nobody, until it is deleted on
+        # purpose; readers see the bad (closed) record or the new one, never none.
         _quarantine(path)
         rec = {
             "started_at": time.time(),

@@ -731,3 +731,29 @@ def test_junk_registry_files_do_not_break_listing(inbox_state, cc_home):
 )
 def test_hook_ignores_malformed_payloads(inbox_state, payload):
     assert inbox.hook("codex", payload) == ""
+
+
+def test_quarantine_never_leaves_the_session_open(inbox_state, monkeypatch):
+    """A reader that runs between copying the bad record aside and writing the
+    replacement still sees nobody allowed: there is no moment without a record."""
+    reg = inbox_state / "registry" / "codex"
+    reg.mkdir(parents=True)
+    (reg / "th-1.json").write_text(
+        '{"version": 1, "allowed_senders": ["erik"'
+    )  # truncated
+    seen: list = []
+    real = inbox._quarantine
+
+    def paused_after_copy(path):
+        real(path)
+        # The interleaved reader: what a concurrent enqueue or drain would see.
+        seen.append(inbox.allowed_senders("codex", "th-1"))
+        with pytest.raises(PermissionError):
+            inbox.enqueue("codex", "th-1", "sneaking in", sender="mallory")
+
+    monkeypatch.setattr(inbox, "_quarantine", paused_after_copy)
+    monkeypatch.delenv(inbox.ALLOWED_SENDERS_ENV, raising=False)
+    _hook("UserPromptSubmit")
+    assert seen == [set()]
+    assert inbox.allowed_senders("codex", "th-1") == set()  # and after the replacement
+    assert len(list((reg / "quarantine").iterdir())) == 1
