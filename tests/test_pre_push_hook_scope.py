@@ -1880,6 +1880,8 @@ def test_live_tip_lookup_never_prompts_over_ssh(
         "MASS_DELETE_COMMIT_RANGE_LIMIT": "2",
         "MASS_DELETE_THRESHOLD": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        # A host /etc/gitconfig core.sshCommand would bypass the fake ssh.
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_SSH_COMMAND": "",
         "GIT_SSH": "",
         "GIT_SSH_VARIANT": "",
@@ -1928,6 +1930,8 @@ def test_live_tip_lookup_options_beat_conflicting_user_options(
         "MASS_DELETE_COMMIT_RANGE_LIMIT": "2",
         "MASS_DELETE_THRESHOLD": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        # A host /etc/gitconfig core.sshCommand would bypass the fake ssh.
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_SSH_COMMAND": "",
         "GIT_SSH": "",
         "GIT_SSH_VARIANT": "",
