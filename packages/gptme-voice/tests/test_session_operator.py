@@ -192,3 +192,25 @@ async def test_operator_retains_hangup_but_no_workspace_tools(call):
     assert (await bridge.handle_function_call("hangup", {}))[
         "status"
     ] == "not_supported"
+
+
+@pytest.mark.asyncio
+async def test_failed_preview_retires_id_and_allows_redraft(call):
+    op, frames, queued, _ = call
+    emit = op.emit
+
+    async def broken(text):
+        await emit(text)
+        raise ConnectionError("preview not acknowledged")
+
+    await op.tool("session_list", {})
+    args = {"title": "Amber", "message": "hello"}
+    op.emit = broken
+    assert "error" in await op.tool("session_draft", args)
+    op.emit = emit
+    assert "status" in await op.tool("session_draft", args)
+    assert frames[0]["id"] != frames[1]["id"]
+    await op.decide({"id": frames[0]["id"], "approve": True})
+    queued.assert_not_called()
+    await op.decide({"id": frames[1]["id"], "approve": True})
+    queued.assert_called_once()

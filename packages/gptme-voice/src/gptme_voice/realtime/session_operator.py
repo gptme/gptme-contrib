@@ -222,19 +222,26 @@ class SessionOperator:
         ):
             return {"error": "Cannot draft; check target, content and pending requests"}
         nonce = secrets.token_hex(16)
-        self.draft = (nonce, slot, message, time.monotonic() + 60)
-        await self.emit(
-            json.dumps(
-                dict(
-                    type="session_draft",
-                    id=nonce,
-                    owner=self.owner,
-                    host=self.host,
-                    target=f"{self._title(s)} ({s.harness})",
-                    message=message,
+        # Install before the await so an immediate click can consume it.
+        pending = (nonce, slot, message, time.monotonic() + 60)
+        self.draft = pending
+        try:
+            await self.emit(
+                json.dumps(
+                    dict(
+                        type="session_draft",
+                        id=nonce,
+                        owner=self.owner,
+                        host=self.host,
+                        target=f"{self._title(s)} ({s.harness})",
+                        message=message,
+                    )
                 )
             )
-        )
+        except (Exception, asyncio.CancelledError):
+            if self.draft is pending:
+                self.draft = None
+            raise
         return {"status": "awaiting device confirmation; not sent"}
 
     def _queue(self, slot: int, message: str) -> str:
