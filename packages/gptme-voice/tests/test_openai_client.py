@@ -1716,6 +1716,33 @@ def test_reply_over_its_audio_budget_is_cancelled_once() -> None:
     asyncio.run(_exercise())
 
 
+def test_reply_budget_cancels_before_audio_delivery() -> None:
+    """A blocked audio sink must not delay the cancel for the crossing chunk."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        cancel_seen_at_delivery: list[bool] = []
+
+        def on_audio(_data: bytes) -> None:
+            cancel_seen_at_delivery.append(
+                any(e["type"] == "response.cancel" for e in fake_ws.sent)
+            )
+
+        client = OpenAIRealtimeClient(api_key="test-key", on_audio=on_audio)
+        client._ws = fake_ws
+        client.max_reply_audio_bytes = 10
+        await client._handle_event({"type": "response.created"})
+        await client._handle_event(
+            {
+                "type": "response.output_audio.delta",
+                "delta": base64.b64encode(b"\x00" * 12).decode(),
+            }
+        )
+        assert cancel_seen_at_delivery == [True]
+
+    asyncio.run(_exercise())
+
+
 def test_reply_budget_is_off_by_default() -> None:
     async def _exercise() -> None:
         fake_ws = _FakeWebSocket()

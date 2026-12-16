@@ -1570,9 +1570,11 @@ class OpenAIRealtimeClient:
         # Audio output chunk (handle both old and new event names)
         if event_type in ("response.audio.delta", "response.output_audio.delta"):
             audio_data = base64.b64decode(event.get("delta", ""))
+            # Enforce the budget before delivery, so a slow or blocked audio
+            # sink cannot delay the cancel for the chunk that crosses it.
+            await self._enforce_reply_budget(len(audio_data))
             if self.on_audio:
                 await self._call_callback(self.on_audio, audio_data)
-            await self._enforce_reply_budget(len(audio_data))
 
         # Audio output finished
         elif event_type in ("response.audio.done", "response.output_audio.done"):
