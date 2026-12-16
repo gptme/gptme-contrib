@@ -332,25 +332,14 @@ class TweetDraft:
 
     def record_review(self, review_result) -> None:
         """Keep the editor's decision and evidence across edits and queue moves."""
+        from twitter.editorial import review_record
+
         self.review_history.append(
-            {
-                "reviewed_at": datetime.now().isoformat(),
-                "content_digest": draft_content_digest(
-                    self.text, self.thread, self.type
-                ),
-                "text": self.text,
-                "thread": list(self.thread),
-                "editorial_decision": getattr(
-                    review_result, "editorial_decision", "rework"
-                ),
-                "recommendation": review_result.recommendation,
-                "reasoning": getattr(review_result, "reasoning", ""),
-                "improvements": review_result.improvements,
-                "criteria_results": {
-                    key: {"passed": result.passed, "notes": result.notes}
-                    for key, result in review_result.criteria_results.items()
-                },
-            }
+            review_record(
+                self,
+                review_result,
+                draft_content_digest(self.text, self.thread, self.type),
+            )
         )
 
     def to_dict(self) -> Dict[str, Any]:
