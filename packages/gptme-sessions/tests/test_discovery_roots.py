@@ -234,3 +234,29 @@ def test_root_glob_skips_files_and_explicit_file_is_a_usage_error(tmp_path: Path
     )
     assert result.exit_code == 2
     assert "not a directory" in result.output
+
+
+def test_root_with_glob_characters_in_name_is_literal(tmp_path: Path) -> None:
+    """``--root gptme=/runs/[exp1]`` names a real directory; glob syntax must not eat it."""
+    runs = tmp_path / "runs" / "[exp1]"
+    conv = _gptme_conv(runs, f"{TODAY.isoformat()}-dated")
+    spec = f"gptme={runs}"
+    assert parse_root_specs([spec]) == {"gptme": [runs]}
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--sessions-dir",
+            str(tmp_path / "store"),
+            "discover",
+            "--harness",
+            "gptme",
+            "--json",
+            "--root",
+            spec,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert conv.name in result.output
+    # a pattern that is not an existing directory is still a glob
+    assert parse_root_specs([f"gptme={tmp_path}/runs/[[]exp1]"]) == {"gptme": [runs]}

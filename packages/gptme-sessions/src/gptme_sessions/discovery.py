@@ -1356,7 +1356,11 @@ def parse_root_specs(specs: Sequence[str]) -> dict[str, list[Path]]:
                 f"unknown harness {harness!r} in {spec!r}; choose from {', '.join(ROOT_HARNESSES)}"
             )
         pattern = os.path.expanduser(raw.strip())
-        if any(ch in pattern for ch in "*?["):
+        if os.path.isdir(pattern):
+            # An existing directory is literal, even if its name has glob
+            # characters (``/runs/[exp1]``); glob semantics would miss it.
+            paths = [Path(pattern)]
+        elif any(ch in pattern for ch in "*?["):
             # A glob can also match stray files (notes, logs): roots are dirs.
             paths = [Path(m) for m in sorted(glob.glob(pattern)) if os.path.isdir(m)]
         elif os.path.isfile(pattern):
