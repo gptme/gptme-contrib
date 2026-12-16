@@ -1,6 +1,8 @@
 """Tests for gateway mode: ticket redemption, heartbeat, tenant isolation."""
 
 import asyncio
+import dataclasses
+import hashlib
 import json
 
 import httpx
@@ -41,7 +43,9 @@ def test_redeem_ticket_posts_the_ticket_with_the_service_token() -> None:
         async with _client(handler) as c:
             return await gw.redeem_ticket("http://fo/redeem", "svc", "t1", client=c)
 
-    assert asyncio.run(_run()) == _CALL
+    assert asyncio.run(_run()) == dataclasses.replace(
+        _CALL, call_id=gw.call_id_for_ticket("t1")
+    )
     assert json.loads(seen[0].content) == {"ticket": "t1"}
     assert seen[0].headers["authorization"] == "Bearer svc"
     assert "inst-tok" not in repr(_CALL)
@@ -274,10 +278,267 @@ def test_redeem_requires_a_call_id_when_usage_is_reported() -> None:
                 "http://fo/redeem", "svc", "t1", require_call_id=require, client=c
             )
 
+    t1_id = gw.call_id_for_ticket("t1")
     with pytest.raises(gw.TicketRejected):
         asyncio.run(_run(body, True))
-    assert asyncio.run(_run({**body, "callId": "call-9"}, True)).call_id == "call-9"
-    assert asyncio.run(_run(body, False)).call_id is None
+    assert asyncio.run(_run({**body, "callId": t1_id}, True)).call_id == t1_id
+    # Without usage reporting the call still carries the derived id.
+    assert asyncio.run(_run(body, False)).call_id == t1_id
+    with pytest.raises(gw.TicketRejected) as mismatch:
+        asyncio.run(_run({**body, "callId": "call-9"}, False))
+    assert mismatch.value.call_id == t1_id  # redeem succeeded: release it
+
+
+def test_call_id_is_the_sha256_of_the_ticket_hex_string() -> None:
+    ticket = "9f" * 32
+    assert gw.call_id_for_ticket(ticket) == hashlib.sha256(ticket.encode()).hexdigest()
+    assert (
+        gw.call_id_for_ticket(ticket)
+        != hashlib.sha256(bytes.fromhex(ticket)).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    ("response", "released"),
+    [
+        (httpx.Response(403), False),  # refused: nothing was admitted
+        (httpx.Response(404), False),
+        (httpx.Response(408), True),  # timed out after admission is possible
+        (httpx.Response(429), True),  # throttled response is not a ticket refusal
+        (httpx.Response(503), True),  # may have committed before failing
+        (httpx.Response(200, content=b"not json"), True),
+        (httpx.Response(200, json={"instanceUrl": "https://i"}), True),
+        (httpx.ReadTimeout("slow"), True),
+    ],
+)
+def test_redeem_failure_names_the_call_to_release_only_if_it_may_be_admitted(
+    response: httpx.Response | Exception, released: bool
+) -> None:
+    def handler(_r: httpx.Request) -> httpx.Response:
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    async def _run() -> None:
+        async with _client(handler) as c:
+            await gw.redeem_ticket("http://fo/redeem", "svc", "t1", client=c)
+
+    with pytest.raises(gw.TicketRejected) as rejected:
+        asyncio.run(_run())
+    assert rejected.value.call_id == (gw.call_id_for_ticket("t1") if released else None)
+
+
+def test_end_url_defaults_to_the_usage_sibling() -> None:
+    usage = "http://fleet-operator:8080/internal/voice/usage"
+    assert gw.end_url_for("", usage) == "http://fleet-operator:8080/internal/voice/end"
+    assert gw.end_url_for("http://x/end", usage) == "http://x/end"
+    assert gw.end_url_for("", "http://x/bill") == ""
+    assert gw.end_url_for("", "") == ""
+
+
+def _report_end(handler, **kwargs) -> bool:
+    async def _run() -> bool:
+        async with _client(handler) as c:
+            return await gw.report_call_end(
+                "http://fo/end", "svc", "call-1", client=c, retry_delay=0, **kwargs
+            )
+
+    return asyncio.run(_run())
+
+
+def test_report_call_end_retries_5xx_and_transport_errors_until_a_200() -> None:
+    seen: list[httpx.Request] = []
+    answers: list[httpx.Response | Exception] = [
+        httpx.Response(503),
+        httpx.ConnectError("down"),
+        httpx.Response(429),
+        httpx.Response(200, json={"status": "cancelled"}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    assert _report_end(handler) is True
+    assert len(seen) == 4
+    assert all(json.loads(r.content) == {"callId": "call-1"} for r in seen)
+    assert seen[0].headers["authorization"] == "Bearer svc"
+
+
+def test_report_call_end_stops_on_a_refusal() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(404)
+
+    assert _report_end(handler) is False
+    assert len(seen) == 1
+
+
+def test_report_call_end_gives_up_after_its_retry_window() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(502)
+
+    assert _report_end(handler, retry_for=0) is False
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome", ["conversation_unloaded", "setup_failed", "redeem_timeout"]
+)
+def test_gateway_releases_the_call_however_it_ends(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, outcome: str
+) -> None:
+    server = _gateway_server(monkeypatch, tmp_path)
+    server.gateway_usage_url = "http://fleet-operator/internal/voice/usage"
+    server.gateway_end_url = "http://fleet-operator/internal/voice/end"
+    call = dataclasses.replace(_USAGE_CALL, call_id=gw.call_id_for_ticket("t1"))
+    released: list[tuple[str, str, str]] = []
+
+    async def _redeem(*_a, **_k) -> gw.GatewayCall:
+        if outcome == "redeem_timeout":
+            raise gw.TicketRejected("redeem failed", call_id=call.call_id)
+        return call
+
+    async def _fetch(*_a, **_k):
+        if outcome == "setup_failed":
+            raise ConnectionError("instance unreachable")
+        return ConversationContext(
+            instructions=None, workspace=None, workspace_known=False, loaded=False
+        )
+
+    monkeypatch.setattr(gw, "redeem_ticket", _redeem)
+    monkeypatch.setattr(gw, "schedule_call_end", lambda *a: released.append(a))
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.fetch_conversation_context", _fetch
+    )
+    monkeypatch.setattr(
+        server,
+        "_make_client",
+        lambda *_a, **_k: pytest.fail("no provider session for this call"),
+    )
+    asyncio.run(server.handle_browser_websocket(_ClosingSocket({"ticket": "t1"})))
+    assert released == [(server.gateway_end_url, "svc", call.call_id)]
+
+
+@pytest.mark.parametrize(
+    "failure", ["cancelled", "invalid_url", "http_408", "http_429"]
+)
+@pytest.mark.parametrize("billed", [False, True])
+def test_gateway_releases_when_redemption_is_interrupted_or_unusable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, failure: str, billed: bool
+) -> None:
+    server = _gateway_server(monkeypatch, tmp_path)
+    server.gateway_usage_url = (
+        "http://fleet-operator/internal/voice/usage" if billed else ""
+    )
+    server.gateway_end_url = "http://fleet-operator/internal/voice/end"
+    ticket = "9f" * 32
+    call_id = gw.call_id_for_ticket(ticket)
+    released: list[tuple] = []
+    real_redeem = gw.redeem_ticket
+    websocket = _ClosingSocket({"ticket": ticket})
+
+    async def _run() -> None:
+        admitted = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url == server.gateway_redeem_url
+            assert json.loads(request.content) == {"ticket": ticket}
+            assert request.headers["authorization"] == "Bearer svc"
+            # Admission has happened, but the response may not arrive intact.
+            admitted.set()
+            if failure == "cancelled":
+                await asyncio.Event().wait()
+            if failure.startswith("http_"):
+                return httpx.Response(int(failure.removeprefix("http_")))
+            return httpx.Response(
+                200,
+                json={
+                    "instanceUrl": "https://[",
+                    "instanceToken": "x",
+                    "conversationId": "c",
+                    "callId": call_id,
+                },
+            )
+
+        async with _client(handler) as client:
+
+            async def redeem(*args, **kwargs):
+                return await real_redeem(*args, **kwargs, client=client)
+
+            monkeypatch.setattr(gw, "redeem_ticket", redeem)
+            monkeypatch.setattr(gw, "schedule_call_end", lambda *a: released.append(a))
+            task = asyncio.create_task(server.handle_browser_websocket(websocket))
+            await asyncio.wait_for(admitted.wait(), timeout=1)
+            if failure == "cancelled":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+                assert websocket.close_code == 1008
+
+    asyncio.run(_run())
+    assert not websocket.accepted
+    assert released == [(server.gateway_end_url, "svc", call_id)]
+
+
+def test_gateway_does_not_release_a_refused_ticket(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    server = _gateway_server(monkeypatch, tmp_path)
+    server.gateway_end_url = "http://fleet-operator/internal/voice/end"
+    released: list[tuple] = []
+
+    async def _redeem(*_a, **_k) -> gw.GatewayCall:
+        raise gw.TicketRejected("redeem refused: HTTP 403")
+
+    monkeypatch.setattr(gw, "redeem_ticket", _redeem)
+    monkeypatch.setattr(gw, "schedule_call_end", lambda *a: released.append(a))
+    asyncio.run(server.handle_browser_websocket(_ClosingSocket({"ticket": "t1"})))
+    assert released == []
+
+
+def test_schedule_call_end_dedupes_and_caps_pending_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A redeem outage turns every arbitrary ?ticket= into a release: bound it."""
+    started: list[str] = []
+
+    async def _run() -> None:
+        gate = asyncio.Event()
+
+        async def _report(url: str, token: str, call_id: str, **_k) -> bool:
+            started.append(call_id)
+            await gate.wait()
+            return True
+
+        monkeypatch.setattr(gw, "report_call_end", _report)
+        monkeypatch.setattr(gw, "MAX_PENDING_ENDS", 3)
+        gw._pending_ends.clear()
+        for cid in ["a", "a", "b", "c", "d", "e"]:
+            gw.schedule_call_end("http://op/end", "svc", cid)
+        await asyncio.sleep(0)
+        assert sorted(gw._pending_ends) == ["a", "b", "c"]  # "a" once; d, e dropped
+        assert sorted(started) == ["a", "b", "c"]
+        gate.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert gw._pending_ends == {}
+        gw.schedule_call_end("http://op/end", "svc", "d")  # capacity is back
+        assert list(gw._pending_ends) == ["d"]
+        gate.set()
+        await asyncio.sleep(0)
+
+    asyncio.run(_run())
 
 
 def test_usage_counts_splits_audio_and_text_and_tolerates_totals_only() -> None:
@@ -425,7 +686,18 @@ def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
     redeem_kwargs: list[dict] = []
     reporters: list[gw.UsageReporter] = []
     closed: list[bool] = []
-    client = _FakeRealtimeClient()
+    lifecycle: list[str] = []
+    server.gateway_end_url = "http://fleet-operator/internal/voice/end"
+
+    class _ConnectedClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            lifecycle.append("connected")
+
+        async def disconnect(self, **kwargs) -> None:
+            lifecycle.append("disconnected")
+            await super().disconnect(**kwargs)
+
+    client = _ConnectedClient()
 
     async def _redeem(*_a, **kwargs) -> gw.GatewayCall:
         redeem_kwargs.append(kwargs)
@@ -446,7 +718,14 @@ def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
 
         async def aclose(self, timeout: float = gw.USAGE_FLUSH_SECONDS) -> None:
             closed.append(True)
+            await super().aclose(timeout)
+            lifecycle.append("usage_flushed")
 
+    def _release(url, token, call_id):
+        assert (url, token, call_id) == (server.gateway_end_url, "svc", "call-1")
+        lifecycle.append("released")
+
+    monkeypatch.setattr(gw, "schedule_call_end", _release)
     monkeypatch.setattr(gw, "redeem_ticket", _redeem)
     monkeypatch.setattr(gw, "heartbeat", lambda *_a: asyncio.sleep(3600))
     monkeypatch.setattr(gw, "UsageReporter", _RecordingReporter)
@@ -464,6 +743,8 @@ def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
     (reporter,) = reporters
     assert client.on_response_usage == reporter.report
     assert closed == [True]  # flushed at call end
+    assert json.loads(websocket.text_messages[0])["type"] == "ready"
+    assert lifecycle == ["connected", "disconnected", "usage_flushed", "released"]
 
     # Billing ends the call: the browser learns why before the close.
     asyncio.run(reporter._on_end(gw.REASON_CREDITS))

@@ -44,6 +44,7 @@ from ..rag import (
 )
 from ..vision import VisionSessionBridge, vision_tool_schema
 from . import browser_call, sounds
+from . import gateway as _gw
 from .audio import AudioConverter
 from .browser_call import (  # noqa: F401 - re-exported: /local and tests use them
     _is_probe_call,
@@ -956,6 +957,11 @@ class VoiceServer:
         self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
         # Where each reply's provider usage is reported for billing.
         self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
+        # Where a call's credit hold is released when it ends (gateway.py).
+        self.gateway_end_url = _gw.end_url_for(
+            _get_config_env("GPTME_VOICE_GATEWAY_END_URL") or "",
+            self.gateway_usage_url,
+        )
         # Resume token -> the gateway call it rejoins (see resumable.py).
         self.gateway_resumes: dict[str, ResumableSocket] = {}
         self.state_dir = Path(

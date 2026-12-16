@@ -145,20 +145,50 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     lost its connection rejoins with ``?resume=`` instead; see
     :mod:`gptme_voice.realtime.resumable`.
     """
+    if not server.gateway_redeem_url:
+        await _handle_browser_call(server, websocket, None)
+        return
+    query_params = getattr(websocket, "query_params", {}) or {}
+    if resume_token := str(query_params.get("resume") or ""):
+        await _rejoin(server, websocket, resume_token)
+        return
+    gateway = await _redeem_or_close(server, websocket)
+    if gateway is None:
+        return
+    try:
+        await _handle_browser_call(server, websocket, gateway)
+    finally:
+        # After the call's own teardown (usage flushed): release its hold,
+        # however it ended. Not awaited: the release may retry for a while.
+        _schedule_call_end(server, gateway.call_id)
+
+
+def _schedule_call_end(server: VoiceServer, call_id: str | None) -> None:
+    if not call_id:
+        return
+    if not server.gateway_end_url:
+        if server.gateway_usage_url:  # billed, so the call holds credits
+            _srv.logger.warning(
+                "Gateway call %s: GPTME_VOICE_GATEWAY_END_URL unset, its hold is "
+                "not released",
+                call_id,
+            )
+        return
+    _gw.schedule_call_end(server.gateway_end_url, server.gateway_token, call_id)
+
+
+async def _handle_browser_call(
+    server: VoiceServer, websocket, gateway: _gw.GatewayCall | None
+) -> None:
     headers = getattr(websocket, "headers", None) or {}
-    gateway: _gw.GatewayCall | None = None
-    if server.gateway_redeem_url:
-        query_params = getattr(websocket, "query_params", {}) or {}
-        if resume_token := str(query_params.get("resume") or ""):
-            await _rejoin(server, websocket, resume_token)
-            return
-        gateway = await _redeem_or_close(server, websocket)
-        if gateway is None:
-            return
     # Bytes: compare_digest raises TypeError on non-ASCII str arguments.
-    elif server.browser_secret and not hmac.compare_digest(
-        str(headers.get(_srv._BROWSER_SECRET_HEADER, "")).encode(),
-        server.browser_secret.encode(),
+    if (
+        gateway is None
+        and server.browser_secret
+        and not hmac.compare_digest(
+            str(headers.get(_srv._BROWSER_SECRET_HEADER, "")).encode(),
+            server.browser_secret.encode(),
+        )
     ):
         _srv.logger.warning(
             "Rejecting /voice client %s: missing or wrong sidecar secret",
@@ -625,19 +655,28 @@ async def _redeem_or_close(server: VoiceServer, websocket) -> _gw.GatewayCall | 
         await websocket.close(code=1011)
         return None
     query_params = getattr(websocket, "query_params", {}) or {}
+    ticket = str(query_params.get("ticket") or "")
     try:
         return await _gw.redeem_ticket(
             server.gateway_redeem_url,
             server.gateway_token,
-            str(query_params.get("ticket") or ""),
+            ticket,
             require_call_id=bool(server.gateway_usage_url),
         )
+    except asyncio.CancelledError:
+        # Admission may have committed before cancellation lost the response.
+        # Keep cancellation intact, but release the id known before redeem.
+        if ticket:
+            _schedule_call_end(server, _gw.call_id_for_ticket(ticket))
+        raise
     except _gw.TicketRejected as exc:
         _srv.logger.warning(
             "Rejecting /voice client %s: %s",
             _srv._websocket_peer_host(websocket) or "unknown",
             exc,
         )
+        # Redeem may have admitted the call before failing: release it.
+        _schedule_call_end(server, exc.call_id)
         await websocket.close(code=1008)
         return None
 
