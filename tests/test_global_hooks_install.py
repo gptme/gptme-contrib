@@ -1163,6 +1163,21 @@ def test_drop_session_hook_accepts_a_manifest_without_a_recorded_namespace(
     assert result.returncode == 0, result.stderr
 
 
+def test_drop_session_hook_keeps_trailing_whitespace_in_the_recorded_workspace(
+    installation, tmp_path
+):
+    """`read` must not strip a workspace path that ends in a space."""
+    bob, _, _, _, install, _ = installation
+    spaced = tmp_path / "bob "
+    bob.rename(spaced)
+    assert (
+        install("--session-hook-ref", "HEAD", "--activate", workspace=spaced).returncode
+        == 0
+    )
+    result = install("--drop-session-hook", workspace=spaced)
+    assert result.returncode == 0, result.stderr
+
+
 def test_drop_session_hook_refuses_a_ref_namespace_the_overlay_did_not_use(
     installation,
 ):

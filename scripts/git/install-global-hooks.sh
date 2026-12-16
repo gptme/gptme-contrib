@@ -240,7 +240,7 @@ print(hook.get("ref_namespace", ""))' "$INSTALL_ROOT/manifest.json") \
         || die "cannot read the recorded session hook from $INSTALL_ROOT/manifest.json"
     # Manifests written before ref_namespace was recorded print one line; the
     # second read then hits EOF, which must not trip set -e.
-    { read -r recorded_repo || true; read -r recorded_ns || true; } <<< "$recorded"
+    { IFS= read -r recorded_repo || true; IFS= read -r recorded_ns || true; } <<< "$recorded"
     [ -z "$recorded_repo" ] || [ "$recorded_repo" = "$WORKSPACE_DIR" ] \
         || die "recorded session hook comes from $recorded_repo, not ${WORKSPACE_DIR:-(no workspace)}: pass --workspace $recorded_repo"
     [ -z "$recorded_ns" ] || [ "$recorded_ns" = "$REF_NAMESPACE" ] \
