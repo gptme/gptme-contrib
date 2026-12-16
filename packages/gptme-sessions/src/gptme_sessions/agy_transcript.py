@@ -11,7 +11,10 @@ import re
 from .agy import is_agy_wrapper_meta
 from .transcript import NormalizedMessage
 
-_USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+# Anchored to the start so a turn that merely mentions the tags is not mistaken
+# for a wrapped one; greedy so a request that quotes ``</USER_REQUEST>`` keeps
+# its tail (the capture runs to the last closing tag).
+_USER_REQUEST = re.compile(r"\A\s*<USER_REQUEST>(.*)</USER_REQUEST>", re.DOTALL)
 
 
 def unwrap_user_request(content: str) -> str:
@@ -20,10 +23,11 @@ def unwrap_user_request(content: str) -> str:
     agy wraps each typed request and appends harness metadata
     (``<ADDITIONAL_METADATA>``, the local time and so on). The wrapper and that
     metadata are dropped so the turn compares with other harnesses' user turns.
-    Unwrapped content passes through unchanged.
+    Only a turn that starts with the wrapper is unwrapped; anything else, including
+    text that merely quotes the tags, passes through unchanged.
     """
-    match = _USER_REQUEST.search(content)
-    return match.group(1) if match else content
+    match = _USER_REQUEST.match(content)
+    return match.group(1).strip() if match else content
 
 
 def normalize_agy(msgs: list[dict]) -> list[NormalizedMessage]:

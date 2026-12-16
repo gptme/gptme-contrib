@@ -143,9 +143,30 @@ WRAPPED = (
 )
 
 
+QUOTED = "Explain <USER_REQUEST>hello</USER_REQUEST> and fix the parser"
+WRAPPED_WITH_TAG = (
+    "<USER_REQUEST>\nwhy is </USER_REQUEST> sent? fix it\n</USER_REQUEST>\n"
+    "<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"
+)
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
-    [(WRAPPED, "fix the parser"), ("fix the parser", "fix the parser")],
+    [
+        (WRAPPED, "fix the parser"),
+        ("fix the parser", "fix the parser"),
+        # A plain turn that only mentions the tags is not a wrapped one.
+        (
+            "why does agy send <USER_REQUEST>x</USER_REQUEST>? please fix it",
+            "why does agy send <USER_REQUEST>x</USER_REQUEST>? please fix it",
+        ),
+        # A wrapped request that quotes the closing tag keeps its tail.
+        (
+            "<USER_REQUEST>\nexplain </USER_REQUEST> handling in agy\n</USER_REQUEST>\n"
+            "<ADDITIONAL_METADATA>\nx\n</ADDITIONAL_METADATA>",
+            "explain </USER_REQUEST> handling in agy",
+        ),
+    ],
 )
 def test_unwrap_user_request(raw: str, expected: str):
     assert unwrap_user_request(raw) == expected
