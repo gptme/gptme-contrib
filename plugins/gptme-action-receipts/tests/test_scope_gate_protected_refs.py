@@ -34,6 +34,9 @@ def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         )
     )
     monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    # Destination resolution reads git config: keep the host's out of the tests.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "feat", str(repo)], check=True)
@@ -86,6 +89,10 @@ def test_pr_branch_force_push_passes(feature, command):
         "git push -f origin $BRANCH",  # unknown destination: fail closed
         "git push --force --all origin",
         "git push --mirror -f origin",
+        "git push -f --branches origin",  # git >= 2.42 alias of --all
+        "git push -f --bran origin",  # git accepts unambiguous abbreviations
+        "git push -f --al origin",
+        "git push -f --mir origin",
         "git -C {repo} push -f origin master",
         "cd {repo} && git push -f origin master",
         "bash -c 'git push -f origin master'",
@@ -177,3 +184,54 @@ def test_warn_mode_reports_but_does_not_block(feature, tmp_path, monkeypatch):
     decision = _decide("git push -f origin master", feature)
     assert decision.violation and "protected branch" in decision.violation
     assert decision.action == "warn"
+
+
+def test_command_line_config_overrides_saved_destination(feature):
+    """``git -c push.default=upstream push`` updates the tracked branch."""
+    _git(feature, "config", "push.default", "simple")
+    _git(feature, "config", "branch.feat.remote", "origin")
+    _git(feature, "config", "branch.feat.merge", "refs/heads/master")
+    assert _decide("git push -f origin", feature).violation is None
+    assert _decide("git -c push.default=upstream push -f origin", feature).violation
+    assert _decide(
+        f"git -C {feature} -c push.default=upstream push -f origin", feature
+    ).violation
+    assert _decide(
+        "git -c remote.origin.push=refs/heads/*:refs/heads/* push -f origin", feature
+    ).violation
+
+
+def test_explicit_head_pushes_current_branch_not_upstream(feature):
+    """Bare ``HEAD`` is the current branch under its own name on the remote."""
+    _git(feature, "checkout", "-q", "-b", "master")
+    _git(feature, "config", "push.default", "upstream")
+    _git(feature, "config", "branch.master.remote", "origin")
+    _git(feature, "config", "branch.master.merge", "refs/heads/feat")
+    assert _decide("git push -f origin HEAD", feature).violation
+    assert _decide("git push origin +HEAD", feature).violation
+    assert _decide("git push -f", feature).violation is None  # upstream is feat
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["branch.feat.pushRemote", "branch.feat.remote", "remote.pushDefault"],
+)
+def test_selected_push_remote_refspecs_are_checked(feature, setting):
+    """With no remote on the command line git picks one; its refspecs apply."""
+    _git(feature, "remote", "add", "review", "https://github.com/gptme/gptme.git")
+    _git(feature, "config", setting, "review")
+    _git(feature, "config", "remote.review.push", "+HEAD:master")
+    assert _decide("git push -f", feature).violation
+    assert _decide("git push -f origin", feature).violation is None  # explicit remote
+
+
+def test_environment_config_overrides_saved_destination(feature):
+    """``GIT_CONFIG_COUNT`` settings reach ``git push`` like ``-c`` does."""
+    _git(feature, "config", "branch.feat.remote", "origin")
+    _git(feature, "config", "branch.feat.merge", "refs/heads/master")
+    cmd = (
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default "
+        "GIT_CONFIG_VALUE_0=upstream git push -f origin"
+    )
+    assert _decide(cmd, feature).violation
+    assert _decide("git push -f origin", feature).violation is None

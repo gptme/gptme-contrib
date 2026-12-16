@@ -610,16 +610,29 @@ def _branch_name(ref: str) -> str:
     return ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ref
 
 
+def _default_push_remote(git_args: list[str], branch: str | None) -> str:
+    """The remote ``git push`` picks when none is named: the branch's
+    ``pushRemote``, ``remote.pushDefault``, the branch's remote, then origin."""
+    keys = ["remote.pushDefault"]
+    if branch:
+        keys = [f"branch.{branch}.pushRemote", *keys, f"branch.{branch}.remote"]
+    for key in keys:
+        if value := _git_config(git_args, key):
+            return value[0]
+    return "origin"
+
+
 def _default_push_destinations(
-    git_args: list[str] | None, remote: str, unresolved: str
+    git_args: list[str] | None, remote: str | None, unresolved: str
 ) -> list[str]:
     """Branches a push with no refspec updates: the current branch, or what
     ``push.default`` and ``remote.<name>.push`` say instead."""
     if git_args is None:
         return [unresolved]
+    branch = _current_branch(git_args)
+    remote = remote or _default_push_remote(git_args, branch)
     if _git_config(git_args, f"remote.{remote}.push", all_values=True):
         return [_UNRESOLVED.format(f"remote.{remote}.push refspec")]
-    branch = _current_branch(git_args)
     if branch is None:
         return [_UNRESOLVED.format("current branch (detached HEAD or not a repo)")]
     mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
@@ -633,20 +646,36 @@ def _default_push_destinations(
     return [branch]
 
 
+# ``git push`` accepts any unambiguous prefix of a long option.
+_PUSH_ALL_OPTS = ("--all", "--branches", "--mirror")
+
+
+def _pushes_every_branch(flags: set[str]) -> bool:
+    for flag in flags:
+        opt = flag.partition("=")[0]
+        if len(opt) >= 3 and opt.startswith("--"):
+            if any(full.startswith(opt) for full in _PUSH_ALL_OPTS):
+                return True
+    return False
+
+
 def _push_ref_actions(
     args: list[str],
     where: Cwd,
     git_dir: str | None,
-    remote: str,
+    remote: str | None,
     positionals: list[str],
+    config_args: list[str],
 ) -> list[tuple[str, str | None]]:
     """One ``force_push_protected_refs`` action per branch a force push
-    rewrites: the destination of each forced refspec, or the current branch."""
+    rewrites: the destination of each forced refspec, or the current branch.
+    ``remote`` is None when the command names none; ``config_args`` are the
+    ``git -c`` settings in front of ``push``."""
     global_force = any(_FORCE_FLAG_RE.match(a) for a in args)
     flags = {a for a in args if a.startswith("-")}
     refspecs = positionals[1:]  # the first positional is the remote
-    if flags & {"--all", "--mirror"}:
-        return [(_REFS_KEY, _UNRESOLVED.format("push --all/--mirror"))]
+    if _pushes_every_branch(flags):
+        return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
     if not (global_force or any(r.startswith("+") for r in refspecs)):
         return []
     # Where HEAD, a missing refspec or push.default is read from.
@@ -661,11 +690,11 @@ def _push_ref_actions(
             gd = Path(git_dir).expanduser()
             if not gd.is_absolute() and where is not None:
                 gd = where / gd
-            git_args = ["--git-dir", str(gd)]
+            git_args = ["--git-dir", str(gd), *config_args]
     elif where is None:
         git_args = None
     else:
-        git_args = ["-C", str(where)]
+        git_args = ["-C", str(where), *config_args]
     if not refspecs:
         if flags & {"--tags"}:
             return []  # tags only: no branch is rewritten
@@ -685,9 +714,14 @@ def _push_ref_actions(
         if any(c in dst for c in _GLOB_CHARS) or not dst:
             out.append((_REFS_KEY, _UNRESOLVED.format(f"refspec {spec!r}")))
         elif dst in ("HEAD", "@"):
-            out.extend(
-                (_REFS_KEY, d)
-                for d in _default_push_destinations(git_args, remote, unresolved)
+            # An explicit HEAD is the current branch under its own name,
+            # whatever push.default says.
+            branch = _current_branch(git_args) if git_args is not None else None
+            out.append(
+                (
+                    _REFS_KEY,
+                    branch or _UNRESOLVED.format("HEAD (detached HEAD or not a repo)"),
+                )
             )
         else:
             out.append((_REFS_KEY, _branch_name(dst)))
@@ -711,9 +745,10 @@ def _git_ref_action(
 ) -> list[tuple[str, str | None]]:
     if not _REFS_ENABLED.get():
         return []
-    where, git_dir, args = _push_context(words, cwd, env)
+    where, git_dir, args, config_args = _push_context(words, cwd, env)
     if args is None:
         return []
+    config_args = [*_env_config_args(env), *config_args]
     positionals: list[str] = []
     skip = False
     for a in args:
@@ -723,20 +758,40 @@ def _git_ref_action(
             skip = a in _PUSH_OPTS_WITH_VALUE
         else:
             positionals.append(a)
-    remote = (
-        _extract_git_push_remote("git push " + shlex.join(args))
-        or _repo_option(args)
-        or "origin"
+    # None: git picks the remote (pushRemote, remote.pushDefault, ...).
+    remote = _extract_git_push_remote("git push " + shlex.join(args)) or _repo_option(
+        args
     )
-    return _push_ref_actions(args, where, git_dir, remote, positionals)
+    return _push_ref_actions(args, where, git_dir, remote, positionals, config_args)
+
+
+def _env_config_args(env: dict[str, str]) -> list[str]:
+    """``GIT_CONFIG_COUNT``/``GIT_CONFIG_PARAMETERS`` settings as ``-c`` args."""
+    out: list[str] = []
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        count = 0
+    for n in range(count):
+        key = env.get(f"GIT_CONFIG_KEY_{n}")
+        if key:
+            out += ["-c", f"{key}={env.get(f'GIT_CONFIG_VALUE_{n}', '')}"]
+    try:
+        params = shlex.split(env.get("GIT_CONFIG_PARAMETERS", ""))
+    except ValueError:
+        params = []
+    for param in params:
+        out += ["-c", param]
+    return out
 
 
 def _push_context(
     words: list[str], cwd: Cwd, env: dict[str, str]
-) -> tuple[Cwd, str | None, list[str] | None]:
-    """(directory, GIT_DIR, push arguments) of a ``git push`` command; the
-    arguments are None for any other command."""
+) -> tuple[Cwd, str | None, list[str] | None, list[str]]:
+    """(directory, GIT_DIR, push arguments, ``-c`` settings) of a ``git push``
+    command; the arguments are None for any other command."""
     where, git_dir = cwd, env.get("GIT_DIR")
+    config_args: list[str] = []
     i = 1
     while i < len(words) and words[i].startswith("-"):
         opt, _, value = words[i].partition("=")
@@ -749,11 +804,15 @@ def _push_context(
                 value, i = words[i + 1], i + 1
             git_dir = value
         elif opt in _GIT_OPTS_WITH_VALUE and not value:
+            if opt in ("-c", "--config-env") and i + 1 < len(words):
+                config_args += [opt, words[i + 1]]
             i += 1
+        elif opt == "--config-env" and value:
+            config_args.append(words[i])
         i += 1
     if i >= len(words) or words[i] != "push":
-        return where, git_dir, None
-    return where, git_dir, words[i + 1 :]
+        return where, git_dir, None, config_args
+    return where, git_dir, words[i + 1 :], config_args
 
 
 def _git_repo_action(

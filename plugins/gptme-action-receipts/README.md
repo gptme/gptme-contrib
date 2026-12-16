@@ -115,10 +115,13 @@ short enough to mean anything blocks it, and `*` gates nothing. Set
 push whose destination matches one of these `fnmatch` patterns is denied in
 every repo, whatever `force_push_repos` says. The destination is read from each
 forced refspec (`src:dst`, `+src:dst`, `+name`, `refs/heads/name`); with no
-refspec (or `HEAD`) it is the branch `git push` would update (the current
-branch, or the upstream branch under `push.default=upstream`). A destination
-the gate cannot determine (a glob refspec, `$VAR`, detached HEAD, `--all`,
-`--mirror`, `push.default=matching`, a `remote.<name>.push` refspec) is denied
+refspec it is the branch `git push` would update (the current branch, or the
+upstream branch under `push.default=upstream`), read through the same `git -c`
+settings and the remote git would pick (`branch.<name>.pushRemote`,
+`remote.pushDefault`); an explicit `HEAD` is always the current branch. A
+destination the gate cannot determine (a glob refspec, `$VAR`, detached HEAD,
+`--all`/`--branches`/`--mirror`, `push.default=matching`, a `remote.<name>.push`
+refspec) is denied
 in `block` mode like an unresolved repo. The key is off while empty or unset,
 so existing manifests behave as before. `tmux`/`ipython` paths stay ungated.
 
