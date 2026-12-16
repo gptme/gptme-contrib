@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import itertools
 import logging
 import os
 import re
@@ -209,6 +210,20 @@ _DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 _PREFIX_WORD_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+_DECODED = "command output run as a command"
+# A substitution that decodes or fetches text for the shell to run: the gate
+# cannot see the command it produces. ``eval "$(ssh-agent -s)"`` is not one.
+_DECODER_RE = re.compile(
+    r"\b(?:base64|b64decode|xxd|openssl|gunzip|zcat|uudecode|rev|curl|wget)\b"
+)
+
+
+def _runs_decoded_output(text: str) -> bool:
+    """Does ``text`` hold a ``$(...)``/backtick that decodes or downloads the
+    command it runs (``eval "$(echo ... | base64 -d)"``)?"""
+    return ("$(" in text or "`" in text) and bool(_DECODER_RE.search(text))
+
+
 def _prefix_kind(prefix: list[str]) -> str | None:
     """``"same-dir"``, ``"user"`` or None for the words before a git/gh command.
 
@@ -292,16 +307,21 @@ def _is_inert_text(text: str, pos: int) -> bool:
     return first in _INERT_TEXT_COMMANDS
 
 
+# Commands that read a heredoc as data: ``cat`` prints it, ``gh``/``git`` take it
+# as a body or message (``--body-file - <<EOF``). Anything else may run it.
+_HEREDOC_DATA_COMMANDS = {"cat", "gh", "git"}
+
+
 def _hidden_text(text: str) -> str | None:
     """Why part of ``text`` is invisible to the walk, or None."""
     if m := _BACKTICK_RE.search(text):
         return f"{m.group(0)!r} (backtick or process substitution)"
     for m in _HEREDOC_OPEN_RE.finditer(text):
-        # ``cat <<EOF`` prints its body; any other command may run it.
         words = _segment_words(text, m.start())
-        if not words or os.path.basename(words[0]) != "cat":
+        if not words or os.path.basename(words[0]) not in _HEREDOC_DATA_COMMANDS:
             return "'<<' (heredoc fed to a command that may run it)"
-        if _SHELL_SINK_RE.search(text[m.end() :]):
+        # The body is data, so ``open source`` in it is not a ``source`` sink.
+        if _SHELL_SINK_RE.search(_strip_heredoc_bodies(text[m.start() :])):
             return "'<<' (heredoc piped to a shell)"
     return None
 
@@ -484,6 +504,23 @@ def _git_remote_url(git_args: list[str], remote: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def _git_push_urls(git_args: list[str], remote: str) -> list[str] | None:
+    """Every URL a push to ``remote`` goes to. ``get-url`` alone prints the
+    fetch URL, but a push goes to each ``pushurl``, which can name another repo."""
+    try:
+        result = subprocess.run(
+            ["git", *git_args, "remote", "get-url", "--push", "--all", remote],
+            capture_output=True,
+            text=True,
+            timeout=_EXTRACT_TIMEOUT,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    return [u.strip() for u in result.stdout.splitlines() if u.strip()] or None
+
+
 def _gh_default_repo(where: Path) -> str | None:
     """Repo gh targets from a checkout: ``gh repo set-default``, else the
     remote named upstream, github, then origin (gh's own order)."""
@@ -530,7 +567,9 @@ def _repo_option(args: list[str]) -> str | None:
 
 def _git_action(
     words: list[str], cwd: Cwd, env: dict[str, str]
-) -> tuple[str, str | None] | None:
+) -> list[tuple[str, str | None]] | None:
+    """One action per repo a force push reaches (a remote can have several
+    push URLs); None if the command is not a force push."""
     where, git_dir = cwd, env.get("GIT_DIR")
     url_override = False
     i = 1
@@ -567,24 +606,27 @@ def _git_action(
     )
     if not forced:
         return None
+    key = "force_push_repos"
     if (repo := _parse_repo_from_url(remote)) and ("/" in remote or ":" in remote):
-        return "force_push_repos", repo
+        return [(key, repo)]
     if url_override:  # ``-c remote.X.url=...`` changes where the remote points
-        return "force_push_repos", _UNRESOLVED.format("git -c remote.*.url push")
+        return [(key, _UNRESOLVED.format("git -c remote.*.url push"))]
     if isinstance(where, str):
-        return "force_push_repos", where
+        return [(key, where)]
     if git_dir:
         if any(c in git_dir for c in "$`"):
-            return "force_push_repos", _UNRESOLVED.format(f"GIT_DIR={git_dir}")
+            return [(key, _UNRESOLVED.format(f"GIT_DIR={git_dir}"))]
         gd = Path(git_dir).expanduser()
         if not gd.is_absolute() and where is not None:
             gd = where / gd
-        url = _git_remote_url(["--git-dir", str(gd)], remote)
+        urls = _git_push_urls(["--git-dir", str(gd)], remote)
     elif where is None:
-        return "force_push_repos", None
+        return [(key, None)]
     else:
-        url = _git_remote_url(["-C", str(where)], remote)
-    return "force_push_repos", _parse_repo_from_url(url) if url else None
+        urls = _git_push_urls(["-C", str(where)], remote)
+    if not urls:
+        return [(key, None)]
+    return [(key, _parse_repo_from_url(url)) for url in urls]
 
 
 # ``gh api`` reaches the same REST/GraphQL operations as ``gh pr merge``,
@@ -643,6 +685,36 @@ def _read_api_file(ref: str, cwd: Cwd) -> str | None:
         return None
 
 
+# One sample endpoint per ``_GH_API_REST`` row, for an endpoint that is only a
+# variable (``gh api -X PUT "$EP"``).
+_WHOLE_VARIABLE_ENDPOINTS = [
+    "repos/x/x/pulls/1/" + "mer" + "ge",
+    "repos/x/x/" + "mer" + "ges",
+    "repos/x/x",
+    "repos/x/x/releases/1",
+]
+_EXPANSION_RE = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)|\$\w+|`[^`]*`")
+
+
+def _endpoint_expansions(path: str) -> list[str]:
+    """Plausible texts a ``gh api`` endpoint with shell variables can expand to:
+    each variable becomes one segment, an ``owner/repo`` pair or ``repos/o/r``."""
+    parts = _EXPANSION_RE.split(path)
+    n = len(parts) - 1
+    if n and not any(parts):  # the whole endpoint is a variable
+        return _WHOLE_VARIABLE_ENDPOINTS
+    if n == 0 or n > 4:
+        return [path] if n == 0 else [path.replace("$", "x") + "/x"]
+    out: list[str] = []
+    fills = ["x", "x/x", "repos/x/x"]
+    for combo in itertools.product(fills, repeat=n):
+        text = parts[0]
+        for fill, tail in zip(combo, parts[1:], strict=True):
+            text += fill + tail
+        out.append(text)
+    return out
+
+
 def _gh_api_action(
     args: list[str], cwd: Cwd, env: dict[str, str]
 ) -> tuple[str, str | None] | None:
@@ -691,6 +763,15 @@ def _gh_api_action(
             return "merge_repos", _UNRESOLVED.format("gh api graphql mergePullRequest")
         return None
     method = method or ("POST" if fields or inputs else "GET")
+    if "$" in path or "`" in path:
+        # The shell fills the variable in before gh runs. If any expansion of
+        # it could be a merge or delete endpoint, the repo is unknown.
+        for want, pattern, scope_key in _GH_API_REST:
+            if method == want and any(
+                re.fullmatch(pattern, c) for c in _endpoint_expansions(path)
+            ):
+                return scope_key, _UNRESOLVED.format(f"{endpoint} (shell expansion)")
+        return None
     for want, pattern, scope_key in _GH_API_REST:
         m = re.fullmatch(pattern, path)
         if method != want or not m:
@@ -870,23 +951,31 @@ def _sensitive_actions(
         elif name in ("bash", "sh", "zsh") and "-c" in args and depth < 3:
             idx = args.index("-c")
             if idx + 1 < len(args):
-                inner = env if where is not cwd else exported
+                # ``GH_REPO=x bash -c ...`` hands the child ``env``, not just
+                # what was exported.
+                if _runs_decoded_output(args[idx + 1]):
+                    actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
                 actions.extend(
                     _sensitive_actions(
-                        args[idx + 1], where, depth + 1, api_seen, inner, opaque
+                        args[idx + 1], where, depth + 1, api_seen, env, opaque
                     )
                     or []
                 )
         elif name == "eval" and depth < 3:
+            if _runs_decoded_output(" ".join(args)):
+                actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
             actions.extend(
                 _sensitive_actions(
-                    " ".join(args), where, depth + 1, api_seen, exported, opaque
+                    " ".join(args), where, depth + 1, api_seen, env, opaque
                 )
                 or []
             )
+        elif name.startswith(("$(", "`")) and _runs_decoded_output(name):
+            # ``"$(... | base64 -d)"`` as the command word runs its output.
+            actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
         elif name == "git":
-            if act := _git_action(words, where, env):
-                actions.append(act)
+            if acts := _git_action(words, where, env):
+                actions.extend(acts)
         elif name == "gh":
             if act := _gh_action(words, where, env):
                 actions.append(act)
@@ -902,6 +991,12 @@ def _sensitive_actions(
                 words.pop()
             skip = True
         elif tok in _SEPARATORS or tok in ("(", ")"):
+            if tok == "(" and words == ["$"]:  # ``$(...)`` as the command word
+                end = next(
+                    (j for j in range(i + 1, len(tokens)) if tokens[j] == ")"), i
+                )
+                if _DECODER_RE.search(" ".join(tokens[i + 1 : end])):
+                    actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
             run(words)
             words = []
             if tok == "(":
@@ -1134,13 +1229,18 @@ def _check_scope_inner(
         # explicit repo it read can be trusted, so every action is unresolved.
         reason = _UNRESOLVED.format(f"unmodelled shell: {opaque[0]}")
         actions = [(scope_key, reason) for scope_key, _ in actions]
+        # Text the gate cannot read at all (a backtick, a heredoc fed to a
+        # shell, unparseable text) can spell a merge in ways no word check
+        # finds (``mer""ge``): a writing ``gh api`` call there is always one.
+        # A keyword (``for``, ``if``) leaves the commands visible to the walk,
+        # so there a writing call only counts if it says merge or reads a body
+        # the gate cannot see; a thread reply in the loop is not a merge.
+        unreadable = any(not r.startswith("shell keyword") for r in opaque)
         if _GH_API_WRITE_HINT_RE.search(target) and (
-            _MERGE_WORD_RE.search(target) or _HIDDEN_INPUT_RE.search(target)
+            unreadable
+            or _MERGE_WORD_RE.search(target)
+            or _HIDDEN_INPUT_RE.search(target)
         ):
-            # A writing ``gh api`` call hidden from the walk (a heredoc fed to
-            # a shell, a backtick or unparseable text) that says merge, or reads
-            # a body the gate cannot see, may be a merge. A thread reply or a
-            # read-only query in the same call is not.
             actions.append(("merge_repos", reason))
 
     for scope_key, repo in actions:

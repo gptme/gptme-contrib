@@ -211,6 +211,8 @@ class TestCheckScopeUnauthorized:
             str(tmp_path),
             "remote",
             "get-url",
+            "--push",
+            "--all",
             expected_remote,
         ]
 

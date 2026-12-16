@@ -155,3 +155,13 @@ warn → block transition and log interpretation in detail.
 - **A quoted command name is data only for print/search commands.**
   `rg "<command>" dir/` is allowed; the same text after `ssh`, `xargs` or a pipe
   to a shell is not.
+- **A script written in one call and run in another is not read.**
+  `echo '...' > m.sh; bash m.sh` passes: the gate sees `bash m.sh`, not the file
+  it runs. The same goes for a command read from a file or built from a
+  variable at runtime.
+- **Decoded or downloaded commands are unresolved.** `eval "$(… | base64 -d)"`,
+  a bare `$(… | base64 -d)` and `bash -c "$(curl …)"` count as an unresolved
+  merge, because the gate cannot see what they run. `eval "$(ssh-agent -s)"` is
+  not affected.
+- **A force push is judged against every push URL** of its remote
+  (`git remote get-url --push --all`), not the fetch URL.
