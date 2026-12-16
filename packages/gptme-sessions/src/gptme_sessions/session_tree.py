@@ -25,7 +25,7 @@ from .discovery import (
     _get_cc_projects_dir,
     _get_cc_teams_dir,
 )
-from .signals import parse_trajectory
+from .trajectory import parse_trajectory
 
 if TYPE_CHECKING:
     from .transcript import NormalizedMessage, SessionTranscript

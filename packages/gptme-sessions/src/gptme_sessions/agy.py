@@ -655,7 +655,7 @@ def extract_signals_agy(msgs: list[dict]) -> dict[str, Any]:
     with ``status == "ERROR"``, failed wrapper tool steps and a non-success
     runner ``result``. Git commits are not inferred.
     """
-    from .signals import _parse_timestamp
+    from .trajectory import _parse_timestamp
 
     timestamp_key = "recorded_at" if msgs and is_agy_wrapper_meta(msgs[0]) else "created_at"
     timestamps = [

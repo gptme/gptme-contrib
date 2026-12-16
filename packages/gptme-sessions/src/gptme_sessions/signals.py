@@ -40,19 +40,36 @@ from .gptme_tool_calls import (
 from .agy import (
     extract_signals_agy,
     extract_usage_agy,
-    is_agy_native,
-    is_agy_records,
-    restore_truncated_fields,
 )
 from .pi import (
-    PiSessionFormatError,
-    active_pi_records,
-    is_pi_session_header,
-    parse_finite_json_float,
     pi_content_text,
-    pi_usage_sources,
-    reject_nonfinite_json,
     validate_pi_records,
+)
+from .trajectory import (
+    _codex_output_text,
+    _parse_timestamp,
+    detect_format,
+    parse_trajectory,
+)
+from .cc_usage import _served_model_fields, _served_model_value
+from .trajectory import _detect_format as _detect_format  # moved; kept for old importers
+from .pi import _PI_STOP_REASONS, extract_usage_pi
+
+# Compatibility exports retained after moving transcript parsing out of signals.
+from .agy import (
+    is_agy_native as is_agy_native,
+    is_agy_records as is_agy_records,
+    restore_truncated_fields as restore_truncated_fields,
+)
+from .pi import (
+    PiSessionFormatError as PiSessionFormatError,
+    _pi_cost_number as _pi_cost_number,
+    _pi_message_usage as _pi_message_usage,
+    active_pi_records as active_pi_records,
+    is_pi_session_header as is_pi_session_header,
+    parse_finite_json_float as parse_finite_json_float,
+    pi_usage_sources as pi_usage_sources,
+    reject_nonfinite_json as reject_nonfinite_json,
 )
 from .shell_parse import (
     _SHELLS,
@@ -258,17 +275,6 @@ def _cc_session_cwd(msgs: list[dict]) -> str | None:
 _CC_WRITE_TOOLS = {"Write", "Edit", "NotebookEdit"}
 
 _WARNING_PHRASE_RE = re.compile(r"error:|\bfailed\b|\bfailures?\b|\btraceback\b|\bexception\b")
-
-
-def _codex_output_text(raw_output: object) -> str:
-    """Normalize Codex string or content-block-list tool output to text."""
-    if isinstance(raw_output, str):
-        return raw_output
-    if isinstance(raw_output, list):
-        return "\n".join(
-            str(block.get("text", "")) for block in raw_output if isinstance(block, dict)
-        )
-    return ""
 
 
 # The JS ``exec``/``wait`` wrapper identifies itself with ``Script completed``.
@@ -840,143 +846,6 @@ def _codex_reasoning_effort(msgs: list[dict]) -> str | None:
             if effort is not None:
                 efforts.append(effort)
     return _dominant_value(efforts)
-
-
-def parse_trajectory(jsonl_path: Path) -> list[dict]:
-    """Parse a JSONL trajectory file into a list of records."""
-    msgs: list[dict] = []
-    pi_session = False
-    with open(jsonl_path, "rb") as f:
-        for line_number, raw_line in enumerate(f, start=1):
-            try:
-                line = raw_line.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                # Native agy is a live append stream, including non-ASCII
-                # tool output. Keep complete events before a partial UTF-8 tail.
-                if is_agy_native(msgs):
-                    continue
-                raise
-            if not line:
-                continue
-            try:
-                record = json.loads(
-                    line,
-                    parse_constant=reject_nonfinite_json,
-                    parse_float=parse_finite_json_float,
-                )
-            except json.JSONDecodeError as exc:
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"invalid JSON in Pi session on line {line_number}: {exc.msg}"
-                    ) from exc
-                continue
-            except (ValueError, RecursionError) as exc:
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"invalid JSON in Pi session on line {line_number}: {exc}"
-                    ) from exc
-                continue
-            if not isinstance(record, dict):
-                # A bare array/string/number line is not a trajectory record;
-                # downstream format detection calls .get() on every record.
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"non-object record in Pi session on line {line_number}"
-                    )
-                continue
-            msgs.append(record)
-            if len(msgs) == 1 and is_pi_session_header(record):
-                pi_session = True
-    if is_agy_native(msgs):
-        msgs = restore_truncated_fields(msgs, jsonl_path)
-    return msgs
-
-
-def _detect_format(msgs: list[dict]) -> str:
-    """Detect trajectory format from parsed JSONL records.
-
-    Returns one of: 'gptme', 'claude_code', 'codex', 'copilot', 'grok', 'pi',
-    'agy'.
-
-    Detection heuristics (checked in order):
-    - **Codex**: first record has type='session_meta' with originator='codex_exec'
-    - **Copilot**: first record has type='session.start' with producer='copilot-agent'
-    - **Grok Build**: first record has type='available_commands' (capability broadcast)
-    - **Pi**: first record is a native session header and all following records
-      validate as the supported v3 tree schema
-    - **gptme**: any record has a top-level 'role' field
-    - **Claude Code**: any record has type in (user, assistant, result)
-
-    Scans all records (not just the first few) to handle CC trajectories that
-    begin with non-standard record types like 'queue-operation' or 'system_prompt'.
-    """
-    if msgs:
-        first = msgs[0]
-        # Pi: recognize the family before checking the exact version, then
-        # validate the native tree immediately. Unsupported versions and Pi's
-        # similarly headed print stream must fail here rather than falling
-        # through to the gptme parser and manufacturing false NOOPs.
-        if is_pi_session_header(first):
-            validate_pi_records(msgs)
-            return "pi"
-        # agy: native step events, or a runner wrapper whose session_meta names
-        # the harness. Checked before the generic heuristics: the wrapper's
-        # user/result rows would otherwise read as Claude Code.
-        if is_agy_records(msgs):
-            return "agy"
-        # Codex: first line is always session_meta
-        if first.get("type") == "session_meta":
-            payload = first.get("payload") or {}
-            # "codex_exec" / "codex_interactive" = older CLI shapes;
-            # "codex-tui" = interactive TUI (gpt-5.5 era);
-            # "codex_cli_rs" = Rust-rewrite CLI.
-            # All share the same JSONL schema and extractor.
-            if payload.get("originator") in (
-                "codex_exec",
-                "codex_interactive",
-                "codex-tui",
-                "codex_cli_rs",
-            ):
-                return "codex"
-        # Copilot: first line is always session.start
-        if first.get("type") == "session.start":
-            data = first.get("data") or {}
-            if data.get("producer") == "copilot-agent":
-                return "copilot"
-        # Grok Build: first line is always available_commands capability broadcast
-        if first.get("type") == "available_commands":
-            return "grok"
-
-    for msg in msgs:
-        if "role" in msg:
-            return "gptme"
-        if msg.get("type") in ("user", "assistant", "result"):
-            return "claude_code"
-    return "gptme"  # default
-
-
-def detect_format(msgs: list[dict]) -> str:
-    """Public alias for trajectory format detection.
-
-    Exposes format detection as stable API while preserving _detect_format for
-    internal callers and backward compatibility.
-    """
-    return _detect_format(msgs)
-
-
-def _parse_timestamp(ts_str: str) -> datetime | None:
-    """Parse an ISO 8601 timestamp string, returning None on failure."""
-    if not ts_str:
-        return None
-    try:
-        from datetime import timezone as _tz
-
-        ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=_tz.utc)
-        return ts
-    except ValueError:
-        return None
 
 
 def _extract_path_from_args(args_str: str) -> str | None:
@@ -2305,28 +2174,6 @@ def _summarize_message_bytes(
     )
 
 
-def _served_model_fields(served: list[str]) -> dict[str, object]:
-    """Usage keys for the model(s) the provider reported serving.
-
-    ``served_model`` is the last reported value (same last-seen rule as
-    ``model``); ``served_models`` lists the distinct values, only when a
-    session saw more than one (a mid-session fallback or reroute).
-    """
-    if not served:
-        return {}
-    fields: dict[str, object] = {"served_model": served[-1]}
-    distinct = sorted(set(served))
-    if len(distinct) > 1:
-        fields["served_models"] = distinct
-    return fields
-
-
-def _served_model_value(value: object) -> str | None:
-    if isinstance(value, str) and value and value != "<synthetic>":
-        return value
-    return None
-
-
 def extract_usage_gptme(msgs: list[dict]) -> dict:
     """Extract cumulative token usage from a gptme conversation.jsonl trajectory.
 
@@ -3595,14 +3442,6 @@ def infer_category(signals: dict) -> str | None:
 
 
 _PI_WRITE_TOOLS = {"write", "edit"}
-_PI_STOP_REASONS = {"stop", "length", "toolUse", "error", "aborted"}
-
-
-def _pi_message_usage(message: object) -> dict | None:
-    if not isinstance(message, dict):
-        return None
-    usage = message.get("usage")
-    return usage if isinstance(usage, dict) else None
 
 
 def extract_signals_pi(msgs: list[dict]) -> dict:
@@ -3759,167 +3598,6 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
         "compaction_count": compaction_count,
         "branch_summary_count": branch_summary_count,
     }
-
-
-def _pi_cost_number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value)
-
-
-def extract_usage_pi(msgs: list[dict]) -> dict:
-    """Normalize Pi provider/model/token/cache/cost/stop metadata.
-
-    Usage is summed once across assistant, tool, compaction, and branch-summary
-    records in the full retained tree because abandoned branches were billed.
-    ``retainedTail`` snapshots are not traversed, preventing compaction from
-    duplicating earlier message usage. Provider/model/stop metadata follows the
-    active branch.
-    """
-    records = validate_pi_records(msgs)
-    active_records = active_pi_records(msgs)
-    provider: str | None = None
-    model: str | None = None
-    served_models: list[str] = []
-    stop_reason: str | None = None
-    input_tokens = 0
-    output_tokens = 0
-    cache_read_tokens = 0
-    cache_creation_tokens = 0
-    reasoning_tokens = 0
-    sys_prompt_tokens: int | None = None
-    context_peak_tokens: int | None = None
-    cost_breakdown = {
-        "input": 0.0,
-        "output": 0.0,
-        "cache_read": 0.0,
-        "cache_creation": 0.0,
-        "total": 0.0,
-    }
-    cost_found = False
-
-    for entry in active_records:
-        entry_type = entry.get("type")
-        if entry_type == "model_change":
-            raw_provider = entry.get("provider")
-            raw_model = entry.get("modelId")
-            if isinstance(raw_provider, str) and raw_provider:
-                provider = raw_provider
-            if isinstance(raw_model, str) and raw_model:
-                model = raw_model
-            continue
-        if entry_type != "message":
-            continue
-        message = entry.get("message") or {}
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        raw_provider = message.get("provider")
-        raw_model = message.get("model")
-        if isinstance(raw_provider, str) and raw_provider:
-            provider = raw_provider
-        if isinstance(raw_model, str) and raw_model:
-            model = raw_model
-        # Pi stamps ``responseModel`` only when the response's model differs
-        # from the requested id, and only on Chat Completions providers; its
-        # absence is "not reported", not "verified equal".
-        _sm = _served_model_value(message.get("responseModel"))
-        if _sm is not None:
-            served_models.append(_sm)
-        reason = message.get("stopReason")
-        if reason is not None:
-            if reason not in _PI_STOP_REASONS:
-                raise ValueError(f"unsupported persisted Pi stop reason {reason!r}")
-            stop_reason = reason
-    for entry in records:
-        if entry.get("type") != "message":
-            continue
-        message = entry.get("message") or {}
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        usage = _pi_message_usage(message)
-        if not usage:
-            continue
-        context_tokens = (
-            (_as_int(usage.get("input")) or 0)
-            + (_as_int(usage.get("cacheRead")) or 0)
-            + (_as_int(usage.get("cacheWrite")) or 0)
-        )
-        if sys_prompt_tokens is None:
-            sys_prompt_tokens = context_tokens
-        context_peak_tokens = (
-            context_tokens
-            if context_peak_tokens is None
-            else max(context_peak_tokens, context_tokens)
-        )
-
-    usage_found = False
-    for usage in pi_usage_sources(records):
-        usage_found = True
-        turn_input = _as_int(usage.get("input")) or 0
-        turn_output = _as_int(usage.get("output")) or 0
-        turn_cache_read = _as_int(usage.get("cacheRead")) or 0
-        turn_cache_write = _as_int(usage.get("cacheWrite")) or 0
-        turn_reasoning = _as_int(usage.get("reasoning")) or 0
-        computed_total = turn_input + turn_output + turn_cache_read + turn_cache_write
-        reported_total = _as_int(usage.get("totalTokens"))
-        if reported_total is not None and reported_total != computed_total:
-            raise ValueError(
-                "Pi usage totalTokens does not equal input+output+cacheRead+cacheWrite: "
-                f"{reported_total} != {computed_total}"
-            )
-        input_tokens += turn_input
-        output_tokens += turn_output
-        cache_read_tokens += turn_cache_read
-        cache_creation_tokens += turn_cache_write
-        reasoning_tokens += turn_reasoning
-
-        cost = usage.get("cost") or {}
-        if isinstance(cost, dict):
-            turn_cost = {
-                "input": _pi_cost_number(cost.get("input")),
-                "output": _pi_cost_number(cost.get("output")),
-                "cache_read": _pi_cost_number(cost.get("cacheRead")),
-                "cache_creation": _pi_cost_number(cost.get("cacheWrite")),
-            }
-            for key, value in turn_cost.items():
-                if value is not None:
-                    cost_breakdown[key] += value
-            reported_cost = _pi_cost_number(cost.get("total"))
-            if reported_cost is not None:
-                cost_breakdown["total"] += reported_cost
-                cost_found = True
-            elif any(value is not None for value in turn_cost.values()):
-                cost_breakdown["total"] += sum(
-                    value for value in turn_cost.values() if value is not None
-                )
-                cost_found = True
-
-    if not usage_found and provider is None and model is None and stop_reason is None:
-        return {}
-    result: dict[str, object] = {
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cache_read_tokens": cache_read_tokens,
-        "cache_creation_tokens": cache_creation_tokens,
-        "total_tokens": input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens,
-    }
-    if cost_found:
-        result["cost"] = cost_breakdown["total"]
-        result["cost_breakdown"] = cost_breakdown
-    if provider is not None:
-        result["provider"] = provider
-    if model is not None:
-        result["model"] = model
-    if stop_reason is not None:
-        result["stop_reason"] = stop_reason
-    result.update(_served_model_fields(served_models))
-    if reasoning_tokens:
-        result["reasoning_tokens"] = reasoning_tokens
-    if sys_prompt_tokens is not None:
-        result["sys_prompt_tokens"] = sys_prompt_tokens
-    if context_peak_tokens is not None:
-        result["context_peak_tokens"] = context_peak_tokens
-    return result
 
 
 def extract_usage_copilot(msgs: list[dict]) -> dict:

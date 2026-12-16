@@ -24,13 +24,9 @@ from .discovery import (
     extract_session_name,
 )
 from .pi import active_pi_records, pi_content_text
-from .signals import (
-    _codex_output_text as _codex_raw_output_text,
-)
-from .signals import (
-    _parse_timestamp,
-    extract_usage_pi,
-)
+from .pi import extract_usage_pi
+from .trajectory import _codex_output_text as _codex_raw_output_text
+from .trajectory import _parse_timestamp
 from .transcript_source import (
     claude_injected,
     codex_source,

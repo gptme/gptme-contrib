@@ -1,4 +1,4 @@
-"""Shared Claude Code response identity for session totals and tool spans."""
+"""Shared usage helpers: Claude Code response identity and served-model fields."""
 
 from typing import NamedTuple
 
@@ -41,3 +41,25 @@ class CCUsage(NamedTuple):
             self.cache_creation_tokens or 0,
             self.cache_read_tokens or 0,
         )
+
+
+def _served_model_fields(served: list[str]) -> dict[str, object]:
+    """Usage keys for the model(s) the provider reported serving.
+
+    ``served_model`` is the last reported value (same last-seen rule as
+    ``model``); ``served_models`` lists the distinct values, only when a
+    session saw more than one (a mid-session fallback or reroute).
+    """
+    if not served:
+        return {}
+    fields: dict[str, object] = {"served_model": served[-1]}
+    distinct = sorted(set(served))
+    if len(distinct) > 1:
+        fields["served_models"] = distinct
+    return fields
+
+
+def _served_model_value(value: object) -> str | None:
+    if isinstance(value, str) and value and value != "<synthetic>":
+        return value
+    return None

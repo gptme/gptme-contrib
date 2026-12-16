@@ -1,0 +1,157 @@
+"""The transcript layer must stay separable from the ledger and analytics.
+
+gptme core and the session adapters depend on the transcript reader
+(discovery, parsing, normalization, session trees, search, export). It must
+not pull in the session-record ledger, grading or run-loop ops, so those can
+later move to their own package (gptme/gptme-contrib#3328).
+
+Checked statically over every ``from .x import`` in a module, including
+function-level imports, because the package ``__init__`` imports everything
+eagerly and a runtime ``sys.modules`` check would see all of it.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+PKG = Path(__file__).resolve().parents[1] / "src" / "gptme_sessions"
+
+TRANSCRIPT_LAYER = {
+    "agy",
+    "agy_transcript",
+    "atif",
+    "cc_usage",
+    "discovery",
+    "letta",
+    "pi",
+    "search",
+    "session_tree",
+    "trajectory",
+    "trajectory_identity",
+    "transcript",
+    "transcript_source",
+}
+
+# Ledger, analytics/grading and run-loop ops.
+FORBIDDEN = {
+    "attribution",
+    "blame",
+    "classification",
+    "cost",
+    "dispatch_cause",
+    "harm_detect",
+    "journal_path",
+    "judge",
+    "lesson_events",
+    "post_session",
+    "record",
+    "signals",
+    "spans",
+    "store",
+    "thompson_sampling",
+}
+
+
+def _reexports() -> dict[str, str]:
+    """Names the package ``__init__`` re-exports, mapped to their defining module."""
+    init = PKG / "__init__.py"
+    if not init.exists():
+        return {}
+    return {
+        alias.asname or alias.name: node.module.split(".")[0]
+        for node in ast.walk(ast.parse(init.read_text()))
+        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module
+        for alias in node.names
+    }
+
+
+def _package_imports(module: str) -> set[str]:
+    tree = ast.parse((PKG / f"{module}.py").read_text())
+    found: set[str] = set()
+    reexports = _reexports()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level == 1 and node.module:
+                found.add(node.module.split(".")[0])
+            elif node.level == 1:
+                found.update(reexports.get(a.name, a.name) for a in node.names)
+            elif node.module == "gptme_sessions":
+                found.update(reexports.get(a.name, a.name) for a in node.names)
+            elif node.module and node.module.startswith("gptme_sessions."):
+                found.add(node.module.split(".")[1])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("gptme_sessions."):
+                    found.add(alias.name.split(".")[1])
+    return {name for name in found if (PKG / f"{name}.py").exists()}
+
+
+def _closure(start: set[str]) -> dict[str, str]:
+    """Every package module reachable from ``start``, mapped to one importer."""
+    reached: dict[str, str] = {name: name for name in start}
+    queue = list(start)
+    while queue:
+        module = queue.pop()
+        for dep in _package_imports(module):
+            if dep not in reached:
+                reached[dep] = module
+                queue.append(dep)
+    return reached
+
+
+def test_forbidden_covers_documented_write_side() -> None:
+    readme = (PKG.parents[1] / "README.md").read_text()
+    write_side = readme.split("**Records, analytics and run-loop ops (write).**", 1)[1]
+    write_side = write_side.split("Every command that writes lives", 1)[0]
+    documented = set(re.findall(r"`([a-z_]+)`", write_side))
+    assert documented <= FORBIDDEN, f"unguarded write-side modules: {documented - FORBIDDEN}"
+
+
+def test_transcript_layer_modules_exist() -> None:
+    missing = sorted(m for m in TRANSCRIPT_LAYER if not (PKG / f"{m}.py").exists())
+    assert not missing, f"stale TRANSCRIPT_LAYER entries: {missing}"
+
+
+def test_transcript_layer_does_not_import_ledger_or_analytics() -> None:
+    reached = _closure(TRANSCRIPT_LAYER)
+    leaks = {name: reached[name] for name in FORBIDDEN if name in reached}
+    assert (
+        not leaks
+    ), f"transcript layer reaches ledger/analytics modules (module: importer): {leaks}"
+
+
+def test_closure_detects_a_forbidden_edge(tmp_path, monkeypatch) -> None:
+    """Guard the guard: a layer module importing signals must be reported."""
+    (tmp_path / "a.py").write_text("def f():\n    from .signals import x\n")
+    (tmp_path / "signals.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert "signals" in _closure({"a"})
+
+
+def test_closure_detects_absolute_package_import(tmp_path, monkeypatch) -> None:
+    """``from gptme_sessions import store`` (level 0, bare package) is an edge too."""
+    (tmp_path / "a.py").write_text("from gptme_sessions import store, trajectory\n")
+    (tmp_path / "store.py").write_text("")
+    (tmp_path / "trajectory.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert {"store", "trajectory"} <= set(_closure({"a"}))
+
+
+def test_closure_resolves_package_reexports(tmp_path, monkeypatch) -> None:
+    """``from gptme_sessions import SessionStore`` reaches the module defining it."""
+    (tmp_path / "__init__.py").write_text("from .store import SessionStore\n")
+    (tmp_path / "a.py").write_text("from gptme_sessions import SessionStore\n")
+    (tmp_path / "store.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert "store" in _closure({"a"})
+
+
+def test_closure_resolves_relative_package_reexports(tmp_path, monkeypatch) -> None:
+    """``from . import SessionStore`` is the relative spelling of the same edge."""
+    (tmp_path / "__init__.py").write_text("from .store import SessionStore\n")
+    (tmp_path / "a.py").write_text("from . import SessionStore\n")
+    (tmp_path / "store.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert "store" in _closure({"a"})
