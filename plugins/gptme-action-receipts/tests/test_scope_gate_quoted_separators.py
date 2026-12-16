@@ -111,5 +111,33 @@ def test_push_fallback_reads_every_pushurl(ws):
             ],
             check=True,
         )
-    d = _violation("git push --force origin main", ws)
-    assert d and "evil/x" in d
+    # Through a program string the walk does not attribute, so the per-occurrence
+    # fallback (``_extract_git_push_repo``) is what judges the push. A plain
+    # ``git push`` is read by the walk, which already iterates every pushurl, so
+    # it would not exercise the fallback.
+    cmd = "python3 -c 'import os; os.system(\"git push --force origin main\")'"
+    d = _violation(cmd, ws)
+    assert d and "reaches" in d and "evil/x" in d
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # Review P1 on #3295: the closing quote of the wrapped command opens a
+        # "quote" for a scan that starts at the match, so the real separator
+        # after it looked quoted.
+        f"cd ~/bob && bash -c '{_M} 5' ; echo 'done'",
+        f"cd ~/bob && bash -c '{_M} 5' && echo 'done'",
+        f'cd ~/bob && bash -c "{_M} 5" ; echo "done"',
+        f"cd ~/bob && bash -c '{_M} 5 --subject \"x y\"' ; echo 'done'",
+    ],
+)
+def test_wrapped_merge_followed_by_a_quoted_argument_stays_in_scope(cmd, ws):
+    assert _violation(cmd, ws) is None
+
+
+def test_wrapped_merge_does_not_inherit_a_later_commands_repo_flag(ws):
+    # The segment ends at the wrapper's closing quote: an out-of-scope repo
+    # named only by the *next* command is not this merge's repo.
+    cmd = f"cd ~/bob && bash -c '{_M} 5' ; echo 'x' --repo evil/x"
+    assert _violation(cmd, ws) is None

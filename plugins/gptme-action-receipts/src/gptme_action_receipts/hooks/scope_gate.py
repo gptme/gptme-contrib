@@ -1074,11 +1074,14 @@ _DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
 _SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
 
 
-def _unquoted_segment(text: str) -> str:
-    """``text`` up to the first separator that is not inside quotes, so
-    ``--body "a; b"`` and ``--subject "R&D"`` stay in one command. An unclosed
-    quote (the text starts inside ``bash -c '...'``) swallows the rest; the
-    caller falls back to the plain cut when this one does not parse."""
+def _quote_walk(text: str, ambient: str = "", cut: bool = True) -> tuple[int, str]:
+    """Scan ``text`` for quotes: ``(index, open quote)``.
+
+    With ``cut`` the scan stops at the first separator that is not inside
+    quotes, so ``--body "a; b"`` and ``--subject "R&D"`` stay in one command. It
+    also stops at the ``ambient`` quote character, the quote that wraps the
+    text (``bash -c '...'``): its closing quote ends the wrapped command, and
+    is not the opening of a new quoted string."""
     quote = ""
     i = 0
     while i < len(text):
@@ -1090,20 +1093,26 @@ def _unquoted_segment(text: str) -> str:
             if ch == quote:
                 quote = ""
         elif ch in "'\"":
+            if cut and ch == ambient:
+                return i, ""
             quote = ch
         elif ch == "\\":
             i += 2
             continue
-        elif _SEGMENT_END_RE.match(text, i):
-            return text[:i]
+        elif cut and _SEGMENT_END_RE.match(text, i):
+            return i, ""
         i += 1
-    return text
+    return len(text), quote
 
 
-def _segment_and_words(text: str) -> tuple[str, tuple[str, ...] | None]:
+def _segment_and_words(
+    text: str, ambient: str = ""
+) -> tuple[str, tuple[str, ...] | None]:
     """The command segment at the start of ``text`` and its words: cut at an
-    unquoted separator if that parses, else at the first separator."""
-    segment = _unquoted_segment(text)
+    unquoted separator if that parses, else at the first separator. ``ambient``
+    is the quote that is open where ``text`` starts (``_quote_walk`` of what
+    precedes it)."""
+    segment = text[: _quote_walk(text, ambient)[0]]
     words = _first_command_words(segment)
     if words is None:
         segment = _SEGMENT_END_RE.split(text, maxsplit=1)[0]
@@ -1306,7 +1315,8 @@ def _check_scope_inner(
             # ``git``/``gh`` word before its keyword.
             starts = list(_CMD_HEAD_RE.finditer(target, m.start(), m.end()))
             start = starts[-1].start() if starts else m.start()
-            segment, words = _segment_and_words(target[start:])
+            _, ambient = _quote_walk(target[:start], cut=False)
+            segment, words = _segment_and_words(target[start:], ambient)
             if words is not None and seen[words] > 0:
                 seen[words] -= 1
                 continue
