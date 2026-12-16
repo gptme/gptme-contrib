@@ -48,9 +48,10 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
       ``--repo`` flag (also inside a combined short-flag group), a PR URL or
       ``OWNER/REPO#N`` selector, a ``repo delete`` positional. Comments and
       flag values (``--body``, ``-t``) are not selectors.
-    - Unparseable text: a ``-R``/``--repo`` flag or a positional repo as
-      before; a PR URL or a combined group holding ``R`` cannot be placed, so
-      the target is unresolved.
+    - Unparseable text, or words in which the parser finds no scoped ``gh``
+      command: a ``-R``/``--repo`` flag or a positional repo as before; a PR
+      URL or a combined group holding ``R`` cannot be placed, so the target is
+      unresolved.
 
     With ``workspace`` (an implicit target): the same default-remote resolver
     as the walk. The gate cannot see whether the command dropped an inherited
@@ -61,11 +62,21 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     if "#" in command:
         return _UNRESOLVED.format("hash in fallback text")
     words = _first_command_words(command)
+    read_as_text = True
     if words and "gh" in words:
-        parsed = _gh_action(list(words[words.index("gh") :]), None, {})
+        gh_words = list(words[words.index("gh") :])
+        parsed = _gh_action(gh_words, None, {})
         if parsed is not None and parsed[1] is not None:
             return parsed[1]
-    else:
+        # The parse is inconclusive when it reads no scoped command in words
+        # that still spell one (``gh x pr merge -R o/r``): read the text as
+        # unparsed. Words that do not (``gh repo view o/r``, matched only
+        # because the pattern spans a pipe into ``grep 'pr merge'``) are not
+        # a merge, and their repo or URL is not its target.
+        read_as_text = parsed is None and any(
+            tuple(gh_words[i : i + 2]) in _GH_SCOPES for i in range(len(gh_words) - 1)
+        )
+    if read_as_text:
         if re.search(_PULL_URL_SEARCH, command):
             return _UNRESOLVED.format(f"PR URL in unparsed text: {command.strip()}")
         if re.search(r"(?<![\w-])-[A-Za-z]+R", command):
@@ -1313,7 +1324,7 @@ def _gh_action(
 ) -> tuple[str, str | None] | None:
     if len(words) > 1 and words[1] == "api":
         return _gh_api_action(words[2:], cwd, env)
-    flag_repo, positionals, i = None, [], 1
+    flag_repo, positionals, flags, i = None, [], [], 1
     while i < len(words):
         word = words[i]
         opt, eq, value = word.partition("=")
@@ -1333,16 +1344,23 @@ def _gh_action(
                 flag_repo = group_repo
         elif opt in _GH_FLAGS_WITH_VALUE:
             i += 0 if eq else 1  # its value is not a PR selector
+        elif word.startswith("-") and len(word) > 2 and word[1] in _GH_SHORT_VALUE:
+            pass  # ``-b"$MSG"``: the rest of the word is the flag's value
         elif not word.startswith("-"):
             positionals.append(word)
+        else:
+            flags.append(word)
         i += 1
     scope_key = _GH_SCOPES.get(tuple(positionals[:2]))  # type: ignore[arg-type]
     if scope_key is None:
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
     # The shell fills these in before gh runs, so the text names no repo
-    # (a PR URL held in a variable, passed as "$U").
-    for value in (selector, flag_repo or ""):
+    # (a PR URL held in a variable, passed as "$U"). Any argument does: an
+    # unquoted ``$ARGS`` or ``$(...)`` after the selector, or in a flag word
+    # (``--squash=$OPTS``, ``--$O``), can word-split into ``-R other/repo``.
+    # Values of the flags above are skipped.
+    for value in (*positionals[2:], *flags, flag_repo or ""):
         if "$" in value or "`" in value:
             return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
     # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself.

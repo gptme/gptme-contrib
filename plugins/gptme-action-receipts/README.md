@@ -203,5 +203,10 @@ warn → block transition and log interpretation in detail.
   a bare `$(… | base64 -d)` and `bash -c "$(curl …)"` count as an unresolved
   merge, because the gate cannot see what they run. `eval "$(ssh-agent -s)"` is
   not affected.
+- **A shell expansion among a gh command's arguments is unresolved.** An
+  unquoted `$ARGS` or `$(...)` can expand to `-R other/repo`, so it gets the
+  same treatment as a `$PR` selector. Values of `--body`, `--subject` and the
+  other value flags are not read: the gate cannot tell a quoted `"$MSG"` from
+  an unquoted one that word-splits.
 - **A force push is judged against every push URL** of its remote
   (`git remote get-url --push --all`), not the fetch URL.
