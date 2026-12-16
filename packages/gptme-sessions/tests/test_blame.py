@@ -647,6 +647,26 @@ def test_render_text_ambiguous_mark():
     assert "candidates" in out
 
 
+def test_render_text_unmatched_trailer_legend_does_not_say_unattributable():
+    """A trailer row with no loaded record prints a session id, so the `·`
+    legend must not call it unattributable (gptme-contrib#3238 review)."""
+    a = Attribution(
+        sha="abc123def456789",
+        when=_dt("2026-06-01T10:00:00+00:00"),
+        author="Bob",
+        subject="fix: rotated record",
+        session_id="rotated-away",
+        trailer_session_id="rotated-away",
+        confidence="unmatched",
+        method="trailer",
+    )
+    out = render_text(BlameResult(path="scripts/foo.py", line=None, attributions=[a]))
+    assert "· 2026-06-01" in out
+    assert "session=rotated-away" in out
+    assert "unattributable" not in out
+    assert "· unmatched (no loaded record" in out
+
+
 # ---------------------------------------------------------------------------
 # render_json: candidates field
 # ---------------------------------------------------------------------------
