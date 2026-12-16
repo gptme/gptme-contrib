@@ -426,3 +426,31 @@ Cues are best-effort, bounded and do not block
 tool execution, clear speech buffers, close sockets or start replacement lookups.
 They are queued through the existing audio transport; local tests establish
 payload/order and level limits, while handset audibility needs a natural call.
+
+### Experimental: review a session message in WebUI
+
+On a **dedicated authenticated single-user sidecar**, install the matching
+`gptme-sessions` live and steer modules and use a WebUI with the draft review
+panel. Set `GPTME_VOICE_OPERATOR` on that server process only, for example:
+
+```json
+{"conversation":"operator","owner":"Personal","targets":{"example-live-session-id":"Amber"}}
+```
+
+These are exact registry IDs on this host, not pane numbers or titles. Choose
+distinct short aliases. Each operator must have its **own OS account or isolated
+instance**, logs and registry. The label is for display, not authorization.
+Never use a shared account, grant access based on a phone number, or expose a
+private transcript to a hosted model without approval. Use disposable fixtures
+for evaluation. This mode is off by default, not a way to restrict other server
+APIs, and not meant for a gateway, probe, resumable call or phone call.
+
+The selected WebUI call replaces general tools with list, latest assistant
+answer (800 characters max) and draft. A call freezes the first list. Only
+the active browser can accept a draft, within 60 seconds; clicking Queue sends
+the original text after a fresh identity and liveness check. Silence or spoken
+confirmation does not send. The registered harness decides when to pick it up.
+A lost receipt is **unknown**; check the target before trying again. Never
+treat a queued message as delivered, executed, or approval of a pending action.
+Tool receipts redact inputs and outputs, but spoken replies can still enter the
+normal transcript and the provider sees the requested content.

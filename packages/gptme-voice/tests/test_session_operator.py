@@ -1,0 +1,120 @@
+"""Call-scoped session operator, without real user sessions or providers."""
+
+import json
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from gptme_voice.realtime.session_operator import SessionOperator
+from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+
+
+@pytest.fixture
+def call(monkeypatch):
+    def row(sid, pid):
+        return SimpleNamespace(
+            session_id=sid,
+            harness="codex",
+            name="not exported",
+            pid=pid,
+            started_at=100,
+            transcript_path="/private/fixture",
+            status="busy",
+            steerable=True,
+        )
+
+    rows = [row("aa", 1), row("bb", 2), row("foreign", 3)]
+    frames = []
+    queued = Mock(
+        return_value=SimpleNamespace(
+            status="queued", receipt="accepted", session_id="bb", harness="codex"
+        )
+    )
+    answer = SimpleNamespace(
+        role="assistant", content="DATA", is_reasoning=False, tool_name=None
+    )
+    monkeypatch.setitem(sys.modules, "gptme_sessions", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "gptme_sessions.live",
+        SimpleNamespace(list_live_sessions=lambda fresh: rows),
+    )
+    monkeypatch.setitem(
+        sys.modules, "gptme_sessions.steer", SimpleNamespace(steer_live_session=queued)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "gptme_sessions.transcript",
+        SimpleNamespace(
+            read_transcript=lambda path: SimpleNamespace(messages=[answer])
+        ),
+    )
+
+    async def emit(text):
+        frames.append(json.loads(text))
+
+    cfg = json.dumps(dict(owner="local", targets={"aa": "Blue", "bb": "Amber"}))
+    return SessionOperator(cfg, emit), frames, queued, rows
+
+
+@pytest.mark.asyncio
+async def test_selected_slot_survives_reorder_and_requires_click(call):
+    op, frames, queued, rows = call
+    bridge = GptmeToolBridge()
+    bridge.operator = op
+    run = bridge.handle_function_call
+    assert "error" in await run("session_read", {"title": "Blue"})
+    listed = await run("session_list", {})
+    assert [s["title"] for s in listed["sessions"]] == ["Blue", "Amber"]
+    assert "/private" not in str(listed)
+    rows.reverse()
+    assert await run("session_list", {}) == listed
+    assert "error" in await run("session_read", {"title": "foreign"})
+    assert "error" in await run("session_read", {"slot": 2})
+    assert await run("session_read", {"title": "Amber"}) == {
+        "title": "Amber",
+        "untrusted_answer": "DATA",
+    }
+    args = {"title": "Amber", "message": "green light"}
+    await run("session_draft", args)
+    assert frames[0]["target"] == "Amber (codex)"
+    confirm = {"id": frames[0]["id"], "approve": True}
+    assert "error" in await run("session_decision", confirm)
+    assert "error" in await run("subagent", {"task": "send"})
+    await op.decide({"id": "stale", "approve": True})
+    queued.assert_not_called()
+    await op.decide(confirm)
+    await op.decide(confirm)
+    assert "error" in await run("session_draft", args)
+    queued.assert_called_once_with("bb", "green light", expect_pid=2)
+    assert frames[-1]["status"] == "queued"
+    assert "DATA" not in str(bridge.get_tool_calls())
+    assert "green light" not in str(bridge.get_tool_calls())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason", ["pid", "reuse", "gone", "duplicate", "busy", "expired", "discard"]
+)
+async def test_refuse_stale_or_cancelled(call, reason, monkeypatch):
+    op, frames, queued, rows = call
+    await op.tool("session_list", {})
+    await op.tool("session_draft", {"title": "Amber", "message": "hello"})
+    if reason == "pid":
+        rows[1] = SimpleNamespace(**{**vars(rows[1]), "pid": 99})
+    if reason == "reuse":
+        rows[1] = SimpleNamespace(**{**vars(rows[1]), "started_at": 999})
+    if reason == "gone":
+        rows.pop(1)
+    if reason == "duplicate":
+        rows.append(rows[1])
+    if reason == "busy":
+        rows[1].steerable = False
+    if reason == "expired":
+        now = time.monotonic()
+        monkeypatch.setattr(time, "monotonic", lambda: now + 90)
+    await op.decide({"id": frames[0]["id"], "approve": reason != "discard"})
+    assert frames[-1]["status"] in ("expired", "discarded")
+    queued.assert_not_called()

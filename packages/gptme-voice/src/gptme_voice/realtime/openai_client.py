@@ -332,6 +332,7 @@ class SessionConfig:
     # Extra function-tool schemas appended to the built-in tool set —
     # e.g. capability-gated body_* tools from gptme_voice.body.
     extra_tools: list[dict] = field(default_factory=list)
+    exclusive_tools: list[dict] | None = None
     # When True, configure the OpenAI session to send/receive G.711 μ-law at
     # 8kHz directly. The Twilio bridge uses this to skip an otherwise-required
     # PCM16 ↔ μ-law and 8k ↔ 24k resampling round on the OpenAI branch.
@@ -619,6 +620,8 @@ class OpenAIRealtimeClient:
 
     def _build_tools(self) -> list[dict]:
         """Function tools advertised to the realtime model (shared by providers)."""
+        if self.session_config.exclusive_tools is not None:
+            return list(self.session_config.exclusive_tools)
         handoff_targets = ", ".join(
             _display_name(a) for a in self.session_config.available_agents
         )

@@ -30,6 +30,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from . import gateway as _gw
 from . import server as _srv
+from . import session_operator as _operator
 from .call_scoped_lookup import (
     CallScopedLookup,
     call_scoped_enabled,
@@ -261,6 +262,20 @@ async def _handle_browser_call(
     usage_reporter: _gw.UsageReporter | None = None
 
     try:
+        operator = None
+        if gateway is None and (raw := os.environ.get("GPTME_VOICE_OPERATOR")):
+            if (
+                not server.browser_secret
+                or not server_key
+                or server_key == "auth-disabled"
+                or not conversation_id
+                or probe
+                or resumable is not None
+                or conversation_id != json.loads(raw)["conversation"]
+            ):
+                await websocket.close(code=1008)
+                return
+            operator = _operator.SessionOperator(raw, websocket.send_text)
         context = None
         if (
             conversation_id
@@ -273,7 +288,9 @@ async def _handle_browser_call(
             )
             if context.workspace:
                 tool_workspace = context.workspace
-        if gateway is not None and (context is None or not context.loaded):
+        if (gateway is not None or operator) and (
+            context is None or not context.loaded
+        ):
             # Without the conversation there is nowhere to post turns or run
             # lookups, and a gateway has no local fallback: end the call.
             _srv.logger.warning(
@@ -375,6 +392,10 @@ async def _handle_browser_call(
             include_rag_tools=rag_for_ws is not None,
             context_sources=["bound_conversation"] if live_sink else [],
         )
+        if operator:
+            session_cfg.exclusive_tools = _operator.TOOLS
+            session_cfg.instructions = _operator.INSTRUCTIONS
+            session_cfg.context_sources = ["session_operator"]
         on_ai_transcript, on_user_transcript, _browser_hangup = (
             server._make_transcript_callbacks(
                 transcript=transcript,
@@ -438,6 +459,8 @@ async def _handle_browser_call(
             server._seed_bridge_from_prior_leg(tool_bridge, caller_id)
         if live_sink is not None:
             live_sink.tool_calls = tool_bridge.get_tool_calls
+        if operator:
+            tool_bridge.operator = operator
         realtime_client.on_function_call = tool_bridge.handle_function_call
         # A rejected session.update must end the call instead of leaving
         # the caller with an unconfigured (or silent) provider session.
@@ -507,6 +530,10 @@ async def _handle_browser_call(
                 continue  # valid JSON but not an object: ignore, like bad JSON
             if data.get("type") == "commit":
                 await realtime_client.commit_audio()
+            elif operator and data.get("type") == "session_decision":
+                task = asyncio.create_task(operator.decide(data))
+                typed_tasks.add(task)
+                task.add_done_callback(typed_tasks.discard)
             elif data.get("type") == "text":
                 # Off the receive loop: delivering a typed message can wait
                 # for an interrupted reply to end, and microphone audio must
