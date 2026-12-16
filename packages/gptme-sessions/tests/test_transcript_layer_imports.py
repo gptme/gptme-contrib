@@ -5,8 +5,9 @@ gptme core and the session adapters depend on the transcript reader
 not pull in the session-record ledger, grading or run-loop ops, so those can
 later move to their own package (gptme/gptme-contrib#3328).
 
-Checked statically over every ``from .x import`` in a module, including
-function-level imports, because the package ``__init__`` imports everything
+Checked statically over every import spelling in a module (``from .x``,
+``from gptme_sessions import``, ``import gptme_sessions`` plus attribute
+access, literal ``import_module``), including function-level imports, because the package ``__init__`` imports everything
 eagerly and a runtime ``sys.modules`` check would see all of it.
 """
 
@@ -15,6 +16,8 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
+
+import pytest
 
 PKG = Path(__file__).resolve().parents[1] / "src" / "gptme_sessions"
 
@@ -71,8 +74,14 @@ def _package_imports(module: str) -> set[str]:
     tree = ast.parse((PKG / f"{module}.py").read_text())
     found: set[str] = set()
     reexports = _reexports()
+    # Names bound to the package itself by ``import gptme_sessions [as x]``;
+    # ``x.signals`` or ``x.SessionStore`` through them is an edge too.
+    package_names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
+            # A sibling is reached only at level 1; anything deeper cannot be
+            # resolved here, so refuse it rather than drop the edge.
+            assert node.level <= 1, f"{module}.py: unsupported relative import level {node.level}"
             if node.level == 1 and node.module:
                 found.add(node.module.split(".")[0])
             elif node.level == 1:
@@ -85,7 +94,40 @@ def _package_imports(module: str) -> set[str]:
             for alias in node.names:
                 if alias.name.startswith("gptme_sessions."):
                     found.add(alias.name.split(".")[1])
+                elif alias.name == "gptme_sessions":
+                    package_names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Call) and _is_import_module(node.func):
+            found.add(_import_module_target(module, node))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in package_names
+        ):
+            found.add(reexports.get(node.attr, node.attr))
     return {name for name in found if (PKG / f"{name}.py").exists()}
+
+
+def _is_import_module(func: ast.expr) -> bool:
+    """``importlib.import_module`` or a bare ``import_module``."""
+    if isinstance(func, ast.Attribute):
+        return func.attr == "import_module"
+    return isinstance(func, ast.Name) and func.id == "import_module"
+
+
+def _import_module_target(module: str, call: ast.Call) -> str:
+    """The sibling an ``import_module`` call names; refuse what can't be resolved."""
+    arg = call.args[0] if call.args else None
+    assert isinstance(arg, ast.Constant) and isinstance(
+        arg.value, str
+    ), f"{module}.py: import_module with a non-literal name cannot be checked"
+    name = arg.value
+    assert not name.startswith(".."), f"{module}.py: unsupported import_module({name!r})"
+    if name.startswith("gptme_sessions."):
+        return name.split(".")[1]
+    if name.startswith("."):
+        return name[1:].split(".")[0]
+    return ""
 
 
 def _closure(start: set[str]) -> dict[str, str]:
@@ -155,3 +197,45 @@ def test_closure_resolves_relative_package_reexports(tmp_path, monkeypatch) -> N
     (tmp_path / "store.py").write_text("")
     monkeypatch.setitem(globals(), "PKG", tmp_path)
     assert "store" in _closure({"a"})
+
+
+def test_closure_detects_bare_package_import_attribute(tmp_path, monkeypatch) -> None:
+    """``import gptme_sessions`` then ``gptme_sessions.signals`` is an edge."""
+    (tmp_path / "__init__.py").write_text("from .store import SessionStore\n")
+    (tmp_path / "a.py").write_text(
+        "import gptme_sessions as gs\n"
+        "def f():\n    gs.signals.extract()\n    return gs.SessionStore\n"
+    )
+    (tmp_path / "signals.py").write_text("")
+    (tmp_path / "store.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert {"signals", "store"} <= set(_closure({"a"}))
+
+
+def test_closure_detects_literal_import_module(tmp_path, monkeypatch) -> None:
+    """``import_module`` with a literal absolute or one-dot name is an edge."""
+    (tmp_path / "a.py").write_text(
+        "import importlib\n"
+        "def f():\n"
+        "    importlib.import_module('gptme_sessions.signals')\n"
+        "    importlib.import_module('.store', __package__)\n"
+    )
+    (tmp_path / "signals.py").write_text("")
+    (tmp_path / "store.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert {"signals", "store"} <= set(_closure({"a"}))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from ..signals import x\n",
+        "import importlib\nimportlib.import_module(name)\n",
+    ],
+)
+def test_closure_refuses_unresolvable_imports(tmp_path, monkeypatch, source) -> None:
+    """Spellings the static graph cannot resolve fail loudly instead of dropping the edge."""
+    (tmp_path / "a.py").write_text(source)
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    with pytest.raises(AssertionError):
+        _closure({"a"})
