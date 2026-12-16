@@ -433,3 +433,58 @@ def test_running_tool_call_is_archived_as_in_progress() -> None:
         assert done["status"] == "ok"
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("event_type", ["response.created", "response.done"])
+@pytest.mark.parametrize("payload", [None, "resp-1", ["resp-1"]])
+def test_non_dict_response_payload_does_not_crash_event_handling(
+    event_type: str, payload: object
+) -> None:
+    """``_receive_loop`` awaits this inline; a raise would end the whole call."""
+    from gptme_voice.realtime.openai_client import OpenAIRealtimeClient
+
+    async def exercise():
+        client = OpenAIRealtimeClient(api_key="test-key")
+        await client._handle_event({"type": event_type, "response": payload})
+
+    asyncio.run(exercise())
+
+
+def test_subagent_status_archive_omits_subagent_output(tmp_path) -> None:
+    """The model sees subagent answers; the call archive keeps only metadata."""
+    bridge = GptmeToolBridge(workspace="/fake/workspace")
+    bridge._recent_completions.append(
+        {
+            "task_id": "task-1",
+            "task": "what is in the notes",
+            "status": "ok",
+            "returncode": 0,
+            "elapsed_seconds": 1.0,
+            "output": "PRIVATE_ANSWER",
+        }
+    )
+    result = asyncio.run(bridge.handle_function_call("subagent_status", {}))
+    assert "PRIVATE_ANSWER" in str(result)
+
+    archived = json.loads(str(bridge.get_tool_calls()[0]["result"]))
+    assert archived["recent_completions"] == [
+        {
+            "task_id": "task-1",
+            "task": "what is in the notes",
+            "status": "ok",
+            "returncode": 0,
+            "elapsed_seconds": 1.0,
+        }
+    ]
+    server = VoiceServer()
+    server.state_dir = tmp_path
+    record = RecentCallRecord(
+        caller_id="test",
+        source="local",
+        ended_at=1000,
+        transcript=[],
+        metadata={},
+        tool_calls=bridge.get_tool_calls(),
+    )
+    for path in (server._save_recent_call(record), server._save_call_record(record)):
+        assert "PRIVATE_" not in path.read_text()
