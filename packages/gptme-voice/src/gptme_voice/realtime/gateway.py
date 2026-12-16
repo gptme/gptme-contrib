@@ -523,15 +523,24 @@ def max_reply_ms(raw: str | None) -> int:
 # dominates one reply's worst-case cost.
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
 DEFAULT_MAX_INPUT_TOKENS = 32_000
+# OpenAI Realtime accepts session.max_output_tokens only in 1..4096 (or "inf");
+# a larger value makes session.update fail and every gateway call hang up.
+PROVIDER_MAX_OUTPUT_TOKENS = 4096
 
 
-def positive_int(raw: str | None, default: int) -> int:
-    """A positive integer from env; unset or invalid -> ``default``."""
+def positive_int(raw: str | None, default: int, maximum: int | None = None) -> int:
+    """A positive integer from env; unset or invalid -> ``default``.
+
+    A value above ``maximum`` is clamped to it, so an operator raising a cap
+    past what the provider accepts cannot break session setup.
+    """
     try:
         value = int(raw or "")
     except ValueError:
         return default
-    return value if value > 0 else default
+    if value <= 0:
+        return default
+    return min(value, maximum) if maximum is not None else value
 
 
 def reply_audio_byte_budget(max_ms: int, output_format: str, sample_rate: int) -> int:

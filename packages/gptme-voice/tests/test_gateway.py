@@ -857,3 +857,15 @@ def test_gateway_call_sets_the_token_caps(
     assert configs[0].max_output_tokens == 1000
     # An invalid value falls back to the default rather than lifting the cap.
     assert configs[0].input_token_limit == gw.DEFAULT_MAX_INPUT_TOKENS
+
+
+def test_gateway_output_token_cap_is_clamped_to_the_provider_maximum(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # An operator raising the cap past OpenAI's 1..4096 range must not make
+    # session.update fail (the client fails closed and hangs up every call).
+    monkeypatch.setenv("GPTME_VOICE_GATEWAY_MAX_OUTPUT_TOKENS", "8192")
+    server = _gateway_server(monkeypatch, tmp_path)
+    assert server.gateway_max_output_tokens == gw.PROVIDER_MAX_OUTPUT_TOKENS
+    assert gw.positive_int("100", 4096, maximum=4096) == 100
+    assert gw.positive_int("-5", 4096, maximum=4096) == 4096

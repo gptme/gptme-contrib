@@ -970,6 +970,7 @@ class VoiceServer:
         self.gateway_max_output_tokens = _gw.positive_int(
             _get_config_env("GPTME_VOICE_GATEWAY_MAX_OUTPUT_TOKENS"),
             _gw.DEFAULT_MAX_OUTPUT_TOKENS,
+            maximum=_gw.PROVIDER_MAX_OUTPUT_TOKENS,
         )
         self.gateway_max_input_tokens = _gw.positive_int(
             _get_config_env("GPTME_VOICE_GATEWAY_MAX_INPUT_TOKENS"),
