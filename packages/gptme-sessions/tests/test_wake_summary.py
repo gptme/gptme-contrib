@@ -233,12 +233,12 @@ def test_sync_signals_backfills_wake_summary_for_known_cc_record(
     from gptme_sessions.cli import _usage_backfill_fields, main
 
     traj = _write(tmp_path / "proj" / "sess-1.jsonl", _session())
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [traj])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_pi_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_agy_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [traj])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_pi_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_agy_sessions", lambda *a, **kw: [])
 
     store = SessionStore(sessions_dir=tmp_path / "sessions")
     record = SessionRecord(

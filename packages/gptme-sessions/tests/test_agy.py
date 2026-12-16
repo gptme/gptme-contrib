@@ -434,7 +434,9 @@ def test_discovery_finds_native_compact_log_once(
 def test_cli_discover_lists_agy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     compact = _native_session(tmp_path)
     monkeypatch.setenv("AGY_BRAIN_DIR", str(tmp_path / "brain"))
-    monkeypatch.setattr("gptme_sessions.cli.discover_agy_sessions", lambda start, end: [compact])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_agy_sessions", lambda start, end: [compact]
+    )
     out = CliRunner().invoke(
         cli,
         ["--sessions-dir", str(tmp_path / "store"), "discover", "--harness", "agy", "--json"],

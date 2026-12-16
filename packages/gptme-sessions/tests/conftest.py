@@ -39,6 +39,20 @@ def isolate_extra_claude_project_roots(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def isolate_ambient_log_root_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host log-root variables out of default-root discovery.
+
+    Discovery honours ``CLAUDE_CONFIG_DIR``, ``CODEX_HOME``, ``XDG_DATA_HOME``
+    and ``GPTME_EXTRA_LOGS_DIRS``. Inside a Claude Code session
+    ``CLAUDE_CONFIG_DIR`` points at the live config dir, so fixtures that set
+    only ``CLAUDE_HOME``-less defaults would scan real transcripts. Tests that
+    exercise these variables set them explicitly.
+    """
+    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "GPTME_EXTRA_LOGS_DIRS"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def isolate_ambient_claude_session_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a launcher's ``CC_SESSION_ID`` out of fixture transcript ownership.
 

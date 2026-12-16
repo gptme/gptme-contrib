@@ -1991,10 +1991,14 @@ class TestSyncRouteBackfill:
         fake_file = tmp_path / "session.jsonl"
         fake_file.touch()
 
-        monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-        monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-        monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-        monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr(
+            "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+        )
+        monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr(
+            "gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: []
+        )
         monkeypatch.setattr(
             "gptme_sessions.cli.extract_from_path",
             lambda p: {
@@ -2064,13 +2068,15 @@ class TestSyncRouteBackfill:
         fake_file = tmp_path / "session.jsonl"
         fake_file.write_text("{}\n")
 
-        monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-        monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
         monkeypatch.setattr(
-            "gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [fake_file]
+            "gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [fake_file]
         )
-        monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
-        monkeypatch.setattr("gptme_sessions.cli.discover_pi_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr(
+            "gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: []
+        )
+        monkeypatch.setattr("gptme_sessions.discovery.discover_pi_sessions", lambda *a, **kw: [])
 
         def _fail_extract(path: Path) -> dict:
             raise AssertionError(f"revision backfill must not re-extract {path}")
