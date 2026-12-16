@@ -302,7 +302,15 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
     # 3. Tampering: installed content vs what we recorded installing.
     for rel, expected in manifest.get("files", {}).items():
         f = install_root / rel
-        if not f.is_file():
+        if f.is_symlink():
+            findings.append(
+                (
+                    "CRITICAL",
+                    f"installed file is a symlink, so its content is not the hashed "
+                    f"install: {rel}",
+                )
+            )
+        elif not f.is_file():
             findings.append(("CRITICAL", f"installed file is missing: {rel}"))
         elif (
             rel.startswith(HOOKS_SUBDIR + "/") or rel in EXECUTABLE_GUARDS

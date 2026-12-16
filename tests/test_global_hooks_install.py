@@ -998,3 +998,41 @@ def test_checker_matches_upstream_files_with_unusual_names(installation):
 
     result = _run_checker(installed, contrib, bob)
     assert result.returncode == 0, result.stdout
+
+
+def test_pin_never_writes_through_a_source_symlink(installation, tmp_path):
+    """git archive extracts a symlink at a pinned path; the pin must not follow it."""
+    _, contrib, _, installed, install, _ = installation
+    pinned_ref = git(contrib, "rev-parse", "HEAD")
+    outside = tmp_path / "outside-secret"
+    outside.write_text("precious\n")
+    (contrib / HOOKS / "pre-push").unlink()
+    (contrib / HOOKS / "pre-push").symlink_to(outside)
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+
+    result = install("--pin", f"{HOOKS}/pre-push={pinned_ref}", "--activate")
+    assert result.returncode != 0
+    assert "symlink" in result.stderr
+    assert outside.read_text() == "precious\n"
+    assert not installed.exists()
+
+
+def test_checker_flags_an_installed_hook_swapped_for_an_identical_symlink(
+    installation, tmp_path
+):
+    """A symlink to a byte-identical file passes a hash check but not a lstat check."""
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    hook = installed / HOOKS / "pre-push"
+    external = tmp_path / "external-copy"
+    external.write_bytes(hook.read_bytes())
+    external.chmod(0o755)
+    hook.unlink()
+    hook.symlink_to(external)
+
+    result = _run_checker(installed, contrib, bob)
+    assert result.returncode == 2, result.stdout
+    assert any(
+        "symlink" in f["message"] and f["level"] == "CRITICAL"
+        for f in json.loads(result.stdout)["findings"]
+    )

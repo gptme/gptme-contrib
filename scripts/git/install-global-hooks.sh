@@ -304,6 +304,12 @@ for p in "${SOURCE_PATHS[@]}"; do
     git -C "$CONTRIB_DIR" archive "$SOURCE_SHA" "$p" | tar -x -C "$STAGE"
 done
 
+# A symlink extracted from the source would make every redirection below (pins,
+# overlays, config copies) write through it to a file outside the staging tree,
+# and a later failure cannot undo that. Refuse before any write.
+link="$(find "$STAGE" -type l -print -quit)"
+[ -z "$link" ] || die "source tree contains a symlink: ${link#"$STAGE"/}"
+
 # --- 2. Apply explicit pins (a fix that is not on the source ref yet) ---
 for pin in "${PINS[@]+"${PINS[@]}"}"; do
     pin_path="${pin%%=*}"
