@@ -580,6 +580,26 @@ gptme-sessions yield --since 14d --outcomes outcomes.jsonl [--outcomes more.json
   `sessions_per_accepted`, which divides *all* of the source's sessions and so is a
   cost ceiling.
 
+## Package layers
+
+The package has two sides. Only the first is a dependency of gptme core and the session
+adapters:
+
+- **Transcript layer (read-only).** Finds harness session files and reads them:
+  `discovery`, `trajectory` (`parse_trajectory`, `detect_format`), `transcript`
+  (`read_transcript`), `transcript_source`, `session_tree`, `search`, the per-harness readers
+  `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a file or a
+  record, and it imports nothing from the other side.
+- **Records, analytics and run-loop ops (write).** The session-record ledger (`record`,
+  `store`), grading and analysis (`signals`, `judge`, `classification`, `harm_detect`, `spans`,
+  `cost`, `attribution`, `blame`) and agent run-loop helpers (`post_session`, `journal_path`,
+  `dispatch_cause`, `thompson_sampling`, `lesson_events`). Every command that writes lives
+  here: `post-session`, `sync`, `annotate`, `append`, `regrade`, `repair-grades`,
+  `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`, and `judge --update-store`.
+
+`tests/test_transcript_layer_imports.py` enforces the boundary. Old import paths
+(`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`) keep working.
+
 ## Where trajectories are discovered
 
 | Harness | Default location | Override |

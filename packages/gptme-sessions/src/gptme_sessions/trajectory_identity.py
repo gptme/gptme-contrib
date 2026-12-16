@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any
 
-from .signals import parse_trajectory
+from .trajectory import parse_trajectory
 
 
 class TrajectoryIdentityError(ValueError):

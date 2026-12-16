@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .pi import active_pi_records
-from .signals import detect_format, parse_trajectory
+from .trajectory import detect_format, parse_trajectory
 
 
 @dataclass
