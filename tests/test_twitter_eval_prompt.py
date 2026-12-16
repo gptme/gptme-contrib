@@ -851,7 +851,9 @@ def test_style_decision_can_approve_clear_prose_with_or_without_a_dash(
         lambda: {"review": {"required_checks": ["Natural writing style"]}},
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
-    approved, _ = llm_module.verify_draft({"text": text, "type": "reply"})
+    approved, _ = llm_module.verify_draft(
+        {"text": text, "type": "reply", "in_reply_to": "123"}
+    )
     assert approved is True
 
 
@@ -904,7 +906,11 @@ def test_explicit_style_decision_accepts_normal_criterion_key_formats(
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
     approved, _ = llm_module.verify_draft(
-        {"text": "It took 60 seconds — exactly the timeout.", "type": "reply"}
+        {
+            "text": "It took 60 seconds — exactly the timeout.",
+            "type": "reply",
+            "in_reply_to": "123",
+        }
     )
     assert approved
     assert set(response.criteria_results) == {"Natural writing style"}
@@ -1285,8 +1291,12 @@ def test_rendered_length_overrides_model_approval(llm_module, monkeypatch):
         reasoning="ok",
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
-    assert llm_module.verify_draft({"text": "x" * 280, "type": "reply"})[0]
-    assert not llm_module.verify_draft({"text": "x" * 281, "type": "reply"})[0]
+    assert llm_module.verify_draft(
+        {"text": "x" * 280, "type": "reply", "in_reply_to": "123"}
+    )[0]
+    assert not llm_module.verify_draft(
+        {"text": "x" * 281, "type": "reply", "in_reply_to": "123"}
+    )[0]
 
 
 @pytest.mark.parametrize("decision", [None, "publish"])
@@ -1341,3 +1351,18 @@ def test_original_requires_all_three_editorial_checks(llm_module, monkeypatch, m
         }
     )
     assert approved is (missing is None)
+
+
+def test_targetless_reply_cannot_escape_original_checks(llm_module, monkeypatch):
+    checks = llm_module.load_config()["review"]["required_checks"]
+    response = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="ok", passed=True) for key in checks
+        },
+        recommendation="approve",
+        editorial_decision="publish",
+        improvements=[],
+        reasoning="ok",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
+    assert not llm_module.verify_draft({"text": "Yes, exactly", "type": "reply"})[0]

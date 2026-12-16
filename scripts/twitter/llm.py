@@ -940,7 +940,7 @@ def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
     """Verify a draft tweet"""
     review_result = review_draft(draft)
     required_checks = list(load_config()["review"]["required_checks"])
-    if draft.get("type") != "reply":
+    if draft.get("type") != "reply" or not draft.get("in_reply_to"):
         required_checks += ORIGINAL_CHECKS
 
     def normalize(value: str) -> str:
