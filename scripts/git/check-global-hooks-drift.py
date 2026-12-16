@@ -494,7 +494,13 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             findings.append(
                 (
                     "WARN",
-                    f"pin no longer needed — {MASTER_REF} now matches: {rel} (drop --pin {pin})",
+                    f"pin no longer needed — {MASTER_REF} now matches: {rel} (drop --pin {pin}"
+                    + (
+                        ")"
+                        if source_ref == MASTER_REF
+                        else f" and reinstall from {MASTER_REF}, not {source_ref}: "
+                        f"{source_ref} lacks the fix, so reinstalling from it reverts the hook)"
+                    ),
                 )
             )
         else:

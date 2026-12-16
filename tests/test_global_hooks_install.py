@@ -1117,6 +1117,10 @@ def test_pin_on_a_tag_install_reports_when_the_fix_lands_on_master(installation)
     messages = [m for _, m in findings]
     assert any("pin no longer needed" in m for m in messages), messages
     assert not any("pinned to unmerged" in m for m in messages), messages
+    # v1 still holds the old blob: dropping the pin and reinstalling from v1
+    # would revert the fix, so the advice must say to move the install ref.
+    advice = next(m for m in messages if "pin no longer needed" in m)
+    assert "reinstall from origin/master, not v1" in advice, advice
 
 
 def test_checker_falls_back_to_master_when_the_source_ref_is_gone(installation):
