@@ -896,6 +896,10 @@ def _resolve_ref_actions(
     if args is None:
         return []
     config_args = [*_env_config_args(env), *config_args]
+    # All command-text config sources need the same check as --config-env:
+    # passing unexpanded text to our git does not reveal the shell's value.
+    if any("$" in arg or "`" in arg for arg in config_args):
+        raise _GitUnknown("git config argument needs shell expansion")
     positionals: list[str] = []
     skip = False
     for a in args:

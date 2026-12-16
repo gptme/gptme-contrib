@@ -280,13 +280,50 @@ def test_config_env_from_an_unknown_variable_is_unresolved(feature, monkeypatch)
         'PD="$MODE" git --config-env push.default=PD push -f origin feat',
     ],
 )
-def test_config_env_value_needing_shell_expansion_is_unresolved(feature, command):
+def test_config_env_value_needing_shell_expansion_is_unresolved(
+    feature, command, monkeypatch
+):
     """The walk keeps ``PD=$MODE`` verbatim; read literally it is not
     ``upstream``, yet the shell hands git ``upstream`` and the push rewrites
     the tracked master."""
+    # The unquoted $(...) case is tokenized separately; keep the host's PD
+    # from supplying an unrelated fallback value.
+    monkeypatch.delenv("PD", raising=False)
     _track_master(feature, "simple")
     decision = _decide(command, feature)
     assert decision.violation and "unresolved" in decision.violation, command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "M=simple; git -c push.default=$M push -f origin feat",
+        "M=simple; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default "
+        "GIT_CONFIG_VALUE_0=$M git push -f origin feat",
+        "M=simple; GIT_CONFIG_PARAMETERS=push.default=$M git push -f origin feat",
+    ],
+)
+def test_other_config_sources_needing_expansion_are_unresolved(feature, command):
+    """Unexpanded command text is not a known Git setting, even when its
+    eventual value would be harmless. No shell expansion is executed here."""
+    decision = _decide(command, feature)
+    assert decision.violation and "unresolved" in decision.violation, command
+    # Known literal settings retain the ordinary feature-branch verdict.
+    assert _decide(command.replace("$M", "simple"), feature).violation is None
+
+
+def test_force_push_from_not_yet_created_checkout_is_unresolved(feature, tmp_path):
+    future = tmp_path / "not-created"
+    command = (
+        f"git worktree add {future} feat && cd {future} && git push -f origin feat"
+    )
+    decision = _decide(command, feature)
+    assert decision.violation and "unresolved" in decision.violation
+    # An explicit destination does not require the future checkout's config.
+    assert (
+        _decide(command.replace("origin feat", "origin feat:feat"), feature).violation
+        is None
+    )
 
 
 def test_option_value_that_looks_like_force_is_not_forcing_when_git_config_fails(
