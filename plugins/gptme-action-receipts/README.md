@@ -123,8 +123,13 @@ under `push.default=upstream` a bare branch name is judged as itself and as the
 branch it tracks (`heads/main` is `refs/heads/main`). A
 destination the gate cannot determine (a glob refspec, `$VAR`, detached HEAD,
 `--all`/`--branches`/`--mirror`, `push.default=matching`, a `remote.<name>.push`
-refspec) is denied
-in `block` mode like an unresolved repo. The key is off while empty or unset,
+refspec, a `--config-env` variable or `git config` call it cannot read on a
+push the command forces) is denied in `block` mode like an unresolved repo.
+One case is judged on its name alone: a bare branch name pushed from a directory
+the gate cannot resolve (`cd "$WT" && git push -f origin feat`). Denying it would
+block routine PR-branch rebases, and a repo-local `push.default=upstream` or
+`remote.<name>.push` there that sends `feat` elsewhere goes unseen; use
+`src:dst` when that matters. The key is off while empty or unset,
 so existing manifests behave as before. `tmux`/`ipython` paths stay ungated.
 
 In `warn` mode the gate is fail-open: a missing or unparsable manifest, or a
