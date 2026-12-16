@@ -81,6 +81,10 @@ ALLOWED_REPOS_REF=""
 # Default workspace source equals the install path: a workspace whose ~/.config
 # is its own dotfiles/.config keeps the list at the same relative path.
 ALLOWED_REPOS_PATH="dotfiles/.config/git/allowed-repos.conf"
+ALLOWED_REPOS_DEST="dotfiles/.config/git/allowed-repos.conf"
+IDENTITIES_DEST="dotfiles/.config/git/allowed-identities.conf"
+# This file is deliberately gitignored and belongs to the installing machine.
+IDENTITIES_SOURCE="$HOME/.config/git/allowed-identities.conf"
 
 # Paths taken from the source ref, relative to the contrib repo root.
 # Keep the guard script here: pre-push falls back to it outside our repos.
@@ -275,8 +279,8 @@ if [ -n "$ALLOWED_REPOS_REF" ]; then
     [ "${allowed_count:-0}" -gt 0 ] 2>/dev/null \
         || die "allowed repos is not an allowed-repos.conf with a non-empty ALLOWED_PATTERNS"
     for pin in "${PINS[@]+"${PINS[@]}"}"; do
-        [ "${pin%%=*}" != "$ALLOWED_REPOS_PATH" ] \
-            || die "cannot combine an allowed repos overlay with a pin for $ALLOWED_REPOS_PATH"
+        [ "${pin%%=*}" != "$ALLOWED_REPOS_DEST" ] \
+            || die "cannot combine an allowed repos overlay with a pin for $ALLOWED_REPOS_DEST"
     done
 fi
 
@@ -320,10 +324,34 @@ if [ -n "$PUBLISH_POLICY_SHA" ]; then
     log "publish policy <- $WORKSPACE_DIR@$PUBLISH_POLICY_SHA:$PUBLISH_POLICY_PATH"
 fi
 if [ -n "$ALLOWED_REPOS_SHA" ]; then
-    git -C "$WORKSPACE_DIR" show "$ALLOWED_REPOS_SHA:$ALLOWED_REPOS_PATH" > "$STAGE/$ALLOWED_REPOS_PATH"
-    chmod 644 "$STAGE/$ALLOWED_REPOS_PATH"
+    git -C "$WORKSPACE_DIR" show "$ALLOWED_REPOS_SHA:$ALLOWED_REPOS_PATH" > "$STAGE/$ALLOWED_REPOS_DEST"
+    chmod 644 "$STAGE/$ALLOWED_REPOS_DEST"
     log "allowed repos <- $WORKSPACE_DIR@$ALLOWED_REPOS_SHA:$ALLOWED_REPOS_PATH"
 fi
+
+# Preserve the machine's explicit identity policy, never a ref's template.
+if [ -f "$IDENTITIES_SOURCE" ]; then
+    cp "$IDENTITIES_SOURCE" "$STAGE/$IDENTITIES_DEST"
+    chmod 644 "$STAGE/$IDENTITIES_DEST"
+fi
+# Match the hooks' default allowlist and fail-closed config semantics. Use the
+# global identity: a workspace-local override does not represent every repo.
+INSTALL_EMAIL="$(git config --global user.email || true)"
+identity_ok="$(bash -c '
+    IDENTITY_ALLOWLIST=("bob@superuserlabs.org" "timetobuildbob@gmail.com")
+    if [ -f "$1" ]; then
+        source "$1" || exit 1
+    fi
+    for allowed in "${IDENTITY_ALLOWLIST[@]}"; do
+        if [ -n "$2" ] && [ "$allowed" = "$2" ]; then
+            printf "identity-ok"
+            exit 0
+        fi
+    done
+    exit 1
+' bash "$STAGE/$IDENTITIES_DEST" "$INSTALL_EMAIL" 2>/dev/null || true)"
+[ "$identity_ok" = "identity-ok" ] \
+    || die "global git identity '$INSTALL_EMAIL' is not allowed; configure $IDENTITIES_SOURCE before installing"
 
 # --- 3. Carry over hooks that are live but absent from the source ref ---
 # Dropping these would silently disable a guard, which is the same failure class
@@ -401,6 +429,19 @@ if [ -n "$ALLOWED_REPOS_SHA" ]; then
     record_overlay allowed_repos "$ALLOWED_REPOS_PATH" "$ALLOWED_REPOS_REF" "$ALLOWED_REPOS_SHA"
 fi
 
+if [ -f "$STAGE/$IDENTITIES_DEST" ]; then
+    python3 - "$MANIFEST" "$IDENTITIES_SOURCE" "$IDENTITIES_DEST" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+manifest = json.loads(path.read_text())
+manifest["machine_local"] = {sys.argv[3]: sys.argv[2]}
+path.write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
     log "--- dry run: would install to $INSTALL_ROOT ---"
     cat "$MANIFEST"
@@ -414,7 +455,7 @@ fi
 # actually perform. `cd` is logical by default, so a symlinked path resolves to
 # the wrong root; this is the check that catches a silently skipped guard.
 NEW="$INSTALL_ROOT.new.$$"
-OLD="$INSTALL_ROOT.old.$$"
+
 trap 'rm -rf "$STAGE" "$NEW"' EXIT
 rm -rf "$NEW"
 mkdir -p "$(dirname "$INSTALL_ROOT")"
@@ -443,11 +484,34 @@ verify_tree "$NEW"
 log "verified: guards + allowed-repos.conf reachable via the hooks' own path walk"
 
 # --- 6. Atomic swap, then keep the installed sources reachable ---
-if [ -d "$INSTALL_ROOT" ]; then
-    mv "$INSTALL_ROOT" "$OLD"
-fi
-mv "$NEW" "$INSTALL_ROOT"
-rm -rf "$OLD"
+# Replacing a nonempty directory with two mv calls leaves hooksPath missing
+# between calls (and permanently if the second fails). Exchange directories in
+# one filesystem operation; unsupported platforms fail with the live tree intact.
+python3 - "$NEW" "$INSTALL_ROOT" <<'PY'
+import ctypes
+import os
+import sys
+
+new, target = map(os.fsencode, sys.argv[1:])
+if not os.path.lexists(target):
+    os.rename(new, target)
+else:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux"):
+        swap = libc.renameat2
+        swap.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        result = swap(-100, new, -100, target, 2)  # RENAME_EXCHANGE
+    elif sys.platform == "darwin":
+        swap = libc.renamex_np
+        swap.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        result = swap(new, target, 2)  # RENAME_SWAP
+    else:
+        raise SystemExit("atomic directory exchange unsupported; live install unchanged")
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+# The old tree now occupies NEW and is removed by the EXIT trap.
+PY
 log "installed $FROM_REF ($SOURCE_SHA) -> $INSTALL_ROOT"
 HOOKS_DIR="$INSTALL_ROOT/$HOOKS_SUBDIR"
 

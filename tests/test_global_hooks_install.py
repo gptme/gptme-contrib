@@ -46,6 +46,11 @@ def commit(repo: Path) -> str:
 def installation(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    subprocess.run(
+        ["git", "config", "--global", "user.email", "bob@superuserlabs.org"],
+        check=True,
+    )
     # Agent environments export it; tests that omit --workspace must not see it.
     monkeypatch.delenv("WORKSPACE_DIR", raising=False)
     bob = tmp_path / "bob"
@@ -486,6 +491,144 @@ def test_relative_install_root_passes_the_walk_up(installation, tmp_path):
     result = install("--install-root", "./rel/hooks/")
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "rel/hooks" / HOOK).is_file()
+
+
+@pytest.mark.parametrize("source", ["config/git/repos.conf", "custom/repos.conf"])
+def test_custom_allowlist_source_installs_at_the_hooks_destination(
+    installation, source
+):
+    bob, _, _, installed, install, checker = installation
+    write(bob, source, ALLOWED_TEXT)
+    _write_config(bob, {"overlays": {"allowed_repos": {"source": source}}})
+    commit(bob)
+    result = install("--allowed-repos-ref", "HEAD", "--activate")
+    assert result.returncode == 0, result.stderr
+    assert (installed / ALLOWED).read_text() == ALLOWED_TEXT
+    assert checker.check(installed)[0] == []
+    result = install("--allowed-repos-ref", "HEAD", "--pin", f"{ALLOWED}=HEAD")
+    assert result.returncode != 0
+    assert "cannot combine" in result.stderr
+
+
+@pytest.mark.parametrize("via_env", [False, True])
+def test_checker_normalizes_workspace_subdirectory(installation, monkeypatch, via_env):
+    bob, contrib, _, installed, install, _ = installation
+    source = "custom/repos.conf"
+    write(bob, source, ALLOWED_TEXT)
+    _write_config(bob, {"overlays": {"allowed_repos": {"source": source}}})
+    commit(bob)
+    assert (
+        install(
+            "--session-hook-ref", "HEAD", "--allowed-repos-ref", "HEAD", "--activate"
+        ).returncode
+        == 0
+    )
+    subdir = bob / "custom"
+    args = [] if via_env else ["--workspace", str(subdir)]
+    if via_env:
+        monkeypatch.setenv("WORKSPACE_DIR", str(subdir))
+    result = subprocess.run(
+        [
+            "python3",
+            str(ROOT / "scripts/git/check-global-hooks-drift.py"),
+            "--install-root",
+            str(installed),
+            "--contrib-dir",
+            str(contrib),
+            "--json",
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_machine_identity_survives_install_and_real_commit(installation):
+    bob, contrib, _, installed, install, checker = installation
+    # Use the actual hook, not the fixture's placeholder: Alice's failing caller
+    # is git commit with core.hooksPath pointing at the installed directory.
+    precommit = "dotfiles/.config/git/hooks/pre-commit"
+    write(contrib, precommit, (ROOT / precommit).read_text())
+    guard = "scripts/git/guard-mass-delete.sh"
+    write(contrib, guard, (ROOT / guard).read_text())
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    local = Path.home() / ".config/git/allowed-identities.conf"
+    local.parent.mkdir(parents=True)
+    local.write_text(
+        'IDENTITY_ALLOWLIST=("alice@example.com" "alice-alt@example.com")\n'
+    )
+    subprocess.run(
+        ["git", "config", "--global", "user.email", "alice@example.com"], check=True
+    )
+    result = install("--activate")
+    assert result.returncode == 0, result.stderr
+    dest = installed / "dotfiles/.config/git/allowed-identities.conf"
+    assert dest.read_bytes() == local.read_bytes()
+    assert checker.check(installed)[0] == []
+    git(bob, "checkout", "-qb", "identity-smoke")
+    git(bob, "config", "user.email", "alice@example.com")
+    write(bob, "smoke.txt", "real hook commit\n")
+    git(bob, "add", "smoke.txt")
+    result = subprocess.run(
+        ["git", "-C", str(bob), "commit", "-qm", "identity smoke"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert install().returncode == 0
+    assert dest.read_bytes() == local.read_bytes()
+    # A legitimate local update is actionable drift, not upstream staleness.
+    local.write_text('IDENTITY_ALLOWLIST=("alice@example.com")\n')
+    assert any("machine-local" in msg for _, msg in checker.check(installed)[0])
+    assert install().returncode == 0
+    assert checker.check(installed)[0] == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        "IDENTITY_ALLOWLIST=()\n",
+        "exit 0\n",
+        'IDENTITY_ALLOWLIST=("someone-else@example.com")\n',
+    ],
+)
+def test_unusable_identity_refuses_activation_and_preserves_install(installation, text):
+    _, _, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    before = (installed / "manifest.json").read_bytes()
+    subprocess.run(
+        ["git", "config", "--global", "user.email", "alice@example.com"], check=True
+    )
+    if text is not None:
+        local = Path.home() / ".config/git/allowed-identities.conf"
+        local.parent.mkdir(parents=True)
+        local.write_text(text)
+    result = install("--activate")
+    assert result.returncode != 0
+    assert "identity" in result.stderr
+    assert (installed / "manifest.json").read_bytes() == before
+
+
+def test_upgrade_never_moves_the_live_directory_aside(
+    installation, tmp_path, monkeypatch
+):
+    _, _, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    # The real install previously called mv twice. Fail the second rename, as
+    # a filesystem error would, and verify there is never a missing live path.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    write(
+        bin_dir,
+        "mv",
+        '#!/bin/sh\ncase "$1" in *.new.*) exit 73;; esac\nexec /bin/mv "$@"\n',
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    result = install()
+    assert (installed / "manifest.json").is_file(), result.stderr
+    assert result.returncode == 0, result.stderr
 
 
 def test_drift_hashes_raw_bytes(installation):

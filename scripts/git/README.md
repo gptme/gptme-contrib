@@ -167,7 +167,9 @@ hooks for every session and timer. `install-global-hooks.sh` installs the hooks,
 the guards they reach by path walk (mass-delete, worktree push guard, auto-merge
 disarm, direct-publish policy) and the `gptme_coordination` package from a git
 **ref** (default `origin/master`) into `~/.local/share/git-hooks`. The swap is
-atomic, the manifest records every hash, and the walk-up is verified. Pass
+atomic (Linux `renameat2` / macOS `renamex_np`; unsupported exchanges fail
+without replacing the live tree), the manifest records every hash, and the
+walk-up is verified before replacement. Pass
 `--activate` to set `core.hooksPath`. Run the installer from the same ref it
 installs from:
 
@@ -191,6 +193,15 @@ installer, keyed by overlay kind:
               "publish_policy": {"source": "config/git/direct-publish.json"},
               "allowed_repos": {"source": "dotfiles/.config/git/allowed-repos.conf"}}}
 ```
+
+The machine-local `~/.config/git/allowed-identities.conf` is copied into the
+installed config directory and hashed in the manifest, not extracted from a
+ref. Configure that file and `git config --global user.email` before installing:
+the installer refuses a missing or disallowed global identity before replacing
+the live tree. Reinstall after changing the local policy; the drift checker
+reports local changes separately from upstream staleness. For a curated
+`allowed-repos.conf`, commit it in the workspace and pass `--allowed-repos-ref`
+so the contrib template does not replace your policy.
 
 `--pin PATH=REF` takes one path from an unmerged ref. A reinstall refuses to
 drop a recorded pin unless `--drop-pins` is passed.

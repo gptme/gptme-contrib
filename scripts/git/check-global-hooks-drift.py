@@ -262,6 +262,25 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 ("CRITICAL", f"installed file modified since install: {rel}")
             )
 
+    # Machine-local identity policy is not a contrib blob. Compare its source
+    # separately while still checking the installed bytes against the manifest.
+    identities_dest = "dotfiles/.config/git/allowed-identities.conf"
+    local_identities = Path.home() / ".config/git/allowed-identities.conf"
+    machine_local = manifest.get("machine_local", {})
+    if local_identities.is_file() and identities_dest not in machine_local:
+        findings.append(
+            ("WARN", "machine-local allowed-identities.conf was not installed")
+        )
+    for rel, source in machine_local.items():
+        local = Path(source)
+        if not local.is_file() or sha256(local) != manifest.get("files", {}).get(rel):
+            findings.append(
+                (
+                    "WARN",
+                    f"machine-local config changed: {source} — re-run the installer",
+                )
+            )
+
     # 4. Active hooks the manifest never recorded.
     known = {
         Path(r).name for r in manifest.get("files", {}) if r.startswith(HOOKS_SUBDIR)
@@ -301,7 +320,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             )
         )
     for rel, installed_hash in manifest.get("files", {}).items():
-        if rel in overlay_dests:
+        if rel in overlay_dests or rel in machine_local:
             continue
         if rel in pinned or Path(rel).name in unversioned:
             continue
@@ -376,7 +395,13 @@ def main() -> int:
     if workspace is None:
         toplevel = git(Path.cwd(), "rev-parse", "--show-toplevel")
         workspace = toplevel.strip() if toplevel else None
-    WORKSPACE_DIR = Path(workspace).resolve() if workspace else None
+    if workspace:
+        toplevel = git(Path(workspace), "rev-parse", "--show-toplevel")
+        if not toplevel:
+            ap.error(f"workspace is not a git repo: {workspace}")
+        WORKSPACE_DIR = Path(toplevel.strip()).resolve()
+    else:
+        WORKSPACE_DIR = None
     contrib = args.contrib_dir or os.environ.get("CONTRIB_DIR")
     if contrib:
         CONTRIB_DIR = Path(contrib).resolve()
