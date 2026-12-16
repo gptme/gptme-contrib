@@ -141,3 +141,46 @@ def test_wrapped_merge_does_not_inherit_a_later_commands_repo_flag(ws):
     # named only by the *next* command is not this merge's repo.
     cmd = f"cd ~/bob && bash -c '{_M} 5' ; echo 'x' --repo evil/x"
     assert _violation(cmd, ws) is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # Review P2 on #3295: a repo named inside the --body text won over the
+        # real ``-R``; the command is in a program string the walk does not read.
+        f"script -qc \"{_M} 5 --body 'a; see -R ErikBjare/bob' -R evil/x\" /dev/null",
+        f"script -qc \"{_M} 5 --body 'see --repo=ErikBjare/bob' --repo evil/x\" /dev/null",
+        f"script -qc \"{_M} 5 --subject 'x; -R ErikBjare/bob' -Revil/x\" /dev/null",
+        # Unbalanced quotes: nothing is read as a repo, so the gate denies.
+        f"cd ~/bob && {_M} 5 --body 'a -R ErikBjare/bob' -R evil/x'",
+    ],
+)
+def test_repo_named_in_body_text_does_not_win_over_the_real_flag(cmd, ws):
+    assert _violation(cmd, ws)
+
+
+def test_repo_named_in_body_text_is_not_the_merges_repo(ws):
+    # The merge is judged in the checkout (in scope); the body only mentions a repo.
+    cmd = f"script -qc \"{_M} 5 --body 'see -R evil/x'\" /dev/null"
+    assert _violation(cmd, ws) is None
+
+
+def test_push_fallback_denies_an_unparseable_pushurl(ws):
+    for url in ("git@github.com:ErikBjare/bob.git", "weird-no-repo"):
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws),
+                "remote",
+                "set-url",
+                "--add",
+                "--push",
+                "origin",
+                url,
+            ],
+            check=True,
+        )
+    cmd = "python3 -c 'import os; os.system(\"git push --force origin main\")'"
+    d = _violation(cmd, ws)
+    assert d and "unparseable pushurl" in d

@@ -46,13 +46,49 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     2. First positional ``OWNER/REPO`` argument (e.g. ``gh repo delete OWNER/REPO``)
     3. Workspace git remote origin fallback
     """
-    m = re.search(r"(?:--repo|-R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
-    if m:
-        return m.group(1)
-    # Positional owner/repo: gh repo delete / gh release delete / gh repo view
-    m = re.search(r"(?:delete|view|clone|archive)\s+(" + _REPO_PATTERN + r")", command)
-    if m:
-        return m.group(1)
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = None
+    if words is not None:
+        # Read the parsed words, not the raw text: ``--body 'see -R a/b'`` is one
+        # word whose text names no repo, and the last ``-R`` wins, as in gh.
+        flag_repo: str | None = None
+        positionals: list[str] = []
+        i = 0
+        while i < len(words):
+            word = words[i]
+            opt, eq, value = word.partition("=")
+            if opt in ("-R", "--repo"):
+                if not eq and i + 1 < len(words):
+                    value, i = words[i + 1], i + 1
+                flag_repo = value
+            elif word.startswith("-R") and len(word) > 2:
+                flag_repo = word[2:]
+            elif opt in _GH_FLAGS_WITH_VALUE:
+                i += 0 if eq else 1  # its value is text, not a repo or selector
+            elif not word.startswith("-"):
+                positionals.append(word)
+            i += 1
+        if flag_repo is not None:
+            if re.fullmatch(_REPO_PATTERN, flag_repo):
+                return flag_repo
+            return _UNRESOLVED.format(f"--repo {flag_repo}")
+        # Positional owner/repo: gh repo delete / gh release delete / gh repo view
+        for word, nxt in zip(positionals, positionals[1:]):
+            if word in ("delete", "view", "clone", "archive") and re.fullmatch(
+                _REPO_PATTERN, nxt
+            ):
+                return nxt
+    else:
+        m = re.search(r"(?:--repo|-R)(?:\s+|=)?(" + _REPO_PATTERN + r")", command)
+        if m:
+            return m.group(1)
+        m = re.search(
+            r"(?:delete|view|clone|archive)\s+(" + _REPO_PATTERN + r")", command
+        )
+        if m:
+            return m.group(1)
     if workspace:
         try:
             result = subprocess.run(
@@ -80,7 +116,11 @@ def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:
 
     if workspace:
         urls = _git_push_urls(["-C", str(workspace)], remote)
-        repos = {r for r in map(_parse_repo_from_url, urls or []) if r}
+        parsed = [_parse_repo_from_url(u) for u in urls or []]
+        if None in parsed:
+            # A pushurl that names no repo is a push to somewhere unknown.
+            return _UNRESOLVED.format(f"push to {remote} has an unparseable pushurl")
+        repos = {r for r in parsed if r}
         if len(repos) > 1:
             # A push goes to every pushurl; one repo cannot stand for them all.
             return _UNRESOLVED.format(f"push to {remote} reaches {sorted(repos)}")
