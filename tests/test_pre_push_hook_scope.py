@@ -1839,3 +1839,67 @@ def test_rebased_existing_branch_deletion_still_blocks(tmp_path: Path) -> None:
     )
     assert MASS_DELETE_BLOCKED in proc.stderr, proc.stderr
     assert proc.returncode == 1
+
+
+def _fake_ssh(bin_dir: Path, name: str, log: Path) -> Path:
+    """An ssh stand-in that records its argv and fails like an unreachable host."""
+    bin_dir.mkdir(exist_ok=True)
+    fake = bin_dir / name
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{log}'\nexit 255\n")
+    fake.chmod(0o755)
+    return fake
+
+
+@pytest.mark.parametrize(
+    ("client", "source", "batch"),
+    [
+        ("ssh", "path", True),
+        ("ssh", "env", True),
+        ("ssh", "config", True),
+        ("plink", "env", False),
+    ],
+    ids=["plain-ssh", "git-ssh-command", "core-sshcommand", "plink-untouched"],
+)
+def test_live_tip_lookup_never_prompts_over_ssh(
+    tmp_path: Path, client: str, source: str, batch: bool
+) -> None:
+    """The ls-remote lookup must not prompt: OpenSSH reads /dev/tty, not stdin.
+
+    gptme-contrib#3283 review: a key passphrase or host-key prompt could stall
+    the hook. OpenSSH gets BatchMode and a connect timeout layered on the
+    command git would use; other clients are left alone.
+    """
+    repo, _server_url, _published = _repo_with_live_server(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "topic")
+    tip = _commit(repo, "new.txt")
+    bin_dir = tmp_path / "bin"
+    log = tmp_path / "ssh-args.log"
+    fake = _fake_ssh(bin_dir, client, log)
+    url = "ssh://git@example.invalid/repo.git"
+    env = {
+        "MASS_DELETE_COMMIT_RANGE_LIMIT": "2",
+        "MASS_DELETE_THRESHOLD": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_SSH_COMMAND": "",
+        "GIT_SSH": "",
+        "GIT_SSH_VARIANT": "",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+    }
+    if source == "env":
+        env["GIT_SSH_COMMAND"] = f"{fake} -o IdentitiesOnly=yes"
+    elif source == "config":
+        _git(repo, "config", "core.sshCommand", f"{fake} -o IdentitiesOnly=yes")
+    proc = _run_hook(
+        repo,
+        f"refs/heads/topic {tip} refs/heads/topic {ZERO}\n",
+        "origin",
+        url,
+        env=env,
+    )
+    # The fake host is unreachable, so the scan falls back to the range block.
+    assert RANGE_BLOCKED in proc.stderr, proc.stderr
+    args = log.read_text().splitlines()
+    assert ("BatchMode=yes" in args) is batch, args
+    assert any(a.startswith("ConnectTimeout=") for a in args) is batch, args
+    if source != "path":
+        assert "IdentitiesOnly=yes" in args, args
