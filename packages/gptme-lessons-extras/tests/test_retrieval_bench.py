@@ -68,6 +68,13 @@ def test_evaluate_matcher_perfect_and_false_injection() -> None:
     assert m_noisy_k3.precision_at_k == pytest.approx(1 / 3, abs=1e-4)
     assert m_noisy_k3.returned_precision == pytest.approx(1 / 3, abs=1e-4)
 
+    # Duplicate non-relevant predictions must not inflate MRR or returned_precision
+    m_dup_k3, _ = evaluate_matcher(
+        lambda p: ["x", "x", "a"] if p == "q1" else [], qs, split="train", k=3
+    )
+    assert m_dup_k3.mrr == pytest.approx(1 / 3, abs=1e-4)
+    assert m_dup_k3.returned_precision == pytest.approx(1 / 3, abs=1e-4)
+
     qs_three = (
         BenchQuery("p1", "train", "semantic", "q1", ("a", "b", "c")),
         BenchQuery("n1", "train", "negative", "q2", ()),

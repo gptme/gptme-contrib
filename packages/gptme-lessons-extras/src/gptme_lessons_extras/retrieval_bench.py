@@ -531,13 +531,12 @@ def evaluate_matcher(
             continue
 
         exp = set(q.expected)
-        unique_preds = list(dict.fromkeys(preds))
-        hits = [p for p in unique_preds if p in exp]
+        hits = [p for p in dict.fromkeys(preds) if p in exp]
         prec = len(hits) / k
-        ret_prec = len(hits) / len(unique_preds) if unique_preds else 0.0
+        ret_prec = len(hits) / len(preds) if preds else 0.0
         rec = len(hits) / len(exp) if exp else 0.0
         rr = 0.0
-        for rank, p in enumerate(unique_preds, 1):
+        for rank, p in enumerate(preds, 1):
             if p in exp:
                 rr = 1.0 / rank
                 break
@@ -555,7 +554,7 @@ def evaluate_matcher(
                 "qid": q.qid,
                 "kind": q.kind,
                 "expected": list(q.expected),
-                "preds": unique_preds,
+                "preds": preds,
                 "p": round(prec, 3),
                 "ret_p": round(ret_prec, 3),
                 "r": round(rec, 3),
