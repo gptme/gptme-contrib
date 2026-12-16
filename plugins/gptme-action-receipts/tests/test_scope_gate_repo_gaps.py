@@ -271,3 +271,11 @@ def test_combined_boolean_invalid_value_stays_unresolved(in_scope, value):
     command = f"gh pr merge 5 -sd={value}"
     violation = check_scope_decision("shell", command, in_scope).violation
     assert violation and "unresolved" in violation
+
+
+@pytest.mark.parametrize("group", ["-sR=", "-sdR="])
+@pytest.mark.parametrize("wrapper", ["{}", "awk 'BEGIN{{system(\"{}\")}}'"])
+def test_empty_attached_repo_does_not_consume_selector(out_of_scope, group, wrapper):
+    command = wrapper.format(f"gh pr merge {group} acme/w")
+    violation = check_scope_decision("shell", command, out_of_scope).violation
+    assert violation is not None

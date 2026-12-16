@@ -1204,6 +1204,8 @@ def _short_group_repo(word: str) -> tuple[str | None, str | None]:
     for i, ch in enumerate(word[1:], start=1):
         rest = word[i + 1 :]
         if ch == "R":
+            if rest == "=":
+                return _UNRESOLVED.format("empty attached repository"), None
             rest = rest.removeprefix("=")
             return (rest, None) if rest else (None, "repo")
         if ch in _GH_SHORT_VALUE:
