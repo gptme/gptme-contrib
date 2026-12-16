@@ -319,3 +319,38 @@ def test_unmodelled_shell_without_a_sensitive_action_is_allowed(repos):
     assert check_scope_decision("shell", cmd, repos["bob"]).violation is not None
     plain = "cat > notes.txt <<EOF\nhello $(date)\nEOF"
     assert check_scope_decision("shell", plain, repos["bob"]).violation is None
+
+
+# Retired #3262 findings that still reproduced at 12fc94227 (probed, then fixed).
+
+
+def test_backslash_continuation_keeps_the_force_flag(repos):
+    # 884ae61a4db5: per-line shlex raised on the continuation and lost --force.
+    cmd = "git push origin master \\\n  --force"
+    decision = check_scope_decision("shell", cmd, repos["gptme"])
+    assert decision.violation and "gptme/gptme" in decision.violation
+
+
+def test_graphql_merge_branch_is_a_merge(repos):
+    # 68ba313730db: mergeBranch is the GraphQL form of POST repos/O/R/merges.
+    query = 'mutation{mergeBranch(input:{repositoryId:"R_x",base:"main",head:"x"}){clientMutationId}}'
+    cmd = f"gh api graphql -f query='{query}'"
+    assert check_scope_decision("shell", cmd, repos["bob"]).violation
+
+
+def test_writing_gh_api_in_unparseable_text_is_judged(repos):
+    # 28b4c40e0d00: no porcelain pattern covers gh api, so an unparseable
+    # command hid a merge from both the walk and the fallback.
+    cmd = "git commit -m 'a\nb' && gh api -X PUT repos/evil/x/pulls/1/merge"
+    decision = check_scope_decision("shell", cmd, repos["bob"])
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_list_typed_scopes_keeps_block_mode(tmp_path, monkeypatch):
+    # 1de48cbe7ede / 71e7b19c67c1: ``scopes: [a/b]`` raised in the loader,
+    # and the fallback config silently switched block to warn.
+    manifest = tmp_path / "list-scope.yaml"
+    manifest.write_text("violation_action: block\nscopes: [a/b]\n")
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    decision = check_scope_decision("shell", f"{_MERGE} 1 --repo evil/x", tmp_path)
+    assert decision.action == "block" and decision.violation

@@ -168,6 +168,10 @@ _KEYWORDS = {
 }  # fmt: skip
 # Text the walk cannot see into: a heredoc body or a substitution can run a
 # command (``bash <<EOF``, ``$(gh pr merge 1)``) in a directory it does not know.
+_GH_API_WRITE_HINT_RE = re.compile(
+    r"\bgh\s+(?:\S+\s+)*?api\b[^\n;&|]*?\s(?:-X|--method|-f|-F|--field|--raw-field|--input)\b"
+    r"|\bgh\s+(?:\S+\s+)*?api\s+graphql\b"
+)
 _OPAQUE_TEXT_RE = re.compile(r"(?<!<)<<(?!<)|\$\(|`|[<>]\(")
 _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _PULL_URL_RE = re.compile(
@@ -205,6 +209,7 @@ _GH_SCOPES = {
 Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
 
 
+_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 _HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 
 
@@ -225,6 +230,9 @@ def _tokenize(command: str) -> list[str] | None:
     """Split shell text into words and operators; None if it does not parse."""
     tokens: list[str] = []
     heredocs: list[tuple[str, bool]] = []  # (delimiter, tab-stripped) awaiting a body
+    # bash joins a backslash-newline into one line (``git push origin main \``
+    # then ``--force``); per-line shlex raised on it and lost the flag.
+    command = _CONTINUATION_RE.sub(r"\1", command)
     try:
         for line in command.splitlines():
             if heredocs:
@@ -425,7 +433,7 @@ _GH_API_REST = [
     ("DELETE", r"repos/([^/]+/[^/]+)/releases/[^/]+/?", "release_delete"),
 ]
 _GH_API_GRAPHQL_MERGE = re.compile(
-    r"\b(?:mergePullRequest|enablePullRequestAutoMerge)\b"
+    r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b"
 )
 
 
@@ -770,7 +778,18 @@ def _load_scope_config() -> dict[str, Any]:
         # key (``scopes:`` or ``merge_repos:``) loads as None and means "none
         # allowed"; left as None it raised, and the gate fell back to no check.
         scopes = dict(_DEFAULT_CONFIG["scopes"])
-        for key, allowed in (loaded.get("scopes") or {}).items():
+        raw_scopes = loaded.get("scopes") or {}
+        if not isinstance(raw_scopes, dict):
+            # ``scopes: [a/b]`` names no scope key; keep the requested
+            # violation_action with empty allowlists instead of falling back
+            # to warn.
+            logger.warning(
+                "action-receipts scope-gate: %s: scopes must be a mapping, got %s",
+                path,
+                type(raw_scopes).__name__,
+            )
+            raw_scopes = {}
+        for key, allowed in raw_scopes.items():
             if allowed is None:
                 allowed = []
             elif isinstance(allowed, str):
@@ -898,6 +917,10 @@ def _check_scope_inner(
         # explicit repo it read can be trusted, so every action is unresolved.
         reason = _UNRESOLVED.format(f"unmodelled shell: {opaque[0]}")
         actions = [(scope_key, reason) for scope_key, _ in actions]
+        if _GH_API_WRITE_HINT_RE.search(target):
+            # A writing ``gh api`` call hidden from the walk (in a substitution,
+            # a heredoc fed to a shell, or unparseable text) may be a merge.
+            actions.append(("merge_repos", reason))
 
     for scope_key, repo in actions:
         if repo is None:
