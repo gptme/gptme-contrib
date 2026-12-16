@@ -17,12 +17,9 @@ from typing import Any, TextIO, cast
 import click
 
 from .discovery import (
-    discover_cc_sessions,
-    discover_codex_sessions,
-    discover_copilot_sessions,
-    discover_gptme_sessions,
-    discover_agy_sessions,
-    discover_pi_sessions,
+    ROOT_ENV_HELP,
+    discover_harness_sessions,
+    parse_root_specs,
     extract_cc_cwd,
     extract_cc_model,
     extract_project,
@@ -385,6 +382,7 @@ DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
 def _discover_all(
     since_days: float = 30,
     harness_filter: str | None = None,
+    roots: dict[str, list[Path]] | None = None,
 ) -> list[dict]:
     """Collect discovered sessions across all harnesses, sorted chronologically.
 
@@ -397,14 +395,18 @@ def _discover_all(
     Results are sorted oldest-first across all harnesses so callers get a
     unified chronological view rather than harness-grouped output.
     Used for fallback display and the ``sync`` command.
+
+    *roots* maps a harness to the log roots that replace its defaults
+    (see :func:`~gptme_sessions.discovery.discover_harness_sessions`).
     """
+    roots = roots or {}
     today = date.today()
     # Discovery scans whole-day session dirs; round sub-day windows up to a day.
     start = today - timedelta(days=math.ceil(since_days))
     discovered: list[dict] = []
 
     if harness_filter in (None, "gptme"):
-        for p in discover_gptme_sessions(start, today):
+        for p in discover_harness_sessions("gptme", start, today, roots.get("gptme")):
             jsonl = p / "conversation.jsonl"
             resolved = jsonl if jsonl.exists() else p
             model = parse_gptme_config(p).get("model") or None
@@ -419,7 +421,7 @@ def _discover_all(
                 }
             )
     if harness_filter in (None, "claude-code"):
-        for p in discover_cc_sessions(start, today):
+        for p in discover_harness_sessions("claude-code", start, today, roots.get("claude-code")):
             model = extract_cc_model(p)
             discovered.append(
                 {
@@ -432,7 +434,7 @@ def _discover_all(
                 }
             )
     if harness_filter in (None, "codex"):
-        for p in discover_codex_sessions(start, today):
+        for p in discover_harness_sessions("codex", start, today, roots.get("codex")):
             discovered.append(
                 {
                     "harness": "codex",
@@ -443,7 +445,7 @@ def _discover_all(
                 }
             )
     if harness_filter in (None, "copilot-cli"):
-        for p in discover_copilot_sessions(start, today):
+        for p in discover_harness_sessions("copilot-cli", start, today, roots.get("copilot-cli")):
             discovered.append(
                 {
                     "harness": "copilot-cli",
@@ -454,7 +456,7 @@ def _discover_all(
                 }
             )
     if harness_filter in (None, "pi"):
-        for p in discover_pi_sessions(start, today):
+        for p in discover_harness_sessions("pi", start, today, roots.get("pi")):
             try:
                 session_name = extract_session_name("pi", p)
                 project = extract_project("pi", p)
@@ -478,7 +480,7 @@ def _discover_all(
                 }
             )
     if harness_filter in (None, "agy"):
-        for p in discover_agy_sessions(start, today):
+        for p in discover_harness_sessions("agy", start, today, roots.get("agy")):
             discovered.append(
                 {
                     "harness": "agy",
@@ -492,6 +494,25 @@ def _discover_all(
     # Sort chronologically across harnesses; entries without a date sort last.
     discovered.sort(key=lambda e: e.get("session_date") or date.max)
     return discovered
+
+
+# discover's harness names, paired with the key session_date_from_path expects.
+_DISCOVER_DATE_KEYS = (
+    ("gptme", "gptme"),
+    ("claude-code", "claude-code"),
+    ("codex", "codex"),
+    ("copilot-cli", "copilot"),
+    ("pi", "pi"),
+    ("agy", "agy"),
+)
+
+
+def _parse_roots(specs: tuple[str, ...]) -> dict[str, list[Path]]:
+    """Parse ``--root HARNESS=PATH`` options, as a usage error when malformed."""
+    try:
+        return parse_root_specs(specs)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--root") from exc
 
 
 def _normalize_project(project: str | Path) -> str:
@@ -2146,6 +2167,14 @@ def dedup(
 )
 @click.option("--unsynced", is_flag=True, help="Show only sessions not yet imported into the store")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.option(
+    "--root",
+    "root_specs",
+    multiple=True,
+    metavar="HARNESS=PATH",
+    help="Scan PATH (globs ok) instead of HARNESS's default log root; repeatable. "
+    "Default roots follow env vars: " + ROOT_ENV_HELP,
+)
 @click.pass_context
 def discover(
     ctx: click.Context,
@@ -2154,6 +2183,7 @@ def discover(
     signals: bool,
     unsynced: bool,
     as_json: bool,
+    root_specs: tuple[str, ...],
 ) -> None:
     """Discover trajectories from gptme, Claude Code, Codex, Copilot, and Pi.
 
@@ -2161,72 +2191,25 @@ def discover(
     [S] already imported into the store, [ ] not yet synced.
     Use --unsynced to list only sessions pending import.
     """
+    roots = _parse_roots(root_specs)
     since_days = _parse_since(since) or 7
     today = date.today()
     # Discovery scans whole-day session dirs; round sub-day windows up to a day.
     start = today - timedelta(days=math.ceil(since_days))
 
     discovered: list[dict] = []
-
-    if harness in (None, "gptme"):
-        for p in discover_gptme_sessions(start, today):
-            jsonl = p / "conversation.jsonl"
-            resolved = jsonl if jsonl.exists() else p
+    for name, date_key in _DISCOVER_DATE_KEYS:
+        if harness not in (None, name):
+            continue
+        for p in discover_harness_sessions(name, start, today, roots.get(name)):
+            if name == "gptme":
+                jsonl = p / "conversation.jsonl"
+                p = jsonl if jsonl.exists() else p
             discovered.append(
                 {
-                    "harness": "gptme",
-                    "path": str(resolved),
-                    "session_date": session_date_from_path("gptme", resolved),
-                }
-            )
-
-    if harness in (None, "claude-code"):
-        for p in discover_cc_sessions(start, today):
-            discovered.append(
-                {
-                    "harness": "claude-code",
+                    "harness": name,
                     "path": str(p),
-                    "session_date": session_date_from_path("claude-code", p),
-                }
-            )
-
-    if harness in (None, "codex"):
-        for p in discover_codex_sessions(start, today):
-            discovered.append(
-                {
-                    "harness": "codex",
-                    "path": str(p),
-                    "session_date": session_date_from_path("codex", p),
-                }
-            )
-
-    if harness in (None, "copilot-cli"):
-        for p in discover_copilot_sessions(start, today):
-            discovered.append(
-                {
-                    "harness": "copilot-cli",
-                    "path": str(p),
-                    "session_date": session_date_from_path("copilot", p),
-                }
-            )
-
-    if harness in (None, "pi"):
-        for p in discover_pi_sessions(start, today):
-            discovered.append(
-                {
-                    "harness": "pi",
-                    "path": str(p),
-                    "session_date": session_date_from_path("pi", p),
-                }
-            )
-
-    if harness in (None, "agy"):
-        for p in discover_agy_sessions(start, today):
-            discovered.append(
-                {
-                    "harness": "agy",
-                    "path": str(p),
-                    "session_date": session_date_from_path("agy", p),
+                    "session_date": session_date_from_path(date_key, p),
                 }
             )
 
@@ -2657,6 +2640,14 @@ def replay(
     is_flag=True,
     help="Backfill correct timestamps for existing records from their trajectory paths",
 )
+@click.option(
+    "--root",
+    "root_specs",
+    multiple=True,
+    metavar="HARNESS=PATH",
+    help="Scan PATH (globs ok) instead of HARNESS's default log root; repeatable. "
+    "Default roots follow env vars: " + ROOT_ENV_HELP,
+)
 @click.pass_context
 def sync(
     ctx: click.Context,
@@ -2666,6 +2657,7 @@ def sync(
     dry_run: bool,
     projects: tuple[str, ...],
     fix_timestamps: bool,
+    root_specs: tuple[str, ...],
 ) -> None:
     """Discover trajectory files and import them into the session store.
 
@@ -2686,6 +2678,7 @@ def sync(
     native sessions are historical artifacts; retain or back up the source
     tree so the stored ``trajectory_path`` remains readable.
     """
+    roots = _parse_roots(root_specs)
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
 
     # Handle --fix-timestamps: correct timestamps on existing records using
@@ -2760,7 +2753,7 @@ def sync(
 
     since_days = _parse_since(since)  # None means "all time"
     since_days_effective = since_days if since_days is not None else 36500  # ~100 years
-    discovered = _discover_all(since_days=since_days_effective, harness_filter=harness)
+    discovered = _discover_all(since_days=since_days_effective, harness_filter=harness, roots=roots)
     if projects:
         wanted = {_normalize_project(p) for p in projects}
         discovered = [e for e in discovered if _project_matches(e, wanted)]

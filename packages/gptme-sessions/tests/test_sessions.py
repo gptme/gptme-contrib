@@ -5872,10 +5872,10 @@ def test_cli_discover_no_sessions(tmp_path: Path, capsys, monkeypatch):
     # Point all harness dirs to empty tmp dirs
     empty = tmp_path / "empty"
     empty.mkdir()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -5897,10 +5897,12 @@ def test_cli_discover_lists_paths(tmp_path: Path, capsys, monkeypatch):
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -5940,10 +5942,10 @@ def test_cli_discover_harness_filter(tmp_path: Path, capsys, monkeypatch):
         cc_called.append(1)
         return []
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", _gptme_discover)
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", _cc_discover)
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", _gptme_discover)
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", _cc_discover)
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -5975,10 +5977,12 @@ def test_cli_discover_json_output(tmp_path: Path, capsys, monkeypatch):
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -6018,12 +6022,12 @@ def test_cli_discover_with_signals(tmp_path: Path, capsys, monkeypatch):
 
     session_file = tmp_path / "codex_session.jsonl"
     _make_codex_session(session_file)
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [session_file]
+        "gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [session_file]
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     monkeypatch.setattr(
         sys,
@@ -6059,11 +6063,11 @@ def test_cli_discover_gptme_sessions_with_signals(tmp_path: Path, capsys, monkey
 
     # discover_gptme_sessions returns the directory, not the file
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [session_dir]
+        "gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [session_dir]
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     monkeypatch.setattr(
         sys, "argv", ["gptme-sessions", "discover", "--harness", "gptme", "--signals"]
@@ -6184,10 +6188,14 @@ def test_discover_chronological_ordering(tmp_path: Path, capsys, monkeypatch):
     codex_file.parent.mkdir(parents=True)
     codex_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [gptme_dir])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [codex_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [gptme_dir]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [codex_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     monkeypatch.setattr(sys, "argv", ["gptme-sessions", "discover", "--since", "30d"])
     rc = main()
@@ -6211,10 +6219,12 @@ def test_discover_json_includes_session_date(tmp_path: Path, capsys, monkeypatch
     gptme_dir.mkdir()
     (gptme_dir / "conversation.jsonl").touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [gptme_dir])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [gptme_dir]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     monkeypatch.setattr(sys, "argv", ["gptme-sessions", "discover", "--harness", "gptme", "--json"])
     rc = main()
@@ -6236,10 +6246,12 @@ def test_discover_date_shown_in_output(tmp_path: Path, capsys, monkeypatch):
     gptme_dir.mkdir()
     (gptme_dir / "conversation.jsonl").touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [gptme_dir])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [gptme_dir]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     monkeypatch.setattr(
         sys, "argv", ["gptme-sessions", "discover", "--harness", "gptme", "--since", "30d"]
@@ -6360,10 +6372,12 @@ def test_stats_fallback_to_discovery_when_empty(tmp_path: Path, capsys, monkeypa
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -6385,10 +6399,12 @@ def test_default_command_fallback_to_discovery_when_empty(tmp_path: Path, capsys
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir)])
@@ -6407,10 +6423,12 @@ def test_runs_fallback_to_discovery_when_empty(tmp_path: Path, capsys, monkeypat
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -6458,10 +6476,12 @@ def test_sync_imports_discovered_sessions(tmp_path: Path, capsys, monkeypatch):
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -6488,10 +6508,12 @@ def test_sync_deduplicates_on_rerun(tmp_path: Path, capsys, monkeypatch):
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
 
@@ -6536,10 +6558,12 @@ def test_sync_dry_run(tmp_path: Path, capsys, monkeypatch):
 
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -6563,10 +6587,10 @@ def test_sync_no_sessions(tmp_path: Path, capsys, monkeypatch):
 
     from gptme_sessions.cli import main
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -7104,10 +7128,12 @@ def test_count_unsynced_returns_zero_when_all_synced(tmp_path: Path, monkeypatch
     # Simulate an already-synced record (journal_path = trajectory path)
     store.append(SessionRecord(harness="gptme", journal_path=str(fake_file)))
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     assert _count_unsynced(store) == 0
 
@@ -7122,10 +7148,12 @@ def test_count_unsynced_returns_count_of_new_sessions(tmp_path: Path, monkeypatc
     store = SessionStore(sessions_dir=tmp_path / "sessions")
     # Store is empty — the discovered file has not been synced yet
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [new_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [new_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     assert _count_unsynced(store) == 1
 
@@ -7142,10 +7170,12 @@ def test_default_view_shows_unsync_count_when_pending(tmp_path: Path, capsys, mo
     new_file = tmp_path / "new_session.jsonl"
     new_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [new_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [new_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     monkeypatch.setattr(sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir)])
     rc = main()
@@ -7165,10 +7195,10 @@ def test_default_view_shows_generic_hint_when_fully_synced(tmp_path: Path, capsy
     store.append(SessionRecord(harness="gptme", outcome="productive"))
 
     # No new sessions discovered
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     monkeypatch.setattr(sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir)])
     rc = main()
@@ -7196,11 +7226,11 @@ def test_sync_captures_gptme_model_from_config(tmp_path: Path, capsys, monkeypat
     (session_dir / "config.toml").write_text('[chat]\nmodel = "claude-sonnet-4-6"\n')
 
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [session_dir]
+        "gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [session_dir]
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     monkeypatch.setattr(
@@ -7298,10 +7328,12 @@ def test_sync_signals_backfills_existing_records(tmp_path: Path, capsys, monkeyp
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
 
@@ -7355,11 +7387,11 @@ def test_sync_signals_import_persists_usage_fields(tmp_path: Path, capsys, monke
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [fake_file]
+        "gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [fake_file]
     )
     monkeypatch.setattr(
         "gptme_sessions.cli.extract_from_path",
@@ -7412,11 +7444,11 @@ def test_sync_signals_backfills_usage_for_existing_known_record(
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [fake_file]
+        "gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [fake_file]
     )
     monkeypatch.setattr(
         "gptme_sessions.cli.extract_from_path",
@@ -7477,10 +7509,12 @@ def test_sync_signals_does_not_overwrite_existing_deliverables(tmp_path: Path, c
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
 
@@ -7529,10 +7563,12 @@ def test_sync_dry_run_signals_skips_extraction(tmp_path: Path, capsys, monkeypat
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
 
@@ -7577,10 +7613,12 @@ def test_sync_dry_run_signals_skips_extraction_for_new_records(tmp_path: Path, c
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
     # Store is EMPTY — session has never been imported.
@@ -7629,10 +7667,12 @@ def test_sync_backfills_model_for_unknown_records(tmp_path: Path, capsys, monkey
     store.append(existing)
 
     # discover_cc_sessions returns the same file; extract_cc_model will find a real model
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
     monkeypatch.setattr("gptme_sessions.cli.extract_cc_model", lambda p: "claude-opus-4-6")
 
     monkeypatch.setattr(
@@ -7662,10 +7702,12 @@ def test_sync_signals_failure_does_not_double_count_skipped(tmp_path: Path, caps
     existing = SessionRecord(harness="claude-code", model="unknown", trajectory_path=str(fake_file))
     store.append(existing)
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
     # Model extraction succeeds
     monkeypatch.setattr("gptme_sessions.cli.extract_cc_model", lambda p: "claude-opus-4-6")
 
@@ -7759,10 +7801,12 @@ def test_sync_signals_warns_when_trajectory_missing(tmp_path: Path, capsys, monk
     fake_file = tmp_path / "session.jsonl"
     fake_file.touch()
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
 
     sessions_dir = tmp_path / "sessions"
 
@@ -7816,12 +7860,12 @@ def test_discover_shows_sync_status_synced(tmp_path: Path, monkeypatch: pytest.M
 
     # discover_gptme_sessions returns directories; CLI resolves conversation.jsonl inside.
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_gptme_sessions",
+        "gptme_sessions.discovery.discover_gptme_sessions",
         lambda start, end: [session_dir],
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda start, end: [])
 
     runner = CliRunner()
     result = runner.invoke(
@@ -7844,12 +7888,12 @@ def test_discover_shows_sync_status_unsynced(tmp_path: Path, monkeypatch: pytest
     sessions_dir = tmp_path / "sessions"
 
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_gptme_sessions",
+        "gptme_sessions.discovery.discover_gptme_sessions",
         lambda start, end: [session_dir],
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda start, end: [])
 
     runner = CliRunner()
     result = runner.invoke(
@@ -7881,12 +7925,12 @@ def test_discover_unsynced_flag_filters_synced(tmp_path: Path, monkeypatch: pyte
     store.append(rec)
 
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_gptme_sessions",
+        "gptme_sessions.discovery.discover_gptme_sessions",
         lambda start, end: [session_imported, session_pending],
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda start, end: [])
 
     runner = CliRunner()
     result = runner.invoke(
@@ -7919,12 +7963,12 @@ def test_discover_unsynced_flag_all_synced(tmp_path: Path, monkeypatch: pytest.M
     store.append(rec)
 
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_gptme_sessions",
+        "gptme_sessions.discovery.discover_gptme_sessions",
         lambda start, end: [session_dir],
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda start, end: [])
 
     runner = CliRunner()
     result = runner.invoke(
@@ -7940,10 +7984,10 @@ def test_discover_unsynced_flag_no_sessions_found(tmp_path: Path, monkeypatch: p
     from click.testing import CliRunner
     from gptme_sessions.cli import cli
 
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda start, end: [])
 
     sessions_dir = tmp_path / "sessions"
     runner = CliRunner()
@@ -7965,12 +8009,12 @@ def test_discover_json_unsynced_pending(tmp_path: Path, monkeypatch: pytest.Monk
 
     fake_file = tmp_path / "pending.jsonl"
     fake_file.touch()
-    monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda start, end: [])
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_codex_sessions", lambda start, end: [fake_file]
+        "gptme_sessions.discovery.discover_codex_sessions", lambda start, end: [fake_file]
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda start, end: [])
 
     sessions_dir = tmp_path / "sessions"
     runner = CliRunner()
@@ -8006,12 +8050,12 @@ def test_discover_json_unsynced_all_synced(tmp_path: Path, monkeypatch: pytest.M
     store.append(SessionRecord(harness="gptme", journal_path=str(traj_path)))
 
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_gptme_sessions",
+        "gptme_sessions.discovery.discover_gptme_sessions",
         lambda start, end: [session_dir],
     )
-    monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda start, end: [])
-    monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda start, end: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda start, end: [])
 
     runner = CliRunner()
     result = runner.invoke(

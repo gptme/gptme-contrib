@@ -28,7 +28,7 @@ def test_discover_all_isolates_pi_metadata_reread_failure(
     changing = tmp_path / "changing.jsonl"
     changing.touch()
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [changing, PI_FIXTURE],
     )
 
@@ -48,7 +48,7 @@ def test_discover_all_isolates_pi_metadata_reread_failure(
 
 def test_discover_pi_with_signals(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [PI_FIXTURE],
     )
 
@@ -80,7 +80,7 @@ def test_discover_pi_with_signals(tmp_path: Path, monkeypatch) -> None:
 
 def test_sync_pi_with_signals_retains_source_and_deduplicates(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [PI_FIXTURE],
     )
     source_bytes = PI_FIXTURE.read_bytes()
@@ -164,7 +164,7 @@ def test_sync_pi_missing_revision_backfills_route_metadata_once(
     source = tmp_path / "legacy.jsonl"
     source.write_bytes(PI_FIXTURE.read_bytes())
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     sessions_dir = tmp_path / "records"
@@ -209,7 +209,7 @@ def test_sync_pi_canonicalizes_symlink_aliases(tmp_path: Path, monkeypatch) -> N
     alias.symlink_to(PI_FIXTURE.resolve())
     discovered = [alias]
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: list(discovered),
     )
     sessions_dir = tmp_path / "records"
@@ -239,7 +239,7 @@ def test_sync_pi_deduplicates_aliases_within_one_run(tmp_path: Path, monkeypatch
     alias_a.symlink_to(PI_FIXTURE.resolve())
     alias_b.symlink_to(PI_FIXTURE.resolve())
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [alias_a, PI_FIXTURE, alias_b],
     )
     sessions_dir = tmp_path / "records"
@@ -262,7 +262,7 @@ def test_sync_pi_dry_run_reports_unique_alias_accounting(tmp_path: Path, monkeyp
     alias_a.symlink_to(PI_FIXTURE.resolve())
     alias_b.symlink_to(PI_FIXTURE.resolve())
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [alias_a, PI_FIXTURE, alias_b],
     )
 
@@ -288,7 +288,7 @@ def test_sync_pi_refreshes_resumed_session_monotonically(tmp_path: Path, monkeyp
     fixture_lines = PI_FIXTURE.read_text().splitlines(keepends=True)
     source.write_text(fixture_lines[0])
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     sessions_dir = tmp_path / "records"
@@ -354,7 +354,7 @@ def test_sync_pi_refresh_preserves_explicit_annotations(tmp_path: Path, monkeypa
     fixture_lines = PI_FIXTURE.read_text().splitlines(keepends=True)
     source.write_text("".join(fixture_lines[:7]))
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     sessions_dir = tmp_path / "records"
@@ -424,7 +424,7 @@ def test_sync_pi_preserves_record_updates_that_land_during_extraction(
     fixture_lines = PI_FIXTURE.read_text().splitlines(keepends=True)
     source.write_text("".join(fixture_lines[:7]))
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     sessions_dir = tmp_path / "records"
@@ -476,7 +476,7 @@ def test_sync_pi_merges_annotation_that_lands_during_extraction(
     fixture_lines = PI_FIXTURE.read_text().splitlines(keepends=True)
     source.write_text("".join(fixture_lines[:7]))
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     sessions_dir = tmp_path / "records"
@@ -534,7 +534,7 @@ def test_pi_extraction_schema_upgrade_repairs_false_missing_cost(
     source = tmp_path / "legacy-cost.jsonl"
     source.write_bytes(PI_FIXTURE.read_bytes())
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     sessions_dir = tmp_path / "records"
@@ -598,7 +598,7 @@ def test_sync_pi_extraction_failure_does_not_advance_revision(tmp_path: Path, mo
     source = tmp_path / "retry.jsonl"
     source.write_bytes(PI_FIXTURE.read_bytes())
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     monkeypatch.setattr(
@@ -650,7 +650,7 @@ def test_sync_pi_extractor_time_append_keeps_pre_read_revision(tmp_path: Path, m
     fixture_lines = PI_FIXTURE.read_text().splitlines(keepends=True)
     source.write_text("".join(fixture_lines[:7]))
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [source],
     )
     real_extract = cli_module.extract_from_path
@@ -693,7 +693,7 @@ def test_sync_pi_extractor_time_append_keeps_pre_read_revision(tmp_path: Path, m
 
 def test_sync_pi_dry_run_does_not_write(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
-        "gptme_sessions.cli.discover_pi_sessions",
+        "gptme_sessions.discovery.discover_pi_sessions",
         lambda start, end: [PI_FIXTURE],
     )
     sessions_dir = tmp_path / "records"

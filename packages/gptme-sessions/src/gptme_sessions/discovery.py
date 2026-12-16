@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -49,26 +49,42 @@ _SENTINEL_MODELS = frozenset({"<synthetic>", "unknown"})
 
 
 def _get_gptme_logs_dir() -> Path:
-    """Get gptme logs directory from env or default."""
+    """Get gptme logs directory: ``GPTME_LOGS_DIR``, ``XDG_DATA_HOME``, or default."""
     env_dir = os.environ.get("GPTME_LOGS_DIR")
     if env_dir:
         return Path(env_dir)
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        return Path(xdg_data) / "gptme" / "logs"
     return DEFAULT_GPTME_LOGS_DIR
+
+
+def _get_claude_home() -> Path | None:
+    """Claude Code config dir from ``CLAUDE_HOME`` or ``CLAUDE_CONFIG_DIR``.
+
+    ``CLAUDE_CONFIG_DIR`` is the variable Claude Code itself reads, so sandboxed
+    runs with their own config dir write their transcripts under it.
+    """
+    for var in ("CLAUDE_HOME", "CLAUDE_CONFIG_DIR"):
+        env_dir = os.environ.get(var)
+        if env_dir:
+            return Path(env_dir).expanduser()
+    return None
 
 
 def _get_cc_projects_dir() -> Path:
     """Get Claude Code projects directory from env or default."""
-    env_dir = os.environ.get("CLAUDE_HOME")
-    if env_dir:
-        return Path(env_dir) / "projects"
+    claude_home = _get_claude_home()
+    if claude_home is not None:
+        return claude_home / "projects"
     return DEFAULT_CC_PROJECTS_DIR
 
 
 def _get_cc_teams_dir() -> Path:
     """Get Claude Code Agent Teams directory from env or default."""
-    env_dir = os.environ.get("CLAUDE_HOME")
-    if env_dir:
-        return Path(env_dir) / "teams"
+    claude_home = _get_claude_home()
+    if claude_home is not None:
+        return claude_home / "teams"
     return DEFAULT_CC_TEAMS_DIR
 
 
@@ -135,10 +151,13 @@ def find_cc_session_file(
 
 
 def _get_codex_sessions_dir() -> Path:
-    """Get Codex CLI sessions directory from env or default."""
+    """Get Codex CLI sessions dir: ``CODEX_SESSIONS_DIR``, ``CODEX_HOME/sessions``, or default."""
     env_dir = os.environ.get("CODEX_SESSIONS_DIR")
     if env_dir:
         return Path(env_dir)
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        return Path(codex_home).expanduser() / "sessions"
     return DEFAULT_CODEX_SESSIONS_DIR
 
 
@@ -579,7 +598,9 @@ def discover_gptme_sessions(
     """Find gptme session directories within a date range.
 
     Scans ``~/.local/share/gptme/logs/`` (or ``GPTME_LOGS_DIR``) for
-    directories whose name starts with an ISO date in ``[start, end]``.
+    conversation directories dated in ``[start, end]``. Names normally start
+    with ``YYYY-MM-DD-``; conversations started with a custom ``--name`` lack
+    that prefix and are dated by ``conversation.jsonl``'s modification time.
 
     Eval sessions (``gptme-evals-*``) are excluded — these are automated
     benchmark runs that should not count as real agent work sessions.
@@ -599,10 +620,10 @@ def discover_gptme_sessions(
                 continue
             # Skip eval benchmark sessions — they are not real work sessions
             # and inflate NOOP counts when synced into session records.
-            name_after_date = entry.name[11:]  # strip YYYY-MM-DD- prefix
-            if name_after_date.startswith("gptme-evals-"):
+            if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
                 continue
-            if _session_in_range(entry.name, start, end):
+            day = _gptme_conversation_day(entry)
+            if day is not None and start <= day <= end:
                 sessions.append(entry)
     except PermissionError:
         logger.debug("Permission denied reading: %s", logs_dir)
@@ -1206,6 +1227,24 @@ def _strip_date_prefix(name: str) -> str:
     return name
 
 
+def _gptme_conversation_day(entry: Path) -> date | None:
+    """Date of a gptme conversation dir: its ``YYYY-MM-DD-`` prefix, else mtime.
+
+    Undated names (``--name my-run``) fall back to ``conversation.jsonl``'s
+    modification time (the last write). A dir without one is not a
+    conversation and yields ``None``.
+    """
+    try:
+        return date.fromisoformat(entry.name[:10])
+    except ValueError:
+        pass
+    try:
+        mtime = (entry / "conversation.jsonl").stat().st_mtime
+    except OSError:
+        return None
+    return datetime.fromtimestamp(mtime).date()
+
+
 def discover_gptme_extra_sessions(
     start: date,
     end: date,
@@ -1242,12 +1281,8 @@ def discover_gptme_extra_sessions(
                     # prefix, not substring.
                     if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
                         continue
-                    try:
-                        day = date.fromisoformat(entry.name[:10])
-                    except ValueError:
-                        mtime = (entry / "conversation.jsonl").stat().st_mtime
-                        day = datetime.fromtimestamp(mtime).date()
-                    if start <= day <= end:
+                    day = _gptme_conversation_day(entry)
+                    if day is not None and start <= day <= end:
                         sessions_with_dates.append((day, entry))
                 except OSError as exc:
                     logger.debug("Cannot read gptme conversation %s: %s", entry, exc)
@@ -1290,3 +1325,107 @@ def discover_copilot_sessions(
     except PermissionError:
         logger.debug("Permission denied reading: %s", copilot_dir)
     return [path for _, path in sorted(sessions_with_dates)]
+
+
+# Harness names accepted by ``--root`` / :func:`discover_harness_sessions`.
+ROOT_HARNESSES = ("gptme", "claude-code", "codex", "copilot-cli", "pi", "agy")
+
+# Env overrides for default log roots, listed in ``discover``/``sync`` help.
+ROOT_ENV_HELP = (
+    "gptme: GPTME_LOGS_DIR (else XDG_DATA_HOME/gptme/logs), plus GPTME_EXTRA_LOGS_DIRS; "
+    "claude-code: CLAUDE_HOME or CLAUDE_CONFIG_DIR (+/projects), plus "
+    "GPTME_CC_EXTRA_PROJECTS_DIRS; codex: CODEX_SESSIONS_DIR or CODEX_HOME/sessions; "
+    "copilot-cli: COPILOT_STATE_DIR; pi: PI_CODING_AGENT_SESSION_DIR or PI_CODING_AGENT_DIR; "
+    "agy: AGY_BRAIN_DIR"
+)
+
+
+def parse_root_specs(specs: Sequence[str]) -> dict[str, list[Path]]:
+    """Parse repeatable ``HARNESS=PATH`` specs; PATH may be a glob.
+
+    Raises :class:`ValueError` for a malformed spec or unknown harness. A glob
+    matching nothing yields no roots for that spec (not an error).
+    """
+    roots: dict[str, list[Path]] = {}
+    for spec in specs:
+        harness, sep, raw = spec.partition("=")
+        harness = harness.strip()
+        if not sep or not raw.strip():
+            raise ValueError(f"expected HARNESS=PATH, got {spec!r}")
+        if harness not in ROOT_HARNESSES:
+            raise ValueError(
+                f"unknown harness {harness!r} in {spec!r}; choose from {', '.join(ROOT_HARNESSES)}"
+            )
+        pattern = os.path.expanduser(raw.strip())
+        paths = (
+            [Path(m) for m in sorted(glob.glob(pattern))]
+            if any(ch in pattern for ch in "*?[")
+            else [Path(pattern)]
+        )
+        roots.setdefault(harness, []).extend(paths)
+    return roots
+
+
+def _nested_root(root: Path, child: str) -> Path:
+    """Accept a harness home (``CLAUDE_CONFIG_DIR``, ``CODEX_HOME``) or its *child* dir."""
+    nested = root / child
+    return nested if nested.is_dir() else root
+
+
+# harness -> (discoverer name, its root-dir keyword, optional child dir of a
+# harness home). Names are resolved at call time so module-level patches apply.
+_DIR_DISCOVERERS: dict[str, tuple[str, str, str | None]] = {
+    "codex": ("discover_codex_sessions", "codex_dir", "sessions"),
+    "copilot-cli": ("discover_copilot_sessions", "copilot_dir", None),
+    "copilot": ("discover_copilot_sessions", "copilot_dir", None),
+    "pi": ("discover_pi_sessions", "pi_dir", None),
+    "agy": ("discover_agy_sessions", "agy_dir", None),
+}
+
+
+def discover_harness_sessions(
+    harness: str,
+    start: date,
+    end: date,
+    roots: Sequence[Path] | None = None,
+) -> list[Path]:
+    """Discover one harness's sessions, from *roots* if given, else the defaults.
+
+    *roots* replace the default and env-configured roots for that harness, so a
+    comparison over isolated runs sees only those runs. A Claude Code root may
+    be a config dir (``CLAUDE_CONFIG_DIR``) or its ``projects`` dir; a Codex
+    root may be ``CODEX_HOME`` or its ``sessions`` dir. Without *roots*, gptme
+    also scans ``GPTME_EXTRA_LOGS_DIRS``. Paths found under more than one root
+    are reported once (by absolute path; symlink aliases are left to callers).
+    """
+    found: list[Path] = []
+    if harness == "gptme":
+        if roots is None:
+            found = discover_gptme_sessions(start, end) + discover_gptme_extra_sessions(start, end)
+        else:
+            found = [p for r in roots for p in discover_gptme_sessions(start, end, logs_dir=r)]
+    elif harness == "claude-code":
+        if roots is None:
+            found = discover_cc_sessions(start, end)
+        elif roots:
+            cc_roots = [_nested_root(r, "projects") for r in roots]
+            # An explicit (empty) extra_dirs keeps GPTME_CC_EXTRA_PROJECTS_DIRS out.
+            found = discover_cc_sessions(start, end, cc_dir=cc_roots[0], extra_dirs=cc_roots[1:])
+    elif harness in _DIR_DISCOVERERS:
+        name, dir_kwarg, child = _DIR_DISCOVERERS[harness]
+        discover: Callable[..., list[Path]] = globals()[name]
+        if roots is None:
+            found = discover(start, end)
+        else:
+            dirs = [_nested_root(r, child) if child else r for r in roots]
+            found = [p for d in dirs for p in discover(start, end, **{dir_kwarg: d})]
+    else:
+        raise ValueError(f"unknown harness {harness!r}")
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for path in found:
+        key = os.path.abspath(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
