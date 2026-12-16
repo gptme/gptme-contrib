@@ -105,9 +105,11 @@ def test_combined_short_repo_flag_is_read(in_scope, command):
 )
 def test_wrapped_combined_short_repo_flag_is_denied(in_scope, command):
     # Wrapped text that parses has its group read like the walk's (#3295);
-    # only unparseable text fails closed as unresolved.
+    # only unparseable text fails closed as unresolved. An unresolved message
+    # can echo evil/x too, so pin the read form: the target is evil/x itself.
     violation = check_scope_decision("shell", command, in_scope).violation
-    assert violation and "evil/x" in violation
+    assert violation and "on 'evil/x'" in violation
+    assert "<unresolved" not in violation
 
 
 def test_fallback_honours_inherited_gh_repo(in_scope, monkeypatch):
