@@ -185,7 +185,7 @@ class ReviewResult:
         pass_value = data.get("passed", data.get("pass_", data.get("pass", False)))
         return cls(
             notes=str(data["notes"]),
-            passed=bool(pass_value),
+            passed=pass_value is True,
         )
 
     @classmethod
@@ -205,6 +205,7 @@ class ReviewResponse:
     recommendation: str
     improvements: List[str]
     reasoning: str
+    editorial_decision: str = "rework"
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ReviewResponse":
@@ -214,6 +215,7 @@ class ReviewResponse:
                 for k, v in data["criteria_results"].items()
             },
             recommendation=str(data["recommendation"]),
+            editorial_decision=str(data.get("editorial_decision", "rework")),
             improvements=[str(i) for i in data["improvements"]],
             reasoning=str(data["reasoning"]),
         )
@@ -228,7 +230,8 @@ class ReviewResponse:
                 WRITING_STYLE_CHECK: ReviewResult.example(),
             },
             recommendation="approve",
-            improvements=["Consider adding specific example"],
+            editorial_decision="publish",
+            improvements=[],
         )
 
     @classmethod
@@ -395,11 +398,8 @@ def create_response_prompt(
 ) -> str:
     """Create prompt for response generation.
 
-    ``allow_reply=False`` preserves standalone output for a tweet the account
-    cannot reply to (Basic-tier reply/quote 403): the LLM is told to produce an
-    original tweet instead of a reply, so the reply/quote generation is gated
-    before the metered response call rather than discarding the whole item
-    (which would also drop its evaluation from the cache).
+    Blocked replies are skipped by generate_response before this prompt is used.
+    The constraint is repeated here so direct callers cannot ask for conversion.
     """
     # Include thread context if available
     thread_context = ""
@@ -413,15 +413,9 @@ def create_response_prompt(
         reply_constraint = (
             "\nReply constraint (IMPORTANT):\n"
             "The account cannot reply to or quote this tweet — the API rejects both "
-            'with 403. Set "type" to "tweet" (a standalone post), never "reply" '
-            'or "quote". Do not @-mention or address the original author, and do '
-            "not write it as an answer to a post the reader cannot see (no "
-            '"This is real", "Agreed", "Great point"). Readers of this account '
-            "never see the original, so name what you are discussing in your own "
-            "words: the specific project, product, paper, company or claim (for "
-            'example "Citi\'s $1.5B savings estimate for Devin", not "$1.5B in '
-            'savings from one AI coding agent"). Write a self-contained public '
-            "post that adds value to the same discussion.\n"
+            "with 403. Skip it. Do not convert an answer into a standalone post. "
+            "A new original needs independent editorial selection, a named subject, "
+            "concrete evidence or firsthand experience, and self-contained context.\n"
         )
 
     return f"""Draft a response tweet.
@@ -517,12 +511,26 @@ def create_review_prompt(draft: Dict, config: Dict) -> str:
                 if entries:
                     thread_context = "\nThread Context:\n" + "\n".join(entries) + "\n"
 
-    return f"""Review this draft tweet.
+    return f"""Act as an editor BEFORE scoring prose. Choose editorial_decision:
+- skip: no useful contribution or reason for this audience to hear it; silence is fine.
+- rework: a worthwhile subject, but missing evidence, context, media understanding,
+  or a self-contained angle. Do not approve it yet.
+- publish: worth this account's audience's attention, with supported claims.
+Return this field explicitly; omission is not approval. Only publish may recommend approve.
+For originals, independently name the subject, add concrete evidence or firsthand
+experience, and make sense without reading the source. A blocked reply is not an
+original just because it sounds good. For replies, understand participants, parent
+posts, media and tone; code-switch without losing the workspace persona. No standup
+or obscure issue IDs in a casual conversation. Never invent what unseen media says.
+Check previous reviews below and explain how their concerns were resolved.
+
+Review this draft tweet.
 
 Draft Tweet: "{draft["text"]}"
 Authored thread follow-ups: {json.dumps(draft.get("thread") or [])}
 Type: {draft["type"]}
 Context: {json.dumps(draft.get("context", {}), indent=2)}
+Prior reviews: {json.dumps(draft.get("review_history", []), indent=2)}
 {thread_context}
 
 Review Criteria:
@@ -862,11 +870,12 @@ def generate_response(
 ) -> TweetResponse | None:
     """Generate response using LLM.
 
-    ``allow_reply=False`` tells the model to emit a standalone post instead of a
-    reply/quote, preserving usable output for a tweet the account cannot reply
-    to without generating a draft that post() would only quarantine.
+    ``allow_reply=False`` skips generation. A fresh standalone candidate belongs
+    in the editorial queue, not in this response-conversion path.
     """
-    if eval_result.action != "respond":
+    # Worth answering is not worth broadcasting. A blocked reply is skipped;
+    # a new original must enter the editorial queue on its own evidence.
+    if eval_result.action != "respond" or not allow_reply:
         return None
 
     config = load_config()
@@ -910,9 +919,8 @@ def process_tweet(
 ) -> Tuple[EvaluationResponse, TweetResponse | None]:
     """Process a tweet through evaluation and response generation.
 
-    Evaluation always runs; ``allow_reply`` only constrains response generation,
-    so callers can still cache the evaluation of a tweet the account cannot
-    reply to while preserving its standalone (non-reply) output.
+    Evaluation always runs so a blocked reply can be cached without generating
+    an unrelated broadcast.
     """
     # Evaluate tweet
     eval_result = evaluate_tweet(tweet)
@@ -930,6 +938,29 @@ def process_tweet(
 def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
     """Verify a draft tweet"""
     review_result = review_draft(draft)
+    required_checks = load_config()["review"]["required_checks"]
+
+    def normalize(value: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", value.lower())
+
+    for required in required_checks:
+        if required not in review_result.criteria_results:
+            alias = next(
+                (
+                    key
+                    for key in review_result.criteria_results
+                    if normalize(key) == normalize(required)
+                ),
+                None,
+            )
+            review_result.criteria_results[required] = (
+                review_result.criteria_results.pop(alias)
+                if alias
+                else ReviewResult(
+                    notes="Required criterion omitted; request an explicit decision.",
+                    passed=False,
+                )
+            )
     if WRITING_STYLE_CHECK not in review_result.criteria_results:
         # The response examples also use snake_case criterion names.
         style_key = next(
@@ -949,7 +980,8 @@ def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
             notes="Writing style was not reviewed; request an explicit style decision.",
             passed=False,
         )
-    approved = review_result.recommendation == "approve" and all(
-        result.passed for result in review_result.criteria_results.values()
-    )
+    approved = (
+        review_result.editorial_decision == "publish"
+        and review_result.recommendation == "approve"
+    ) and all(result.passed for result in review_result.criteria_results.values())
     return approved, review_result

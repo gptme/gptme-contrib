@@ -275,8 +275,8 @@ def draft_content_digest(text: str, thread: List[str] | None = None) -> str:
     the draft file outside the workflow (a hand edit, an external tool) leaves the
     score behind, so reuse is gated on this digest matching the current content.
     """
-    # Old scores predate the mandatory writing-style decision.
-    payload = "writing-style-v1\x00" + text + "\x00" + "\x00".join(thread or [])
+    # Old scores predate complete criteria and the editorial publish decision.
+    payload = "editorial-v2\x00" + text + "\x00" + "\x00".join(thread or [])
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -298,6 +298,7 @@ class TweetDraft:
         posted_id: str | None = None,
         posted_at: datetime | None = None,
         parked_at: datetime | None = None,
+        review_history: List[Dict] | None = None,
     ):
         self.text = text
         self.type = type  # tweet, reply, thread, quote
@@ -318,6 +319,28 @@ class TweetDraft:
         # so the review expiry clock does not depend on file mtime, which any
         # touch/copy/restore resets.
         self.parked_at = parked_at
+        self.review_history = review_history or []
+
+    def record_review(self, review_result) -> None:
+        """Keep the editor's decision and evidence across edits and queue moves."""
+        self.review_history.append(
+            {
+                "reviewed_at": datetime.now().isoformat(),
+                "content_digest": draft_content_digest(self.text, self.thread),
+                "text": self.text,
+                "thread": list(self.thread),
+                "editorial_decision": getattr(
+                    review_result, "editorial_decision", "rework"
+                ),
+                "recommendation": review_result.recommendation,
+                "reasoning": getattr(review_result, "reasoning", ""),
+                "improvements": review_result.improvements,
+                "criteria_results": {
+                    key: {"passed": result.passed, "notes": result.notes}
+                    for key, result in review_result.criteria_results.items()
+                },
+            }
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for storage"""
@@ -330,6 +353,7 @@ class TweetDraft:
             ),
             "context": self.context,
             "created_at": self.created_at.isoformat(),
+            "review_history": self.review_history,
         }
         # Only include reject_reason if it's set
         if self.reject_reason:
@@ -397,6 +421,7 @@ class TweetDraft:
             reject_reason=data.get("reject_reason"),  # Optional, backward compatible
             quality_score=data.get("quality_score"),  # Optional, backward compatible
             scored_digest=data.get("scored_digest"),  # Optional, backward compatible
+            review_history=data.get("review_history"),
             thread=fixed_thread,
             quote_tweet_id=data.get("quote_tweet_id", data.get("quote")),
             posted_id=data.get("posted_id"),
@@ -479,7 +504,11 @@ def compute_quality_score(review_result) -> int:
     pass_rate = passed / total if total > 0 else 0
 
     # All passed + approval recommendation = 3 stars
-    if pass_rate == 1.0 and review_result.recommendation == "approve":
+    if (
+        pass_rate == 1.0
+        and review_result.recommendation == "approve"
+        and getattr(review_result, "editorial_decision", "rework") == "publish"
+    ):
         return 3
     # Most passed (≥75%) = 2 stars
     elif pass_rate >= 0.75:
@@ -1612,6 +1641,7 @@ def review(
                 # A preview must not mark the draft reviewed for later cycles.
                 quality_score = compute_quality_score(review_result)
                 if not dry_run:
+                    draft.record_review(review_result)
                     draft.quality_score = quality_score
                     draft.scored_digest = draft_content_digest(draft.text, draft.thread)
                     draft.save(path)  # Persist quality_score to file
@@ -2234,16 +2264,12 @@ def reply_restriction_reason(tweet) -> str:
 
 
 def _suppress_reply_response(response, reply_blocked: bool):
-    """Drop a generated reply or quote when the account cannot post one.
+    """Drop blocked replies AND cached conversions into standalone posts.
 
-    Reply/quote generation is gated before the response call via
-    ``allow_reply=False``; this is the defensive backstop for a model that
-    ignores the constraint (and for cache entries written before the gate). The
-    Basic-tier 403 covers quotes as well as replies, so both are dropped. A
-    standalone response (``type`` other than ``reply``/``quote``) is preserved
-    so the item can still produce output.
+    Worth answering does not imply worth broadcasting. A fresh original must
+    enter the editorial queue independently, not escape a reply restriction.
     """
-    if reply_blocked and response is not None and response.type in ("reply", "quote"):
+    if reply_blocked:
         return None
     return response
 
@@ -2356,10 +2382,8 @@ def process_timeline_tweets(
 
             # Determine whether the account can reply to this tweet (restricted
             # reply_settings, or an unmentioned timeline post on the Basic tier).
-            # This gates reply/quote generation only: the tweet is still
-            # evaluated and cached, and standalone output is preserved, so a
-            # reply-restricted item is not discarded wholesale before
-            # process_tweet()/save_to_cache().
+            # Evaluation is still cached, but blocked replies never become
+            # originals solely because their prose passes review.
             reply_blocked = is_reply_restricted(
                 tweet,
                 from_mentions=from_mentions,
@@ -2370,7 +2394,7 @@ def process_timeline_tweets(
             if reply_blocked:
                 console.print(
                     f"[dim]Reply-restricted ({reply_restriction_reason(tweet)}) - "
-                    f"@{author_username}; will still evaluate and may post standalone[/dim]"
+                    f"@{author_username}; evaluate and cache, skip drafting[/dim]"
                 )
 
             # Prepare tweet data for processing
@@ -2379,6 +2403,10 @@ def process_timeline_tweets(
                 "text": tweet.text,
                 "author": author_username,
                 "created_at": tweet.created_at.isoformat(),
+                # Preserve source metadata, including media pointers/alt text
+                # supplied by the fetcher. A URL is not proof media was viewed.
+                "media": getattr(tweet, "attachments", None),
+                "entities": getattr(tweet, "entities", None),
                 "context": {
                     "public_metrics": tweet.public_metrics,
                     "author_metrics": (
@@ -2627,6 +2655,7 @@ def process_timeline_tweets(
                                 continue
 
                             approved, review_result = verify_draft(draft.to_dict())
+                            draft.record_review(review_result)
                             draft.quality_score = compute_quality_score(review_result)
                             draft.scored_digest = draft_content_digest(
                                 draft.text, draft.thread
@@ -3162,6 +3191,7 @@ def auto(
             # A preview must not mark the draft reviewed for later cycles.
             quality_score = compute_quality_score(review_result)
             if not dry_run:
+                draft.record_review(review_result)
                 draft.quality_score = quality_score
                 draft.scored_digest = draft_content_digest(draft.text, draft.thread)
                 draft.save(path)  # Persist quality_score to file

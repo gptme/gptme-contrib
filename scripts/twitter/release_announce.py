@@ -309,17 +309,17 @@ def bullet_emoji(feature: str) -> str:
 
 def compose_announcement(tag: str, body: str, repo: str) -> str:
     version = tag.lstrip("v")
-    feats = extract_features(body)
     header = f"{product_name(repo)} v{version} is out 🎉"
-    if not feats:
-        return f"{header}\n\nRelease notes in the reply."
-    lines = [header, ""]
-    for f in feats:
-        candidate = lines + [f"{bullet_emoji(f)} {f}"]
-        if len("\n".join(candidate)) > MAX_TWEET:
-            break
-        lines = candidate
-    return "\n".join(lines)
+    # Release-author editorial copy, not a model's guess at which five commit
+    # subjects matter. Missing/oversized copy keeps the factual fallback.
+    benefit = re.search(
+        r"^## User benefit\s*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL
+    )
+    if benefit:
+        text = f"{header}\n\n{benefit.group(1).strip()}"
+        if len(text) <= MAX_TWEET:
+            return text
+    return f"{header}\n\nRelease notes in the reply."
 
 
 def compose_quote(tag: str, repo: str) -> str:

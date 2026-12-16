@@ -816,6 +816,7 @@ def test_auto_dry_run_does_not_prevent_later_auto_approval(
                 "clarity": SimpleNamespace(passed=True, notes="clear"),
             },
             recommendation="approve",
+            editorial_decision="publish",
             improvements=[],
         )
 
@@ -1718,7 +1719,7 @@ def test_reply_restricted_tweet_still_evaluated_and_cached(
 def test_reply_restricted_tweet_standalone_response_still_drafted(
     workflow_module: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
-    """A standalone (non-reply) response survives the reply gate."""
+    """A cached standalone conversion must not bypass the blocked-reply policy."""
     _set_status_dirs(workflow_module, tmp_path)
 
     tweet = SimpleNamespace(
@@ -1780,25 +1781,36 @@ def test_reply_restricted_tweet_standalone_response_still_drafted(
         max_drafts=10,
     )
 
-    new_paths = list(workflow_module.NEW_DIR.glob("*.yml"))
-    assert drafts_generated == 1
-    assert len(new_paths) == 1
-    draft = workflow_module.TweetDraft.load(new_paths[0])
-    assert draft.type == "tweet"
-    assert draft.in_reply_to is None
-    assert draft.text == "A standalone take."
+    assert drafts_generated == 0
+    assert not list(workflow_module.NEW_DIR.glob("*.yml"))
 
-    # Cached responses must not be replayed after a draft has been saved.
+    # A previous-policy standalone response in cache is rejected too.
     monkeypatch.setattr(workflow_module, "is_tweet_cached", lambda *a, **k: True)
-
-    def unexpected_cache_load(*args: Any) -> Any:
-        pytest.fail("Already-drafted source should be skipped before cache replay")
-
-    monkeypatch.setattr(workflow_module, "load_from_cache", unexpected_cache_load)
-
-    # Deduplication must survive a new poll and movement out of new/.
-    if status != "new":
-        new_paths[0].rename(workflow_module.TWEETS_DIR / status / new_paths[0].name)
+    monkeypatch.setattr(
+        workflow_module.EvaluationResponse,
+        "from_dict",
+        staticmethod(lambda data: SimpleNamespace(**data)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        workflow_module.TweetResponse,
+        "from_dict",
+        staticmethod(lambda data: SimpleNamespace(**data)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        workflow_module,
+        "load_from_cache",
+        lambda *a, **k: (
+            {"action": "respond", "relevance": 100, "priority": 100},
+            {
+                "text": "A standalone take.",
+                "type": "tweet",
+                "thread_needed": False,
+                "follow_up": None,
+            },
+        ),
+    )
     assert (
         workflow_module.process_timeline_tweets(
             [tweet],

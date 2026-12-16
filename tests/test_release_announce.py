@@ -146,7 +146,7 @@ def test_compose_fits_and_headlines():
     text = ra.compose_announcement("v0.33.0", NOTES, "gptme/gptme")
     assert text.startswith("gptme v0.33.0 is out")
     assert len(text) <= ra.MAX_TWEET
-    assert "add `gptme explain`" in text
+    assert "Release notes in the reply." in text
     assert "—" not in text, "em dash bullets render wide and read as an AI tell"
 
 
@@ -160,8 +160,8 @@ def test_bullet_emoji_matches_vibe_and_has_default():
 def test_compose_items_use_emoji_not_dashes():
     body = "* feat: add MCP plugin support\n* feat: speed up cache\n"
     text = ra.compose_announcement("v1.0.0", body, "gptme/gptme")
-    assert "🔌 add MCP plugin support" in text
-    assert "⚡ speed up cache" in text
+    assert "Release notes in the reply." in text
+    assert "MCP plugin support" not in text
     assert "—" not in text and "–" not in text
 
 
@@ -175,8 +175,8 @@ def test_emoji_bullets_preserve_features_at_character_limit(topic):
 
     text = ra.compose_announcement("v1.0.0", body, "gptme/gptme")
 
-    assert len(text) == ra.MAX_TWEET
-    assert all(feature in text for feature in features)
+    assert len(text) <= ra.MAX_TWEET
+    assert not any(feature in text for feature in features)
     assert "—" not in text
 
 
@@ -1366,3 +1366,26 @@ def test_main_retries_known_unsent_step_without_reposting_completed_steps(
     assert not any(field.endswith("_pending_at") for field in record)
     assert ra.main() == 0
     assert len(retry_calls) == len(steps) - len(completed)
+
+
+def test_release_editorial_benefit_beats_changelog_order():
+    body = (
+        NOTES
+        + "\n## User benefit\nAsk a second model for an opinion without leaving your coding agent.\n\n## Details\nOther notes.\n"
+    )
+    text = ra.compose_announcement("v0.39.0", body, "gptme/gptme")
+    assert "Ask a second model" in text
+    assert "add `gptme explain`" not in text
+    assert len(text) <= ra.MAX_TWEET
+
+
+def test_release_without_verified_benefit_uses_factual_fallback():
+    text = ra.compose_announcement("v0.39.0", NOTES, "gptme/gptme")
+    assert text == "gptme v0.39.0 is out 🎉\n\nRelease notes in the reply."
+
+
+def test_oversized_editorial_benefit_is_not_truncated_mid_claim():
+    text = ra.compose_announcement(
+        "v0.39.0", "## User benefit\n" + "Long benefit. " * 60, "gptme/gptme"
+    )
+    assert text.endswith("Release notes in the reply.")
