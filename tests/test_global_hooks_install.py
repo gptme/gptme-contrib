@@ -690,6 +690,58 @@ def test_manifest_escapes_install_root_and_hook_names(installation):
     assert f'{HOOKS}/custom"hook' in manifest["files"]
 
 
+@pytest.mark.parametrize("name", ["pre-commit", "pre-push", "prepare-commit-msg"])
+def test_checker_detects_disabled_hook(installation, name):
+    _, contrib, _, installed, install, checker = installation
+    rel = f"{HOOKS}/{name}"
+    write(contrib, rel, "#!/bin/sh\nexit 0\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    assert install("--activate").returncode == 0
+    (installed / rel).chmod(0o644)
+    assert any(
+        level == "CRITICAL" and "executable" in message and name in message
+        for level, message in checker.check(installed)[0]
+    )
+
+
+def test_checker_reports_corrupt_manifest_as_critical_json(installation):
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    (installed / "manifest.json").write_text("{")
+    result = subprocess.run(
+        [
+            "python3",
+            str(ROOT / "scripts/git/check-global-hooks-drift.py"),
+            "--install-root",
+            str(installed),
+            "--workspace",
+            str(bob),
+            "--contrib-dir",
+            str(contrib),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert json.loads(result.stdout)["critical"] >= 1
+    assert "manifest" in result.stdout
+
+
+def test_concurrent_installer_refuses_before_mutation(installation):
+    import fcntl
+
+    _, _, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    before = (installed / "manifest.json").read_bytes()
+    with Path(f"{installed}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = install()
+    assert result.returncode != 0
+    assert "installer" in result.stderr
+    assert (installed / "manifest.json").read_bytes() == before
+
+
 def test_drift_hashes_raw_bytes(installation):
     _, contrib, _, installed, install, checker = installation
     (contrib / HOOK).write_bytes(b"#!/bin/sh\r\necho crlf\r\n\xff\n")

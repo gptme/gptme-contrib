@@ -245,7 +245,14 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         )
         return findings, info
 
-    manifest = json.loads(manifest_path.read_text())
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, ValueError) as exc:
+        findings.append(("CRITICAL", f"cannot read install manifest: {exc}"))
+        return findings, info
+    if not isinstance(manifest, dict):
+        findings.append(("CRITICAL", "install manifest is not a JSON object"))
+        return findings, info
     info["manifest"] = {
         k: manifest.get(k)
         for k in (
@@ -265,6 +272,8 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         f = install_root / rel
         if not f.is_file():
             findings.append(("CRITICAL", f"installed file is missing: {rel}"))
+        elif rel.startswith(HOOKS_SUBDIR + "/") and not os.access(f, os.X_OK):
+            findings.append(("CRITICAL", f"installed hook is not executable: {rel}"))
         elif sha256(f) != expected:
             findings.append(
                 ("CRITICAL", f"installed file modified since install: {rel}")

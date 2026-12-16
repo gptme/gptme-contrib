@@ -129,6 +129,12 @@ INSTALL_ROOT="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))'
 log() { printf '%s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
+# Keep recorded-overlay reads, the tree exchange and retention refs in one
+# transaction across installers. The lock lives beside (not inside) the tree.
+mkdir -p "$(dirname "$INSTALL_ROOT")"
+exec 9>"$INSTALL_ROOT.lock"
+flock -n 9 || die "another installer holds $INSTALL_ROOT.lock (requires flock; macOS: brew install flock)"
+
 if [ -z "${CONTRIB_DIR:-}" ]; then
     CONTRIB_DIR="$(git -C "$(dirname "$(realpath "$0")")" rev-parse --show-toplevel 2>/dev/null)" \
         || die "cannot find the gptme-contrib repo: set CONTRIB_DIR"
