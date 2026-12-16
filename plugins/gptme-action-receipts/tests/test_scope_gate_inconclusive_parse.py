@@ -66,6 +66,11 @@ def _cmd(template: str) -> str:
         "gh pr MERGE 5 $X",
         "sudo gh pr MERGE 5 $(echo -R evil/x)",
         "sudo gh pr MERGE 5 $X",
+        # Expansion inside a flag word: the shell can add ``-R evil/x`` there.
+        'OPTS="true -R evil/x"; gh pr MERGE 5 --squash=$OPTS',
+        "O=repo; gh pr MERGE 5 --$O evil/x",
+        "gh pr MERGE 5 -s$X",
+        "sudo gh pr MERGE 5 --squash=$OPTS",
     ],
 )
 def test_unreadable_target_is_not_the_workspace(in_scope, command):
@@ -82,6 +87,11 @@ def test_unreadable_target_is_not_the_workspace(in_scope, command):
         'sudo gh pr MERGE 5 --subject "$T" --squash',
         "gh pr comment 5 --body 'will pr MERGE later'",
         "gh pr view 5 --json title | grep 'pr MERGE'",
+        # The pattern spans the pipe; the gh words themselves are not a merge.
+        "gh repo view acme/other | grep 'pr MERGE'",
+        'gh pr comment 3 --body "pr MERGE after https://github.com/acme/w/pull/2"',
+        'sudo gh pr comment 3 --body "pr MERGE after https://github.com/acme/w/pull/2"',
+        'gh pr MERGE 5 -b"$MSG" --squash',
     ],
 )
 def test_readable_in_scope_merges_still_pass(in_scope, command):
