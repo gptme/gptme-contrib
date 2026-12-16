@@ -618,10 +618,15 @@ def test_hook_writes_native_id_for_unmapped_interactive_session(tmp_path: Path) 
     # (test_ancestor_mapped_identity_beats_own_native_id).
     hook = runpy.run_path(str(HOOK))
     env_now = dict(os.environ)
-    if (
-        hook["identity_from_env"](env_now, hook["_default_state_dirs"](env_now))
-        or (hook["_from_ancestors"](Path("/proc"), None, None)[0])
-    ):
+    try:
+        mapped = (
+            hook["identity_from_env"](env_now, hook["_default_state_dirs"](env_now))
+            or (hook["_from_ancestors"](Path("/proc"), None, None)[0])
+        )
+    except hook["Ambiguous"]:
+        # e.g. a Codex worker inside a mapped Claude Code session: still mapped.
+        mapped = True
+    if mapped:
         pytest.skip(
             "running inside a mapped agent session; unit tests cover precedence"
         )
