@@ -15,8 +15,10 @@ Findings, worst first:
   CRITICAL  hooks are served from inside a git working tree (the original bug)
   CRITICAL  an installed hook's content no longer matches the manifest
   WARN      a hook is active but absent from the manifest
-  WARN      the install is stale vs gptme-contrib origin/master
-  WARN      a pin is still in place (a fix that has not landed upstream)
+  WARN      the install is stale vs the contrib ref it came from (default origin/master)
+  WARN      the install ref no longer resolves (then compared against origin/master)
+  WARN      a pin is still in place (its fix is not on origin/master yet),
+            or is no longer needed (it is)
   WARN      an active hook exists nowhere in git
 
 Exit: 0 clean, 1 warnings, 2 critical.
@@ -38,6 +40,7 @@ CONTRIB_DIR = Path(__file__).resolve().parents[2]
 WORKSPACE_CONFIG = "config/git/global-hooks.json"
 DEFAULT_INSTALL_ROOT = Path.home() / ".local/share/git-hooks"
 HOOKS_SUBDIR = "dotfiles/.config/git/hooks"
+MASTER_REF = "origin/master"
 SESSION_HOOK_DEST = f"{HOOKS_SUBDIR}/prepare-commit-msg"
 PUBLISH_POLICY_DEST = "dotfiles/.config/git/direct-publish.json"
 ALLOWED_REPOS_DEST = "dotfiles/.config/git/allowed-repos.conf"
@@ -409,10 +412,23 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             )
         )
     # Compare against the ref the install came from, not always master. A
-    # value git would parse as an option falls back to the default.
+    # value git would parse as an option falls back to the default, as does a
+    # ref that no longer resolves (a deleted install branch): otherwise every
+    # installed file would read as removed upstream.
     source_ref = manifest.get("source_ref")
     if not isinstance(source_ref, str) or not source_ref or source_ref.startswith("-"):
-        source_ref = "origin/master"
+        source_ref = MASTER_REF
+    elif source_ref != MASTER_REF and not git(
+        CONTRIB_DIR, "rev-parse", "--verify", "--quiet", f"{source_ref}^{{commit}}"
+    ):
+        findings.append(
+            (
+                "WARN",
+                f"install source ref {source_ref} no longer resolves in contrib — "
+                f"comparing against {MASTER_REF}; re-run the installer",
+            )
+        )
+        source_ref = MASTER_REF
     for rel, installed_hash in manifest.get("files", {}).items():
         if rel in overlay_dests or rel in machine_local:
             continue
@@ -467,16 +483,18 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                     )
                 )
 
-    # 6. Deviations we chose, which should not become permanent.
+    # 6. Deviations we chose, which should not become permanent. A pin waits
+    # for its fix to land upstream, so it is checked against master, never the
+    # install ref: a tag or SHA install would otherwise keep every pin forever.
     for pin in pins:
         rel, ref = pin.split("=", 1)
-        blob_hash = blob_sha256(CONTRIB_DIR, f"{source_ref}:{rel}")
+        blob_hash = blob_sha256(CONTRIB_DIR, f"{MASTER_REF}:{rel}")
         installed = manifest["files"].get(rel)
         if blob_hash is not None and blob_hash == installed:
             findings.append(
                 (
                     "WARN",
-                    f"pin no longer needed — {source_ref} now matches: {rel} (drop --pin {pin})",
+                    f"pin no longer needed — {MASTER_REF} now matches: {rel} (drop --pin {pin})",
                 )
             )
         else:
