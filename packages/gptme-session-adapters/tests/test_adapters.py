@@ -568,3 +568,48 @@ def test_malformed_stored_list_fails_closed(inbox_state, stored):
     assert inbox.allowed_senders("codex", "th-1") == set()
     with pytest.raises(PermissionError):
         inbox.enqueue("codex", "th-1", "hi", sender="erik")
+
+
+# ------------------------------------- control and format characters in names
+
+
+CONTROL_AND_FORMAT = [
+    "\t",  # Cc tab
+    "\x00",  # Cc NUL
+    "\x1b",  # Cc escape
+    "\x7f",  # Cc delete
+    "\x85",  # Cc next line
+    "​",  # Cf zero-width space
+    "‍",  # Cf zero-width joiner
+    "‮",  # Cf right-to-left override
+    "­",  # Cf soft hyphen
+    "﻿",  # Cf byte order mark
+]
+
+
+@pytest.mark.parametrize("ch", CONTROL_AND_FORMAT)
+def test_control_and_format_characters_rejected(inbox_state, monkeypatch, ch):
+    import unicodedata
+
+    assert unicodedata.category(ch) in ("Cc", "Cf")
+    # In the setting: refused by the parser, so the session fails closed.
+    with pytest.raises(ValueError):
+        inbox.parse_allowed_senders(f"erik,bo{ch}b")
+    if ch != "\x00":  # an environment variable cannot hold NUL
+        monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, f"erik,bo{ch}b")
+        _hook("SessionStart", sid=f"th-{ord(ch)}")
+        assert inbox.allowed_senders("codex", f"th-{ord(ch)}") == set()
+    # As a sender: never matches a restricted session's names.
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, "erik")
+    _hook("SessionStart", sid="th-ok")
+    assert inbox.normalize_sender(f"eri{ch}k") is None
+    with pytest.raises(PermissionError):
+        inbox.enqueue("codex", "th-ok", "hi", sender=f"eri{ch}k")
+    inbox.enqueue("codex", "th-ok", "hi", sender="Erik")
+
+
+def test_plain_spaces_and_unicode_letters_still_allowed(inbox_state, monkeypatch):
+    monkeypatch.setenv(inbox.ALLOWED_SENDERS_ENV, " Åsa Lind , bob ")
+    _hook("SessionStart")
+    assert inbox.allowed_senders("codex", "th-1") == {"åsa lind", "bob"}
+    inbox.enqueue("codex", "th-1", "hi", sender="ÅSA LIND")

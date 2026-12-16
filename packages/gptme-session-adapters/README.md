@@ -128,15 +128,19 @@ sets it through the environment its hooks run in,
 
 - **Matching:** names are compared stripped and lowercased, and nothing else:
   no prefixes, no patterns. A message whose sender is missing or not a usable
-  name is refused when the session is restricted.
+  name (including one with a control or format character) is refused when the
+  session is restricted.
 - **Open:** only when no policy exists: the setting was never present for the
   session (`allowed_senders: null`, or a record without the key). This matches
   gptmail, where not passing `--allowed-senders` means unrestricted.
 - **Fails closed** (stored as `[]`, nobody allowed, with `allowed_senders_error`
   recorded): a setting that is present but empty or whitespace-only, names no
-  sender, or contains a control or wildcard character (`* ? [ ]`, which are
-  never patterns). gptmail refuses to register on the same inputs; a hook
-  cannot fail the harness, so it fails closed instead. A stored list that is
+  sender, or contains a control or format character (any Unicode `Cc` or
+  `Cf` character: newline, tab, NUL, escape, zero-width space and joiners,
+  bidi overrides) or a wildcard character (`* ? [ ]`, which are never
+  patterns). gptmail refuses to register on empty values and on newline, CR
+  and NUL; this is stricter, since invisible characters could make two names
+  look alike. A hook cannot fail the harness, so it fails closed instead. A stored list that is
   not a non-empty list of valid names also allows nobody, as does an
   unreadable registry record.
 - **Re-registration** with a new list replaces the stored one but can only

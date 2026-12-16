@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 FORMAT_VERSION = 1
@@ -55,7 +56,11 @@ FRAME = (
 # enqueue, and rejected at drain if another writer queued it anyway.
 MAX_CONTEXT_CHARS = 8000
 MAX_MESSAGE_CHARS = 6000
-_BAD_NAME_CHARS = ("\n", "\r", "\x00")
+# Unicode categories refused anywhere in a sender name: control characters
+# (Cc: newline, NUL, tab, escape...) and format characters (Cf: zero-width
+# space and joiners, bidi overrides, soft hyphen), which are invisible and
+# could make two different names look the same.
+_BAD_NAME_CATEGORIES = ("Cc", "Cf")
 # Sender names are literal. gptmail has no wildcard syntax, so a pattern-looking
 # name is refused rather than ever being read as "match many".
 _WILDCARD_CHARS = ("*", "?", "[", "]")
@@ -91,9 +96,14 @@ def write_json_atomic(path: Path, data: dict) -> None:
         raise
 
 
+def _has_control_char(name: str) -> bool:
+    return any(unicodedata.category(ch) in _BAD_NAME_CATEGORIES for ch in name)
+
+
 def normalize_sender(sender: object) -> str | None:
-    """gptmail's sender normalization: stripped, lowercased; None if unusable."""
-    if not isinstance(sender, str) or any(ch in sender for ch in _BAD_NAME_CHARS):
+    """gptmail's sender normalization (stripped, lowercased), refusing any
+    control or format character anywhere in the name; None if unusable."""
+    if not isinstance(sender, str) or _has_control_char(sender):
         return None
     return sender.strip().lower() or None
 
@@ -103,14 +113,15 @@ def parse_allowed_senders(value: str | None) -> list[str] | None:
 
     ``None`` (the setting is not present) means unrestricted. A present setting
     must name at least one sender: an empty or whitespace-only value, a name
-    with a control or wildcard character, or nothing but separators raises
+    with a control or format character (Unicode Cc/Cf, e.g. tab, NUL,
+    zero-width space) or a wildcard character, or nothing but separators raises
     ``ValueError`` (gptmail rejects the same inputs). Empty items between
     commas are skipped, as in gptmail; names are stripped and lowercased."""
     if value is None:
         return None
     seen: list[str] = []
     for item in value.split(","):
-        if any(ch in item for ch in _BAD_NAME_CHARS + _WILDCARD_CHARS):
+        if _has_control_char(item) or any(ch in item for ch in _WILDCARD_CHARS):
             raise ValueError(f"invalid sender name {item!r}")
         sender = normalize_sender(item)
         if sender and sender not in seen:
