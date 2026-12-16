@@ -1535,7 +1535,9 @@ class OpenAIRealtimeClient:
             item_id = event.get("item_id")
             key = ("user", item_id) if item_id else None
         elif kind == "response.created":
-            response_id = event.get("response", {}).get("id")
+            # A provider may send "response": null; never crash the receive loop.
+            response = event.get("response")
+            response_id = response.get("id") if isinstance(response, dict) else None
             key = ("assistant", response_id) if response_id else None
         if key is not None:
             self._turn_starts[key] = call_record.utc_now_iso()
@@ -1653,7 +1655,7 @@ class OpenAIRealtimeClient:
                 and isinstance(response.get("usage"), dict)
             ):
                 await self._call_callback(self.on_response_usage, response)
-            status = event.get("response", {}).get("status", "")
+            status = response.get("status", "") if isinstance(response, dict) else ""
             logger.debug(f"Response done: {status} (mic unmuted)")
 
         # Function call (handle both old and new event names)
