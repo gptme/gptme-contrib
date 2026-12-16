@@ -592,9 +592,15 @@ _REFS_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _GLOB_CHARS = "$`*?[{~\\"
 
 
+class _GitUnknown(Exception):
+    """A setting the push destination depends on could not be read."""
+
+
 def _git_config(
     git_args: list[str], key: str, *, all_values: bool = False
 ) -> list[str]:
+    """Values of ``key``; [] only when git says it is unset (exit 1). Any other
+    failure, a timeout included, raises: it is not evidence the key is unset."""
     try:
         result = subprocess.run(
             ["git", *git_args, "config", "--get-all" if all_values else "--get", key],
@@ -602,8 +608,10 @@ def _git_config(
             text=True,
             timeout=_EXTRACT_TIMEOUT,
         )
-    except Exception:
-        return []
+    except Exception as e:
+        raise _GitUnknown(f"git config {key}: {type(e).__name__}") from e
+    if result.returncode not in (0, 1):
+        raise _GitUnknown(f"git config {key}: exit {result.returncode}")
     return [v.strip() for v in result.stdout.splitlines() if v.strip()]
 
 
@@ -849,6 +857,32 @@ def _git_ref_action(
 ) -> list[tuple[str, str | None]]:
     if not _REFS_ENABLED.get():
         return []
+    try:
+        return _resolve_ref_actions(words, cwd, env)
+    except _GitUnknown as e:
+        # Fail closed for a push the command itself forces; one that only a
+        # setting could force stays as the repo gate judged it.
+        if _args_force(words):
+            return [(_REFS_KEY, _UNRESOLVED.format(str(e)))]
+        return []
+
+
+def _args_force(words: list[str]) -> bool:
+    """Whether the arguments after ``push`` force it (``-f``, ``--mirror``, ``+``)."""
+    if "push" not in words:
+        return False
+    args = words[words.index("push") + 1 :]
+    return any(
+        _FORCE_FLAG_RE.match(a)
+        or a.startswith("+")
+        or _has_long_opt([a], ("--mirror",))
+        for a in args
+    )
+
+
+def _resolve_ref_actions(
+    words: list[str], cwd: Cwd, env: dict[str, str]
+) -> list[tuple[str, str | None]]:
     where, git_dir, args, config_args = _push_context(words, cwd, env)
     if args is None:
         return []
@@ -908,15 +942,28 @@ def _push_context(
                 value, i = words[i + 1], i + 1
             git_dir = value
         elif opt in _GIT_OPTS_WITH_VALUE and not value:
-            if opt in ("-c", "--config-env") and i + 1 < len(words):
+            if opt == "-c" and i + 1 < len(words):
                 config_args += [opt, words[i + 1]]
+            elif opt == "--config-env" and i + 1 < len(words):
+                config_args += _config_env_arg(words[i + 1], env)
             i += 1
         elif opt == "--config-env" and value:
-            config_args.append(words[i])
+            config_args += _config_env_arg(value, env)
         i += 1
     if i >= len(words) or words[i] != "push":
         return where, git_dir, None, config_args
     return where, git_dir, words[i + 1 :], config_args
+
+
+def _config_env_arg(spec: str, env: dict[str, str]) -> list[str]:
+    """``--config-env name=VAR`` as ``-c name=value``. The gate's own git runs
+    in gptme's environment, not the command's, so replaying the option there
+    reads the wrong VAR or fails. A VAR set by neither is unresolved."""
+    name, eq, var = spec.partition("=")
+    value = env.get(var, os.environ.get(var)) if eq and var else None
+    if not name or value is None:
+        raise _GitUnknown(f"--config-env {spec}")
+    return ["-c", f"{name}={value}"]
 
 
 def _git_repo_action(

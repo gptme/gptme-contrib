@@ -244,6 +244,49 @@ def test_environment_config_overrides_saved_destination(feature):
     assert _decide("git push -f origin", feature).violation is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "PD=upstream git --config-env push.default=PD push -f origin feat",
+        "PD=upstream git --config-env=push.default=PD push -f origin feat",
+        "export PD=upstream; git --config-env push.default=PD push -f origin",
+    ],
+)
+def test_config_env_is_read_from_the_command_environment(feature, command):
+    """``--config-env name=VAR`` takes the value from the command's VAR, which
+    the gate's own git subprocess does not have (real git: upstream mode sends
+    ``feat`` to the master it tracks)."""
+    _track_master(feature, "simple")
+    assert _decide(command, feature).violation, command
+    plain = command.replace("upstream", "simple")
+    assert _decide(plain, feature).violation is None, plain
+
+
+def test_config_env_from_an_unknown_variable_is_unresolved(feature, monkeypatch):
+    monkeypatch.delenv("BOB_SCOPE_NO_SUCH_VAR", raising=False)
+    _track_master(feature, "simple")
+    cmd = "git --config-env push.default=BOB_SCOPE_NO_SUCH_VAR push -f origin feat"
+    decision = _decide(cmd, feature)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_failing_git_config_is_not_read_as_unset(feature, monkeypatch):
+    """Only exit 1 means "key unset"; a git error or timeout is unknown."""
+    from gptme_action_receipts.hooks import scope_gate
+
+    _track_master(feature, "upstream")
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if "config" in cmd and "push.default" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 2.0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(scope_gate.subprocess, "run", run)
+    decision = _decide("git push -f origin feat", feature)
+    assert decision.violation and "unresolved" in decision.violation
+
+
 def test_mirror_without_protected_refs_keeps_repo_only_behaviour(
     feature, tmp_path, monkeypatch
 ):
