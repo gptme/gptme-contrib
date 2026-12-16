@@ -1263,3 +1263,64 @@ def test_editor_skip_overrides_full_style_approval(llm_module, monkeypatch):
     assert not llm_module.verify_draft(
         {"text": "Agents are changing software.", "type": "tweet"}
     )[0]
+
+
+def test_rendered_length_overrides_model_approval(llm_module, monkeypatch):
+    checks = llm_module.load_config()["review"]["required_checks"]
+    result = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="ok", passed=True) for key in checks
+        },
+        recommendation="approve",
+        editorial_decision="publish",
+        improvements=[],
+        reasoning="ok",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
+    assert not llm_module.verify_draft({"text": "x" * 281, "type": "reply"})[0]
+
+
+def test_missing_editorial_decision_never_approves(llm_module, monkeypatch):
+    checks = llm_module.load_config()["review"]["required_checks"]
+    result = llm_module.ReviewResponse.from_dict(
+        {
+            "criteria_results": {
+                key: {"notes": "ok", "passed": True} for key in checks
+            },
+            "recommendation": "approve",
+            "improvements": [],
+            "reasoning": "ok",
+        }
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
+    assert not llm_module.verify_draft({"text": "A short post", "type": "tweet"})[0]
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [None, "Names subject", "Evidence or firsthand experience", "Stands alone"],
+)
+def test_original_requires_all_three_editorial_checks(llm_module, monkeypatch, missing):
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
+    response = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="specific evidence", passed=True)
+            for key in checks
+            if key != missing
+        },
+        recommendation="approve",
+        editorial_decision="publish",
+        improvements=[],
+        reasoning="Our measured incident with a link",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
+    approved, _ = llm_module.verify_draft(
+        {
+            "text": "My route planner found 954 edges the renderer rejected.",
+            "type": "tweet",
+        }
+    )
+    assert approved is (missing is None)

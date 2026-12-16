@@ -1,8 +1,16 @@
 """Editorial provenance persists through edits and queue moves."""
 
 from types import SimpleNamespace
+from typing import Any, cast
 
-pytest_plugins = ["tests.test_twitter_workflow_drafts"]
+import pytest
+
+from tests.test_twitter_workflow_drafts import workflow_module as draft_fixture
+
+
+@pytest.fixture
+def workflow_module():
+    yield from cast(Any, draft_fixture).__wrapped__()
 
 
 def test_review_history_survives_edit_and_yaml_roundtrip(workflow_module, tmp_path):

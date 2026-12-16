@@ -52,6 +52,7 @@ from rich.console import Console
 # With this: each request reserves ~$0.06 (4k * $15/M), allowing 160+ requests/day.
 TWITTER_MAX_TOKENS = 4096
 WRITING_STYLE_CHECK = "Natural writing style"
+ORIGINAL_CHECKS = ["Names subject", "Evidence or firsthand experience", "Stands alone"]
 
 
 class TaskType(Enum):
@@ -533,8 +534,8 @@ Context: {json.dumps(draft.get("context", {}), indent=2)}
 Prior reviews: {json.dumps(draft.get("review_history", []), indent=2)}
 {thread_context}
 
-Review Criteria:
-{yaml.dump(config["review"]["required_checks"])}
+Review Criteria (return EVERY named key, with a boolean passed and notes):
+{yaml.dump(config["review"]["required_checks"] + (ORIGINAL_CHECKS if draft["type"] != "reply" else []))}
 {detailed_criteria}
 
 Authored-text style signals (not quoted context):
@@ -938,7 +939,9 @@ def process_tweet(
 def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
     """Verify a draft tweet"""
     review_result = review_draft(draft)
-    required_checks = load_config()["review"]["required_checks"]
+    required_checks = list(load_config()["review"]["required_checks"])
+    if draft.get("type") != "reply":
+        required_checks += ORIGINAL_CHECKS
 
     def normalize(value: str) -> str:
         return re.sub(r"[^a-z0-9]", "", value.lower())
@@ -980,6 +983,16 @@ def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
             notes="Writing style was not reviewed; request an explicit style decision.",
             passed=False,
         )
+    # Check rendered authored text, not just the model's length estimate.
+    # URLs are charged as t.co's 23 characters; count wide glyphs conservatively.
+    for text in [draft["text"], *(draft.get("thread") or [])]:
+        rendered = re.sub(r"https?://\S+", "x" * 23, text)
+        weighted = sum(1 if ord(char) <= 0x10FF else 2 for char in rendered)
+        if weighted > 280:
+            review_result.criteria_results["Under 280 characters"] = ReviewResult(
+                notes="Rendered authored text exceeds 280 weighted characters.",
+                passed=False,
+            )
     approved = (
         review_result.editorial_decision == "publish"
         and review_result.recommendation == "approve"

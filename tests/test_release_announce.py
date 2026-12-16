@@ -1389,3 +1389,10 @@ def test_oversized_editorial_benefit_is_not_truncated_mid_claim():
         "v0.39.0", "## User benefit\n" + "Long benefit. " * 60, "gptme/gptme"
     )
     assert text.endswith("Release notes in the reply.")
+
+
+def test_empty_release_benefit_uses_factual_fallback():
+    text = ra.compose_announcement(
+        "v0.39.0", "## User benefit\n\n## Details\nOnly fixes.", "gptme/gptme"
+    )
+    assert text.endswith("Release notes in the reply.")

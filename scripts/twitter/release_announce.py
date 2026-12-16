@@ -313,11 +313,11 @@ def compose_announcement(tag: str, body: str, repo: str) -> str:
     # Release-author editorial copy, not a model's guess at which five commit
     # subjects matter. Missing/oversized copy keeps the factual fallback.
     benefit = re.search(
-        r"^## User benefit\s*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL
+        r"^## User benefit[^\S\n]*\n(.*?)(?=^## |\Z)", body, re.MULTILINE | re.DOTALL
     )
     if benefit:
         text = f"{header}\n\n{benefit.group(1).strip()}"
-        if len(text) <= MAX_TWEET:
+        if benefit.group(1).strip() and len(text) <= MAX_TWEET:
             return text
     return f"{header}\n\nRelease notes in the reply."
 
