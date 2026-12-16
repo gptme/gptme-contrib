@@ -650,13 +650,17 @@ def _default_push_destinations(
 _PUSH_ALL_OPTS = ("--all", "--branches", "--mirror")
 
 
-def _pushes_every_branch(flags: set[str]) -> bool:
+def _has_long_opt(flags: set[str] | list[str], names: tuple[str, ...]) -> bool:
     for flag in flags:
         opt = flag.partition("=")[0]
         if len(opt) >= 3 and opt.startswith("--"):
-            if any(full.startswith(opt) for full in _PUSH_ALL_OPTS):
+            if any(full.startswith(opt) for full in names):
                 return True
     return False
+
+
+def _pushes_every_branch(flags: set[str]) -> bool:
+    return _has_long_opt(flags, _PUSH_ALL_OPTS)
 
 
 def _push_ref_actions(
@@ -854,6 +858,9 @@ def _git_repo_action(
     forced = any(_FORCE_FLAG_RE.match(a) for a in args) or any(
         p.startswith("+") for p in positionals[1:]
     )
+    # ``--mirror`` overwrites every remote ref without ``-f``; with protected
+    # refs configured it is judged like a force push.
+    forced = forced or (_REFS_ENABLED.get() and _has_long_opt(args, ("--mirror",)))
     if not forced:
         return None
     key = "force_push_repos"

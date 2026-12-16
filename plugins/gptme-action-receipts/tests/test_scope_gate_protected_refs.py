@@ -44,6 +44,11 @@ def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return repo
 
 
+def _git_rc(path: Path, *args: str) -> int:
+    result = subprocess.run(["git", "-C", str(path), *args], capture_output=True)
+    return result.returncode
+
+
 def _decide(command: str, cwd: Path):
     return check_scope_decision("shell", command, cwd)
 
@@ -93,6 +98,8 @@ def test_pr_branch_force_push_passes(feature, command):
         "git push -f --bran origin",  # git accepts unambiguous abbreviations
         "git push -f --al origin",
         "git push -f --mir origin",
+        "git push --mirror origin",  # overwrites every remote ref without -f
+        "git push --mir origin",
         "git -C {repo} push -f origin master",
         "cd {repo} && git push -f origin master",
         "bash -c 'git push -f origin master'",
@@ -235,3 +242,23 @@ def test_environment_config_overrides_saved_destination(feature):
     )
     assert _decide(cmd, feature).violation
     assert _decide("git push -f origin", feature).violation is None
+
+
+def test_mirror_without_protected_refs_keeps_repo_only_behaviour(
+    feature, tmp_path, monkeypatch
+):
+    manifest = tmp_path / "plain.yaml"
+    manifest.write_text(
+        yaml.dump({"violation_action": "block", "scopes": {"force_push_repos": []}})
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert _decide("git push --mirror origin", feature).violation is None
+
+
+def test_git_syntax_the_gate_need_not_model(feature):
+    """Git rejects an attached ``-c`` and takes ``--repo=X master`` as repo
+    ``master`` (no refspec), so neither pushes a protected branch."""
+    _git(feature, "config", "branch.feat.remote", "origin")
+    _git(feature, "config", "branch.feat.merge", "refs/heads/master")
+    assert _git_rc(feature, "-cpush.default=upstream", "push", "-f", "origin") == 129
+    assert _git_rc(feature, "push", "-f", "--repo=origin", "master") != 0
