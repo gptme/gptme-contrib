@@ -171,3 +171,47 @@ def test_dropped_inherited_gh_repo_is_not_trusted(out_of_scope, monkeypatch, com
     the out-of-scope checkout gh would then use."""
     monkeypatch.setenv("GH_REPO", "acme/w")
     assert check_scope_decision("shell", command, out_of_scope).violation is not None
+
+
+# --- review round 2 on gptme/gptme-contrib#3308 ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # A group ending in a value letter takes the NEXT word as its value, so
+        # the in-scope URL is a body and gh merges PR 7 in the checkout.
+        "gh pr merge -sb https://github.com/acme/w/pull/5 7",
+        "gh pr merge -st https://github.com/acme/w/pull/5 7",
+        "gh pr merge -mA https://github.com/acme/w/pull/5 7",
+        "gh pr merge -sF https://github.com/acme/w/pull/5 7",
+        "awk 'BEGIN{system(\"gh pr merge -sb https://github.com/acme/w/pull/5 7\")}'",
+    ],
+)
+def test_value_letter_group_consumes_the_next_word(out_of_scope, command):
+    assert check_scope_decision("shell", command, out_of_scope).violation is not None
+
+
+def test_value_letter_group_value_is_not_a_selector_in_scope(in_scope):
+    command = "gh pr merge -sb 'merged via bot' 7"
+    assert check_scope_decision("shell", command, in_scope).violation is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "script -qc 'gh pr merge 5' /dev/null",
+        "env -u GH_REPO script -qc 'gh pr merge 5' /dev/null",
+    ],
+)
+def test_inherited_gh_repo_without_origin_is_not_trusted(
+    tmp_path, monkeypatch, command
+):
+    """No ``origin`` (e.g. only ``upstream``): gh without GH_REPO would use that
+    remote, so an allowlisted inherited GH_REPO does not vouch for it."""
+    ws = _checkout(tmp_path, monkeypatch, "acme/w")
+    subprocess.run(
+        ["git", "-C", str(ws), "remote", "rename", "origin", "upstream"], check=True
+    )
+    monkeypatch.setenv("GH_REPO", "acme/w")
+    assert check_scope_decision("shell", command, ws).violation is not None

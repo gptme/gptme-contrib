@@ -95,7 +95,8 @@ def _extract_gh_repo(command: str, workspace: Path | None) -> str | None:
     inherited = os.environ.get("GH_REPO")
     if inherited and origin and inherited.lower() != origin.lower():
         return _UNRESOLVED.format(f"inherited GH_REPO {inherited} with origin {origin}")
-    return inherited or origin
+    # No origin: gh would use another remote, which GH_REPO cannot vouch for.
+    return origin
 
 
 def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:
@@ -1196,24 +1197,26 @@ _GH_SHORT_BOOL = set("dmrsy")
 _GH_SHORT_VALUE = set("btFA")
 
 
-def _short_group_repo(word: str) -> tuple[str | None, bool]:
-    """The repo a combined short-flag group (``-sR``, ``-sRx/y``) names.
+def _short_group_repo(word: str) -> tuple[str | None, str | None]:
+    """Read a combined short-flag group (``-sR``, ``-sRx/y``, ``-sb``) like pflag.
 
-    Returns ``(repo, takes_next)``. pflag reads the letters in order: a boolean
-    letter continues, a value letter (``-t``, ``-b``) takes the rest of the
-    word as its value (``-tRacme/w`` is a subject, not a repo), and ``R`` takes
-    the rest of the word, or the next word when nothing follows. An unknown
-    letter is unresolved rather than guessed.
+    Returns ``(repo, take_next)``. A boolean letter continues; a value letter
+    (``-t``, ``-b``) takes the rest of the word as its value (``-tRacme/w`` is a
+    subject, not a repo) or, when nothing follows, the next word; ``R`` takes the
+    rest of the word, or the next word when nothing follows. ``take_next`` is
+    ``"repo"`` or ``"value"`` when the next word belongs to the group's last
+    letter. An unknown letter is unresolved rather than guessed.
     """
     for i, ch in enumerate(word[1:], start=1):
+        rest = word[i + 1 :]
         if ch == "R":
-            rest = word[i + 1 :].removeprefix("=")
-            return (rest, False) if rest else (None, True)
+            rest = rest.removeprefix("=")
+            return (rest, None) if rest else (None, "repo")
         if ch in _GH_SHORT_VALUE:
-            return None, False
+            return None, None if rest else "value"
         if ch not in _GH_SHORT_BOOL:
-            return _UNRESOLVED.format(f"short flag group {word}"), False
-    return None, False
+            return _UNRESOLVED.format(f"short flag group {word}"), None
+    return None, None
 
 
 def _gh_action(
@@ -1231,10 +1234,12 @@ def _gh_action(
             flag_repo = value
         elif word.startswith("-R") and len(word) > 2:
             flag_repo = word[2:]
-        elif re.match(r"-[A-Za-z]+R", word):
-            group_repo, takes_next = _short_group_repo(word)
-            if takes_next and i + 1 < len(words):
-                group_repo, i = words[i + 1], i + 1
+        elif re.match(r"-[A-Za-z]{2,}", word):
+            group_repo, take_next = _short_group_repo(word)
+            if take_next and i + 1 < len(words):
+                if take_next == "repo":
+                    group_repo = words[i + 1]
+                i += 1
             if group_repo:
                 flag_repo = group_repo
         elif opt in _GH_FLAGS_WITH_VALUE:
