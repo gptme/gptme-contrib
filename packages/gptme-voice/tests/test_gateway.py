@@ -303,6 +303,8 @@ def test_call_id_is_the_sha256_of_the_ticket_hex_string() -> None:
     [
         (httpx.Response(403), False),  # refused: nothing was admitted
         (httpx.Response(404), False),
+        (httpx.Response(408), True),  # timed out after admission is possible
+        (httpx.Response(429), True),  # throttled response is not a ticket refusal
         (httpx.Response(503), True),  # may have committed before failing
         (httpx.Response(200, content=b"not json"), True),
         (httpx.Response(200, json={"instanceUrl": "https://i"}), True),
@@ -426,7 +428,9 @@ def test_gateway_releases_the_call_however_it_ends(
     assert released == [(server.gateway_end_url, "svc", call.call_id)]
 
 
-@pytest.mark.parametrize("failure", ["cancelled", "invalid_url"])
+@pytest.mark.parametrize(
+    "failure", ["cancelled", "invalid_url", "http_408", "http_429"]
+)
 @pytest.mark.parametrize("billed", [False, True])
 def test_gateway_releases_when_redemption_is_interrupted_or_unusable(
     monkeypatch: pytest.MonkeyPatch, tmp_path, failure: str, billed: bool
@@ -453,6 +457,8 @@ def test_gateway_releases_when_redemption_is_interrupted_or_unusable(
             admitted.set()
             if failure == "cancelled":
                 await asyncio.Event().wait()
+            if failure.startswith("http_"):
+                return httpx.Response(int(failure.removeprefix("http_")))
             return httpx.Response(
                 200,
                 json={

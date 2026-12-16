@@ -79,8 +79,8 @@ class TicketRejected(Exception):
     """The ticket could not be redeemed; the call must not start.
 
     *call_id* is set when the redeem request may have admitted the call (a
-    timeout, a 5xx, or a 2xx whose body is unusable): the caller must then
-    release it with :func:`report_call_end`. A refusal (4xx) admitted nothing.
+    timeout, a 408/429/5xx, or a 2xx whose body is unusable): the caller must
+    then release it with :func:`report_call_end`. Other 4xx refuse admission.
     """
 
     def __init__(self, message: str, *, call_id: str | None = None) -> None:
@@ -154,7 +154,7 @@ async def redeem_ticket(
                 resp = await _post(own)
         else:
             resp = await _post(client)
-        if 400 <= resp.status_code < 500:
+        if 400 <= resp.status_code < 500 and resp.status_code not in (408, 429):
             # Refused (used, expired, unknown): nothing was admitted.
             raise TicketRejected(f"redeem refused: HTTP {resp.status_code}")
         resp.raise_for_status()
