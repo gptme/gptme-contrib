@@ -962,6 +962,10 @@ class VoiceServer:
             _get_config_env("GPTME_VOICE_GATEWAY_END_URL") or "",
             self.gateway_usage_url,
         )
+        # Longest reply a gateway call may stream before it is cancelled.
+        self.gateway_max_reply_ms = _gw.max_reply_ms(
+            _get_config_env("GPTME_VOICE_GATEWAY_MAX_REPLY_MS")
+        )
         # Resume token -> the gateway call it rejoins (see resumable.py).
         self.gateway_resumes: dict[str, ResumableSocket] = {}
         self.state_dir = Path(

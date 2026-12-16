@@ -22,6 +22,12 @@ The call id is derived from the ticket before redeem
 (:func:`call_id_for_ticket`), so the hold is released even when redeem's
 response never arrives.
 
+Reply budget: a gateway call cancels any reply whose output audio runs past
+``GPTME_VOICE_GATEWAY_MAX_REPLY_MS`` (default 60 s), so one reply's cost has a
+bound the credit hold can be sized against. xAI's realtime API has no per-reply
+output cap, so the gateway enforces the bound itself rather than asking the
+provider for one.
+
 One process serves many tenants, so a gateway call uses none of this process's
 own state: no workspace prompt, digest, call history, resume or handoff, no
 local lookups, body or search tools, and no call record. Lookups run as steps of
@@ -493,3 +499,29 @@ class UsageReporter:
                 return None
             logger.warning("Gateway usage report failed: %d", resp.status_code)
         return None
+
+
+# Longest reply a gateway call may stream before it is cancelled. The credit
+# hold is sized against what one reply can bill, and xAI's realtime API has no
+# per-reply output cap, so the gateway enforces this bound itself.
+DEFAULT_MAX_REPLY_MS = 60_000
+_BYTES_PER_SAMPLE = {"pcm16": 2, "g711_ulaw": 1, "g711_alaw": 1}
+
+
+def max_reply_ms(raw: str | None) -> int:
+    """``GPTME_VOICE_GATEWAY_MAX_REPLY_MS``; unset or invalid -> the default."""
+    try:
+        value = int(raw or "")
+    except ValueError:
+        return DEFAULT_MAX_REPLY_MS
+    return value if value > 0 else DEFAULT_MAX_REPLY_MS
+
+
+def reply_audio_byte_budget(max_ms: int, output_format: str, sample_rate: int) -> int:
+    """Output audio bytes that ``max_ms`` of reply audio occupies.
+
+    An unknown format is counted at 2 bytes per sample, the larger case, so
+    the budget never allows more audio than the configured duration.
+    """
+    per_sample = _BYTES_PER_SAMPLE.get(output_format, 2)
+    return max_ms * sample_rate * per_sample // 1000

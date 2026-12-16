@@ -758,3 +758,59 @@ def test_gateway_call_reports_usage_and_tells_the_browser_when_billing_ends_it(
         "reason": gw.REASON_CREDITS,
     }
     assert websocket.close_code == 1008
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, gw.DEFAULT_MAX_REPLY_MS),
+        ("", gw.DEFAULT_MAX_REPLY_MS),
+        ("abc", gw.DEFAULT_MAX_REPLY_MS),
+        ("0", gw.DEFAULT_MAX_REPLY_MS),
+        ("-5", gw.DEFAULT_MAX_REPLY_MS),
+        ("30000", 30_000),
+    ],
+)
+def test_max_reply_ms_falls_back_to_the_default(raw, expected) -> None:
+    assert gw.max_reply_ms(raw) == expected
+
+
+def test_reply_audio_byte_budget_by_format() -> None:
+    assert gw.reply_audio_byte_budget(1000, "pcm16", 24000) == 48_000
+    assert gw.reply_audio_byte_budget(1000, "g711_ulaw", 8000) == 8_000
+    # Unknown formats count at the larger 2 bytes per sample.
+    assert gw.reply_audio_byte_budget(1000, "opus", 8000) == 16_000
+
+
+def test_gateway_call_sets_the_reply_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("GPTME_VOICE_GATEWAY_MAX_REPLY_MS", "2000")
+    server = _gateway_server(monkeypatch, tmp_path)
+    clients: list[_FakeRealtimeClient] = []
+
+    async def _redeem(url, token, ticket, *, require_call_id):
+        return _CALL
+
+    async def _fetch(*_a):
+        return ConversationContext(instructions=None, workspace=None)
+
+    async def _build(**_k) -> str:
+        return "You are Bob."
+
+    def _make(_c, **_k):
+        clients.append(_FakeRealtimeClient())
+        return clients[-1]
+
+    monkeypatch.setattr(gw, "redeem_ticket", _redeem)
+    monkeypatch.setattr(gw, "heartbeat", lambda *_a: asyncio.sleep(3600))
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.fetch_conversation_context", _fetch
+    )
+    monkeypatch.setattr(server, "_build_session_instructions", _build)
+    monkeypatch.setattr(server, "_make_client", _make)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+    websocket = _ClosingSocket({"ticket": "t1"})
+    asyncio.run(server.handle_browser_websocket(websocket))
+    # 2 s of the browser transport's 24 kHz PCM16 output.
+    assert clients[0].max_reply_audio_bytes == 2 * 24000 * 2

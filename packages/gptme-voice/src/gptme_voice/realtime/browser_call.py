@@ -438,6 +438,12 @@ async def _handle_browser_call(
             _browser_hangup
         )
 
+        if gateway is not None:
+            realtime_client.max_reply_audio_bytes = _gw.reply_audio_byte_budget(
+                server.gateway_max_reply_ms,
+                session_cfg.output_format,
+                session_cfg.output_sample_rate,
+            )
         if gateway is not None and server.gateway_usage_url:
             usage_reporter = _gw.UsageReporter(
                 server.gateway_usage_url,
