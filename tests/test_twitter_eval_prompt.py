@@ -1203,7 +1203,10 @@ def test_openrouter_model_with_scoped_key_keeps_direct_path(
     ],
 )
 def test_every_required_review_check_must_be_present(llm_module, monkeypatch, missing):
-    checks = llm_module.load_config()["review"]["required_checks"]
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
     result = llm_module.ReviewResponse(
         criteria_results={
             key: llm_module.ReviewResult(notes="checked", passed=True)
@@ -1211,6 +1214,7 @@ def test_every_required_review_check_must_be_present(llm_module, monkeypatch, mi
             if key != missing
         },
         recommendation="approve",
+        editorial_decision="publish",
         improvements=[],
         reasoning="ok",
     )
@@ -1246,23 +1250,27 @@ def test_blocked_reply_is_not_automatically_rewritten_as_original(
     )
 
 
-def test_editor_skip_overrides_full_style_approval(llm_module, monkeypatch):
-    checks = llm_module.load_config()["review"]["required_checks"]
+@pytest.mark.parametrize("decision", ["publish", "skip", "rework"])
+def test_editor_skip_overrides_full_style_approval(llm_module, monkeypatch, decision):
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
     result = llm_module.ReviewResponse.from_dict(
         {
             "criteria_results": {
                 key: {"notes": "checked", "passed": True} for key in checks
             },
             "recommendation": "approve",
-            "editorial_decision": "skip",
+            "editorial_decision": decision,
             "improvements": [],
             "reasoning": "Polished but nothing worth saying",
         }
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
-    assert not llm_module.verify_draft(
+    assert llm_module.verify_draft(
         {"text": "Agents are changing software.", "type": "tweet"}
-    )[0]
+    )[0] is (decision == "publish")
 
 
 def test_rendered_length_overrides_model_approval(llm_module, monkeypatch):
@@ -1277,11 +1285,16 @@ def test_rendered_length_overrides_model_approval(llm_module, monkeypatch):
         reasoning="ok",
     )
     monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
+    assert llm_module.verify_draft({"text": "x" * 280, "type": "reply"})[0]
     assert not llm_module.verify_draft({"text": "x" * 281, "type": "reply"})[0]
 
 
-def test_missing_editorial_decision_never_approves(llm_module, monkeypatch):
-    checks = llm_module.load_config()["review"]["required_checks"]
+@pytest.mark.parametrize("decision", [None, "publish"])
+def test_missing_editorial_decision_never_approves(llm_module, monkeypatch, decision):
+    checks = (
+        llm_module.load_config()["review"]["required_checks"]
+        + llm_module.ORIGINAL_CHECKS
+    )
     result = llm_module.ReviewResponse.from_dict(
         {
             "criteria_results": {
@@ -1292,8 +1305,12 @@ def test_missing_editorial_decision_never_approves(llm_module, monkeypatch):
             "reasoning": "ok",
         }
     )
+    if decision:
+        result.editorial_decision = decision
     monkeypatch.setattr(llm_module, "review_draft", lambda _: result)
-    assert not llm_module.verify_draft({"text": "A short post", "type": "tweet"})[0]
+    assert llm_module.verify_draft({"text": "A short post", "type": "tweet"})[0] is (
+        decision == "publish"
+    )
 
 
 @pytest.mark.parametrize(

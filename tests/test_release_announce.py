@@ -1396,3 +1396,31 @@ def test_empty_release_benefit_uses_factual_fallback():
         "v0.39.0", "## User benefit\n\n## Details\nOnly fixes.", "gptme/gptme"
     )
     assert text.endswith("Release notes in the reply.")
+
+
+def test_discord_fallback_does_not_promise_nonexistent_reply(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ra, "load_state", lambda: {})
+    sent = []
+
+    def discord(args, state, key, record, text):
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(ra, "_discord_step", discord)
+    args = SimpleNamespace(
+        repo="gptme/gptme",
+        force=False,
+        discord_channel=["123"],
+        dry_run=False,
+        skip_x=True,
+    )
+    rel = {
+        "tagName": "v0.39.0",
+        "body": NOTES,
+        "url": "https://github.com/gptme/gptme/releases/tag/v0.39.0",
+    }
+    assert ra._main(args, rel) == 0
+    assert "in the reply" not in sent[0]
+    assert rel["url"] in sent[0]

@@ -541,7 +541,9 @@ def _main(args: argparse.Namespace, rel: dict) -> int:
     record = state.get(key, {}) if not args.force else {}
     discord_ok = True
     if args.discord_channel and not args.dry_run:
-        text = f"{compose_announcement(tag, rel.get('body', ''), args.repo)}\n\n{rel['url']}"
+        announcement = compose_announcement(tag, rel.get("body", ""), args.repo)
+        announcement = announcement.removesuffix("\n\nRelease notes in the reply.")
+        text = f"{announcement}\n\n{rel['url']}"
         if not _discord_step(args, state, key, record, text):
             # Discord is an independent channel: a failure here must not
             # suppress the X announcement. Record it so the exit code still
