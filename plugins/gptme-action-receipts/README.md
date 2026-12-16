@@ -148,6 +148,16 @@ warn → block transition and log interpretation in detail.
   (backticks, process substitution, a heredoc fed to a shell, control-flow
   keywords, an unknown prefix such as `ssh host`) is judged as `<unresolved: …>`
   and denied in `block` mode.
+- **Known gaps: deliberate obfuscation.** The gate is a tripwire against a
+  well-meaning agent acting out of scope by mistake, not containment against
+  someone hiding a command. These are not caught, and will not be chased here:
+  interpreters that run a string (`awk system()`, `python -c`, `perl -e`),
+  `$'\x67h'` and other quoting that spells `gh`/`git` without the letters,
+  `"$(echo gh)"`, `X=gh; $X ...`, backtick quote tricks, and git config that
+  retargets a push without appearing in the command (`git -c
+  url.<base>.pushInsteadOf=...`, `GIT_CONFIG_*`). Use a sandbox or an
+  OS-level permission when a hostile command is in scope. A push resolves to
+  its `pushurl`, not only its fetch URL.
 - **State from an earlier call is invisible.** gptme's shell is one persistent
   bash, but the gate sees one call at a time. A `GH_REPO` exported, or a
   function or alias defined, in a previous call is not known. Set such things in

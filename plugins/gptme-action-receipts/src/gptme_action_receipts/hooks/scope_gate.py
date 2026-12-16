@@ -81,7 +81,7 @@ def _extract_git_push_repo(command: str, workspace: Path | None) -> str | None:
     if workspace:
         try:
             result = subprocess.run(
-                ["git", "-C", str(workspace), "remote", "get-url", remote],
+                ["git", "-C", str(workspace), "remote", "get-url", "--push", remote],
                 capture_output=True,
                 text=True,
                 timeout=_EXTRACT_TIMEOUT,
@@ -206,6 +206,7 @@ _PREFIX_VALUE_FLAGS = {
     "-n", "-s", "-k", "-u", "-g", "-p", "--signal", "--kill-after", "--user",
     "--group", "--adjustment",
 }  # fmt: skip
+_SHELL_C_FLAG_RE = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 _DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 _PREFIX_WORD_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -214,7 +215,8 @@ _DECODED = "command output run as a command"
 # A substitution that decodes or fetches text for the shell to run: the gate
 # cannot see the command it produces. ``eval "$(ssh-agent -s)"`` is not one.
 _DECODER_RE = re.compile(
-    r"\b(?:base64|b64decode|xxd|openssl|gunzip|zcat|uudecode|rev|curl|wget)\b"
+    r"\b(?:base64|b64decode|xxd|openssl|gunzip|zcat|uudecode|curl|wget)\b"
+    r"|(?<![\w-])rev(?![\w-])"
 )
 
 
@@ -658,8 +660,9 @@ _GH_API_REST = [
     ("DELETE", r"repos/([^/]+/[^/]+)/?", "repo_delete"),
     ("DELETE", r"repos/([^/]+/[^/]+)/releases/[^/]+/?", "release_delete"),
 ]
+_NONLITERAL_QUERY_RE = re.compile(r"\$\(|`|^\s*\$\{?\w+\}?\s*$")
 _GH_API_GRAPHQL_MERGE = re.compile(
-    r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch)\b"
+    r"\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch)\b"
 )
 
 
@@ -706,7 +709,7 @@ def _endpoint_expansions(path: str) -> list[str]:
     if n == 0 or n > 4:
         return [path] if n == 0 else [path.replace("$", "x") + "/x"]
     out: list[str] = []
-    fills = ["x", "x/x", "repos/x/x"]
+    fills = ["x", "x/x", "repos/x/x", "x/x/pulls/1", "repos/x/x/pulls/1"]
     for combo in itertools.product(fills, repeat=n):
         text = parts[0]
         for fill, tail in zip(combo, parts[1:], strict=True):
@@ -761,20 +764,31 @@ def _gh_api_action(
         if any(_GH_API_GRAPHQL_MERGE.search(f) for f in fields):
             # A node ID names no repo the gate can check.
             return "merge_repos", _UNRESOLVED.format("gh api graphql mergePullRequest")
+        # A query the shell builds (``-f query="$Q"``, ``-f query="$(cat <<EOF
+        # ...)"``) is text the gate has not seen; a literal one with GraphQL
+        # variables (``query($o: String!)``) is not a substitution.
+        for f in fields:
+            name, _, value = f.partition("=")
+            if name == "query" and _NONLITERAL_QUERY_RE.search(value):
+                return "merge_repos", _UNRESOLVED.format(
+                    "gh api graphql query built by the shell"
+                )
         return None
     method = method or ("POST" if fields or inputs else "GET")
+    # A method held in a variable (``-X "$M"``) can be any write.
+    method_unknown = "$" in method or "`" in method
     if "$" in path or "`" in path:
         # The shell fills the variable in before gh runs. If any expansion of
         # it could be a merge or delete endpoint, the repo is unknown.
         for want, pattern, scope_key in _GH_API_REST:
-            if method == want and any(
+            if (method == want or method_unknown) and any(
                 re.fullmatch(pattern, c) for c in _endpoint_expansions(path)
             ):
                 return scope_key, _UNRESOLVED.format(f"{endpoint} (shell expansion)")
         return None
     for want, pattern, scope_key in _GH_API_REST:
         m = re.fullmatch(pattern, path)
-        if method != want or not m:
+        if not (method == want or method_unknown) or not m:
             continue
         repo = m.group(1)
         if "{" in repo or "$" in repo:
@@ -856,6 +870,7 @@ def _sensitive_actions(
     api_seen: Counter[str] | None = None,
     exported: dict[str, str] | None = None,
     opaque: list[str] | None = None,
+    seen: Counter[tuple[str, ...]] | None = None,
 ) -> list[tuple[str, str | None]] | None:
     """(scope_key, repo) for each sensitive git/gh command, each judged in the
     directory it runs in. None if the text cannot be tokenized.
@@ -901,7 +916,7 @@ def _sensitive_actions(
             for inner in inner_cmds:
                 actions.extend(
                     _sensitive_actions(
-                        inner, cwd, depth + 1, api_seen, dict(exported), opaque
+                        inner, cwd, depth + 1, api_seen, dict(exported), opaque, seen
                     )
                     or []
                 )
@@ -915,6 +930,8 @@ def _sensitive_actions(
             words = words[1:]
         if not words:
             return
+        if "/" in words[0] and words[0].rsplit("/", 1)[-1] in _RUN_THROUGH:
+            words = [words[0].rsplit("/", 1)[-1], *words[1:]]  # /bin/bash, /usr/bin/gh
         if words[0] in _KEYWORDS and opaque is not None:
             opaque.append(f"shell keyword {words[0]!r}")
         if words[0] not in _WALKED:
@@ -948,8 +965,13 @@ def _sensitive_actions(
             for arg in args:
                 if m := _ASSIGN_RE.match(arg):
                     exported[m.group(1)] = m.group(2)
-        elif name in ("bash", "sh", "zsh") and "-c" in args and depth < 3:
-            idx = args.index("-c")
+        elif (
+            name in ("bash", "sh", "zsh")
+            and any(_SHELL_C_FLAG_RE.fullmatch(a) for a in args)
+            and depth < 3
+        ):
+            # ``-c``, ``-lc``, ``-ec``: any short-flag cluster holding ``c``.
+            idx = next(i for i, a in enumerate(args) if _SHELL_C_FLAG_RE.fullmatch(a))
             if idx + 1 < len(args):
                 # ``GH_REPO=x bash -c ...`` hands the child ``env``, not just
                 # what was exported.
@@ -957,7 +979,7 @@ def _sensitive_actions(
                     actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
                 actions.extend(
                     _sensitive_actions(
-                        args[idx + 1], where, depth + 1, api_seen, env, opaque
+                        args[idx + 1], where, depth + 1, api_seen, env, opaque, seen
                     )
                     or []
                 )
@@ -966,7 +988,7 @@ def _sensitive_actions(
                 actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
             actions.extend(
                 _sensitive_actions(
-                    " ".join(args), where, depth + 1, api_seen, env, opaque
+                    " ".join(args), where, depth + 1, api_seen, env, opaque, seen
                 )
                 or []
             )
@@ -976,9 +998,13 @@ def _sensitive_actions(
         elif name == "git":
             if acts := _git_action(words, where, env):
                 actions.extend(acts)
+                if seen is not None:
+                    seen[tuple(words)] += len(acts)
         elif name == "gh":
             if act := _gh_action(words, where, env):
                 actions.append(act)
+                if seen is not None:
+                    seen[tuple(words)] += 1
                 if api_seen is not None and len(words) > 1 and words[1] == "api":
                     api_seen[act[0]] += 1
 
@@ -1012,6 +1038,34 @@ def _sensitive_actions(
     return actions
 
 
+def _first_command_words(text: str) -> tuple[str, ...] | None:
+    """Words of the first simple command in ``text``, as the walk reads them.
+
+    A match cut out of a quoted string (``bash -c 'gh ...'``) still carries the
+    closing quote and brackets, so those are dropped when it will not parse."""
+    for candidate in (text, text.rstrip("'\")} \n")):
+        tokens = _tokenize(candidate)
+        if tokens is None:
+            continue
+        words: list[str] = []
+        skip = False
+        for tok in tokens:
+            if skip:
+                skip = False
+            elif tok in _REDIRECTS:
+                if words and words[-1].isdigit():
+                    words.pop()
+                skip = True
+            elif tok in _SEPARATORS or tok in ("(", ")"):
+                break
+            else:
+                words.append(tok)
+        return tuple(words)
+    return None
+
+
+_CMD_HEAD_RE = re.compile(r"(?<![\w./-])(?:git|gh)(?=\s)")
+_ENV_RETARGET_RE = re.compile(r"(?:^|[\s;&|(\"'])(?:GH_REPO|GIT_DIR)=")
 # End of one shell command: the fallback reads each pattern match up to here.
 _DIR_CHANGE_RE = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd|popd)\b|\s-C\s")
 _SEGMENT_END_RE = re.compile(r"&&|\|\||[;|\n]|(?<![<>])&(?!>)")
@@ -1189,40 +1243,49 @@ def _check_scope_inner(
 
     api_seen: Counter[str] = Counter()
     opaque: list[str] = []
-    walked = _sensitive_actions(target, base, api_seen=api_seen, opaque=opaque)
+    seen: Counter[tuple[str, ...]] = Counter()
+    walked = _sensitive_actions(
+        target, base, api_seen=api_seen, opaque=opaque, seen=seen
+    )
     if walked is None:
         opaque.append("unparseable shell text")
     actions = walked or []
     if reason := _hidden_text(target):
         opaque.append(reason)
-    # ``gh api`` actions are attributed but no porcelain pattern matches them,
-    # so they must not offset a pattern match the walk did not attribute.
-    attributed = Counter(scope_key for scope_key, _ in actions) - api_seen
     # Text the walk did not attribute (unparsable, or e.g. behind sudo,
-    # timeout or xargs) still gets the pattern check. Compare per occurrence,
-    # not per key: an attributed allowlisted merge must not hide a second,
-    # unattributed one. When the pattern matches more often than the walk
-    # attributed, every match is checked on its own command segment against
-    # the base directory (re-checking an attributed one is only redundant).
+    # timeout or xargs) still gets the pattern check. Compare per occurrence:
+    # each match that is the very command the walk attributed (same words) is
+    # covered by it and consumed once; any other match, such as the same words
+    # inside an ``awk`` program, is checked on its own command segment against
+    # the base directory.
     for pattern, scope_key, extractor in _SCOPE_CHECKS:
-        matches = list(re.finditer(pattern, target, re.IGNORECASE))
-        if len(matches) > attributed[scope_key]:
-            for m in matches:
-                # ``rg "<command>" plugins/`` names the command, it does not
-                # run it. Not when something hidden could run the text.
-                if not opaque and _is_inert_text(target, m.start()):
-                    continue
-                segment = _SEGMENT_END_RE.split(target[m.start() :], maxsplit=1)[0]
-                repo = extractor(segment, None)  # an explicit repo or URL
-                if repo is None:
-                    # Judging against ``base`` is only right if nothing moved
-                    # the shell first; after a cd the directory is unknown.
-                    repo = (
-                        _UNRESOLVED.format(segment.strip())
-                        if _DIR_CHANGE_RE.search(target)
-                        else extractor(segment, base)
-                    )
-                actions.append((scope_key, repo))
+        for m in re.finditer(pattern, target, re.IGNORECASE):
+            # The pattern's lazy prefix can start at an earlier ``git status``
+            # of the same line; the command it names starts at the last
+            # ``git``/``gh`` word before its keyword.
+            starts = list(_CMD_HEAD_RE.finditer(target, m.start(), m.end()))
+            start = starts[-1].start() if starts else m.start()
+            segment = _SEGMENT_END_RE.split(target[start:], maxsplit=1)[0]
+            words = _first_command_words(segment)
+            if words is not None and seen[words] > 0:
+                seen[words] -= 1
+                continue
+            # ``rg "<command>" plugins/`` names the command, it does not
+            # run it. Not when something hidden could run the text.
+            if not opaque and _is_inert_text(target, start):
+                continue
+            repo = extractor(segment, None)  # an explicit repo or URL
+            if repo is None:
+                # Judging against ``base`` is only right if nothing moved
+                # the shell first; after a cd the directory is unknown.
+                # ``GH_REPO=``/``GIT_DIR=`` in text the walk did not read
+                # retarget the command the same way.
+                repo = (
+                    _UNRESOLVED.format(segment.strip())
+                    if _DIR_CHANGE_RE.search(target) or _ENV_RETARGET_RE.search(target)
+                    else extractor(segment, base)
+                )
+            actions.append((scope_key, repo))
 
     if opaque:
         # Fail closed: in text the walk does not model, no directory, env or
