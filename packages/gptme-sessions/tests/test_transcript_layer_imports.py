@@ -46,6 +46,8 @@ def _package_imports(module: str) -> set[str]:
                 found.add(node.module.split(".")[0])
             elif node.level == 1:
                 found.update(alias.name for alias in node.names)
+            elif node.module == "gptme_sessions":
+                found.update(alias.name for alias in node.names)
             elif node.module and node.module.startswith("gptme_sessions."):
                 found.add(node.module.split(".")[1])
         elif isinstance(node, ast.Import):
@@ -87,3 +89,12 @@ def test_closure_detects_a_forbidden_edge(tmp_path, monkeypatch) -> None:
     (tmp_path / "signals.py").write_text("")
     monkeypatch.setitem(globals(), "PKG", tmp_path)
     assert "signals" in _closure({"a"})
+
+
+def test_closure_detects_absolute_package_import(tmp_path, monkeypatch) -> None:
+    """``from gptme_sessions import store`` (level 0, bare package) is an edge too."""
+    (tmp_path / "a.py").write_text("from gptme_sessions import store, trajectory\n")
+    (tmp_path / "store.py").write_text("")
+    (tmp_path / "trajectory.py").write_text("")
+    monkeypatch.setitem(globals(), "PKG", tmp_path)
+    assert {"store", "trajectory"} <= set(_closure({"a"}))

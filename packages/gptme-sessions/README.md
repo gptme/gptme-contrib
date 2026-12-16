@@ -595,7 +595,9 @@ adapters:
   `cost`, `attribution`, `blame`) and agent run-loop helpers (`post_session`, `journal_path`,
   `dispatch_cause`, `thompson_sampling`, `lesson_events`). Every command that writes lives
   here: `post-session`, `sync`, `annotate`, `append`, `regrade`, `repair-grades`,
-  `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`, and `judge --update-store`.
+  `rotate`, `dedup`, `stamp-attempt-kind`, `auto-tag`, `judge --update-store` and
+  `classify --update-store`. Commands that only write an output file (`export --output`,
+  `cost-attribution --output-jsonl/--output-markdown`) are reports, not ledger writers.
 
 `tests/test_transcript_layer_imports.py` enforces the boundary. Old import paths
 (`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`) keep working.
