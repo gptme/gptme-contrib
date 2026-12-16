@@ -312,6 +312,25 @@ def test_other_config_sources_needing_expansion_are_unresolved(feature, command)
     assert _decide(command.replace("$M", "simple"), feature).violation is None
 
 
+def test_config_env_expanded_spec_is_unresolved_without_force_flag(feature):
+    decision = _decide(
+        "export KEY=SPEC; export SPEC=simple; "
+        "git --config-env push.default=$KEY push origin feat:feat",
+        feature,
+    )
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_config_env_inherited_value_is_already_literal(feature, monkeypatch):
+    monkeypatch.setenv("AUTHOR_NAME", "Dev $Tools")
+    assert (
+        _decide(
+            "git --config-env user.name=AUTHOR_NAME push origin feat:feat", feature
+        ).violation
+        is None
+    )
+
+
 def test_expanded_config_cannot_hide_a_config_forced_push(feature):
     _git(feature, "config", "remote.origin.push", "+HEAD:main")
     decision = _decide('git -c user.name="$USER" push origin', feature)

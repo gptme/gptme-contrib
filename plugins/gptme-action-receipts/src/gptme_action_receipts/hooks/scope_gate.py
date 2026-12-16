@@ -900,11 +900,10 @@ def _resolve_ref_actions(
     where, git_dir, args, config_args = _push_context(words, cwd, env)
     if args is None:
         return []
-    config_args = [*_env_config_args(env), *config_args]
-    # All command-text config sources need the same check as --config-env:
-    # passing unexpanded text to our git does not reveal the shell's value.
-    if any("$" in arg or "`" in arg for arg in config_args):
+    env_args = _env_config_args(env)
+    if any("$" in arg or "`" in arg for arg in env_args):
         raise _GitConfigExpansion("git config argument needs shell expansion")
+    config_args = [*env_args, *config_args]
     positionals: list[str] = []
     skip = False
     for a in args:
@@ -961,6 +960,10 @@ def _push_context(
             git_dir = value
         elif opt in _GIT_OPTS_WITH_VALUE and not value:
             if opt == "-c" and i + 1 < len(words):
+                if "$" in words[i + 1] or "`" in words[i + 1]:
+                    raise _GitConfigExpansion(
+                        "git config argument needs shell expansion"
+                    )
                 config_args += [opt, words[i + 1]]
             elif opt == "--config-env" and i + 1 < len(words):
                 config_args += _config_env_arg(words[i + 1], env)
@@ -978,6 +981,8 @@ def _config_env_arg(spec: str, env: dict[str, str]) -> list[str]:
     in gptme's environment, not the command's, so replaying the option there
     reads the wrong VAR or fails. A VAR set by neither, or set to a value the
     shell still has to expand, is unresolved."""
+    if "$" in spec or "`" in spec:
+        raise _GitConfigExpansion("--config-env specification needs shell expansion")
     name, eq, var = spec.partition("=")
     value = env.get(var, os.environ.get(var)) if eq and var else None
     if not name or value is None:
