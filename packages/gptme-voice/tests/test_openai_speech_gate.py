@@ -439,3 +439,86 @@ def test_gate_audio_counts_toward_the_reply_budget() -> None:
         await client.disconnect()
 
     asyncio.run(_exercise())
+
+
+def test_typed_message_survives_a_gate_that_speaks_after_the_typed_deadline() -> None:
+    """The gate's own reply request must not find the typed deadline already spent."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        tag = await _pending_gate(client, fake_ws)
+        loop = asyncio.get_running_loop()
+        waiter = asyncio.create_task(client._cancel_until_idle(loop.time() + 0.05))
+        await asyncio.sleep(0.15)  # past the typed deadline, gate still generating
+        await client._handle_event(_gate_done(tag, "SPEAK"))
+        await asyncio.sleep(0.15)
+        assert not waiter.done()  # the gate's reply is requested: wait, don't raise
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event({"type": "response.done", "response": {}})
+        assert await asyncio.wait_for(waiter, 1.0) is False  # no TimeoutError
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_injected_message_and_gate_reply_are_not_requested_together() -> None:
+    """A SPEAK gate and an injected result must queue, not both ask at once."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        tag = await _pending_gate(client, fake_ws)
+        inject = asyncio.create_task(client.inject_message("result"))
+        await asyncio.sleep(0.05)
+        await client._handle_event(_gate_done(tag, "SPEAK"))
+        await asyncio.sleep(0.2)
+        assert len(_response_creates(fake_ws)) == 2  # the gate + the injection only
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event({"type": "response.done", "response": {}})
+        await asyncio.wait_for(inject, 1.0)
+        await asyncio.sleep(0.2)
+        assert len(_response_creates(fake_ws)) == 3  # the gate's reply follows
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_disconnect_cancels_a_gate_still_generating_at_the_drain_deadline() -> None:
+    """Closing the socket would drop the gate's response.done, and its usage."""
+
+    async def _exercise() -> None:
+        fake_ws = _QueuedWebSocket()
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            client = OpenAIRealtimeClient(
+                api_key="test-key", session_config=SessionConfig(speech_gate=True)
+            )
+            await client.connect()
+            await client._handle_event({"type": "session.updated"})
+            await fake_ws.feed({"type": "input_audio_buffer.committed"})
+            await asyncio.sleep(0.01)
+            gate = next(e for e in fake_ws.sent if e["type"] == "response.create")
+            tag = gate["response"]["metadata"]["gptme_speech_gate"]
+            await fake_ws.feed(
+                {
+                    "type": "response.created",
+                    "response": {
+                        "id": "resp-gate",
+                        "metadata": {"gptme_speech_gate": tag},
+                    },
+                }
+            )
+            await asyncio.sleep(0.01)
+            await client.disconnect(
+                drain_timeout_seconds=0.1, idle_timeout_seconds=0.05
+            )
+        assert {"type": "response.cancel", "response_id": "resp-gate"} in fake_ws.sent
+
+    asyncio.run(_exercise())
