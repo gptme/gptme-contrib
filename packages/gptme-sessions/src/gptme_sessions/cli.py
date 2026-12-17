@@ -58,7 +58,7 @@ from .repo_commits import (
     prune_excluded_deliverables,
     strip_excluded_deliverables,
 )
-from .cost import estimate_record_cost
+from .cost import reprice_estimated_cost
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -104,6 +104,7 @@ _USAGE_FIELD_MAP: dict[str, str] = {
     "served_model": "served_model",
     "served_models": "served_models",
 }
+_TOKEN_FIELDS = tuple(v for v in _USAGE_FIELD_MAP.values() if v != "cost_usd")
 
 # Fields whose absence should trigger ``sync --signals`` re-extraction.
 # Missing fields that a harness never emits must not keep backfill true forever.
@@ -232,7 +233,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     (a final total can be lower than a running estimate). Annotations are kept.
     """
     result = strip_excluded_deliverables(record.foreign_deliverables, result)
-    before = [getattr(record, k) for k in _USAGE_FIELD_MAP.values() if k != "cost_usd"]
+    before = [getattr(record, k) for k in _TOKEN_FIELDS]
     changed = _apply_extract_result_to_record(record, result)
 
     usage = result.get("usage")
@@ -310,18 +311,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
                 setattr(record, record_key, value)
                 changed = True
 
-    if (
-        before != [getattr(record, k) for k in _USAGE_FIELD_MAP.values() if k != "cost_usd"]
-        and "cost" not in usage
-        and record.cost_usd  # an observed 0.0 is data, not an estimate
-        and "cost_usd" not in record.annotated_fields
-        and record.harness not in {"pi", "agy"}
-    ):
-        # Token-only source: the stored cost is post_session's estimate; re-price it.
-        stale, record.cost_usd = record.cost_usd, None
-        fresh = estimate_record_cost(record)
-        record.cost_usd = stale if fresh is None else fresh
-        changed |= record.cost_usd != stale
+    if before != [getattr(record, k) for k in _TOKEN_FIELDS]:
+        changed |= reprice_estimated_cost(record, usage)
 
     return changed
 

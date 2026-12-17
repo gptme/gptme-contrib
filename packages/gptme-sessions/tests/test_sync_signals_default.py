@@ -605,7 +605,7 @@ def test_sync_refresh_reprices_estimated_cost_of_token_only_session(tmp_path: Pa
         trajectory_revision="dev:0:0:0",
     )
     monkeypatch.setattr(
-        "gptme_sessions.cli.estimate_record_cost",
+        "gptme_sessions.cost.estimate_record_cost",
         lambda rec: 0.01 * rec.input_tokens / 100 if rec.cost_usd is None else rec.cost_usd,
     )
     extracted = {
@@ -635,7 +635,7 @@ def test_sync_refresh_reprices_cost_when_tokens_were_backfilled(tmp_path: Path, 
         trajectory_revision="dev:0:0:0",
     )
     monkeypatch.setattr(
-        "gptme_sessions.cli.estimate_record_cost",
+        "gptme_sessions.cost.estimate_record_cost",
         lambda rec: 0.01 * (rec.input_tokens + rec.output_tokens) / 100
         if rec.cost_usd is None
         else rec.cost_usd,
@@ -665,7 +665,7 @@ def test_sync_refresh_keeps_observed_zero_cost_of_token_only_refresh(tmp_path: P
         trajectory_path=str(fake_file),
         trajectory_revision="dev:0:0:0",
     )
-    monkeypatch.setattr("gptme_sessions.cli.estimate_record_cost", lambda rec: 5.0)
+    monkeypatch.setattr("gptme_sessions.cost.estimate_record_cost", lambda rec: 5.0)
     extracted = {
         "productive": False,
         "deliverables": [],

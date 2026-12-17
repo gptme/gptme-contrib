@@ -189,3 +189,23 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
             lines.append(f"{day:<12} {dstats.count:>8} ${dstats.total_cost:>9.4f}")
 
     return "\n".join(lines)
+
+
+def reprice_estimated_cost(record: "SessionRecord", usage: dict) -> bool:
+    """Re-estimate a stored cost after the token totals changed; True if it moved.
+
+    A source that reports no ``cost`` leaves only ``post_session``'s estimate, which
+    priced the earlier totals. Observed costs (incl. a real 0.0) and annotated
+    values are data, and Pi/agy always report their own cost.
+    """
+    if (
+        "cost" in usage
+        or not record.cost_usd
+        or "cost_usd" in record.annotated_fields
+        or record.harness in {"pi", "agy"}
+    ):
+        return False
+    stale, record.cost_usd = record.cost_usd, None
+    fresh = estimate_record_cost(record)
+    record.cost_usd = stale if fresh is None else fresh
+    return record.cost_usd != stale
