@@ -1284,7 +1284,8 @@ def send(
     deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
     transport = _transport(deliver=deliver, mailbox=mailbox)
     recipient = to
-    with _send_lock(transport, f"send:{recipient}/{session or ''}|{subject}"):
+    lock_key = f"{recipient}/{session}" if session else recipient  # plain key unchanged
+    with _send_lock(transport, f"send:{lock_key}|{subject}"):
         duplicate = (
             None if force else _recent_outbox_duplicate(transport, recipient, subject, session)
         )
@@ -1638,6 +1639,8 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
         parent_id = str(original.get("message_id") or local_id)
         reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
         if _delivery_failed(reply_id, mailbox=return_mailbox):
+            if return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
+                _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "
                 "It was NOT received.",
@@ -1762,9 +1765,8 @@ def _pull_destination(row: dict, *, fallback_mailbox: str) -> Path | None:
     filename = str(row.get("file") or "")
     if not safe_pull_filename(filename):
         return None
-    row_mailbox = pulled_session_mailbox(row) or _normalize_mailbox(
-        str(row.get("mailbox") or fallback_mailbox)
-    )
+    row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
+    row_mailbox = pulled_session_mailbox(row) or row_mailbox  # both validated
     inbox = _mailbox_root(row_mailbox) / "inbox"
     return _within(inbox, filename)
 

@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner, Result
@@ -1672,3 +1673,50 @@ def test_session_address_to_a_receive_only_peer_is_refused(workspace: Path) -> N
     result = CliRunner().invoke(agent, ["send", "peer1/review", "S", "b"])
     assert result.exit_code == 2 and "receive-only" in result.output
     assert not list((workspace / "messages" / "outbox").glob("*.md"))
+
+
+def test_pull_destination_validates_the_row_mailbox_of_a_session_send() -> None:
+    row = {"file": "m.md", "to_session": "review", "mailbox": "../bad"}
+    with pytest.raises(click.BadParameter):
+        agent_cli._pull_destination(row, fallback_mailbox="default")
+
+
+def test_plain_send_keeps_the_pre_session_lock_key(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old and new CLIs on one workspace must take the same lock for a plain send."""
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: peer1-host\n")
+    keys: list[str] = []
+    real_lock = agent_cli._send_lock
+
+    def _spy(transport: AgentTransport, key: str):
+        keys.append(key)
+        return real_lock(transport, key)
+
+    monkeypatch.setattr(agent_cli, "_send_lock", _spy)
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda agents, **kw: lambda p, r: True)
+    assert CliRunner().invoke(agent, ["send", "peer1", "Ping", "b", "--no-reply"]).exit_code == 0
+    assert CliRunner().invoke(agent, ["send", "peer1/w", "Ping", "b", "--no-reply"]).exit_code == 0
+    assert keys == ["send:peer1|Ping", "send:peer1/w|Ping"]
+
+
+def test_failed_reply_to_a_pulling_sender_is_still_replied_once(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session mailbox's outbox scan cannot see a reply filed in default/outbox."""
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  delivery: pull-only\n")
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda agents, **kw: lambda p, r: False)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000003-peer1-q.md",
+        mailbox="default",
+        message_id="q-3",
+    )
+    path.write_text(
+        path.read_text().replace("mailbox: default\n", "mailbox: default\nto_session: worker\n")
+    )
+    result = CliRunner().invoke(
+        agent, ["reply", path.stem, "answer", "--mailbox", "session-worker"]
+    )
+    assert result.exit_code == 1
+    assert "replied: true" in path.read_text()

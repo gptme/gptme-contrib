@@ -356,7 +356,8 @@ without a harness and session id (an older record) is ignored with a diagnostic;
 re-register it. `@host` is a label checked against the agent's `host:` in
 `agents.yaml` when that is set. A session send is delivered once whether the
 recipient is pushed to or runs `agent pull`: a pulled copy goes to the same
-`session-<name>` mailbox. Claude Code
+`session-<name>` mailbox. A reply from the session goes back to the sender's own
+mailbox; to continue in the session, address `agent/session` again. Claude Code
 sessions need the adapters inbox hooks installed as `inbox.py hook claude`, and the
 alias registered with `--harness claude`. The hook finds the session's pid by matching
 that name against the harness process name, which is `claude`; installed as
