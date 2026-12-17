@@ -155,6 +155,7 @@ def test_missing_transcript_falls_back_to_today(tmp_path: Path) -> None:
         "x",
         CLAUDE_CODE_SESSION_ID="nope",
         CLAUDE_CONFIG_DIR=str(tmp_path / "none"),
+        TZ="UTC",  # the script's fallback is the local date; compare in the same zone
     )
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     assert result.returncode == 0, result.stderr
