@@ -13,13 +13,15 @@ on:
       - 'aw-watcher-agent-v[0-9]*'
 
 jobs:
-  publish:
+  # Build and smoke-test run third-party code (the wheel's dependency tree from
+  # PyPI). They get no OIDC token: only the minimal `publish` job below does, so
+  # a compromised dependency cannot mint a trusted-publishing token or swap dist/.
+  build:
     runs-on: ubuntu-latest
     # The wheel smoke test can install heavy extras (gptme-rag[full] pulls torch).
     timeout-minutes: 30
     permissions:
-      id-token: write  # Required for PyPI trusted publishing (OIDC)
-    environment: pypi
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
@@ -86,8 +88,36 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: packages/${{ steps.parse.outputs.package }}/dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write  # Required for PyPI trusted publishing (OIDC)
+    environment: pypi
+
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          # Release job: never restore a cache into the PyPI publish path.
+          enable-cache: false
+
+      - name: Download dist
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
       - name: Publish to PyPI
-        working-directory: packages/${{ steps.parse.outputs.package }}
+        # uv publish uploads dist/* from the working directory.
         # Auth via PyPI trusted publishing (OIDC) — no token needed
         # Configured at: https://pypi.org/manage/project/<name>/settings/publishing/
         run: uv publish --trusted-publishing always

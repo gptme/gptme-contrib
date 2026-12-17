@@ -5,6 +5,7 @@ The base install is the lesson-matcher library only; the CLI needs the
 """
 
 import sys
+from typing import Any
 
 # Top-level modules provided by the ``full`` extra and imported by the CLI.
 _FULL_EXTRA_MODULES = frozenset(
@@ -29,11 +30,14 @@ INSTALL_HINT = (
 )
 
 
-def main():
+def main() -> Any:
     try:
         from .cli import main as cli_main
     except ModuleNotFoundError as e:
-        if (e.name or "").split(".")[0] not in _FULL_EXTRA_MODULES:
+        # Match the exact top-level name: a missing *submodule* of an installed package
+        # (e.g. pathspec.patterns.gitignore on pathspec<1.0) is a version problem,
+        # not a missing extra, and keeps its real traceback.
+        if e.name not in _FULL_EXTRA_MODULES:
             raise
         sys.exit(INSTALL_HINT.format(name=e.name))
     return cli_main()
