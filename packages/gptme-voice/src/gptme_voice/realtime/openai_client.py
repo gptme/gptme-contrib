@@ -75,15 +75,18 @@ _SPEECH_GATE_KEY = "gptme_speech_gate"
 _SPEECH_GATE_TIMEOUT_SECONDS = 3.0
 # Asked out-of-band (text only, not added to the conversation) after each
 # committed caller turn when SessionConfig.speech_gate is on. The model hears the
-# turn itself, so no client-side phrase matching decides who speaks.
+# turn itself, so no client-side phrase matching decides who speaks. Judging the
+# latest turn only (not "has the caller asked for quiet earlier?") measured far
+# better on xAI at releasing quiet on an invitation (12/14 vs 3/8, 2026-12-17)
+# while holding quiet on every thinking-aloud turn.
 _SPEECH_GATE_INSTRUCTIONS = (
-    "Do not speak. Decide whether the assistant should reply out loud to the "
-    "caller's latest turn. Answer with exactly one word: QUIET if the caller has "
-    "asked the assistant to be quiet, not to reply, or to let them think, and has "
-    "not since clearly invited a reply; QUIET also if the latest turn is not "
-    "addressed to the assistant. Otherwise SPEAK. Addressing the assistant by "
-    "name, asking it a question or asking what it thinks invites a reply: SPEAK. "
-    "A goodbye is answered: SPEAK. Reply with the single word only; call no tools."
+    "Do not speak and call no tools. Answer with exactly one word, SPEAK or "
+    "QUIET, about the caller's latest turn only. SPEAK if it is directed at the "
+    "assistant: a question to it, its name, asking what it thinks, 'go ahead', "
+    "checking it is there, or a goodbye. QUIET if the caller is asking for quiet "
+    "or time to think, or is thinking aloud; a statement made after the caller "
+    "asked for time to think, without addressing the assistant, is thinking "
+    "aloud. Any other statement: SPEAK."
 )
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
