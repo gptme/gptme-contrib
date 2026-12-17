@@ -216,19 +216,37 @@ def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any])
     dropped = set(excluded)
     if not dropped:
         return result
+    # Key by the commit identity, not the display string: re-extraction after
+    # the source grew can render the same commit with a different abbreviation
+    # or message text, which exact string equality would miss.
+    dropped_prefixes = {
+        prefix for entry in dropped if (prefix := parse_commit_deliverable(entry)[0])
+    }
+
+    def is_dropped(value: Any) -> bool:
+        if value in dropped:
+            return True
+        prefix, _ = parse_commit_deliverable(value) if isinstance(value, str) else (None, None)
+        return bool(prefix) and prefix in dropped_prefixes
+
     filtered = dict(result)
     for field in ("deliverables", "git_commits"):
         values = filtered.get(field)
         if isinstance(values, list):
-            filtered[field] = [value for value in values if value not in dropped]
+            filtered[field] = [value for value in values if not is_dropped(value)]
     details = filtered.get("deliverable_details")
     if isinstance(details, list):
         filtered["deliverable_details"] = [
             detail
             for detail in details
-            if not (isinstance(detail, dict) and detail.get("value") in dropped)
+            if not (isinstance(detail, dict) and is_dropped(detail.get("value")))
         ]
-    from .signals import is_productive
+    from .signals import grade_signals, is_productive
 
     filtered["productive"] = is_productive(filtered)
+    # The grade must reflect the reduced signal set too, or analytics still
+    # credit the sibling's commit at full weight.
+    filtered["grade"] = round(
+        grade_signals(filtered, category=filtered.get("inferred_category")), 4
+    )
     return filtered

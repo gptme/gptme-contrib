@@ -3166,6 +3166,10 @@ def regrade(
             errors += 1
             continue
 
+        # A record corrected to noop by post_session because its only
+        # productive evidence belonged to a sibling session must not be
+        # flipped back here: the raw re-extraction still sees that commit.
+        result = strip_excluded_deliverables(rec.foreign_deliverables, result)
         new_outcome = _regrade_outcome(
             rec.outcome,
             bool(result.get("productive")),

@@ -101,7 +101,13 @@ def test_default_sync_refreshes_session_that_grew_after_first_sync(tmp_path: Pat
             },
         ]
     )
-    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", lambda path: next(snapshots))
+    calls: list[int] = []
+
+    def fake_extract(path: Path) -> dict:
+        calls.append(len(calls) + 1)
+        return next(snapshots)
+
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", fake_extract)
     sessions_dir = tmp_path / "sessions"
     argv = [
         "gptme-sessions",
@@ -114,6 +120,7 @@ def test_default_sync_refreshes_session_that_grew_after_first_sync(tmp_path: Pat
     monkeypatch.setattr(sys, "argv", argv)
     assert main() == 0
     (partial,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert calls == [1]  # exactly one extraction, and it applied the first snapshot
     assert partial.duration_seconds == 5
     assert partial.outcome != "productive"
 
@@ -121,6 +128,7 @@ def test_default_sync_refreshes_session_that_grew_after_first_sync(tmp_path: Pat
     monkeypatch.setattr(sys, "argv", argv)
     assert main() == 0
     (final,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert calls == [1, 2]  # the second sync re-extracted and applied snapshot two
     assert final.duration_seconds == 900
     assert final.input_tokens == 4000
     assert final.output_tokens == 2000
@@ -198,3 +206,66 @@ def test_default_sync_keeps_post_session_foreign_exclusions(tmp_path: Path, monk
     assert record.outcome == "noop"
     # claude-code's observed zero cost is real data, not Pi's legacy coercion.
     assert record.cost_usd == 0.0
+
+
+def test_regrade_keeps_foreign_only_noop(tmp_path: Path, monkeypatch):
+    """``regrade`` must not flip a sibling-only noop back to productive.
+
+    ``post_session`` corrected the outcome because the only productive evidence
+    was a commit owned by another session. Re-extraction still sees that commit,
+    so regrade has to strip the persisted exclusion before choosing an outcome.
+    """
+    import sys
+
+    from gptme_sessions import SessionStore
+    from gptme_sessions.cli import main
+    from gptme_sessions.record import SessionRecord
+
+    traj = tmp_path / "session.jsonl"
+    traj.write_text("{}\n")
+    foreign_sha = "def4567890abcdef1234567890abcdef1234567"
+    foreign = f"docs: sibling ({foreign_sha[:10]})"
+    sessions_dir = tmp_path / "sessions"
+    SessionStore(sessions_dir=sessions_dir).rewrite(
+        [
+            SessionRecord(
+                session_id="21e9",
+                harness="claude-code",
+                model="claude-sonnet-5-5",
+                outcome="noop",
+                trajectory_path=str(traj),
+                foreign_deliverables=[foreign],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        "gptme_sessions.cli.extract_from_path",
+        lambda path: {
+            "productive": True,
+            "session_duration_s": 60,
+            "deliverables": [foreign],
+            "deliverable_details": [{"value": foreign, "kind": "commit"}],
+            "git_commits": [foreign],
+            "file_writes": [],
+            "error_count": 0,
+            "retry_count": 0,
+            "tool_calls": {},
+            "inferred_category": "code",
+        },
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gptme-sessions",
+            "--sessions-dir",
+            str(sessions_dir),
+            "regrade",
+            "--outcome",
+            "all",
+        ],
+    )
+    assert main() == 0
+    (record,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert record.outcome == "noop"
+    assert record.deliverables == []
