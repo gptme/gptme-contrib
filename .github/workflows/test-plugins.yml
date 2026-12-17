@@ -37,6 +37,7 @@ jobs:
       pull-requests: read
     outputs:
       plugins: ${{ steps.filter.outputs.plugins }}
+      action_receipts: ${{ steps.filter.outputs.action_receipts }}
     steps:
     - uses: actions/checkout@v4
     - uses: dorny/paths-filter@v3
@@ -54,6 +55,9 @@ jobs:
             - 'pyproject.toml'
             - 'uv.lock'
             - 'Makefile'
+            - '.github/workflows/test-plugins.yml'
+          action_receipts:
+            - 'plugins/gptme-action-receipts/**'
             - '.github/workflows/test-plugins.yml'
 
   # Discovery job - outputs plugin matrix dynamically using Makefile (single source of truth)
@@ -287,6 +291,36 @@ jobs:
       - name: Run typecheck
         run: make typecheck-plugins
 
+  # The action-receipts deny tests need gptme >= 0.37 (ToolExecutePreData.deny),
+  # which requires Python >= 3.11. The PR matrix tests only the 3.10 floor,
+  # where they skip, and coverage runs them without gating. This job runs them
+  # on 3.13 and errors (tests/conftest.py) if the deny API is missing, so the
+  # deny path gates PRs that touch the plugin instead of only master pushes.
+  action-receipts-deny:
+    name: Plugins / action-receipts deny path
+    needs: changes
+    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.changes.outputs.action_receipts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Run action-receipts tests with the deny API required
+        env:
+          GPTME_ACTION_RECEIPTS_REQUIRE_DENY: '1'
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install pytest pytest-timeout
+          pip install -e "plugins/gptme-action-receipts[test]" "gptme>=0.37"
+          pytest plugins/gptme-action-receipts/tests -v -m "not slow" --timeout=30
+
   # Integration tests (only on master push, with API keys). One job: few
   # plugins have tests/integration, and the old one-job-per-plugin matrix
   # spent a runner on every discovered plugin just to print "No integration
@@ -401,7 +435,7 @@ jobs:
   # out on purpose.
   required:
     name: Plugins / required
-    needs: [changes, discover, test, typecheck]
+    needs: [changes, discover, test, typecheck, action-receipts-deny]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
