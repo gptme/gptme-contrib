@@ -389,6 +389,11 @@ def test_naming_safe_pr_create_wrapper_is_not_a_pr_submission(cmd, result):
         f"cd /tmp/worktrees/x && bash {_WRAPPER} --repo gptme/gptme --title t",
         f"{_WRAPPER} --repo gptme/gptme --title t",
         "gh pr create --repo gptme/gptme --title t",
+        "gh pr create --title t 2>&1",
+        f"bash {_WRAPPER} --title t 2>&1",
+        f"bash {_WRAPPER} --title t >/tmp/o 2>&1",
+        "gh pr create --title t &>/tmp/o",
+        "gh pr create --title t >&2",
     ],
 )
 def test_has_pr_create_command_accepts_wrapper_for_gptme_and_codex(cmd):

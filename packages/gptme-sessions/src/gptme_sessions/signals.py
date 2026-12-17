@@ -805,6 +805,14 @@ def _resolve_merge_shas(pr_merges: list[str], pr_context: dict[int, str]) -> lis
     return shas
 
 
+def _is_redirect_amp(tokens: list[str], i: int) -> bool:
+    """A lone ``&`` in ``2>&1``/``>&2`` (after ``>``/``<``) or ``&>file`` is not a background."""
+    return tokens[i] == "&" and (
+        tokens[i - 1].endswith((">", "<"))
+        or (i + 1 < len(tokens) and tokens[i + 1].startswith(">"))
+    )
+
+
 def _has_pr_create_command(command: str) -> bool:
     """Conservatively recognize creation as the final shell command.
 
@@ -840,14 +848,9 @@ def _has_pr_create_command(command: str) -> bool:
         ):
             continue
         end = index + width
-        while end < len(tokens) and tokens[end].strip("\n") not in (
-            "",
-            ";",
-            "&",
-            "&&",
-            "||",
-            "|",
-            ")",
+        while end < len(tokens) and (
+            _is_redirect_amp(tokens, end)
+            or tokens[end].strip("\n") not in ("", ";", "&", "&&", "||", "|", ")")
         ):
             end += 1
         if "--dry-run" not in tokens[index:end] and all(
