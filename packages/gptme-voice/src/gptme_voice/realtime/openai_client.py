@@ -948,6 +948,14 @@ class OpenAIRealtimeClient:
             if seq == self._speech_gate_seq and not self._closing and self._ws is ws:
                 await self._send_event("response.create", {})
 
+    async def _report_response_usage(self, response: Any) -> None:
+        if (
+            self.on_response_usage
+            and isinstance(response, dict)
+            and isinstance(response.get("usage"), dict)
+        ):
+            await self._call_callback(self.on_response_usage, response)
+
     def _resolve_speech_gate(self, tag: str, response: Any) -> None:
         future = self._speech_gates.get(tag)
         if future is None or future.done():
@@ -1818,6 +1826,9 @@ class OpenAIRealtimeClient:
         # VAD events
         elif event_type == "input_audio_buffer.speech_started":
             logger.debug("Speech detected")
+            # The caller is talking again: the turn a pending gate is judging
+            # is no longer the latest, and the commit that follows starts a new gate.
+            self._speech_gate_seq += 1
             if self.on_speech_started:
                 await self._call_callback(self.on_speech_started)
         elif event_type == "input_audio_buffer.speech_stopped":
@@ -1864,6 +1875,8 @@ class OpenAIRealtimeClient:
                                 )
                             )
                 assert gate_tag is not None
+                # A gate is a billable provider response even though it is not a reply.
+                await self._report_response_usage(response)
                 self._resolve_speech_gate(gate_tag, response)
 
         # Response lifecycle — mute mic while responding
@@ -1885,12 +1898,7 @@ class OpenAIRealtimeClient:
             if self.on_response_end:
                 await self._call_callback(self.on_response_end)
             response = event.get("response")
-            if (
-                self.on_response_usage
-                and isinstance(response, dict)
-                and isinstance(response.get("usage"), dict)
-            ):
-                await self._call_callback(self.on_response_usage, response)
+            await self._report_response_usage(response)
             status = response.get("status", "") if isinstance(response, dict) else ""
             logger.debug(f"Response done: {status} (mic unmuted)")
 

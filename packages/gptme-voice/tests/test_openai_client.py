@@ -1894,6 +1894,46 @@ def test_speech_gate_newer_turn_supersedes_older_decision() -> None:
     asyncio.run(_exercise())
 
 
+def test_speech_gate_caller_resuming_speech_supersedes_pending_gate() -> None:
+    """A SPEAK for a turn the caller has since resumed must not talk over them."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        # The caller resumes during the gate; the commit for the new turn is not in yet.
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event(_gate_done(tag, "SPEAK"))
+        await _settle()
+        assert len(_response_creates(fake_ws)) == 1  # only the gate itself
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_response_usage_is_reported_for_billing() -> None:
+    """Gate responses cost the provider money, so gateway usage must see them."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        usage: list[dict] = []
+        client = await _gated_client(fake_ws)
+        client.on_response_usage = usage.append
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        done = _gate_done(tag, "QUIET")
+        done["response"]["usage"] = {"input_tokens": 120, "output_tokens": 2}
+        await client._handle_event(done)
+        await _settle()
+        assert usage == [done["response"]]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
 def test_speech_gate_cancelled_decision_requests_no_reply() -> None:
     async def _exercise() -> None:
         fake_ws = _FakeWebSocket()
