@@ -58,8 +58,11 @@ def index_command(
     records: Any = None
     try:
         from .store import SessionStore
-    except ModuleNotFoundError:
-        pass
+    except ModuleNotFoundError as exc:
+        # Reader-only install: index without the ledger join. Any other missing
+        # module is a real breakage, not an absent optional package.
+        if not (exc.name or "").startswith(("gptme_session_records", "gptme_sessions.")):
+            raise
     else:
         store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
         # Streamed: the full record history as a list is over a gigabyte.
