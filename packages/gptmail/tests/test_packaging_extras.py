@@ -40,6 +40,11 @@ def _names(requirements: list[str]) -> set[str]:
 
 
 WORKSPACE = PYPROJECT.parents[2] / "pyproject.toml"
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+needs_contrib_checkout = pytest.mark.skipif(
+    Path(__file__).resolve().parents[2].name != "packages",
+    reason="needs a gptme-contrib checkout",
+)
 
 
 def test_no_dependency_names_bare_redact() -> None:
@@ -65,6 +70,7 @@ def test_extras_require_scanner_on_supported_python(extra: str) -> None:
     assert req.marker.evaluate({"python_version": "3.11"}) is True
 
 
+@needs_contrib_checkout
 def test_scanner_distribution_is_a_workspace_member() -> None:
     # An extra naming a package uv cannot resolve breaks `uv sync --all-extras`.
     sources = tomllib.loads(WORKSPACE.read_text(encoding="utf-8"))["tool"]["uv"]["sources"]

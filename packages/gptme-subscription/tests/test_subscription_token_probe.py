@@ -15,6 +15,12 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+if Path(__file__).resolve().parents[2].name != "packages":
+    pytest.skip("needs a gptme-contrib checkout", allow_module_level=True)
+
 PROBE_SCRIPT = (
     Path(__file__).resolve().parents[3] / "scripts" / "subscription-token-probe.py"
 )

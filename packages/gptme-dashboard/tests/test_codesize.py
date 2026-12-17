@@ -21,6 +21,12 @@ from gptme_dashboard.codesize import (
 )
 from gptme_dashboard.codesize_section import collect_codesize_section, load_dependent_counts
 
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+needs_contrib_checkout = pytest.mark.skipif(
+    Path(__file__).resolve().parents[2].name != "packages",
+    reason="needs a gptme-contrib checkout",
+)
+
 
 def _git(repo: Path, *args: str, date: str | None = None) -> None:
     # Ignore the host's global and system config (commit signing, templates, hooks):
@@ -842,6 +848,7 @@ def test_submodule_test_classification_uses_its_own_paths(tmp_path: Path) -> Non
     assert report.history[-1].threshold_counts == {"20": 4, "40": 2}
 
 
+@needs_contrib_checkout
 def test_ratchet_baseline_threshold_matches_the_gate(tmp_path: Path, monkeypatch) -> None:
     """The report flags exactly the files the file-size-ratchet hook would fail."""
     import importlib.util
