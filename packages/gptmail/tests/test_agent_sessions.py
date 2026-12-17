@@ -1280,6 +1280,71 @@ def test_inbox_watch_follows_an_alias_moved_while_running(workspace: Path) -> No
     assert len(_queued(workspace, "codex", "sess-10")) == 1
 
 
+def _stale_event(workspace: Path) -> dict[str, str]:
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    return {"path": str(path), "from": "peer1", "subject": "s", "id": path.name}
+
+
+def test_queue_event_rechecks_the_alias_target_under_the_lock(workspace: Path) -> None:
+    """The watcher resolved sess-9; ``register --force`` moved the alias before the enqueue."""
+    _adapters_session(workspace, "codex", "sess-9")
+    _adapters_session(workspace, "codex", "sess-10")
+    _alias(workspace)
+    event = _stale_event(workspace)
+    args = ["session", "register", "worker", "--harness", "codex", "--session-id", "sess-10"]
+    assert CliRunner().invoke(agent, [*args, "--force"]).exit_code == 0
+
+    with pytest.raises(OSError):
+        agent_sessions.queue_event_in_adapters_inbox(
+            workspace / "messages", "codex", "sess-9", event, alias="worker"
+        )
+    assert _queued(workspace, "codex", "sess-9") == []
+    assert "read: true" not in Path(event["path"]).read_text(encoding="utf-8")
+
+
+def test_queue_event_rechecks_the_alias_allowlist_under_the_lock(workspace: Path) -> None:
+    """The watcher saw an unrestricted alias; it was narrowed to erik before the enqueue."""
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    event = _stale_event(workspace)
+    args = ["session", "register", "worker", "--harness", "codex", "--session-id", "sess-9"]
+    assert CliRunner().invoke(agent, [*args, "--allowed-senders", "erik", "--force"]).exit_code == 0
+
+    with pytest.raises(PermissionError):
+        agent_sessions.queue_event_in_adapters_inbox(
+            workspace / "messages", "codex", "sess-9", event, alias="worker"
+        )
+    assert _queued(workspace, "codex", "sess-9") == []
+    # an explicit --allowed-senders overrides the registration, so the narrowed policy is moot
+    assert agent_sessions.queue_event_in_adapters_inbox(
+        workspace / "messages", "codex", "sess-9", event, alias="worker", alias_policy=False
+    )
+
+
+def test_inbox_watch_explicit_allowed_senders_survives_a_corrupt_registration(
+    workspace: Path,
+) -> None:
+    """``--allowed-senders`` never needed the registration; a corrupt one must not abort."""
+    reg_file = agent_sessions.session_file_path(workspace / "messages", "worker")
+    reg_file.parent.mkdir(parents=True, exist_ok=True)
+    reg_file.write_text("{not json", encoding="utf-8")
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    result = CliRunner().invoke(
+        agent,
+        ["inbox-watch", "--session", "worker", "--once", "--allowed-senders", "peer1", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "peer1" in result.output
+
+
 def _watch_with_edits(workspace: Path, edit: object, *, sender: str, once: bool = True) -> Result:
     """Start a watcher on an alias, run ``edit`` mid-run, then deliver one message."""
     inbox = workspace / "messages" / "mailboxes" / "session-worker" / "inbox"

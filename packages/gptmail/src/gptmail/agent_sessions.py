@@ -709,7 +709,13 @@ def _header_field(value: object, limit: int) -> str:
 
 
 def queue_event_in_adapters_inbox(
-    messages_dir: Path, harness: str, session_id: str, event: dict[str, Any]
+    messages_dir: Path,
+    harness: str,
+    session_id: str,
+    event: dict[str, Any],
+    *,
+    alias: str | None = None,
+    alias_policy: bool = True,
 ) -> str | None:
     """Queue one unread mailbox message in the session's adapters inbox; return its receipt id.
 
@@ -722,9 +728,33 @@ def queue_event_in_adapters_inbox(
     (returns None when another watcher already did). Raises ``PermissionError``
     when the adapters allowlist refuses the sender and ``ValueError`` on an
     unusable message.
+
+    ``alias`` names the registration the caller resolved ``harness``/``session_id``
+    from. It is re-read under the lock, because ``session register --force`` and
+    ``unregister`` take the same lock: an alias that moved or went away raises
+    ``OSError`` (nothing queued, the message stays unread for the next scan), and
+    with ``alias_policy`` the registration's current ``allowed_senders`` must still
+    list the sender (``PermissionError`` otherwise). Pass ``alias_policy=False``
+    when the caller's own ``--allowed-senders`` overrides the registration.
     """
     path = Path(str(event["path"]))
     with _session_registry_lock(messages_dir):
+        if alias is not None:
+            reg = get_session(messages_dir, alias)
+            if reg is None or alias_target(reg) != (harness, session_id):
+                raise OSError(f"alias '{alias}' no longer resolves to {harness}/{session_id}")
+            if alias_policy:
+                try:
+                    allowed = _extract_registration_allowed_senders(
+                        reg, session_file_path(messages_dir, alias)
+                    )
+                except ValueError as exc:
+                    raise PermissionError(str(exc)) from None
+                who = str(event.get("from") or "").strip().lower()
+                if allowed is not None and (not who or who not in allowed):
+                    raise PermissionError(
+                        f"sender {who!r} is no longer allowed for alias '{alias}'"
+                    )
         content = path.read_text(encoding="utf-8")
         meta, body = split_frontmatter(content)
         if meta is not None and meta.get("read"):
@@ -1027,6 +1057,17 @@ def attach_session_commands(
                     )
                 return
             reg = get_session(messages_dir, normalized_session)
+            if reg is None and cli_allowed is not None:
+                # An explicit --allowed-senders never needed the registration: keep
+                # watching, emit events only, and queue nothing for the alias.
+                if adapters_target is not None or startup:
+                    _warn_once(
+                        "corrupt",
+                        f"Session registration {reg_path} is corrupt or unreadable; "
+                        "emitting events only, nothing is queued for it.",
+                    )
+                adapters_target = None
+                return
             try:
                 if reg is None:
                     raise click.ClickException(
@@ -1093,7 +1134,13 @@ def attach_session_commands(
                 return True
             awaiting_live.pop(msg_id, None)
             try:
-                receipt = queue_event_in_adapters_inbox(messages_dir, *adapters_target, event)
+                receipt = queue_event_in_adapters_inbox(
+                    messages_dir,
+                    *adapters_target,
+                    event,
+                    alias=normalized_session,
+                    alias_policy=cli_allowed is None,
+                )
             except (PermissionError, ValueError) as exc:
                 click.echo(f"Message {msg_id} not queued: {exc}.", err=True)
                 emitted.add(msg_id)  # permanent: this message is refused as it is
@@ -1123,7 +1170,13 @@ def attach_session_commands(
                     awaiting_live.pop(msg_id, None)  # the alias policy now refuses it
                     continue
                 try:
-                    queue_event_in_adapters_inbox(messages_dir, *adapters_target, event)
+                    queue_event_in_adapters_inbox(
+                        messages_dir,
+                        *adapters_target,
+                        event,
+                        alias=normalized_session,
+                        alias_policy=cli_allowed is None,
+                    )
                 except (PermissionError, ValueError) as exc:
                     click.echo(f"Message {msg_id} not queued: {exc}.", err=True)
                     awaiting_live.pop(msg_id, None)  # refused as it is: permanent
