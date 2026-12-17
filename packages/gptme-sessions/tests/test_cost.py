@@ -204,3 +204,44 @@ class TestFormatCostSummary:
         empty = CostSummary(session_count=0, priced_count=0, total_cost=0.0)
         text = format_cost_summary(empty, daily=True, by_model=True)
         assert "0" in text
+
+
+class TestExtraCosts:
+    def test_extra_spend_is_separate_from_model_cost(self):
+        """Extra spend is summed by key and kept out of total_cost."""
+        a = _make_record()
+        a.cost_usd = 1.0
+        a.extra_costs = {"media": 2.5}
+        b = _make_record()
+        b.cost_usd = 0.5
+        b.extra_costs = {"media": 1.0, "tts": 0.25}
+        summary = analyze_costs([a, b])
+        assert summary.total_cost == 1.5
+        assert summary.extra_cost == 3.75
+        assert summary.extra_by_key == {"media": 3.5, "tts": 0.25}
+        text = format_cost_summary(summary)
+        assert "Extra spend: $3.7500 (media $3.5000, tts $0.2500)" in text
+        assert "Total incl. extra: $5.2500" in text
+
+    def test_no_extra_spend_line_without_extras(self):
+        record = _make_record()
+        record.cost_usd = 1.0
+        assert "Extra spend" not in format_cost_summary(analyze_costs([record]))
+
+    def test_corrupt_extra_costs_are_dropped_on_load(self):
+        """Non-finite, negative, bool and non-numeric values never reach totals."""
+        record = SessionRecord.from_dict(
+            {
+                "session_id": "abc",
+                "extra_costs": {"ok": 1.5, "nan": float("nan"), "neg": -1, "b": True, "s": "2"},
+            }
+        )
+        assert record.extra_costs == {"ok": 1.5}
+        assert (
+            SessionRecord.from_dict({"session_id": "x", "extra_costs": "junk"}).extra_costs is None
+        )
+
+    def test_extra_costs_round_trip(self):
+        record = _make_record()
+        record.extra_costs = {"media": 2.0}
+        assert SessionRecord.from_dict(record.to_dict()).extra_costs == {"media": 2.0}

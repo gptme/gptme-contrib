@@ -1753,6 +1753,16 @@ def append(
 )
 @click.option("--add-deliverable", multiple=True, help="Add deliverable(s) to existing list")
 @click.option(
+    "--extra-cost",
+    "extra_cost",
+    multiple=True,
+    metavar="KEY=USD",
+    help=(
+        "Record spend outside the trajectory's model calls (repeatable), e.g. "
+        "--extra-cost media=2.40. Merges by key; reported separately by 'cost'."
+    ),
+)
+@click.option(
     "--json", "as_json", is_flag=True, help="Output updated record as JSON after applying changes"
 )
 @click.pass_context
@@ -1772,6 +1782,7 @@ def annotate(
     recommended_category: str | None,
     subagent_summary: str | None,
     add_deliverable: tuple[str, ...],
+    extra_cost: tuple[str, ...],
     as_json: bool,
 ) -> None:
     """Amend an existing session record by session ID (prefix match supported).
@@ -1805,12 +1816,20 @@ def annotate(
         and recommended_category is None
         and subagent_summary is None
         and not add_deliverable
+        and not extra_cost
     )
     if nothing_supplied:
         raise click.UsageError(
             "No fields specified. Provide at least one option to update "
             "(e.g. --model, --outcome, --add-deliverable)."
         )
+
+    from .cost import parse_extra_costs
+
+    try:
+        parsed_extra_costs = parse_extra_costs(extra_cost)
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--extra-cost") from e
 
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     store.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -1893,6 +1912,10 @@ def annotate(
             merged_summary: dict[str, Any] = dict(record.subagent_summary or {})
             merged_summary.update(parsed_summary)
             set_annotated("subagent_summary", merged_summary)
+        if parsed_extra_costs:
+            merged_extra: dict[str, float] = dict(record.extra_costs or {})
+            merged_extra.update(parsed_extra_costs)
+            set_annotated("extra_costs", merged_extra)
         if add_deliverable:
             existing = list(record.deliverables or [])
             for d in add_deliverable:
@@ -4035,6 +4058,8 @@ def cost(
                     "priced_count": summary.priced_count,
                     "total_cost": summary.total_cost,
                     "avg_cost": summary.avg_cost,
+                    "extra_cost": summary.extra_cost,
+                    "extra_by_key": summary.extra_by_key,
                     "by_model": {
                         m: {
                             "count": s.count,

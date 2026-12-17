@@ -158,6 +158,9 @@ gptme-sessions sync --dry-run
 # Amend a record after the fact (ID prefix match)
 gptme-sessions annotate a1b2c3d4 --outcome productive --add-deliverable pr#42
 gptme-sessions annotate a1b2 --duration 3600 --token-count 50000
+# Spend outside model calls (e.g. media generation on another key); `cost`
+# reports it separately from model spend, plus a combined total
+gptme-sessions annotate a1b2 --extra-cost media=2.40 --extra-cost tts=0.30
 ```
 
 `post-session --harness` accepts `gptme`, `claude-code`, `codex`, `copilot-cli`, `pi` and `agy`.

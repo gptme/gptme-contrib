@@ -7,6 +7,7 @@ Token-based estimates require ``gptme-usage`` (optional dependency):
 from __future__ import annotations
 
 import inspect
+import math
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -44,6 +45,10 @@ class CostSummary:
     total_cost: float
     by_model: dict[str, ModelCostStats] = field(default_factory=dict)
     by_day: dict[str, DayCostStats] = field(default_factory=dict)
+    # Operator-recorded spend outside model calls (``annotate --extra-cost``).
+    # Not part of ``total_cost``, so model spend stays comparable across runs.
+    extra_cost: float = 0.0
+    extra_by_key: dict[str, float] = field(default_factory=dict)
 
     @property
     def avg_cost(self) -> float:
@@ -109,6 +114,22 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
     return float(result) if result is not None else None
 
 
+def parse_extra_costs(items: Iterable[str]) -> dict[str, float]:
+    """Parse ``KEY=USD`` items (later keys win); raise ValueError on a bad item."""
+    parsed: dict[str, float] = {}
+    for item in items:
+        key, sep, raw_amount = item.partition("=")
+        key = key.strip()
+        try:
+            amount = float(raw_amount)
+        except ValueError:
+            amount = math.nan
+        if not sep or not key or not math.isfinite(amount) or amount < 0:
+            raise ValueError(f"expected KEY=USD with a finite, non-negative amount, got {item!r}")
+        parsed[key] = amount
+    return parsed
+
+
 def analyze_costs(
     records: Iterable["SessionRecord"],
     days: int | None = None,
@@ -132,8 +153,11 @@ def analyze_costs(
     by_day: dict[str, DayCostStats] = defaultdict(DayCostStats)
     total_cost = 0.0
     priced_count = 0
+    extra_by_key: dict[str, float] = defaultdict(float)
 
     for record in records:
+        for key, amount in (record.extra_costs or {}).items():
+            extra_by_key[key] += amount
         cost = estimate_record_cost(record)
         model_key = record.model_normalized or record.model or "unknown"
         day_key = record.timestamp[:10] if record.timestamp else "unknown"
@@ -152,6 +176,8 @@ def analyze_costs(
         total_cost=total_cost,
         by_model=dict(by_model),
         by_day=dict(sorted(by_day.items())),
+        extra_cost=sum(extra_by_key.values()),
+        extra_by_key=dict(sorted(extra_by_key.items())),
     )
 
 
@@ -165,6 +191,10 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
     lines.append(f"Total cost: ${summary.total_cost:.4f}")
     if summary.priced_count:
         lines.append(f"Avg cost:   ${summary.avg_cost:.4f}")
+    if summary.extra_by_key:
+        parts = ", ".join(f"{k} ${v:.4f}" for k, v in summary.extra_by_key.items())
+        lines.append(f"Extra spend: ${summary.extra_cost:.4f} ({parts})")
+        lines.append(f"Total incl. extra: ${summary.total_cost + summary.extra_cost:.4f}")
 
     if by_model and summary.by_model:
         lines.append("")
