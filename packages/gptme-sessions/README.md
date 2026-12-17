@@ -588,9 +588,11 @@ adapters:
 
 - **Transcript layer (read-only).** Finds harness session files and reads them:
   `discovery`, `trajectory` (`parse_trajectory`, `detect_format`), `transcript`
-  (`read_transcript`), `transcript_source`, `session_tree`, `search`, the per-harness readers
-  `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a file or a
-  record, and it imports nothing from the other side.
+  (`read_transcript`), `transcript_source`, `session_tree`, `search`, `session_index`,
+  `github_refs`, `shell_parse`, the per-harness readers
+  `agy`/`agy_transcript`/`pi`, and the `atif`/`letta` exporters. It never writes a
+  session-record, and it imports nothing from the other side. `session_index` keeps a
+  derived SQLite cache of transcripts that `gptme-sessions index` can rebuild.
 - **Records, analytics and run-loop ops (write).** The session-record ledger (`record`,
   `store`), grading and analysis (`signals`, `judge`, `classification`, `harm_detect`, `spans`,
   `cost`, `attribution`, `blame`) and agent run-loop helpers (`post_session`, `journal_path`,
@@ -601,7 +603,8 @@ adapters:
   `cost-attribution --output-jsonl/--output-markdown`) are reports, not ledger writers.
 
 `tests/test_transcript_layer_imports.py` enforces the boundary. Old import paths
-(`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`) keep working.
+(`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`,
+`_codex_output_metadata`, `_command_words`) keep working.
 
 ## Where trajectories are discovered
 

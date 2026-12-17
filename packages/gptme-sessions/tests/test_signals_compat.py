@@ -32,8 +32,12 @@ import pytest
                 "_detect_format",
                 "_parse_timestamp",
                 "_codex_output_text",
+                "_codex_output_metadata",
+                "_CODEX_SCRIPT_WRAPPER_HEADER_RE",
+                "_CODEX_EXEC_COMMAND_HEADER_RE",
             ),
         ),
+        ("shell_parse", ("_command_words",)),
         ("cc_usage", ("_served_model_fields", "_served_model_value")),
     ],
 )

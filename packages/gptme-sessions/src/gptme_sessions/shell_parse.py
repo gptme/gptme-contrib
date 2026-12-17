@@ -618,6 +618,70 @@ def _mask_substitutions(segment: str) -> str:
     return "".join(out)
 
 
+# ``xargs`` runs its command once per input batch, so it is a prefix too:
+# ``printf '5\n' | xargs -n1 sh -c 'gh pr comment "$1" ...' _`` posts.
+_CMD_PREFIXES = frozenset({"env", "command", "exec", "nohup", "sudo", "time", "timeout", "xargs"})
+# Per-prefix options that take a separate value (``env -u VAR``, ``sudo -u
+# user``, ``timeout -s KILL``, ``xargs -I {}``), so the value is not mistaken
+# for the program. ``sudo -k`` takes none, unlike ``timeout -k``.
+_PREFIX_VALUE_OPTS = {
+    "env": frozenset({"-u", "-C", "-S"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
+    "timeout": frozenset({"-s", "-k"}),
+    "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}),
+}
+# Words that open a compound command; the command they guard follows them.
+_SHELL_KEYWORDS = frozenset({"(", "{", "!", "if", "then", "elif", "else", "while", "until", "do"})
+_INTERPRETERS = frozenset({"python", "python3", *_SHELLS})
+_UV_VALUE_OPTS = frozenset({"--package", "--with", "--project", "--directory", "--python"})
+
+
+def _command_words(segment: str, keep_interpreter: bool = False) -> list[str]:
+    """Words of the command a segment runs, from its program name onwards.
+
+    Skips assignments (``GH_TOKEN=x``), grouping, common prefixes (``timeout
+    30``, ``env``) and interpreters with their options (``python3``, ``bash``,
+    ``uv run --no-sync``), so ``uv run python3 scripts/x.py`` yields
+    ``["scripts/x.py", ...]``. Quoted text stays one word, so a script name
+    mentioned in ``grep 'x.py'`` is an argument, never the program. With
+    ``keep_interpreter`` the words start at the interpreter instead.
+    """
+    words = _shell_tokens(_mask_substitutions(segment))
+    i = 0
+    while i < len(words):
+        word = words[i]
+        name = word.rsplit("/", 1)[-1]
+        if word in _SHELL_KEYWORDS or re.match(r"^\w+=", word):
+            i += 1
+        elif name in _CMD_PREFIXES:
+            value_opts = _PREFIX_VALUE_OPTS.get(name, frozenset())
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or words[i][:1].isdigit()):
+                i += 2 if words[i] in value_opts else 1
+        elif name == "uv" and words[i + 1 : i + 2] == ["run"]:
+            i += 2
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in _UV_VALUE_OPTS else 1
+        elif name in _INTERPRETERS and i + 1 < len(words):
+            if keep_interpreter:
+                return words[i:]
+            i += 1
+            while i < len(words) and words[i][:1] in ("-", "+"):
+                opt = words[i]
+                if name in _SHELLS and opt in ("-o", "+o", "-O", "+O"):
+                    # ``bash -o noexec`` only parses; other options take a value.
+                    if opt == "-o" and words[i + 1 : i + 2] == ["noexec"]:
+                        return []
+                    i += 2
+                    continue
+                if name in _SHELLS and opt[0] == "-" and not opt.startswith("--") and "n" in opt:
+                    return []  # ``bash -n`` checks syntax without running anything
+                i += 1
+        else:
+            return words[i:]
+    return []
+
+
 def _paren_delta(tok: str) -> int:
     """Net ``(`` minus ``)`` of an unquoted punctuation token, else 0."""
     if tok and not tok.strip("();<>|&"):

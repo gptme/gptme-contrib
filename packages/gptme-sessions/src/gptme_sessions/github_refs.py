@@ -18,6 +18,7 @@ from typing import Iterable
 
 from .shell_parse import (
     _command_substitutions,
+    _command_words,
     _gh_api_args,
     _gh_api_endpoint,
     _gh_api_writes,
@@ -27,7 +28,7 @@ from .shell_parse import (
     _subshell_spans,
     command_repo_dir,
 )
-from .signals import _codex_output_metadata, _command_words
+from .trajectory import _codex_output_metadata
 from .transcript import NormalizedMessage, SessionTranscript
 
 # Strongest-first action ranking.

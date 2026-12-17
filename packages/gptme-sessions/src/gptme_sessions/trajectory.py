@@ -9,6 +9,7 @@ analytics modules (``signals``, ``judge``, ``store``); see
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +32,65 @@ def _codex_output_text(raw_output: object) -> str:
             str(block.get("text", "")) for block in raw_output if isinstance(block, dict)
         )
     return ""
+
+
+# The JS ``exec``/``wait`` wrapper identifies itself with ``Script completed``.
+# Legacy ``exec_command`` output has no such marker, so its status is trusted only
+# when the caller is known to be that tool. This keeps arbitrary JS-tool output
+# beginning with ``Process exited with code N`` from impersonating metadata.
+_CODEX_SCRIPT_WRAPPER_HEADER_RE = re.compile(
+    r"^Script completed\nWall time [^\n]+" r"(?:\nProcess exited with code \d+)?\nOutput:"
+)
+_CODEX_EXEC_COMMAND_HEADER_RE = re.compile(r"^Process exited with code \d+(?:\nOutput:)?")
+
+
+def _codex_output_metadata(
+    output: str, *, allow_legacy_exec_command: bool = False
+) -> tuple[str, int | None]:
+    """Decode nested command output and exit code from a Codex wrapper."""
+    header_match = _CODEX_SCRIPT_WRAPPER_HEADER_RE.match(output)
+    if header_match is None and allow_legacy_exec_command:
+        header_match = _CODEX_EXEC_COMMAND_HEADER_RE.match(output)
+    code_match = (
+        re.search(r"Process exited with code (\d+)", header_match.group(0))
+        if header_match
+        else None
+    )
+    wrapper_exit_code = int(code_match.group(1)) if code_match else None
+    nested_parts: list[str] = []
+    nested_exit_codes: list[int] = []
+    if header_match:
+        remainder = output[header_match.end() :].lstrip("\n")
+        for line in remainder.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if not stripped.startswith("{"):
+                break
+            try:
+                value = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError):
+                break
+            if not isinstance(value, dict):
+                break
+            nested_output = value.get("output")
+            nested_code = value.get("exit_code")
+            if isinstance(nested_output, str) and isinstance(nested_code, int):
+                nested_parts.append(nested_output)
+                nested_exit_codes.append(nested_code)
+            else:
+                break
+    # Raw JSON has escaped newlines that make commit regexes consume the whole
+    # object as a message. Prefer decoded command output when it is available,
+    # but never let command output override an explicit wrapper status.
+    exit_code = (
+        wrapper_exit_code
+        if wrapper_exit_code is not None
+        else nested_exit_codes[-1]
+        if nested_exit_codes
+        else None
+    )
+    return ("\n".join(nested_parts) if nested_parts else output, exit_code)
 
 
 def parse_trajectory(jsonl_path: Path) -> list[dict]:

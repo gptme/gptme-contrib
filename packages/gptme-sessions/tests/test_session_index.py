@@ -8,6 +8,7 @@ import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -257,6 +258,23 @@ def test_session_record_fields_are_joined_and_refreshed(corpus: list[Path]) -> N
     build_index(paths=corpus, records=[record("productive")])
     assert run_sql(query)[1] == [("rec1", "productive", "code", '["abc123"]')]
     assert read_turns("rec1")[0] == "2026-03-01-alpha"
+
+
+def test_index_joins_structural_records_without_sessionrecord(corpus: list[Path]) -> None:
+    """The index joins by attribute, so it must not import the ledger type."""
+    rec = SimpleNamespace(
+        session_id="rec1",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+        duration_seconds=0,
+        token_count=None,
+        cost_usd=None,
+    )
+    build_index(paths=corpus, records=[rec])
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    assert run_sql(query)[1] == [("rec1", "productive", "code", '["abc123"]')]
 
 
 def test_indexed_fingerprints_track_source_changes(corpus: list[Path]) -> None:
