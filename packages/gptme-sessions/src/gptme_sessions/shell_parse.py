@@ -709,6 +709,8 @@ _TRIMMER_VALUE_OPTS = {
     "cat": frozenset(),
 }
 _CMD_BOUNDARIES = ("", ";", "&", "&&", "||", "|", ")")
+# Output redirections (`2>/dev/null`, `>>log`, `2>`) leave the trimmer reading stdin.
+_OUTPUT_REDIRECT = re.compile(r"^\d*>>?(.*)$")
 
 
 def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
@@ -726,6 +728,11 @@ def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
         if arg == "--":
             end_of_opts = True
             i += 1
+            continue
+        redirect = _OUTPUT_REDIRECT.match(arg)
+        if redirect:
+            # `2> file` carries its target in the next token.
+            i += 1 if redirect.group(1) else 2
             continue
         if arg in value_opts:
             if i + 1 >= len(args):
