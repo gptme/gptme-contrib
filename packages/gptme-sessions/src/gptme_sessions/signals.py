@@ -23,7 +23,6 @@ import logging
 import math
 import os
 import re
-import shlex
 import subprocess
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -87,8 +86,12 @@ from .shell_parse import (
     _split_shell_segments,
     _strip_heredoc_bodies,
     command_repo_dir,
+    has_git_commit_command,
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
+from .shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
+from .shell_parse import _PUSH_CMD_RE as _GIT_PUSH_CMD_RE
+from .shell_parse import has_pr_create_command as _has_pr_create_command
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
 
@@ -102,7 +105,6 @@ _COMMIT_RE = re.compile(
 # fallback below: when a commit command's output was truncated (e.g. piped
 # through `| tail -3`), the "[branch hash] msg" line is gone and _COMMIT_RE
 # matches nothing, even though the commit landed.
-_COMMIT_CMD_RE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+commit\b|\bgit-safe-commit\b")
 # `-m` alone or as the last of combined short flags (`-am`, `-qm`, `-aqm`).
 # The lookbehind keeps `--amend`-style long options from matching.
 _COMMIT_M_FLAG = r"(?<![\w-])-[A-Za-z]*m"
@@ -110,8 +112,7 @@ _COMMIT_SUBJECT_RE = re.compile(_COMMIT_M_FLAG + r"""\s+(?:"((?:[^"\\]|\\.)*)"|'
 _COMMIT_HEREDOC_SUBJECT_RE = re.compile(
     _COMMIT_M_FLAG + r"""\s+"\$\(cat\s+<<-?\s*'?(\w+)'?\s*\n(.*?)\n\1\b""", re.S
 )
-_GIT_PUSH_CMD_RE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+push\b")
-_QUIET_PUSH_RE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+push\b[^;&|\n]*(?:\s-q\b|--quiet\b)")
+_QUIET_PUSH_RE = re.compile(_GIT_PUSH_CMD_RE.pattern + r"[^;&|\n]*(?:\s-q\b|--quiet\b)")
 
 # Push ref-update line: "   e294aad05f..52fad08fbe  master -> master".
 # Fetch lines look the same but target a remote-tracking ref (origin/master);
@@ -472,6 +473,18 @@ def _shell_c_script(segment: str) -> str | None:
 # work that should boost the session grade comparable to a real commit.
 _PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b")
 
+
+def _is_pr_create_command(cmd: str) -> bool:
+    """``gh pr create``, or the ``safe-pr-create.sh`` wrapper as the final command.
+
+    The wrapper name also appears in ``git add``/``cat`` commands and its output
+    is the PR URL, so it gets the conservative ``_has_pr_create_command`` shape.
+    """
+    if _PR_CREATE_CMD_RE.search(cmd):
+        return True
+    return "safe-pr-create.sh" in cmd and _has_pr_create_command(cmd)
+
+
 # Regex for gh issue close command detection (from Bash input).
 # Tracks explicit issue closures as a forward-progress signal (blocker removal).
 _ISSUE_CLOSE_CMD_RE = re.compile(r"\bgh\s+issue\s+close\b")
@@ -788,44 +801,6 @@ def _resolve_merge_shas(pr_merges: list[str], pr_context: dict[int, str]) -> lis
         if len(sha) == 40 and all(c in "0123456789abcdef" for c in sha):
             shas.append(sha)
     return shas
-
-
-def _has_pr_create_command(command: str) -> bool:
-    """Conservatively recognize creation as the final shell command.
-
-    Heredocs and mixed-command output cannot establish which command produced
-    a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
-    """
-    if "<<" in command:
-        return False
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return False
-    for index in range(len(tokens) - 2):
-        if tokens[index : index + 3] != ["gh", "pr", "create"]:
-            continue
-        # Only a silent directory change may precede creation. Arbitrary prior
-        # commands can print existing PR URLs into the same successful result.
-        prefix = tokens[:index]
-        if prefix and not (
-            len(prefix) == 3
-            and prefix[0] == "cd"
-            and prefix[1].startswith("/")
-            and prefix[2] in (";", "&&", "\n")
-        ):
-            continue
-        end = index + 3
-        while end < len(tokens) and tokens[end].strip("\n") not in ("", ";", "&&", "||", "|", ")"):
-            end += 1
-        if "--dry-run" not in tokens[index:end] and all(
-            not token.strip(";\n") for token in tokens[end:]
-        ):
-            return True
-    return False
 
 
 def _record_created_prs(
@@ -1493,7 +1468,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # Track PR creation commands for output-side URL detection.
                     # gh pr create does not appear in _GH_INTERACTION_RE intentionally —
                     # it's a higher-value signal tracked separately as prs_submitted.
-                    if _PR_CREATE_CMD_RE.search(cmd):
+                    if _is_pr_create_command(cmd):
                         if tool_id:  # guard against empty tool_id
                             _pr_create_pending[tool_id] = {
                                 "cwd": command_cwd,
@@ -1829,7 +1804,17 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         # Extract PR number AND owner/repo from the URL; the
                         # owner/repo mapping is used later to look up the server-
                         # side merge-commit SHA after `gh pr merge`.
-                        repo_match = _PR_CREATE_URL_REPO_RE.search(result_str)
+                        # URL-only lines, as in _record_created_prs: a failure
+                        # message quoting an existing PR's URL is not a new PR.
+                        repo_match = next(
+                            (
+                                m
+                                for line in result_str.splitlines()
+                                if (m := _PR_CREATE_URL_REPO_RE.fullmatch(line.strip()))
+                                and not re.search(r"a pull request .*already exists", result_str)
+                            ),
+                            None,
+                        )
                         if repo_match:
                             owner_repo = repo_match.group(1)
                             pr_num_str = repo_match.group(2)
@@ -3441,9 +3426,7 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
             if result_tool != "bash":
                 continue
             command = result_arguments.get("command")
-            if not isinstance(command, str) or not re.search(
-                r"(?:^|[;&|]\s*)git(?:-safe)?(?:-commit|\s+commit)\b", command
-            ):
+            if not isinstance(command, str) or not has_git_commit_command(command):
                 continue
             output = pi_content_text(message.get("content"))
             for commit_match in _COMMIT_RE.finditer(output[:8000]):
@@ -3635,7 +3618,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     def _scan_command_output(command: str, output_text: str) -> None:
         if not command or not output_text:
             return
-        if "git commit" in command or "git-safe-commit" in command:
+        if _COMMIT_CMD_RE.search(command):
             for commit_match in _COMMIT_RE.finditer(output_text):
                 commit_value = f"{commit_match.group(1)} {commit_match.group(2).strip()}"
                 if commit_value not in git_commits:
@@ -3757,7 +3740,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     # ~/.grok/sessions/.../terminal/).
     for task in background_tasks.values():
         command = task.get("command", "")
-        if "git commit" not in command and "git-safe-commit" not in command:
+        if not _COMMIT_CMD_RE.search(command):
             continue
         output_file = task.get("output_file", "")
         if output_file:

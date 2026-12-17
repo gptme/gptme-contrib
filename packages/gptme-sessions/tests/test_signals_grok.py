@@ -158,6 +158,22 @@ def test_extract_signals_grok_git_commit_detected_from_output():
     assert "abc1234" in sigs["deliverables"][0]
 
 
+def test_extract_signals_grok_commit_with_git_global_options_detected():
+    msgs = [
+        _available_commands(),
+        _tool_call(
+            "run_terminal_command",
+            {"command": 'git -c user.name=Bob commit -m "fix: x"'},
+            "tc1",
+        ),
+        _tool_call_update(
+            "tc1", raw_output={"exit_code": 0, "output_for_prompt": "[topic 1a2b3c4d] fix: x\n"}
+        ),
+    ]
+    sigs = extract_signals_grok(msgs)
+    assert any("1a2b3c4d" in c for c in sigs["git_commits"])
+
+
 def test_extract_signals_grok_git_safe_commit_also_detected():
     """git-safe-commit output should be parsed the same as plain git commit."""
     commit_output = "[master f3ad1ab] fix: cleanup\n 1 file changed\n"
