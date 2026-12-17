@@ -46,7 +46,10 @@ _READ_RE = re.compile(
 # variables may be set, so all of them taint. The last three only count at the
 # start of a command, so prose such as ``find . -name x`` does not taint.
 _WORD = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])+"
-_CMD_START = r"(?:^|[;&|(\n{]|\b(?:then|do|else)\s)\s*"
+_CMD_START = (
+    r"(?:^|[;&|(\n{])\s*"
+    r"(?:(?:then|do|else|elif|if|while|until|time|builtin|command|!)\s+)*"
+)
 _UNKNOWN_EXPORT_RE = re.compile(
     r"(?:^|[\s;&|(])(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
     rf"|(?:export|declare|typeset)\s+(?:{_WORD}\s+)*?[\"']?(?:\$|`))"
@@ -66,3 +69,32 @@ def inherited_env_mentions(target: str) -> set[str]:
     if _UNKNOWN_EXPORT_RE.search(target):
         names.update(INHERITED_ENV)
     return names
+
+
+# ``GH_REPO`` retargets only ``gh``; these retarget what git (and so gh's
+# checkout lookup) resolves.
+GIT_RETARGET = frozenset({"GIT_DIR", "GIT_CONFIG"})
+_TAINT_HINT = (
+    ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
+    " GH_REPO/GIT_DIR/GIT_CONFIG named earlier in this session leave a bare command unresolved"
+)
+# A push is not resolved by ``--repo`` or a PR URL, and ``GIT_CONFIG`` rewrites
+# even an explicit remote URL.
+_PUSH_TAINT_HINT = (
+    ". Push to an explicit remote URL (git@github.com:OWNER/REPO.git);"
+    " GIT_DIR named earlier in this session leaves a bare push unresolved"
+)
+_PUSH_CONFIG_TAINT_HINT = (
+    ". GIT_CONFIG named earlier in this session may rewrite any push URL"
+    " (insteadOf), so a force push does not resolve; run it from a fresh session"
+)
+
+
+def taint_hint(scope_key: str, repo: str) -> str:
+    if TAINT_MARKER.split("}", 1)[1] not in repo:
+        return ""
+    if scope_key != "force_push_repos":
+        return _TAINT_HINT
+    if "GIT_CONFIG" + TAINT_MARKER.split("}", 1)[1] in repo:
+        return _PUSH_CONFIG_TAINT_HINT
+    return _PUSH_TAINT_HINT

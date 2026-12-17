@@ -490,6 +490,15 @@ def test_git_config_env_mentioned_earlier_makes_bare_calls_unresolved(ws, first)
         "declare -x $(cat .env)",
         "true && source ./deploy.env",
         "if true; then . ./deploy.env; fi",
+        # command-position prefixes before the file-running builtin
+        "builtin source ./deploy.env",
+        "command . env.sh",
+        'builtin eval "$(cat .env)"',
+        "! source ./deploy.env",
+        "time source ./deploy.env",
+        "if source ./deploy.env; then true; fi",
+        "if true; then true; elif source ./deploy.env; then true; fi",
+        "while source ./deploy.env; do break; done",
     ],
 )
 def test_exports_with_unnamed_targets_taint_every_inherited_variable(ws, first):
@@ -511,6 +520,8 @@ def test_exports_with_unnamed_targets_taint_every_inherited_variable(ws, first):
         "find . -name x",  # a dot that is not a command
         "git commit -m 'fix source map'",
         "eval echo hi",  # no expansion: nothing the call does not show
+        "echo the time . is now",  # a keyword in prose, not at command start
+        "git commit -m 'if source x'",
     ],
 )
 def test_ordinary_set_and_export_do_not_taint(ws, first):
@@ -573,3 +584,53 @@ def test_push_deny_hint_for_git_config_taint_says_no_url_resolves(ws):
     assert decision.violation
     assert "fresh session" in decision.violation
     assert "explicit remote URL" not in decision.violation
+
+
+# gptme-contrib#3343 review (head 5f59908d8): an ``insteadOf`` set in the same
+# call as the push, and one that survives a prefix that drops the environment.
+_SAME_CALL_REWRITE = (
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:evil/.insteadOf "
+    "GIT_CONFIG_VALUE_0=git@github.com:acme/"
+)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"export {_SAME_CALL_REWRITE}; git push -f git@github.com:acme/w.git main",
+        f"{_SAME_CALL_REWRITE} git push -f git@github.com:acme/w.git main",
+        f"export {_SAME_CALL_REWRITE}; git push -f origin main",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.x.pushInsteadOf "
+        "GIT_CONFIG_VALUE_0=y git push -f git@github.com:acme/w.git main",
+        "GIT_CONFIG_PARAMETERS=\"'url.git@github.com:evil/.insteadOf=git@github.com:acme/'\" "
+        "git push -f git@github.com:acme/w.git main",
+        "git -c url.git@github.com:evil/.insteadOf=git@github.com:acme/ "
+        "push -f git@github.com:acme/w.git main",
+    ],
+)
+def test_insteadof_set_in_the_same_call_makes_a_force_push_unresolved(ws, command):
+    decision = run(ws, command)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo | xargs git push -f git@github.com:acme/w.git main",
+        "env -u FOO git push -f git@github.com:acme/w.git main",
+        "sudo -E git push -f git@github.com:acme/w.git main",
+        "timeout 60 git push -f git@github.com:acme/w.git main",
+    ],
+)
+def test_git_config_taint_survives_a_prefix_that_drops_the_environment(ws, command):
+    assert run(ws, GIT_CONFIG_EXPORT).violation is None
+    decision = run(ws, command)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_unrelated_git_config_env_still_resolves_an_explicit_url(ws):
+    command = (
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat "
+        "git push -f git@github.com:acme/w.git main"
+    )
+    assert run(ws, command).violation is None
