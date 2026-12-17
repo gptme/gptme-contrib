@@ -331,3 +331,36 @@ class TestQuotedAndSubshellForms:
         from gptme_sessions.shell_parse import command_repo_dir
 
         assert command_repo_dir(cmd, cwd) == expected
+
+
+class TestHasPrCreateCommandTrimmerFileOperands:
+    """Output trimmers must preserve stdin provenance, not read file operands."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            # Valid stdin-only trimmers
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3", True),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -n 5", True),
+            ("safe-pr-create.sh --repo org/repo --title x | head --lines=5", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -n -", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -- -", True),
+            # File operands break stdin provenance (P1 finding on #3348)
+            ("safe-pr-create.sh --repo org/repo --title x | cat saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | cat - saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -- saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3 saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -n 3 saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | head -n 5 saved-output.txt", False),
+            (
+                "safe-pr-create.sh --repo org/repo --title x | head --lines=5 saved-output.txt",
+                False,
+            ),
+            ("gh pr create --title x --body y | cat saved-output.txt", False),
+        ],
+    )
+    def test_trimmer_stdin_provenance(self, cmd, expected):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is expected
