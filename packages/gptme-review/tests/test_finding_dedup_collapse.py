@@ -261,14 +261,20 @@ def test_shared_fingerprint_does_not_inherit_disposition_from_outdated_thread():
         ),
     }
     dispositions = {shared_fp: {"fp": shared_fp, "reason": "fixed", "sha": "797a5faa"}}
-    current_85 = [
-        {"fp": shared_fp, "file": _CLOUD_1712_FILE, "line": 85, "severity": "P2"}
-    ]
+    # Production shape: the marker's findings carry only fp/severity (no line).
+    current_85 = w.build_marker_state(
+        head_sha="797a5faa",
+        score=4,
+        engine="panel",
+        findings=[_CLOUD_1712_INBOUND],
+        kept={0: {"fp": shared_fp, "severity": "P2"}},
+    )["findings"]
+    assert all("line" not in f for f in current_85)
 
     # Case 1: unanchored fresh finding at line 85 sharing fp with disposed line 110.
     rows = w.build_disposition_rows([thread_110_disposed], dispositions, current_85)
     assert core.disposition_verdict(rows) == "Not safe to merge — 1 P2 open"
-    assert any(r["blocking"] and r["line"] == 85 for r in rows)
+    assert any(r["blocking"] and r["unanchored"] for r in rows)
 
     # Case 2: open, unreplied thread at line 85 sharing fp with disposed line 110.
     entry_85 = {**entry_110, "line": 85}

@@ -2494,17 +2494,13 @@ def build_disposition_rows(
         line_int = line if isinstance(line, int) else None
         prior_rows = seen_by_fp.get(fp, [])
         if prior_rows:
-            # A resolved, outdated thread at a different line does not cover a
-            # fresh finding that collided on `fp` (gptme/gptme-cloud#1712).
+            # A resolved, outdated thread does not cover a fresh finding that
+            # collided on `fp` (gptme/gptme-cloud#1712). Marker findings carry
+            # only fp/severity (no line), so this cannot compare lines:
+            # `reconcile_inline_threads` never matches a current finding to an
+            # outdated thread, hence one never anchors a current finding.
             covered = any(
-                not (
-                    r.get("isResolved")
-                    and r.get("isOutdated")
-                    and line_int is not None
-                    and isinstance(r.get("line"), int)
-                    and r.get("line") != line_int
-                )
-                for r in prior_rows
+                not (r.get("isResolved") and r.get("isOutdated")) for r in prior_rows
             )
             if covered:
                 continue
