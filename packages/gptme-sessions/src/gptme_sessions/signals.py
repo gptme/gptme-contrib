@@ -472,18 +472,15 @@ def _shell_c_script(segment: str) -> str | None:
 # Regex for gh pr create command detection (from Bash input).
 # Tracked separately from gh_interactions because PR submission is higher-value
 # work that should boost the session grade comparable to a real commit.
-# `safe-pr-create.sh` wraps `gh pr create` and prints its PR URL.
 _PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b")
 _PR_CREATE_WRAPPER = "safe-pr-create.sh"
 
 
 def _is_pr_create_command(cmd: str) -> bool:
-    """``gh pr create``, or ``safe-pr-create.sh`` run as the final command.
+    """``gh pr create``, or the ``safe-pr-create.sh`` wrapper as the final command.
 
-    The wrapper is a file name that also appears in ``git add``/``cat``/``bash -n``
-    commands, and its output is the PR URL, so it gets the conservative
-    ``_has_pr_create_command`` shape (no dry run, no earlier command printing a
-    URL) that the gptme and Codex extractors use.
+    The wrapper name also appears in ``git add``/``cat`` commands and its output
+    is the PR URL, so it gets the conservative ``_has_pr_create_command`` shape.
     """
     if _PR_CREATE_CMD_RE.search(cmd):
         return True
