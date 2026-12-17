@@ -97,7 +97,10 @@ class LessonEmbedder:
 
         # Load or initialize components
         self.model: Any | None = None
-        self.index: Any | None = None
+        # Any, not Any | None: a FAISS index or an ndarray. With a union, mypy
+        # narrows to ndarray after the NumPy fallback assigns and then rejects
+        # the FAISS .add()/.ntotal calls in the same function.
+        self.index: Any = None
         self.metadata: Dict[str, Dict] = {}
         self.config: Dict[str, Any] = {}
 
