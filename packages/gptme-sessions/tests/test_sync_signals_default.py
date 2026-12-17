@@ -530,3 +530,30 @@ def test_sync_refresh_updates_served_models_of_a_grown_session(tmp_path: Path, m
     assert calls
     assert after.served_model == "b"
     assert after.served_models == ["a", "b"]
+
+
+def test_sync_refresh_keeps_requested_model_when_source_reports_served_model(
+    tmp_path: Path, monkeypatch
+):
+    """AI-review P1 on #3334: refresh must not replace the caller's requested route."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="e5f6",
+        harness="claude-code",
+        model="requested-route",
+        outcome="noop",
+        served_model="served-a",
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "served-b", "served_model": "served-b"},
+    }
+    after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert after.model == "requested-route"
+    assert after.served_model == "served-b"

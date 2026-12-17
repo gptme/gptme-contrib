@@ -297,6 +297,14 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         if value is None:
             continue
         current = getattr(record, record_key)
+        if (
+            record_key == "model"
+            and record.harness not in {"pi", "agy"}
+            and current not in (None, "", "unknown")
+        ):
+            # ``model`` is the caller's requested route; the served identity is
+            # tracked separately, so a refresh must not replace it.
+            continue
         if record_key in latest_fields:
             if current != value:
                 setattr(record, record_key, value)
