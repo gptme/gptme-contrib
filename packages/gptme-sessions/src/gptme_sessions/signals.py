@@ -88,6 +88,7 @@ from .shell_parse import (
     command_repo_dir,
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
+from .shell_parse import _COMMIT_CMD_RE as _shell_parse_commit_cmd_re
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
 
@@ -101,7 +102,9 @@ _COMMIT_RE = re.compile(
 # fallback below: when a commit command's output was truncated (e.g. piped
 # through `| tail -3`), the "[branch hash] msg" line is gone and _COMMIT_RE
 # matches nothing, even though the commit landed.
-_COMMIT_CMD_RE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+commit\b|\bgit-safe-commit\b")
+# Shared with shell_parse so git global options (`-c k=v`, `--git-dir`) are
+# accepted here too: `git -c user.name=Bob commit` was missed (959e).
+_COMMIT_CMD_RE = _shell_parse_commit_cmd_re
 # `-m` alone or as the last of combined short flags (`-am`, `-qm`, `-aqm`).
 # The lookbehind keeps `--amend`-style long options from matching.
 _COMMIT_M_FLAG = r"(?<![\w-])-[A-Za-z]*m"
@@ -469,7 +472,8 @@ def _shell_c_script(segment: str) -> str | None:
 # Regex for gh pr create command detection (from Bash input).
 # Tracked separately from gh_interactions because PR submission is higher-value
 # work that should boost the session grade comparable to a real commit.
-_PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b")
+# `safe-pr-create.sh` wraps `gh pr create` and prints its PR URL.
+_PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b|\bsafe-pr-create\.sh\b")
 
 # Regex for gh issue close command detection (from Bash input).
 # Tracks explicit issue closures as a forward-progress signal (blocker removal).

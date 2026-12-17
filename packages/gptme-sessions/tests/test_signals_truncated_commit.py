@@ -327,3 +327,30 @@ def test_direct_commit_records_repo_of_cd_target():
     assert detail["value"] == "fix: thing (1a2b3c4d)"
     assert detail["evidence"]["repo"] == "/tmp/worktrees/gptme-fix"
     assert detail["evidence"]["cwd"] == "/home/bob/bob"
+
+
+# Shapes of session 829391e0 (2026-12-10): a worktree commit with git global
+# options, and a PR opened through Bob's safe-pr-create.sh wrapper. Both were
+# missed, so the session was judged "journal/state-only".
+def test_commit_with_git_config_options_is_detected():
+    cmd = (
+        "cd /tmp/worktrees/gptme-perf && git add -A gptme/cli/util.py && "
+        "git -c user.name=Bob -c user.email=bob@example.org commit -q "
+        '-m "perf(cli): lazy help" 2>&1 | tail -2'
+    )
+    result = " 1 file changed, 12 insertions(+), 3 deletions(-)\n"
+    signals = extract_signals_cc(_bash("t1", cmd, result, cwd="/tmp/worktrees/gptme-perf"))
+    commits = [d for d in signals["deliverable_details"] if d["kind"] == "commit"]
+    assert len(commits) == 1
+    assert commits[0]["evidence"]["subject"] == "perf(cli): lazy help"
+
+
+def test_safe_pr_create_wrapper_counts_as_pr_submission():
+    cmd = (
+        "cd /tmp/worktrees/gptme-perf && bash /home/bob/bob/scripts/github/"
+        "safe-pr-create.sh --repo gptme/gptme --base master "
+        '--title "perf(cli): lazy help" --body-file /tmp/body.md'
+    )
+    result = "https://github.com/gptme/gptme/pull/5891\n"
+    signals = extract_signals_cc(_bash("t2", cmd, result, cwd="/tmp/worktrees/gptme-perf"))
+    assert signals["prs_submitted"] == ["PR #5891"]
