@@ -313,7 +313,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     if (
         before != [getattr(record, k) for k in _USAGE_FIELD_MAP.values() if k != "cost_usd"]
         and "cost" not in usage
-        and record.cost_usd is not None
+        and record.cost_usd  # an observed 0.0 is data, not an estimate
         and "cost_usd" not in record.annotated_fields
         and record.harness not in {"pi", "agy"}
     ):

@@ -647,3 +647,29 @@ def test_sync_refresh_reprices_cost_when_tokens_were_backfilled(tmp_path: Path, 
     }
     after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
     assert (after.output_tokens, after.cost_usd) == (1000, 0.2)
+
+
+def test_sync_refresh_keeps_observed_zero_cost_of_token_only_refresh(tmp_path: Path, monkeypatch):
+    """AI-review P1 on #3334: a reported 0.0 is an observation; never replace it by an estimate."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="x5y6",
+        harness="claude-code",
+        model="m",
+        outcome="noop",
+        cost_usd=0.0,
+        input_tokens=1000,
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    monkeypatch.setattr("gptme_sessions.cli.estimate_record_cost", lambda rec: 5.0)
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "input_tokens": 9000},
+    }
+    after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert (after.input_tokens, after.cost_usd) == (9000, 0.0)
