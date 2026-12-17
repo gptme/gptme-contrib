@@ -48,8 +48,10 @@ _RECORD_COMMANDS: frozenset[str] = frozenset(
     {
         "annotate",
         "append",
+        "asks",
         "auto-tag",
         "blame",
+        "cadence",
         "classify",
         "classify-stats",
         "cost",
