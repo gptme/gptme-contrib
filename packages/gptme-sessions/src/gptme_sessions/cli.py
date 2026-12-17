@@ -19,7 +19,6 @@ import click
 from .discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
-    parse_root_specs,
     extract_cc_cwd,
     extract_cc_model,
     extract_project,
@@ -29,7 +28,20 @@ from .discovery import (
     session_datetime_from_path,
 )
 from . import attribution
-from .index_cli import index_commands
+from .reader_cli import (
+    DISCOVERY_HARNESS_CHOICES,
+    HARNESS_CHOICES,
+    _existing_session_paths,
+    _fmt_since,
+    _normalize_session_path,
+    _parse_roots,
+    _parse_since,
+    cli,
+    discover,  # noqa: F401
+    main,
+    search,  # noqa: F401
+    transcript,  # noqa: F401
+)
 from .post_session import (
     VALID_AB_GROUPS,
     VALID_CONTEXT_TIERS,
@@ -69,7 +81,6 @@ from .store import (
 
 logger = logging.getLogger(__name__)
 
-HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
 # Pi can already be recorded from an explicitly supplied native trajectory.
 # Automatic Pi discovery remains a separate retention slice.
 POST_SESSION_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
@@ -376,7 +387,6 @@ def _judge_fields(
 # Keep discovery's wider harness set separate from the post-session choices.
 # This also lets the route-metadata slice add Pi post-session support without
 # making the otherwise independent follow-up branches conflict at this block.
-DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
 
 
 def _discover_all(
@@ -497,24 +507,6 @@ def _discover_all(
 
 
 # discover's harness names, paired with the key session_date_from_path expects.
-_DISCOVER_DATE_KEYS = (
-    ("gptme", "gptme"),
-    ("claude-code", "claude-code"),
-    ("codex", "codex"),
-    ("copilot-cli", "copilot"),
-    ("pi", "pi"),
-    ("agy", "agy"),
-)
-
-
-def _parse_roots(specs: tuple[str, ...]) -> dict[str, list[Path]]:
-    """Parse ``--root HARNESS=PATH`` options, as a usage error when malformed."""
-    try:
-        return parse_root_specs(specs)
-    except ValueError as exc:
-        raise click.BadParameter(str(exc), param_hint="--root") from exc
-
-
 def _normalize_project(project: str | Path) -> str:
     """Absolute, user-expanded path without a trailing slash."""
     return os.path.abspath(os.path.expanduser(str(project))).rstrip("/") or "/"
@@ -589,28 +581,9 @@ def _count_unsynced(
     )
 
 
-def _normalize_session_path(path: str | Path) -> str:
-    """Return a stable absolute spelling for trajectory-path comparisons."""
-    candidate = Path(path).expanduser()
-    try:
-        return str(candidate.resolve())
-    except (OSError, RuntimeError):
-        return str(candidate.absolute())
-
-
 def _trajectory_revision(path: Path) -> str | None:
     """Compatibility alias for :func:`trajectory_revision_for`."""
     return trajectory_revision_for(path)
-
-
-def _existing_session_paths(records: list[SessionRecord]) -> set[str]:
-    """Return normalized legacy and current trajectory references in *records*."""
-    paths: set[str] = set()
-    for record in records:
-        for path in (record.journal_path, record.trajectory_path):
-            if path:
-                paths.add(_normalize_session_path(path))
-    return paths
 
 
 def _show_discovery_fallback(since_days: int = 30) -> None:
@@ -640,79 +613,6 @@ def _show_discovery_fallback(since_days: int = 30) -> None:
         "\nRun 'gptme-sessions sync' to import sessions into the store for analytics."
         "\nRun 'gptme-sessions discover' to list session paths."
     )
-
-
-# Units accepted by --since, expressed as a fraction of a day. Sub-day units are
-# preserved as fractions so timestamp filters (query/runs) get hour/minute
-# precision instead of silently rounding up to a whole day.
-_SINCE_UNIT_DAYS: dict[str, float] = {
-    "s": 1 / 86400, "sec": 1 / 86400, "secs": 1 / 86400, "second": 1 / 86400, "seconds": 1 / 86400,
-    "m": 1 / 1440, "min": 1 / 1440, "mins": 1 / 1440, "minute": 1 / 1440, "minutes": 1 / 1440,
-    "h": 1 / 24, "hr": 1 / 24, "hrs": 1 / 24, "hour": 1 / 24, "hours": 1 / 24,
-    "d": 1.0, "day": 1.0, "days": 1.0,
-    "w": 7.0, "wk": 7.0, "wks": 7.0, "week": 7.0, "weeks": 7.0,
-}  # fmt: skip
-
-_SINCE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]*)")
-
-
-def _parse_since(since: str | None) -> float | None:
-    """Parse a --since value into a number of days (float; None = no filter).
-
-    Accepts compact forms (``90s``, ``30m``, ``2h``, ``7d``, ``2w``), a bare
-    number (interpreted as days for backward compatibility — ``30`` == ``30d``),
-    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``), and
-    ``all`` (no filter). Sub-day windows are returned as fractions of a day, so
-    timestamp filters (``query``, ``runs``) get hour/minute precision rather than
-    rounding up to a whole day. The unit ``m`` means *minutes*.
-    """
-    if not since:
-        return None
-    s = since.strip().lower()
-    if s == "all":
-        return None
-
-    # Try direct match first
-    match = _SINCE_RE.fullmatch(s)
-    if not match and s.endswith("ago"):
-        # Try after stripping trailing "ago" (handles "2 hours ago", "1d ago")
-        stripped = s[:-3].strip()
-        match = _SINCE_RE.fullmatch(stripped)
-
-    if match:
-        value = float(match.group(1))
-        unit = match.group(2)
-        if unit == "":
-            return value  # bare number == days (back-compat)
-        if unit in _SINCE_UNIT_DAYS:
-            return value * _SINCE_UNIT_DAYS[unit]
-    raise click.BadParameter(
-        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', or 'all')",
-        param_hint="'--since'",
-    )
-
-
-def _fmt_since(since_days: float | None) -> str:
-    """Format a *since_days* value (float days) for user-facing messages.
-
-    Converts raw floats like ``0.08333`` into ``"2 hours"`` so that sub-day
-    windows display readably.
-    """
-    if since_days is None:
-        return "all time"
-
-    seconds = since_days * 86400
-    if seconds < 120:  # less than 2 minutes
-        return f"{int(round(seconds))} seconds"
-    if seconds < 3600:  # less than 1 hour → minutes
-        return f"{int(round(seconds / 60))} minutes"
-    if seconds < 86400:  # less than 1 day → hours
-        return f"{int(round(seconds / 3600))} hours"
-
-    # Days — show as integer when whole, otherwise one decimal
-    if since_days == int(since_days):
-        return f"{int(since_days)} days"
-    return f"{since_days:.1f} days"
 
 
 def _record_timestamp_sort_key(record: SessionRecord) -> tuple[int, float | str]:
@@ -982,49 +882,38 @@ def _merge_into_keeper(
     return filled
 
 
-@click.group(invoke_without_command=True)
-@click.option(
-    "--sessions-dir",
-    type=click.Path(path_type=Path),  # type: ignore[type-var]
-    default=None,
-    help="Path to sessions directory (default: ~/.local/share/gptme-sessions/)",
-)
-@click.pass_context
-def cli(ctx: click.Context, sessions_dir: Path | None) -> None:
-    """Session tracking and analytics for agents. Supports trajectories from gptme, Claude Code, Codex, and Copilot."""
-    ctx.ensure_object(dict)
-    ctx.obj["sessions_dir"] = sessions_dir
-    if ctx.invoked_subcommand is None:
-        _unsync_window = 14  # days to scan for unsynced sessions
-        _default_since = 30  # default stats window
-        store = SessionStore(sessions_dir=sessions_dir)
-        records = store.load_all(include_archives=True)
+def _show_default_summary(sessions_dir: Path | None) -> None:
+    """Render the default top-level summary when invoked with no subcommand."""
+    _unsync_window = 14  # days to scan for unsynced sessions
+    _default_since = 30  # default stats window
+    store = SessionStore(sessions_dir=sessions_dir)
+    records = store.load_all(include_archives=True)
 
-        # Default to last 30 days for top-level stats
-        recent = store.query(since_days=_default_since)
-        s = store.stats(recent)
-        if s.get("total", 0) == 0:
-            if records:
-                # Records exist but all fall outside the default window
-                click.echo(
-                    f"No records in the last {_default_since} days. "
-                    "Use 'gptme-sessions stats --since all' for all-time data."
-                )
-            else:
-                _show_discovery_fallback()
-        else:
+    # Default to last 30 days for top-level stats
+    recent = store.query(since_days=_default_since)
+    s = store.stats(recent)
+    if s.get("total", 0) == 0:
+        if records:
+            # Records exist but all fall outside the default window
             click.echo(
-                f"Last {_default_since} days (use 'gptme-sessions stats --since all' for all-time):\n"
+                f"No records in the last {_default_since} days. "
+                "Use 'gptme-sessions stats --since all' for all-time data."
             )
-            format_stats(s)
-            unsynced = _count_unsynced(store, records=records, since_days=_unsync_window)
-            if unsynced > 0:
-                click.echo(
-                    f"\nTip: {unsynced} new session(s) available in the last {_unsync_window} days. "
-                    "Run 'gptme-sessions sync' to import."
-                )
-            else:
-                click.echo("\nTip: Run 'gptme-sessions sync' to keep the store up to date.")
+        else:
+            _show_discovery_fallback()
+    else:
+        click.echo(
+            f"Last {_default_since} days (use 'gptme-sessions stats --since all' for all-time):\n"
+        )
+        format_stats(s)
+        unsynced = _count_unsynced(store, records=records, since_days=_unsync_window)
+        if unsynced > 0:
+            click.echo(
+                f"\nTip: {unsynced} new session(s) available in the last {_unsync_window} days. "
+                "Run 'gptme-sessions sync' to import."
+            )
+        else:
+            click.echo("\nTip: Run 'gptme-sessions sync' to keep the store up to date.")
 
 
 # -- Shared filter options for query/stats/export ----------------------------
@@ -2177,156 +2066,6 @@ def dedup(
 # -- discover ----------------------------------------------------------------
 
 
-@cli.command()
-@click.option(
-    "--harness",
-    type=click.Choice(DISCOVERY_HARNESS_CHOICES),
-    default=None,
-    help="Limit to a specific harness (default: all)",
-)
-@click.option("--since", default="7d", help="How far back to scan (e.g. 7d, 30d). Default: 7d")
-@click.option(
-    "--signals", is_flag=True, help="Extract and display productivity signals for each session"
-)
-@click.option("--unsynced", is_flag=True, help="Show only sessions not yet imported into the store")
-@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
-@click.option(
-    "--root",
-    "root_specs",
-    multiple=True,
-    metavar="HARNESS=PATH",
-    help="Scan PATH (globs ok) instead of HARNESS's default log root; repeatable. "
-    "Default roots follow env vars: " + ROOT_ENV_HELP,
-)
-@click.pass_context
-def discover(
-    ctx: click.Context,
-    harness: str | None,
-    since: str,
-    signals: bool,
-    unsynced: bool,
-    as_json: bool,
-    root_specs: tuple[str, ...],
-) -> None:
-    """Discover trajectories from gptme, Claude Code, Codex, Copilot, and Pi.
-
-    Shows a sync-status indicator for each session:
-    [S] already imported into the store, [ ] not yet synced.
-    Use --unsynced to list only sessions pending import.
-    """
-    roots = _parse_roots(root_specs)
-    since_days = _parse_since(since) or 7
-    today = date.today()
-    # Discovery scans whole-day session dirs; round sub-day windows up to a day.
-    start = today - timedelta(days=math.ceil(since_days))
-
-    discovered: list[dict] = []
-    for name, date_key in _DISCOVER_DATE_KEYS:
-        if harness not in (None, name):
-            continue
-        for p in discover_harness_sessions(name, start, today, roots.get(name)):
-            if name == "gptme":
-                jsonl = p / "conversation.jsonl"
-                p = jsonl if jsonl.exists() else p
-            discovered.append(
-                {
-                    "harness": name,
-                    "path": str(p),
-                    "session_date": session_date_from_path(date_key, p),
-                }
-            )
-
-    # Sort chronologically across all harnesses; entries without a date sort last.
-    discovered.sort(key=lambda e: e.get("session_date") or date.max)
-
-    # Mark each entry as synced or not by cross-referencing the store.
-    # Normalize paths so symlinks/relative paths don't cause false mismatches.
-    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
-    records = store.load_all()
-    existing_paths = _existing_session_paths(records)
-    for entry in discovered:
-        entry["synced"] = _normalize_session_path(entry["path"]) in existing_paths
-
-    total_discovered = len(discovered)
-
-    # Apply --unsynced filter before signal extraction (avoid wasted work).
-    if unsynced:
-        discovered = [e for e in discovered if not e["synced"]]
-
-    # Optionally enrich with signals
-    if signals:
-        for entry in discovered:
-            try:
-                result = extract_from_path(Path(entry["path"]))
-                entry["grade"] = result["grade"]
-                entry["productive"] = result["productive"]
-                entry["tool_calls"] = sum(result["tool_calls"].values())
-                entry["git_commits"] = len(result["git_commits"])
-                entry["error_count"] = result["error_count"]
-            except Exception as exc:  # noqa: BLE001
-                entry["signals_error"] = str(exc)
-
-    if as_json:
-        # Always emit a wrapper object so the schema is consistent regardless
-        # of whether --unsynced is used.  Consumers can always read
-        # ``output["sessions"]`` without branching on the flag.
-        # ``total_discovered`` lets callers distinguish "nothing found in
-        # window" (total_discovered=0, sessions=[]) from "all already synced"
-        # (total_discovered>0, sessions=[]) when --unsynced is active.
-        click.echo(
-            json.dumps(
-                {"sessions": discovered, "total_discovered": total_discovered},
-                indent=2,
-                default=str,
-            )
-        )
-    else:
-        if not discovered:
-            if unsynced and total_discovered > 0:
-                click.echo(
-                    f"All {total_discovered} session(s) in the last {_fmt_since(since_days)} are already synced."
-                )
-            else:
-                click.echo(f"No sessions found in the last {_fmt_since(since_days)}.")
-            return
-        harness_width = max(len(e["harness"]) for e in discovered)
-        for entry in discovered:
-            path_str = entry["path"]
-            harness_str = entry["harness"].ljust(harness_width)
-            sync_flag = "S" if entry["synced"] else " "
-            date_str = str(entry["session_date"]) if entry.get("session_date") else "????"
-            if signals and "grade" in entry:
-                grade = entry["grade"]
-                prod = "+" if entry["productive"] else "-"
-                tools = entry["tool_calls"]
-                commits = entry["git_commits"]
-                errors = entry["error_count"]
-                click.echo(
-                    f"[{sync_flag}][{prod}] {date_str}  {harness_str}  grade={grade:.2f}"
-                    f"  tools={tools} commits={commits} errors={errors}"
-                    f"  {path_str}"
-                )
-            elif "signals_error" in entry:
-                click.echo(
-                    f"[{sync_flag}][?] {date_str}  {harness_str}"
-                    f"  (signals error: {entry['signals_error']})  {path_str}"
-                )
-            else:
-                click.echo(f"[{sync_flag}]   {date_str}  {harness_str}  {path_str}")
-        if unsynced:
-            synced_skipped = total_discovered - len(discovered)
-            footer = (
-                f" ({total_discovered} total, {synced_skipped} already synced)"
-                if synced_skipped
-                else ""
-            )
-        else:
-            unsynced_count = sum(1 for e in discovered if not e["synced"])
-            synced_count = len(discovered) - unsynced_count
-            footer = f", {synced_count} synced, {unsynced_count} pending"
-        click.echo(f"\n{len(discovered)} session(s) found ({start} to {today})" + footer)
-
-
 # -- signals -----------------------------------------------------------------
 
 
@@ -2481,91 +2220,6 @@ def signals(
 
 
 # -- transcript --------------------------------------------------------------
-
-
-@cli.command()
-@click.argument("path", type=click.Path(path_type=Path))  # type: ignore[type-var]
-@click.option("--json", "as_json", is_flag=True, help="Output as JSON (default: human-readable)")
-@click.option(
-    "--messages-only",
-    is_flag=True,
-    help="Output only the messages array (implies --json)",
-)
-@click.option(
-    "--include-reasoning",
-    is_flag=True,
-    help="Include recorded thinking or Codex summaries. May contain private text.",
-)
-def transcript(path: Path, as_json: bool, messages_only: bool, include_reasoning: bool) -> None:
-    """Read a trajectory file and output a normalized session transcript.
-
-    PATH is a gptme session directory or a JSONL file from gptme,
-    Claude Code, Codex, Pi, agy, Grok or Copilot. The format is auto-detected.
-
-    Use --json for the full stable machine-readable contract (schema_version,
-    session metadata, and messages array). Use --messages-only for just the
-    messages array (useful for piping into other tools).
-
-    The JSON output is a stable, versioned contract (schema_version=1) that
-    external consumers can depend on across harness updates.
-    """
-    from .transcript import read_transcript
-
-    if not path.is_file() and not (path / "conversation.jsonl").is_file():
-        raise click.BadParameter(
-            f"{path} not found or missing conversation.jsonl", param_hint="'PATH'"
-        )
-
-    try:
-        t = read_transcript(path, include_reasoning=include_reasoning)
-    except PermissionError:
-        raise click.ClickException(f"cannot read {path}: permission denied")
-    except UnicodeDecodeError:
-        raise click.ClickException(f"{path} contains non-UTF-8 content")
-
-    if messages_only:
-        click.echo(json.dumps([m.to_dict() for m in t.messages], indent=2))
-        return
-
-    if as_json:
-        click.echo(t.to_json())
-        return
-
-    # Human-readable summary
-    click.echo(f"Harness:      {t.harness}")
-    click.echo(f"Session ID:   {t.session_id}")
-    if t.session_name:
-        click.echo(f"Session name: {t.session_name}")
-    if t.project:
-        click.echo(f"Project:      {t.project}")
-    if t.model:
-        click.echo(f"Model:        {t.model}")
-    if t.started_at:
-        click.echo(f"Started at:   {t.started_at}")
-    if t.last_activity:
-        click.echo(f"Last activity: {t.last_activity}")
-    if t.file_modified_at:
-        click.echo(f"File modified: {t.file_modified_at} (no message timestamps)")
-    click.echo(f"Messages:     {len(t.messages)}")
-    click.echo(f"Capabilities: {', '.join(t.capabilities) or 'none'}")
-    click.echo(f"Schema:       v{t.schema_version}")
-
-    if t.messages:
-        click.echo("\nTranscript (first 5 messages):")
-        for msg in t.messages[:5]:
-            ts_str = f"[{msg.timestamp[:19]}] " if msg.timestamp else ""
-            if msg.tool_name:
-                click.echo(
-                    f"  {ts_str}{msg.role} → {msg.tool_name}({json.dumps(msg.tool_input or {})})"
-                )
-            elif msg.role == "tool_result":
-                content_preview = (msg.content or "")[:80].replace("\n", "\\n")
-                err_flag = " [ERROR]" if msg.is_error else ""
-                click.echo(f"  {ts_str}tool_result{err_flag}: {content_preview}")
-            else:
-                content_preview = (msg.content or "")[:80].replace("\n", "\\n")
-                label = "reasoning" if msg.is_reasoning else msg.role
-                click.echo(f"  {ts_str}{label}: {content_preview}")
 
 
 @cli.command()
@@ -4084,150 +3738,6 @@ def cost(
 
 
 @cli.command()
-@click.argument("query")
-@click.option(
-    "--days",
-    type=int,
-    default=None,
-    help="Only sessions from the last N days (default: all with an index, 30 without)",
-)
-@click.option(
-    "--harness",
-    type=click.Choice(["gptme", "claude-code", "codex", "copilot", "pi", "agy"]),
-    default=None,
-    help="Limit to a specific harness",
-)
-@click.option("--max-results", default=10, show_default=True, help="Max sessions to return")
-@click.option("--case-sensitive", is_flag=True, help="Case-sensitive search (implies --scan)")
-@click.option("--no-snippets", is_flag=True, help="Show only session IDs, no text excerpts")
-@click.option("--json", "as_json", is_flag=True, help="Output JSON instead of formatted text")
-@click.option(
-    "--file", "file_path", default=None, help="Only show sessions that touched this file path"
-)
-@click.option(
-    "--role",
-    type=click.Choice(["user", "assistant", "system", "tool_result"]),
-    default=None,
-    help="Only match turns with this role (needs the index)",
-)
-@click.option("--scan", is_flag=True, help="Ignore the index and scan transcripts for a substring")
-def search(
-    query: str,
-    days: int | None,
-    harness: str | None,
-    max_results: int,
-    case_sensitive: bool,
-    no_snippets: bool,
-    as_json: bool,
-    file_path: str | None,
-    role: str | None,
-    scan: bool,
-) -> None:
-    """Search session transcripts for a query string.
-
-    With an index (see 'gptme-sessions index') this is ranked full-text search
-    over all indexed sessions: every word must occur in the same turn, and
-    "quoted phrases" match in order. Each excerpt carries a citation
-    (<session_id>:<seq>) that 'gptme-sessions read' accepts.
-
-    Without one, or with --scan or --case-sensitive, it is a substring scan of
-    the last 30 days, ranked by recency then hit count.
-
-    Use --file to narrow results to sessions that touched a specific file:
-
-        gptme-sessions search "module not found" --days 30
-        gptme-sessions search "refactor" --file src/mymodule.py
-    """
-    from .search import search_sessions, strip_controls
-    from .session_index import IndexMissing, search_index
-
-    results = None
-    if not (scan or case_sensitive):
-        try:
-            found = search_index(
-                query,
-                harness=harness,
-                days=days,
-                max_results=max_results,
-                role=role,
-                file_path=file_path,
-            )
-        except IndexMissing as exc:
-            if role:
-                raise click.ClickException(str(exc))
-            click.echo(f"{exc} (scanning instead)", err=True)
-        else:
-            results = found.results
-            click.echo(
-                f"Searched the index for {query!r} (updated {found.updated_at or 'never'})",
-                err=True,
-            )
-            if found.partial:
-                click.echo("No turn has every term; showing partial matches.", err=True)
-    elif role:
-        raise click.UsageError("--role needs the index; drop --scan/--case-sensitive")
-
-    if results is None:
-        days = 30 if days is None else days
-        msg = f"Searching {days}-day window for: {query!r}"
-        if file_path:
-            msg += f" (filtered to sessions touching {file_path!r})"
-        click.echo(msg, err=True)
-        results = search_sessions(
-            query=query,
-            harness=harness,
-            days=days,
-            max_results=max_results,
-            case_sensitive=case_sensitive,
-            file_path=file_path,
-        )
-
-    if as_json:
-        import dataclasses
-
-        click.echo(
-            json.dumps(
-                [
-                    {
-                        "session_id": r.session_id,
-                        "harness": r.harness,
-                        "path": r.path,
-                        "hit_count": r.hit_count,
-                        "started_at": r.started_at.isoformat() if r.started_at else None,
-                        "summary": r.summary,
-                        "snippets": [dataclasses.asdict(s) for s in r.snippets],
-                    }
-                    for r in results
-                ],
-                indent=2,
-            )
-        )
-        return
-
-    if not results:
-        click.echo("No sessions found.")
-        return
-
-    click.echo(f"\nFound {len(results)} session(s):\n")
-    for r in results:
-        harness_label = f"[{r.harness}]"
-        header = f"  {r.display_date}  {harness_label}  {r.session_id}  ({r.hit_count} hit(s))"
-        click.echo(strip_controls(header))
-        if r.summary:
-            # Strip terminal control characters to prevent ANSI injection from
-            # untrusted session file content (e.g. crafted escape sequences).
-            # Summary is shown regardless of --no-snippets; it is a concise
-            # session description, not a text excerpt around the search match.
-            click.echo(f"    {strip_controls(r.summary)}")
-        if not no_snippets:
-            for s in r.snippets:
-                role_label = s.role.upper()[:4]
-                cite = f"{s.citation}  " if s.citation else ""
-                click.echo(strip_controls(f"    {cite}[{role_label}] {s.text}"))
-        click.echo()
-
-
-@cli.command()
 @click.argument("path_or_ref")
 @click.option("--line", type=int, default=None, help="Blame a single line (file path only)")
 @click.option(
@@ -4463,40 +3973,6 @@ def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> 
             click.echo(f"skipped {result['skipped_duplicate']} already-archived record(s)")
         for month, count in sorted(by_month.items()):
             click.echo(f"  {month}: {count}")
-
-
-for _command in index_commands:
-    cli.add_command(_command)
-
-
-from .prompt_cli import prompts_cmd  # noqa: E402
-from .reasoning_cli import reasoning_cmd  # noqa: E402
-from .wake_summary import wake_signals_cmd  # noqa: E402
-from .workflow_cli import asks_cmd, cadence_cmd  # noqa: E402
-
-cli.add_command(prompts_cmd)
-cli.add_command(reasoning_cmd)
-cli.add_command(wake_signals_cmd)
-cli.add_command(asks_cmd)
-cli.add_command(cadence_cmd)
-
-
-def main() -> int:
-    """Entry point for console_scripts (backward-compatible wrapper).
-
-    Uses standalone_mode=False so Click returns instead of calling sys.exit(),
-    preserving the return-code contract expected by callers and tests.
-    """
-    try:
-        result = cli(standalone_mode=False)
-        if isinstance(result, int):
-            return result
-    except SystemExit as e:
-        return int(e.code) if e.code else 0
-    except click.exceptions.ClickException as e:
-        e.show()
-        return e.exit_code
-    return 0
 
 
 if __name__ == "__main__":

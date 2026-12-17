@@ -57,7 +57,7 @@ test = [
 ]
 
 [project.scripts]
-gptme-sessions = "gptme_sessions.cli:main"
+gptme-sessions = "gptme_sessions.reader_cli:main"
 
 [build-system]
 requires = ["hatchling"]
