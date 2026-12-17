@@ -101,7 +101,10 @@ _RAW_PATTERNS: list[tuple[str, int, str, str]] = [
     ("enthusiasm", 3, r"\bgreat question\b", "great question"),
     ("enthusiasm", 3, r"\bI(?:'d| would) be (?:happy|glad) to\b", "I'd be happy to"),
     ("enthusiasm", 2, r"\bI hope this helps\b", "I hope this helps"),
-    ("enthusiasm", 2, r"\bdive (?:in|into)\b", "dive in"),
+    # Exclude "deep dive"/"deep-dive into": those are the `deep dive` tell and
+    # would otherwise be charged twice for one phrase (the spans partially
+    # overlap, so containment-based de-duplication cannot see it).
+    ("enthusiasm", 2, r"(?<!deep )(?<!deep-)\bdive (?:in|into)\b", "dive in"),
     # --- Canned conclusions ---
     ("conclusion", 2, r"\bin conclusion\b", "in conclusion"),
     ("conclusion", 2, r"\bin summary\b", "in summary"),
@@ -308,12 +311,14 @@ def _prose_word_count(text: str) -> int:
 
 
 # A nested variant is the same tell matched twice: a phrase and its own longer
-# form ("here's what" inside "here's what I mean"). Wide constructions such as
-# negative parallelism (`.{1,40}?` bodies) also contain independent tells
-# ("robust" inside "it's not just robust, it's"), which are separate smells and
-# must stay charged. Only near-identical nesting is collapsed, so the longer
-# match may add at most this many words.
-_NESTED_VARIANT_MAX_EXTRA_WORDS = 3
+# form ("here's what" inside "here's what I mean", "tapestry" inside
+# "tapestry of"). Wide constructions such as negative parallelism (`.{1,40}?`
+# bodies) also contain independent tells ("robust" inside "it's not just
+# robust, it's"), which are separate smells and must stay charged. The
+# discriminator is therefore structural, not a word budget: a variant extends
+# the inner phrase at one of its ends, so the container starts or ends with the
+# inner text. A tell sitting in the *middle* of a construction is independent,
+# however few words the construction adds.
 
 
 def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
@@ -322,11 +327,11 @@ def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
     Patterns overlap by design: a phrase and its own longer form can both match
     the same words ("here's what" and "here's what I mean"). Counting both
     charges the writer twice for one tell, so a match fully contained in an
-    already-kept match that adds at most `_NESTED_VARIANT_MAX_EXTRA_WORDS` words
-    is discarded. The higher-weight (then longer) match wins; identical spans
-    keep the first-seen pattern. Wider overlapping matches are kept: a distinct
-    tell inside a parallelism body is a separate smell, and stacked tells should
-    score higher, not lower.
+    already-kept match that is that match's prefix or suffix is discarded. The
+    higher-weight (then longer) match wins; identical spans keep the first-seen
+    pattern. Wider overlapping matches are kept: a distinct tell inside a
+    parallelism body is a separate smell, and stacked tells should score higher,
+    not lower.
 
     Returns (category, label, weight, count) tuples in `_COMPILED` order.
     """
@@ -343,7 +348,6 @@ def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
     # kept match (long repetitive journals used to cost O(M^2)).
     starts: list[int] = []
     ends: list[int] = []
-    words: list[int] = []
     prefix_max_end: list[int] = []
     counts: dict[tuple[str, str, int], int] = {}
 
@@ -351,12 +355,14 @@ def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
         idx = bisect.bisect_right(starts, start)
         if idx == 0 or prefix_max_end[idx - 1] < end:
             return False
-        # A container exists; walk back to it (containers are rare).
+        inner = text[start:end].lower()
+        # Containers are rare; walk back through the ones that span this match.
         for j in range(idx - 1, -1, -1):
-            if ends[j] >= end:
-                return (words[j] - len(_WORD.findall(text[start:end]))) <= (
-                    _NESTED_VARIANT_MAX_EXTRA_WORDS
-                )
+            if ends[j] < end:
+                continue
+            outer = text[starts[j] : ends[j]].lower()
+            if outer.startswith(inner) or outer.endswith(inner):
+                return True
         return False
 
     # Strongest first (higher weight, then longer span), so containment keeps the
@@ -367,7 +373,6 @@ def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
         pos = bisect.bisect_left(starts, start)
         starts.insert(pos, start)
         ends.insert(pos, end)
-        words.insert(pos, len(_WORD.findall(text[start:end])))
         prefix_max_end.insert(pos, max(end, prefix_max_end[pos - 1] if pos else end))
         # Later entries' prefix max may now be stale; repair the suffix.
         for j in range(pos + 1, len(prefix_max_end)):

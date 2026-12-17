@@ -155,6 +155,36 @@ def test_stacked_tells_inside_parallelism_stay_charged():
     assert "seamless" in labels
 
 
+def test_short_parallelism_body_keeps_inner_tell():
+    """A distinct tell inside a short parallelism body stays charged.
+
+    The nesting test must not depend on how many words the outer construction
+    happens to add: "not only robust but" and "not only robust but also" are
+    the same sentence shape and must score the same.
+    """
+    for text in (
+        "It's not only robust but scalable.",
+        "It's not only robust but also scalable.",
+        "Not only showcases but ships.",
+    ):
+        labels = {h["label"] for h in detect_smells(text)["hits"]}
+        assert "not only X but also Y" in labels, text
+        assert labels & {"robust", "showcase"}, text
+
+
+def test_partial_overlap_charged_once():
+    """ "deep dive into" is one jargon tell, not "deep dive" + "dive into"."""
+    report = detect_smells("We should take a deep dive into the cache.")
+    labels = [h["label"] for h in report["hits"]]
+    assert labels.count("deep dive") == 1
+    assert "dive in" not in labels
+    assert report["total_hits"] == 1
+
+    # The plain form is still detected.
+    assert "dive in" in {h["label"] for h in detect_smells("Let's dive into the cache.")["hits"]}
+    assert "dive in" in {h["label"] for h in detect_smells("Let's dive in.")["hits"]}
+
+
 def test_short_status_note_is_not_staccato():
     """A terse status note has no lexical tells and must not hit the score ceiling."""
     text = "Tests pass. CI is green. Merged the PR."
