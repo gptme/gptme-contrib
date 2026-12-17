@@ -237,6 +237,29 @@ def test_abbreviations_do_not_split_sentences():
     assert len(_split_sentences("Dr. Smith wrote it. It shipped.")) == 2
 
 
+def test_sentence_ending_in_no_still_splits():
+    """'no.' is an ordinary word, not an abbreviation that swallows the next sentence."""
+    from gptme_sessions.smell import _count_staccato_runs, _split_sentences
+
+    text = "The answer was no. We tried again. It failed."
+    assert _split_sentences(text) == ["The answer was no.", "We tried again.", "It failed."]
+    assert _count_staccato_runs(text) == 1
+
+
+def test_hard_wrapped_list_item_continuation_is_not_prose():
+    """Indented continuation lines of a bullet/numbered item are list content."""
+    from gptme_sessions.smell import _count_staccato_runs, _prose_blocks
+
+    bullet = "- Fixed the cursor.\n  Tests pass. CI is green. Merged the PR."
+    assert _prose_blocks(bullet) == []
+    assert _count_staccato_runs(bullet) == 0
+    numbered = "1. Fixed the cursor.\n   Tests pass. CI is green. Merged the PR."
+    assert _count_staccato_runs(numbered) == 0
+    # Unindented prose after a blank line is prose again.
+    after = bullet + "\n\nTests pass. CI is green. Merged the PR."
+    assert _count_staccato_runs(after) == 1
+
+
 def test_repeated_hits_are_all_counted():
     """The overlap lookup must not drop non-overlapping repeats of one pattern."""
     report = detect_smells("delve " * 200)

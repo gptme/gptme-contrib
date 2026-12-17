@@ -202,7 +202,6 @@ _ABBREVIATIONS = frozenset(
         "cf",
         "approx",
         "fig",
-        "no",
         "al",
         "dr",
         "mr",
@@ -244,14 +243,16 @@ def _split_sentences(prose: str) -> list[str]:
 def _prose_blocks(text: str) -> list[list[str]]:
     """Split text into blocks of contiguous prose lines.
 
-    Code fences (backtick or tilde, any length), headings, list items,
-    blockquotes, tables and blank lines end a block. Cadence streaks do not
+    Code fences (backtick or tilde, any length), headings, list items (with
+    their indented continuation lines), blockquotes, tables and blank lines end
+    a block. Cadence streaks do not
     cross a block boundary: a heading-separated journal where every section is
     one sentence must not read as one run of clipped sentences.
     """
     blocks: list[list[str]] = []
     current: list[str] = []
     fence: tuple[str, int] | None = None
+    in_item = False  # inside a list item / quote: indented lines continue it
     for line in text.splitlines():
         stripped = line.strip()
         fence_match = _FENCE.match(line)
@@ -273,7 +274,11 @@ def _prose_blocks(text: str) -> list[list[str]]:
             if current:
                 blocks.append(current)
                 current = []
+            in_item = bool(stripped)
             continue
+        if in_item and line[0] in " \t":
+            continue  # hard-wrapped continuation of the previous list item
+        in_item = False
         current.append(stripped)
     if current:
         blocks.append(current)
