@@ -10,6 +10,7 @@ and dispatches to extract_signals_grok / extract_usage_grok.
 from __future__ import annotations
 
 import os
+import pytest
 
 from gptme_sessions.signals import (
     _detect_format,
@@ -814,3 +815,23 @@ def test_task_outputs_without_ids_remain_distinct_failures():
     ]
 
     assert extract_signals_grok(msgs)["error_count"] == 2
+
+
+def test_extract_usage_grok_takes_reported_cost_from_end_record():
+    # Shape of a real grok-build session: a large cache-read share, which the
+    # token-price estimate bills at the full input rate (26.56 instead of 2.66).
+    end = _end_record(input_tokens=366491, output_tokens=70641, model="grok-4.6-build")
+    end["usage"]["cache_read_input_tokens"] = 12701312
+    end["total_cost_usd"] = 2.6632778
+    usage = extract_usage_grok([_available_commands(), end])
+    assert usage["cost"] == 2.6632778
+    assert usage["cache_read_tokens"] == 12701312
+
+
+@pytest.mark.parametrize("bad", [None, True, -1.0, float("nan"), "2.66"])
+def test_extract_usage_grok_ignores_invalid_reported_cost(bad):
+    end = _end_record()
+    if bad is not None:
+        end["total_cost_usd"] = bad
+    usage = extract_usage_grok([_available_commands(), end])
+    assert "cost" not in usage
