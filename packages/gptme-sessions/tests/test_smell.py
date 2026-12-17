@@ -138,6 +138,82 @@ def test_tapestry_of_does_not_double_count_tapestry():
     assert "tapestry" not in labels
 
 
+def test_nested_variant_charged_once():
+    """A phrase and its longer form are one tell, not two."""
+    report = detect_smells("Here's what I mean: the cache is fine.")
+    labels = [h["label"] for h in report["hits"]]
+    assert "here's what I mean" in labels
+    assert "here's why/what/how" not in labels
+
+
+def test_stacked_tells_inside_parallelism_stay_charged():
+    """A wide parallelism match must not swallow the independent tells inside it."""
+    report = detect_smells("It's not just robust, it's seamless.")
+    labels = {h["label"] for h in report["hits"]}
+    assert "it's not just X, it's Y" in labels
+    assert "robust" in labels
+    assert "seamless" in labels
+
+
+def test_short_status_note_is_not_staccato():
+    """A terse status note has no lexical tells and must not hit the score ceiling."""
+    text = "Tests pass. CI is green. Merged the PR."
+    report = detect_smells(text)
+    assert "staccato" not in report["by_category"]
+    assert report["weighted_score"] < 50
+
+
+def test_staccato_cadence_flagged_in_long_prose():
+    """A clipped passage inside a real journal still registers once."""
+    text = (
+        "The first paragraph explains the change in enough words to sound like "
+        "ordinary engineering prose about a cache fix. "
+        * 6
+        + "It had no preference for symmetry. No aesthetic prior. No instinct to "
+        "preserve harmony. "
+        + "Then the closing paragraph returns to ordinary sentences of a normal length."
+    )
+    report = detect_smells(text)
+    assert report["by_category"].get("staccato") == 1
+
+
+def test_section_boundaries_reset_staccato_streak():
+    """One-sentence sections must not be joined into a run of clipped sentences."""
+    from gptme_sessions.smell import _count_staccato_runs
+
+    text = "## Work\nFixed pagination.\n\n## Tests\nAdded coverage.\n\n## Next\nReview tomorrow."
+    assert _count_staccato_runs(text) == 0
+
+
+def test_tilde_and_nested_fences_are_excluded_from_prose():
+    """Tilde fences and four-backtick examples must not be scanned as prose."""
+    from gptme_sessions.smell import _count_staccato_runs
+
+    tilde = "~~~text\nStarted. Connected. Finished. Started. Connected. Finished.\n~~~"
+    nested = (
+        "````markdown\n```\nStarted. Connected. Finished. Started. Connected. Finished.\n```\n````"
+    )
+    assert _count_staccato_runs(tilde) == 0
+    assert _count_staccato_runs(nested) == 0
+
+
+def test_abbreviations_do_not_split_sentences():
+    """'e.g.' / 'vs.' must not manufacture short sentence fragments."""
+    from gptme_sessions.smell import _split_sentences
+
+    assert _split_sentences("Use the cached index, e.g. the offset map, on every request.") == [
+        "Use the cached index, e.g. the offset map, on every request."
+    ]
+    assert len(_split_sentences("Dr. Smith wrote it. It shipped.")) == 2
+
+
+def test_repeated_hits_are_all_counted():
+    """The overlap lookup must not drop non-overlapping repeats of one pattern."""
+    report = detect_smells("delve " * 200)
+    delve = next(h for h in report["hits"] if h["label"] == "delve")
+    assert delve["count"] == 200
+
+
 def test_raw_pattern_count_covers_bob_table():
     from gptme_sessions.smell import _RAW_PATTERNS
 
