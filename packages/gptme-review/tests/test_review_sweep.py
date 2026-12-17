@@ -25,6 +25,7 @@ from gptme_review.sweep import (
     marker_state,
     needs_consensus_upgrade,
     pending_review_request,
+    round_cap_decline_reason,
     select_candidates,
     self_merge_eligible_from_marker,
     sweep_identity,
@@ -1606,6 +1607,71 @@ def test_round_cap_adjudication_is_not_offered_twice_in_a_streak() -> None:
     found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
     assert found is not None and "unreviewable" in found[0]
     assert "round_cap_adjudication" not in found[0]
+
+
+@pytest.mark.parametrize(
+    "mergeability, reason",
+    [
+        ({}, "mergeability unavailable"),
+        ({"mergeable": "UNKNOWN", "statusCheckRollup": []}, "mergeable=UNKNOWN"),
+        ({"mergeable": "CONFLICTING"}, "mergeable=CONFLICTING"),
+        ({"mergeable": "MERGEABLE", "statusCheckRollup": []}, "no checks"),
+        (
+            {
+                "mergeable": "MERGEABLE",
+                "statusCheckRollup": [
+                    {"name": "ok", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"name": "lint", "status": "IN_PROGRESS"},
+                    {"context": "ci/x", "state": "FAILURE"},
+                ],
+            },
+            "checks not green: lint, ci/x",
+        ),
+    ],
+)
+def test_round_cap_decline_reason_names_the_blocker(
+    mergeability: dict, reason: str
+) -> None:
+    assert round_cap_decline_reason(mergeability) == reason
+
+
+def test_declined_round_cap_adjudication_records_why() -> None:
+    host = _carried_review_host(
+        {
+            "consensus": {},
+            "unreviewable": {"sha": "old-head", "reason": "review_round_cap"},
+        }
+    )
+    host.review_only = False
+    host.mergeability = {"mergeable": "UNKNOWN", "statusCheckRollup": []}
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert found is not None and "unreviewable" in found[0]
+    assert found[0]["round_cap_declined"] == "mergeable=UNKNOWN"
+
+
+def test_spent_round_cap_adjudication_records_why() -> None:
+    host = _carried_review_host(
+        {
+            "consensus": {},
+            "history": [{"sha": "c" * 12, "score": 2, "adjudicated": True}],
+            "unreviewable": {"sha": "old-head", "reason": "review_round_cap"},
+        }
+    )
+    host.review_only = True
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert found is not None
+    assert found[0]["round_cap_declined"] == "adjudication already spent in this streak"
+
+
+def test_other_unreviewable_reasons_record_no_decline() -> None:
+    host = _carried_review_host(
+        {
+            "consensus": {},
+            "unreviewable": {"sha": "old-head", "reason": "diff_too_large"},
+        }
+    )
+    found = select_candidates("o/r", _config(), host, NOW, dry_run=True)
+    assert found is not None and "round_cap_declined" not in found[0]
 
 
 @pytest.mark.parametrize(
