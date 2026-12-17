@@ -62,6 +62,13 @@ def reset_session_state() -> None:
     TAINTED_SESSIONS.clear()
 
 
+def call_unnamed_writes(target: str) -> tuple[str, ...]:
+    """The variables an unnamed write in *this* call may set (``source f``,
+    ``set -a``): the call's own later commands lean on them, so they count as
+    tainted for it, not only for the calls after it."""
+    return INHERITED_ENV if _UNKNOWN_EXPORT_RE.search(target) else ()
+
+
 def inherited_env_mentions(target: str) -> set[str]:
     """The variables ``target`` names other than as a plain read. Which one is
     named, not how it is written: that would be a model of every write syntax."""

@@ -72,6 +72,7 @@ from .session_taint import (
     INHERITED_ENV,
     TAINT_MARKER,
     TAINTED_SESSIONS,
+    call_unnamed_writes,
     inherited_env_mentions,
     taint_hint,
 )
@@ -677,7 +678,15 @@ def _config_taint(env: dict[str, str]) -> str | None:
     taint = env.get("GIT_CONFIG", "")
     if taint.startswith("<unresolved"):
         return taint
-    if any(_INSTEADOF_CONFIG_RE.match(arg) for arg in _env_config_args(env)[1::2]):
+    # Assignments are stored unexpanded: a count, key or parameter list that
+    # still needs shell expansion may name an insteadOf, so fail closed.
+    expands = any(
+        re.fullmatch(r"GIT_CONFIG_(COUNT|KEY_\d+|PARAMETERS)", k) and set("$`") & set(v)
+        for k, v in env.items()
+    )
+    if expands or any(
+        _INSTEADOF_CONFIG_RE.match(a) for a in _env_config_args(env)[1::2]
+    ):
         return _UNRESOLVED.format("GIT_CONFIG_* sets a url insteadOf rewrite")
     return None
 
@@ -985,11 +994,9 @@ def _git_repo_action(
             and _REMOTE_URL_CONFIG_RE.match(words[i + 1])
         ):
             url_override = True
-        if (
-            opt == "-c"
-            and i + 1 < len(words)
-            and _INSTEADOF_CONFIG_RE.match(words[i + 1])
-        ):
+        # ``-c name=value`` and ``--config-env name=VAR`` set the same key.
+        setting = value or (words[i + 1] if i + 1 < len(words) else "")
+        if opt in ("-c", "--config-env") and _INSTEADOF_CONFIG_RE.match(setting):
             env = {**env, "GIT_CONFIG": _UNRESOLVED.format("-c url insteadOf rewrite")}
         if opt == "-C" and i + 1 < len(words):
             where = _chdir(where, words[i + 1])
@@ -1825,7 +1832,9 @@ def _check_scope_inner(
     # reads nor adds to the shell session's taint.
     shell_call = tool_name != "gh"
     tainted: Collection[str] = (
-        TAINTED_SESSIONS.get(session, frozenset()) if shell_call else frozenset()
+        {*TAINTED_SESSIONS.get(session, ()), *call_unnamed_writes(target)}
+        if shell_call
+        else frozenset()
     )
     refs_token = _REFS_ENABLED.set(bool(scopes.get(_REFS_KEY)))
     try:
@@ -1902,6 +1911,8 @@ def _check_scope_inner(
                 # (``--body "a; b" -R x/y``) reads None: the quote-aware cut wins.
                 if plain_repo is not None and plain_repo != repo:
                     repo = _UNRESOLVED.format(f"cuts disagree: {repo} vs {plain_repo}")
+            if repo and "GIT_CONFIG" in tainted and scope_key == "force_push_repos":
+                repo = _UNRESOLVED.format(TAINT_MARKER.format("GIT_CONFIG"))
             if repo is None:
                 # Judging against ``base`` is only right if nothing moved
                 # the shell first; after a cd the directory is unknown.
