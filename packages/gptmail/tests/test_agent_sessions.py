@@ -1278,3 +1278,67 @@ def test_inbox_watch_follows_an_alias_moved_while_running(workspace: Path) -> No
     assert result.exit_code == 0, result.output
     assert _queued(workspace, "codex", "sess-9") == []
     assert len(_queued(workspace, "codex", "sess-10")) == 1
+
+
+def _watch_with_edits(workspace: Path, edit: object, *, sender: str, once: bool = True) -> Result:
+    """Start a watcher on an alias, run ``edit`` mid-run, then deliver one message."""
+    inbox = workspace / "messages" / "mailboxes" / "session-worker" / "inbox"
+
+    def _edit_then_deliver() -> None:
+        time.sleep(0.12)
+        edit()  # type: ignore[operator]
+        _write_msg(
+            inbox,
+            "20261217-000000-000001-peer1-hi.md",
+            sender=sender,
+            mailbox="session-worker",
+            message_id="msg-1",
+        )
+
+    thread = threading.Thread(target=_edit_then_deliver, daemon=True)
+    thread.start()
+    try:
+        args = ["inbox-watch", "--session", "worker", "--interval", "0.02", "--timeout", "1s"]
+        return CliRunner().invoke(agent, [*args, "--once"] if once else args)
+    finally:
+        thread.join(timeout=3.0)
+
+
+def test_inbox_watch_stops_queuing_after_the_alias_is_unregistered(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+
+    result = _watch_with_edits(
+        workspace,
+        lambda: CliRunner().invoke(agent, ["session", "unregister", "worker"]),
+        sender="peer1",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert _queued(workspace, "codex", "sess-9") == []
+
+
+def test_inbox_watch_applies_a_widened_allowlist_to_already_scanned_mail(
+    workspace: Path,
+) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace, allowed=["erik"])
+    inbox = workspace / "messages" / "mailboxes" / "session-worker" / "inbox"
+    # The watcher scans and filters this one before the allowlist is widened.
+    _write_msg(
+        inbox,
+        "20261217-000000-000002-peer1-early.md",
+        sender="peer1",
+        mailbox="session-worker",
+        message_id="msg-0",
+    )
+
+    def _widen() -> None:
+        args = ["session", "register", "worker", "--harness", "codex", "--session-id", "sess-9"]
+        CliRunner().invoke(agent, [*args, "--allowed-senders", "erik,peer1", "--force"])
+
+    result = _watch_with_edits(workspace, _widen, sender="erik")
+
+    assert result.exit_code == 0, result.output
+    senders = {str(rec.get("sender")) for rec in _queued(workspace, "codex", "sess-9")}
+    assert "peer1" in senders

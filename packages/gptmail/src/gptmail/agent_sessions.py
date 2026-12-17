@@ -1019,6 +1019,12 @@ def attach_session_commands(
                     f"Invalid session registration path for '{normalized_session}': {exc}"
                 ) from None
             if not (reg_path.exists() or reg_path.is_symlink()):
+                if adapters_target is not None:  # unregistered while running: stop queuing
+                    adapters_target = None
+                    _warn_once(
+                        "unregistered",
+                        f"Session '{normalized_session}' was unregistered; emitting events only.",
+                    )
                 return
             reg = get_session(messages_dir, normalized_session)
             try:
@@ -1042,6 +1048,8 @@ def attach_session_commands(
                     raise
                 _warn_once("reload", f"{exc.message} Keeping the previous registration.")
                 return
+            if new_allowed != allowed_set:
+                scanned_state.clear()  # files filtered under the old policy must be re-read
             allowed_set = new_allowed
             adapters_target = alias_target(reg)
             if adapters_target is None and startup:
@@ -1110,6 +1118,10 @@ def attach_session_commands(
             if not adapters_session_live(*adapters_target):
                 return
             for msg_id, event in list(awaiting_live.items()):
+                sender = str(event.get("from") or "").strip().lower()
+                if allowed_set is not None and sender not in allowed_set:
+                    awaiting_live.pop(msg_id, None)  # the alias policy now refuses it
+                    continue
                 try:
                     queue_event_in_adapters_inbox(messages_dir, *adapters_target, event)
                 except (PermissionError, ValueError) as exc:
