@@ -38,12 +38,19 @@ _READ_RE = re.compile(
     + r")\})"
 )
 # Writes whose target names never appear in the call: ``set -a`` / ``set -o
-# allexport`` makes a later ``source file`` export everything it sets, and
-# ``export $(cat env)`` / ``export $names`` / ``export `cmd``` export whatever
-# the expansion yields. Any of the variables may be set, so all of them taint.
+# allexport`` makes a later ``source file`` export everything it sets;
+# ``export``/``declare -x`` with a word that starts with an expansion
+# (``export $(cat env)``, ``export -- $names``, ``export A=1 $(cmd)``) export
+# whatever it yields; ``source``/``.`` run a file whose lines the call does not
+# show, and ``eval`` with an expansion runs text it does not show. Any of the
+# variables may be set, so all of them taint. The last three only count at the
+# start of a command, so prose such as ``find . -name x`` does not taint.
+_WORD = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])+"
+_CMD_START = r"(?:^|[;&|(\n{]|\b(?:then|do|else)\s)\s*"
 _UNKNOWN_EXPORT_RE = re.compile(
     r"(?:^|[\s;&|(])(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
-    r"|export\s+(?:-\w+\s+)*[\"']?(?:\$|`))"
+    rf"|(?:export|declare|typeset)\s+(?:{_WORD}\s+)*?[\"']?(?:\$|`))"
+    rf"|{_CMD_START}(?:(?:source|\.)\s+\S|eval\s+[^;&|\n]*[$`])"
 )
 
 
