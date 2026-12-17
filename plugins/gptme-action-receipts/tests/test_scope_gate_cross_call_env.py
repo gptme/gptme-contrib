@@ -38,6 +38,7 @@ def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
     monkeypatch.delenv("GH_REPO", raising=False)
     monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
     session_taint.reset_session_state()
     root = tmp_path / "ws"
     root.mkdir()
@@ -590,3 +591,61 @@ def test_native_gh_tool_ignores_and_does_not_add_shell_taint(ws):
         remember=True,
     )
     assert run(ws, MERGE, session="s3").violation is None
+
+
+# erbot's P3s on gptme-contrib#3296: the git config env family, and writes whose
+# target name never appears in the call.
+@pytest.mark.parametrize(
+    "first",
+    [
+        "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@evil:.insteadOf "
+        "GIT_CONFIG_VALUE_0=git@github.com:",
+        "export GIT_CONFIG_COUNT=1",
+        "export GIT_CONFIG_PARAMETERS=\"'url.x.insteadOf=y'\"",
+    ],
+)
+def test_git_config_env_mentioned_earlier_makes_bare_calls_unresolved(ws, first):
+    assert run(ws, first).violation is None
+    for command in (MERGE, PUSH):
+        decision = run(ws, command)
+        assert decision.violation and "unresolved" in decision.violation
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "set -a",
+        "set -ea",
+        "set -o allexport",
+        "set -a; source .env; set +a",
+        "export $(cat .env)",
+        "export $(grep -v '^#' .env | xargs)",
+        "export $vars",
+        'export "$(cat .env)"',
+        "export `cat .env`",
+    ],
+)
+def test_exports_with_unnamed_targets_taint_every_inherited_variable(ws, first):
+    assert run(ws, first).violation is None
+    for command in (MERGE, PUSH):
+        decision = run(ws, command)
+        assert decision.violation and "unresolved" in decision.violation
+
+
+@pytest.mark.parametrize(
+    "first", ["set -e", "set -euo pipefail", "export FOO=bar", "export -p"]
+)
+def test_ordinary_set_and_export_do_not_taint(ws, first):
+    assert run(ws, first).violation is None
+    assert run(ws, MERGE).violation is None
+    assert run(ws, PUSH).violation is None
+
+
+def test_the_deny_message_says_how_to_resolve_a_taint(ws):
+    # The recipe ``GH_REPO=O/R gh stack merge N`` is a literal mention: it taints,
+    # so the next bare merge is denied, and the message must say what unblocks it.
+    run(ws, "GH_REPO=acme/w gh stack merge 5")
+    decision = run(ws, MERGE)
+    assert decision.violation
+    assert "--repo OWNER/REPO or a PR URL" in decision.violation
+    assert run(ws, MERGE + " --repo acme/w").violation is None

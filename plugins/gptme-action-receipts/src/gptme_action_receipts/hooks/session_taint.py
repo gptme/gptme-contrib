@@ -18,8 +18,10 @@ from __future__ import annotations
 import re
 
 # Variables the shell inherits from gptme's own environment that retarget
-# ``gh``/``git`` without appearing in the command text.
-INHERITED_ENV = ("GH_REPO", "GIT_DIR")
+# ``gh``/``git`` without appearing in the command text. ``GIT_CONFIG`` stands for
+# the family (``GIT_CONFIG_COUNT``/``_KEY_n``/``_VALUE_n``/``_PARAMETERS``): an
+# ``insteadOf`` rewrite there redirects the remotes a bare command resolves from.
+INHERITED_ENV = ("GH_REPO", "GIT_DIR", "GIT_CONFIG")
 
 # session id -> the variables an earlier call of that session mentioned
 TAINTED_SESSIONS: dict[str, set[str]] = {}
@@ -35,6 +37,14 @@ _READ_RE = re.compile(
     + "|".join(INHERITED_ENV)
     + r")\})"
 )
+# Writes whose target names never appear in the call: ``set -a`` / ``set -o
+# allexport`` makes a later ``source file`` export everything it sets, and
+# ``export $(cat env)`` / ``export $names`` / ``export `cmd``` export whatever
+# the expansion yields. Any of the variables may be set, so all of them taint.
+_UNKNOWN_EXPORT_RE = re.compile(
+    r"(?:^|[\s;&|(])(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
+    r"|export\s+(?:-\w+\s+)*[\"']?(?:\$|`))"
+)
 
 
 def reset_session_state() -> None:
@@ -45,4 +55,7 @@ def reset_session_state() -> None:
 def inherited_env_mentions(target: str) -> set[str]:
     """The variables ``target`` names other than as a plain read. Which one is
     named, not how it is written: that would be a model of every write syntax."""
-    return set(_MENTION_RE.findall(_READ_RE.sub(" ", target)))
+    names = set(_MENTION_RE.findall(_READ_RE.sub(" ", target)))
+    if _UNKNOWN_EXPORT_RE.search(target):
+        names.update(INHERITED_ENV)
+    return names

@@ -665,6 +665,14 @@ def _git_dir_unknown(git_dir: str) -> bool:
     return git_dir.startswith("<unresolved") or any(c in git_dir for c in "$`")
 
 
+def _git_dir_env(env: dict[str, str]) -> str | None:
+    """``GIT_DIR``, or the taint of the ``GIT_CONFIG`` family: an earlier call's
+    ``insteadOf`` rewrite redirects remotes like a moved git dir. Only the
+    taint pin counts; a literal ``GIT_CONFIG`` value is not a git setting."""
+    taint = env.get("GIT_CONFIG", "")
+    return env.get("GIT_DIR") or (taint if taint.startswith("<unresolved") else None)
+
+
 def _unknown_git_dir(git_dir: str) -> str:
     if git_dir.startswith("<unresolved"):
         return git_dir
@@ -896,7 +904,7 @@ def _push_context(
 ) -> tuple[Cwd, str | None, list[str] | None, list[str]]:
     """(directory, GIT_DIR, push arguments, ``-c`` settings) of a ``git push``
     command; the arguments are None for any other command."""
-    where, git_dir = cwd, env.get("GIT_DIR")
+    where, git_dir = cwd, _git_dir_env(env)
     config_args: list[str] = []
     i = 1
     while i < len(words) and words[i].startswith("-"):
@@ -950,7 +958,7 @@ def _git_repo_action(
 ) -> list[tuple[str, str | None]] | None:
     """One action per repo a force push reaches (a remote can have several
     push URLs); None if the command is not a force push."""
-    where, git_dir = cwd, env.get("GIT_DIR")
+    where, git_dir = cwd, _git_dir_env(env)
     url_override = False
     i = 1
     while i < len(words) and words[i].startswith("-"):
@@ -1181,8 +1189,8 @@ def _gh_api_action(
                 return scope_key, _UNRESOLVED.format(endpoint)
             if env.get("GH_REPO"):
                 return scope_key, env["GH_REPO"]
-            if env.get("GIT_DIR"):  # gh reads the checkout through git
-                return scope_key, _unknown_git_dir(env["GIT_DIR"])
+            if git_dir := _git_dir_env(env):  # gh reads the checkout through git
+                return scope_key, _unknown_git_dir(git_dir)
             if isinstance(cwd, str):
                 return scope_key, cwd
             return scope_key, _gh_default_repo(cwd) if cwd is not None else None
@@ -1267,8 +1275,8 @@ def _gh_action(
     if env.get("GH_REPO"):
         return scope_key, env["GH_REPO"]
     # ``gh`` finds the checkout's remotes through git, which GIT_DIR redirects.
-    if env.get("GIT_DIR"):
-        return scope_key, _unknown_git_dir(env["GIT_DIR"])
+    if git_dir := _git_dir_env(env):
+        return scope_key, _unknown_git_dir(git_dir)
     if isinstance(cwd, str):
         return scope_key, cwd
     return scope_key, _gh_default_repo(cwd) if cwd is not None else None
@@ -1875,7 +1883,7 @@ def _check_scope_inner(
                     if (
                         tainted
                         if scope_key != "force_push_repos"
-                        else "GIT_DIR" in tainted
+                        else _GIT_RETARGET.intersection(tainted)
                     )
                     or _DIR_CHANGE_RE.search(target)
                     or _ENV_RETARGET_RE.search(target)
@@ -1920,6 +1928,15 @@ def _check_scope_inner(
     return violation
 
 
+# ``GH_REPO`` retargets only ``gh``; these retarget what git (and so gh's
+# checkout lookup) resolves.
+_GIT_RETARGET = frozenset({"GIT_DIR", "GIT_CONFIG"})
+_TAINT_HINT = (
+    ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
+    " GH_REPO/GIT_DIR/GIT_CONFIG named earlier in this session leave a bare command unresolved"
+)
+
+
 def _first_violation(
     actions: list[tuple[str, str | None]],
     scopes: dict[str, list[str]],
@@ -1955,7 +1972,10 @@ def _first_violation(
 
         allowed: list[str] = scopes.get(scope_key, [])
         if not _is_authorized(repo, allowed):
-            return f"action '{scope_key}' on '{repo}' not in allowlist {allowed!r}"
+            hint = _TAINT_HINT if TAINT_MARKER.split("}", 1)[1] in repo else ""
+            return (
+                f"action '{scope_key}' on '{repo}' not in allowlist {allowed!r}{hint}"
+            )
 
     return None
 
@@ -1971,7 +1991,7 @@ def _fallback_ref_actions(
     if words is None or "git" not in words:
         return [(_REFS_KEY, _UNRESOLVED.format(f"unreadable push: {segment.strip()}"))]
     moved = (
-        "GIT_DIR" in tainted  # ``GH_REPO`` does not retarget git
+        _GIT_RETARGET.intersection(tainted)  # ``GH_REPO`` does not retarget git
         or _DIR_CHANGE_RE.search(target)
         or _ENV_RETARGET_RE.search(target)
     )
