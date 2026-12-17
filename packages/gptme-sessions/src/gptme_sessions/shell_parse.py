@@ -715,13 +715,14 @@ _OUTPUT_REDIRECT = re.compile(r"^\d*>>?(.*)$")
 
 def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
     """True when an output trimmer reads only stdin (no file operands)."""
+    # Any input redirection, even glued to another token, replaces stdin.
+    if any("<" in arg for arg in args):
+        return False
     value_opts = _TRIMMER_VALUE_OPTS.get(trimmer, frozenset())
     i = 0
     end_of_opts = False
     while i < len(args):
         arg = args[i]
-        if "<" in arg:  # any input redirection, even glued to another token, replaces stdin
-            return False
         if end_of_opts:
             if arg != "-":
                 return False
