@@ -664,8 +664,9 @@ def discover_cc_sessions(
     The same holds for project directory mtimes: a project dir is skipped
     entirely when its own mtime predates the cutoff, so a tool that backdates a
     directory below its contents' mtimes (instead of to the import time) can
-    hide an in-range transcript. Creating or appending to a transcript bumps the
-    dir mtime, which is what makes the prune safe for normal use.
+    hide an in-range transcript. Creating a transcript bumps the dir mtime
+    (appending to one does not), and a transcript is created no earlier than
+    its start timestamp, which is what makes the prune safe for normal use.
 
     Returns sorted list of session JSONL file paths.
     """
