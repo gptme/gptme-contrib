@@ -1720,3 +1720,54 @@ def test_failed_reply_to_a_pulling_sender_is_still_replied_once(
     )
     assert result.exit_code == 1
     assert "replied: true" in path.read_text()
+
+
+def _session_self_msg(workspace: Path, mailbox: str, session: str) -> Path:
+    """An inbox file as a session send stores it: sender's mailbox in frontmatter."""
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / mailbox / "inbox",
+        "20261217-000000-000002-worker-agent-q.md",
+        sender="worker-agent",
+        recipient="worker-agent",
+        mailbox="default",
+        message_id="q-self",
+    )
+    path.write_text(
+        path.read_text().replace("mailbox: default\n", f"mailbox: default\nto_session: {session}\n")
+    )
+    return path
+
+
+def test_pending_keeps_a_session_send_from_our_own_agent(workspace: Path) -> None:
+    """One session of an agent asking another leaves a reply obligation in the queue."""
+    (workspace / "messages" / "agents.yaml").write_text(
+        "worker-agent:\n  ssh: h\n  workspace: /w\n"
+    )
+    _session_self_msg(workspace, "session-review", "review")
+    result = CliRunner().invoke(agent, ["pending", "--mailbox", "session-review"])
+    assert result.exit_code == 0, result.output
+    assert "No messages awaiting reply" not in result.output
+    assert "20261217-000000-000002-worker-agent-q.md" in result.output
+
+
+def test_pending_labels_a_session_row_with_the_mailbox_it_sits_in(workspace: Path) -> None:
+    """The label must be usable as ``reply --mailbox``, not the sender's mailbox."""
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: h\n  workspace: /w\n")
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-review" / "inbox",
+        "20261217-000000-000003-peer1-q.md",
+        mailbox="default",
+    )
+    rows = agent_cli._pending_for_mailboxes(
+        ["session-review"], self_name="worker-agent", window=0, agents={}
+    )
+    assert [(r["mailbox"], r["file"]) for r in rows] == [("session-review", path.name)]
+
+
+def test_session_self_send_to_a_pull_only_self_entry_is_refused(workspace: Path) -> None:
+    """A pull-only self entry has no delivery path: it would report Sent and deliver nothing."""
+    (workspace / "messages" / "agents.yaml").write_text("worker-agent:\n  delivery: pull-only\n")
+    result = CliRunner().invoke(agent, ["send", "worker-agent/review", "S", "b"])
+    assert result.exit_code == 1, result.output
+    assert "pull-only" in result.output
+    assert not list((workspace / "messages" / "outbox").glob("*.md"))
