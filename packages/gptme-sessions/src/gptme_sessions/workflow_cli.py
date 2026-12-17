@@ -84,7 +84,7 @@ def session_asks(
 
     ``attribution`` is ``human`` when the harness marked the input (or it was
     typed), ``unattributed`` when the format carries no origin at all (gptme,
-    older Claude Code). Automation-only sessions are counted, not yielded.
+    older Claude Code). Sessions without human input are counted, not yielded.
     """
     excluded = excluded if excluded is not None else Counter()
     for path, fmt, rows in selected_inputs(paths, harness, excluded):
@@ -95,10 +95,10 @@ def session_asks(
             asks = [p for p in prompts if p.source == "unknown"]
             attribution = "unattributed"
         if not asks:
-            if any(p.source == "unknown" for p in prompts):
-                excluded["unattributed"] += 1  # recoverable with --include-unattributed
-            else:
-                excluded["automation_only" if prompts else "no_input"] += 1
+            # The reader already counts automation/injected inputs in `excluded`;
+            # what remains here is unattributed text or no human input at all.
+            unattributed = any(p.source == "unknown" for p in prompts)
+            excluded["unattributed" if unattributed else "no_human_input"] += 1
             continue
         first = asks[0]
         yield {
