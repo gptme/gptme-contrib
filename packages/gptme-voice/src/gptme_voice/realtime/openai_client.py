@@ -849,6 +849,9 @@ class OpenAIRealtimeClient:
         self._speech_gate_tasks.add(task)
         task.add_done_callback(self._speech_gate_tasks.discard)
 
+    def _gate_stale(self, seq: int, ws: Any) -> bool:
+        return seq != self._speech_gate_seq or self._closing or self._ws is not ws
+
     async def _run_speech_gate(self, seq: int) -> None:
         """Ask the model whether to answer turn ``seq``; request the reply on SPEAK.
 
@@ -862,28 +865,28 @@ class OpenAIRealtimeClient:
         decision: str | None = None
         # One gate at a time: xAI rejects a response.create during another response.
         async with self._speech_gate_lock:
-            if seq != self._speech_gate_seq or self._closing or self._ws is not ws:
+            if self._gate_stale(seq, ws):
                 return  # a newer turn's gate decides
             future = asyncio.get_running_loop().create_future()
-            self._speech_gates[tag] = future
             try:
-                # Sent directly, not via _send_event: a gate is not a reply and
-                # must not mark a response as requested.
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "response.create",
-                            "response": self._speech_gate_response_params(tag),
-                        }
+                # Serialized with ordinary replies (xAI rejects a concurrent
+                # response.create); later reply requests wait for this gate.
+                async with self._tool_response_lock:
+                    await self._wait_for_reply_slot()
+                    if self._gate_stale(seq, ws):
+                        return
+                    self._speech_gates[tag] = future
+                    # Not via _send_event: a gate is not a requested reply.
+                    params = self._speech_gate_response_params(tag)
+                    await ws.send(
+                        json.dumps({"type": "response.create", "response": params})
                     )
-                )
                 await asyncio.wait({future}, timeout=_SPEECH_GATE_TIMEOUT_SECONDS)
                 if future.done():
                     decision = future.result()
                 else:
                     logger.warning("Speech gate timed out; cancelling it")
-                    # xAI rejects the reply below while the gate still generates,
-                    # so wait for the cancel to land; its result is no decision.
+                    # The reply below is rejected while the gate generates.
                     await self._cancel_speech_gate_response(
                         self._speech_gate_ids_by_tag.get(tag)
                     )
@@ -1246,7 +1249,8 @@ class OpenAIRealtimeClient:
                     # the result stays in context for the next turn.
                     logger.warning("Injected message not announced: reply still busy")
                     return
-                await self._send_event("response.create", {})
+                if not self._closing:  # the call may have ended while waiting
+                    await self._send_event("response.create", {})
         finally:
             _TOOL_TASK_SOCKET.reset(token)
 
