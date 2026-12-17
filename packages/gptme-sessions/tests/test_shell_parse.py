@@ -305,6 +305,19 @@ class TestQuotedAndSubshellForms:
             ("if git commit -m x; then git push; fi", True),
             ('GIT_AUTHOR_NAME="Bob B" git commit -m y', True),
             ("while git commit -m x; do :; done", True),
+            # Separators and keywords inside quotes or after a backslash are
+            # not command position (review finding on #3348, shell_parse.py:263).
+            ('grep -E "git push|git commit" docs/', False),
+            ("grep -rn 'x; git commit' .", False),
+            ('git log --grep "do git commit"', False),
+            ("echo then git commit", False),
+            ("echo \\; git commit", False),
+            ('cd x && git commit -m "a; b"', True),
+            ('for f in a; do git commit -m "$f"; done', True),
+            ("! git commit -m x", True),
+            ('echo "it\\"s"; git commit -m y', True),
+            # A quoted -C value with spaces is one token once masked.
+            ('make && git -C "/a b" commit -m x', True),
         ],
     )
     def test_regex_fallback_is_command_position_aware(self, monkeypatch, cmd, expected):

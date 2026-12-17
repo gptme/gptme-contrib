@@ -259,12 +259,47 @@ _PUSH_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+push\b")
 # Command position = line start, after a separator/grouping char, or after a
 # compound keyword; env assignments and common wrappers may precede the command.
 _CMD_WRAPPERS = r"(?:(?:sudo|time|nice|env|command|exec)\s+|timeout\s+(?:-\S+\s+)*\d\S*\s+)*"
+# Compound keywords count only at command position themselves (`echo then
+# git commit` is an argument). Match against _mask_quoted(cmd) so separators
+# and keywords inside quoted arguments are not command position.
 _COMMIT_AT_CMD_POS_RE = re.compile(
-    r"(?:^|[;&|(\n{!]|\b(?:if|while|until|then|do|else|elif))\s*"
+    r"(?:^|[;&|(\n{!])\s*(?:(?:if|while|until|then|do|else|elif)\s+)*"
     r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*"""
     + _CMD_WRAPPERS
     + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
 )
+
+
+def _mask_quoted(cmd: str) -> str:
+    """Replace the contents of quoted spans with ``x``, keeping the quotes.
+
+    Length and unquoted text are preserved, so a ``;``, ``|`` or keyword inside
+    ``"..."``/``'...'`` can no longer look like command position, and a quoted
+    value with spaces becomes one ``\\S+`` token. Backslash-escaped characters are masked
+    too (outside single quotes); an unterminated quote masks to the end.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote is None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(cmd):
+                out.append("x")  # an escaped `;`/`|` is not a separator
+                i += 1
+            elif ch in "'\"":
+                quote = ch
+        elif ch == quote:
+            out.append(ch)
+            quote = None
+        else:
+            if ch == "\\" and quote == '"' and i + 1 < len(cmd):
+                out.append("x")
+                i += 1
+            out.append("x")
+        i += 1
+    return "".join(out)
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
@@ -329,7 +364,7 @@ def has_git_commit_command(cmd: str) -> bool:
     """
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_commit(cmd)
-    return bool(_COMMIT_AT_CMD_POS_RE.search(cmd))
+    return bool(_COMMIT_AT_CMD_POS_RE.search(_mask_quoted(cmd)))
 
 
 def has_git_push_command(cmd: str) -> bool:
