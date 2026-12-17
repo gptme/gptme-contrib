@@ -261,7 +261,13 @@ def test_session_record_fields_are_joined_and_refreshed(corpus: list[Path]) -> N
 
 
 def test_index_joins_structural_records_without_sessionrecord(corpus: list[Path]) -> None:
-    """The index joins by attribute, so it must not import the ledger type."""
+    """The index joins records by attribute, so any object with the fields works.
+
+    This pins the runtime shape the index depends on. The import boundary itself
+    is enforced statically in ``test_transcript_layer_imports.py``
+    (``session_index`` must not reach ``record``), which a runtime check here
+    could not match.
+    """
     rec = SimpleNamespace(
         session_id="rec1",
         outcome="productive",
