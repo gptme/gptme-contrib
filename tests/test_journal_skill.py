@@ -222,3 +222,25 @@ def test_invalid_gap_setting_fails_loudly(tmp_path: Path) -> None:
         env={**_clean_env(), **env, "JOURNAL_SESSION_GAP_H": "1d"},
     )
     assert started.returncode == 2
+
+
+def test_bad_gap_setting_ignored_when_not_used(tmp_path: Path) -> None:
+    env = _claude_session(tmp_path, "2026-12-16T10:00:00.000Z")
+    explicit = run_helper(
+        tmp_path / "j",
+        "x",
+        JOURNAL_DATE="2026-12-01",
+        JOURNAL_SESSION_GAP_H="6h",
+        **env,
+    )
+    assert explicit.returncode == 0, explicit.stderr
+    no_session = run_helper(tmp_path / "k", "y", JOURNAL_SESSION_GAP_H="6h")
+    assert no_session.returncode == 0, no_session.stderr
+    helped = subprocess.run(
+        ["bash", str(SCRIPT), "--help"],
+        capture_output=True,
+        text=True,
+        env={**_clean_env(), **env, "JOURNAL_SESSION_GAP_H": "6h"},
+    )
+    assert helped.returncode == 0
+    assert "Usage" in helped.stdout

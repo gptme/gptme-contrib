@@ -37,6 +37,13 @@ session_started() {
     local transcript
     transcript=$(compgen -G "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${CLAUDE_CODE_SESSION_ID}.jsonl" | head -n 1) || true
     [[ -n "$transcript" ]] || return 0
+    # Validated only here, where it is used: a typo must not break --help or explicit-date
+    # calls, but must not silently fall back to today either.
+    local gap_h=${JOURNAL_SESSION_GAP_H:-6}
+    if ! [[ "$gap_h" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$gap_h" =~ ^0+([.]0+)?$ ]]; then
+        echo "journal-new: JOURNAL_SESSION_GAP_H must be a positive number of hours, got: $gap_h" >&2
+        return 2
+    fi
     python3 - "$transcript" "$gap_h" <<'PY' 2>/dev/null || true
 import datetime
 import json
@@ -70,12 +77,6 @@ if start:
     print(start.astimezone().isoformat(timespec="minutes"))
 PY
 }
-
-gap_h=${JOURNAL_SESSION_GAP_H:-6}
-if ! [[ "$gap_h" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$gap_h" =~ ^0+([.]0+)?$ ]]; then
-    echo "journal-new: JOURNAL_SESSION_GAP_H must be a positive number of hours, got: $gap_h" >&2
-    exit 2
-fi
 
 if [[ $# -eq 1 && "$1" == "--started" ]]; then
     if [[ -n "${JOURNAL_STARTED:-}" || -n "${JOURNAL_DATE:-}" ]]; then
