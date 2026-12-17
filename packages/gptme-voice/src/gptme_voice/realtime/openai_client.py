@@ -68,6 +68,23 @@ class _StaleToolOutput(RuntimeError):
 
 # response.create metadata key that identifies a typed message's own reply.
 _TYPED_RESPONSE_KEY = "typed_message"
+# response.create metadata key that identifies a speech-gate decision response.
+_SPEECH_GATE_KEY = "gptme_speech_gate"
+# A gate decision that has not arrived by then fails open (the turn is answered):
+# dead air on a broken gate is worse than the old always-reply behaviour.
+_SPEECH_GATE_TIMEOUT_SECONDS = 3.0
+# Asked out-of-band (text only, not added to the conversation) after each
+# committed caller turn when SessionConfig.speech_gate is on. The model hears the
+# turn itself, so no client-side phrase matching decides who speaks.
+_SPEECH_GATE_INSTRUCTIONS = (
+    "Do not speak. Decide whether the assistant should reply out loud to the "
+    "caller's latest turn. Answer with exactly one word: QUIET if the caller has "
+    "asked the assistant to be quiet, not to reply, or to let them think, and has "
+    "not since clearly invited a reply; QUIET also if the latest turn is not "
+    "addressed to the assistant. Otherwise SPEAK. Addressing the assistant by "
+    "name, asking it a question or asking what it thinks invites a reply: SPEAK. "
+    "A goodbye is answered: SPEAK. Reply with the single word only; call no tools."
+)
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
 # Realtime API reference may still enumerate the older generic alias instead.
@@ -341,6 +358,13 @@ class SessionConfig:
     # Recorded in the call record's session block only; never sent to the
     # provider. Names the context blocks injected into ``instructions``.
     context_sources: list[str] = field(default_factory=list)
+    # Model-directed turn-taking. The provider's VAD commits each caller turn
+    # without starting a reply (``create_response: false``); the client then
+    # asks the model out-of-band whether to speak and only requests the audio
+    # reply on SPEAK. This lets "please don't reply, let me think" be honoured:
+    # with server-created replies the response starts before the transcript
+    # that asks for silence exists.
+    speech_gate: bool = False
 
     @property
     def effective_instructions(self) -> str:
@@ -358,6 +382,30 @@ class SessionConfig:
             self.output_format = "g711_ulaw"
             self.input_sample_rate = 8000
             self.output_sample_rate = 8000
+
+
+def _speech_gate_tag(event: dict) -> str | None:
+    """The speech-gate tag on a response lifecycle event, if any."""
+    response = event.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    return metadata.get(_SPEECH_GATE_KEY) if isinstance(metadata, dict) else None
+
+
+def _speech_gate_decision(response: dict) -> str | None:
+    """``"speak"``/``"quiet"`` from a completed gate response; None if unclear."""
+    if response.get("status") != "completed":
+        return None
+    words: list[str] = []
+    for item in response.get("output") or []:
+        for part in (item.get("content") or []) if isinstance(item, dict) else []:
+            if isinstance(part, dict):
+                words.append(str(part.get("text") or part.get("transcript") or ""))
+    text = " ".join(words).upper()
+    if "QUIET" in text:
+        return "quiet"
+    if "SPEAK" in text:
+        return "speak"
+    return None
 
 
 def _typed_response_tag(event: dict) -> str | None:
@@ -387,6 +435,10 @@ class OpenAIRealtimeClient:
     # ``session.*`` field, or any error before the session is ready) tears the
     # provider connection down instead of letting an unconfigured model answer.
     _FAIL_CLOSED_ON_SESSION_ERROR: bool = True
+    # True for providers that ignore ``conversation: "none"`` on a gate response
+    # and add its item to the conversation (xAI, verified live 2026-12-17): the
+    # client deletes it so the next reply does not see "SPEAK"/"QUIET".
+    _SPEECH_GATE_ITEMS_IN_CONVERSATION: bool = False
 
     def __init__(
         self,
@@ -551,6 +603,16 @@ class OpenAIRealtimeClient:
         self.max_reply_audio_bytes: int | None = None
         self._reply_audio_bytes = 0
         self._reply_budget_cancelled = False
+        # Speech gate (SessionConfig.speech_gate): pending decisions by tag, and
+        # the newest gate's sequence number. Only the newest turn's gate may
+        # request a reply; an older one is superseded by the caller speaking again.
+        self._speech_gates: dict[str, asyncio.Future[str | None]] = {}
+        self._speech_gate_seq = 0
+        self._speech_gate_tasks: set[asyncio.Task] = set()
+        # Provider response ids of in-flight gate responses. Their output events
+        # are dropped: a provider that ignores the text-only modality (xAI) would
+        # otherwise play the gate's one-word answer to the caller.
+        self._speech_gate_response_ids: set[str] = set()
 
         # Audio arriving before the session is ready would be forwarded to a
         # session that is not configured yet, causing silent calls (observed on
@@ -805,6 +867,94 @@ class OpenAIRealtimeClient:
             return {"type": "audio/pcma"}
         return {"type": audio_format}
 
+    def _turn_detection_params(self) -> dict[str, Any]:
+        """``turn_detection`` for session.update (same keys on both API shapes)."""
+        cfg = self.session_config
+        params: dict[str, Any] = {
+            "type": cfg.turn_detection,
+            "threshold": cfg.vad_threshold,
+            "silence_duration_ms": cfg.vad_silence_duration_ms,
+            "prefix_padding_ms": cfg.vad_prefix_padding_ms,
+        }
+        if cfg.speech_gate:
+            # The client decides per turn whether to reply (see _run_speech_gate).
+            params["create_response"] = False
+        return params
+
+    def _speech_gate_response_params(self, tag: str) -> dict[str, Any]:
+        """Out-of-band, text-only ``response`` object for one gate decision."""
+        return {
+            "conversation": "none",
+            "output_modalities": ["text"],
+            "instructions": _SPEECH_GATE_INSTRUCTIONS,
+            "tool_choice": "none",
+            "metadata": {_SPEECH_GATE_KEY: tag},
+        }
+
+    def _start_speech_gate(self) -> None:
+        """Start the reply decision for the caller turn just committed."""
+        if self._closing or not self._ws:
+            return
+        self._speech_gate_seq += 1
+        task = asyncio.create_task(self._run_speech_gate(self._speech_gate_seq))
+        self._speech_gate_tasks.add(task)
+        task.add_done_callback(self._speech_gate_tasks.discard)
+
+    async def _run_speech_gate(self, seq: int) -> None:
+        """Ask the model whether to answer turn ``seq``; request the reply on SPEAK.
+
+        Fails open: a gate that errors, times out or answers unclearly lets the
+        turn be answered, as it would be without the gate.
+        """
+        ws = self._ws
+        if ws is None:
+            return
+        tag = str(seq)
+        future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        self._speech_gates[tag] = future
+        decision: str | None = None
+        try:
+            # Sent directly, not via _send_event: the gate is not a reply, so it
+            # must not mark a response as requested for typed messages or tools.
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "response": self._speech_gate_response_params(tag),
+                    }
+                )
+            )
+            decision = await asyncio.wait_for(future, _SPEECH_GATE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("Speech gate timed out")
+        except websockets.ConnectionClosed:
+            return
+        finally:
+            self._speech_gates.pop(tag, None)
+        if decision == "cancelled" or seq != self._speech_gate_seq or self._closing:
+            # The caller spoke again (or the call ended): that turn decides.
+            return
+        if decision == "quiet":
+            logger.info("Speech gate: staying quiet")
+            return
+        if decision is None:
+            logger.warning("Speech gate gave no clear decision; answering the turn")
+        async with self._tool_response_lock:
+            while not self._response_idle.is_set():
+                await self._response_idle.wait()
+            if seq == self._speech_gate_seq and not self._closing and self._ws is ws:
+                await self._send_event("response.create", {})
+
+    def _resolve_speech_gate(self, tag: str, response: Any) -> None:
+        future = self._speech_gates.get(tag)
+        if future is None or future.done():
+            return
+        response = response if isinstance(response, dict) else {}
+        if response.get("status") == "cancelled":
+            future.set_result("cancelled")
+        else:
+            future.set_result(_speech_gate_decision(response))
+
     def _build_session_params(self, instructions: str, tools: list[dict]) -> dict:
         """Build the ``session`` object for ``session.update``.
 
@@ -819,12 +969,7 @@ class OpenAIRealtimeClient:
             "format": self._audio_format_config(
                 cfg.input_format, sample_rate=cfg.input_sample_rate
             ),
-            "turn_detection": {
-                "type": cfg.turn_detection,
-                "threshold": cfg.vad_threshold,
-                "silence_duration_ms": cfg.vad_silence_duration_ms,
-                "prefix_padding_ms": cfg.vad_prefix_padding_ms,
-            },
+            "turn_detection": self._turn_detection_params(),
         }
         transcription = self._get_transcription_config()
         if transcription is not None:
@@ -1168,6 +1313,13 @@ class OpenAIRealtimeClient:
             except asyncio.CancelledError:
                 pass
 
+        # A gate decision now would only request a reply nobody hears.
+        for task in self._speech_gate_tasks:
+            task.cancel()
+        self._speech_gate_tasks = set()
+        self._speech_gates.clear()
+        self._speech_gate_response_ids.clear()
+
         tool_tasks, self._tool_tasks = self._tool_tasks, set()
         # A straggler dispatch must not leak into the next connection's
         # subagent_cancel wait.
@@ -1499,6 +1651,13 @@ class OpenAIRealtimeClient:
             async for message in self._ws:
                 for event in self._translate_inbound(json.loads(message)):
                     if (
+                        event.get("type") in _FUNCTION_CALL_EVENT_TYPES
+                        and event.get("response_id") in self._speech_gate_response_ids
+                    ):
+                        # A gate response must never act (xAI may emit tool calls,
+                        # including hangup, despite tool_choice "none").
+                        continue
+                    if (
                         self.on_function_call
                         and event.get("type") in _FUNCTION_CALL_EVENT_TYPES
                     ):
@@ -1521,6 +1680,7 @@ class OpenAIRealtimeClient:
                             )
                         continue
                     await self._handle_event(event)
+
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
@@ -1566,7 +1726,7 @@ class OpenAIRealtimeClient:
         if kind == "input_audio_buffer.speech_started":
             item_id = event.get("item_id")
             key = ("user", item_id) if item_id else None
-        elif kind == "response.created":
+        elif kind == "response.created" and _speech_gate_tag(event) is None:
             # A provider may send "response": null; never crash the receive loop.
             response = event.get("response")
             response_id = response.get("id") if isinstance(response, dict) else None
@@ -1594,6 +1754,13 @@ class OpenAIRealtimeClient:
         event_type = event.get("type", "")
         if self.latency_trace is not None:
             self.latency_trace.observe_event(event_type)
+        if (
+            event.get("response_id") in self._speech_gate_response_ids
+            and _speech_gate_tag(event) is None
+        ):
+            # A gate response's output (xAI speaks it); its own lifecycle events
+            # carry the tag and are handled below.
+            return
         # Only transcript-carrying events reset the drain idle timer; VAD and
         # lifecycle events must not extend the teardown window unnecessarily.
         if self._event_notice is not None and event_type in _TRANSCRIPT_EVENT_TYPES:
@@ -1654,6 +1821,8 @@ class OpenAIRealtimeClient:
             logger.debug("Speech ended")
         elif event_type == "input_audio_buffer.committed":
             self._input_audio_buffer_dirty = False
+            if self.session_config.speech_gate:
+                self._start_speech_gate()
 
         # Session events
         elif event_type in ("session.created", "session.updated"):
@@ -1663,6 +1832,36 @@ class OpenAIRealtimeClient:
             )
             if event_type in self._SESSION_READY_EVENTS:
                 await self._mark_session_ready(event_type)
+
+        # Speech-gate decisions are not replies: keep them out of the lifecycle.
+        elif (
+            event_type in ("response.created", "response.done")
+            and _speech_gate_tag(event) is not None
+        ):
+            gate_tag = _speech_gate_tag(event)
+            response = event.get("response")
+            response = response if isinstance(response, dict) else {}
+            response_id = response.get("id")
+            if event_type == "response.created":
+                if isinstance(response_id, str):
+                    self._speech_gate_response_ids.add(response_id)
+            else:
+                self._speech_gate_response_ids.discard(response_id)
+                if self._SPEECH_GATE_ITEMS_IN_CONVERSATION and self._ws:
+                    # Before the decision is released, so it precedes any reply.
+                    for item in response.get("output") or []:
+                        item_id = item.get("id") if isinstance(item, dict) else None
+                        if item_id:
+                            await self._ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "conversation.item.delete",
+                                        "item_id": item_id,
+                                    }
+                                )
+                            )
+                assert gate_tag is not None
+                self._resolve_speech_gate(gate_tag, response)
 
         # Response lifecycle — mute mic while responding
         elif event_type == "response.created":
