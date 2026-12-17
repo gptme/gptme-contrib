@@ -352,3 +352,53 @@ class TestQuotedAndSubshellForms:
         from gptme_sessions.shell_parse import command_repo_dir
 
         assert command_repo_dir(cmd, cwd) == expected
+
+
+class TestHasPrCreateCommandTrimmerFileOperands:
+    """Output trimmers must preserve stdin provenance, not read file operands."""
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            # Valid stdin-only trimmers
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3", True),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -n 5", True),
+            ("safe-pr-create.sh --repo org/repo --title x | head --lines=5", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -n -", True),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -- -", True),
+            # Output redirections on the trimmer still leave it reading stdin
+            ("gh pr create --title x --body y | tail -3 2>/dev/null", True),
+            ("gh pr create --title x --body y | tail -3 2> /dev/null", True),
+            ("gh pr create --title x --body y | head -n 5 >>/tmp/out.log", True),
+            ("gh pr create --title x --body y | cat > /tmp/out.log", True),
+            ("gh pr create --title x --body y | tail -3 < saved-output.txt", False),
+            ("gh pr create --title x --body y | cat 2>/dev/null<saved-output.txt", False),
+            ("gh pr create --title x --body y | cat > /dev/null<saved-output.txt", False),
+            ("gh pr create --title x --body y | tail -n 3<saved-output.txt", False),
+            ("gh pr create --title x --body y | tail -3 saved.txt 2>/dev/null", False),
+            # File operands break stdin provenance (P1 finding on #3348)
+            ("safe-pr-create.sh --repo org/repo --title x | cat saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | cat - saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | cat -- saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3 saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -n 3 saved-output.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title x | head -n 5 saved-output.txt", False),
+            (
+                "safe-pr-create.sh --repo org/repo --title x | head --lines=5 saved-output.txt",
+                False,
+            ),
+            ("gh pr create --title x --body y | cat saved-output.txt", False),
+            # Quoted/escaped `>` is a file operand, not a redirect (AI review on #3360)
+            ("safe-pr-create.sh --repo org/repo --title x | cat '>prev-run.txt'", False),
+            ('safe-pr-create.sh --repo org/repo --title x | cat ">prev-run.txt"', False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3 \\>prev.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title 'a b' | tail -3 2>/dev/null", True),
+            # Adjacent quoted/unquoted pieces split differently under non-POSIX lexing
+            ("gh pr create --title x --body y | cat '>'prev-run.txt", False),
+        ],
+    )
+    def test_trimmer_stdin_provenance(self, cmd, expected):
+        from gptme_sessions.shell_parse import has_pr_create_command
+
+        assert has_pr_create_command(cmd) is expected

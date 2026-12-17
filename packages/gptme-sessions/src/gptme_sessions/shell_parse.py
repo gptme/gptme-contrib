@@ -758,7 +758,61 @@ def _is_redirect_amp(tokens: list[str], i: int) -> bool:
 _PR_CREATE_WRAPPER = "safe-pr-create.sh"
 # Pipes that only trim the creation output (`... 2>&1 | tail -3`).
 _OUTPUT_TRIMMERS = ("tail", "head", "cat")
+_TRIMMER_VALUE_OPTS = {
+    "head": frozenset({"-n", "--lines", "-c", "--bytes"}),
+    "tail": frozenset({"-n", "--lines", "-c", "--bytes", "-s", "--sleep-interval", "--pid"}),
+    "cat": frozenset(),
+}
 _CMD_BOUNDARIES = ("", ";", "&", "&&", "||", "|", ")")
+# Output redirections (`2>/dev/null`, `>>log`, `2>`) leave the trimmer reading stdin.
+_OUTPUT_REDIRECT = re.compile(r"^\d*>>?(.*)$")
+
+
+def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
+    """True when an output trimmer reads only stdin (no file operands)."""
+    # Any input redirection, even glued to another token, replaces stdin.
+    if any("<" in arg for arg in args):
+        return False
+    value_opts = _TRIMMER_VALUE_OPTS.get(trimmer, frozenset())
+    i = 0
+    end_of_opts = False
+    while i < len(args):
+        arg = args[i]
+        if end_of_opts:
+            if arg != "-":
+                return False
+            i += 1
+            continue
+        if arg == "--":
+            end_of_opts = True
+            i += 1
+            continue
+        redirect = _OUTPUT_REDIRECT.match(arg)
+        if redirect:
+            # `2> file` carries its target in the next token.
+            i += 1 if redirect.group(1) else 2
+            continue
+        if arg in value_opts:
+            if i + 1 >= len(args):
+                return False
+            i += 2
+            continue
+        if arg == "-" or arg.startswith("-"):
+            i += 1
+            continue
+        return False
+    return True
+
+
+def _raw_tokens(command: str) -> list[str]:
+    """Tokens with quotes and backslashes kept, to tell a quoted ``'>f'`` from a redirect."""
+    try:
+        lexer = shlex.shlex(command, posix=False, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return []
 
 
 def has_pr_create_command(command: str) -> bool:
@@ -777,6 +831,12 @@ def has_pr_create_command(command: str) -> bool:
     # A real heredoc is an unquoted `<<WORD` token; `--body "$(cat <<'EOF'...)"` is one quoted token.
     if any(token.startswith("<<") for token in tokens):
         return False
+    # posix=True strips quotes, so `cat '>f'` (file operand) looks like `cat >f`
+    # (redirect). Judge trimmer arguments on the quote-preserving tokens.
+    # If the two lexers disagree on token boundaries, positions cannot be mapped:
+    # fail closed (no trimmer is credited) rather than guess.
+    raw = _raw_tokens(command)
+    raw_ok = len(raw) == len(tokens)
     for pos in range(len(tokens)):
         if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
             index, width = pos, 3
@@ -803,10 +863,14 @@ def has_pr_create_command(command: str) -> bool:
             end += 1
         cmd_end, rest = end, tokens[end:]
         if rest[:1] == ["|"] and rest[1:2] and rest[1] in _OUTPUT_TRIMMERS:
-            end += 2
-            while end < len(tokens) and tokens[end].strip("\n") not in _CMD_BOUNDARIES:
-                end += 1  # the trimmer's own arguments
-            rest = tokens[end:]
+            trimmer = rest[1]
+            trimmer_end = end + 2
+            while (
+                trimmer_end < len(tokens) and tokens[trimmer_end].strip("\n") not in _CMD_BOUNDARIES
+            ):
+                trimmer_end += 1  # the trimmer's own arguments
+            if raw_ok and _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
+                rest = tokens[trimmer_end:]
         if "--dry-run" not in tokens[index:cmd_end] and all(
             not token.strip(";\n") for token in rest
         ):
