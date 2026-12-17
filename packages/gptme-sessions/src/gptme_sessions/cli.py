@@ -4472,10 +4472,13 @@ for _command in index_commands:
 from .prompt_cli import prompts_cmd  # noqa: E402
 from .reasoning_cli import reasoning_cmd  # noqa: E402
 from .wake_summary import wake_signals_cmd  # noqa: E402
+from .workflow_cli import asks_cmd, cadence_cmd  # noqa: E402
 
 cli.add_command(prompts_cmd)
 cli.add_command(reasoning_cmd)
 cli.add_command(wake_signals_cmd)
+cli.add_command(asks_cmd)
+cli.add_command(cadence_cmd)
 
 
 def main() -> int:
