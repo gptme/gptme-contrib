@@ -95,7 +95,10 @@ def session_asks(
             asks = [p for p in prompts if p.source == "unknown"]
             attribution = "unattributed"
         if not asks:
-            excluded["automation_only" if prompts else "no_input"] += 1
+            if any(p.source == "unknown" for p in prompts):
+                excluded["unattributed"] += 1  # recoverable with --include-unattributed
+            else:
+                excluded["automation_only" if prompts else "no_input"] += 1
             continue
         first = asks[0]
         yield {

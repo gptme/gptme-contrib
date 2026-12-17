@@ -56,7 +56,7 @@ def test_asks_skips_automation_and_gates_unattributed(tmp_path: Path):
     old = write(tmp_path / "old.jsonl", user("Unmarked request from an older client"))
     excluded: Counter[str] = Counter()
     assert list(session_asks([sdk, old], None, excluded=excluded)) == []
-    assert excluded["automation_only"] == 1 and excluded["no_input"] == 1
+    assert excluded["automation_only"] == 1 and excluded["unattributed"] == 1
     rows = list(session_asks([old], None, include_unattributed=True))
     assert [r["attribution"] for r in rows] == ["unattributed"]
 
