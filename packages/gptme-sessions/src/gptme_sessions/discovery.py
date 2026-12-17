@@ -686,6 +686,12 @@ def discover_cc_sessions(
             try:
                 if not project_dir.is_dir():
                     continue
+                # Creating a transcript bumps its project dir's mtime, so a dir
+                # last modified before the cutoff holds no session that starts
+                # in range. Most project dirs are dead worktree paths (13k dirs,
+                # 59k files on Bob's host): skip them without a per-file stat.
+                if project_dir.stat().st_mtime < min_mtime:
+                    continue
                 jsonl_files = sorted(project_dir.glob("*.jsonl"))
             except OSError as e:
                 logger.debug("Failed to read CC project %s: %s", project_dir, e)
