@@ -112,12 +112,36 @@ def split_session_address(
             raise click.BadParameter(str(exc), param_hint="TO") from None
     name, _, host = agent_part.partition("@")
     name = name.strip().lower()
-    expected = str((agents.get(name) or {}).get("host") or "").strip().lower()
+    entry = agents.get(name) or {}
+    # Check the agent an ``alias_of`` entry sends to, not the alias itself.
+    target = agents.get(str(entry.get("alias_of") or "").lower()) or entry
+    expected = str(target.get("host") or "").strip().lower()
     if host and expected and host.strip().lower() != expected:
         raise click.BadParameter(
             f"agent '{name}' is on host '{expected}', not '{host.strip()}'.", param_hint="TO"
         )
+    if session and target.get("delivery") == "receive-only":
+        raise click.BadParameter(
+            f"agent '{name}' is receive-only, which accepts the default mailbox only; "
+            "address it without '/session'.",
+            param_hint="TO",
+        )
     return name, session
+
+
+def reply_mailbox(original: dict[str, Any], found_in: str) -> str:
+    """The mailbox a reply leaves from: the sender's own for a session send.
+
+    A session send sits in ``session-<name>`` here but records the sender's
+    mailbox; the sender pulls and watches that one. Other messages reply from
+    the mailbox they were found in, as before.
+    """
+    if not original.get("to_session"):
+        return found_in
+    try:
+        return AgentTransport._normalize_mailbox(str(original.get("mailbox") or "default"))
+    except ValueError:
+        return found_in
 
 
 def pulled_session_mailbox(row: dict[str, Any]) -> str | None:

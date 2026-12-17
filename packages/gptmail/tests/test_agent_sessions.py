@@ -1616,8 +1616,59 @@ def test_reply_to_a_session_message_returns_to_the_senders_mailbox(
         mailbox="default",
         message_id="q-1",
     )
+    path.write_text(
+        path.read_text().replace("mailbox: default\n", "mailbox: default\nto_session: worker\n")
+    )
     result = CliRunner().invoke(
         agent, ["reply", path.stem, "answer", "--mailbox", "session-worker"]
     )
     assert result.exit_code == 0, result.output
     assert delivered == ["default"]
+    # The reply sits in the default outbox, the one the sender pulls and watches.
+    messages = workspace / "messages"
+    (sent,) = list((messages / "outbox").glob("*.md"))
+    assert "mailbox: default" in sent.read_text()
+    assert not list((messages / "mailboxes" / "session-worker" / "outbox").glob("*.md"))
+    assert "replied: true" in path.read_text()
+
+
+def test_reply_to_a_plain_named_mailbox_message_is_unchanged(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: peer1-host\n")
+    delivered: list[str] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append(mailbox)
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "ops" / "inbox",
+        "20261217-000000-000002-peer1-q.md",
+        mailbox="default",
+        message_id="q-2",
+    )
+    result = CliRunner().invoke(agent, ["reply", path.stem, "answer", "--mailbox", "ops"])
+    assert result.exit_code == 0, result.output
+    assert delivered == ["ops"]
+
+
+def test_session_address_host_check_follows_alias_of(workspace: Path) -> None:
+    (workspace / "messages" / "agents.yaml").write_text(
+        "old:\n  alias_of: peer1\npeer1:\n  ssh: peer1-host\n  host: lab-1\n"
+    )
+    result = CliRunner().invoke(agent, ["send", "old@lab-2/review", "S", "b"])
+    assert result.exit_code == 2 and "lab-1" in result.output
+
+
+def test_session_address_to_a_receive_only_peer_is_refused(workspace: Path) -> None:
+    (workspace / "messages" / "agents.yaml").write_text(
+        "peer1:\n  ssh: peer1-host\n  delivery: receive-only\n"
+    )
+    result = CliRunner().invoke(agent, ["send", "peer1/review", "S", "b"])
+    assert result.exit_code == 2 and "receive-only" in result.output
+    assert not list((workspace / "messages" / "outbox").glob("*.md"))

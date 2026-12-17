@@ -53,6 +53,7 @@ from gptmail.agent_answers import attach_answer_command
 from gptmail.agent_sessions import (
     attach_session_commands,
     pulled_session_mailbox,
+    reply_mailbox,
     session_mailbox_name,
     split_session_address,
 )
@@ -1601,16 +1602,12 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
     mailbox_name, msg_path = resolved
     body = _read_body(content)
     agents = _load_agents()
-    # A message sent to ``agent/session`` records the sender's own mailbox: reply there,
-    # not into the session mailbox it was found in.
-    sent_from = meta_of(msg_path) or {}
-    try:
-        return_mailbox = _normalize_mailbox(str(sent_from.get("mailbox") or mailbox_name))
-    except click.BadParameter:
-        return_mailbox = mailbox_name
-    transport = _transport(
-        deliver=_ssh_deliver(agents, mailbox=return_mailbox),
-        mailbox=mailbox_name,
+    # A reply to a session send leaves from, and lands in, the sender's own mailbox
+    # (outbox and push alike), not the session mailbox the question arrived in.
+    return_mailbox = reply_mailbox(meta_of(msg_path) or {}, mailbox_name)
+    transport = _transport(mailbox=mailbox_name)
+    outbound = _transport(
+        deliver=_ssh_deliver(agents, mailbox=return_mailbox), mailbox=return_mailbox
     )
     local_id = msg_path.relative_to(transport.inbox.resolve()).as_posix()
     # Hold the lock from the replied re-check until replied:true is stamped, so
@@ -1639,15 +1636,15 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
         # The inbox filename is local; receive-only peers retain the sender's
         # original ID in frontmatter for reply links across the wire.
         parent_id = str(original.get("message_id") or local_id)
-        reply_id = transport.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
-        if _delivery_failed(reply_id, mailbox=mailbox_name):
+        reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
+        if _delivery_failed(reply_id, mailbox=return_mailbox):
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "
                 "It was NOT received.",
                 err=True,
             )
             sys.exit(1)
-        _track_sent(transport, reply_id, reply_to=parent_id, local_reply_to=local_id)
+        _track_sent(outbound, reply_id, reply_to=parent_id, local_reply_to=local_id)
         _mark_replied(msg_path)
     click.echo(f"Replied to {recipient}: {subject}")
 
