@@ -58,6 +58,7 @@ from .repo_commits import (
     prune_excluded_deliverables,
     strip_excluded_deliverables,
 )
+from .cost import estimate_record_cost
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -283,6 +284,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         "served_model",
         "served_models",
     }
+    grew = False
     for usage_key, record_key in _USAGE_FIELD_MAP.items():
         if record_key in record.annotated_fields:
             continue
@@ -307,6 +309,20 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
             ):
                 setattr(record, record_key, value)
                 changed = True
+                grew = grew or record_key != "cost_usd"
+
+    if (
+        grew
+        and "cost" not in usage
+        and record.cost_usd is not None
+        and "cost_usd" not in record.annotated_fields
+        and record.harness not in {"pi", "agy"}
+    ):
+        # Token-only source: the stored cost is post_session's estimate; re-price it.
+        stale, record.cost_usd = record.cost_usd, None
+        fresh = estimate_record_cost(record)
+        record.cost_usd = stale if fresh is None else fresh
+        changed |= record.cost_usd != stale
 
     return changed
 

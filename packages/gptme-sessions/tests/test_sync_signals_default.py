@@ -585,3 +585,34 @@ def test_sync_refresh_keeps_gptme_spend_when_undo_shrinks_the_log(tmp_path: Path
     after, calls = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
     assert calls
     assert (after.cost_usd, after.input_tokens, after.output_tokens) == (0.40, 1000, 200)
+
+
+def test_sync_refresh_reprices_estimated_cost_of_token_only_session(tmp_path: Path, monkeypatch):
+    """AI-review P1 on #3334: a token-only source carries no cost, so the estimate
+    post_session stored must follow the refreshed token totals."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="t1u2",
+        harness="claude-code",
+        model="m",
+        outcome="noop",
+        cost_usd=0.10,
+        input_tokens=1000,
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    monkeypatch.setattr(
+        "gptme_sessions.cli.estimate_record_cost",
+        lambda rec: 0.01 * rec.input_tokens / 100 if rec.cost_usd is None else rec.cost_usd,
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "input_tokens": 10000},
+    }
+    after, calls = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert calls
+    assert (after.input_tokens, after.cost_usd) == (10000, 1.0)
