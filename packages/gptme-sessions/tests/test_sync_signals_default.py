@@ -557,3 +557,31 @@ def test_sync_refresh_keeps_requested_model_when_source_reports_served_model(
     after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
     assert after.model == "requested-route"
     assert after.served_model == "served-b"
+
+
+def test_sync_refresh_keeps_gptme_spend_when_undo_shrinks_the_log(tmp_path: Path, monkeypatch):
+    """AI-review P2 on #3334: gptme rewrites conversation.jsonl on undo, dropping
+    assistant messages that carried cost/tokens; a refresh must not under-report spend."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "conversation.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="g1h2",
+        harness="gptme",
+        model="m",
+        outcome="noop",
+        cost_usd=0.40,
+        input_tokens=1000,
+        output_tokens=200,
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "cost": 0.25, "input_tokens": 600, "output_tokens": 120},
+    }
+    after, calls = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert calls
+    assert (after.cost_usd, after.input_tokens, after.output_tokens) == (0.40, 1000, 200)

@@ -301,8 +301,9 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
                 setattr(record, record_key, value)
                 changed = True
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            # gptme undo/edit rewrites its log, so totals only shrink falsely: keep max
             if current is None or (
-                value > current if record.harness in ("pi", "agy") else value != current
+                value > current if record.harness in ("pi", "agy", "gptme") else value != current
             ):
                 setattr(record, record_key, value)
                 changed = True
