@@ -157,3 +157,134 @@ def test_weak_marker_evidence_favors_a_new_thread():
     assert not core.matches_entry(
         _1387_CORRECTNESS, core.suppression_entry(_1387_NEARBY)
     )
+
+
+_CLOUD_1712_FILE = "supabase/tests/platform_mail_sender_binding.test.sql"
+
+# Real line-110 P2 from gptme/gptme-cloud#1712 (fp 4b6af3cd9b77).
+_CLOUD_1712_OUTBOUND: dict[str, Any] = {
+    "file": _CLOUD_1712_FILE,
+    "line": 110,
+    "severity": "P2",
+    "body": (
+        "The 'refused outbound stores nothing' assertion adds no independent "
+        "signal. pgTAP's `throws_ok` executes its query inside a PL/pgSQL block "
+        "with an EXCEPTION handler, so when `send_to('m1', ...)` or "
+        "`send_to('m2', ...)` raises, every write made by "
+        "`enqueue_platform_mail` in that call is rolled back before this count "
+        "runs. If both `throws_ok` checks pass, the count is 0 even if enqueue "
+        "inserted the message or charged quota before raising. It can only be "
+        "nonzero when a send did not raise, which `throws_ok` already reports. "
+        "The section comment also says no quota is left behind, but this query "
+        "reads only `platform_mail_messages`. A reader therefore gets a green "
+        "result that appears to show enqueue refuses before writing, when it "
+        "only reflects the subtransaction rollback."
+    ),
+}
+
+# Line-85 P2 raised on re-review at 797a5faa after line 110 was removed.
+_CLOUD_1712_INBOUND: dict[str, Any] = {
+    "file": _CLOUD_1712_FILE,
+    "line": 85,
+    "severity": "P2",
+    "body": (
+        "The inbound 'a refused delivery stores nothing' assertion adds no "
+        "independent signal. pgTAP's `throws_ok` executes its query inside a "
+        "PL/pgSQL block with an EXCEPTION handler, so when `deliver(...)` "
+        "raises, every write to `platform_mail_messages` in that call is "
+        "rolled back before this count runs. A reader therefore gets a green "
+        "result that only reflects the subtransaction rollback."
+    ),
+}
+
+
+def test_outdated_thread_does_not_capture_new_finding_or_inherit_disposition():
+    """gptme/gptme-cloud#1712: an outdated thread at line 110 must not absorb a
+    new P2 at line 85 or let line 110's `fixed` disposition clear line 85."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="test-review"))
+    entry_110 = core.suppression_entry(_CLOUD_1712_OUTBOUND)
+    thread_110 = {
+        "id": "thread-110",
+        "isResolved": False,
+        "isOutdated": True,
+        "replyCount": 0,
+        "body": (
+            f"{w.inline_finding_marker()}\n"
+            f"<!-- test-review-fp {json.dumps(entry_110)} -->\n"
+            f"⚠️ **P2** — {_CLOUD_1712_OUTBOUND['body']}"
+        ),
+    }
+
+    kept, stale = w.reconcile_inline_threads([_CLOUD_1712_INBOUND], [thread_110])
+    assert kept == {}
+    assert stale == ["thread-110"]
+
+    state = w.build_marker_state(
+        head_sha="797a5faa",
+        score=4,
+        engine="panel",
+        findings=[_CLOUD_1712_INBOUND],
+        kept=kept,
+    )
+    fp_85 = state["findings"][0]["fp"]
+    assert fp_85 != entry_110["fp"]
+
+    # Author disposes and resolves the outdated line-110 thread.
+    thread_110_disposed = {**thread_110, "isResolved": True, "replyCount": 1}
+    dispositions = {
+        entry_110["fp"]: {"fp": entry_110["fp"], "reason": "fixed", "sha": "797a5faa"}
+    }
+    rows = w.build_disposition_rows(
+        [thread_110_disposed], dispositions, state["findings"]
+    )
+    assert core.disposition_verdict(rows) == "Not safe to merge — 1 P2 open"
+    open_rows = [r for r in rows if r["blocking"]]
+    assert len(open_rows) == 1
+    assert open_rows[0]["fp"] == fp_85
+
+
+def test_shared_fingerprint_does_not_inherit_disposition_from_outdated_thread():
+    """Even on an exact fingerprint collision at a different line, a disposed
+    outdated thread must not clear a fresh finding or an unreplied open thread."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="test-review"))
+    entry_110 = core.suppression_entry(_CLOUD_1712_OUTBOUND)
+    shared_fp = entry_110["fp"]
+    thread_110_disposed = {
+        "id": "thread-110",
+        "isResolved": True,
+        "isOutdated": True,
+        "replyCount": 1,
+        "body": (
+            f"{w.inline_finding_marker()}\n"
+            f"<!-- test-review-fp {json.dumps(entry_110)} -->\n"
+            f"⚠️ **P2** — {_CLOUD_1712_OUTBOUND['body']}"
+        ),
+    }
+    dispositions = {shared_fp: {"fp": shared_fp, "reason": "fixed", "sha": "797a5faa"}}
+    current_85 = [
+        {"fp": shared_fp, "file": _CLOUD_1712_FILE, "line": 85, "severity": "P2"}
+    ]
+
+    # Case 1: unanchored fresh finding at line 85 sharing fp with disposed line 110.
+    rows = w.build_disposition_rows([thread_110_disposed], dispositions, current_85)
+    assert core.disposition_verdict(rows) == "Not safe to merge — 1 P2 open"
+    assert any(r["blocking"] and r["line"] == 85 for r in rows)
+
+    # Case 2: open, unreplied thread at line 85 sharing fp with disposed line 110.
+    entry_85 = {**entry_110, "line": 85}
+    thread_85_open = {
+        "id": "thread-85",
+        "isResolved": False,
+        "isOutdated": False,
+        "replyCount": 0,
+        "body": (
+            f"{w.inline_finding_marker()}\n"
+            f"<!-- test-review-fp {json.dumps(entry_85)} -->\n"
+            f"⚠️ **P2** — {_CLOUD_1712_INBOUND['body']}"
+        ),
+    }
+    rows_open = w.build_disposition_rows(
+        [thread_110_disposed, thread_85_open], dispositions, current_85
+    )
+    assert core.disposition_verdict(rows_open) == "Not safe to merge — 1 P2 open"
+    assert any(r["blocking"] and r["line"] == 85 for r in rows_open)
