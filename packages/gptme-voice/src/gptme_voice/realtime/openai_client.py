@@ -20,6 +20,7 @@ import websockets
 from gptme.config import get_config, get_project_config
 
 from . import call_record, speech_gate
+from .helpers import _display_name, _without_handoff_tool
 from .latency import VoiceLatencyTrace
 
 logger = logging.getLogger(__name__)
@@ -71,9 +72,8 @@ _TYPED_RESPONSE_KEY = "typed_message"
 # A gate decision that has not arrived by then fails open (the turn is answered):
 # dead air on a broken gate is worse than the old always-reply behaviour.
 _SPEECH_GATE_TIMEOUT_SECONDS = 3.0
-# After a timed-out gate is cancelled, how long to wait for the provider to
-# confirm it before the fail-open reply is requested anyway. A gate that is
-# still generating makes xAI reject that reply.
+# How long to wait for the provider to confirm a timed-out gate's cancel (xAI
+# rejects a reply while the gate still generates) before answering anyway.
 _SPEECH_GATE_CANCEL_WAIT_SECONDS = 1.0
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
@@ -135,27 +135,6 @@ def _detect_agent_name(workspace: str | Path | None = None) -> str | None:
     if not isinstance(name, str) or not name.strip():
         return None
     return name.strip()
-
-
-def _without_handoff_tool(tools: list[dict]) -> list[dict]:
-    """Drop the handoff tool when there is no target to hand off to.
-
-    Advertising ``handoff_to_agent`` with an empty (or unservable) roster
-    makes the model offer transfers that then fail. Callers pass the built-in
-    tool list when ``available_agents`` is empty.
-    """
-    return [tool for tool in tools if tool.get("name") != "handoff_to_agent"]
-
-
-def _display_name(name: str) -> str:
-    """Capitalize the first character, preserving the rest of the name.
-
-    ``str.capitalize()`` lowercases every later character, so it mangles
-    multi-word display names: ``"Alice Smith".capitalize() == "Alice smith"``.
-    Workspace-declared names are display names, so only the first character
-    should be normalized.
-    """
-    return name[:1].upper() + name[1:] if name else name
 
 
 def _load_project_instructions(
@@ -570,14 +549,12 @@ class OpenAIRealtimeClient:
         self._reply_audio_bytes = 0
         self._reply_budget_cancelled = False
         # Speech gate (SessionConfig.speech_gate): pending decisions by tag, and
-        # the newest gate's sequence number. Only the newest turn's gate may
-        # request a reply; an older one is superseded by the caller speaking again.
+        # the newest gate's sequence number (older gates are superseded).
         self._speech_gates: dict[str, asyncio.Future[str | None]] = {}
         self._speech_gate_seq = 0
         self._speech_gate_tasks: set[asyncio.Task] = set()
-        # Provider response ids of in-flight gate responses. Their output events
-        # are dropped: a provider that ignores the text-only modality (xAI) would
-        # otherwise play the gate's one-word answer to the caller.
+        # In-flight gate response ids; their output is dropped (xAI would
+        # otherwise play the one-word answer to the caller).
         self._speech_gate_response_ids: set[str] = set()
         # Gate response id by tag (to cancel it), and its audio bytes so far.
         self._speech_gate_ids_by_tag: dict[str, str] = {}
@@ -922,13 +899,15 @@ class OpenAIRealtimeClient:
             if seq == self._speech_gate_seq and not self._closing and self._ws is ws:
                 await self._send_event("response.create", {})
 
+    async def _wait_speech_gates_clear(self) -> None:
+        while self._speech_gates:
+            await asyncio.sleep(0.05)
+
     async def _wait_for_reply_slot(self) -> None:
         """Wait until no reply and no speech gate is in flight."""
         while not self._response_idle.is_set() or self._speech_gates:
-            if self._response_idle.is_set():
-                await asyncio.sleep(0.05)
-            else:
-                await self._response_idle.wait()
+            await self._response_idle.wait()
+            await self._wait_speech_gates_clear()
 
     async def _cancel_speech_gate_response(self, response_id: str | None) -> None:
         """Best-effort ``response.cancel`` for one gate response."""
@@ -952,10 +931,11 @@ class OpenAIRealtimeClient:
         if future is None or future.done():
             return
         response = response if isinstance(response, dict) else {}
-        if response.get("status") == "cancelled":
-            future.set_result("cancelled")
-        else:
-            future.set_result(speech_gate.speech_gate_decision(response))
+        future.set_result(
+            "cancelled"
+            if response.get("status") == "cancelled"
+            else speech_gate.speech_gate_decision(response)
+        )
 
     def _build_session_params(self, instructions: str, tools: list[dict]) -> dict:
         """Build the ``session`` object for ``session.update``.
@@ -1180,10 +1160,10 @@ class OpenAIRealtimeClient:
             if not self._responding and not self._response_requested:
                 # Only a speech gate is generating: a response.create now would
                 # be rejected on xAI, where the gate holds the conversation.
-                # The gate is bounded by its own timeout and cancel wait, which
-                # outlast the typed deadline, so it must not raise (that would
-                # drop the typed text).
+                # Bounded by the gate's own timeouts, which outlast the typed
+                # deadline: don't raise (the text would be lost) or spend it.
                 await asyncio.sleep(0.05)
+                deadline = loop.time() + _TYPED_CANCEL_WAIT_SECONDS
                 continue
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -1250,9 +1230,14 @@ class OpenAIRealtimeClient:
                     }
                 },
             )
-            while self._speech_gates:  # a generating gate makes xAI reject the reply
-                await asyncio.sleep(0.05)
-            await self._send_event("response.create", {})
+            # Serialized with a gate's own reply request: xAI rejects a second one.
+            async with self._tool_response_lock:
+                await self._wait_speech_gates_clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        self._response_idle.wait(), _TYPED_CANCEL_WAIT_SECONDS
+                    )
+                await self._send_event("response.create", {})
         finally:
             _TOOL_TASK_SOCKET.reset(token)
 
@@ -1436,7 +1421,6 @@ class OpenAIRealtimeClient:
         total = self._speech_gate_audio_bytes.get(response_id, 0) + nbytes
         self._speech_gate_audio_bytes[response_id] = total
         if total > self.max_reply_audio_bytes >= total - nbytes:
-            logger.warning("Speech gate exceeded its output budget; cancelling it")
             await self._cancel_speech_gate_response(response_id)
 
     async def _cancel_unfinished_reply_for_usage(self) -> None:
@@ -1447,7 +1431,16 @@ class OpenAIRealtimeClient:
         the provider stop generating and send response.done with the usage so
         far. Replies that finish inside the cap are never cancelled.
         """
-        if not self._responding or self._ws is None:
+        if self._ws is None:
+            return
+        for response_id in list(self._speech_gate_ids_by_tag.values()):
+            await self._cancel_speech_gate_response(response_id)
+        with contextlib.suppress(asyncio.TimeoutError):
+            # The cancel's response.done carries the gate's billable usage.
+            await asyncio.wait_for(
+                self._wait_speech_gates_clear(), _DRAIN_CANCEL_GRACE_SECONDS
+            )
+        if not self._responding:
             return
 
         async def send_and_confirm() -> None:
