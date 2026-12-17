@@ -196,6 +196,24 @@ _LAZY_EXPORTS = {
     "load_bandit_means": ("thompson_sampling", "load_bandit_means"),
 }
 
+# ``import gptme_sessions; gptme_sessions.store`` worked for every module the
+# eager ``__init__`` loaded. Only those are imported on attribute access: probing
+# any other name (``hasattr(gptme_sessions, "cli")``) must not run a module.
+_LAZY_MODULES = {module for module, _ in _LAZY_EXPORTS.values()} | {
+    "cost",
+    "deliverables",
+    "failure_capture",
+    "github_refs",
+    "gptme_tool_calls",
+    "lesson_events",
+    "repo_commits",
+    "session_identity",
+    "session_rows",
+    "shell_parse",
+    "smell",
+    "trajectory_identity",
+}
+
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_EXPORTS:
@@ -203,9 +221,7 @@ def __getattr__(name: str) -> Any:
         value = getattr(import_module(f"{__name__}.{module_name}"), attribute)
         globals()[name] = value
         return value
-    # ``import gptme_sessions; gptme_sessions.store`` worked while this file
-    # imported every module eagerly.
-    if not name.startswith("_") and find_spec(f"{__name__}.{name}") is not None:
+    if name in _LAZY_MODULES and find_spec(f"{__name__}.{name}") is not None:
         return import_module(f"{__name__}.{name}")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

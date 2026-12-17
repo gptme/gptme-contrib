@@ -109,3 +109,26 @@ def test_post_session_is_the_function_whatever_is_imported_first(first: str) -> 
 
 def test_submodules_stay_reachable_as_attributes() -> None:
     _run("import gptme_sessions\nassert gptme_sessions.store.SessionStore\n")
+
+
+def test_every_lazy_module_resolves() -> None:
+    _run(
+        "import gptme_sessions\n"
+        "for name in gptme_sessions._LAZY_MODULES:\n"
+        "    assert getattr(gptme_sessions, name) is not None, name\n"
+    )
+
+
+@pytest.mark.parametrize("name", ["cli", "judge", "x.y", "store.SessionStore"])
+def test_probing_another_name_imports_nothing(name: str) -> None:
+    """``hasattr`` and ``getattr`` with a default must neither raise nor load a module."""
+    _run(
+        "import sys, gptme_sessions\n"
+        "before = set(sys.modules)\n"
+        f"assert getattr(gptme_sessions, {name!r}, None) is None\n"
+        "assert set(sys.modules) == before, set(sys.modules) - before\n"
+    )
+
+
+def test_from_import_still_loads_any_submodule() -> None:
+    _run("from gptme_sessions import judge\nassert judge.judge_session\n")
