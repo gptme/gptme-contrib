@@ -186,8 +186,7 @@ def _assign_extracted_if_missing(record: SessionRecord, field: str, value: objec
 def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool:
     """Backfill missing fields on an existing record from ``extract_from_path`` output."""
     result = strip_excluded_deliverables(record.foreign_deliverables, result)
-    # Values credited before the exclusion was persisted are not in ``result``
-    # and the backfill below only fills gaps, so prune them explicitly.
+    # Backfill only fills gaps, so prune values credited before the exclusion.
     changed = prune_excluded_deliverables(record)
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
@@ -228,21 +227,15 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
 def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
     """Refresh source-derived fields on a session whose file changed since import.
 
-    Pi/agy counters only grow (max wins); other harnesses' counters follow the
-    source, since a final total can be lower than a running estimate.
-    Caller/manual annotations are preserved.
+    Pi/agy counters only grow; other harnesses' counters follow the source
+    (a final total can be lower than a running estimate). Annotations are kept.
     """
     result = strip_excluded_deliverables(record.foreign_deliverables, result)
     changed = _apply_extract_result_to_record(record, result)
 
     usage = result.get("usage")
-    # Older extraction semantics coerced absent cost to 0.0. If the current
-    # extractor has no cost key, that zero has no source evidence and must not
-    # become permanent when we stamp the new extraction schema version.
-    # Only Pi/agy ever had those semantics: for claude-code and codex an
-    # observed 0.0 (subscription or local provider) is real data, and
-    # ``_assign_if_missing`` treats zero as observed, so wiping it would report
-    # the session as having unknown cost (gptme-contrib#3334).
+    # Older Pi/agy extraction coerced absent cost to 0.0, which has no source
+    # evidence. For other harnesses an observed 0.0 is real data: keep it.
     if (
         record.harness in {"pi", "agy"}
         and record.cost_usd == 0.0
@@ -302,9 +295,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
             and record.harness not in {"pi", "agy"}
             and current not in (None, "", "unknown")
         ):
-            # ``model`` is the caller's requested route; the served identity is
-            # tracked separately, so a refresh must not replace it.
-            continue
+            continue  # ``model`` is the caller's requested route; served_* tracks the rest
         if record_key in latest_fields:
             if current != value:
                 setattr(record, record_key, value)
@@ -358,9 +349,7 @@ def _merge_concurrent_record_updates(
                 setattr(record, field, latest_value)
             else:
                 record._legacy_fields[field] = latest_value
-        # The merge above appends on-disk deliverables, which can restore a
-        # sibling's commit that this run just pruned.
-        prune_excluded_deliverables(record)
+        prune_excluded_deliverables(record)  # the merge can restore pruned commits
 
 
 def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
@@ -2900,9 +2889,7 @@ def sync(
             ):
                 existing.trajectory_revision = source_revision
                 needs_update = True
-            # Any harness's file can still be growing when a default sync reads
-            # it, so a changed source revision re-extracts monotonically
-            # (gptme-contrib#3334): an in-progress snapshot must not freeze.
+            # Any harness's file may still be growing: re-extract on a new revision.
             resumable_source_changed = source_revision is not None and (
                 source_revision != existing.trajectory_revision
                 or (
@@ -2927,7 +2914,6 @@ def sync(
                         if resumable_source_changed or existing.harness in {"pi", "agy"}:
                             needs_update |= _refresh_resumable_extract_result(existing, result)
                         else:
-                            # First-time backfill: fill gaps, keep annotations.
                             needs_update |= _apply_extract_result_to_record(existing, result)
                         # Persist the revision captured before extraction.
                         # If the source appends concurrently, the next sync sees a
@@ -3193,9 +3179,7 @@ def regrade(
             errors += 1
             continue
 
-        # A record corrected to noop by post_session because its only
-        # productive evidence belonged to a sibling session must not be
-        # flipped back here: the raw re-extraction still sees that commit.
+        # Don't flip a post_session noop back: raw extraction still sees the sibling's commit.
         result = strip_excluded_deliverables(rec.foreign_deliverables, result)
         new_outcome = _regrade_outcome(
             rec.outcome,
