@@ -338,6 +338,33 @@ def _adapters_allowed_senders(harness: str, session_id: str) -> set[str] | None:
     return out
 
 
+def _source_record_id(source_id: str) -> str:
+    """The adapters record id derived from the upstream message's ``source_id``."""
+    return "m-" + hashlib.sha256(source_id.encode()).hexdigest()[:12]
+
+
+def _find_adapters_record(box: Path, rec_id: str) -> tuple[str, dict[str, Any]] | None:
+    """Find record ``rec_id`` in a session's adapters inbox as ``(state, record)``.
+
+    ``state`` is ``queued`` (waiting for the hook), ``delivered`` or ``rejected``
+    (the hook settled it). ``delivered/`` and ``rejected/`` are searched too, so a
+    message the hook already took is never queued a second time.
+    """
+    for state, folder in (
+        ("queued", box),
+        ("delivered", box / "delivered"),
+        ("rejected", box / "rejected"),
+    ):
+        for existing in folder.glob(f"*-{rec_id}.json"):
+            try:
+                data = json.loads(existing.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("id") == rec_id:
+                return state, data
+    return None
+
+
 def enqueue_adapters_message(
     harness: str,
     session_id: str,
@@ -357,20 +384,16 @@ def enqueue_adapters_message(
     is given the record id is derived from it and an existing record for the same
     source is returned instead of written again, so a caller retrying after a
     failed follow-up step (such as the mailbox ``read`` stamp) cannot queue the
-    message twice.
+    message twice, including after the hook has already taken it into ``delivered/``.
     """
     if not (valid_harness(harness) and valid_session_id(session_id)):
         raise ValueError("invalid harness or session id")
     box = adapters_state_root() / "inbox" / harness / session_id
     if source_id:
-        rec_id = "m-" + hashlib.sha256(source_id.encode()).hexdigest()[:12]
-        for existing in box.glob(f"*-{rec_id}.json"):
-            try:
-                data = json.loads(existing.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict) and data.get("id") == rec_id:
-                return data
+        rec_id = _source_record_id(source_id)
+        found = _find_adapters_record(box, rec_id)
+        if found is not None:
+            return found[1]
     if not message.strip():
         raise ValueError("message is empty")
     if len(message) > ADAPTERS_MAX_MESSAGE_CHARS:
@@ -546,10 +569,11 @@ def register_session(
 def unregister_session(messages_dir: Path, name: str) -> bool:
     """Remove ``messages/sessions/<name>.json``. Returns True if a file was removed."""
     path = session_file_path(messages_dir, name)
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return False
+    with _session_registry_lock(messages_dir):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
     return True
 
 
@@ -722,11 +746,17 @@ def queue_event_in_adapters_inbox(
     The text is wrapped in gptmail's untrusted-peer warning; the adapters hook adds
     its own frame at drain. Header fields are single-line and bounded; a body that
     would exceed the adapters limit is cut and says where the full message is. The
-    mailbox file is then stamped ``read`` so a restarted watcher does not queue it
-    again. Read, enqueue and stamp run under the sessions lock, and the ``read``
-    flag is re-checked inside it, so overlapping watchers queue a message once
-    (returns None when another watcher already did). Raises ``PermissionError``
-    when the adapters allowlist refuses the sender and ``ValueError`` on an
+    mailbox file stays unread while the record waits in the adapters inbox, and is
+    stamped ``read`` only once the hook has settled it (``delivered/`` or
+    ``rejected/``; see ``mark_settled_mail_read``). Until then a restarted watcher
+    finds the record by its ``source_id`` and does not queue a second copy, and
+    mail that never reaches the session stays visible as unread. Read and enqueue
+    run under the sessions lock, so overlapping watchers queue a message once.
+    Returns the receipt only when this call queued the record. Returns None when the
+    mailbox copy is already read or has been removed, and when a record for it already
+    exists (queued by another watcher, or already settled, in which case the mail is
+    stamped ``read``), so a caller never wakes the session twice for one message.
+    Raises ``PermissionError`` when the adapters allowlist refuses the sender and ``ValueError`` on an
     unusable message.
 
     ``alias`` names the registration the caller resolved ``harness``/``session_id``
@@ -755,7 +785,10 @@ def queue_event_in_adapters_inbox(
                     raise PermissionError(
                         f"sender {who!r} is no longer allowed for alias '{alias}'"
                     )
-        content = path.read_text(encoding="utf-8")
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None  # deleted while waiting: nothing left to queue, and retrying cannot help
         meta, body = split_frontmatter(content)
         if meta is not None and meta.get("read"):
             return None
@@ -770,19 +803,67 @@ def queue_event_in_adapters_inbox(
         if len(text) > budget:
             tail = f"\n[... truncated; full message: gptmail agent read {_header_field(event.get('id'), 120)}]"
             text = text[: max(0, budget - len(tail))] + tail
+        source_id = _event_source_id(event, path)
+        existing = _find_adapters_record(
+            _adapters_box(harness, session_id), _source_record_id(source_id)
+        )
+        if existing is not None:
+            # Keyed on the mailbox file: a retry, an overlapping watcher or a restarted
+            # one finds the record already queued or settled and does not queue a copy.
+            if existing[0] != "queued":
+                _stamp_read(path, content)  # the hook settled it before this retry
+            return None  # nothing new for this caller to wake the session for
         rec = enqueue_adapters_message(
             harness,
             session_id,
             head + text,
             sender=str(meta.get("from") if meta else sender),
-            # Keyed on the mailbox file, so a retry after a failed ``read`` stamp
-            # returns the record already queued instead of queueing a second copy.
-            source_id=f"{event.get('mailbox') or 'default'}/{event.get('id') or path.name}",
+            source_id=source_id,
         )
-        stamped = stamp_frontmatter_flags(content, {"read": True})
-        if stamped is not None and stamped != content:
-            write_inbox_metadata(path, stamped)
     return str(rec["id"])
+
+
+def _adapters_box(harness: str, session_id: str) -> Path:
+    return adapters_state_root() / "inbox" / harness / session_id
+
+
+def _event_source_id(event: dict[str, Any], path: Path) -> str:
+    return f"{event.get('mailbox') or 'default'}/{event.get('id') or path.name}"
+
+
+def _stamp_read(path: Path, content: str) -> None:
+    stamped = stamp_frontmatter_flags(content, {"read": True})
+    if stamped is not None and stamped != content:
+        write_inbox_metadata(path, stamped)
+
+
+def mark_settled_mail_read(
+    messages_dir: Path, harness: str, session_id: str, event: dict[str, Any]
+) -> bool:
+    """Stamp the mailbox copy of a queued message ``read`` once the hook settled it.
+
+    Returns True when nothing is left to do for ``event`` (stamped now, already
+    read, or the mailbox file is gone) and False while the record still waits in
+    the adapters inbox, or was never queued, so the message stays unread and
+    visible as pending. A session that closes, or whose id is reused, before the
+    hook drains the record leaves the message unread rather than lost.
+    """
+    path = Path(str(event["path"]))
+    with _session_registry_lock(messages_dir):
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return True
+        meta, _body = split_frontmatter(content)
+        if meta is not None and meta.get("read"):
+            return True
+        found = _find_adapters_record(
+            _adapters_box(harness, session_id), _source_record_id(_event_source_id(event, path))
+        )
+        if found is None or found[0] == "queued":
+            return False
+        _stamp_read(path, content)
+    return True
 
 
 # -- Click CLI wiring --------------------------------------------------------
@@ -851,6 +932,12 @@ def attach_session_commands(
 
         Liveness comes from the session-adapters registry, not from gptmail.
         """
+        if os.environ.get("GPTMAIL_SESSION_PID"):
+            click.echo(
+                "Warning: GPTMAIL_SESSION_PID is ignored; liveness now comes from the "
+                "session-adapters registry.",
+                err=True,
+            )
         try:
             allowed_senders = parse_allowed_senders(allowed_senders_raw)
         except ValueError as exc:
@@ -1105,6 +1192,9 @@ def attach_session_commands(
         # the mailbox and are queued once it registers; ``emitted`` alone would
         # skip them forever.
         awaiting_live: dict[str, dict[str, Any]] = {}
+        # Messages queued in an adapters inbox whose mailbox copy is still unread:
+        # stamped ``read`` once the session's hook has taken them (msg id -> target, event).
+        in_flight: dict[str, tuple[tuple[str, str], dict[str, Any]]] = {}
 
         def _warn_once(key: str, text: str) -> None:
             if key not in warned:
@@ -1125,6 +1215,15 @@ def attach_session_commands(
             assert adapters_target is not None
             msg_id = str(event["id"])
             if not adapters_session_live(*adapters_target):
+                try:
+                    settled = mark_settled_mail_read(messages_dir, *adapters_target, event)
+                except OSError:
+                    settled = False
+                if settled:
+                    # The hook took it before the session ended: stamped read now (or
+                    # already read/gone), so a restarted watcher does not wake anyone again.
+                    emitted.add(msg_id)
+                    return False
                 _warn_once(
                     "not-live",
                     f"Session '{normalized_session}' is not running in the adapters registry; "
@@ -1148,11 +1247,25 @@ def attach_session_commands(
             except OSError as exc:
                 _warn_once(f"os:{msg_id}", f"Message {msg_id} not queued yet: {exc}; retrying.")
                 return False  # temporary: stays unread, retried on the next scan
-            if receipt is None:  # another watcher already queued it
+            # Track it even when another watcher queued it: this one stamps the mail
+            # read once the hook settles it, should the first watcher be gone by then.
+            in_flight[msg_id] = (adapters_target, event)
+            if receipt is None:  # already queued by another watcher, settled, read or gone
                 emitted.add(msg_id)
                 return False
             event["queued"] = receipt
             return True
+
+        def _settle_in_flight() -> None:
+            """Stamp mail ``read`` once the session's hook has drained its record."""
+            for msg_id, (target, event) in list(in_flight.items()):
+                try:
+                    done = mark_settled_mail_read(messages_dir, *target, event)
+                except OSError as exc:
+                    _warn_once(f"settle:{msg_id}", f"Message {msg_id} not marked read yet: {exc}.")
+                    continue
+                if done:
+                    in_flight.pop(msg_id, None)
 
         def _queue_pending() -> None:
             """Queue messages that arrived before the session was running.
@@ -1184,11 +1297,13 @@ def attach_session_commands(
                     _warn_once(f"os:{msg_id}", f"Message {msg_id} not queued yet: {exc}; retrying.")
                 else:
                     awaiting_live.pop(msg_id, None)
+                    in_flight[msg_id] = (adapters_target, event)
 
         def _emit_events() -> bool:
             if normalized_session is not None:
                 _load_registration(startup=False)
             _queue_pending()
+            _settle_in_flight()
             events = scan_unread_messages(
                 inbox_dir,
                 mailbox=target_mailbox,
