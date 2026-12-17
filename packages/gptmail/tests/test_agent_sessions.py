@@ -1196,6 +1196,28 @@ def test_mail_for_a_session_that_closed_before_draining_stays_unread(workspace: 
     assert len(_queued(workspace, "codex", "sess-9")) == 1
 
 
+def test_restarted_watcher_stamps_mail_the_hook_delivered_before_the_session_ended(
+    workspace: Path,
+) -> None:
+    """Delivered, then the session ended: a restart must not wake anyone for it again."""
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    first = _watch_once()
+    assert first.exit_code == 0 and "[UNTRUSTED PEER DATA]" in first.output
+    _settle_queued(workspace, "codex", "sess-9", "delivered")
+    shutil.rmtree(workspace / "adapters" / "registry")  # the session ended after draining
+
+    restarted = _watch_once()  # a fresh watcher: empty in_flight, session not live
+    assert restarted.exit_code == 124, restarted.output
+    assert "[UNTRUSTED PEER DATA]" not in restarted.output
+    assert "read: true" in path.read_text(encoding="utf-8")
+
+
 def test_queue_event_for_a_deleted_mailbox_message_is_not_retried(workspace: Path) -> None:
     _adapters_session(workspace, "codex", "sess-9")
     event = {"path": str(workspace / "messages" / "gone.md"), "from": "peer1", "id": "gone.md"}

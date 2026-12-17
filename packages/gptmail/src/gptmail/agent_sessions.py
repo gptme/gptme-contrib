@@ -1215,6 +1215,15 @@ def attach_session_commands(
             assert adapters_target is not None
             msg_id = str(event["id"])
             if not adapters_session_live(*adapters_target):
+                try:
+                    settled = mark_settled_mail_read(messages_dir, *adapters_target, event)
+                except OSError:
+                    settled = False
+                if settled:
+                    # The hook took it before the session ended: stamped read now (or
+                    # already read/gone), so a restarted watcher does not wake anyone again.
+                    emitted.add(msg_id)
+                    return False
                 _warn_once(
                     "not-live",
                     f"Session '{normalized_session}' is not running in the adapters registry; "
