@@ -410,6 +410,46 @@ def test_xai_speech_gate_drops_gate_audio_and_deletes_its_item() -> None:
     asyncio.run(_exercise())
 
 
+def test_xai_gate_item_delete_is_bounded_when_the_send_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled item-delete send must not wedge the receive loop."""
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_CANCEL_WAIT_SECONDS", 0.05
+    )
+
+    class _StallingWebSocket(_FakeWebSocket):
+        async def send(self, message: str) -> None:
+            if json.loads(message)["type"] == "conversation.item.delete":
+                await asyncio.sleep(30)
+            await super().send(message)
+
+    async def _exercise() -> None:
+        client = XAIRealtimeClient(
+            api_key="test-key", session_config=SessionConfig(speech_gate=True)
+        )
+        ws = _StallingWebSocket()
+        client._ws = ws  # type: ignore[assignment]
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        for _ in range(5):
+            await asyncio.sleep(0)
+        tag = ws.sent[0]["response"]["metadata"]["gptme_speech_gate"]
+        gate = {"id": "r1", "metadata": {"gptme_speech_gate": tag}}
+        await client._handle_event({"type": "response.created", "response": gate})
+        done = {
+            "type": "response.done",
+            "response": {
+                **gate,
+                "status": "completed",
+                "output": [{"id": "item1", "content": [{"transcript": "SPEAK"}]}],
+            },
+        }
+        # Returns within the bound instead of awaiting the 30s send.
+        await asyncio.wait_for(client._handle_event(done), 2.0)
+
+    asyncio.run(_exercise())
+
+
 def test_xai_speech_gate_never_runs_tools_from_a_gate_response() -> None:
     """Seen live: xAI emitted hangup/subagent calls inside a gate response."""
 

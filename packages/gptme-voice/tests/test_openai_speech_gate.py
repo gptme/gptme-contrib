@@ -372,6 +372,57 @@ def test_timed_out_gate_is_cancelled_before_the_fail_open_reply(
     asyncio.run(_exercise())
 
 
+def test_slow_cancelled_gate_blocks_the_reply_until_it_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancel ack slower than the cancel wait must not release the reply early."""
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_TIMEOUT_SECONDS", 0.02
+    )
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_CANCEL_WAIT_SECONDS", 0.02
+    )
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        tag = await _pending_gate(client, fake_ws)
+        await asyncio.sleep(0.3)  # well past timeout + cancel wait, no confirmation
+        assert len(_response_creates(fake_ws)) == 1  # reply still held back
+        done = _gate_done(tag, "", status="cancelled")
+        done["response"]["id"] = "resp-gate"
+        await client._handle_event(done)
+        await asyncio.sleep(0.1)
+        assert _response_creates(fake_ws)[1:] == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_unconfirmed_cancelled_gate_fails_open_after_the_done_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_TIMEOUT_SECONDS", 0.02
+    )
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_CANCEL_WAIT_SECONDS", 0.02
+    )
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_DONE_WAIT_SECONDS", 0.1
+    )
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await _pending_gate(client, fake_ws)
+        await asyncio.sleep(0.5)  # the provider never confirms the cancel
+        assert _response_creates(fake_ws)[1:] == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
 def test_typed_message_is_delivered_when_the_gate_outlasts_the_typed_deadline() -> None:
     """A slow gate (3s) outlives the typed cancel deadline (2s); the text must not be lost."""
 
