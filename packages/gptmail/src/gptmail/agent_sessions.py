@@ -93,6 +93,74 @@ def session_mailbox_name(session_name: str) -> str:
     return AgentTransport._normalize_mailbox(f"session-{validate_session_name(session_name)}")
 
 
+def split_session_address(
+    agents: dict[str, dict[str, str]], address: str
+) -> tuple[str, str | None]:
+    """Split ``agent[@host][/session]`` into ``(agent, session_name)``.
+
+    ``host`` is a label: when the agent's registry entry sets ``host`` it must
+    match. ``session`` is the recipient's session alias; its messages land in the
+    recipient's ``session-<name>`` mailbox, which that host's
+    ``inbox-watch --session <name>`` queues into the session's adapters inbox.
+    """
+    agent_part, sep, session_part = address.partition("/")
+    session = None
+    if sep:
+        try:
+            session = validate_session_name(session_part)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="TO") from None
+    name, _, host = agent_part.partition("@")
+    name = name.strip().lower()
+    entry = agents.get(name) or {}
+    # Check the agent an ``alias_of`` entry sends to, not the alias itself.
+    target = agents.get(str(entry.get("alias_of") or "").lower()) or entry
+    expected = str(target.get("host") or "").strip().lower()
+    if host and expected and host.strip().lower() != expected:
+        raise click.BadParameter(
+            f"agent '{name}' is on host '{expected}', not '{host.strip()}'.", param_hint="TO"
+        )
+    if session and target.get("delivery") == "receive-only":
+        raise click.BadParameter(
+            f"agent '{name}' is receive-only, which accepts the default mailbox only; "
+            "address it without '/session'.",
+            param_hint="TO",
+        )
+    return name, session
+
+
+def reply_mailbox(original: dict[str, Any], found_in: str) -> str:
+    """The mailbox a reply leaves from: the sender's own for a session send.
+
+    A session send sits in ``session-<name>`` here but records the sender's
+    mailbox; the sender pulls and watches that one. Other messages reply from
+    the mailbox they were found in, as before.
+    """
+    if not original.get("to_session"):
+        return found_in
+    try:
+        return AgentTransport._normalize_mailbox(str(original.get("mailbox") or "default"))
+    except ValueError:
+        return found_in
+
+
+def pulled_session_mailbox(row: dict[str, Any]) -> str | None:
+    """The local mailbox a pulled session send belongs in, or None for a plain one.
+
+    A session send (``to_session`` set) lands in ``session-<name>``, the mailbox a
+    push delivers to, so push and pull find one copy there. The row's ``mailbox``
+    is the sender's outbox, kept for reply routing. An invalid name from a peer
+    raises ``click.BadParameter``, which pull reports and skips.
+    """
+    to_session = row.get("to_session")
+    if not to_session:
+        return None
+    try:
+        return session_mailbox_name(str(to_session))
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="to_session") from None
+
+
 def parse_allowed_senders(values: Sequence[str] | None) -> list[str] | None:
     """Parse comma-separated and/or repeated ``--allowed-senders`` values.
 

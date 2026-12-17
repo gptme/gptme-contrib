@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import click
 import pytest
 import yaml
 from click.testing import CliRunner, Result
@@ -1540,3 +1541,233 @@ def test_inbox_watch_queues_mail_that_arrived_before_the_alias_was_registered(
         thread.join(timeout=3.0)
 
     assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+
+# -- agent@host/session addressing -------------------------------------------
+
+
+def test_send_to_session_address_delivers_to_session_mailbox(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text(
+        "peer1:\n  ssh: peer1-host\n  host: lab-1\n", encoding="utf-8"
+    )
+    delivered: list[tuple[str, str]] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append((recipient, mailbox))
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+
+    ok = CliRunner().invoke(agent, ["send", "peer1@lab-1/Worker", "Ping", "hello", "--no-reply"])
+    assert ok.exit_code == 0, ok.output
+    assert delivered == [("peer1", "session-worker")]
+    assert "Sent to peer1/worker: Ping" in ok.output
+
+    # Same subject to another session of the same agent is not a duplicate.
+    other = CliRunner().invoke(agent, ["send", "peer1/other", "Ping", "hello", "--no-reply"])
+    assert other.exit_code == 0 and "Skipping" not in other.output
+    assert delivered[-1] == ("peer1", "session-other")
+
+    # A plain send is not suppressed by an earlier session send with the same
+    # subject: it targets a different mailbox, so it is a different message.
+    plain = CliRunner().invoke(agent, ["send", "peer1", "Ping", "hello", "--no-reply"])
+    assert plain.exit_code == 0, plain.output
+    assert "Skipping" not in plain.output
+    assert delivered[-1] == ("peer1", "default")
+
+    # ...and the dedup still fires for a repeat of the same session send.
+    repeat = CliRunner().invoke(agent, ["send", "peer1/worker", "Ping", "again", "--no-reply"])
+    assert repeat.exit_code == 0, repeat.output
+    assert "Skipping" in repeat.output
+
+    # Plain sends are untouched.
+    plain2 = CliRunner().invoke(agent, ["send", "peer1", "Plain ping", "hello", "--no-reply"])
+    assert plain2.exit_code == 0, plain2.output
+    assert delivered[-1] == ("peer1", "default")
+
+    wrong_host = CliRunner().invoke(agent, ["send", "peer1@elsewhere/worker", "S", "b"])
+    assert wrong_host.exit_code == 2 and "lab-1" in wrong_host.output
+    bad_session = CliRunner().invoke(agent, ["send", "peer1/../x", "S", "b"])
+    assert bad_session.exit_code == 2
+
+
+def test_reply_to_a_session_message_returns_to_the_senders_mailbox(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: peer1-host\n")
+    delivered: list[str] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append(mailbox)
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+    # Sent by peer1 from its default mailbox into this host's session-worker mailbox.
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-q.md",
+        mailbox="default",
+        message_id="q-1",
+    )
+    path.write_text(
+        path.read_text().replace("mailbox: default\n", "mailbox: default\nto_session: worker\n")
+    )
+    result = CliRunner().invoke(
+        agent, ["reply", path.stem, "answer", "--mailbox", "session-worker"]
+    )
+    assert result.exit_code == 0, result.output
+    assert delivered == ["default"]
+    # The reply sits in the default outbox, the one the sender pulls and watches.
+    messages = workspace / "messages"
+    (sent,) = list((messages / "outbox").glob("*.md"))
+    assert "mailbox: default" in sent.read_text()
+    assert not list((messages / "mailboxes" / "session-worker" / "outbox").glob("*.md"))
+    assert "replied: true" in path.read_text()
+
+
+def test_reply_to_a_plain_named_mailbox_message_is_unchanged(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: peer1-host\n")
+    delivered: list[str] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append(mailbox)
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "ops" / "inbox",
+        "20261217-000000-000002-peer1-q.md",
+        mailbox="default",
+        message_id="q-2",
+    )
+    result = CliRunner().invoke(agent, ["reply", path.stem, "answer", "--mailbox", "ops"])
+    assert result.exit_code == 0, result.output
+    assert delivered == ["ops"]
+
+
+def test_session_address_host_check_follows_alias_of(workspace: Path) -> None:
+    (workspace / "messages" / "agents.yaml").write_text(
+        "old:\n  alias_of: peer1\npeer1:\n  ssh: peer1-host\n  host: lab-1\n"
+    )
+    result = CliRunner().invoke(agent, ["send", "old@lab-2/review", "S", "b"])
+    assert result.exit_code == 2 and "lab-1" in result.output
+
+
+def test_session_address_to_a_receive_only_peer_is_refused(workspace: Path) -> None:
+    (workspace / "messages" / "agents.yaml").write_text(
+        "peer1:\n  ssh: peer1-host\n  delivery: receive-only\n"
+    )
+    result = CliRunner().invoke(agent, ["send", "peer1/review", "S", "b"])
+    assert result.exit_code == 2 and "receive-only" in result.output
+    assert not list((workspace / "messages" / "outbox").glob("*.md"))
+
+
+def test_pull_destination_validates_the_row_mailbox_of_a_session_send() -> None:
+    row = {"file": "m.md", "to_session": "review", "mailbox": "../bad"}
+    with pytest.raises(click.BadParameter):
+        agent_cli._pull_destination(row, fallback_mailbox="default")
+
+
+def test_plain_send_keeps_the_pre_session_lock_key(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old and new CLIs on one workspace must take the same lock for a plain send."""
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: peer1-host\n")
+    keys: list[str] = []
+    real_lock = agent_cli._send_lock
+
+    def _spy(transport: AgentTransport, key: str):
+        keys.append(key)
+        return real_lock(transport, key)
+
+    monkeypatch.setattr(agent_cli, "_send_lock", _spy)
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda agents, **kw: lambda p, r: True)
+    assert CliRunner().invoke(agent, ["send", "peer1", "Ping", "b", "--no-reply"]).exit_code == 0
+    assert CliRunner().invoke(agent, ["send", "peer1/w", "Ping", "b", "--no-reply"]).exit_code == 0
+    assert keys == ["send:peer1|Ping", "send:peer1/w|Ping"]
+
+
+def test_failed_reply_to_a_pulling_sender_is_still_replied_once(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session mailbox's outbox scan cannot see a reply filed in default/outbox."""
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  delivery: pull-only\n")
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", lambda agents, **kw: lambda p, r: False)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000003-peer1-q.md",
+        mailbox="default",
+        message_id="q-3",
+    )
+    path.write_text(
+        path.read_text().replace("mailbox: default\n", "mailbox: default\nto_session: worker\n")
+    )
+    result = CliRunner().invoke(
+        agent, ["reply", path.stem, "answer", "--mailbox", "session-worker"]
+    )
+    assert result.exit_code == 1
+    assert "replied: true" in path.read_text()
+
+
+def _session_self_msg(workspace: Path, mailbox: str, session: str) -> Path:
+    """An inbox file as a session send stores it: sender's mailbox in frontmatter."""
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / mailbox / "inbox",
+        "20261217-000000-000002-worker-agent-q.md",
+        sender="worker-agent",
+        recipient="worker-agent",
+        mailbox="default",
+        message_id="q-self",
+    )
+    path.write_text(
+        path.read_text().replace("mailbox: default\n", f"mailbox: default\nto_session: {session}\n")
+    )
+    return path
+
+
+def test_pending_keeps_a_session_send_from_our_own_agent(workspace: Path) -> None:
+    """One session of an agent asking another leaves a reply obligation in the queue."""
+    (workspace / "messages" / "agents.yaml").write_text(
+        "worker-agent:\n  ssh: h\n  workspace: /w\n"
+    )
+    _session_self_msg(workspace, "session-review", "review")
+    result = CliRunner().invoke(agent, ["pending", "--mailbox", "session-review"])
+    assert result.exit_code == 0, result.output
+    assert "No messages awaiting reply" not in result.output
+    assert "20261217-000000-000002-worker-agent-q.md" in result.output
+
+
+def test_pending_labels_a_session_row_with_the_mailbox_it_sits_in(workspace: Path) -> None:
+    """The label must be usable as ``reply --mailbox``, not the sender's mailbox."""
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: h\n  workspace: /w\n")
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-review" / "inbox",
+        "20261217-000000-000003-peer1-q.md",
+        mailbox="default",
+    )
+    rows = agent_cli._pending_for_mailboxes(
+        ["session-review"], self_name="worker-agent", window=0, agents={}
+    )
+    assert [(r["mailbox"], r["file"]) for r in rows] == [("session-review", path.name)]
+
+
+def test_session_self_send_to_a_pull_only_self_entry_is_refused(workspace: Path) -> None:
+    """A pull-only self entry has no delivery path: it would report Sent and deliver nothing."""
+    (workspace / "messages" / "agents.yaml").write_text("worker-agent:\n  delivery: pull-only\n")
+    result = CliRunner().invoke(agent, ["send", "worker-agent/review", "S", "b"])
+    assert result.exit_code == 1, result.output
+    assert "Sent to" not in result.output
+    assert not list((workspace / "messages" / "outbox").glob("*.md"))

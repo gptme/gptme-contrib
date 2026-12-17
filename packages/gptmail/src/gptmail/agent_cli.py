@@ -50,7 +50,13 @@ import click
 import yaml
 
 from gptmail.agent_answers import attach_answer_command
-from gptmail.agent_sessions import attach_session_commands
+from gptmail.agent_sessions import (
+    attach_session_commands,
+    pulled_session_mailbox,
+    reply_mailbox,
+    session_mailbox_name,
+    split_session_address,
+)
 from gptmail.pull_validation import safe_pull_filename
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
@@ -509,9 +515,16 @@ def _send_lock(transport: AgentTransport, key: str) -> FileLock:
     return FileLock(transport.outbox / ".send-locks" / f"{digest}.lock", timeout=SEND_LOCK_TIMEOUT)
 
 
-def _recent_outbox_duplicate(transport: AgentTransport, to: str, subject: str) -> str | None:
-    """Return a delivered outbox message to ``to`` with ``subject`` sent within the TTL."""
+def _recent_outbox_duplicate(
+    transport: AgentTransport, to: str, subject: str, session: str | None = None
+) -> str | None:
+    """Return a delivered outbox message to ``to``/``session`` with ``subject`` within the TTL.
+
+    ``session`` is part of the identity: a session-addressed send targets a
+    different mailbox than a plain send, so they must not suppress each other.
+    """
     cutoff = time.time() - OUTBOX_DEDUP_TTL
+    want_session = (session or "").strip().lower()
     for path in transport.outbox.glob("*.md"):
         try:
             if path.stat().st_mtime < cutoff:
@@ -521,7 +534,9 @@ def _recent_outbox_duplicate(transport: AgentTransport, to: str, subject: str) -
         meta = meta_of(path)
         if not meta or meta.get("delivered") is False:
             continue
-        if str(meta.get("to", "")).lower() == to and meta.get("subject") == subject:
+        if str(meta.get("to", "")).lower() != to or meta.get("subject") != subject:
+            continue
+        if str(meta.get("to_session") or "").strip().lower() == want_session:
             return path.name
     return None
 
@@ -679,7 +694,7 @@ def _pending_messages(
         m = meta_of(f)
         if not m:
             continue
-        if m.get("from") in (None, self_name):
+        if m.get("from") is None or (m.get("from") == self_name and not m.get("to_session")):
             continue
         if not _addressed_to(m, self_name):
             continue
@@ -850,7 +865,7 @@ def _pending_for_mailboxes(
         messages = _pending_messages(_mailbox_root(mailbox), self_name, window, agents=agents)
         for meta in messages:
             row = dict(meta)
-            row["mailbox"] = str(row.get("mailbox") or mailbox)
+            row["mailbox"] = mailbox
             pending.append(row)
     pending.sort(
         key=lambda meta: str(meta.get("timestamp", "")),
@@ -1254,23 +1269,30 @@ def send(
         _parse_duration(watch_timeout)  # validate before sending anything
     body = _read_body(content)
     agents = _load_agents()
-    if to.lower() == _self_name():
+    to, session = split_session_address(agents, to)
+    if to == _self_name() and session is None:
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
-    if to.lower() not in agents:
+    if to not in agents:
         click.echo(f"Error: unknown agent '{to}'. Known: {', '.join(agents)}", err=True)
         sys.exit(1)
-    to = _resolve_alias(agents, to.lower())
-    if to == _self_name():
+    to = _resolve_alias(agents, to)
+    if to == _self_name() and (session is None or agents[to].get("delivery") == "pull-only"):
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
     mailbox = _normalize_mailbox(mailbox)
-    transport = _transport(deliver=_ssh_deliver(agents, mailbox=mailbox), mailbox=mailbox)
+    deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
+    transport = _transport(deliver=deliver, mailbox=mailbox)
     recipient = to
-    with _send_lock(transport, f"send:{recipient}|{subject}"):
-        duplicate = None if force else _recent_outbox_duplicate(transport, recipient, subject)
+    lock_key = f"{recipient}/{session}" if session else recipient  # plain key unchanged
+    with _send_lock(transport, f"send:{lock_key}|{subject}"):
+        duplicate = (
+            None if force else _recent_outbox_duplicate(transport, recipient, subject, session)
+        )
         if not duplicate:
-            message_id = transport.send(to, subject, body, reply_expected=not no_reply)
+            message_id = transport.send(
+                to, subject, body, reply_expected=not no_reply, to_session=session
+            )
     if duplicate:
         click.echo(
             f"Skipping: '{subject}' was already sent to {recipient} within the last "
@@ -1288,7 +1310,7 @@ def send(
             err=True,
         )
         sys.exit(1)
-    click.echo(f"Sent to {to.lower()}: {subject}")
+    click.echo(f"Sent to {to.lower()}{f'/{session}' if session else ''}: {subject}")
     if watch_reply:
         _watch_sent_reply(ctx, message_id, recipient, mailbox, watch_timeout, watch_interval)
     elif not no_reply:
@@ -1581,9 +1603,12 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
     mailbox_name, msg_path = resolved
     body = _read_body(content)
     agents = _load_agents()
-    transport = _transport(
-        deliver=_ssh_deliver(agents, mailbox=mailbox_name),
-        mailbox=mailbox_name,
+    # A reply to a session send leaves from, and lands in, the sender's own mailbox
+    # (outbox and push alike), not the session mailbox the question arrived in.
+    return_mailbox = reply_mailbox(meta_of(msg_path) or {}, mailbox_name)
+    transport = _transport(mailbox=mailbox_name)
+    outbound = _transport(
+        deliver=_ssh_deliver(agents, mailbox=return_mailbox), mailbox=return_mailbox
     )
     local_id = msg_path.relative_to(transport.inbox.resolve()).as_posix()
     # Hold the lock from the replied re-check until replied:true is stamped, so
@@ -1612,15 +1637,17 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
         # The inbox filename is local; receive-only peers retain the sender's
         # original ID in frontmatter for reply links across the wire.
         parent_id = str(original.get("message_id") or local_id)
-        reply_id = transport.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
-        if _delivery_failed(reply_id, mailbox=mailbox_name):
+        reply_id = outbound.send(recipient, subject, body, reply_to=parent_id, reply_fence=fence)
+        if _delivery_failed(reply_id, mailbox=return_mailbox):
+            if return_mailbox != mailbox_name and not _is_push_reachable(recipient, agents):
+                _mark_replied(msg_path)  # a pulled draft; this outbox scan cannot see it
             click.echo(
                 f"Delivery to {recipient} FAILED — saved to outbox (delivered: false). "
                 "It was NOT received.",
                 err=True,
             )
             sys.exit(1)
-        _track_sent(transport, reply_id, reply_to=parent_id, local_reply_to=local_id)
+        _track_sent(outbound, reply_id, reply_to=parent_id, local_reply_to=local_id)
         _mark_replied(msg_path)
     click.echo(f"Replied to {recipient}: {subject}")
 
@@ -1739,6 +1766,7 @@ def _pull_destination(row: dict, *, fallback_mailbox: str) -> Path | None:
     if not safe_pull_filename(filename):
         return None
     row_mailbox = _normalize_mailbox(str(row.get("mailbox") or fallback_mailbox))
+    row_mailbox = pulled_session_mailbox(row) or row_mailbox  # both validated
     inbox = _mailbox_root(row_mailbox) / "inbox"
     return _within(inbox, filename)
 
