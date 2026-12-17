@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -365,7 +366,12 @@ def _adapters_allowed_senders(harness: str, session_id: str) -> set[str] | None:
 
 
 def enqueue_adapters_message(
-    harness: str, session_id: str, message: str, *, sender: str
+    harness: str,
+    session_id: str,
+    message: str,
+    *,
+    sender: str,
+    source_id: str | None = None,
 ) -> dict[str, Any]:
     """Queue ``message`` in the adapters inbox (version-1 files, written atomically).
 
@@ -373,9 +379,25 @@ def enqueue_adapters_message(
     stdlib + click. Raises ``PermissionError`` when the session's allowlist does
     not include ``sender`` and ``ValueError`` for an empty or oversized message;
     the adapters hook re-checks the allowlist when it drains.
+
+    ``source_id`` names the upstream message this record was built from. When it
+    is given the record id is derived from it and an existing record for the same
+    source is returned instead of written again, so a caller retrying after a
+    failed follow-up step (such as the mailbox ``read`` stamp) cannot queue the
+    message twice.
     """
     if not (valid_harness(harness) and valid_session_id(session_id)):
         raise ValueError("invalid harness or session id")
+    box = adapters_state_root() / "inbox" / harness / session_id
+    if source_id:
+        rec_id = "m-" + hashlib.sha256(source_id.encode()).hexdigest()[:12]
+        for existing in box.glob(f"*-{rec_id}.json"):
+            try:
+                data = json.loads(existing.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("id") == rec_id:
+                return data
     if not message.strip():
         raise ValueError("message is empty")
     if len(message) > ADAPTERS_MAX_MESSAGE_CHARS:
@@ -386,14 +408,13 @@ def enqueue_adapters_message(
         raise PermissionError(f"sender {sender!r} is not allowed for this session")
     rec = {
         "version": ADAPTERS_FORMAT_VERSION,
-        "id": "m-" + secrets.token_hex(6),
+        "id": rec_id if source_id else "m-" + secrets.token_hex(6),
         "harness": harness,
         "session_id": session_id,
         "sender": sender,
         "message": message,
         "queued_at": time.time(),
     }
-    box = adapters_state_root() / "inbox" / harness / session_id
     box.mkdir(parents=True, exist_ok=True, mode=0o700)
     final = box / f"{time.time_ns()}-{rec['id']}.json"
     fd, tmp = tempfile.mkstemp(dir=box, prefix=f".{final.name}.", suffix=".tmp")
@@ -747,7 +768,13 @@ def queue_event_in_adapters_inbox(
             tail = f"\n[... truncated; full message: gptmail agent read {_header_field(event.get('id'), 120)}]"
             text = text[: max(0, budget - len(tail))] + tail
         rec = enqueue_adapters_message(
-            harness, session_id, head + text, sender=str(meta.get("from") if meta else sender)
+            harness,
+            session_id,
+            head + text,
+            sender=str(meta.get("from") if meta else sender),
+            # Keyed on the mailbox file, so a retry after a failed ``read`` stamp
+            # returns the record already queued instead of queueing a second copy.
+            source_id=f"{event.get('mailbox') or 'default'}/{event.get('id') or path.name}",
         )
         stamped = stamp_frontmatter_flags(content, {"read": True})
         if stamped is not None and stamped != content:
@@ -1033,6 +1060,10 @@ def attach_session_commands(
         emitted: set[str] = set()
         scanned_state: dict[str, tuple[int, int]] = {}
         warned: set[str] = set()
+        # Messages emitted while the session was not running. They stay unread in
+        # the mailbox and are queued once it registers; ``emitted`` alone would
+        # skip them forever.
+        awaiting_live: dict[str, dict[str, Any]] = {}
 
         def _warn_once(key: str, text: str) -> None:
             if key not in warned:
@@ -1044,7 +1075,8 @@ def attach_session_commands(
 
             Returns False to skip emitting it. A session the adapters registry does
             not list as running keeps the plain behaviour: the event is emitted and
-            the message stays unread in the mailbox.
+            the message stays unread in the mailbox, and it is queued later if the
+            session registers while the watcher is still running.
             """
             assert adapters_target is not None
             msg_id = str(event["id"])
@@ -1054,7 +1086,9 @@ def attach_session_commands(
                     f"Session '{normalized_session}' is not running in the adapters registry; "
                     "emitting events only, nothing is queued for it.",
                 )
+                awaiting_live[msg_id] = event
                 return True
+            awaiting_live.pop(msg_id, None)
             try:
                 receipt = queue_event_in_adapters_inbox(messages_dir, *adapters_target, event)
             except (PermissionError, ValueError) as exc:
@@ -1070,7 +1104,29 @@ def attach_session_commands(
             event["queued"] = receipt
             return True
 
+        def _queue_pending() -> None:
+            """Queue messages that arrived before the session was running.
+
+            They were already emitted (events only), so they are not in the scan
+            set any more; without this they would never reach the adapters inbox.
+            """
+            if not awaiting_live or adapters_target is None:
+                return
+            if not adapters_session_live(*adapters_target):
+                return
+            for msg_id, event in list(awaiting_live.items()):
+                try:
+                    queue_event_in_adapters_inbox(messages_dir, *adapters_target, event)
+                except (PermissionError, ValueError) as exc:
+                    click.echo(f"Message {msg_id} not queued: {exc}.", err=True)
+                    awaiting_live.pop(msg_id, None)  # refused as it is: permanent
+                except OSError as exc:
+                    _warn_once(f"os:{msg_id}", f"Message {msg_id} not queued yet: {exc}; retrying.")
+                else:
+                    awaiting_live.pop(msg_id, None)
+
         def _emit_events() -> bool:
+            _queue_pending()
             events = scan_unread_messages(
                 inbox_dir,
                 mailbox=target_mailbox,

@@ -513,9 +513,16 @@ def _send_lock(transport: AgentTransport, key: str) -> FileLock:
     return FileLock(transport.outbox / ".send-locks" / f"{digest}.lock", timeout=SEND_LOCK_TIMEOUT)
 
 
-def _recent_outbox_duplicate(transport: AgentTransport, to: str, subject: str) -> str | None:
-    """Return a delivered outbox message to ``to`` with ``subject`` sent within the TTL."""
+def _recent_outbox_duplicate(
+    transport: AgentTransport, to: str, subject: str, session: str | None = None
+) -> str | None:
+    """Return a delivered outbox message to ``to``/``session`` with ``subject`` within the TTL.
+
+    ``session`` is part of the identity: a session-addressed send targets a
+    different mailbox than a plain send, so they must not suppress each other.
+    """
     cutoff = time.time() - OUTBOX_DEDUP_TTL
+    want_session = (session or "").strip().lower()
     for path in transport.outbox.glob("*.md"):
         try:
             if path.stat().st_mtime < cutoff:
@@ -525,7 +532,9 @@ def _recent_outbox_duplicate(transport: AgentTransport, to: str, subject: str) -
         meta = meta_of(path)
         if not meta or meta.get("delivered") is False:
             continue
-        if str(meta.get("to", "")).lower() == to and meta.get("subject") == subject:
+        if str(meta.get("to", "")).lower() != to or meta.get("subject") != subject:
+            continue
+        if str(meta.get("to_session") or "").strip().lower() == want_session:
             return path.name
     return None
 
@@ -1274,12 +1283,15 @@ def send(
     transport = _transport(deliver=deliver, mailbox=mailbox)
     recipient = to
     with _send_lock(transport, f"send:{recipient}/{session or ''}|{subject}"):
-        # The outbox does not record the target session, so session sends skip the guard.
+        # The outbox records the target session, so the guard covers both plain
+        # and session-addressed sends without suppressing each other.
         duplicate = (
-            None if force or session else _recent_outbox_duplicate(transport, recipient, subject)
+            None if force else _recent_outbox_duplicate(transport, recipient, subject, session)
         )
         if not duplicate:
-            message_id = transport.send(to, subject, body, reply_expected=not no_reply)
+            message_id = transport.send(
+                to, subject, body, reply_expected=not no_reply, to_session=session
+            )
     if duplicate:
         click.echo(
             f"Skipping: '{subject}' was already sent to {recipient} within the last "

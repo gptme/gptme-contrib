@@ -1118,9 +1118,21 @@ def test_send_to_session_address_delivers_to_session_mailbox(
     assert other.exit_code == 0 and "Skipping" not in other.output
     assert delivered[-1] == ("peer1", "session-other")
 
-    # Plain sends are untouched.
-    plain = CliRunner().invoke(agent, ["send", "peer1", "Plain ping", "hello", "--no-reply"])
+    # A plain send is not suppressed by an earlier session send with the same
+    # subject: it targets a different mailbox, so it is a different message.
+    plain = CliRunner().invoke(agent, ["send", "peer1", "Ping", "hello", "--no-reply"])
     assert plain.exit_code == 0, plain.output
+    assert "Skipping" not in plain.output
+    assert delivered[-1] == ("peer1", "default")
+
+    # ...and the dedup still fires for a repeat of the same session send.
+    repeat = CliRunner().invoke(agent, ["send", "peer1/worker", "Ping", "again", "--no-reply"])
+    assert repeat.exit_code == 0, repeat.output
+    assert "Skipping" in repeat.output
+
+    # Plain sends are untouched.
+    plain2 = CliRunner().invoke(agent, ["send", "peer1", "Plain ping", "hello", "--no-reply"])
+    assert plain2.exit_code == 0, plain2.output
     assert delivered[-1] == ("peer1", "default")
 
     wrong_host = CliRunner().invoke(agent, ["send", "peer1@elsewhere/worker", "S", "b"])
@@ -1161,6 +1173,38 @@ def test_queue_event_is_idempotent_across_overlapping_watchers(workspace: Path) 
         workspace / "messages", "codex", "sess-9", event
     )
     assert first is not None and second is None  # the read stamp is rechecked under the lock
+    assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+
+def test_queue_event_does_not_duplicate_when_the_read_stamp_fails(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed ``read`` stamp must not queue the same message twice on retry."""
+    _adapters_session(workspace, "codex", "sess-9")
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    event = {"path": str(path), "from": "peer1", "subject": "s", "id": path.name}
+    real_write = agent_sessions.write_inbox_metadata
+
+    def _fail(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(agent_sessions, "write_inbox_metadata", _fail)
+    with pytest.raises(OSError):
+        agent_sessions.queue_event_in_adapters_inbox(
+            workspace / "messages", "codex", "sess-9", event
+        )
+    assert "read: true" not in path.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(agent_sessions, "write_inbox_metadata", real_write)
+    receipt = agent_sessions.queue_event_in_adapters_inbox(
+        workspace / "messages", "codex", "sess-9", event
+    )
+    assert receipt is not None
+    assert "read: true" in path.read_text(encoding="utf-8")
     assert len(_queued(workspace, "codex", "sess-9")) == 1
 
 
@@ -1211,6 +1255,37 @@ def test_inbox_watch_retries_a_temporary_queue_failure(
     assert result.exit_code == 0, result.output
     assert calls["n"] == 2 and len(_queued(workspace, "codex", "sess-9")) == 1
     assert "retrying" in result.output
+
+
+def test_inbox_watch_queues_a_message_that_arrived_before_the_session_was_live(
+    workspace: Path,
+) -> None:
+    """A streaming watcher must not drop mail that arrived while the session was down."""
+    _alias(workspace)
+    _adapters_session(workspace, "codex", "sess-9", pid=_dead_pid())
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+
+    def _register_later() -> None:
+        time.sleep(0.4)
+        # The harness starts: same record, now with a running pid.
+        _adapters_session(workspace, "codex", "sess-9", status="running")
+
+    writer = threading.Thread(target=_register_later, daemon=True)
+    writer.start()
+    try:
+        result = CliRunner().invoke(
+            agent,
+            ["inbox-watch", "--session", "worker", "--interval", "0.05", "--timeout", "4s"],
+        )
+    finally:
+        writer.join(timeout=2.0)
+
+    assert "not running in the adapters registry" in result.output
+    assert len(_queued(workspace, "codex", "sess-9")) == 1
 
 
 def test_migration_keeps_a_record_replaced_after_the_read(workspace: Path) -> None:
