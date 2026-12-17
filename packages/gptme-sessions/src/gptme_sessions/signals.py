@@ -89,6 +89,7 @@ from .shell_parse import (
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
 from .shell_parse import _COMMIT_CMD_RE as _shell_parse_commit_cmd_re
+from .shell_parse import _is_redirect_amp as _is_redirect_amp
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
 
@@ -803,14 +804,6 @@ def _resolve_merge_shas(pr_merges: list[str], pr_context: dict[int, str]) -> lis
         if len(sha) == 40 and all(c in "0123456789abcdef" for c in sha):
             shas.append(sha)
     return shas
-
-
-def _is_redirect_amp(tokens: list[str], i: int) -> bool:
-    """A lone ``&`` in ``2>&1``/``>&2`` (after ``>``/``<``) or ``&>file`` is not a background."""
-    return tokens[i] == "&" and (
-        tokens[i - 1].endswith((">", "<"))
-        or (i + 1 < len(tokens) and tokens[i + 1].startswith(">"))
-    )
 
 
 def _has_pr_create_command(command: str) -> bool:

@@ -682,6 +682,14 @@ def _command_words(segment: str, keep_interpreter: bool = False) -> list[str]:
     return []
 
 
+def _is_redirect_amp(tokens: list[str], i: int) -> bool:
+    """A lone ``&`` in ``2>&1``/``>&2`` (after ``>``/``<``) or ``&>file`` is not a background."""
+    return tokens[i] == "&" and (
+        tokens[i - 1].endswith((">", "<"))
+        or (i + 1 < len(tokens) and tokens[i + 1].startswith(">"))
+    )
+
+
 def _paren_delta(tok: str) -> int:
     """Net ``(`` minus ``)`` of an unquoted punctuation token, else 0."""
     if tok and not tok.strip("();<>|&"):
