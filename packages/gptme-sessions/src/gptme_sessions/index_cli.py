@@ -17,7 +17,6 @@ from .discovery import ROOT_ENV_HELP, parse_root_specs
 from .github_refs import ACTION_RANK, parse_ref
 from .search import strip_controls as _safe
 from .session_index import SessionIndexError
-from .store import SessionStore
 
 MAX_WINDOW = 50
 MAX_TURN_CHARS = 20_000
@@ -56,7 +55,15 @@ def index_command(
         roots = parse_root_specs(root_specs)
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--root") from exc
-    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    records: Any = None
+    try:
+        from .store import SessionStore
+    except ModuleNotFoundError:
+        pass
+    else:
+        store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+        # Streamed: the full record history as a list is over a gigabyte.
+        records = store.iter_all(include_archives=True)
     interactive = sys.stderr.isatty()
 
     def progress(done: int, total: int) -> None:
@@ -68,8 +75,7 @@ def index_command(
             rebuild=rebuild,
             days=days,
             roots=roots,
-            # Streamed: the full record history as a list is over a gigabyte.
-            records=store.iter_all(include_archives=True),
+            records=records,
             progress=progress,
         )
     except SessionIndexError as exc:
