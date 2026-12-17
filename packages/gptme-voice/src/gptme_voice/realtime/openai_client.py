@@ -69,13 +69,11 @@ class _StaleToolOutput(RuntimeError):
 
 # response.create metadata key that identifies a typed message's own reply.
 _TYPED_RESPONSE_KEY = "typed_message"
-# A gate decision that has not arrived by then fails open (the turn is answered):
-# dead air on a broken gate is worse than the old always-reply behaviour.
+# A gate decision not in by then fails open (the turn is answered).
 _SPEECH_GATE_TIMEOUT_SECONDS = 3.0
 # How long an injected subagent result waits for a free reply slot.
 _INJECT_REPLY_WAIT_SECONDS = 30.0
-# How long to wait for the provider to confirm a timed-out gate's cancel (xAI
-# rejects a reply while the gate still generates) before answering anyway.
+# How long to wait for a timed-out gate's cancel before answering anyway.
 _SPEECH_GATE_CANCEL_WAIT_SECONDS = 1.0
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
@@ -329,12 +327,10 @@ class SessionConfig:
     # Recorded in the call record's session block only; never sent to the
     # provider. Names the context blocks injected into ``instructions``.
     context_sources: list[str] = field(default_factory=list)
-    # Model-directed turn-taking. The provider's VAD commits each caller turn
-    # without starting a reply (``create_response: false``); the client then
-    # asks the model out-of-band whether to speak and only requests the audio
-    # reply on SPEAK. This lets "please don't reply, let me think" be honoured:
-    # with server-created replies the response starts before the transcript
-    # that asks for silence exists.
+    # Model-directed turn-taking: VAD commits a turn without a reply
+    # (``create_response: false``); the client asks the model out-of-band
+    # whether to speak and requests the audio reply only on SPEAK, so "please
+    # don't reply" is honoured before any reply starts.
     speech_gate: bool = False
 
     @property
@@ -555,9 +551,9 @@ class OpenAIRealtimeClient:
         self._speech_gates: dict[str, asyncio.Future[str | None]] = {}
         self._speech_gate_lock = asyncio.Lock()
         self._speech_gate_seq = 0
+        self._replies_requested = 0  # response.create sent; a gate answers once
         self._speech_gate_tasks: set[asyncio.Task] = set()
-        # In-flight gate response ids; their output is dropped (xAI would
-        # otherwise play the one-word answer to the caller).
+        # In-flight gate response ids; their output is dropped.
         self._speech_gate_response_ids: set[str] = set()
         # Gate response id by tag (to cancel it), and its audio bytes so far.
         self._speech_gate_ids_by_tag: dict[str, str] = {}
@@ -855,8 +851,7 @@ class OpenAIRealtimeClient:
     async def _run_speech_gate(self, seq: int) -> None:
         """Ask the model whether to answer turn ``seq``; request the reply on SPEAK.
 
-        Fails open: a gate that errors, times out or answers unclearly lets the
-        turn be answered, as it would be without the gate.
+        Fails open: a gate that errors, times out or is unclear answers the turn.
         """
         ws = self._ws
         if ws is None:
@@ -876,10 +871,14 @@ class OpenAIRealtimeClient:
                     if self._gate_stale(seq, ws):
                         return
                     self._speech_gates[tag] = future
+                    answered = self._replies_requested
                     # Not via _send_event: a gate is not a requested reply.
                     params = self._speech_gate_response_params(tag)
-                    await ws.send(
-                        json.dumps({"type": "response.create", "response": params})
+                    await asyncio.wait_for(
+                        ws.send(
+                            json.dumps({"type": "response.create", "response": params})
+                        ),
+                        _SPEECH_GATE_TIMEOUT_SECONDS,
                     )
                 await asyncio.wait({future}, timeout=_SPEECH_GATE_TIMEOUT_SECONDS)
                 if future.done():
@@ -893,6 +892,8 @@ class OpenAIRealtimeClient:
                     await asyncio.wait(
                         {future}, timeout=_SPEECH_GATE_CANCEL_WAIT_SECONDS
                     )
+            except asyncio.TimeoutError:
+                logger.warning("Speech gate send stalled; answering the turn")
             except websockets.ConnectionClosed:
                 return
             finally:
@@ -908,15 +909,15 @@ class OpenAIRealtimeClient:
             logger.warning("Speech gate gave no clear decision; answering the turn")
         async with self._tool_response_lock:
             await self._wait_for_reply_slot()
-            if seq == self._speech_gate_seq and not self._closing and self._ws is ws:
+            # A reply requested since the gate was sent already covers this turn.
+            if not self._gate_stale(seq, ws) and self._replies_requested == answered:
                 await self._send_event("response.create", {})
 
     async def _wait_speech_gates_clear(self) -> None:
         while self._speech_gates:
             await asyncio.sleep(0.05)
 
-    async def _wait_for_reply_slot(self) -> None:
-        """Wait until no reply and no speech gate is in flight."""
+    async def _wait_for_reply_slot(self) -> None:  # no reply or gate in flight
         while not self._response_idle.is_set() or self._speech_gates:
             await self._response_idle.wait()
             await self._wait_speech_gates_clear()
@@ -925,9 +926,12 @@ class OpenAIRealtimeClient:
         """Best-effort ``response.cancel`` for one gate response."""
         if response_id is None or self._ws is None:
             return
-        with contextlib.suppress(websockets.ConnectionClosed):
-            await self._ws.send(
-                json.dumps({"type": "response.cancel", "response_id": response_id})
+        with contextlib.suppress(websockets.ConnectionClosed, asyncio.TimeoutError):
+            await asyncio.wait_for(
+                self._ws.send(
+                    json.dumps({"type": "response.cancel", "response_id": response_id})
+                ),
+                _SPEECH_GATE_CANCEL_WAIT_SECONDS,
             )
 
     async def _report_response_usage(self, response: Any) -> None:
@@ -1166,10 +1170,9 @@ class OpenAIRealtimeClient:
         cancelled = False
         while self._responding or self._response_requested or self._speech_gates:
             if not self._responding and not self._response_requested:
-                # Only a speech gate is generating: a response.create now would
-                # be rejected on xAI, where the gate holds the conversation.
-                # Bounded by the gate's own timeouts, which outlast the typed
-                # deadline: don't raise (the text would be lost) or spend it.
+                # Only a gate is generating (a response.create would be
+                # rejected). Bounded by the gate's timeouts: don't spend the
+                # typed deadline or raise (the text would be lost).
                 await asyncio.sleep(0.05)
                 deadline = loop.time() + _TYPED_CANCEL_WAIT_SECONDS
                 continue
@@ -1245,8 +1248,7 @@ class OpenAIRealtimeClient:
                         self._wait_for_reply_slot(), _INJECT_REPLY_WAIT_SECONDS
                     )
                 except asyncio.TimeoutError:
-                    # A reply request now would be rejected and never retried;
-                    # the result stays in context for the next turn.
+                    # A request now would be rejected; the result stays in context.
                     logger.warning("Injected message not announced: reply still busy")
                     return
                 if not self._closing:  # the call may have ended while waiting
@@ -1457,8 +1459,7 @@ class OpenAIRealtimeClient:
                 await self._response_idle.wait()
 
         try:
-            # Socket backpressure can stall any write, so every write and its
-            # acknowledgement must fit inside one teardown grace.
+            # Backpressure can stall any write: all fit in one teardown grace.
             await asyncio.wait_for(cancel_and_confirm(), _DRAIN_CANCEL_GRACE_SECONDS)
         except (asyncio.TimeoutError, websockets.ConnectionClosed):
             # No confirmation in time, or the provider already hung up.
@@ -1667,6 +1668,7 @@ class OpenAIRealtimeClient:
             # Requested but not yet acknowledged (inject_message, tool output,
             # typed): a typed message must treat it as active, not idle.
             self._response_requested = True
+            self._replies_requested += 1
             self._response_idle.clear()
         await self._ws.send(json.dumps(event))
 
@@ -1786,9 +1788,8 @@ class OpenAIRealtimeClient:
             event.get("response_id") in self._speech_gate_response_ids
             and speech_gate.speech_gate_tag(event) is None
         ):
-            # A gate response's output (xAI speaks it); its own lifecycle events
-            # carry the tag and are handled below. It is dropped, but it is
-            # still billed, so it gets the same output budget as a reply.
+            # A gate response's output (xAI speaks it): dropped, but billed, so
+            # it gets a reply's output budget.
             if event_type in ("response.audio.delta", "response.output_audio.delta"):
                 await self._enforce_gate_audio_budget(
                     event["response_id"], len(base64.b64decode(event.get("delta", "")))
@@ -1848,8 +1849,7 @@ class OpenAIRealtimeClient:
         # VAD events
         elif event_type == "input_audio_buffer.speech_started":
             logger.debug("Speech detected")
-            # The caller is talking again: the turn a pending gate is judging
-            # is no longer the latest, and the commit that follows starts a new gate.
+            # The caller is talking again: a pending gate's turn is superseded.
             self._speech_gate_seq += 1
             if self.on_speech_started:
                 await self._call_callback(self.on_speech_started)

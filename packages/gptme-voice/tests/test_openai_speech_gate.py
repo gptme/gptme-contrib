@@ -489,7 +489,7 @@ def test_typed_message_survives_a_gate_that_speaks_after_the_typed_deadline() ->
 
 
 def test_injected_message_and_gate_reply_are_not_requested_together() -> None:
-    """A SPEAK gate and an injected result must queue, not both ask at once."""
+    """A SPEAK gate and an injected result must not both request a reply."""
 
     async def _exercise() -> None:
         fake_ws = _FakeWebSocket()
@@ -504,7 +504,8 @@ def test_injected_message_and_gate_reply_are_not_requested_together() -> None:
         await client._handle_event({"type": "response.done", "response": {}})
         await asyncio.wait_for(inject, 1.0)
         await asyncio.sleep(0.2)
-        assert len(_response_creates(fake_ws)) == 3  # the gate's reply follows
+        # The injected reply already answered the turn: no second reply follows.
+        assert len(_response_creates(fake_ws)) == 2
         await client.disconnect()
 
     asyncio.run(_exercise())
@@ -620,6 +621,53 @@ def test_injected_message_is_not_requested_after_disconnect_begins() -> None:
         await client._handle_event({"type": "response.done", "response": {}})
         await asyncio.wait_for(inject, 1.0)
         assert _response_creates(fake_ws) == []
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speak_does_not_request_a_second_reply_after_an_injected_one() -> None:
+    """An injected reply sent while the gate decides already answers the turn."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        await client._send_event("response.create", {})  # the injected reply
+        await client._handle_event(_gate_done(tag, "SPEAK"))
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event({"type": "response.done", "response": {}})
+        await asyncio.sleep(0.1)
+        assert _response_creates(fake_ws)[1:] == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_send_that_stalls_falls_back_to_answering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_TIMEOUT_SECONDS", 0.05
+    )
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        real_send = fake_ws.send
+
+        async def _stalled(data: str) -> None:
+            if json.loads(data).get("response", {}).get("conversation") == "none":
+                await asyncio.sleep(10)
+            await real_send(data)
+
+        fake_ws.send = _stalled  # type: ignore[method-assign]
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await asyncio.sleep(0.3)
+        assert client._speech_gates == {}  # not retained, so nothing waits on it
+        assert _response_creates(fake_ws) == [{"type": "response.create"}]
         await client.disconnect()
 
     asyncio.run(_exercise())
