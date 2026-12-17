@@ -263,9 +263,12 @@ def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any])
             for detail in details
             if not (isinstance(detail, dict) and is_dropped(detail.get("value")))
         ]
-    from .signals import grade_signals, is_productive
+    from .signals import grade_signals, infer_category, is_productive
 
     filtered["productive"] = is_productive(filtered)
+    # The category was voted on the unfiltered commit list; re-derive it, or
+    # a noop record whose only commits were the sibling's keeps a "code" label.
+    filtered["inferred_category"] = infer_category(filtered)
     # The grade must reflect the reduced signal set too, or analytics still
     # credit the sibling's commit at full weight.
     filtered["grade"] = round(

@@ -475,3 +475,58 @@ def test_annotate_add_deliverable_lifts_matching_foreign_exclusion(tmp_path: Pat
 
     assert prune_excluded_deliverables(record) is False
     assert record.deliverables == ["docs: sibling (def4567)"]
+
+
+def _sync_with_existing_record(tmp_path: Path, monkeypatch, record, extracted: dict):
+    import sys
+
+    from gptme_sessions import SessionStore
+    from gptme_sessions.cli import main
+
+    fake_file = Path(record.trajectory_path)
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
+    sessions_dir = tmp_path / "sessions"
+    SessionStore(sessions_dir=sessions_dir).rewrite([record])
+    calls: list[Path] = []
+
+    def fake_extract(path):
+        calls.append(path)
+        return extracted
+
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", fake_extract)
+    monkeypatch.setattr(sys, "argv", _sync_argv(sessions_dir))
+    assert main() == 0
+    (after,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    return after, calls
+
+
+def test_sync_refresh_updates_served_models_of_a_grown_session(tmp_path: Path, monkeypatch):
+    """AI-review P2 on #3334: a grown session that switched route must refresh served_model(s)."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="a1b2",
+        harness="claude-code",
+        model="m",
+        outcome="noop",
+        served_model="a",
+        served_models=["a"],
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "served_model": "b", "served_models": ["a", "b"]},
+    }
+    after, calls = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert calls
+    assert after.served_model == "b"
+    assert after.served_models == ["a", "b"]
