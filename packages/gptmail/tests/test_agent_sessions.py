@@ -1769,5 +1769,5 @@ def test_session_self_send_to_a_pull_only_self_entry_is_refused(workspace: Path)
     (workspace / "messages" / "agents.yaml").write_text("worker-agent:\n  delivery: pull-only\n")
     result = CliRunner().invoke(agent, ["send", "worker-agent/review", "S", "b"])
     assert result.exit_code == 1, result.output
-    assert "pull-only" in result.output
+    assert "Sent to" not in result.output
     assert not list((workspace / "messages" / "outbox").glob("*.md"))

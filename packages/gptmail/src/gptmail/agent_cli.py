@@ -694,8 +694,6 @@ def _pending_messages(
         m = meta_of(f)
         if not m:
             continue
-        # A session send from our own agent name (one session asking another) is a
-        # real reply obligation; only a plain self-send is not.
         if m.get("from") is None or (m.get("from") == self_name and not m.get("to_session")):
             continue
         if not _addressed_to(m, self_name):
@@ -867,8 +865,6 @@ def _pending_for_mailboxes(
         messages = _pending_messages(_mailbox_root(mailbox), self_name, window, agents=agents)
         for meta in messages:
             row = dict(meta)
-            # The mailbox the file sits in, so the label works as ``--mailbox``; a
-            # session send's frontmatter names the sender's mailbox instead.
             row["mailbox"] = mailbox
             pending.append(row)
     pending.sort(
@@ -1281,15 +1277,8 @@ def send(
         click.echo(f"Error: unknown agent '{to}'. Known: {', '.join(agents)}", err=True)
         sys.exit(1)
     to = _resolve_alias(agents, to)
-    if to == _self_name() and session is None:
+    if to == _self_name() and (session is None or agents[to].get("delivery") == "pull-only"):
         click.echo("Error: cannot send a message to yourself.", err=True)
-        sys.exit(1)
-    if to == _self_name() and agents[to].get("delivery") == "pull-only":
-        # `pull` skips our own entry, so nothing would ever reach the session.
-        click.echo(
-            f"Error: '{to}' is pull-only, so a session message to yourself is never delivered.",
-            err=True,
-        )
         sys.exit(1)
     mailbox = _normalize_mailbox(mailbox)
     deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
