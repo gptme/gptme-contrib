@@ -114,3 +114,31 @@ def test_compute_smell_score_empty_file(tmp_path: Path):
     empty = tmp_path / "empty.md"
     empty.write_text("   \n  \n", encoding="utf-8")
     assert compute_smell_score(empty) is None
+
+
+def test_bob_local_tells_are_present():
+    """Opener/rhetorical/jargon tells that lived only in Bob's local table fire here."""
+    text = (
+        "Here's the thing. Let me be clear: we should circle back and take a "
+        "deep dive. The stakes are high. And that's okay."
+    )
+    labels = {h["label"] for h in detect_smells(text)["hits"]}
+    assert "here's the thing" in labels
+    assert "let me be clear" in labels
+    assert "circle back" in labels
+    assert "deep dive" in labels
+    assert "the stakes are high" in labels
+    assert "and that's okay" in labels
+
+
+def test_tapestry_of_does_not_double_count_tapestry():
+    """The dedicated 'tapestry of' pattern owns that phrase; bare tapestry does not."""
+    labels = {h["label"] for h in detect_smells("a rich tapestry of solutions")["hits"]}
+    assert "tapestry of" in labels
+    assert "tapestry" not in labels
+
+
+def test_raw_pattern_count_covers_bob_table():
+    from gptme_sessions.smell import _RAW_PATTERNS
+
+    assert len(_RAW_PATTERNS) == 62
