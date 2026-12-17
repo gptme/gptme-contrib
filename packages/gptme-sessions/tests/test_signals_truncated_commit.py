@@ -367,6 +367,11 @@ _WRAPPER = "/home/bob/bob/scripts/github/safe-pr-create.sh"
         (f"git add {_WRAPPER}", ""),
         (f"chmod +x {_WRAPPER}", ""),
         (f"bash -n {_WRAPPER}", ""),
+        (f"bash {_WRAPPER} --dry-run", ""),
+        (
+            f"printf 'https://github.com/o/r/pull/1\\n'; bash {_WRAPPER} --title t >/dev/null",
+            "https://github.com/o/r/pull/1\n",
+        ),
         (f"cat {_WRAPPER}", "# opens https://github.com/gptme/gptme/pull/5891\n"),
         (f"grep -n url {_WRAPPER}", "https://github.com/gptme/gptme/pull/5891\n"),
     ],
@@ -380,6 +385,7 @@ def test_naming_safe_pr_create_wrapper_is_not_a_pr_submission(cmd, result):
     "cmd",
     [
         f"bash {_WRAPPER} --repo gptme/gptme --title t",
+        f"/bin/bash {_WRAPPER} --repo gptme/gptme --title t",
         f"cd /tmp/worktrees/x && bash {_WRAPPER} --repo gptme/gptme --title t",
         f"{_WRAPPER} --repo gptme/gptme --title t",
         "gh pr create --repo gptme/gptme --title t",

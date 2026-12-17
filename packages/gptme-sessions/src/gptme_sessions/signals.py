@@ -477,22 +477,17 @@ _PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b")
 _PR_CREATE_WRAPPER = "safe-pr-create.sh"
 
 
-def _runs_pr_create_wrapper(cmd: str) -> bool:
-    """Whether a segment *runs* ``safe-pr-create.sh`` (not merely names it).
-
-    ``git add scripts/github/safe-pr-create.sh`` or ``bash -n .../safe-pr-create.sh``
-    mention the file without opening a PR, so the name must be the program
-    (``_command_words`` skips ``bash``/``env``/``timeout`` prefixes).
-    """
-    for segment in _split_shell_segments(_strip_heredoc_bodies(cmd)):
-        words = _command_words(segment)
-        if words and words[0].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
-            return True
-    return False
-
-
 def _is_pr_create_command(cmd: str) -> bool:
-    return _PR_CREATE_CMD_RE.search(cmd) is not None or _runs_pr_create_wrapper(cmd)
+    """``gh pr create``, or ``safe-pr-create.sh`` run as the final command.
+
+    The wrapper is a file name that also appears in ``git add``/``cat``/``bash -n``
+    commands, and its output is the PR URL, so it gets the conservative
+    ``_has_pr_create_command`` shape (no dry run, no earlier command printing a
+    URL) that the gptme and Codex extractors use.
+    """
+    if _PR_CREATE_CMD_RE.search(cmd):
+        return True
+    return _PR_CREATE_WRAPPER in cmd and _has_pr_create_command(cmd)
 
 
 # Regex for gh issue close command detection (from Bash input).
@@ -833,7 +828,7 @@ def _has_pr_create_command(command: str) -> bool:
             index, width = pos, 3
         elif tokens[pos].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
             # ``bash /path/safe-pr-create.sh`` starts at the interpreter.
-            index = pos - 1 if pos and tokens[pos - 1] in ("bash", "sh") else pos
+            index = pos - 1 if pos and tokens[pos - 1].rsplit("/", 1)[-1] in ("bash", "sh") else pos
             width = pos - index + 1
         else:
             continue
