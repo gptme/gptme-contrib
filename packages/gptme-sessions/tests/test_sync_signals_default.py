@@ -410,22 +410,22 @@ def test_sync_keeps_annotated_usage_over_source(tmp_path: Path, monkeypatch):
             SessionRecord(
                 session_id="21e9",
                 harness="claude-code",
-                model="annotated-model",
+                token_count=999,
                 outcome="noop",
                 trajectory_path=str(fake_file),
                 trajectory_revision="dev:0:0:0",
-                annotated_fields=["model"],
+                annotated_fields=["token_count"],
             )
         ]
     )
     monkeypatch.setattr(
         "gptme_sessions.cli.extract_from_path",
-        lambda path: {"productive": False, "deliverables": [], "usage": {"model": "source-model"}},
+        lambda path: {"productive": False, "deliverables": [], "usage": {"total_tokens": 5}},
     )
     monkeypatch.setattr(sys, "argv", _sync_argv(sessions_dir))
     assert main() == 0
     (record,) = SessionStore(sessions_dir=sessions_dir).load_all()
-    assert record.model == "annotated-model"
+    assert record.token_count == 999
 
 
 def test_annotate_add_deliverable_lifts_matching_foreign_exclusion(tmp_path: Path, monkeypatch):
@@ -636,7 +636,7 @@ def test_sync_refresh_reprices_cost_when_tokens_were_backfilled(tmp_path: Path, 
     )
     monkeypatch.setattr(
         "gptme_sessions.cost.estimate_record_cost",
-        lambda rec: 0.01 * (rec.input_tokens + rec.output_tokens) / 100
+        lambda rec: 0.01 * (rec.input_tokens + (rec.output_tokens or 0)) / 100
         if rec.cost_usd is None
         else rec.cost_usd,
     )
@@ -647,6 +647,36 @@ def test_sync_refresh_reprices_cost_when_tokens_were_backfilled(tmp_path: Path, 
     }
     after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
     assert (after.output_tokens, after.cost_usd) == (1000, 0.2)
+
+
+def test_sync_refresh_keeps_observed_cost_of_token_only_refresh(tmp_path: Path, monkeypatch):
+    """Consensus P1 on #3334: a caller-reported charge that the estimator would not
+    produce for the stored tokens is an observation; a token-only source keeps it."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="z7a8",
+        harness="claude-code",
+        model="m",
+        outcome="noop",
+        cost_usd=0.40,
+        input_tokens=1000,
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    monkeypatch.setattr(
+        "gptme_sessions.cost.estimate_record_cost",
+        lambda rec: 0.01 * rec.input_tokens / 100 if rec.cost_usd is None else rec.cost_usd,
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "input_tokens": 10000},
+    }
+    after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert (after.input_tokens, after.cost_usd) == (10000, 0.40)
 
 
 def test_sync_refresh_keeps_observed_zero_cost_of_token_only_refresh(tmp_path: Path, monkeypatch):

@@ -7,6 +7,7 @@ Token-based estimates require ``gptme-usage`` (optional dependency):
 from __future__ import annotations
 
 import inspect
+import math
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -191,19 +192,31 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
     return "\n".join(lines)
 
 
-def reprice_estimated_cost(record: "SessionRecord", usage: dict) -> bool:
-    """Re-estimate a stored cost after the token totals changed; True if it moved.
+def is_estimated_cost(record: "SessionRecord") -> bool:
+    """True when the stored cost is what the estimator yields for the stored tokens.
 
-    A source that reports no ``cost`` leaves only ``post_session``'s estimate, which
-    priced the earlier totals. Observed costs (incl. a real 0.0) and annotated
-    values are data, and Pi/agy always report their own cost.
+    Records carry no cost provenance, so a match is the only evidence that the
+    value was derived; anything else (incl. a real 0.0 or an annotated value) is
+    treated as observed. Pi/agy always report their own cost.
     """
-    if (
-        "cost" in usage
-        or not record.cost_usd
-        or "cost_usd" in record.annotated_fields
-        or record.harness in {"pi", "agy"}
-    ):
+    stored = record.cost_usd
+    if not stored or "cost_usd" in record.annotated_fields or record.harness in {"pi", "agy"}:
+        return False
+    record.cost_usd = None
+    try:
+        estimate = estimate_record_cost(record)
+    finally:
+        record.cost_usd = stored
+    return estimate is not None and math.isclose(estimate, stored)
+
+
+def reprice_estimated_cost(record: "SessionRecord", usage: dict) -> bool:
+    """Re-estimate a derived cost after the token totals changed; True if it moved.
+
+    Call only when :func:`is_estimated_cost` held before the totals changed.
+    A source that reports ``cost`` is authoritative and is left alone.
+    """
+    if "cost" in usage:
         return False
     stale, record.cost_usd = record.cost_usd, None
     fresh = estimate_record_cost(record)

@@ -58,7 +58,7 @@ from .repo_commits import (
     prune_excluded_deliverables,
     strip_excluded_deliverables,
 )
-from .cost import reprice_estimated_cost
+from .cost import is_estimated_cost, reprice_estimated_cost
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -233,7 +233,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     (a final total can be lower than a running estimate). Annotations are kept.
     """
     result = strip_excluded_deliverables(record.foreign_deliverables, result)
-    before = [getattr(record, k) for k in _TOKEN_FIELDS]
+    before, estimated = [getattr(record, k) for k in _TOKEN_FIELDS], is_estimated_cost(record)
     changed = _apply_extract_result_to_record(record, result)
 
     usage = result.get("usage")
@@ -305,7 +305,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
                 setattr(record, record_key, value)
                 changed = True
 
-    if before != [getattr(record, k) for k in _TOKEN_FIELDS]:
+    if estimated and before != [getattr(record, k) for k in _TOKEN_FIELDS]:
         changed |= reprice_estimated_cost(record, usage)
 
     return changed
