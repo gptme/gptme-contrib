@@ -168,9 +168,13 @@ def normalize_extra_costs(value: object) -> dict[str, float] | None:
             continue
         if isinstance(amount, bool) or not isinstance(amount, int | float):
             continue
-        if not math.isfinite(amount) or amount < 0:
+        try:
+            usd = float(amount)  # an oversized JSON int raises OverflowError
+        except OverflowError:
             continue
-        cleaned[key] = float(amount)
+        if not math.isfinite(usd) or usd < 0:
+            continue
+        cleaned[key] = usd
     return cleaned or None
 
 

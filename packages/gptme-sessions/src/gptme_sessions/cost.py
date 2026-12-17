@@ -130,6 +130,25 @@ def parse_extra_costs(items: Iterable[str]) -> dict[str, float]:
     return parsed
 
 
+def _execution_extra_costs(
+    all_records: list[SessionRecord], kept: list[SessionRecord]
+) -> list[dict[str, float]]:
+    """Extra spend per reported execution, including spend on its ``dedup`` duplicates.
+
+    ``report_rows`` hides rows tagged ``duplicate_of``, but an operator may
+    have annotated the duplicate instead of the keeper. Its keys are credited
+    to the kept execution unless the keeper already records the same key.
+    """
+    per_execution = [dict(r.extra_costs or {}) for r in kept]
+    index = {r.session_id.lower(): i for i, r in enumerate(kept)}
+    for record in all_records:
+        keeper = index.get(str(record._legacy_fields.get("duplicate_of") or "").lower())
+        if record.extra_costs and keeper is not None:
+            for key, amount in record.extra_costs.items():
+                per_execution[keeper].setdefault(key, amount)
+    return per_execution
+
+
 def analyze_costs(
     records: Iterable["SessionRecord"],
     days: int | None = None,
@@ -146,18 +165,21 @@ def analyze_costs(
         CostSummary with total cost, by-model breakdown, and by-day breakdown.
     """
     # Estimates use the original worker's normalized fields.
-    rows = report_rows(records, since_days=days)
+    all_records = list(records)
+    rows = report_rows(all_records, since_days=days)
     records = [row["_record"] for row in rows]
+    extras = _execution_extra_costs(all_records, records)
 
     by_model: dict[str, ModelCostStats] = defaultdict(ModelCostStats)
     by_day: dict[str, DayCostStats] = defaultdict(DayCostStats)
     total_cost = 0.0
     priced_count = 0
     extra_by_key: dict[str, float] = defaultdict(float)
+    for execution_extras in extras:
+        for key, amount in execution_extras.items():
+            extra_by_key[key] += amount
 
     for record in records:
-        for key, amount in (record.extra_costs or {}).items():
-            extra_by_key[key] += amount
         cost = estimate_record_cost(record)
         model_key = record.model_normalized or record.model or "unknown"
         day_key = record.timestamp[:10] if record.timestamp else "unknown"

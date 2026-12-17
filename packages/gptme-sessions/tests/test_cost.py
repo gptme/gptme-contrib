@@ -245,3 +245,26 @@ class TestExtraCosts:
         record = _make_record()
         record.extra_costs = {"media": 2.0}
         assert SessionRecord.from_dict(record.to_dict()).extra_costs == {"media": 2.0}
+
+    def test_oversized_int_extra_cost_is_dropped_not_raised(self):
+        """A 400-digit JSON int would overflow float(); the row still loads."""
+        record = SessionRecord.from_dict(
+            {"session_id": "big", "extra_costs": {"m": 10**400, "ok": 1}}
+        )
+        assert record.extra_costs == {"ok": 1.0}
+
+    def test_extra_cost_on_dedup_duplicate_is_credited_to_keeper(self):
+        """Spend annotated on a dedup duplicate counts once, on the kept execution."""
+        keeper = _make_record()
+        keeper.session_id = "aaaa1111"
+        keeper.cost_usd = 1.0
+        keeper.extra_costs = {"media": 2.0}
+        dup = _make_record()
+        dup.session_id = "bbbb2222"
+        dup.cost_usd = 1.0
+        dup.extra_costs = {"media": 9.0, "tts": 0.5}
+        dup._legacy_fields["duplicate_of"] = "aaaa1111"
+        summary = analyze_costs([keeper, dup])
+        assert summary.session_count == 1
+        assert summary.extra_by_key == {"media": 2.0, "tts": 0.5}
+        assert summary.extra_cost == 2.5
