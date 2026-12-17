@@ -478,3 +478,53 @@ def test_pi_commit_with_git_global_options_is_detected() -> None:
         },
     ]
     assert extract_signals_pi(records)["git_commits"] == ["fix: x (1a2b3c4)"]
+
+
+def test_pi_grep_for_commit_text_is_not_a_commit() -> None:
+    """A read-only search whose output contains `[main abc1234] subject` lines is no commit."""
+
+    def _call(command: str, output: str) -> list[dict]:
+        return [
+            _header(),
+            {
+                "type": "message",
+                "id": "call",
+                "parentId": None,
+                "timestamp": "2026-08-31T12:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "toolCall",
+                            "id": "c1",
+                            "name": "bash",
+                            "arguments": {"command": command},
+                        }
+                    ],
+                    "provider": "xai",
+                    "model": "grok-4.6",
+                    "usage": _usage(1),
+                    "stopReason": "toolUse",
+                },
+            },
+            {
+                "type": "message",
+                "id": "res",
+                "parentId": "call",
+                "timestamp": "2026-08-31T12:00:03Z",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "c1",
+                    "toolName": "bash",
+                    "content": [{"type": "text", "text": output}],
+                    "isError": False,
+                },
+            },
+        ]
+
+    hit = "docs/log.md:3:[main 1a2b3c4] fix: x\n"
+    for command in ('grep -rn "git commit" docs/', "rg 'git commit' tests/", "echo git commit"):
+        assert extract_signals_pi(_call(command, hit))["git_commits"] == [], command
+    # the real chained form still counts
+    chained = _call('cd repo && git commit -m "fix: x"', "[main 1a2b3c4] fix: x\n")
+    assert extract_signals_pi(chained)["git_commits"] == ["fix: x (1a2b3c4)"]

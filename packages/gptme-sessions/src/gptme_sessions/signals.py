@@ -86,6 +86,7 @@ from .shell_parse import (
     _split_shell_segments,
     _strip_heredoc_bodies,
     command_repo_dir,
+    has_git_commit_command,
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
 from .shell_parse import _COMMIT_CMD_RE as _shell_parse_commit_cmd_re
@@ -3466,7 +3467,7 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
             if result_tool != "bash":
                 continue
             command = result_arguments.get("command")
-            if not isinstance(command, str) or not _COMMIT_CMD_RE.search(command):
+            if not isinstance(command, str) or not has_git_commit_command(command):
                 continue
             output = pi_content_text(message.get("content"))
             for commit_match in _COMMIT_RE.finditer(output[:8000]):
