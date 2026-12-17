@@ -75,6 +75,9 @@ _SPEECH_GATE_TIMEOUT_SECONDS = 3.0
 _INJECT_REPLY_WAIT_SECONDS = 30.0
 # How long to wait for a timed-out gate's cancel before answering anyway.
 _SPEECH_GATE_CANCEL_WAIT_SECONDS = 1.0
+# How long a cancelled gate may take to confirm (response.done) before the
+# fail-open reply is requested anyway.
+_SPEECH_GATE_DONE_WAIT_SECONDS = 5.0
 _SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
 # Realtime API reference may still enumerate the older generic alias instead.
@@ -891,6 +894,11 @@ class OpenAIRealtimeClient:
                     )
                     await asyncio.wait(
                         {future}, timeout=_SPEECH_GATE_CANCEL_WAIT_SECONDS
+                    )
+                    await speech_gate.wait_response_done(
+                        self._speech_gate_response_ids,
+                        self._speech_gate_ids_by_tag.get(tag),
+                        _SPEECH_GATE_DONE_WAIT_SECONDS,
                     )
             except asyncio.TimeoutError:
                 logger.warning("Speech gate send stalled; answering the turn")
@@ -1888,17 +1896,9 @@ class OpenAIRealtimeClient:
                     self._speech_gate_audio_bytes.pop(response_id, None)
                 if self._SPEECH_GATE_ITEMS_IN_CONVERSATION and self._ws:
                     # Before the decision is released, so it precedes any reply.
-                    for item in response.get("output") or []:
-                        item_id = item.get("id") if isinstance(item, dict) else None
-                        if item_id:
-                            await self._ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "conversation.item.delete",
-                                        "item_id": item_id,
-                                    }
-                                )
-                            )
+                    await speech_gate.delete_response_items(
+                        self._ws, response, _SPEECH_GATE_CANCEL_WAIT_SECONDS
+                    )
                 # A gate is a billable provider response even though it is not a reply.
                 await self._report_response_usage(response)
                 self._resolve_speech_gate(gate_tag, response)

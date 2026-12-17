@@ -3,7 +3,14 @@
 The gate itself runs in ``OpenAIRealtimeClient._run_speech_gate``.
 """
 
+import asyncio
+import contextlib
+import json
+import logging
 import re
+from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # response.create metadata key that identifies a speech-gate decision response.
 SPEECH_GATE_KEY = "gptme_speech_gate"
@@ -56,3 +63,36 @@ def gate_outcome(response: object) -> str | None:
     if response.get("status") == "cancelled":
         return "cancelled"
     return speech_gate_decision(response)
+
+
+async def wait_response_done(
+    pending_ids: set[str], response_id: str | None, timeout: float
+) -> None:
+    """Wait (bounded) until a cancelled gate's ``response.done`` clears its id.
+
+    A slow cancel acknowledgement still counts as a response in flight: the
+    fail-open reply is rejected until the provider confirms. On timeout the id
+    is dropped so the turn is answered anyway.
+    """
+    if response_id is None:
+        return
+    deadline = asyncio.get_running_loop().time() + timeout
+    while response_id in pending_ids:
+        if asyncio.get_running_loop().time() >= deadline:
+            logger.warning("Cancelled speech gate never confirmed; answering")
+            pending_ids.discard(response_id)
+            return
+        await asyncio.sleep(0.05)
+
+
+async def delete_response_items(ws: Any, response: dict, timeout: float) -> None:
+    """Delete a gate response's items from the conversation (bounded sends)."""
+    for item in response.get("output") or []:
+        item_id = item.get("id") if isinstance(item, dict) else None
+        if item_id:
+            payload = json.dumps(
+                {"type": "conversation.item.delete", "item_id": item_id}
+            )
+            # A stalled send must not stop the caller's receive loop.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(ws.send(payload), timeout)
