@@ -589,6 +589,42 @@ def test_injected_message_waits_past_the_typed_deadline_for_a_long_reply() -> No
     asyncio.run(_exercise())
 
 
+def test_gate_waits_for_an_active_reply_before_it_is_sent() -> None:
+    """An injected reply is generating when the caller's turn commits: xAI would
+    reject the gate's response.create, and its timeout would then fail open."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        assert _response_creates(fake_ws) == []  # gate held back
+        await client._handle_event({"type": "response.done", "response": {}})
+        await asyncio.sleep(0.1)
+        [gate] = _response_creates(fake_ws)
+        assert gate["response"]["conversation"] == "none"
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_injected_message_is_not_requested_after_disconnect_begins() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "response.created", "response": {}})
+        inject = asyncio.create_task(client.inject_message("result"))
+        await _settle()
+        client._closing = True  # disconnect() has begun
+        await client._handle_event({"type": "response.done", "response": {}})
+        await asyncio.wait_for(inject, 1.0)
+        assert _response_creates(fake_ws) == []
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
 def test_drain_is_bounded_when_the_gate_cancel_send_blocks() -> None:
     """Socket backpressure on the gate cancel must not hang disconnect."""
 
