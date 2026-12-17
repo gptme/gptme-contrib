@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
+from .session_identity import id_format
 from .session_rows import report_rows
 
 if TYPE_CHECKING:
@@ -141,9 +142,19 @@ def _execution_extra_costs(
     """
     per_execution = [dict(r.extra_costs or {}) for r in kept]
     index = {r.session_id.lower(): i for i, r in enumerate(kept)}
+    # Like report_rows, a repeated UUID/8-hex id keeps only its last snapshot.
+    latest: dict[str, SessionRecord] = {}
+    for r in all_records:
+        if id_format(r.session_id) in ("uuid", "hex8"):
+            latest[r.session_id.lower()] = r
+    snapshots = [
+        r
+        for r in all_records
+        if id_format(r.session_id) not in ("uuid", "hex8") or latest[r.session_id.lower()] is r
+    ]
     parent = {
         r.session_id.lower(): str(r._legacy_fields.get("duplicate_of") or "").lower()
-        for r in all_records
+        for r in snapshots
     }
 
     def resolve(session_id: str) -> int | None:
@@ -157,7 +168,7 @@ def _execution_extra_costs(
             current = parent.get(current, "")
         return None
 
-    for record in all_records:
+    for record in snapshots:
         keeper = resolve(record.session_id)
         if record.extra_costs and keeper is not None:
             for key, amount in record.extra_costs.items():

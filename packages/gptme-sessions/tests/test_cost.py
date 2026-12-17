@@ -298,3 +298,17 @@ class TestExtraCosts:
         y.session_id = "yyyy2222"
         y._legacy_fields["duplicate_of"] = "xxxx1111"
         assert analyze_costs([kept, x, y]).extra_cost == 0.0
+
+    def test_extra_cost_uses_last_snapshot_of_a_repeated_duplicate(self):
+        """Cumulative snapshots: the later media=9 replaces the earlier media=2."""
+        keeper = _make_record()
+        keeper.session_id = "aaaa1111"
+        old = _make_record()
+        old.session_id = "bbbb2222"
+        old.extra_costs = {"media": 2.0}
+        old._legacy_fields["duplicate_of"] = "aaaa1111"
+        new = _make_record()
+        new.session_id = "bbbb2222"
+        new.extra_costs = {"media": 9.0}
+        new._legacy_fields["duplicate_of"] = "aaaa1111"
+        assert analyze_costs([keeper, old, new]).extra_by_key == {"media": 9.0}
