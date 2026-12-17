@@ -318,6 +318,10 @@ class TestQuotedAndSubshellForms:
             ('echo "it\\"s"; git commit -m y', True),
             # A quoted -C value with spaces is one token once masked.
             ('make && git -C "/a b" commit -m x', True),
+            # Line continuation (the usual multi-line agent command shape).
+            ("git add -A && \\\n  git commit -m x", True),
+            ("git add -A \\\n  && git commit -m x", True),
+            ("echo a \\\n  git commit", False),
         ],
     )
     def test_regex_fallback_is_command_position_aware(self, monkeypatch, cmd, expected):

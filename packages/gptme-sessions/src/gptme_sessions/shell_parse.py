@@ -286,7 +286,13 @@ def _mask_quoted(cmd: str) -> str:
         if quote is None:
             out.append(ch)
             if ch == "\\" and i + 1 < len(cmd):
-                out.append("x")  # an escaped `;`/`|` is not a separator
+                # an escaped `;`/`|` is not a separator; `\<newline>` is a line
+                # continuation, i.e. plain whitespace (neither separator nor argument).
+                if cmd[i + 1] == "\n":
+                    out[-1] = " "
+                    out.append(" ")
+                else:
+                    out.append("x")
                 i += 1
             elif ch in "'\"":
                 quote = ch
