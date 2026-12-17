@@ -204,12 +204,22 @@ def project_repo_commits(
     return result
 
 
+def _sha_abbrevs_match(left: str, right: str) -> bool:
+    """True when two hex prefixes can name the same commit (git abbrev lengths)."""
+    if not left or not right:
+        return False
+    shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
+    return longer.startswith(shorter)
+
+
 def _exclusion_predicate(excluded: Sequence[str]):
     """Match a deliverable value against persisted ownership exclusions.
 
     Keyed by the parsed commit identity as well as the display string:
     re-extraction after the source grew can render the same commit with a
     different abbreviation or message text, which exact equality would miss.
+    Abbreviation length is not identity — ``def4567`` and ``def4567890`` are
+    the same prefix at git's default 7-char vs a stored 10-char form.
     """
     dropped = set(excluded)
     dropped_prefixes = {
@@ -222,7 +232,9 @@ def _exclusion_predicate(excluded: Sequence[str]):
         if not isinstance(value, str):
             return False
         prefix, _ = parse_commit_deliverable(value)
-        return bool(prefix) and prefix in dropped_prefixes
+        if not prefix:
+            return False
+        return any(_sha_abbrevs_match(prefix, dropped) for dropped in dropped_prefixes)
 
     return is_dropped
 

@@ -272,3 +272,52 @@ def test_regrade_keeps_foreign_only_noop(tmp_path: Path, monkeypatch):
     (record,) = SessionStore(sessions_dir=sessions_dir).load_all()
     assert record.outcome == "noop"
     assert record.deliverables == []
+
+
+def test_exclusion_matches_different_abbrev_lengths():
+    """A stored 10-char prefix still drops the same commit at git's 7-char abbrev."""
+    from gptme_sessions.repo_commits import strip_excluded_deliverables
+
+    excluded = ["docs: sibling (def4567890)"]
+    extracted = "docs: sibling (def4567)"
+    other = "docs: own (abc1234567)"
+    filtered = strip_excluded_deliverables(
+        excluded,
+        {
+            "productive": True,
+            "deliverables": [extracted, other],
+            "git_commits": [extracted, other],
+            "deliverable_details": [
+                {"value": extracted, "kind": "commit"},
+                {"value": other, "kind": "commit"},
+            ],
+            "file_writes": [],
+            "error_count": 0,
+            "retry_count": 0,
+            "tool_calls": {},
+            "inferred_category": "code",
+        },
+    )
+    assert extracted not in filtered["deliverables"]
+    assert extracted not in filtered["git_commits"]
+    assert filtered["deliverables"] == [other]
+    assert filtered["productive"] is True
+
+    # The other direction: stored 7-char, re-extracted 10-char.
+    reverse = strip_excluded_deliverables(
+        ["docs: sibling (def4567)"],
+        {
+            "productive": True,
+            "deliverables": ["docs: sibling (def4567890)"],
+            "git_commits": ["docs: sibling (def4567890)"],
+            "deliverable_details": [{"value": "docs: sibling (def4567890)", "kind": "commit"}],
+            "file_writes": [],
+            "error_count": 0,
+            "retry_count": 0,
+            "tool_calls": {},
+            "inferred_category": "code",
+        },
+    )
+    assert reverse["deliverables"] == []
+    assert reverse["git_commits"] == []
+    assert reverse["productive"] is False
