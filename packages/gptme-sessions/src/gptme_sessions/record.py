@@ -630,11 +630,6 @@ class SessionRecord:
     wake_summary: dict[str, Any] | None = None
     # Subset of cache_creation_tokens, absent when write duration is unknown.
     cache_creation_1h_tokens: int | None = None
-    # Deliverable values dropped from this record because a ``Git-Session-Id``
-    # trailer named another session (``repo_commits.foreign_trailer_traj_deliverables``).
-    # Persisted so a later ``sync`` refresh cannot re-add a sibling session's
-    # work from the raw trajectory, which carries no trailer data of its own.
-    foreign_deliverables: list[str] = field(default_factory=list)
     # Values ``SessionStore`` invented while loading a row that lacked them
     # (field name -> invented value). ``SessionStore.rewrite`` omits a field
     # whose value is still the invented one, so a legacy id-less row is not
@@ -646,6 +641,11 @@ class SessionRecord:
     _roundtrip_fields: dict[str, tuple[Any, Any]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    # Deliverable values dropped from this record because a ``Git-Session-Id``
+    # trailer named another session (``repo_commits.foreign_trailer_traj_deliverables``).
+    # Persisted so a later ``sync`` refresh cannot re-add a sibling session's
+    # work from the raw trajectory, which carries no trailer data of its own.
+    foreign_deliverables: list[str] = field(default_factory=list)
 
     def __setattr__(self, name: str, value: Any) -> None:
         # An explicit assignment, including None -> None, supersedes an opaque

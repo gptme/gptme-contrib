@@ -53,7 +53,7 @@ from .record import (
 )
 from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
 from .session_rows import class_share, load_session_rows_all, report_rows
-from .repo_commits import strip_excluded_deliverables
+from .repo_commits import prune_excluded_deliverables, strip_excluded_deliverables
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -182,7 +182,9 @@ def _assign_extracted_if_missing(record: SessionRecord, field: str, value: objec
 def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool:
     """Backfill missing fields on an existing record from ``extract_from_path`` output."""
     result = strip_excluded_deliverables(record.foreign_deliverables, result)
-    changed = False
+    # Values credited before the exclusion was persisted are not in ``result``
+    # and the backfill below only fills gaps, so prune them explicitly.
+    changed = prune_excluded_deliverables(record)
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
         record.outcome = "productive" if result.get("productive") else "noop"
@@ -335,6 +337,9 @@ def _merge_concurrent_record_updates(
                 setattr(record, field, latest_value)
             else:
                 record._legacy_fields[field] = latest_value
+        # The merge above appends on-disk deliverables, which can restore a
+        # sibling's commit that this run just pruned.
+        prune_excluded_deliverables(record)
 
 
 def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:

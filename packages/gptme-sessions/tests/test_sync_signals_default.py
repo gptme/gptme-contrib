@@ -174,6 +174,8 @@ def test_default_sync_keeps_post_session_foreign_exclusions(tmp_path: Path, monk
                 trajectory_path=str(fake_file),
                 trajectory_revision="dev:0:0:0",
                 foreign_deliverables=[foreign],
+                # Credited by an older sync, before the exclusion was persisted.
+                deliverables=[foreign],
             )
         ]
     )
@@ -200,6 +202,7 @@ def test_default_sync_keeps_post_session_foreign_exclusions(tmp_path: Path, monk
     (record,) = SessionStore(sessions_dir=sessions_dir).load_all()
     assert foreign not in record.deliverables
     assert foreign_sha not in record.deliverables
+    assert record.deliverables == []  # the stale credit is pruned, not just skipped
     assert foreign not in [d["value"] for d in record.deliverable_details]
     # The noop was the corrected outcome; the only "productive" evidence was
     # the sibling's commit, so refresh must not flip it back.

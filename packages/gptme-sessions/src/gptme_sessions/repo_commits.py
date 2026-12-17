@@ -204,21 +204,14 @@ def project_repo_commits(
     return result
 
 
-def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any]) -> dict[str, Any]:
-    """Drop deliverables a prior ``post_session`` rejected as another session's.
+def _exclusion_predicate(excluded: Sequence[str]):
+    """Match a deliverable value against persisted ownership exclusions.
 
-    ``sync`` only sees the raw trajectory, which carries no ``Git-Session-Id``
-    trailer data; the exclusion stored on the record is the only evidence that
-    the commit belongs to a sibling session. Re-extraction must not credit it
-    again, and productivity must be recomputed from what remains
-    (gptme-contrib#3334).
+    Keyed by the parsed commit identity as well as the display string:
+    re-extraction after the source grew can render the same commit with a
+    different abbreviation or message text, which exact equality would miss.
     """
     dropped = set(excluded)
-    if not dropped:
-        return result
-    # Key by the commit identity, not the display string: re-extraction after
-    # the source grew can render the same commit with a different abbreviation
-    # or message text, which exact string equality would miss.
     dropped_prefixes = {
         prefix for entry in dropped if (prefix := parse_commit_deliverable(entry)[0])
     }
@@ -226,9 +219,26 @@ def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any])
     def is_dropped(value: Any) -> bool:
         if value in dropped:
             return True
-        prefix, _ = parse_commit_deliverable(value) if isinstance(value, str) else (None, None)
+        if not isinstance(value, str):
+            return False
+        prefix, _ = parse_commit_deliverable(value)
         return bool(prefix) and prefix in dropped_prefixes
 
+    return is_dropped
+
+
+def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any]) -> dict[str, Any]:
+    """Drop deliverables a prior ``post_session`` rejected as another session's.
+
+    ``sync`` only sees the raw trajectory, which carries no ``Git-Session-Id``
+    trailer data; the exclusion stored on the record is the only evidence that
+    the commit belongs to a sibling session. Re-extraction must not credit it
+    again, and productivity and grade must be recomputed from what remains
+    (gptme-contrib#3334).
+    """
+    if not excluded:
+        return result
+    is_dropped = _exclusion_predicate(excluded)
     filtered = dict(result)
     for field in ("deliverables", "git_commits"):
         values = filtered.get(field)
@@ -250,3 +260,31 @@ def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any])
         grade_signals(filtered, category=filtered.get("inferred_category")), 4
     )
     return filtered
+
+
+def prune_excluded_deliverables(record: Any) -> bool:
+    """Remove stored deliverables a persisted ownership exclusion covers.
+
+    A record imported before the exclusion was persisted can still carry the
+    sibling session's commit in ``deliverables``. Filtering the re-extracted
+    result alone leaves it there: the backfill only fills gaps, and the refresh
+    merge only appends. Returns whether the record changed.
+    """
+    excluded = getattr(record, "foreign_deliverables", None)
+    if not excluded:
+        return False
+    is_dropped = _exclusion_predicate(excluded)
+    changed = False
+    kept = [value for value in record.deliverables if not is_dropped(value)]
+    if kept != record.deliverables:
+        record.deliverables = kept
+        changed = True
+    kept_details = [
+        detail
+        for detail in record.deliverable_details
+        if not (isinstance(detail, dict) and is_dropped(detail.get("value")))
+    ]
+    if kept_details != record.deliverable_details:
+        record.deliverable_details = kept_details
+        changed = True
+    return changed
