@@ -650,7 +650,7 @@ name = "build"
 version = "1.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "os_name == 'nt'" },
+    { name = "colorama", marker = "(python_full_version >= '3.15' and os_name == 'nt') or (os_name == 'nt' and sys_platform != 'darwin')" },
     { name = "packaging" },
     { name = "pyproject-hooks" },
 ]
@@ -1275,10 +1275,10 @@ wheels = [
 [[package]]
 name = "filelock"
 version = "4.3.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/6c/bf/a895b0b8e83d0a64d134f658e393e83998abfc22bbb8b58181ce55268706/filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1", size = 742199, upload-time = "2026-11-22T02:15:03.187Z" }
+source = { registry = "https://download.pytorch.org/whl/cpu" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/bf/a895b0b8e83d0a64d134f658e393e83998abfc22bbb8b58181ce55268706/filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/68/66/870b527908a06c7ec0e91239bd2c4d0bb22921efd4f915428b4e47d461a6/filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979", size = 244553, upload-time = "2026-11-22T02:15:01.667Z" },
+    { url = "https://files.pythonhosted.org/packages/68/66/870b527908a06c7ec0e91239bd2c4d0bb22921efd4f915428b4e47d461a6/filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979" },
 ]
 
 [[package]]
@@ -1499,17 +1499,21 @@ secrets = [
 ]
 test = [
     { name = "gptme-redact" },
+    { name = "mcp" },
     { name = "mypy" },
     { name = "packaging" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.0" },
     { name = "flask", marker = "extra == 'oauth'", specifier = ">=2.0" },
+    { name = "gptmail", extras = ["bridge"], marker = "extra == 'test'", editable = "packages/gptmail" },
     { name = "gptme-redact", marker = "python_full_version >= '3.11' and extra == 'secrets'", editable = "packages/gptme-redact" },
     { name = "gptme-redact", marker = "python_full_version >= '3.11' and extra == 'test'", editable = "packages/gptme-redact" },
     { name = "markdown", specifier = ">=3.4" },
@@ -2597,6 +2601,8 @@ shell-parse = [
     { name = "tree-sitter-bash" },
 ]
 test = [
+    { name = "gptme" },
+    { name = "gptme-usage" },
     { name = "pytest" },
     { name = "tree-sitter" },
     { name = "tree-sitter-bash" },
@@ -2605,6 +2611,8 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.0" },
+    { name = "gptme", marker = "extra == 'test'", git = "https://github.com/gptme/gptme.git?branch=master" },
+    { name = "gptme-sessions", extras = ["cost"], marker = "extra == 'test'", editable = "packages/gptme-sessions" },
     { name = "gptme-usage", marker = "extra == 'cost'", editable = "packages/gptme-usage" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
