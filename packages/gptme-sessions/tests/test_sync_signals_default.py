@@ -616,3 +616,34 @@ def test_sync_refresh_reprices_estimated_cost_of_token_only_session(tmp_path: Pa
     after, calls = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
     assert calls
     assert (after.input_tokens, after.cost_usd) == (10000, 1.0)
+
+
+def test_sync_refresh_reprices_cost_when_tokens_were_backfilled(tmp_path: Path, monkeypatch):
+    """AI-review P1 on #3334: tokens filled by backfill (not the growth loop) still re-price."""
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    record = SessionRecord(
+        session_id="v3w4",
+        harness="claude-code",
+        model="m",
+        outcome="noop",
+        cost_usd=0.10,
+        input_tokens=1000,
+        trajectory_path=str(fake_file),
+        trajectory_revision="dev:0:0:0",
+    )
+    monkeypatch.setattr(
+        "gptme_sessions.cli.estimate_record_cost",
+        lambda rec: 0.01 * (rec.input_tokens + rec.output_tokens) / 100
+        if rec.cost_usd is None
+        else rec.cost_usd,
+    )
+    extracted = {
+        "productive": False,
+        "deliverables": [],
+        "usage": {"model": "m", "input_tokens": 1000, "output_tokens": 1000},
+    }
+    after, _ = _sync_with_existing_record(tmp_path, monkeypatch, record, extracted)
+    assert (after.output_tokens, after.cost_usd) == (1000, 0.2)

@@ -232,6 +232,7 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     (a final total can be lower than a running estimate). Annotations are kept.
     """
     result = strip_excluded_deliverables(record.foreign_deliverables, result)
+    before = [getattr(record, k) for k in _USAGE_FIELD_MAP.values() if k != "cost_usd"]
     changed = _apply_extract_result_to_record(record, result)
 
     usage = result.get("usage")
@@ -284,7 +285,6 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         "served_model",
         "served_models",
     }
-    grew = False
     for usage_key, record_key in _USAGE_FIELD_MAP.items():
         if record_key in record.annotated_fields:
             continue
@@ -309,10 +309,9 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
             ):
                 setattr(record, record_key, value)
                 changed = True
-                grew = grew or record_key != "cost_usd"
 
     if (
-        grew
+        before != [getattr(record, k) for k in _USAGE_FIELD_MAP.values() if k != "cost_usd"]
         and "cost" not in usage
         and record.cost_usd is not None
         and "cost_usd" not in record.annotated_fields
