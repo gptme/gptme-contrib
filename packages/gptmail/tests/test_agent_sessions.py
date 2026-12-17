@@ -939,12 +939,18 @@ def test_inbox_watch_queues_in_adapters_inbox_and_marks_read_once_delivered(
     # Queued is not delivered: the mailbox copy stays unread until the hook takes it.
     assert "read: true" not in path.read_text(encoding="utf-8")
 
-    # A restarted watcher does not queue the same message again.
-    assert _watch_once().exit_code == 0
+    # A restarted watcher neither queues the same message again nor wakes the
+    # session a second time: --once keeps waiting (124) instead of returning at once.
+    restarted = _watch_once()
+    assert restarted.exit_code == 124, restarted.output
+    assert "[UNTRUSTED PEER DATA]" not in restarted.output
     assert len(_queued(workspace, "codex", "sess-9")) == 1
 
     _settle_queued(workspace, "codex", "sess-9", "delivered")
-    assert _watch_once().exit_code == 0  # stamps it read; queues nothing
+    # The first watcher run after the hook drained it stamps it read and emits nothing.
+    settled = _watch_once()
+    assert settled.exit_code == 124, settled.output
+    assert "[UNTRUSTED PEER DATA]" not in settled.output
     assert "read: true" in path.read_text(encoding="utf-8")
     assert _watch_once().exit_code == 124  # nothing unread any more
     assert _queued(workspace, "codex", "sess-9") == []
@@ -1140,7 +1146,7 @@ def test_queue_event_is_idempotent_across_overlapping_watchers(workspace: Path) 
     second = agent_sessions.queue_event_in_adapters_inbox(
         workspace / "messages", "codex", "sess-9", event
     )
-    assert first is not None and second == first  # same source, same record
+    assert first is not None and second is None  # same source: the record is not re-reported
     assert len(_queued(workspace, "codex", "sess-9")) == 1
 
 
@@ -1162,7 +1168,7 @@ def test_queue_event_does_not_requeue_a_message_the_hook_already_delivered(
 
     _settle_queued(workspace, "codex", "sess-9", "delivered")
     again = agent_sessions.queue_event_in_adapters_inbox(messages, "codex", "sess-9", event)
-    assert again == receipt
+    assert again is None  # settled already: nothing new to wake the session for
     assert _queued(workspace, "codex", "sess-9") == []
     assert "read: true" in path.read_text(encoding="utf-8")
     assert agent_sessions.mark_settled_mail_read(messages, "codex", "sess-9", event) is True
@@ -1179,6 +1185,13 @@ def test_mail_for_a_session_that_closed_before_draining_stays_unread(workspace: 
     )
     assert _watch_once().exit_code == 0
     shutil.rmtree(workspace / "adapters" / "registry")  # the session ended without draining
+    event = {"path": str(path), "from": "peer1", "id": path.name, "mailbox": "session-worker"}
+    # Neither a settle pass nor a later watcher may stamp it read: nothing delivered it.
+    assert (
+        agent_sessions.mark_settled_mail_read(workspace / "messages", "codex", "sess-9", event)
+        is False
+    )
+    assert _watch_once().exit_code == 0  # not live any more: event only, no stamping
     assert "read: true" not in path.read_text(encoding="utf-8")
     assert len(_queued(workspace, "codex", "sess-9")) == 1
 

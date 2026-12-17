@@ -752,8 +752,11 @@ def queue_event_in_adapters_inbox(
     finds the record by its ``source_id`` and does not queue a second copy, and
     mail that never reaches the session stays visible as unread. Read and enqueue
     run under the sessions lock, so overlapping watchers queue a message once.
-    Returns None when the mailbox copy is already read or has been removed. Raises ``PermissionError``
-    when the adapters allowlist refuses the sender and ``ValueError`` on an
+    Returns the receipt only when this call queued the record. Returns None when the
+    mailbox copy is already read or has been removed, and when a record for it already
+    exists (queued by another watcher, or already settled, in which case the mail is
+    stamped ``read``), so a caller never wakes the session twice for one message.
+    Raises ``PermissionError`` when the adapters allowlist refuses the sender and ``ValueError`` on an
     unusable message.
 
     ``alias`` names the registration the caller resolved ``harness``/``session_id``
@@ -800,18 +803,23 @@ def queue_event_in_adapters_inbox(
         if len(text) > budget:
             tail = f"\n[... truncated; full message: gptmail agent read {_header_field(event.get('id'), 120)}]"
             text = text[: max(0, budget - len(tail))] + tail
+        source_id = _event_source_id(event, path)
+        existing = _find_adapters_record(
+            _adapters_box(harness, session_id), _source_record_id(source_id)
+        )
+        if existing is not None:
+            # Keyed on the mailbox file: a retry, an overlapping watcher or a restarted
+            # one finds the record already queued or settled and does not queue a copy.
+            if existing[0] != "queued":
+                _stamp_read(path, content)  # the hook settled it before this retry
+            return None  # nothing new for this caller to wake the session for
         rec = enqueue_adapters_message(
             harness,
             session_id,
             head + text,
             sender=str(meta.get("from") if meta else sender),
-            # Keyed on the mailbox file, so a retry (or a restarted watcher) finds
-            # the record already queued or delivered instead of queueing a copy.
-            source_id=_event_source_id(event, path),
+            source_id=source_id,
         )
-        found = _find_adapters_record(_adapters_box(harness, session_id), str(rec["id"]))
-        if found is not None and found[0] != "queued":
-            _stamp_read(path, content)  # the hook settled it before this retry
     return str(rec["id"])
 
 
@@ -1230,11 +1238,13 @@ def attach_session_commands(
             except OSError as exc:
                 _warn_once(f"os:{msg_id}", f"Message {msg_id} not queued yet: {exc}; retrying.")
                 return False  # temporary: stays unread, retried on the next scan
-            if receipt is None:  # another watcher already queued it
+            # Track it even when another watcher queued it: this one stamps the mail
+            # read once the hook settles it, should the first watcher be gone by then.
+            in_flight[msg_id] = (adapters_target, event)
+            if receipt is None:  # already queued by another watcher, settled, read or gone
                 emitted.add(msg_id)
                 return False
             event["queued"] = receipt
-            in_flight[msg_id] = (adapters_target, event)
             return True
 
         def _settle_in_flight() -> None:
@@ -1264,7 +1274,7 @@ def attach_session_commands(
                     awaiting_live.pop(msg_id, None)  # the alias policy now refuses it
                     continue
                 try:
-                    receipt = queue_event_in_adapters_inbox(
+                    queue_event_in_adapters_inbox(
                         messages_dir,
                         *adapters_target,
                         event,
@@ -1278,8 +1288,7 @@ def attach_session_commands(
                     _warn_once(f"os:{msg_id}", f"Message {msg_id} not queued yet: {exc}; retrying.")
                 else:
                     awaiting_live.pop(msg_id, None)
-                    if receipt is not None:
-                        in_flight[msg_id] = (adapters_target, event)
+                    in_flight[msg_id] = (adapters_target, event)
 
         def _emit_events() -> bool:
             if normalized_session is not None:
