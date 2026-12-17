@@ -53,6 +53,7 @@ from .record import (
 )
 from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
 from .session_rows import class_share, load_session_rows_all, report_rows
+from .repo_commits import strip_excluded_deliverables
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -180,6 +181,7 @@ def _assign_extracted_if_missing(record: SessionRecord, field: str, value: objec
 
 def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool:
     """Backfill missing fields on an existing record from ``extract_from_path`` output."""
+    result = strip_excluded_deliverables(record.foreign_deliverables, result)
     changed = False
 
     if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
@@ -224,14 +226,20 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     Preserve caller/manual annotations, while promoting trajectory outcomes,
     counters, and discovered deliverables as the append-only history grows.
     """
+    result = strip_excluded_deliverables(record.foreign_deliverables, result)
     changed = _apply_extract_result_to_record(record, result)
 
     usage = result.get("usage")
     # Older extraction semantics coerced absent cost to 0.0. If the current
     # extractor has no cost key, that zero has no source evidence and must not
     # become permanent when we stamp the new extraction schema version.
+    # Only Pi/agy ever had those semantics: for claude-code and codex an
+    # observed 0.0 (subscription or local provider) is real data, and
+    # ``_assign_if_missing`` treats zero as observed, so wiping it would report
+    # the session as having unknown cost (gptme-contrib#3334).
     if (
-        record.cost_usd == 0.0
+        record.harness in {"pi", "agy"}
+        and record.cost_usd == 0.0
         and "cost_usd" not in record.annotated_fields
         and (not isinstance(usage, dict) or "cost" not in usage)
     ):

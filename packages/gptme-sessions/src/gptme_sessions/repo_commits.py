@@ -202,3 +202,33 @@ def project_repo_commits(
     result = [resolve(d) if isinstance(d, str) else d for d in projected]
     result.extend(discovery(sha) for sha in discoveries if sha not in observations)
     return result
+
+
+def strip_excluded_deliverables(excluded: Sequence[str], result: dict[str, Any]) -> dict[str, Any]:
+    """Drop deliverables a prior ``post_session`` rejected as another session's.
+
+    ``sync`` only sees the raw trajectory, which carries no ``Git-Session-Id``
+    trailer data; the exclusion stored on the record is the only evidence that
+    the commit belongs to a sibling session. Re-extraction must not credit it
+    again, and productivity must be recomputed from what remains
+    (gptme-contrib#3334).
+    """
+    dropped = set(excluded)
+    if not dropped:
+        return result
+    filtered = dict(result)
+    for field in ("deliverables", "git_commits"):
+        values = filtered.get(field)
+        if isinstance(values, list):
+            filtered[field] = [value for value in values if value not in dropped]
+    details = filtered.get("deliverable_details")
+    if isinstance(details, list):
+        filtered["deliverable_details"] = [
+            detail
+            for detail in details
+            if not (isinstance(detail, dict) and detail.get("value") in dropped)
+        ]
+    from .signals import is_productive
+
+    filtered["productive"] = is_productive(filtered)
+    return filtered

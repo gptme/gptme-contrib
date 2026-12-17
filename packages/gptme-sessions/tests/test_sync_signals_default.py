@@ -125,3 +125,76 @@ def test_default_sync_refreshes_session_that_grew_after_first_sync(tmp_path: Pat
     assert final.input_tokens == 4000
     assert final.output_tokens == 2000
     assert final.outcome == "productive"
+
+
+def test_default_sync_keeps_post_session_foreign_exclusions(tmp_path: Path, monkeypatch):
+    """A later sync must not re-add another session's commits (P1 on #3334).
+
+    ``post_session`` drops trajectory commits whose ``Git-Session-Id`` trailer
+    names a sibling session. ``sync`` sees only the raw trajectory (no trailer
+    data), so the exclusion has to be persisted on the record and honoured by
+    the refresh path.
+    """
+    import sys
+
+    from gptme_sessions import SessionStore
+    from gptme_sessions.cli import main
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n")
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
+
+    foreign_sha = "def4567890abcdef1234567890abcdef1234567"
+    foreign = f"docs: sibling ({foreign_sha[:10]})"
+
+    sessions_dir = tmp_path / "sessions"
+    SessionStore(sessions_dir=sessions_dir).rewrite(
+        [
+            SessionRecord(
+                session_id="21e9",
+                harness="claude-code",
+                model="claude-sonnet-5-5",
+                outcome="noop",
+                duration_seconds=1500,
+                cost_usd=0.0,
+                trajectory_path=str(fake_file),
+                trajectory_revision="dev:0:0:0",
+                foreign_deliverables=[foreign],
+            )
+        ]
+    )
+
+    def fake_extract(path: Path) -> dict:
+        return {
+            "productive": True,
+            "session_duration_s": 1600,
+            "deliverables": [foreign],
+            "deliverable_details": [{"value": foreign, "kind": "commit"}],
+            "git_commits": [foreign],
+            "file_writes": [],
+            "usage": {"model": "claude-sonnet-5-5", "input_tokens": 10, "output_tokens": 5},
+        }
+
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", fake_extract)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--harness", "claude-code"],
+    )
+    assert main() == 0
+
+    (record,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert foreign not in record.deliverables
+    assert foreign_sha not in record.deliverables
+    assert foreign not in [d["value"] for d in record.deliverable_details]
+    # The noop was the corrected outcome; the only "productive" evidence was
+    # the sibling's commit, so refresh must not flip it back.
+    assert record.outcome == "noop"
+    # claude-code's observed zero cost is real data, not Pi's legacy coercion.
+    assert record.cost_usd == 0.0
