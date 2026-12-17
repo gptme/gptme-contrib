@@ -4,6 +4,7 @@ synthetic transcripts. No network, no harness processes."""
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -794,3 +795,19 @@ def test_spool_temp_name_never_matches_the_drain_glob(tmp_path, monkeypatch):
         mp.setattr(inbox.os, "replace", look_before_rename)
         inbox.write_json_atomic(target, {"session_id": "sid"})
     assert seen == [] and target.exists()
+
+
+def test_typed_requests_sees_same_tick_append(tmp_path):
+    """An append that keeps st_mtime (coarse-mtime FS) must still be seen."""
+    hist = tmp_path / "history.jsonl"
+    tick = 1_800_000_000_000_000_000
+    hist.write_text(json.dumps({"sessionId": "a", "display": "first request"}) + "\n")
+    os.utime(hist, ns=(tick, tick))
+    assert cards.typed_requests("a", history=hist) == ["first request"]
+    with hist.open("a") as f:
+        f.write(json.dumps({"sessionId": "a", "display": "second request"}) + "\n")
+    os.utime(hist, ns=(tick, tick))
+    assert cards.typed_requests("a", history=hist) == [
+        "first request",
+        "second request",
+    ]
