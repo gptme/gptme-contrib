@@ -110,16 +110,42 @@ def test_speech_gate_newer_turn_supersedes_older_decision() -> None:
         await client._handle_event({"type": "input_audio_buffer.committed"})
         await client._handle_event({"type": "input_audio_buffer.committed"})
         await _settle()
-        first, second = (
-            e["response"]["metadata"]["gptme_speech_gate"]
-            for e in _response_creates(fake_ws)
+        # The older turn's gate never runs: only the latest turn is asked about.
+        creates = _response_creates(fake_ws)
+        assert len(creates) == 1
+        await client._handle_event(
+            _gate_done(creates[0]["response"]["metadata"]["gptme_speech_gate"], "SPEAK")
         )
+        await _settle()
+        assert _response_creates(fake_ws)[1:] == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_second_gate_is_not_sent_while_the_first_is_in_flight() -> None:
+    """xAI rejects a response.create during another response; a lost gate fails open."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        first = _response_creates(fake_ws)[0]["response"]["metadata"][
+            "gptme_speech_gate"
+        ]
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        assert len(_response_creates(fake_ws)) == 1  # still one request in flight
         await client._handle_event(_gate_done(first, "SPEAK"))
         await _settle()
-        assert len(_response_creates(fake_ws)) == 2  # the older turn stays silent
-        await client._handle_event(_gate_done(second, "SPEAK"))
+        second = _response_creates(fake_ws)[1]["response"]["metadata"][
+            "gptme_speech_gate"
+        ]
+        await client._handle_event(_gate_done(second, "QUIET"))
         await _settle()
-        assert _response_creates(fake_ws)[2:] == [{"type": "response.create"}]
+        # The latest turn asked for quiet, and no reply leaked from the first.
+        assert len(_response_creates(fake_ws)) == 2
         await client.disconnect()
 
     asyncio.run(_exercise())
@@ -520,5 +546,96 @@ def test_disconnect_cancels_a_gate_still_generating_at_the_drain_deadline() -> N
                 drain_timeout_seconds=0.1, idle_timeout_seconds=0.05
             )
         assert {"type": "response.cancel", "response_id": "resp-gate"} in fake_ws.sent
+
+    asyncio.run(_exercise())
+
+
+def test_injected_message_is_not_requested_into_a_still_generating_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply that outlasts the wait must not get a response.create it will reject."""
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._INJECT_REPLY_WAIT_SECONDS", 0.05
+    )
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "response.created", "response": {}})
+        await client.inject_message("result")  # reply never finishes inside the wait
+        assert _response_creates(fake_ws) == []
+        # The item is in context; the announcement follows once the reply is done.
+        assert any(e["type"] == "conversation.item.create" for e in fake_ws.sent)
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_injected_message_waits_past_the_typed_deadline_for_a_long_reply() -> None:
+    """A reply running longer than the typed cancel deadline still gets the announcement."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "response.created", "response": {}})
+        inject = asyncio.create_task(client.inject_message("result"))
+        await asyncio.sleep(2.2)  # past _TYPED_CANCEL_WAIT_SECONDS
+        assert _response_creates(fake_ws) == []
+        await client._handle_event({"type": "response.done", "response": {}})
+        await asyncio.wait_for(inject, 1.0)
+        assert _response_creates(fake_ws) == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_drain_is_bounded_when_the_gate_cancel_send_blocks() -> None:
+    """Socket backpressure on the gate cancel must not hang disconnect."""
+
+    async def _exercise() -> None:
+        fake_ws = _QueuedWebSocket()
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            client = OpenAIRealtimeClient(
+                api_key="test-key", session_config=SessionConfig(speech_gate=True)
+            )
+            await client.connect()
+            await client._handle_event({"type": "session.updated"})
+            await fake_ws.feed({"type": "input_audio_buffer.committed"})
+            await asyncio.sleep(0.01)
+            gate = next(e for e in fake_ws.sent if e["type"] == "response.create")
+            tag = gate["response"]["metadata"]["gptme_speech_gate"]
+            await fake_ws.feed(
+                {
+                    "type": "response.created",
+                    "response": {
+                        "id": "resp-gate",
+                        "metadata": {"gptme_speech_gate": tag},
+                    },
+                }
+            )
+            await asyncio.sleep(0.01)
+            real_send = fake_ws.send
+
+            async def _blocked_send(raw: str) -> None:
+                if json.loads(raw)["type"] == "response.cancel":
+                    await asyncio.Event().wait()  # backpressure: never completes
+                await real_send(raw)
+
+            fake_ws.send = _blocked_send  # type: ignore[method-assign]
+            started = asyncio.get_running_loop().time()
+            await asyncio.wait_for(
+                client.disconnect(drain_timeout_seconds=0.1, idle_timeout_seconds=0.05),
+                5.0,
+            )
+            # Drain cap + one cancel grace + the response.cancel grace, not the
+            # (unbounded) blocked send.
+            assert asyncio.get_running_loop().time() - started < 1.5
 
     asyncio.run(_exercise())
