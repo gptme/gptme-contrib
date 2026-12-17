@@ -50,7 +50,11 @@ import click
 import yaml
 
 from gptmail.agent_answers import attach_answer_command
-from gptmail.agent_sessions import attach_session_commands
+from gptmail.agent_sessions import (
+    attach_session_commands,
+    session_mailbox_name,
+    split_session_address,
+)
 from gptmail.pull_validation import safe_pull_filename
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
@@ -1254,18 +1258,29 @@ def send(
         _parse_duration(watch_timeout)  # validate before sending anything
     body = _read_body(content)
     agents = _load_agents()
-    if to.lower() == _self_name():
+    to, session = split_session_address(agents, to)
+    if to == _self_name() and session is None:
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
-    if to.lower() not in agents:
+    if to not in agents:
         click.echo(f"Error: unknown agent '{to}'. Known: {', '.join(agents)}", err=True)
         sys.exit(1)
-    to = _resolve_alias(agents, to.lower())
-    if to == _self_name():
+    to = _resolve_alias(agents, to)
+    if to == _self_name() and session is None:
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
     mailbox = _normalize_mailbox(mailbox)
-    transport = _transport(deliver=_ssh_deliver(agents, mailbox=mailbox), mailbox=mailbox)
+    deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
+    if session:
+        # The recipient label carries the session so the outbox, the dedup guard and
+        # replies keep sessions apart; the transport delivers to the agent part.
+        recipient = f"{to}/{session}"
+        to = recipient
+
+        def deliver(path: Path, rcpt: str, _inner: Deliver = deliver) -> bool:
+            return _inner(path, rcpt.partition("/")[0])
+
+    transport = _transport(deliver=deliver, mailbox=mailbox)
     recipient = to
     with _send_lock(transport, f"send:{recipient}|{subject}"):
         duplicate = None if force else _recent_outbox_duplicate(transport, recipient, subject)

@@ -1,20 +1,22 @@
-"""Host-local session registry and local ``inbox-watch`` for ``gptmail agent``.
+"""Session aliases and local ``inbox-watch`` for ``gptmail agent``.
 
-Additive PR 1 layer for session-targeted routing (gptme/gptme-contrib#2796):
+Session-targeted routing (gptme/gptme-contrib#2796, #3327):
 
-- **Host-local session registry** under ``messages/sessions/<name>.json`` storing
-  ``{session, agent, host, harness, session_id, cwd, pid, started, allowed_senders}``
-  with safe filename validation, owner-only atomic writes, live-collision guards,
-  and optional stale-PID pruning via ``os.kill(pid, 0)`` when a PID is tracked.
+- **Session aliases** under ``messages/sessions/<name>.json``: a human-readable
+  ``name`` that resolves to ``(harness, session_id)`` plus ``allowed_senders``.
+  The host-wide ``gptme-session-adapters`` registry owns session identity and
+  liveness; gptmail tracks no PID of its own.
 - **Local ``inbox-watch``** watching ``messages/inbox`` (or a named mailbox /
-  ``--session <name>`` -> ``session-<name>``) for newly arriving unread messages
-  with zero SSH polling, startup-race-free ``--once`` semantics, deterministic
-  ``(mtime_ns, size)`` scanning to avoid partial writes, ``--allowed-senders``
-  filtering (inheriting from the session registration when present), and
-  explicit untrusted peer-data framing.
+  ``--session <name>`` -> ``session-<name>``) for newly arriving unread
+  messages. With ``--session`` and a live adapters session, each message is
+  queued into that session's adapters inbox (the documented version-1 files),
+  which the harness's own hooks drain. Untrusted peer-data framing and
+  ``allowed_senders`` are kept through enqueue; the adapters hook re-checks the
+  allowlist at drain.
 
 Email-stack-free by construction: imports only stdlib, ``click``,
-``AgentTransport`` helpers, and ``private_io``.
+``AgentTransport`` helpers, and ``private_io``; the adapters inbox writer is
+vendored (stdlib) rather than a package dependency.
 """
 
 from __future__ import annotations
@@ -24,8 +26,10 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import socket
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -38,9 +42,12 @@ import click
 
 from gptmail.communication_utils.private_io import write_private_text
 from gptmail.transport.agent import (
+    SESSION_ID_ENV_VARS,
     AgentTransport,
     current_session_id,
     split_frontmatter,
+    stamp_frontmatter_flags,
+    write_inbox_metadata,
 )
 
 # Safe session name: starts with lowercase alphanumeric, followed by lowercase
@@ -51,7 +58,11 @@ _WHITESPACE_CTRL_RE = re.compile(r"[\t\n\x0b\x0c\r\x85\u2028\u2029]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 SESSIONS_SUBDIR = "sessions"
-SESSION_PID_ENV_VAR = "GPTMAIL_SESSION_PID"
+ADAPTERS_STATE_ENV = "GPTME_SESSION_ADAPTERS_STATE"
+ADAPTERS_FORMAT_VERSION = 1
+ADAPTERS_MAX_MESSAGE_CHARS = 6000
+# harness / session_id become path segments under the adapters state root.
+_HARNESS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 # Upper bound for a plausible PID: Linux PID_MAX_LIMIT on 64-bit (2**22).
 # macOS/BSD PIDs are far smaller. Larger values cannot name a process and
 # overflow ``os.kill``'s C ``pid_t`` argument.
@@ -79,6 +90,33 @@ def validate_session_name(name: str) -> str:
 def session_mailbox_name(session_name: str) -> str:
     """Return the mailbox name corresponding to ``session_name`` (``session-<name>``)."""
     return AgentTransport._normalize_mailbox(f"session-{validate_session_name(session_name)}")
+
+
+def split_session_address(
+    agents: dict[str, dict[str, str]], address: str
+) -> tuple[str, str | None]:
+    """Split ``agent[@host][/session]`` into ``(agent, session_name)``.
+
+    ``host`` is a label: when the agent's registry entry sets ``host`` it must
+    match. ``session`` is the recipient's session alias; its messages land in the
+    recipient's ``session-<name>`` mailbox, which that host's
+    ``inbox-watch --session <name>`` queues into the session's adapters inbox.
+    """
+    agent_part, sep, session_part = address.partition("/")
+    session = None
+    if sep:
+        try:
+            session = validate_session_name(session_part)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="TO") from None
+    name, _, host = agent_part.partition("@")
+    name = name.strip().lower()
+    expected = str((agents.get(name) or {}).get("host") or "").strip().lower()
+    if host and expected and host.strip().lower() != expected:
+        raise click.BadParameter(
+            f"agent '{name}' is on host '{expected}', not '{host.strip()}'.", param_hint="TO"
+        )
+    return name, session
 
 
 def parse_allowed_senders(values: Sequence[str] | None) -> list[str] | None:
@@ -157,29 +195,6 @@ def session_file_path(messages_dir: Path, name: str) -> Path:
     return path
 
 
-def _env_session_pid() -> int | None:
-    """Return a positive integer PID from ``GPTMAIL_SESSION_PID`` if set and valid."""
-    raw = os.environ.get(SESSION_PID_ENV_VAR, "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return None
-    return parsed if _is_valid_pid(parsed) else None
-
-
-def _registration_is_stale(data: dict[str, Any]) -> bool:
-    """Return True if a registration has a tracked PID that is no longer alive.
-
-    Registrations with ``pid is None`` are manual/long-lived and never auto-pruned.
-    """
-    pid = data.get("pid")
-    if pid is None:
-        return False
-    return not pid_is_alive(pid)
-
-
 def _read_session_file(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -214,18 +229,6 @@ def _extract_registration_allowed_senders(reg: dict[str, Any], path: Path) -> se
             raise ValueError(f"Empty allowed_senders entry in session registration {path}.")
         senders.add(normalized)
     return senders
-
-
-def _can_unlink_stale(data: dict[str, Any]) -> bool:
-    """Return True when a dead-PID registration can safely be unlinked.
-
-    Registrations carrying an explicit ``allowed_senders`` restriction stay on
-    disk after their tracked PID exits (still hidden from live listings and
-    replaceable by a new ``register_session``) so a routine ``sessions`` call
-    cannot silently drop the sender allowlist before ``inbox-watch --session``
-    reads it.
-    """
-    return data.get("allowed_senders") is None
 
 
 def _same_owner_allowed_senders(
@@ -286,61 +289,170 @@ def _session_registry_lock(messages_dir: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _prune_stale_registration(messages_dir: Path, path: Path) -> None:
-    """Unlink ``path`` only if, under the registry lock, it is still prunable.
+# -- adapters registry (read-only) and alias records -------------------------
 
-    Callers observe staleness without the lock; a concurrent
-    ``register_session`` may have replaced the record since, so re-read it.
+
+def adapters_state_root() -> Path:
+    """Root of the host-wide session-adapters state (``GPTME_SESSION_ADAPTERS_STATE``)."""
+    env = os.environ.get(ADAPTERS_STATE_ENV)
+    return (
+        Path(env).expanduser()
+        if env
+        else Path.home() / ".local" / "state" / "gptme-session-adapters"
+    )
+
+
+def valid_harness(harness: object) -> bool:
+    return isinstance(harness, str) and _HARNESS_RE.fullmatch(harness) is not None
+
+
+def valid_session_id(session_id: object) -> bool:
+    """Same rule as the adapters hook: no ``/``, no leading ``.``, no control chars."""
+    return (
+        isinstance(session_id, str)
+        and 0 < len(session_id) <= 128
+        and "/" not in session_id
+        and not session_id.startswith(".")
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in session_id)
+    )
+
+
+def alias_target(record: dict[str, Any]) -> tuple[str, str] | None:
+    """The ``(harness, session_id)`` an alias resolves to, or None for a legacy record."""
+    harness, session_id = record.get("harness"), record.get("session_id")
+    if valid_harness(harness) and valid_session_id(session_id):
+        return str(harness), str(session_id)
+    return None
+
+
+def adapters_session_live(harness: str, session_id: str) -> bool:
+    """Whether the adapters registry lists the session as running.
+
+    The registry is the only liveness authority: a record whose ``pid`` is a
+    running process and whose ``status`` is not ``ended``. gptmail reads it and
+    never tracks a PID of its own.
     """
-    with _session_registry_lock(messages_dir):
-        current = _read_session_file(path)
-        if current is not None and _registration_is_stale(current) and _can_unlink_stale(current):
-            path.unlink(missing_ok=True)
+    if not (valid_harness(harness) and valid_session_id(session_id)):
+        return False
+    rec = _read_session_file(adapters_state_root() / "registry" / harness / f"{session_id}.json")
+    if rec is None or rec.get("version") != ADAPTERS_FORMAT_VERSION:
+        return False
+    return rec.get("status") != "ended" and pid_is_alive(rec.get("pid"))
 
 
-def get_session(
-    messages_dir: Path,
-    name: str,
-    *,
-    prune_stale: bool = True,
-    include_stale: bool = False,
-) -> dict[str, Any] | None:
-    """Return the session registration for ``name``.
+def _adapters_allowed_senders(harness: str, session_id: str) -> set[str] | None:
+    """The adapters registry's allowlist: None = unrestricted; unreadable = nobody."""
+    path = adapters_state_root() / "registry" / harness / f"{session_id}.json"
+    if not path.exists():
+        return None
+    rec = _read_session_file(path)
+    if rec is None:
+        return set()
+    raw = rec.get("allowed_senders")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        return set()
+    out: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or any(ch in item for ch in "*?[]"):
+            return set()
+        norm = item.strip().lower()
+        if not norm or _CONTROL_CHARS_RE.search(item):
+            return set()
+        out.add(norm)
+    return out
 
-    Registrations with ``pid is None`` are manual/long-lived and never pruned.
-    Registrations with a dead tracked PID are omitted unless
-    ``include_stale=True`` and unlinked when ``prune_stale=True`` unless they
-    carry an ``allowed_senders`` policy that ``inbox-watch`` must inherit.
+
+def enqueue_adapters_message(
+    harness: str, session_id: str, message: str, *, sender: str
+) -> dict[str, Any]:
+    """Queue ``message`` in the adapters inbox (version-1 files, written atomically).
+
+    Vendored from ``gptme_session_adapters.inbox.enqueue`` so gptmail stays
+    stdlib + click. Raises ``PermissionError`` when the session's allowlist does
+    not include ``sender`` and ``ValueError`` for an empty or oversized message;
+    the adapters hook re-checks the allowlist when it drains.
     """
+    if not (valid_harness(harness) and valid_session_id(session_id)):
+        raise ValueError("invalid harness or session id")
+    if not message.strip():
+        raise ValueError("message is empty")
+    if len(message) > ADAPTERS_MAX_MESSAGE_CHARS:
+        raise ValueError(f"message longer than {ADAPTERS_MAX_MESSAGE_CHARS} characters")
+    allowed = _adapters_allowed_senders(harness, session_id)
+    norm_sender = sender.strip().lower()
+    if allowed is not None and (not norm_sender or norm_sender not in allowed):
+        raise PermissionError(f"sender {sender!r} is not allowed for this session")
+    rec = {
+        "version": ADAPTERS_FORMAT_VERSION,
+        "id": "m-" + secrets.token_hex(6),
+        "harness": harness,
+        "session_id": session_id,
+        "sender": sender,
+        "message": message,
+        "queued_at": time.time(),
+    }
+    box = adapters_state_root() / "inbox" / harness / session_id
+    box.mkdir(parents=True, exist_ok=True, mode=0o700)
+    final = box / f"{time.time_ns()}-{rec['id']}.json"
+    fd, tmp = tempfile.mkstemp(dir=box, prefix=f".{final.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(rec, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, final)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return rec
+
+
+def _migrate_legacy_record(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    """Drop the retired per-repo liveness fields from a record that can still alias.
+
+    A record with a valid ``harness`` and ``session_id`` becomes an alias in
+    place (``pid`` removed). One without is left untouched; callers report it.
+    """
+    if "pid" not in data or alias_target(data) is None:
+        return data
+    migrated = {k: v for k, v in data.items() if k != "pid"}
+    with _session_registry_lock(path.parent.parent):
+        write_private_text(path, json.dumps(migrated, indent=2, sort_keys=True) + "\n")
+    return migrated
+
+
+def legacy_diagnostic(name: str) -> str:
+    return (
+        f"Session '{name}' has no harness/session_id (registered before adapters "
+        f"addressing) and is ignored; re-register it with "
+        f"'gptmail agent session register {name} --harness HARNESS --session-id ID'."
+    )
+
+
+def get_session(messages_dir: Path, name: str) -> dict[str, Any] | None:
+    """Return the alias record for ``name`` (migrating a legacy ``pid`` record in place)."""
     path = session_file_path(messages_dir, name)
     if not path.is_file():
         return None
     data = _read_session_file(path)
     if data is None:
         return None
-    if _registration_is_stale(data):
-        if prune_stale and not include_stale and _can_unlink_stale(data):
-            _prune_stale_registration(messages_dir, path)
-        if not include_stale:
-            return None
-    return data
+    return _migrate_legacy_record(path, data)
 
 
 def list_sessions(
-    messages_dir: Path,
-    *,
-    prune_stale: bool = True,
+    messages_dir: Path, *, diagnostics: list[str] | None = None
 ) -> list[dict[str, Any]]:
-    """List active registered sessions on this host, pruning dead tracked PIDs.
+    """List session aliases on this host, each with a ``live`` flag from the adapters registry.
 
-    Manual/long-lived registrations (``pid is None``) are always kept until
-    explicitly unregistered. Stale registrations with ``allowed_senders`` are
-    hidden from the live list without deleting their allowlist policy file.
+    A record without a usable ``harness``/``session_id`` is skipped with a line
+    appended to ``diagnostics``.
     """
     root = sessions_dir(messages_dir)
     if not root.is_dir():
         return []
-    live: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for entry in sorted(root.iterdir()):
         if entry.name.startswith(".") or entry.suffix != ".json":
             continue
@@ -350,13 +462,15 @@ def list_sessions(
         data = _read_session_file(path)
         if data is None:
             continue
-        if _registration_is_stale(data):
-            if prune_stale and _can_unlink_stale(data):
-                _prune_stale_registration(messages_dir, path)
+        target = alias_target(data)
+        if target is None:
+            if diagnostics is not None:
+                diagnostics.append(legacy_diagnostic(entry.stem))
             continue
-        live.append(data)
-    live.sort(key=lambda item: str(item.get("session") or ""))
-    return live
+        data = _migrate_legacy_record(path, data)
+        rows.append({**data, "live": adapters_session_live(*target)})
+    rows.sort(key=lambda item: str(item.get("session") or ""))
+    return rows
 
 
 def register_session(
@@ -365,61 +479,65 @@ def register_session(
     *,
     agent: str,
     host: str | None = None,
-    harness: str = "unknown",
+    harness: str,
     session_id: str | None = None,
     cwd: str | None = None,
-    pid: int | None = None,
     allowed_senders: list[str] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Register a session in ``messages/sessions/<name>.json``.
+    """Register ``name`` as an alias for ``(harness, session_id)``.
 
-    When ``pid`` is ``None``, consults ``GPTMAIL_SESSION_PID`` if set to a
-    positive integer; otherwise stores ``"pid": None`` (manual/long-lived
-    registration with no PID-based auto-pruning).
-
-    Prunes any stale PID-tracked registration for ``name`` first. Refuses to
-    overwrite an active registration unless ``force=True`` or both the existing
-    and incoming registrations carry the same live integer PID.
+    ``session_id`` defaults to the standard session env vars. Refuses to
+    replace an alias that points at a different session the adapters registry
+    still lists as running unless ``force=True``; re-registering the same
+    ``(harness, session_id)`` may keep or narrow ``allowed_senders`` but not
+    widen it.
     """
     normalized = validate_session_name(name)
-    resolved_pid = _env_session_pid() if pid is None else pid
-    if resolved_pid is not None and not _is_valid_pid(resolved_pid):
-        raise ValueError(f"pid must be an integer in 1..{MAX_PID} (got {resolved_pid!r}).")
+    harness = (harness or "").strip()
+    if not valid_harness(harness):
+        raise ValueError(
+            f"Invalid harness: {harness!r}. Use 1-64 lowercase letters, digits, '-' or '_' "
+            "(e.g. claude-code, codex)."
+        )
+    sid = session_id if session_id is not None else current_session_id()
+    if not valid_session_id(sid):
+        raise ValueError(
+            "A session id is required (pass --session-id, or export one of "
+            f"{', '.join(SESSION_ID_ENV_VARS)}); it must not contain '/' or start with '.'."
+        )
+    assert sid is not None
 
     record: dict[str, Any] = {
         "session": normalized,
         "agent": agent.strip().lower(),
         "host": (host or socket.gethostname()).strip(),
-        "harness": (harness or "unknown").strip(),
-        "session_id": session_id if session_id is not None else current_session_id(),
+        "harness": harness,
+        "session_id": sid,
         "cwd": cwd if cwd is not None else os.getcwd(),
-        "pid": resolved_pid,
         "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "allowed_senders": allowed_senders,
     }
 
     with _session_registry_lock(messages_dir):
-        existing = get_session(messages_dir, normalized, prune_stale=True)
-        if existing is not None and not force:
-            existing_pid = existing.get("pid")
-            same_live_owner = existing_pid is not None and existing_pid == resolved_pid
-            if not same_live_owner:
-                owner_desc = (
-                    f"live PID {existing_pid}"
-                    if existing_pid is not None
-                    else "an active manual registration (no PID)"
-                )
-                raise FileExistsError(
-                    f"Session '{normalized}' is already registered by {owner_desc}. "
-                    "Use --force to replace it."
-                )
-
         path = session_file_path(messages_dir, normalized)
+        existing = get_session(messages_dir, normalized)
         if existing is not None and not force:
-            record["allowed_senders"] = _same_owner_allowed_senders(
-                existing, allowed_senders, normalized, path
-            )
+            existing_target = alias_target(existing)
+            same_session = existing_target == (harness, sid)
+            if (
+                not same_session
+                and existing_target is not None
+                and adapters_session_live(*existing_target)
+            ):
+                raise FileExistsError(
+                    f"Session '{normalized}' already points at the running "
+                    f"{existing_target[0]} session {existing_target[1]}. Use --force to replace it."
+                )
+            if same_session:
+                record["allowed_senders"] = _same_owner_allowed_senders(
+                    existing, allowed_senders, normalized, path
+                )
         write_private_text(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
     return record
 
@@ -584,6 +702,38 @@ def scan_unread_messages(
     return [event for _, _, event in matched]
 
 
+def queue_event_in_adapters_inbox(harness: str, session_id: str, event: dict[str, Any]) -> str:
+    """Queue one unread mailbox message in the session's adapters inbox; return its receipt id.
+
+    The text is wrapped in gptmail's untrusted-peer warning; the adapters hook adds
+    its own frame at drain. A body that would exceed the adapters limit is cut and
+    says where the full message is. The mailbox file is then stamped ``read`` so a
+    restarted watcher does not queue it again. Raises ``PermissionError`` when the
+    adapters allowlist refuses the sender and ``ValueError`` on an unusable message.
+    """
+    path = Path(str(event["path"]))
+    meta, body = split_frontmatter(path.read_text(encoding="utf-8"))
+    sender = _sanitize_single_line(str(event.get("from") or "unknown")) or "unknown"
+    subject = _sanitize_single_line(str(event.get("subject") or "(no subject)"))
+    head = (
+        f"{PEER_DATA_WARNING}\nFrom: {sender}\nSubject: {subject}\n"
+        f"Message-ID: {event.get('message_id')}\n\n"
+    )
+    budget = ADAPTERS_MAX_MESSAGE_CHARS - len(head)
+    text = body.strip()
+    if len(text) > budget:
+        tail = f"\n[... truncated; full message: gptmail agent read {event.get('id')}]"
+        text = text[: max(0, budget - len(tail))] + tail
+    rec = enqueue_adapters_message(
+        harness, session_id, head + text, sender=str(meta.get("from") if meta else sender)
+    )
+    content = path.read_text(encoding="utf-8")
+    stamped = stamp_frontmatter_flags(content, {"read": True})
+    if stamped is not None and stamped != content:
+        write_inbox_metadata(path, stamped)
+    return str(rec["id"])
+
+
 # -- Click CLI wiring --------------------------------------------------------
 
 
@@ -599,15 +749,14 @@ def attach_session_commands(
 
     @agent_group.group(name="session")
     def session_group() -> None:
-        """Manage host-local session registrations (messages/sessions/)."""
+        """Manage session aliases (messages/sessions/): name -> harness session."""
 
     @session_group.command(name="register")
     @click.argument("name")
     @click.option(
         "--harness",
-        default="unknown",
-        show_default=True,
-        help="Harness running this session (e.g. claude-code, gptme, agy, codex).",
+        required=True,
+        help="Harness running the session, as in the adapters registry (e.g. claude-code, codex).",
     )
     @click.option(
         "--session-id",
@@ -618,16 +767,6 @@ def attach_session_commands(
         "--cwd",
         default=None,
         help="Session working directory (default: current working directory).",
-    )
-    @click.option(
-        "--pid",
-        default=None,
-        type=int,
-        help=(
-            "Process ID owning this session for stale-PID pruning "
-            f"(default: ${SESSION_PID_ENV_VAR} if valid, otherwise manual/untracked "
-            "until unregistered)."
-        ),
     )
     @click.option(
         "--host",
@@ -644,7 +783,7 @@ def attach_session_commands(
     @click.option(
         "--force",
         is_flag=True,
-        help="Replace an existing live registration for this session name.",
+        help="Replace an alias that points at a different running session.",
     )
     @click.option("--json", "json_output", is_flag=True, help="Emit registered record as JSON.")
     def session_register(
@@ -652,13 +791,15 @@ def attach_session_commands(
         harness: str,
         session_id: str | None,
         cwd: str | None,
-        pid: int | None,
         host: str | None,
         allowed_senders_raw: tuple[str, ...],
         force: bool,
         json_output: bool,
     ) -> None:
-        """Register a local session under ``messages/sessions/<name>.json``."""
+        """Alias NAME to a harness session in ``messages/sessions/<name>.json``.
+
+        Liveness comes from the session-adapters registry, not from gptmail.
+        """
         try:
             allowed_senders = parse_allowed_senders(allowed_senders_raw)
         except ValueError as exc:
@@ -672,7 +813,6 @@ def attach_session_commands(
                 harness=harness,
                 session_id=session_id,
                 cwd=cwd,
-                pid=pid,
                 allowed_senders=allowed_senders,
                 force=force,
             )
@@ -685,11 +825,12 @@ def attach_session_commands(
         if json_output:
             click.echo(json.dumps(record, indent=2, sort_keys=True))
             return
-        pid_display = record["pid"] if record["pid"] is not None else "none"
+        live = adapters_session_live(record["harness"], record["session_id"])
+        note = "" if live else " (not running in the adapters registry yet)"
         click.echo(
             f"Registered session '{record['session']}' "
             f"(agent={record['agent']}@{record['host']}, harness={record['harness']}, "
-            f"pid={pid_display})."
+            f"session_id={record['session_id']}){note}."
         )
 
     @session_group.command(name="unregister")
@@ -709,21 +850,23 @@ def attach_session_commands(
     @agent_group.command(name="sessions")
     @click.option("--json", "json_output", is_flag=True, help="Emit machine-readable JSON.")
     def sessions_cmd(json_output: bool) -> None:
-        """List active registered sessions on this host (prunes dead tracked PIDs)."""
-        rows = list_sessions(get_messages_dir(), prune_stale=True)
+        """List session aliases on this host with liveness from the adapters registry."""
+        diagnostics: list[str] = []
+        rows = list_sessions(get_messages_dir(), diagnostics=diagnostics)
+        for line in diagnostics:
+            click.echo(line, err=True)
         if json_output:
             click.echo(json.dumps(rows, indent=2, sort_keys=True))
             return
         if not rows:
-            click.echo("No active sessions.")
+            click.echo("No registered sessions.")
             return
         for row in rows:
             session_name = str(row.get("session") or "")
             agent_name = str(row.get("agent") or "unknown")
             host = str(row.get("host") or "unknown")
             harness = str(row.get("harness") or "unknown")
-            pid = row.get("pid")
-            pid_display = pid if pid is not None else "none"
+            live = "live" if row.get("live") else "not-running"
             cwd = str(row.get("cwd") or "")
             allowed = row.get("allowed_senders")
             if isinstance(allowed, list):  # registrations are hand-editable JSON
@@ -731,7 +874,7 @@ def attach_session_commands(
             allowed_part = f" allowed={allowed}" if allowed else ""
             click.echo(
                 f"  {session_name}  {agent_name}@{host}  "
-                f"harness={harness} pid={pid_display} cwd={cwd}{allowed_part}"
+                f"harness={harness} session_id={row.get('session_id')} {live} cwd={cwd}{allowed_part}"
             )
 
     @agent_group.command(name="inbox-watch")
@@ -821,6 +964,7 @@ def attach_session_commands(
 
         messages_dir = get_messages_dir()
         normalized_session: str | None = None
+        adapters_target: tuple[str, str] | None = None
         if session_name is not None:
             try:
                 normalized_session = validate_session_name(session_name)
@@ -844,12 +988,7 @@ def attach_session_commands(
                     f"Invalid session registration path for '{normalized_session}': {exc}"
                 ) from None
             if reg_path.exists() or reg_path.is_symlink():
-                reg = get_session(
-                    messages_dir,
-                    normalized_session,
-                    prune_stale=False,
-                    include_stale=True,
-                )
+                reg = get_session(messages_dir, normalized_session)
                 if reg is None:
                     raise click.ClickException(
                         f"Session registration {reg_path} is corrupt or unreadable; "
@@ -863,11 +1002,44 @@ def attach_session_commands(
                         f"{exc} Refusing to watch unrestricted; fix or unregister the "
                         "session, or pass --allowed-senders explicitly."
                     ) from None
+                adapters_target = alias_target(reg)
+                if adapters_target is None:
+                    click.echo(legacy_diagnostic(normalized_session), err=True)
 
         inbox_dir = AgentTransport.mailbox_dir(messages_dir, target_mailbox) / "inbox"
         deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         emitted: set[str] = set()
         scanned_state: dict[str, tuple[int, int]] = {}
+        warned: set[str] = set()
+
+        def _warn_once(key: str, text: str) -> None:
+            if key not in warned:
+                warned.add(key)
+                click.echo(text, err=True)
+
+        def _queue(event: dict[str, Any]) -> bool:
+            """Queue ``event`` in the aliased session's adapters inbox.
+
+            Returns False to skip emitting it. A session the adapters registry does
+            not list as running keeps the plain behaviour: the event is emitted and
+            the message stays unread in the mailbox.
+            """
+            assert adapters_target is not None
+            msg_id = str(event["id"])
+            if not adapters_session_live(*adapters_target):
+                _warn_once(
+                    "not-live",
+                    f"Session '{normalized_session}' is not running in the adapters registry; "
+                    "emitting events only, nothing is queued for it.",
+                )
+                return True
+            try:
+                event["queued"] = queue_event_in_adapters_inbox(*adapters_target, event)
+            except (PermissionError, ValueError, OSError) as exc:
+                click.echo(f"Message {msg_id} not queued: {exc}.", err=True)
+                emitted.add(msg_id)
+                return False
+            return True
 
         def _emit_events() -> bool:
             events = scan_unread_messages(
@@ -879,6 +1051,8 @@ def attach_session_commands(
                 scanned_state=scanned_state,
             )
             for event in events:
+                if adapters_target is not None and not _queue(event):
+                    continue
                 emitted.add(str(event["id"]))
                 line = (
                     json.dumps(event, sort_keys=True, default=str)

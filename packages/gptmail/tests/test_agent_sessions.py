@@ -31,7 +31,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (messages / "inbox").mkdir(parents=True)
     (messages / "outbox").mkdir(parents=True)
     monkeypatch.setenv("AGENT_NAME", "worker-agent")
-    monkeypatch.delenv("GPTMAIL_SESSION_PID", raising=False)
+    monkeypatch.setenv("GPTME_SESSION_ADAPTERS_STATE", str(tmp_path / "adapters"))
     # A harness may export any of these; the earliest wins over a test's own.
     for var in SESSION_ID_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
@@ -93,9 +93,42 @@ def _dead_pid() -> int:
 # -- Session registry tests --------------------------------------------------
 
 
+def _adapters_session(
+    workspace: Path,
+    harness: str,
+    session_id: str,
+    *,
+    pid: int | None = None,
+    allowed: list[str] | None = None,
+    status: str = "idle",
+) -> Path:
+    """Write a session-adapters registry record (version 1) like the harness hook does."""
+    reg = workspace / "adapters" / "registry" / harness
+    reg.mkdir(parents=True, exist_ok=True)
+    path = reg / f"{session_id}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "harness": harness,
+                "session_id": session_id,
+                "pid": os.getpid() if pid is None else pid,
+                "status": status,
+                "allowed_senders": allowed,
+            }
+        )
+    )
+    return path
+
+
+def _queued(workspace: Path, harness: str, session_id: str) -> list[dict[str, object]]:
+    box = workspace / "adapters" / "inbox" / harness / session_id
+    return [json.loads(f.read_text()) for f in sorted(box.glob("*.json"))] if box.is_dir() else []
+
+
 def test_session_register_list_unregister(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CC_SESSION_ID", "sess-abc-123")
-    my_pid = os.getpid()
+    _adapters_session(workspace, "claude-code", "sess-abc-123")
 
     reg = CliRunner().invoke(
         agent,
@@ -107,8 +140,6 @@ def test_session_register_list_unregister(workspace: Path, monkeypatch: pytest.M
             "claude-code",
             "--cwd",
             "/tmp/project",
-            "--pid",
-            str(my_pid),
             "--host",
             "workstation",
             "--allowed-senders",
@@ -131,16 +162,17 @@ def test_session_register_list_unregister(workspace: Path, monkeypatch: pytest.M
     assert record["harness"] == "claude-code"
     assert record["session_id"] == "sess-abc-123"
     assert record["cwd"] == "/tmp/project"
-    assert record["pid"] == my_pid
+    assert "pid" not in record  # liveness belongs to the adapters registry
     assert record["allowed_senders"] == ["peer1", "peer2", "peer3"]
     assert record["started"].endswith("Z")
 
-    # `gptmail agent sessions --json` returns the live session.
+    # `gptmail agent sessions --json` lists the alias, live per the adapters registry.
     listed_json = CliRunner().invoke(agent, ["sessions", "--json"])
     assert listed_json.exit_code == 0, listed_json.output
     rows = json.loads(listed_json.output)
     assert len(rows) == 1
     assert rows[0]["session"] == "worker_1"
+    assert rows[0]["live"] is True
 
     # Human-readable `gptmail agent sessions`.
     listed_text = CliRunner().invoke(agent, ["sessions"])
@@ -149,6 +181,11 @@ def test_session_register_list_unregister(workspace: Path, monkeypatch: pytest.M
     assert "worker-agent@workstation" in listed_text.output
     assert "harness=claude-code" in listed_text.output
     assert "allowed=peer1,peer2,peer3" in listed_text.output
+
+    # The session ends: still aliased, no longer live.
+    (workspace / "adapters" / "registry" / "claude-code" / "sess-abc-123.json").unlink()
+    gone = json.loads(CliRunner().invoke(agent, ["sessions", "--json"]).output)
+    assert gone[0]["live"] is False
 
     # Unregister removes the file.
     unreg = CliRunner().invoke(agent, ["session", "unregister", "worker_1"])
@@ -161,259 +198,33 @@ def test_session_register_list_unregister(workspace: Path, monkeypatch: pytest.M
 
     empty = CliRunner().invoke(agent, ["sessions"])
     assert empty.exit_code == 0
-    assert "No active sessions." in empty.output
+    assert "No registered sessions." in empty.output
 
 
 def test_session_register_live_collision_and_force(workspace: Path) -> None:
-    live_pid_a = os.getpid()
-    live_pid_b = os.getppid()
-    assert live_pid_a != live_pid_b
+    _adapters_session(workspace, "claude-code", "sess-a")
+    _adapters_session(workspace, "codex", "sess-b")
 
-    r1 = CliRunner().invoke(
-        agent, ["session", "register", "steering", "--pid", str(live_pid_a), "--harness", "agy"]
-    )
-    assert r1.exit_code == 0, r1.output
+    def register(*args: str) -> Result:
+        return CliRunner().invoke(agent, ["session", "register", "steering", *args])
 
-    # Same PID can re-register (idempotent update).
-    r_same = CliRunner().invoke(
-        agent,
-        ["session", "register", "steering", "--pid", str(live_pid_a), "--harness", "gptme"],
-    )
-    assert r_same.exit_code == 0, r_same.output
+    assert register("--harness", "claude-code", "--session-id", "sess-a").exit_code == 0
+    # Re-registering the same (harness, session) is an idempotent update.
+    assert register("--harness", "claude-code", "--session-id", "sess-a").exit_code == 0
 
-    # Different live PID is refused without --force.
-    r_conflict = CliRunner().invoke(
-        agent, ["session", "register", "steering", "--pid", str(live_pid_b)]
-    )
-    assert r_conflict.exit_code == 1
-    assert "already registered" in r_conflict.output.lower()
+    # A different running session is refused without --force.
+    conflict = register("--harness", "codex", "--session-id", "sess-b")
+    assert conflict.exit_code == 1
+    assert "running" in conflict.output.lower() and "--force" in conflict.output
 
-    # --force replaces it cleanly.
-    r_force = CliRunner().invoke(
-        agent, ["session", "register", "steering", "--pid", str(live_pid_b), "--force", "--json"]
-    )
-    assert r_force.exit_code == 0, r_force.output
-    assert json.loads(r_force.output)["pid"] == live_pid_b
+    forced = register("--harness", "codex", "--session-id", "sess-b", "--force", "--json")
+    assert forced.exit_code == 0, forced.output
+    assert json.loads(forced.output)["session_id"] == "sess-b"
 
-
-def test_session_stale_pid_pruning(workspace: Path) -> None:
-    dead = _dead_pid()
-    live = os.getpid()
-
-    r_dead = CliRunner().invoke(agent, ["session", "register", "stale", "--pid", str(dead)])
-    assert r_dead.exit_code == 0, r_dead.output
-    r_live = CliRunner().invoke(agent, ["session", "register", "active", "--pid", str(live)])
-    assert r_live.exit_code == 0, r_live.output
-
-    stale_file = workspace / "messages" / "sessions" / "stale.json"
-    active_file = workspace / "messages" / "sessions" / "active.json"
-    assert stale_file.exists()
-    assert active_file.exists()
-
-    # Also drop a corrupt JSON and a dotfile to verify resilience.
-    (workspace / "messages" / "sessions" / "corrupt.json").write_text("{not json", encoding="utf-8")
-    (workspace / "messages" / "sessions" / ".tmp.json").write_text("{}", encoding="utf-8")
-
-    listed = CliRunner().invoke(agent, ["sessions", "--json"])
-    assert listed.exit_code == 0, listed.output
-    rows = json.loads(listed.output)
-    assert [r["session"] for r in rows] == ["active"]
-    assert not stale_file.exists()
-    assert active_file.exists()
-
-    # Re-registering a previously dead session name succeeds without --force.
-    r_dead2 = CliRunner().invoke(agent, ["session", "register", "reusable", "--pid", str(dead)])
-    assert r_dead2.exit_code == 0
-    r_takeover = CliRunner().invoke(agent, ["session", "register", "reusable", "--pid", str(live)])
-    assert r_takeover.exit_code == 0, r_takeover.output
-
-
-@pytest.mark.parametrize("bad_pid", [2**40, agent_sessions.MAX_PID + 1])
-def test_session_register_rejects_out_of_range_pid(workspace: Path, bad_pid: int) -> None:
-    """Regression for gptme/gptme-contrib#2846: an unbounded --pid used to be stored."""
-    r = CliRunner().invoke(agent, ["session", "register", "poison", "--pid", str(bad_pid)])
-    assert r.exit_code != 0
-    assert not isinstance(r.exception, OverflowError)
-    assert not (workspace / "messages" / "sessions" / "poison.json").exists()
-
-
-def test_out_of_range_pid_registration_is_pruned_not_crashing(workspace: Path) -> None:
-    """A registration whose pid overflows pid_t (e.g. hand-edited) must not crash readers."""
-    assert agent_sessions.pid_is_alive(2**40) is False
-    assert agent_sessions.pid_is_alive(2**70) is False
-
-    sessions = workspace / "messages" / "sessions"
-    sessions.mkdir(parents=True, exist_ok=True)
-    poisoned = {
-        "session": "poison",
-        "agent": "worker-agent",
-        "host": "localhost",
-        "harness": "unknown",
-        "session_id": None,
-        "cwd": str(workspace),
-        "pid": 2**40,
-        "started": "2026-12-07T00:00:00+00:00",
-        "allowed_senders": None,
-    }
-    (sessions / "poison.json").write_text(json.dumps(poisoned), encoding="utf-8")
-
-    listed = CliRunner().invoke(agent, ["sessions", "--json"])
-    assert listed.exit_code == 0, listed.output
-    assert json.loads(listed.output) == []
-
-    (sessions / "poison.json").write_text(json.dumps(poisoned), encoding="utf-8")
-    watched = CliRunner().invoke(
-        agent, ["inbox-watch", "--session", "poison", "--once", "--timeout", "0.2s"]
-    )
-    # The poisoned registration reads as stale, not as a crash: an empty inbox
-    # times out cleanly (exit 124) rather than erroring for any reason.
-    assert watched.exit_code == 124, watched.output
-
-    (sessions / "poison.json").write_text(json.dumps(poisoned), encoding="utf-8")
-    rereg = CliRunner().invoke(agent, ["session", "register", "poison", "--pid", str(os.getpid())])
-    assert rereg.exit_code == 0, rereg.output
-
-
-def test_env_session_pid_ignores_out_of_range(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("GPTMAIL_SESSION_PID", str(2**40))
-    r = CliRunner().invoke(agent, ["session", "register", "envpid", "--json"])
-    assert r.exit_code == 0, r.output
-    assert json.loads(r.output)["pid"] is None
-
-
-def test_session_register_without_pid_persists_and_guards_collisions(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("GPTMAIL_SESSION_PID", raising=False)
-
-    reg = CliRunner().invoke(
-        agent,
-        [
-            "session",
-            "register",
-            "worker",
-            "--harness",
-            "claude-code",
-            "--allowed-senders",
-            "trusted",
-        ],
-    )
-    assert reg.exit_code == 0, reg.output
-    assert "pid=none" in reg.output
-
-    reg_file = agent_sessions.session_file_path(workspace / "messages", "worker")
-    assert reg_file.is_file()
-    record = json.loads(reg_file.read_text(encoding="utf-8"))
-    assert record["pid"] is None
-    assert record["allowed_senders"] == ["trusted"]
-
-    # Registration persists across `sessions` and `get_session` (not pruned as dead ppid).
-    listed_json = CliRunner().invoke(agent, ["sessions", "--json"])
-    assert listed_json.exit_code == 0, listed_json.output
-    rows = json.loads(listed_json.output)
-    assert len(rows) == 1
-    assert rows[0]["session"] == "worker"
-    assert rows[0]["pid"] is None
-
-    listed_text = CliRunner().invoke(agent, ["sessions"])
-    assert listed_text.exit_code == 0, listed_text.output
-    assert "pid=none" in listed_text.output
-
-    # `inbox-watch --session worker` sees and enforces the persisted registration.
-    session_inbox = workspace / "messages" / "mailboxes" / "session-worker" / "inbox"
-    _write_msg(
-        session_inbox,
-        "20261206-100150-000001-untrusted-msg.md",
-        sender="untrusted",
-        subject="Blocked",
-        mailbox="session-worker",
-    )
-    r_blocked = CliRunner().invoke(
-        agent,
-        [
-            "inbox-watch",
-            "--session",
-            "worker",
-            "--once",
-            "--interval",
-            "0.02",
-            "--timeout",
-            "0.08s",
-            "--json",
-        ],
-    )
-    assert r_blocked.exit_code == 124, r_blocked.output
-    assert reg_file.is_file()
-
-    _write_msg(
-        session_inbox,
-        "20261206-100151-000001-trusted-msg.md",
-        sender="trusted",
-        subject="Allowed",
-        mailbox="session-worker",
-    )
-    r_allowed = CliRunner().invoke(
-        agent, ["inbox-watch", "--session", "worker", "--once", "--json"]
-    )
-    assert r_allowed.exit_code == 0, r_allowed.output
-    assert json.loads(r_allowed.output.strip())["from"] == "trusted"
-
-    # Collision protection still fires for manual registrations (with or without --pid)
-    # unless --force is passed.
-    r_dup_no_pid = CliRunner().invoke(agent, ["session", "register", "worker"])
-    assert r_dup_no_pid.exit_code == 1
-    assert "already registered" in r_dup_no_pid.output.lower()
-
-    r_dup_with_pid = CliRunner().invoke(
-        agent, ["session", "register", "worker", "--pid", str(os.getpid())]
-    )
-    assert r_dup_with_pid.exit_code == 1
-    assert "already registered" in r_dup_with_pid.output.lower()
-
-    # --force replaces the manual registration cleanly.
-    r_force = CliRunner().invoke(
-        agent, ["session", "register", "worker", "--pid", str(os.getpid()), "--force", "--json"]
-    )
-    assert r_force.exit_code == 0, r_force.output
-    assert json.loads(r_force.output)["pid"] == os.getpid()
-
-
-def test_session_register_env_pid_and_fallback(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    live_pid = os.getpid()
-    dead_pid = _dead_pid()
-
-    # Valid GPTMAIL_SESSION_PID is recorded and subject to stale-PID pruning.
-    monkeypatch.setenv("GPTMAIL_SESSION_PID", str(live_pid))
-    r_env_live = CliRunner().invoke(agent, ["session", "register", "envlive", "--json"])
-    assert r_env_live.exit_code == 0, r_env_live.output
-    assert json.loads(r_env_live.output)["pid"] == live_pid
-
-    monkeypatch.setenv("GPTMAIL_SESSION_PID", str(dead_pid))
-    r_env_dead = CliRunner().invoke(agent, ["session", "register", "envdead", "--json"])
-    assert r_env_dead.exit_code == 0, r_env_dead.output
-    assert json.loads(r_env_dead.output)["pid"] == dead_pid
-
-    listed = CliRunner().invoke(agent, ["sessions", "--json"])
-    assert listed.exit_code == 0, listed.output
-    assert [r["session"] for r in json.loads(listed.output)] == ["envlive"]
-    assert not agent_sessions.session_file_path(workspace / "messages", "envdead").exists()
-
-    # Explicit --pid overrides GPTMAIL_SESSION_PID.
-    r_override = CliRunner().invoke(
-        agent, ["session", "register", "override", "--pid", str(live_pid), "--json"]
-    )
-    assert r_override.exit_code == 0, r_override.output
-    assert json.loads(r_override.output)["pid"] == live_pid
-
-    # Invalid GPTMAIL_SESSION_PID falls back to pid=None instead of transient ppid.
-    monkeypatch.setenv("GPTMAIL_SESSION_PID", "not-a-pid")
-    r_invalid_env = CliRunner().invoke(agent, ["session", "register", "manual", "--json"])
-    assert r_invalid_env.exit_code == 0, r_invalid_env.output
-    assert json.loads(r_invalid_env.output)["pid"] is None
+    # Once that session is gone from the adapters registry, the alias may move on.
+    (workspace / "adapters" / "registry" / "codex" / "sess-b.json").unlink()
+    moved = register("--harness", "claude-code", "--session-id", "sess-a")
+    assert moved.exit_code == 0, moved.output
 
 
 @pytest.mark.parametrize(
@@ -437,7 +248,10 @@ def test_session_register_env_pid_and_fallback(
     ],
 )
 def test_invalid_session_name_rejected(workspace: Path, bad_name: str) -> None:
-    r_reg = CliRunner().invoke(agent, ["session", "register", bad_name, "--pid", str(os.getpid())])
+    r_reg = CliRunner().invoke(
+        agent,
+        ["session", "register", bad_name, "--harness", "claude-code", "--session-id", "sess-1"],
+    )
     assert r_reg.exit_code == 2, f"Expected exit 2 for {bad_name!r}, got: {r_reg.output}"
 
     r_unreg = CliRunner().invoke(agent, ["session", "unregister", bad_name])
@@ -668,6 +482,7 @@ def test_inbox_watch_session_mailbox_routing_and_missing_dir_creation(workspace:
 
 
 def test_inbox_watch_allowed_senders_from_registration_and_cli_override(workspace: Path) -> None:
+    _adapters_session(workspace, "claude-code", "sess-1")
     # Register session with allowed_senders = ["trusted"].
     reg = CliRunner().invoke(
         agent,
@@ -675,8 +490,10 @@ def test_inbox_watch_allowed_senders_from_registration_and_cli_override(workspac
             "session",
             "register",
             "worker",
-            "--pid",
-            str(os.getpid()),
+            "--harness",
+            "claude-code",
+            "--session-id",
+            "sess-1",
             "--allowed-senders",
             "trusted",
         ],
@@ -740,72 +557,6 @@ def test_inbox_watch_allowed_senders_from_registration_and_cli_override(workspac
     assert json.loads(r_override.output.strip())["from"] == "untrusted"
 
 
-def test_inbox_watch_dead_pid_registration_enforces_allowlist_without_deleting(
-    workspace: Path,
-) -> None:
-    dead = _dead_pid()
-    reg = CliRunner().invoke(
-        agent,
-        [
-            "session",
-            "register",
-            "worker",
-            "--pid",
-            str(dead),
-            "--allowed-senders",
-            "trusted",
-        ],
-    )
-    assert reg.exit_code == 0, reg.output
-    reg_file = agent_sessions.session_file_path(workspace / "messages", "worker")
-    assert reg_file.is_file()
-
-    session_inbox = workspace / "messages" / "mailboxes" / "session-worker" / "inbox"
-    _write_msg(
-        session_inbox,
-        "20261206-100510-000001-untrusted-msg.md",
-        sender="untrusted",
-        subject="Should be blocked",
-        mailbox="session-worker",
-    )
-
-    # Even though the recorded PID is dead, inbox-watch must still enforce
-    # allowed_senders and must NOT delete the registration file.
-    r_blocked = CliRunner().invoke(
-        agent,
-        [
-            "inbox-watch",
-            "--session",
-            "worker",
-            "--once",
-            "--interval",
-            "0.02",
-            "--timeout",
-            "0.08s",
-            "--json",
-        ],
-    )
-    assert r_blocked.exit_code == 124, r_blocked.output
-    assert "Should be blocked" not in r_blocked.output
-    assert reg_file.is_file()
-
-    _write_msg(
-        session_inbox,
-        "20261206-100511-000001-trusted-msg.md",
-        sender="trusted",
-        subject="Approved despite dead PID",
-        mailbox="session-worker",
-    )
-    r_allowed = CliRunner().invoke(
-        agent, ["inbox-watch", "--session", "worker", "--once", "--json"]
-    )
-    assert r_allowed.exit_code == 0, r_allowed.output
-    payload = json.loads(r_allowed.output.strip())
-    assert payload["from"] == "trusted"
-    assert payload["subject"] == "Approved despite dead PID"
-    assert reg_file.is_file()
-
-
 @pytest.mark.parametrize(
     "raw_content",
     [
@@ -857,8 +608,12 @@ def test_inbox_watch_timeout_exits_124_and_validates_flags(workspace: Path) -> N
     r_bad_senders = CliRunner().invoke(agent, ["inbox-watch", "--allowed-senders", " , ", "--once"])
     assert r_bad_senders.exit_code == 2
 
-    r_bad_pid = CliRunner().invoke(agent, ["session", "register", "worker", "--pid", "0"])
-    assert r_bad_pid.exit_code == 2
+    r_no_harness = CliRunner().invoke(agent, ["session", "register", "worker"])
+    assert r_no_harness.exit_code == 2
+    r_bad_sid = CliRunner().invoke(
+        agent, ["session", "register", "worker", "--harness", "codex", "--session-id", "../x"]
+    )
+    assert r_bad_sid.exit_code == 2
 
 
 def test_inbox_watch_named_mailbox(workspace: Path) -> None:
@@ -936,7 +691,10 @@ def test_backward_compatibility_with_existing_agent_commands(
     # Register a session and place a message in its session mailbox.
     assert (
         CliRunner()
-        .invoke(agent, ["session", "register", "worker", "--pid", str(os.getpid())])
+        .invoke(
+            agent,
+            ["session", "register", "worker", "--harness", "claude-code", "--session-id", "sess-1"],
+        )
         .exit_code
         == 0
     )
@@ -974,47 +732,6 @@ def test_agent_sessions_imports_no_email_stack() -> None:
     result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     assert "CLEAN" in result.stdout
-
-
-def test_list_sessions_does_not_unlink_dead_pid_allowlist_policy(
-    workspace: Path,
-) -> None:
-    messages_dir = workspace / "messages"
-    agent_sessions.register_session(
-        messages_dir,
-        "worker",
-        agent="erbot",
-        pid=_dead_pid(),
-        allowed_senders=["trusted"],
-    )
-    reg_path = agent_sessions.session_file_path(messages_dir, "worker")
-    assert reg_path.is_file()
-
-    # Listing live sessions hides the dead PID but keeps the allowlist policy file on disk.
-    assert agent_sessions.list_sessions(messages_dir, prune_stale=True) == []
-    assert reg_path.is_file()
-
-    # A restarted inbox-watch --session still inherits allowed_senders=["trusted"].
-    session_inbox = messages_dir / "mailboxes" / "session-worker" / "inbox"
-    _write_msg(
-        session_inbox,
-        "20261206-101000-000001-untrusted-ping.md",
-        sender="untrusted",
-        subject="Blocked",
-        mailbox="session-worker",
-    )
-    _write_msg(
-        session_inbox,
-        "20261206-101001-000002-trusted-ping.md",
-        sender="trusted",
-        subject="Allowed",
-        mailbox="session-worker",
-    )
-    r = CliRunner().invoke(agent, ["inbox-watch", "--session", "worker", "--once", "--json"])
-    assert r.exit_code == 0, r.output
-    data = json.loads(r.output.strip())
-    assert data["from"] == "trusted"
-    assert data["subject"] == "Allowed"
 
 
 def test_inbox_watch_json_handles_non_string_yaml_frontmatter_values(
@@ -1069,84 +786,18 @@ def _inject_registration_during_stale_check(
     return fired
 
 
-def test_list_sessions_prune_keeps_concurrent_fresh_registration(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    messages_dir = workspace / "messages"
-    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
-    fired = _inject_registration_during_stale_check(monkeypatch, messages_dir, "worker")
-
-    agent_sessions.list_sessions(messages_dir, prune_stale=True)
-
-    assert fired
-    reg = agent_sessions.get_session(messages_dir, "worker", prune_stale=False)
-    assert reg is not None
-    assert reg["pid"] == os.getpid()
-    assert reg["allowed_senders"] == ["trusted"]
-
-
-def test_get_session_prune_keeps_concurrent_fresh_registration(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    messages_dir = workspace / "messages"
-    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
-    fired = _inject_registration_during_stale_check(monkeypatch, messages_dir, "worker")
-
-    agent_sessions.get_session(messages_dir, "worker", prune_stale=True)
-
-    assert fired
-    path = agent_sessions.session_file_path(messages_dir, "worker")
-    assert path.is_file()
-    assert json.loads(path.read_text(encoding="utf-8"))["allowed_senders"] == ["trusted"]
-
-
-def test_stale_prune_still_removes_unchanged_record(workspace: Path) -> None:
-    messages_dir = workspace / "messages"
-    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
-    path = agent_sessions.session_file_path(messages_dir, "worker")
-
-    assert agent_sessions.list_sessions(messages_dir, prune_stale=True) == []
-    assert not path.exists()
-
-
-def test_stale_prune_waits_for_registry_lock(workspace: Path) -> None:
-    messages_dir = workspace / "messages"
-    agent_sessions.register_session(messages_dir, "worker", agent="w", pid=_dead_pid())
-    path = agent_sessions.session_file_path(messages_dir, "worker")
-    locked = threading.Event()
-    release = threading.Event()
-
-    def hold_lock() -> None:
-        with agent_sessions._session_registry_lock(messages_dir):
-            locked.set()
-            release.wait(10)
-
-    holder = threading.Thread(target=hold_lock)
-    holder.start()
-    assert locked.wait(10)
-    pruner = threading.Thread(target=agent_sessions.list_sessions, args=(messages_dir,))
-    pruner.start()
-    pruner.join(0.3)
-    try:
-        assert pruner.is_alive(), "prune did not wait for the registry lock"
-        assert path.is_file()
-    finally:
-        release.set()
-        holder.join(10)
-        pruner.join(10)
-    assert not path.exists()
-
-
 def _register_cli(*args: str) -> Result:
     return CliRunner().invoke(agent, ["session", "register", "steering", *args])
 
 
-def test_same_pid_reregister_keeps_allowlist_when_omitted(workspace: Path) -> None:
-    pid = str(os.getpid())
-    r1 = _register_cli("--pid", pid, "--allowed-senders", "erik")
+SAME = ("--harness", "claude-code", "--session-id", "sess-1")
+
+
+def test_same_session_reregister_keeps_allowlist_when_omitted(workspace: Path) -> None:
+    r1 = _register_cli(*SAME, "--allowed-senders", "erik")
     assert r1.exit_code == 0, r1.output
 
-    r2 = _register_cli("--pid", pid, "--harness", "other", "--json")
+    r2 = _register_cli(*SAME, "--cwd", "/elsewhere", "--json")
     assert r2.exit_code == 0, r2.output
 
     reg = agent_sessions.get_session(workspace / "messages", "steering")
@@ -1168,30 +819,37 @@ def test_same_pid_reregister_keeps_allowlist_when_omitted(workspace: Path) -> No
     assert "mallory" not in r.output
 
 
-def test_same_pid_reregister_cannot_widen_allowlist_without_force(workspace: Path) -> None:
-    pid = str(os.getpid())
-    assert _register_cli("--pid", pid, "--allowed-senders", "erik").exit_code == 0
+def test_same_session_reregister_cannot_widen_allowlist_without_force(workspace: Path) -> None:
+    assert _register_cli(*SAME, "--allowed-senders", "erik").exit_code == 0
 
-    widened = _register_cli("--pid", pid, "--allowed-senders", "erik,mallory")
+    widened = _register_cli(*SAME, "--allowed-senders", "erik,mallory")
     assert widened.exit_code == 1
     assert "--force" in widened.output
     reg = agent_sessions.get_session(workspace / "messages", "steering")
     assert reg is not None and reg["allowed_senders"] == ["erik"]
 
     # Narrowing or repeating is allowed; --force may replace the policy outright.
-    assert _register_cli("--pid", pid, "--allowed-senders", "ERIK").exit_code == 0
-    forced = _register_cli("--pid", pid, "--force", "--json")
+    assert _register_cli(*SAME, "--allowed-senders", "ERIK").exit_code == 0
+    forced = _register_cli(*SAME, "--force", "--json")
     assert forced.exit_code == 0, forced.output
     assert json.loads(forced.output)["allowed_senders"] is None
 
 
-def test_same_pid_reregister_refuses_malformed_stored_allowlist(workspace: Path) -> None:
-    pid = os.getpid()
+def test_same_session_reregister_refuses_malformed_stored_allowlist(workspace: Path) -> None:
     path = agent_sessions.session_file_path(workspace / "messages", "steering")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"session": "steering", "pid": pid, "allowed_senders": []}))
+    path.write_text(
+        json.dumps(
+            {
+                "session": "steering",
+                "harness": "claude-code",
+                "session_id": "sess-1",
+                "allowed_senders": [],
+            }
+        )
+    )
 
-    r = _register_cli("--pid", str(pid))
+    r = _register_cli(*SAME)
     assert r.exit_code == 1
     assert json.loads(path.read_text())["allowed_senders"] == []
 
@@ -1200,7 +858,17 @@ def test_sessions_lists_non_string_allowed_senders(workspace: Path) -> None:
     """gptme/gptme-contrib#2972: a hand-edited registration must not crash the list."""
     reg = CliRunner().invoke(
         agent,
-        ["session", "register", "worker_2", "--pid", str(os.getpid()), "--host", "h"],
+        [
+            "session",
+            "register",
+            "worker_2",
+            "--harness",
+            "claude-code",
+            "--session-id",
+            "sess-1",
+            "--host",
+            "h",
+        ],
     )
     assert reg.exit_code == 0, reg.output
     reg_file = workspace / "messages" / "sessions" / "worker_2.json"
@@ -1210,3 +878,252 @@ def test_sessions_lists_non_string_allowed_senders(workspace: Path) -> None:
     listed = CliRunner().invoke(agent, ["sessions"])
     assert listed.exit_code == 0, listed.output
     assert "allowed=peer1,2,None" in listed.output
+
+
+# -- adapters inbox delivery (gptme/gptme-contrib#3327) -----------------------
+
+
+def _alias(workspace: Path, name: str = "worker", **extra: object) -> None:
+    args = ["session", "register", name, "--harness", "codex", "--session-id", "sess-9"]
+    for sender in extra.get("allowed", []):  # type: ignore[attr-defined]
+        args += ["--allowed-senders", str(sender)]
+    assert CliRunner().invoke(agent, args).exit_code == 0
+
+
+def _watch_once(name: str = "worker") -> Result:
+    return CliRunner().invoke(
+        agent,
+        ["inbox-watch", "--session", name, "--once", "--interval", "0.02", "--timeout", "2s"],
+    )
+
+
+def test_inbox_watch_queues_in_adapters_inbox_and_marks_read(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        sender="Peer1",
+        subject="Deploy\nnow",
+        body="please look at X",
+        mailbox="session-worker",
+        message_id="msg-1",
+    )
+
+    result = _watch_once()
+    assert result.exit_code == 0, result.output
+    queued = _queued(workspace, "codex", "sess-9")
+    assert len(queued) == 1
+    rec = queued[0]
+    assert rec["version"] == 1 and rec["sender"] == "Peer1"
+    assert rec["harness"] == "codex" and rec["session_id"] == "sess-9"
+    message = str(rec["message"])
+    assert message.startswith(agent_sessions.PEER_DATA_WARNING)
+    assert "please look at X" in message and "Subject: Deploy now" in message
+    assert "Message-ID: msg-1" in message
+    file = next((workspace / "adapters" / "inbox" / "codex" / "sess-9").glob("*.json"))
+    assert stat.S_IMODE(file.stat().st_mode) == 0o600
+    assert "read: true" in path.read_text(encoding="utf-8")
+
+    # A restarted watcher does not queue the same message again.
+    assert _watch_once().exit_code == 124  # nothing unread any more
+    assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+
+def test_inbox_watch_not_live_session_emits_without_queueing(workspace: Path) -> None:
+    _alias(workspace)  # no adapters registry record: nothing to queue into
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    result = _watch_once()
+    assert result.exit_code == 0, result.output
+    assert "[UNTRUSTED PEER DATA]" in result.output
+    assert not (workspace / "adapters" / "inbox").exists()
+    assert "read: true" not in path.read_text(encoding="utf-8")
+
+    # An ended or dead-pid record is not live either.
+    _adapters_session(workspace, "codex", "sess-9", pid=_dead_pid())
+    assert _watch_once().exit_code == 0
+    assert not (workspace / "adapters" / "inbox").exists()
+
+
+def test_inbox_watch_adapters_allowlist_refuses_sender(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9", allowed=["erik"])
+    _alias(workspace)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-mallory-hi.md",
+        sender="mallory",
+        mailbox="session-worker",
+    )
+    result = CliRunner().invoke(
+        agent,
+        ["inbox-watch", "--session", "worker", "--interval", "0.02", "--timeout", "0.3s"],
+    )
+    assert result.exit_code == 124, result.output
+    assert "not allowed" in result.output
+    assert _queued(workspace, "codex", "sess-9") == []
+    assert "read: true" not in path.read_text(encoding="utf-8")
+
+    # The allowed sender gets through.
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000001-000001-erik-hi.md",
+        sender="Erik",
+        mailbox="session-worker",
+    )
+    assert _watch_once().exit_code == 0
+    assert [q["sender"] for q in _queued(workspace, "codex", "sess-9")] == ["Erik"]
+
+
+def test_inbox_watch_unreadable_adapters_registry_fails_closed(workspace: Path) -> None:
+    reg = _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    reg.write_text("{not json")
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    assert _watch_once().exit_code == 0  # not live: events only, nothing queued
+    assert not adapters_inbox_exists(workspace)
+    with pytest.raises(PermissionError):
+        agent_sessions.enqueue_adapters_message("codex", "sess-9", "hi", sender="erik")
+
+
+def adapters_inbox_exists(workspace: Path) -> bool:
+    return (workspace / "adapters" / "inbox").exists()
+
+
+def test_inbox_watch_truncates_oversized_body(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-big.md",
+        body="x" * 20000,
+        mailbox="session-worker",
+    )
+    assert _watch_once().exit_code == 0
+    (rec,) = _queued(workspace, "codex", "sess-9")
+    message = str(rec["message"])
+    assert len(message) <= agent_sessions.ADAPTERS_MAX_MESSAGE_CHARS
+    assert "truncated" in message
+
+
+def test_enqueue_rejects_path_traversal_and_bad_messages(workspace: Path) -> None:
+    for harness, sid in [("../x", "s"), ("codex", "../s"), ("codex", ".hidden"), ("Codex", "s")]:
+        with pytest.raises(ValueError):
+            agent_sessions.enqueue_adapters_message(harness, sid, "hi", sender="erik")
+    with pytest.raises(ValueError):
+        agent_sessions.enqueue_adapters_message("codex", "s", "   ", sender="erik")
+    assert not adapters_inbox_exists(workspace)
+
+
+def test_legacy_records_get_a_diagnostic_or_migrate(workspace: Path) -> None:
+    sessions = workspace / "messages" / "sessions"
+    sessions.mkdir(parents=True)
+    # No harness/session_id: ignored, with a diagnostic.
+    (sessions / "old.json").write_text(
+        json.dumps({"session": "old", "harness": "unknown", "session_id": None, "pid": 1})
+    )
+    # Has both: migrated in place, the retired pid dropped.
+    (sessions / "kept.json").write_text(
+        json.dumps({"session": "kept", "harness": "codex", "session_id": "sess-9", "pid": 4242})
+    )
+    diagnostics: list[str] = []
+    rows = agent_sessions.list_sessions(workspace / "messages", diagnostics=diagnostics)
+    assert [r["session"] for r in rows] == ["kept"]
+    assert any("'old'" in d and "--session-id" in d for d in diagnostics)
+    assert "pid" not in json.loads((sessions / "kept.json").read_text())
+
+    listed = CliRunner().invoke(agent, ["sessions"])
+    assert "Session 'old' has no harness/session_id" in listed.output
+
+    # inbox-watch on a legacy alias keeps watching as before, and says why nothing is queued.
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-old" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-old",
+    )
+    watched = _watch_once("old")
+    assert watched.exit_code == 0, watched.output
+    assert "no harness/session_id" in watched.output
+
+
+def test_gptmail_queued_file_is_drained_by_the_adapters_hook(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cross-package check: the adapters reference reader accepts what gptmail writes."""
+    import importlib.util
+
+    inbox_py = (
+        Path(__file__).resolve().parents[2]
+        / "gptme-session-adapters"
+        / "src"
+        / "gptme_session_adapters"
+        / "inbox.py"
+    )
+    if not inbox_py.is_file():
+        pytest.skip("gptme-session-adapters is not in this checkout")
+    spec = importlib.util.spec_from_file_location("adapters_inbox_under_test", inbox_py)
+    assert spec and spec.loader
+    adapters_inbox = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapters_inbox)
+
+    _adapters_session(workspace, "codex", "sess-9", allowed=["peer1"])
+    _alias(workspace)
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        sender="peer1",
+        body="from gptmail",
+        mailbox="session-worker",
+    )
+    assert _watch_once().exit_code == 0
+    drained = adapters_inbox.drain("codex", "sess-9", via="PostToolUse")
+    assert len(drained) == 1 and "from gptmail" in drained[0]["message"]
+    assert drained[0]["sender"] == "peer1"
+
+
+# -- agent@host/session addressing -------------------------------------------
+
+
+def test_send_to_session_address_delivers_to_session_mailbox(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text(
+        "peer1:\n  ssh: peer1-host\n  host: lab-1\n", encoding="utf-8"
+    )
+    delivered: list[tuple[str, str]] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append((recipient, mailbox))
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+
+    ok = CliRunner().invoke(agent, ["send", "peer1@lab-1/Worker", "Ping", "hello", "--no-reply"])
+    assert ok.exit_code == 0, ok.output
+    assert delivered == [("peer1", "session-worker")]
+    assert "Sent to peer1/worker: Ping" in ok.output
+
+    # Same subject to another session of the same agent is not a duplicate.
+    other = CliRunner().invoke(agent, ["send", "peer1/other", "Ping", "hello", "--no-reply"])
+    assert other.exit_code == 0 and "Skipping" not in other.output
+    assert delivered[-1] == ("peer1", "session-other")
+
+    # Plain sends are untouched.
+    plain = CliRunner().invoke(agent, ["send", "peer1", "Ping", "hello", "--no-reply"])
+    assert plain.exit_code == 0, plain.output
+    assert delivered[-1] == ("peer1", "default")
+
+    wrong_host = CliRunner().invoke(agent, ["send", "peer1@elsewhere/worker", "S", "b"])
+    assert wrong_host.exit_code == 2 and "lab-1" in wrong_host.output
+    bad_session = CliRunner().invoke(agent, ["send", "peer1/../x", "S", "b"])
+    assert bad_session.exit_code == 2
