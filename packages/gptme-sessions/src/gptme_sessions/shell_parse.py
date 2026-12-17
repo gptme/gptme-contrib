@@ -276,7 +276,8 @@ def _mask_quoted(cmd: str) -> str:
     Length and unquoted text are preserved, so a ``;``, ``|`` or keyword inside
     ``"..."``/``'...'`` can no longer look like command position, and a quoted
     value with spaces becomes one ``\\S+`` token. Backslash-escaped characters are masked
-    too (outside single quotes); an unterminated quote masks to the end.
+    too (outside single quotes); an unterminated quote masks to the end. A
+    ``$(...)`` inside double quotes is kept verbatim: it executes.
     """
     out: list[str] = []
     quote: str | None = None
@@ -299,6 +300,19 @@ def _mask_quoted(cmd: str) -> str:
         elif ch == quote:
             out.append(ch)
             quote = None
+        elif quote == '"' and cmd.startswith("$(", i):
+            # `"$(git commit ...)"` runs the commit: keep the substitution
+            # verbatim up to its matching `)` (unterminated: to the end).
+            out.append("$")
+            i += 1
+            depth = 0
+            while i < len(cmd):
+                depth += (cmd[i] == "(") - (cmd[i] == ")")
+                out.append(cmd[i])
+                i += 1
+                if depth == 0:
+                    break
+            continue
         else:
             if ch == "\\" and quote == '"' and i + 1 < len(cmd):
                 out.append("x")

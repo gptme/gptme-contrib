@@ -322,6 +322,10 @@ class TestQuotedAndSubshellForms:
             ("git add -A && \\\n  git commit -m x", True),
             ("git add -A \\\n  && git commit -m x", True),
             ("echo a \\\n  git commit", False),
+            # `$(...)` inside double quotes executes, so it stays visible.
+            ('echo "$(git commit -m x)"', True),
+            ('echo "out: $(git commit -m "a; b")" done', True),
+            ('echo "$(git log) git commit"', False),
         ],
     )
     def test_regex_fallback_is_command_position_aware(self, monkeypatch, cmd, expected):
