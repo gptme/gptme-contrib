@@ -278,14 +278,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
     if not isinstance(usage, dict):
         return changed
 
-    latest_fields = {
-        "model",
-        "provider",
-        "stop_reason",
-        "reasoning_effort",
-        "served_model",
-        "served_models",
-    }
+    latest_fields = {"model", "provider", "stop_reason", "reasoning_effort"}
+    latest_fields |= {"served_model", "served_models"}
     for usage_key, record_key in _USAGE_FIELD_MAP.items():
         if record_key in record.annotated_fields:
             continue
