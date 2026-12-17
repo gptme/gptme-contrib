@@ -53,7 +53,11 @@ from .record import (
 )
 from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
 from .session_rows import class_share, load_session_rows_all, report_rows
-from .repo_commits import prune_excluded_deliverables, strip_excluded_deliverables
+from .repo_commits import (
+    lift_foreign_exclusions,
+    prune_excluded_deliverables,
+    strip_excluded_deliverables,
+)
 from .signals import extract_from_path
 from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
@@ -291,7 +295,14 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
                 setattr(record, record_key, value)
                 changed = True
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
-            if current is None or value > current:
+            # Pi/agy counters only ever grow across a resume, so the larger
+            # reading wins. For other harnesses the source is authoritative:
+            # Claude Code sums usage per assistant event while a session runs
+            # and the final result reports a lower, correct total, so a max
+            # would pin the inflated partial value forever (gptme-contrib#3334).
+            if current is None or (
+                value > current if record.harness in {"pi", "agy"} else value != current
+            ):
                 setattr(record, record_key, value)
                 changed = True
 
@@ -1912,6 +1923,9 @@ def annotate(
                 if d not in existing:
                     existing.append(d)
             record.deliverables = existing
+            # An explicit deliverable overrides a persisted ownership
+            # exclusion; otherwise the next sync would prune it again.
+            lift_foreign_exclusions(record, add_deliverable)
 
         store.rewrite(records)
 

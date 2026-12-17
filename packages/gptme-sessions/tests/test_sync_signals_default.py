@@ -321,3 +321,157 @@ def test_exclusion_matches_different_abbrev_lengths():
     assert reverse["deliverables"] == []
     assert reverse["git_commits"] == []
     assert reverse["productive"] is False
+
+
+def _sync_argv(sessions_dir: Path) -> list[str]:
+    return [
+        "gptme-sessions",
+        "--sessions-dir",
+        str(sessions_dir),
+        "sync",
+        "--harness",
+        "claude-code",
+    ]
+
+
+def test_default_sync_lets_final_source_totals_replace_partial_estimates(
+    tmp_path: Path, monkeypatch
+):
+    """A final result that reports less than the running estimate must win.
+
+    AI-review P1 on #3334: Claude Code usage is summed per assistant event while
+    the session runs (ten events at 72825 cache-read tokens -> 728250), and the
+    appended final result reports the authoritative 223757. A max-counter
+    refresh keeps the inflated partial value forever.
+    """
+    import sys
+
+    from gptme_sessions import SessionStore
+    from gptme_sessions.cli import main
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n")
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
+    snapshots = iter(
+        [
+            {
+                "productive": False,
+                "session_duration_s": 5,
+                "deliverables": [],
+                "usage": {"model": "m", "cache_read_tokens": 728250, "output_tokens": 50},
+            },
+            {
+                "productive": False,
+                "session_duration_s": 9,
+                "deliverables": [],
+                "usage": {"model": "m", "cache_read_tokens": 223757, "output_tokens": 40},
+            },
+        ]
+    )
+    monkeypatch.setattr("gptme_sessions.cli.extract_from_path", lambda path: next(snapshots))
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(sys, "argv", _sync_argv(sessions_dir))
+    assert main() == 0
+    (partial,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert partial.cache_read_tokens == 728250
+
+    fake_file.write_text("{}\n{}\n")
+    monkeypatch.setattr(sys, "argv", _sync_argv(sessions_dir))
+    assert main() == 0
+    (final,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert final.cache_read_tokens == 223757
+    assert final.output_tokens == 40
+
+
+def test_sync_keeps_annotated_usage_over_source(tmp_path: Path, monkeypatch):
+    """An operator-annotated field survives source-authoritative refresh."""
+    import sys
+
+    from gptme_sessions import SessionStore
+    from gptme_sessions.cli import main
+    from gptme_sessions.record import SessionRecord
+
+    fake_file = tmp_path / "session.jsonl"
+    fake_file.write_text("{}\n{}\n")
+    monkeypatch.setattr(
+        "gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [fake_file]
+    )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_codex_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_gptme_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr("gptme_sessions.discovery.discover_copilot_sessions", lambda *a, **kw: [])
+    sessions_dir = tmp_path / "sessions"
+    SessionStore(sessions_dir=sessions_dir).rewrite(
+        [
+            SessionRecord(
+                session_id="21e9",
+                harness="claude-code",
+                model="annotated-model",
+                outcome="noop",
+                trajectory_path=str(fake_file),
+                trajectory_revision="dev:0:0:0",
+                annotated_fields=["model"],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        "gptme_sessions.cli.extract_from_path",
+        lambda path: {"productive": False, "deliverables": [], "usage": {"model": "source-model"}},
+    )
+    monkeypatch.setattr(sys, "argv", _sync_argv(sessions_dir))
+    assert main() == 0
+    (record,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert record.model == "annotated-model"
+
+
+def test_annotate_add_deliverable_lifts_matching_foreign_exclusion(tmp_path: Path, monkeypatch):
+    """An explicit ``--add-deliverable`` overrides the ownership exclusion.
+
+    AI-review P2 on #3334: the exclusion stayed on the record, so the next
+    sync/regrade pruned the operator's deliverable again.
+    """
+    import sys
+
+    from gptme_sessions import SessionStore
+    from gptme_sessions.cli import main
+    from gptme_sessions.record import SessionRecord
+
+    sessions_dir = tmp_path / "sessions"
+    foreign = "docs: sibling (def4567890)"
+    unrelated = "docs: other (abc1234567)"
+    SessionStore(sessions_dir=sessions_dir).rewrite(
+        [
+            SessionRecord(
+                session_id="21e9",
+                harness="claude-code",
+                outcome="noop",
+                foreign_deliverables=[foreign, unrelated],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gptme-sessions",
+            "--sessions-dir",
+            str(sessions_dir),
+            "annotate",
+            "21e9",
+            "--add-deliverable",
+            "docs: sibling (def4567)",
+        ],
+    )
+    assert main() == 0
+    (record,) = SessionStore(sessions_dir=sessions_dir).load_all()
+    assert record.deliverables == ["docs: sibling (def4567)"]
+    assert record.foreign_deliverables == [unrelated]
+
+    from gptme_sessions.repo_commits import prune_excluded_deliverables
+
+    assert prune_excluded_deliverables(record) is False
+    assert record.deliverables == ["docs: sibling (def4567)"]

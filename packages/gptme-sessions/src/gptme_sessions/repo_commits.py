@@ -300,3 +300,20 @@ def prune_excluded_deliverables(record: Any) -> bool:
         record.deliverable_details = kept_details
         changed = True
     return changed
+
+
+def lift_foreign_exclusions(record: Any, values: Sequence[str]) -> bool:
+    """Drop ownership exclusions that an explicit operator deliverable covers.
+
+    ``annotate --add-deliverable`` is an operator override of the ``post_session``
+    ownership call. Without lifting the exclusion, the next sync or regrade
+    prunes the deliverable again. Returns whether the record changed.
+    """
+    excluded = list(getattr(record, "foreign_deliverables", None) or [])
+    kept = [
+        entry for entry in excluded if not any(_exclusion_predicate([entry])(v) for v in values)
+    ]
+    if kept == excluded:
+        return False
+    record.foreign_deliverables = kept
+    return True
