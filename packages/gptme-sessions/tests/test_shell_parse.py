@@ -302,6 +302,9 @@ class TestQuotedAndSubshellForms:
             ("{ git commit -m y; }", True),
             ("  git commit -m y", True),
             ("echo then git-less commit", False),
+            ("if git commit -m x; then git push; fi", True),
+            ('GIT_AUTHOR_NAME="Bob B" git commit -m y', True),
+            ("while git commit -m x; do :; done", True),
         ],
     )
     def test_regex_fallback_is_command_position_aware(self, monkeypatch, cmd, expected):

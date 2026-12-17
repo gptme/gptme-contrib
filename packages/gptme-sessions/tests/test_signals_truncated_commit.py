@@ -381,12 +381,38 @@ _WRAPPER = "/home/bob/bob/scripts/github/safe-pr-create.sh"
     [
         "PR creation failed: already exists: https://github.com/gptme/gptme/pull/5891\n",
         "a pull request for branch x already exists:\nsee https://github.com/gptme/gptme/pull/5891 for details\n",
+        # gh's real output puts the URL on its own line.
+        'a pull request for branch "x" into branch "main" already exists:\n'
+        "https://github.com/gptme/gptme/pull/5891\n",
     ],
 )
-def test_wrapper_failure_message_quoting_a_pr_url_is_not_a_submission(result):
-    cmd = f"bash {_WRAPPER} --repo gptme/gptme --title t"
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"bash {_WRAPPER} --repo gptme/gptme --title t",
+        "gh pr create --title t 2>&1 | tail -3",
+    ],
+)
+def test_failure_message_quoting_a_pr_url_is_not_a_submission(cmd, result):
     signals = extract_signals_cc(_bash("t4", cmd, result, cwd="/home/bob/bob"))
     assert signals["prs_submitted"] == []
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"bash {_WRAPPER} --repo o/r --title t 2>&1 | tail -3",
+        f"bash {_WRAPPER} --repo o/r --title t | head -5",
+        f"cd /tmp/worktrees/x && bash {_WRAPPER} --repo o/r --title t 2>&1 | tail -3",
+        f"bash {_WRAPPER} --repo o/r --title t --body \"$(cat <<'EOF'\nbody\nEOF\n)\"",
+        "gh pr create --title t --body \"$(cat <<'EOF'\nbody\nEOF\n)\" 2>&1 | tail -3",
+    ],
+)
+def test_wrapper_with_trimmed_output_or_inline_body_counts(cmd):
+    signals = extract_signals_cc(
+        _bash("t5", cmd, "https://github.com/o/r/pull/7\n", cwd="/home/bob/bob")
+    )
+    assert signals["prs_submitted"] == ["PR #7"]
 
 
 @pytest.mark.parametrize(
@@ -437,6 +463,9 @@ def test_has_pr_create_command_accepts_wrapper_for_gptme_and_codex(cmd):
         f"bash {_WRAPPER} --repo gptme/gptme --dry-run",
         f"bash {_WRAPPER} --repo gptme/gptme && gh pr view 1",
         f"bash {_WRAPPER} --title t >/dev/null 2>&1 & gh pr view 1 --json url -q .url",
+        f"bash {_WRAPPER} --title t | tail -3; gh pr view 1 --json url -q .url",
+        f"bash {_WRAPPER} --title t | tail -3 && gh pr view 1",
+        f"bash {_WRAPPER} --title t <<EOF\nbody\nEOF",
     ],
 )
 def test_has_pr_create_command_rejects_non_creating_wrapper_mentions(cmd):

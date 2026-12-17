@@ -22,7 +22,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import subprocess
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -89,9 +88,9 @@ from .shell_parse import (
     has_git_commit_command,
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
-from .shell_parse import _COMMIT_CMD_RE as _shell_parse_commit_cmd_re
-from .shell_parse import _PUSH_CMD_RE as _shell_parse_push_cmd_re
-from .shell_parse import _is_redirect_amp as _is_redirect_amp
+from .shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
+from .shell_parse import _PUSH_CMD_RE as _GIT_PUSH_CMD_RE
+from .shell_parse import has_pr_create_command as _has_pr_create_command
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
 
@@ -105,18 +104,12 @@ _COMMIT_RE = re.compile(
 # fallback below: when a commit command's output was truncated (e.g. piped
 # through `| tail -3`), the "[branch hash] msg" line is gone and _COMMIT_RE
 # matches nothing, even though the commit landed.
-# Shared with shell_parse so git global options (`-c k=v`, `--git-dir`) are
-# accepted here too: `git -c user.name=Bob commit` was missed (959e).
-_COMMIT_CMD_RE = _shell_parse_commit_cmd_re
 # `-m` alone or as the last of combined short flags (`-am`, `-qm`, `-aqm`).
 # The lookbehind keeps `--amend`-style long options from matching.
 _COMMIT_M_FLAG = r"(?<![\w-])-[A-Za-z]*m"
 _COMMIT_SUBJECT_RE = re.compile(_COMMIT_M_FLAG + r"""\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)')""")
 _COMMIT_HEREDOC_SUBJECT_RE = re.compile(
     _COMMIT_M_FLAG + r"""\s+"\$\(cat\s+<<-?\s*'?(\w+)'?\s*\n(.*?)\n\1\b""", re.S
-)
-_GIT_PUSH_CMD_RE = (
-    _shell_parse_push_cmd_re  # accepts git global options (`-c k=v`) like _COMMIT_CMD_RE
 )
 _QUIET_PUSH_RE = re.compile(_GIT_PUSH_CMD_RE.pattern + r"[^;&|\n]*(?:\s-q\b|--quiet\b)")
 
@@ -478,7 +471,6 @@ def _shell_c_script(segment: str) -> str | None:
 # Tracked separately from gh_interactions because PR submission is higher-value
 # work that should boost the session grade comparable to a real commit.
 _PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b")
-_PR_CREATE_WRAPPER = "safe-pr-create.sh"
 
 
 def _is_pr_create_command(cmd: str) -> bool:
@@ -489,7 +481,7 @@ def _is_pr_create_command(cmd: str) -> bool:
     """
     if _PR_CREATE_CMD_RE.search(cmd):
         return True
-    return _PR_CREATE_WRAPPER in cmd and _has_pr_create_command(cmd)
+    return "safe-pr-create.sh" in cmd and _has_pr_create_command(cmd)
 
 
 # Regex for gh issue close command detection (from Bash input).
@@ -808,53 +800,6 @@ def _resolve_merge_shas(pr_merges: list[str], pr_context: dict[int, str]) -> lis
         if len(sha) == 40 and all(c in "0123456789abcdef" for c in sha):
             shas.append(sha)
     return shas
-
-
-def _has_pr_create_command(command: str) -> bool:
-    """Conservatively recognize creation as the final shell command.
-
-    Heredocs and mixed-command output cannot establish which command produced
-    a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
-    """
-    if "<<" in command:
-        return False
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return False
-    for pos in range(len(tokens)):
-        if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
-            index, width = pos, 3
-        elif tokens[pos].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
-            # ``bash /path/safe-pr-create.sh`` starts at the interpreter.
-            index = pos - 1 if pos and tokens[pos - 1].rsplit("/", 1)[-1] in ("bash", "sh") else pos
-            width = pos - index + 1
-        else:
-            continue
-        # Only a silent directory change may precede creation. Arbitrary prior
-        # commands can print existing PR URLs into the same successful result.
-        prefix = tokens[:index]
-        if prefix and not (
-            len(prefix) == 3
-            and prefix[0] == "cd"
-            and prefix[1].startswith("/")
-            and prefix[2] in (";", "&&", "\n")
-        ):
-            continue
-        end = index + width
-        while end < len(tokens) and (
-            _is_redirect_amp(tokens, end)
-            or tokens[end].strip("\n") not in ("", ";", "&", "&&", "||", "|", ")")
-        ):
-            end += 1
-        if "--dry-run" not in tokens[index:end] and all(
-            not token.strip(";\n") for token in tokens[end:]
-        ):
-            return True
-    return False
 
 
 def _record_created_prs(
@@ -1865,6 +1810,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                 m
                                 for line in result_str.splitlines()
                                 if (m := _PR_CREATE_URL_REPO_RE.fullmatch(line.strip()))
+                                and not re.search(r"a pull request .*already exists", result_str)
                             ),
                             None,
                         )

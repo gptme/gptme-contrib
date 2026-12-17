@@ -260,7 +260,8 @@ _PUSH_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+push\b")
 # compound keyword; env assignments and common wrappers may precede the command.
 _CMD_WRAPPERS = r"(?:(?:sudo|time|nice|env|command|exec)\s+|timeout\s+(?:-\S+\s+)*\d\S*\s+)*"
 _COMMIT_AT_CMD_POS_RE = re.compile(
-    r"(?:^|[;&|(\n{!]|\b(?:then|do|else|elif))\s*(?:\w+=\S*\s+)*"
+    r"(?:^|[;&|(\n{!]|\b(?:if|while|until|then|do|else|elif))\s*"
+    r"""(?:\w+=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+)*"""
     + _CMD_WRAPPERS
     + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
 )
@@ -697,6 +698,65 @@ def _is_redirect_amp(tokens: list[str], i: int) -> bool:
         tokens[i - 1].endswith((">", "<"))
         or (i + 1 < len(tokens) and tokens[i + 1].startswith(">"))
     )
+
+
+_PR_CREATE_WRAPPER = "safe-pr-create.sh"
+# Pipes that only trim the creation output (`... 2>&1 | tail -3`).
+_OUTPUT_TRIMMERS = ("tail", "head", "cat")
+_CMD_BOUNDARIES = ("", ";", "&", "&&", "||", "|", ")")
+
+
+def has_pr_create_command(command: str) -> bool:
+    """Conservatively recognize ``gh pr create`` or ``safe-pr-create.sh`` as the final command.
+
+    Heredocs and mixed-command output cannot establish which command produced
+    a URL. Prefer missing ambiguous evidence to crediting a read-only lookup.
+    """
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    # A real heredoc is an unquoted `<<WORD` token; `--body "$(cat <<'EOF'...)"` is one quoted token.
+    if any(token.startswith("<<") for token in tokens):
+        return False
+    for pos in range(len(tokens)):
+        if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
+            index, width = pos, 3
+        elif tokens[pos].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
+            # ``bash /path/safe-pr-create.sh`` starts at the interpreter.
+            index = pos - 1 if pos and tokens[pos - 1].rsplit("/", 1)[-1] in ("bash", "sh") else pos
+            width = pos - index + 1
+        else:
+            continue
+        # Only a silent directory change may precede creation. Arbitrary prior
+        # commands can print existing PR URLs into the same successful result.
+        prefix = tokens[:index]
+        if prefix and not (
+            len(prefix) == 3
+            and prefix[0] == "cd"
+            and prefix[1].startswith("/")
+            and prefix[2] in (";", "&&", "\n")
+        ):
+            continue
+        end = index + width
+        while end < len(tokens) and (
+            _is_redirect_amp(tokens, end) or tokens[end].strip("\n") not in _CMD_BOUNDARIES
+        ):
+            end += 1
+        cmd_end, rest = end, tokens[end:]
+        if rest[:1] == ["|"] and rest[1:2] and rest[1] in _OUTPUT_TRIMMERS:
+            end += 2
+            while end < len(tokens) and tokens[end].strip("\n") not in _CMD_BOUNDARIES:
+                end += 1  # the trimmer's own arguments
+            rest = tokens[end:]
+        if "--dry-run" not in tokens[index:cmd_end] and all(
+            not token.strip(";\n") for token in rest
+        ):
+            return True
+    return False
 
 
 def _paren_delta(tok: str) -> int:
