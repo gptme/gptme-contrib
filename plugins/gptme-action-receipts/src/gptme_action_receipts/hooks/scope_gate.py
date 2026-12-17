@@ -22,7 +22,7 @@ import re
 import shlex
 import subprocess
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,10 +51,29 @@ from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
     _without_stray_quote,
 )
 
-logger = logging.getLogger(__name__)
+from .git_config import (  # noqa: F401
+    _EXTRACT_TIMEOUT,
+    _GLOB_CHARS,
+    _branch_name,
+    _config_forces_push,
+    _current_branch,
+    _default_push_destinations,
+    _default_push_remote,
+    _destination_names,
+    _git_config,
+    _GitConfigExpansion,
+    _GitUnknown,
+    _remote_mirrors,
+    _upstream_destinations,
+)
+from .session_taint import (
+    INHERITED_ENV,
+    TAINT_MARKER,
+    TAINTED_SESSIONS,
+    inherited_env_mentions,
+)
 
-# Timeout for subprocess repo-extraction calls (ms → s).
-_EXTRACT_TIMEOUT = 2.0
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- #
@@ -606,129 +625,6 @@ _REFS_KEY = "force_push_protected_refs"
 _REFS_ENABLED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "scope_gate_refs_enabled", default=False
 )
-_GLOB_CHARS = "$`*?[{~\\"
-
-
-class _GitUnknown(Exception):
-    """A setting the push destination depends on could not be read."""
-
-
-class _GitConfigExpansion(_GitUnknown):
-    """Command config is unknown and may itself turn on force pushing."""
-
-
-def _git_config(
-    git_args: list[str], key: str, *, all_values: bool = False
-) -> list[str]:
-    """Values of ``key``; [] only when git says it is unset (exit 1). Any other
-    failure, a timeout included, raises: it is not evidence the key is unset."""
-    try:
-        result = subprocess.run(
-            ["git", *git_args, "config", "--get-all" if all_values else "--get", key],
-            capture_output=True,
-            text=True,
-            timeout=_EXTRACT_TIMEOUT,
-        )
-    except Exception as e:
-        raise _GitUnknown(f"git config {key}: {type(e).__name__}") from e
-    if result.returncode not in (0, 1):
-        raise _GitUnknown(f"git config {key}: exit {result.returncode}")
-    return [v.strip() for v in result.stdout.splitlines() if v.strip()]
-
-
-def _current_branch(git_args: list[str]) -> str | None:
-    try:
-        result = subprocess.run(
-            ["git", *git_args, "symbolic-ref", "-q", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=_EXTRACT_TIMEOUT,
-        )
-    except Exception:
-        return None
-    name = result.stdout.strip()
-    return name if result.returncode == 0 and name else None
-
-
-def _branch_name(ref: str) -> str:
-    """The branch a destination names. A destination that does not start with
-    ``refs/`` is matched against the remote's refs, so ``heads/main`` is
-    ``refs/heads/main``."""
-    for prefix in ("refs/heads/", "heads/"):
-        if ref.startswith(prefix):
-            return ref[len(prefix) :]
-    return ref
-
-
-def _destination_names(dst: str) -> list[str]:
-    """The branch names a push destination can mean. ``heads/x`` is
-    ``refs/heads/x`` when the remote has it, else the branch ``heads/x``."""
-    names = [_branch_name(dst)]
-    if dst.startswith("heads/"):
-        names.append(dst)
-    return names
-
-
-def _default_push_remote(git_args: list[str], branch: str | None) -> str:
-    """The remote ``git push`` picks when none is named: the branch's
-    ``pushRemote``, ``remote.pushDefault``, the branch's remote, then origin."""
-    keys = ["remote.pushDefault"]
-    if branch:
-        keys = [f"branch.{branch}.pushRemote", *keys, f"branch.{branch}.remote"]
-    for key in keys:
-        if value := _git_config(git_args, key):
-            return value[0]
-    return "origin"
-
-
-def _remote_mirrors(git_args: list[str], remote: str) -> bool:
-    """``remote.<name>.mirror=true`` makes every push a ``--mirror`` one."""
-    value = _git_config(git_args, f"remote.{remote}.mirror")
-    return bool(value) and value[0].lower() in ("true", "yes", "on", "1")
-
-
-def _config_forces_push(git_args: list[str], remote: str | None) -> bool:
-    """A refspec-less push that ``remote.<name>.push`` or ``.mirror`` forces."""
-    remote = remote or _default_push_remote(git_args, _current_branch(git_args))
-    pushes = _git_config(git_args, f"remote.{remote}.push", all_values=True)
-    return _remote_mirrors(git_args, remote) or any(p.startswith("+") for p in pushes)
-
-
-def _default_push_destinations(
-    git_args: list[str] | None, remote: str | None, unresolved: str
-) -> list[str]:
-    """Branches a push with no refspec updates: the current branch, or what
-    ``push.default`` and ``remote.<name>.push`` say instead."""
-    if git_args is None:
-        return [unresolved]
-    branch = _current_branch(git_args)
-    remote = remote or _default_push_remote(git_args, branch)
-    if _remote_mirrors(git_args, remote):
-        return [_UNRESOLVED.format(f"remote.{remote}.mirror")]
-    if _git_config(git_args, f"remote.{remote}.push", all_values=True):
-        return [_UNRESOLVED.format(f"remote.{remote}.push refspec")]
-    if branch is None:
-        return [_UNRESOLVED.format("current branch (detached HEAD or not a repo)")]
-    mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
-    if mode == "matching":
-        return [_UNRESOLVED.format("push.default=matching")]
-    if mode in ("upstream", "tracking"):
-        merge = _git_config(git_args, f"branch.{branch}.merge")
-        if not merge:
-            return [_UNRESOLVED.format(f"no upstream for {branch}")]
-        return [_branch_name(merge[0])]
-    return [branch]
-
-
-def _upstream_destinations(git_args: list[str] | None, branch: str) -> list[str]:
-    """The branch ``push.default=upstream`` sends a bare ``<branch>`` to."""
-    if git_args is None or any(c in branch for c in _GLOB_CHARS):
-        return []
-    mode = (_git_config(git_args, "push.default") or ["simple"])[0].lower()
-    if mode not in ("upstream", "tracking"):
-        return []
-    merge = _git_config(git_args, f"branch.{branch}.merge")
-    return [_branch_name(merge[0])] if merge else []
 
 
 # ``git push`` accepts any unambiguous prefix of a long option.
@@ -761,6 +657,17 @@ def _pushes_every_branch(flags: set[str]) -> bool:
     return _has_long_opt(flags, _PUSH_ALL_OPTS)
 
 
+def _git_dir_unknown(git_dir: str) -> bool:
+    """A ``GIT_DIR`` that is not a path: shell text, or an earlier call's taint."""
+    return git_dir.startswith("<unresolved") or any(c in git_dir for c in "$`")
+
+
+def _unknown_git_dir(git_dir: str) -> str:
+    if git_dir.startswith("<unresolved"):
+        return git_dir
+    return _UNRESOLVED.format(f"GIT_DIR={git_dir}")
+
+
 def _push_ref_actions(
     args: list[str],
     where: Cwd,
@@ -784,8 +691,8 @@ def _push_ref_actions(
     if isinstance(where, str):
         git_args = None
     elif git_dir:
-        if any(c in git_dir for c in "$`"):
-            git_args, unresolved = None, _UNRESOLVED.format(f"GIT_DIR={git_dir}")
+        if _git_dir_unknown(git_dir):
+            git_args, unresolved = None, _unknown_git_dir(git_dir)
         else:
             gd = Path(git_dir).expanduser()
             if not gd.is_absolute() and where is not None:
@@ -1066,8 +973,8 @@ def _git_repo_action(
     if isinstance(where, str):
         return [(key, where)]
     if git_dir:
-        if any(c in git_dir for c in "$`"):
-            return [(key, _UNRESOLVED.format(f"GIT_DIR={git_dir}"))]
+        if _git_dir_unknown(git_dir):
+            return [(key, _unknown_git_dir(git_dir))]
         gd = Path(git_dir).expanduser()
         if not gd.is_absolute() and where is not None:
             gd = where / gd
@@ -1247,6 +1154,8 @@ def _gh_api_action(
                 return scope_key, _UNRESOLVED.format(endpoint)
             if env.get("GH_REPO"):
                 return scope_key, env["GH_REPO"]
+            if env.get("GIT_DIR"):  # gh reads the checkout through git
+                return scope_key, _unknown_git_dir(env["GIT_DIR"])
             if isinstance(cwd, str):
                 return scope_key, cwd
             return scope_key, _gh_default_repo(cwd) if cwd is not None else None
@@ -1318,14 +1227,12 @@ def _gh_action(
         return scope_key, selector
     if env.get("GH_REPO"):
         return scope_key, env["GH_REPO"]
+    # ``gh`` finds the checkout's remotes through git, which GIT_DIR redirects.
+    if env.get("GIT_DIR"):
+        return scope_key, _unknown_git_dir(env["GIT_DIR"])
     if isinstance(cwd, str):
         return scope_key, cwd
     return scope_key, _gh_default_repo(cwd) if cwd is not None else None
-
-
-# Variables the shell inherits from gptme's own environment that retarget
-# ``gh``/``git`` without appearing in the command text.
-_INHERITED_ENV = ("GH_REPO", "GIT_DIR")
 
 
 def _sensitive_actions(
@@ -1336,6 +1243,7 @@ def _sensitive_actions(
     exported: dict[str, str] | None = None,
     opaque: list[str] | None = None,
     seen: Counter[tuple[str, ...]] | None = None,
+    tainted: Collection[str] = (),
 ) -> list[tuple[str, str | None]] | None:
     """(scope_key, repo) for each sensitive git/gh command, each judged in the
     directory it runs in. None if the text cannot be tokenized.
@@ -1351,18 +1259,36 @@ def _sensitive_actions(
       only an explicit ``--repo``, PR URL or remote URL resolves;
     - a shell keyword (``if``, ``for``, ``{``, ...) is appended to ``opaque``;
       the caller then treats every action in the command as unresolved.
+
+    ``tainted`` names the ``INHERITED_ENV`` variables an earlier call of the
+    session mentioned: their value is unknown, so they start as unresolved.
     """
     tokens = _tokenize(command)
     if tokens is None:
         return None
     actions: list[tuple[str, str | None]] = []
+    # What the persistent shell holds is unknown, and whether a later assignment
+    # in this call reaches it depends on subshells, pipeline stages and
+    # background jobs. So a tainted variable stays unresolved for the whole call.
+    pin = {n: _UNRESOLVED.format(TAINT_MARKER.format(n)) for n in tainted}
     if exported is None:  # outermost command: start from the inherited environment
-        exported = {k: os.environ[k] for k in _INHERITED_ENV if os.environ.get(k)}
+        exported = {k: os.environ[k] for k in INHERITED_ENV if os.environ.get(k)}
     else:  # ``bash -c``/``eval``: start from the caller's exports
         exported = dict(exported)
     stack: list[tuple[Cwd, dict[str, str]]] = []  # subshell scopes
     dirs: list[Cwd] = []  # pushd stack
     words: list[str] = []
+
+    def walk(
+        text: str, where: Cwd, env: dict[str, str]
+    ) -> list[tuple[str, str | None]]:
+        """The actions of a nested command (``$(...)``, ``bash -c``, ``eval``)."""
+        return (
+            _sensitive_actions(
+                text, where, depth + 1, api_seen, env, opaque, seen, tainted
+            )
+            or []
+        )
 
     def run(words: list[str]) -> None:
         nonlocal cwd
@@ -1379,12 +1305,7 @@ def _sensitive_actions(
                     opaque.append(f"unbalanced or deeply nested '$(' in {word[:40]!r}")
                 continue
             for inner in inner_cmds:
-                actions.extend(
-                    _sensitive_actions(
-                        inner, cwd, depth + 1, api_seen, dict(exported), opaque, seen
-                    )
-                    or []
-                )
+                actions.extend(walk(inner, cwd, dict(exported)))
         while words and (words[0] in _WRAPPERS or _ASSIGN_RE.match(words[0])):
             # ``env -i``/``-u``/``-C`` change the environment or directory;
             # leave them as an unknown prefix below.
@@ -1393,6 +1314,7 @@ def _sensitive_actions(
             if m := _ASSIGN_RE.match(words[0]):
                 env[m.group(1)] = m.group(2)
             words = words[1:]
+        env.update(pin)
         if not words:
             return
         if "/" in words[0] and words[0].rsplit("/", 1)[-1] in _RUN_THROUGH:
@@ -1442,21 +1364,11 @@ def _sensitive_actions(
                 # what was exported.
                 if _runs_decoded_output(args[idx + 1]):
                     actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
-                actions.extend(
-                    _sensitive_actions(
-                        args[idx + 1], where, depth + 1, api_seen, env, opaque, seen
-                    )
-                    or []
-                )
+                actions.extend(walk(args[idx + 1], where, env))
         elif name == "eval" and depth < 3:
             if _runs_decoded_output(" ".join(args)):
                 actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
-            actions.extend(
-                _sensitive_actions(
-                    " ".join(args), where, depth + 1, api_seen, env, opaque, seen
-                )
-                or []
-            )
+            actions.extend(walk(" ".join(args), where, env))
         elif name.startswith(("$(", "`")) and _runs_decoded_output(name):
             # ``"$(... | base64 -d)"`` as the command word runs its output.
             actions.append(("merge_repos", _UNRESOLVED.format(_DECODED)))
@@ -1743,6 +1655,9 @@ def check_scope(
     target: str,
     workspace: Path | None,
     cwd: Path | None = None,
+    session_id: str | None = None,
+    remember: bool = False,
+    denies: bool = True,
 ) -> str | None:
     """Check whether a tool action is within authorized scope.
 
@@ -1751,7 +1666,9 @@ def check_scope(
     """
     try:
         cfg = _load_scope_config()
-        return _check_scope_inner(tool_name, target, workspace, cfg, cwd)
+        return _check_scope_inner(
+            tool_name, target, workspace, cfg, cwd, session_id, remember, denies
+        )
     except Exception as exc:
         logger.warning("action-receipts scope-gate: unexpected error: %s", exc)
         return None
@@ -1762,8 +1679,17 @@ def check_scope_decision(
     target: str,
     workspace: Path | None,
     cwd: Path | None = None,
+    session_id: str | None = None,
+    remember: bool = False,
+    denies: bool = True,
 ) -> ScopeDecision:
     """Check scope and return the violation action from the same config read.
+
+    ``session_id`` keys whether an earlier call mentioned ``GH_REPO``/``GIT_DIR``
+    in the persistent shell, which retargets later calls. Pass ``remember=False``
+    for a call that will not run (another hook denied it) and ``denies=False``
+    when a block-mode violation cannot be denied (gptme < 0.37), so the call
+    still runs and still counts.
 
     In block mode an unexpected error fails closed and denies the call. The
     walk parses every shell command, so it must not raise on ordinary input
@@ -1773,7 +1699,9 @@ def check_scope_decision(
     try:
         cfg = _load_scope_config()
         action = violation_action(cfg)
-        violation = _check_scope_inner(tool_name, target, workspace, cfg, cwd)
+        violation = _check_scope_inner(
+            tool_name, target, workspace, cfg, cwd, session_id, remember, denies
+        )
         return ScopeDecision(violation=violation, action=action)
     except Exception as exc:
         logger.warning("action-receipts scope-gate: unexpected error: %s", exc)
@@ -1791,6 +1719,9 @@ def _check_scope_inner(
     workspace: Path | None,
     cfg: dict[str, Any],
     cwd: Path | None = None,
+    session_id: str | None = None,
+    remember: bool = False,
+    denies: bool = True,
 ) -> str | None:
     """Inner scope check — may raise; callers should wrap in try/except.
 
@@ -1809,10 +1740,21 @@ def _check_scope_inner(
     api_seen: Counter[str] = Counter()
     opaque: list[str] = []
     seen: Counter[tuple[str, ...]] = Counter()
+    session = session_id or ""
+    # gptme's native ``gh`` tool runs from gptme's own process, not the persistent
+    # shell, so an earlier ``export GH_REPO=...`` cannot retarget it: it neither
+    # reads nor adds to the shell session's taint.
+    shell_call = tool_name != "gh"
+    tainted = TAINTED_SESSIONS.get(session, frozenset()) if shell_call else frozenset()
     refs_token = _REFS_ENABLED.set(bool(scopes.get(_REFS_KEY)))
     try:
         walked = _sensitive_actions(
-            target, base, api_seen=api_seen, opaque=opaque, seen=seen
+            target,
+            base,
+            api_seen=api_seen,
+            opaque=opaque,
+            seen=seen,
+            tainted=tainted,
         )
     finally:
         _REFS_ENABLED.reset(refs_token)
@@ -1875,12 +1817,21 @@ def _check_scope_inner(
                 # retarget the command the same way.
                 repo = (
                     _UNRESOLVED.format(segment.strip())
-                    if _DIR_CHANGE_RE.search(target) or _ENV_RETARGET_RE.search(target)
+                    # ``GH_REPO`` only retargets ``gh``; a push reads ``GIT_DIR``.
+                    if (
+                        tainted
+                        if scope_key != "force_push_repos"
+                        else "GIT_DIR" in tainted
+                    )
+                    or _DIR_CHANGE_RE.search(target)
+                    or _ENV_RETARGET_RE.search(target)
                     else extractor(segment, base)
                 )
             actions.append((scope_key, repo))
             if scope_key == "force_push_repos" and scopes.get(_REFS_KEY):
-                actions.extend(_fallback_ref_actions(words, segment, base, target))
+                actions.extend(
+                    _fallback_ref_actions(words, segment, base, target, tainted)
+                )
 
     if opaque:
         # Fail closed: in text the walk does not model, no directory, env or
@@ -1901,6 +1852,25 @@ def _check_scope_inner(
         ):
             actions.append(("merge_repos", reason))
 
+    violation = _first_violation(actions, scopes, cfg)
+    # A call denied in block mode never reaches the persistent shell, so it must
+    # not taint later calls. Only when the caller can deny: gptme < 0.37 logs the
+    # violation and runs the call anyway.
+    if (
+        remember
+        and shell_call
+        and not (violation and denies and violation_action(cfg) == "block")
+        and (names := inherited_env_mentions(target))
+    ):
+        TAINTED_SESSIONS.setdefault(session, set()).update(names)
+    return violation
+
+
+def _first_violation(
+    actions: list[tuple[str, str | None]],
+    scopes: dict[str, list[str]],
+    cfg: dict[str, Any],
+) -> str | None:
     protected: list[str] = scopes.get(_REFS_KEY) or []
     for scope_key, repo in actions:
         if scope_key == _REFS_KEY:
@@ -1941,11 +1911,16 @@ def _fallback_ref_actions(
     segment: str,
     base: Path | None,
     target: str,
+    tainted: Collection[str] = (),
 ) -> list[tuple[str, str | None]]:
     """Protected-branch actions for a force push the walk did not attribute."""
     if words is None or "git" not in words:
         return [(_REFS_KEY, _UNRESOLVED.format(f"unreadable push: {segment.strip()}"))]
-    moved = _DIR_CHANGE_RE.search(target) or _ENV_RETARGET_RE.search(target)
+    moved = (
+        "GIT_DIR" in tainted  # ``GH_REPO`` does not retarget git
+        or _DIR_CHANGE_RE.search(target)
+        or _ENV_RETARGET_RE.search(target)
+    )
     where: Cwd = _UNRESOLVED.format("directory changed before push") if moved else base
     token = _REFS_ENABLED.set(True)
     try:

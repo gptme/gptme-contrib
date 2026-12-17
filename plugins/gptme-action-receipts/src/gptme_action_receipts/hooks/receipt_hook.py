@@ -186,15 +186,23 @@ def _receipt_pre(
 
     # Scope-check gate, decided before the receipt so the receipt records
     # whether this call will run.
+    session_id = current_session_id.get() or os.environ.get("GPTME_SESSION_ID")
+    deny = getattr(data, "deny", None)  # absent before gptme 0.37
     decision = check_scope_decision(
-        tool_name, target, data.workspace, cwd=_shell_cwd(data.workspace)
+        tool_name,
+        target,
+        data.workspace,
+        cwd=_shell_cwd(data.workspace),
+        session_id=session_id,
+        # a call another hook already denied never runs, so it changes no state
+        remember=not getattr(data, "denied", False),
+        # without deny() a block-mode violation still runs, so it still counts
+        denies=deny is not None,
     )
     block = bool(decision.violation) and decision.action == "block"
-    deny = getattr(data, "deny", None)  # absent before gptme 0.37
     if block and deny is not None:
         deny(f"[scope-gate] {decision.violation}")
 
-    session_id = current_session_id.get()
     receipt = _make_receipt(
         tool_name,
         target,
