@@ -687,14 +687,14 @@ def _push_ref_actions(
     forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
     # Where HEAD, a missing refspec or push.default is read from.
     git_args: list[str] | None
-    git_dir_tainted = False
+    # Independent of ``where``: an unknown directory must not mask a taint.
+    git_dir_tainted = bool(git_dir) and _git_dir_unknown(git_dir or "")
     unresolved = where if isinstance(where, str) else _UNRESOLVED.format("directory")
     if isinstance(where, str):
         git_args = None
     elif git_dir:
-        if _git_dir_unknown(git_dir):
+        if git_dir_tainted:
             git_args, unresolved = None, _unknown_git_dir(git_dir)
-            git_dir_tainted = True
         else:
             gd = Path(git_dir).expanduser()
             if not gd.is_absolute() and where is not None:

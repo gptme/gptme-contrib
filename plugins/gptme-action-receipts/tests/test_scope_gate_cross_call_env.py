@@ -381,6 +381,43 @@ def test_git_dir_taint_does_not_disable_config_force_detection(
 
 
 @pytest.mark.parametrize(
+    "push_cmd",
+    [
+        'git -C "$WT" push origin',
+        'cd "$WT" && git push origin',
+        'git -C "$WT" push origin feat',
+    ],
+)
+def test_git_dir_taint_plus_unknown_directory_still_fails_closed(
+    ws, tmp_path, monkeypatch, push_cmd
+):
+    """A tainted ``GIT_DIR`` and an unresolved directory together must not turn
+    a denied config-forced push into an allowed one (AI review on #3358)."""
+    subprocess.run(
+        ["git", "-C", str(ws), "config", "remote.origin.mirror", "true"], check=True
+    )
+    manifest = tmp_path / "refs.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    run(ws, "export GIT_DIR=/elsewhere/.git")
+    decision = run(ws, push_cmd)
+    assert decision.violation
+    assert "unresolved" in decision.violation
+    # Same unknown directory without the taint is unchanged.
+    assert run(ws, 'git -C "$WT" push origin feat:feat').violation is None
+
+
+@pytest.mark.parametrize(
     "cmd",
     [
         "if make test; then git push origin feat; fi",
