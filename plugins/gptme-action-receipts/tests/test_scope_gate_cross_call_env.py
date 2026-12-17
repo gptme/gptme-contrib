@@ -294,9 +294,15 @@ def test_protected_ref_fallback_judges_a_push_unresolved_after_a_taint(ws, monke
     monkeypatch.setattr(scope_gate, "_git_ref_action", spy)
     words = ("git", "push", "-f", "origin", "HEAD")
     scope_gate._fallback_ref_actions(words, " ".join(words), ws, "t")
-    scope_gate._fallback_ref_actions(words, " ".join(words), ws, "t", tainted=True)
+    scope_gate._fallback_ref_actions(
+        words, " ".join(words), ws, "t", tainted=frozenset({"GIT_DIR"})
+    )
+    scope_gate._fallback_ref_actions(
+        words, " ".join(words), ws, "t", tainted=frozenset({"GH_REPO"})
+    )
     assert judged_in[0] == ws
     assert str(judged_in[1]).startswith("<unresolved")
+    assert judged_in[2] == ws  # GH_REPO does not retarget git
 
 
 def test_a_gh_repo_mention_does_not_blind_the_git_config_checks(

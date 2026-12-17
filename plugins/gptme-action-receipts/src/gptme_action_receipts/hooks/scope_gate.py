@@ -1817,7 +1817,12 @@ def _check_scope_inner(
                 # retarget the command the same way.
                 repo = (
                     _UNRESOLVED.format(segment.strip())
-                    if tainted
+                    # ``GH_REPO`` only retargets ``gh``; a push reads ``GIT_DIR``.
+                    if (
+                        tainted
+                        if scope_key != "force_push_repos"
+                        else "GIT_DIR" in tainted
+                    )
                     or _DIR_CHANGE_RE.search(target)
                     or _ENV_RETARGET_RE.search(target)
                     else extractor(segment, base)
@@ -1911,7 +1916,11 @@ def _fallback_ref_actions(
     """Protected-branch actions for a force push the walk did not attribute."""
     if words is None or "git" not in words:
         return [(_REFS_KEY, _UNRESOLVED.format(f"unreadable push: {segment.strip()}"))]
-    moved = tainted or _DIR_CHANGE_RE.search(target) or _ENV_RETARGET_RE.search(target)
+    moved = (
+        "GIT_DIR" in tainted  # ``GH_REPO`` does not retarget git
+        or _DIR_CHANGE_RE.search(target)
+        or _ENV_RETARGET_RE.search(target)
+    )
     where: Cwd = _UNRESOLVED.format("directory changed before push") if moved else base
     token = _REFS_ENABLED.set(True)
     try:
