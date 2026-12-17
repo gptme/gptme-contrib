@@ -1415,6 +1415,35 @@ def is_rejection(text: str) -> bool:
     return any(p in lowered for p in REJECTION_PHRASES)
 
 
+#: Stamp reasons that reject a finding. ``fixed`` is a claim (a working fix stops
+#: reproducing on its own) and ``other`` states no decision.
+SUPPRESSING_DISPOSITION_REASONS = frozenset(
+    {"rejected", "wontfix", "accepted-tradeoff"}
+)
+
+
+def thread_rejects_finding(replies: Sequence[str], fp: str) -> bool:
+    """Whether a finding thread's replies, oldest first, leave it rejected.
+
+    A reply stamped for this finding is decided by the stamp ``reason`` alone.
+    Other replies keep the phrase path, so arguing back after a stamp counts.
+    """
+    rejected = False
+    for body in replies:
+        reasons = [
+            stamp.get("reason")
+            for _, stamp in iter_disposition_stamps(
+                [{"in_reply_to_id": 0, "body": body}]
+            )
+            if str(stamp["fp"]) == fp
+        ]
+        if reasons:
+            rejected = str(reasons[-1]) in SUPPRESSING_DISPOSITION_REASONS
+        elif is_rejection(_disposition_re().sub("", body)):
+            rejected = True
+    return rejected
+
+
 def finding_severity_from_body(body: str) -> str | None:
     """The severity rendered in an inline finding thread, if readable."""
     match = re.search(r"\*\*(P[0-2])\*\*", body or "")
@@ -1534,17 +1563,17 @@ def _classify_review_comments(
 def rejected_findings(comments: Sequence[Mapping[str, object]]) -> list[dict]:
     """Suppression entries for findings whose threads carry a *rejecting* reply.
 
-    The weaker of the two dismissal signals — it is substring matching on prose
-    — and the one that covers a human who argues back without touching the
-    resolve button. Unchanged by the resolution signal: a rejecting reply
-    dismisses on its own, resolved or not. See `filter_suppressed` for why
-    "raised once, never again" would hide real unfixed bugs behind a 5/5.
+    Stamp reason or, unstamped, wording (`thread_rejects_finding`) — the latter
+    covers a human who argues back without touching the resolve button. A
+    rejecting reply dismisses on its own, resolved or not. See
+    `filter_suppressed` for why "raised once, never again" would hide real
+    unfixed bugs behind a 5/5.
     """
     ours, replies = _classify_review_comments(comments)
     posted_at = _comment_posting_heads(comments)
     out: list[dict] = []
     for cid, entry in ours.items():
-        if not any(is_rejection(b) for b in replies.get(cid, ())):
+        if not thread_rejects_finding(replies.get(cid, ()), str(entry["fp"])):
             continue
         dismissed = {**entry, "why": "dismissed"}
         # The entry's line anchor is in the coordinates of the commit the
