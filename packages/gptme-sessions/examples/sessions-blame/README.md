@@ -48,7 +48,7 @@ Session provenance for hello.py
       feat: add hello function
       journal: journal/2026-06-01/session.md
 
-  ● exact (commit-window/trajectory/trailer)  ◐ ambiguous (multiple windows)  ○ nearest (≤30m)  · unmatched (no record, or several share its native id; a shown session id is an unverified trailer)
+  ● exact (commit-window/trajectory/trailer)  ◐ ambiguous (multiple windows)  ○ nearest (≤30m)  · unmatched (no record or none within 30m, or several share its native id; a shown session id is an unverified trailer)
 ```
 
 (The commit SHA will differ on each run — the attribution line is what matters.)
