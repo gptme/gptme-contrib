@@ -687,12 +687,14 @@ def _push_ref_actions(
     forced = global_force or mirror or any(r.startswith("+") for r in refspecs)
     # Where HEAD, a missing refspec or push.default is read from.
     git_args: list[str] | None
+    git_dir_tainted = False
     unresolved = where if isinstance(where, str) else _UNRESOLVED.format("directory")
     if isinstance(where, str):
         git_args = None
     elif git_dir:
         if _git_dir_unknown(git_dir):
             git_args, unresolved = None, _unknown_git_dir(git_dir)
+            git_dir_tainted = True
         else:
             gd = Path(git_dir).expanduser()
             if not gd.is_absolute() and where is not None:
@@ -709,11 +711,12 @@ def _push_ref_actions(
         git_args and (not refspecs or bare) and _config_forces_push(git_args, remote)
     )
     if not (forced or config_forces):
-        # When git config cannot be read (e.g. tainted GIT_DIR or unresolved
-        # directory), a push without explicit ``src:dst`` refspecs could still
-        # be forced by ``remote.<name>.mirror`` or ``remote.<name>.push``.
+        # When a tainted ``GIT_DIR`` hides the checkout's config, a push
+        # without explicit ``src:dst`` refspecs could still be forced by
+        # ``remote.<name>.mirror`` or ``remote.<name>.push``. Other unresolved
+        # causes (a prefix such as ``then``/``echo``) stay allowed as before.
         if (
-            git_args is None
+            git_dir_tainted
             and (not refspecs or bare)
             and not (not refspecs and flags & {"--tags"})
         ):

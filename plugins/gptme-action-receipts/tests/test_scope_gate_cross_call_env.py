@@ -380,6 +380,35 @@ def test_git_dir_taint_does_not_disable_config_force_detection(
     assert run(ws, "git push --tags origin").violation is None
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "if make test; then git push origin feat; fi",
+        "echo git push origin",
+        "git push origin feat",
+    ],
+)
+def test_unresolved_prefix_without_taint_is_not_failed_closed(
+    ws, tmp_path, monkeypatch, cmd
+):
+    """Only a tainted ``GIT_DIR`` hides git config; ``then``/``echo`` before
+    ``git`` leave the checkout readable and must not read as a forced push."""
+    manifest = tmp_path / "refs.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert run(ws, cmd).violation is None
+
+
 def _hook_call(
     ws, command: str, deny_seam: bool, session: str | None, *, predenied: bool = False
 ) -> bool:
