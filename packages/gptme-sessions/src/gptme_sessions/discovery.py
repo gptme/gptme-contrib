@@ -661,6 +661,12 @@ def discover_cc_sessions(
     those mtimes or update them to the import time, not backdate them; otherwise
     an in-range transcript can be skipped without reading its contents.
 
+    The same holds for project directory mtimes: a project dir is skipped
+    entirely when its own mtime predates the cutoff, so a tool that backdates a
+    directory below its contents' mtimes (instead of to the import time) can
+    hide an in-range transcript. Creating or appending to a transcript bumps the
+    dir mtime, which is what makes the prune safe for normal use.
+
     Returns sorted list of session JSONL file paths.
     """
     sessions_with_dates: list[tuple[date, Path]] = []
@@ -685,6 +691,12 @@ def discover_cc_sessions(
         for project_dir in project_dirs:
             try:
                 if not project_dir.is_dir():
+                    continue
+                # Creating a transcript bumps its project dir's mtime, so a dir
+                # last modified before the cutoff holds no session that starts
+                # in range. Most project dirs are dead worktree paths (13k dirs,
+                # 59k files on one live host): skip them without a per-file stat.
+                if project_dir.stat().st_mtime < min_mtime:
                     continue
                 jsonl_files = sorted(project_dir.glob("*.jsonl"))
             except OSError as e:

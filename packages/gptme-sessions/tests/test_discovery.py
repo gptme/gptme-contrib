@@ -1854,3 +1854,31 @@ def test_discover_cc_sessions_skips_files_last_written_before_range(tmp_path: Pa
 
     result = discover_cc_sessions(date(2026, 3, 5), date(2026, 3, 5), cc_dir=tmp_path, min_size=0)
     assert sorted(p.stem for p in result) == ["fresh", "skew"]
+
+
+def test_discover_cc_sessions_skips_project_dirs_last_modified_before_range(
+    tmp_path: Path,
+) -> None:
+    """A project dir untouched since before the range is not listed or stat'd."""
+    import os
+
+    live = tmp_path / "-tmp-worktrees-live"
+    live.mkdir()
+    _make_cc_session(live, "live", "2026-03-05T10:00:00Z")
+    dead = tmp_path / "-tmp-worktrees-dead"
+    dead.mkdir()
+    # Session file is in range by content and mtime, but its dir was last
+    # modified before the range: creating it would have bumped the dir mtime,
+    # so this layout cannot occur naturally and the dir is pruned.
+    _make_cc_session(dead, "dead", "2026-03-05T11:00:00Z")
+    old = datetime(2026, 2, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(dead, (old, old))
+    # A dir last modified the day before the range is kept (one day of slack).
+    edge_dir = tmp_path / "-tmp-worktrees-edge"
+    edge_dir.mkdir()
+    _make_cc_session(edge_dir, "edge", "2026-03-05T00:30:00Z")
+    edge = datetime(2026, 3, 4, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(edge_dir, (edge, edge))
+
+    result = discover_cc_sessions(date(2026, 3, 5), date(2026, 3, 5), cc_dir=tmp_path, min_size=0)
+    assert sorted(p.stem for p in result) == ["edge", "live"]
