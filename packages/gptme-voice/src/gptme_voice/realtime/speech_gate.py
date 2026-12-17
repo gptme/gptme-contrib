@@ -48,3 +48,11 @@ def speech_gate_decision(response: dict) -> str | None:
     if found == {"SPEAK"}:
         return "speak"
     return None
+
+
+def gate_outcome(response: object) -> str | None:
+    """A finished gate response as ``"cancelled"``, ``"speak"``, ``"quiet"`` or None."""
+    response = response if isinstance(response, dict) else {}
+    if response.get("status") == "cancelled":
+        return "cancelled"
+    return speech_gate_decision(response)

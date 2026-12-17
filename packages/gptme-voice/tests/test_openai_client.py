@@ -1313,7 +1313,9 @@ def test_send_text_message_delivers_verbatim_user_turn() -> None:
                 {"type": "input_text", "text": "what do you see?"}
             ]
 
-            # Contrast: inject_message still tags its payload.
+            # Contrast: inject_message still tags its payload (after the typed
+            # turn's reply is done, which it waits for).
+            await client._handle_event({"type": "response.done", "response": {}})
             await client.inject_message("what do you see?")
             injected = fake_ws.sent[-2]["item"]["content"][0]["text"]
             assert injected.startswith("[Subagent result]:")
