@@ -226,11 +226,11 @@ def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool
 
 
 def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
-    """Monotonically refresh source-derived fields on a resumed Pi/agy session.
+    """Refresh source-derived fields on a session whose file changed since import.
 
-    A file whose latest assistant turn stopped normally can be resumed later.
-    Preserve caller/manual annotations, while promoting trajectory outcomes,
-    counters, and discovered deliverables as the append-only history grows.
+    Pi/agy counters only grow (max wins); other harnesses' counters follow the
+    source, since a final total can be lower than a running estimate.
+    Caller/manual annotations are preserved.
     """
     result = strip_excluded_deliverables(record.foreign_deliverables, result)
     changed = _apply_extract_result_to_record(record, result)
@@ -295,13 +295,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
                 setattr(record, record_key, value)
                 changed = True
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
-            # Pi/agy counters only ever grow across a resume, so the larger
-            # reading wins. For other harnesses the source is authoritative:
-            # Claude Code sums usage per assistant event while a session runs
-            # and the final result reports a lower, correct total, so a max
-            # would pin the inflated partial value forever (gptme-contrib#3334).
             if current is None or (
-                value > current if record.harness in {"pi", "agy"} else value != current
+                value > current if record.harness in ("pi", "agy") else value != current
             ):
                 setattr(record, record_key, value)
                 changed = True
@@ -1923,8 +1918,6 @@ def annotate(
                 if d not in existing:
                     existing.append(d)
             record.deliverables = existing
-            # An explicit deliverable overrides a persisted ownership
-            # exclusion; otherwise the next sync would prune it again.
             lift_foreign_exclusions(record, add_deliverable)
 
         store.rewrite(records)
