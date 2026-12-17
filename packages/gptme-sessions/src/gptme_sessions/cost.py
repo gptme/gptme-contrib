@@ -141,8 +141,24 @@ def _execution_extra_costs(
     """
     per_execution = [dict(r.extra_costs or {}) for r in kept]
     index = {r.session_id.lower(): i for i, r in enumerate(kept)}
+    parent = {
+        r.session_id.lower(): str(r._legacy_fields.get("duplicate_of") or "").lower()
+        for r in all_records
+    }
+
+    def resolve(session_id: str) -> int | None:
+        # A later ``dedup`` run can re-tag a keeper, leaving B -> A -> C.
+        seen: set[str] = set()
+        current = parent.get(session_id.lower(), "")
+        while current and current not in seen:
+            if current in index:
+                return index[current]
+            seen.add(current)
+            current = parent.get(current, "")
+        return None
+
     for record in all_records:
-        keeper = index.get(str(record._legacy_fields.get("duplicate_of") or "").lower())
+        keeper = resolve(record.session_id)
         if record.extra_costs and keeper is not None:
             for key, amount in record.extra_costs.items():
                 per_execution[keeper].setdefault(key, amount)

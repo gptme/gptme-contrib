@@ -268,3 +268,33 @@ class TestExtraCosts:
         assert summary.session_count == 1
         assert summary.extra_by_key == {"media": 2.0, "tts": 0.5}
         assert summary.extra_cost == 2.5
+
+    def test_extra_cost_follows_a_dedup_chain_to_the_keeper(self):
+        """Run 1 tags B -> A; run 2 picks C and tags A -> C. B's spend still counts on C."""
+        c = _make_record()
+        c.session_id = "cccc3333"
+        c.cost_usd = 1.0
+        a = _make_record()
+        a.session_id = "aaaa1111"
+        a.extra_costs = {"tts": 0.5}
+        a._legacy_fields["duplicate_of"] = "cccc3333"
+        b = _make_record()
+        b.session_id = "bbbb2222"
+        b.extra_costs = {"media": 2.4}
+        b._legacy_fields["duplicate_of"] = "aaaa1111"
+        summary = analyze_costs([b, a, c])
+        assert summary.session_count == 1
+        assert summary.extra_by_key == {"media": 2.4, "tts": 0.5}
+
+    def test_extra_cost_dedup_cycle_does_not_hang(self):
+        """A corrupt duplicate_of cycle with no kept record is ignored, not looped on."""
+        kept = _make_record()
+        kept.session_id = "kkkk0000"
+        x = _make_record()
+        x.session_id = "xxxx1111"
+        x.extra_costs = {"m": 1.0}
+        x._legacy_fields["duplicate_of"] = "yyyy2222"
+        y = _make_record()
+        y.session_id = "yyyy2222"
+        y._legacy_fields["duplicate_of"] = "xxxx1111"
+        assert analyze_costs([kept, x, y]).extra_cost == 0.0
