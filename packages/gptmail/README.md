@@ -338,12 +338,18 @@ gptmail agent inbox-watch --session review
 ```
 
 `inbox-watch --session` writes each unread message, wrapped in the untrusted-peer
-warning, as a version-1 adapters inbox file and marks the mailbox copy read; the
-harness's own hook injects it at the next tool boundary or turn end. The adapters
+warning, as a version-1 adapters inbox file; the harness's own hook injects it at
+the next tool boundary or turn end. The mailbox copy is marked read only once the
+hook has taken the record (it appears in `delivered/` or `rejected/`), so mail for a
+session that closes first stays unread instead of vanishing. A restarted watcher
+finds the record by its source id and does not queue a second copy. The adapters
 registry's `allowed_senders` is checked when queuing and again by the hook. If the
 registry does not list the session as running, `inbox-watch` only emits events, as
-before, and nothing is queued. An alias saved without a harness and session id (an
-older record) is ignored with a diagnostic; re-register it. Claude Code
+before, and nothing is queued until it is. Without an allowlist any peer that can
+deliver to the mailbox can send into the session, so pin the transport key with
+`--expect-sender` and register aliases with `--allowed-senders`. An alias saved
+without a harness and session id (an older record) is ignored with a diagnostic;
+re-register it. Claude Code
 sessions need the adapters inbox hooks installed (`inbox.py hook claude-code`) to be
 reachable this way.
 

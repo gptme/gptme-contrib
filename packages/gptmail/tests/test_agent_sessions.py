@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -124,6 +127,14 @@ def _adapters_session(
 def _queued(workspace: Path, harness: str, session_id: str) -> list[dict[str, object]]:
     box = workspace / "adapters" / "inbox" / harness / session_id
     return [json.loads(f.read_text()) for f in sorted(box.glob("*.json"))] if box.is_dir() else []
+
+
+def _settle_queued(workspace: Path, harness: str, session_id: str, outcome: str) -> None:
+    """Move every queued record to ``delivered/`` or ``rejected/``, as the hook does."""
+    box = workspace / "adapters" / "inbox" / harness / session_id
+    (box / outcome).mkdir(exist_ok=True)
+    for f in box.glob("*.json"):
+        f.rename(box / outcome / f.name)
 
 
 def test_session_register_list_unregister(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -897,7 +908,9 @@ def _watch_once(name: str = "worker") -> Result:
     )
 
 
-def test_inbox_watch_queues_in_adapters_inbox_and_marks_read(workspace: Path) -> None:
+def test_inbox_watch_queues_in_adapters_inbox_and_marks_read_once_delivered(
+    workspace: Path,
+) -> None:
     _adapters_session(workspace, "codex", "sess-9")
     _alias(workspace)
     path = _write_msg(
@@ -923,11 +936,19 @@ def test_inbox_watch_queues_in_adapters_inbox_and_marks_read(workspace: Path) ->
     assert "Message-ID: msg-1" in message
     file = next((workspace / "adapters" / "inbox" / "codex" / "sess-9").glob("*.json"))
     assert stat.S_IMODE(file.stat().st_mode) == 0o600
-    assert "read: true" in path.read_text(encoding="utf-8")
+    # Queued is not delivered: the mailbox copy stays unread until the hook takes it.
+    assert "read: true" not in path.read_text(encoding="utf-8")
 
     # A restarted watcher does not queue the same message again.
-    assert _watch_once().exit_code == 124  # nothing unread any more
+    assert _watch_once().exit_code == 0
     assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+    _settle_queued(workspace, "codex", "sess-9", "delivered")
+    assert _watch_once().exit_code == 0  # stamps it read; queues nothing
+    assert "read: true" in path.read_text(encoding="utf-8")
+    assert _watch_once().exit_code == 124  # nothing unread any more
+    assert _queued(workspace, "codex", "sess-9") == []
+    assert len(list((workspace / "adapters/inbox/codex/sess-9/delivered").glob("*.json"))) == 1
 
 
 def test_inbox_watch_not_live_session_emits_without_queueing(workspace: Path) -> None:
@@ -1119,14 +1140,14 @@ def test_queue_event_is_idempotent_across_overlapping_watchers(workspace: Path) 
     second = agent_sessions.queue_event_in_adapters_inbox(
         workspace / "messages", "codex", "sess-9", event
     )
-    assert first is not None and second is None  # the read stamp is rechecked under the lock
+    assert first is not None and second == first  # same source, same record
     assert len(_queued(workspace, "codex", "sess-9")) == 1
 
 
-def test_queue_event_does_not_duplicate_when_the_read_stamp_fails(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
+def test_queue_event_does_not_requeue_a_message_the_hook_already_delivered(
+    workspace: Path,
 ) -> None:
-    """A failed ``read`` stamp must not queue the same message twice on retry."""
+    """The record left the queue for delivered/ before the mailbox copy was stamped."""
     _adapters_session(workspace, "codex", "sess-9")
     path = _write_msg(
         workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
@@ -1134,25 +1155,73 @@ def test_queue_event_does_not_duplicate_when_the_read_stamp_fails(
         mailbox="session-worker",
     )
     event = {"path": str(path), "from": "peer1", "subject": "s", "id": path.name}
-    real_write = agent_sessions.write_inbox_metadata
+    messages = workspace / "messages"
+    receipt = agent_sessions.queue_event_in_adapters_inbox(messages, "codex", "sess-9", event)
+    assert receipt is not None and "read: true" not in path.read_text(encoding="utf-8")
+    assert agent_sessions.mark_settled_mail_read(messages, "codex", "sess-9", event) is False
 
-    def _fail(*args: object, **kwargs: object) -> None:
-        raise OSError(errno.ENOSPC, "disk full")
+    _settle_queued(workspace, "codex", "sess-9", "delivered")
+    again = agent_sessions.queue_event_in_adapters_inbox(messages, "codex", "sess-9", event)
+    assert again == receipt
+    assert _queued(workspace, "codex", "sess-9") == []
+    assert "read: true" in path.read_text(encoding="utf-8")
+    assert agent_sessions.mark_settled_mail_read(messages, "codex", "sess-9", event) is True
 
-    monkeypatch.setattr(agent_sessions, "write_inbox_metadata", _fail)
-    with pytest.raises(OSError):
+
+def test_mail_for_a_session_that_closed_before_draining_stays_unread(workspace: Path) -> None:
+    """Never stamped read while the record waits: the mailbox still lists it as pending."""
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    assert _watch_once().exit_code == 0
+    shutil.rmtree(workspace / "adapters" / "registry")  # the session ended without draining
+    assert "read: true" not in path.read_text(encoding="utf-8")
+    assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+
+def test_queue_event_for_a_deleted_mailbox_message_is_not_retried(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    event = {"path": str(workspace / "messages" / "gone.md"), "from": "peer1", "id": "gone.md"}
+    assert (
         agent_sessions.queue_event_in_adapters_inbox(
             workspace / "messages", "codex", "sess-9", event
         )
-    assert "read: true" not in path.read_text(encoding="utf-8")
-
-    monkeypatch.setattr(agent_sessions, "write_inbox_metadata", real_write)
-    receipt = agent_sessions.queue_event_in_adapters_inbox(
-        workspace / "messages", "codex", "sess-9", event
+        is None
     )
-    assert receipt is not None
-    assert "read: true" in path.read_text(encoding="utf-8")
-    assert len(_queued(workspace, "codex", "sess-9")) == 1
+    assert agent_sessions.mark_settled_mail_read(workspace / "messages", "codex", "sess-9", event)
+
+
+def test_unregister_session_takes_the_registry_lock(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _alias(workspace)
+    taken: list[Path] = []
+    real = agent_sessions._session_registry_lock
+
+    @contextlib.contextmanager
+    def _spy(messages_dir: Path) -> Iterator[None]:
+        taken.append(messages_dir)
+        with real(messages_dir):
+            yield
+
+    monkeypatch.setattr(agent_sessions, "_session_registry_lock", _spy)
+    assert agent_sessions.unregister_session(workspace / "messages", "worker") is True
+    assert taken == [workspace / "messages"]
+
+
+def test_session_register_warns_that_gptmail_session_pid_is_ignored(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GPTMAIL_SESSION_PID", "1234")
+    result = CliRunner().invoke(
+        agent, ["session", "register", "worker", "--harness", "codex", "--session-id", "sess-9"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "GPTMAIL_SESSION_PID is ignored" in result.output
 
 
 def test_queue_event_bounds_peer_controlled_header_fields(workspace: Path) -> None:
