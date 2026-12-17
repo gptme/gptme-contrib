@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -148,8 +149,33 @@ ANNOTATABLE_FIELDS: frozenset[str] = frozenset(
         "token_count",
         "recommended_category",
         "subagent_summary",
+        "extra_costs",
     ]
 )
+
+
+def normalize_extra_costs(value: object) -> dict[str, float] | None:
+    """Keep only string keys with finite, non-negative numeric USD values.
+
+    Corrupt JSONL rows must not turn report totals into NaN or crash them.
+    An empty mapping normalizes to ``None``.
+    """
+    if not isinstance(value, dict):
+        return None
+    cleaned: dict[str, float] = {}
+    for key, amount in value.items():
+        if not isinstance(key, str) or not key:
+            continue
+        if isinstance(amount, bool) or not isinstance(amount, int | float):
+            continue
+        try:
+            usd = float(amount)  # an oversized JSON int raises OverflowError
+        except OverflowError:
+            continue
+        if not math.isfinite(usd) or usd < 0:
+            continue
+        cleaned[key] = usd
+    return cleaned or None
 
 
 def trajectory_revision_for(path: Path) -> str | None:
@@ -630,6 +656,11 @@ class SessionRecord:
     wake_summary: dict[str, Any] | None = None
     # Subset of cache_creation_tokens, absent when write duration is unknown.
     cache_creation_1h_tokens: int | None = None
+    # Spend outside the model calls the trajectory records (key -> USD), e.g.
+    # media generation through a separate API key. Operator-supplied via
+    # ``annotate --extra-cost``; never extracted. ``None`` = no extra spend
+    # recorded. Kept separate from ``cost_usd`` so model spend stays comparable.
+    extra_costs: dict[str, float] | None = None
     # Values ``SessionStore`` invented while loading a row that lacked them
     # (field name -> invented value). ``SessionStore.rewrite`` omits a field
     # whose value is still the invented one, so a legacy id-less row is not
@@ -691,6 +722,7 @@ class SessionRecord:
         if self.grade_reasons is None:
             self.grade_reasons = {}
         self.git_summary = normalize_git_summary(self.git_summary)
+        self.extra_costs = normalize_extra_costs(self.extra_costs)
         # Model stored as-is (raw) — use model_normalized for display
         # Normalize run_type — reject numeric values (session numbers) and clean prefixes
         self.run_type = normalize_run_type(self.run_type)

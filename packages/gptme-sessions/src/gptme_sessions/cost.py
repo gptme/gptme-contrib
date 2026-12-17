@@ -7,11 +7,13 @@ Token-based estimates require ``gptme-usage`` (optional dependency):
 from __future__ import annotations
 
 import inspect
+import math
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
+from .session_identity import id_format
 from .session_rows import report_rows
 
 if TYPE_CHECKING:
@@ -44,6 +46,10 @@ class CostSummary:
     total_cost: float
     by_model: dict[str, ModelCostStats] = field(default_factory=dict)
     by_day: dict[str, DayCostStats] = field(default_factory=dict)
+    # Operator-recorded spend outside model calls (``annotate --extra-cost``).
+    # Not part of ``total_cost``, so model spend stays comparable across runs.
+    extra_cost: float = 0.0
+    extra_by_key: dict[str, float] = field(default_factory=dict)
 
     @property
     def avg_cost(self) -> float:
@@ -109,6 +115,67 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
     return float(result) if result is not None else None
 
 
+def parse_extra_costs(items: Iterable[str]) -> dict[str, float]:
+    """Parse ``KEY=USD`` items (later keys win); raise ValueError on a bad item."""
+    parsed: dict[str, float] = {}
+    for item in items:
+        key, sep, raw_amount = item.partition("=")
+        key = key.strip()
+        try:
+            amount = float(raw_amount)
+        except ValueError:
+            amount = math.nan
+        if not sep or not key or not math.isfinite(amount) or amount < 0:
+            raise ValueError(f"expected KEY=USD with a finite, non-negative amount, got {item!r}")
+        parsed[key] = amount
+    return parsed
+
+
+def _execution_extra_costs(
+    all_records: list[SessionRecord], kept: list[SessionRecord]
+) -> list[dict[str, float]]:
+    """Extra spend per reported execution, including spend on its ``dedup`` duplicates.
+
+    ``report_rows`` hides rows tagged ``duplicate_of``, but an operator may
+    have annotated the duplicate instead of the keeper. Its keys are credited
+    to the kept execution unless the keeper already records the same key.
+    """
+    per_execution = [dict(r.extra_costs or {}) for r in kept]
+    index = {r.session_id.lower(): i for i, r in enumerate(kept)}
+    # Like report_rows, a repeated UUID/8-hex id keeps only its last snapshot.
+    latest: dict[str, SessionRecord] = {}
+    for r in all_records:
+        if id_format(r.session_id) in ("uuid", "hex8"):
+            latest[r.session_id.lower()] = r
+    snapshots = [
+        r
+        for r in all_records
+        if id_format(r.session_id) not in ("uuid", "hex8") or latest[r.session_id.lower()] is r
+    ]
+    parent = {
+        r.session_id.lower(): str(r._legacy_fields.get("duplicate_of") or "").lower()
+        for r in snapshots
+    }
+
+    def resolve(session_id: str) -> int | None:
+        # A later ``dedup`` run can re-tag a keeper, leaving B -> A -> C.
+        seen: set[str] = set()
+        current = parent.get(session_id.lower(), "")
+        while current and current not in seen:
+            if current in index:
+                return index[current]
+            seen.add(current)
+            current = parent.get(current, "")
+        return None
+
+    for record in snapshots:
+        keeper = resolve(record.session_id)
+        if record.extra_costs and keeper is not None:
+            for key, amount in record.extra_costs.items():
+                per_execution[keeper].setdefault(key, amount)
+    return per_execution
+
+
 def analyze_costs(
     records: Iterable["SessionRecord"],
     days: int | None = None,
@@ -125,13 +192,19 @@ def analyze_costs(
         CostSummary with total cost, by-model breakdown, and by-day breakdown.
     """
     # Estimates use the original worker's normalized fields.
-    rows = report_rows(records, since_days=days)
+    all_records = list(records)
+    rows = report_rows(all_records, since_days=days)
     records = [row["_record"] for row in rows]
+    extras = _execution_extra_costs(all_records, records)
 
     by_model: dict[str, ModelCostStats] = defaultdict(ModelCostStats)
     by_day: dict[str, DayCostStats] = defaultdict(DayCostStats)
     total_cost = 0.0
     priced_count = 0
+    extra_by_key: dict[str, float] = defaultdict(float)
+    for execution_extras in extras:
+        for key, amount in execution_extras.items():
+            extra_by_key[key] += amount
 
     for record in records:
         cost = estimate_record_cost(record)
@@ -152,6 +225,8 @@ def analyze_costs(
         total_cost=total_cost,
         by_model=dict(by_model),
         by_day=dict(sorted(by_day.items())),
+        extra_cost=sum(extra_by_key.values()),
+        extra_by_key=dict(sorted(extra_by_key.items())),
     )
 
 
@@ -165,6 +240,10 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
     lines.append(f"Total cost: ${summary.total_cost:.4f}")
     if summary.priced_count:
         lines.append(f"Avg cost:   ${summary.avg_cost:.4f}")
+    if summary.extra_by_key:
+        parts = ", ".join(f"{k} ${v:.4f}" for k, v in summary.extra_by_key.items())
+        lines.append(f"Extra spend: ${summary.extra_cost:.4f} ({parts})")
+        lines.append(f"Total incl. extra: ${summary.total_cost + summary.extra_cost:.4f}")
 
     if by_model and summary.by_model:
         lines.append("")

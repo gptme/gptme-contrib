@@ -838,6 +838,32 @@ class TestAnnotateCommand:
         assert rc != 0
         assert "valid JSON" in out
 
+    def test_annotate_extra_cost_merges_by_key(self, tmp_path: Path):
+        """annotate --extra-cost records external spend and merges later keys."""
+        store = _seed_store(tmp_path)
+        session_id = store.load_all()[0].session_id
+        rc, _ = _invoke(
+            ["annotate", session_id, "--extra-cost", "media=2.5", "--extra-cost", "tts=0.1"],
+            tmp_path,
+        )
+        assert rc == 0
+        rc, _ = _invoke(["annotate", session_id, "--extra-cost", "media=4.1"], tmp_path)
+        assert rc == 0
+        record = [r for r in store.load_all() if r.session_id == session_id][0]
+        assert record.extra_costs == {"media": 4.1, "tts": 0.1}
+        assert "extra_costs" in record.annotated_fields
+
+    def test_annotate_extra_cost_rejects_bad_values(self, tmp_path: Path):
+        """--extra-cost needs KEY=USD with a finite, non-negative amount."""
+        store = _seed_store(tmp_path)
+        session_id = store.load_all()[0].session_id
+        for bad in ("media", "=1.0", "media=abc", "media=nan", "media=-1"):
+            rc, out = _invoke(["annotate", session_id, "--extra-cost", bad], tmp_path)
+            assert rc != 0, bad
+            assert "KEY=USD" in out, bad
+        record = [r for r in store.load_all() if r.session_id == session_id][0]
+        assert record.extra_costs is None
+
     def test_annotate_not_found(self, tmp_path: Path):
         """annotate with unknown session ID fails."""
         _seed_store(tmp_path)

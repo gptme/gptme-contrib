@@ -204,3 +204,111 @@ class TestFormatCostSummary:
         empty = CostSummary(session_count=0, priced_count=0, total_cost=0.0)
         text = format_cost_summary(empty, daily=True, by_model=True)
         assert "0" in text
+
+
+class TestExtraCosts:
+    def test_extra_spend_is_separate_from_model_cost(self):
+        """Extra spend is summed by key and kept out of total_cost."""
+        a = _make_record()
+        a.cost_usd = 1.0
+        a.extra_costs = {"media": 2.5}
+        b = _make_record()
+        b.cost_usd = 0.5
+        b.extra_costs = {"media": 1.0, "tts": 0.25}
+        summary = analyze_costs([a, b])
+        assert summary.total_cost == 1.5
+        assert summary.extra_cost == 3.75
+        assert summary.extra_by_key == {"media": 3.5, "tts": 0.25}
+        text = format_cost_summary(summary)
+        assert "Extra spend: $3.7500 (media $3.5000, tts $0.2500)" in text
+        assert "Total incl. extra: $5.2500" in text
+
+    def test_no_extra_spend_line_without_extras(self):
+        record = _make_record()
+        record.cost_usd = 1.0
+        assert "Extra spend" not in format_cost_summary(analyze_costs([record]))
+
+    def test_corrupt_extra_costs_are_dropped_on_load(self):
+        """Non-finite, negative, bool and non-numeric values never reach totals."""
+        record = SessionRecord.from_dict(
+            {
+                "session_id": "abc",
+                "extra_costs": {"ok": 1.5, "nan": float("nan"), "neg": -1, "b": True, "s": "2"},
+            }
+        )
+        assert record.extra_costs == {"ok": 1.5}
+        assert (
+            SessionRecord.from_dict({"session_id": "x", "extra_costs": "junk"}).extra_costs is None
+        )
+
+    def test_extra_costs_round_trip(self):
+        record = _make_record()
+        record.extra_costs = {"media": 2.0}
+        assert SessionRecord.from_dict(record.to_dict()).extra_costs == {"media": 2.0}
+
+    def test_oversized_int_extra_cost_is_dropped_not_raised(self):
+        """A 400-digit JSON int would overflow float(); the row still loads."""
+        record = SessionRecord.from_dict(
+            {"session_id": "big", "extra_costs": {"m": 10**400, "ok": 1}}
+        )
+        assert record.extra_costs == {"ok": 1.0}
+
+    def test_extra_cost_on_dedup_duplicate_is_credited_to_keeper(self):
+        """Spend annotated on a dedup duplicate counts once, on the kept execution."""
+        keeper = _make_record()
+        keeper.session_id = "aaaa1111"
+        keeper.cost_usd = 1.0
+        keeper.extra_costs = {"media": 2.0}
+        dup = _make_record()
+        dup.session_id = "bbbb2222"
+        dup.cost_usd = 1.0
+        dup.extra_costs = {"media": 9.0, "tts": 0.5}
+        dup._legacy_fields["duplicate_of"] = "aaaa1111"
+        summary = analyze_costs([keeper, dup])
+        assert summary.session_count == 1
+        assert summary.extra_by_key == {"media": 2.0, "tts": 0.5}
+        assert summary.extra_cost == 2.5
+
+    def test_extra_cost_follows_a_dedup_chain_to_the_keeper(self):
+        """Run 1 tags B -> A; run 2 picks C and tags A -> C. B's spend still counts on C."""
+        c = _make_record()
+        c.session_id = "cccc3333"
+        c.cost_usd = 1.0
+        a = _make_record()
+        a.session_id = "aaaa1111"
+        a.extra_costs = {"tts": 0.5}
+        a._legacy_fields["duplicate_of"] = "cccc3333"
+        b = _make_record()
+        b.session_id = "bbbb2222"
+        b.extra_costs = {"media": 2.4}
+        b._legacy_fields["duplicate_of"] = "aaaa1111"
+        summary = analyze_costs([b, a, c])
+        assert summary.session_count == 1
+        assert summary.extra_by_key == {"media": 2.4, "tts": 0.5}
+
+    def test_extra_cost_dedup_cycle_does_not_hang(self):
+        """A corrupt duplicate_of cycle with no kept record is ignored, not looped on."""
+        kept = _make_record()
+        kept.session_id = "kkkk0000"
+        x = _make_record()
+        x.session_id = "xxxx1111"
+        x.extra_costs = {"m": 1.0}
+        x._legacy_fields["duplicate_of"] = "yyyy2222"
+        y = _make_record()
+        y.session_id = "yyyy2222"
+        y._legacy_fields["duplicate_of"] = "xxxx1111"
+        assert analyze_costs([kept, x, y]).extra_cost == 0.0
+
+    def test_extra_cost_uses_last_snapshot_of_a_repeated_duplicate(self):
+        """Cumulative snapshots: the later media=9 replaces the earlier media=2."""
+        keeper = _make_record()
+        keeper.session_id = "aaaa1111"
+        old = _make_record()
+        old.session_id = "bbbb2222"
+        old.extra_costs = {"media": 2.0}
+        old._legacy_fields["duplicate_of"] = "aaaa1111"
+        new = _make_record()
+        new.session_id = "bbbb2222"
+        new.extra_costs = {"media": 9.0}
+        new._legacy_fields["duplicate_of"] = "aaaa1111"
+        assert analyze_costs([keeper, old, new]).extra_by_key == {"media": 9.0}
