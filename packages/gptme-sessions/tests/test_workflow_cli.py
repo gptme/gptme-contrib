@@ -92,3 +92,22 @@ def test_cadence_cli_counts_multi_labels_and_skips_undated():
     )
     assert res.exit_code == 0, res.output
     assert "review" in res.output and "daily" in res.output
+
+
+def test_cadence_skips_malformed_rows_without_aborting():
+    rows = [
+        {"date": "2026-12-01", "workflow": "review"},
+        {"date": "2026-12-02", "workflow": 3},
+        {"date": "2026-12-02", "workflow": {"name": "x"}},
+        {"date": "2026-12-03", "workflow": ["review", True, ""]},
+        ["not", "an", "object"],
+        "string row",
+    ]
+    skipped: Counter[str] = Counter()
+    report = cadence_report(rows, "workflow", date(2026, 12, 4), skipped=skipped)
+    assert [(r["label"], r["active_days"]) for r in report] == [("review", 2)]
+    assert skipped == {"not_an_object": 2, "unlabeled": 2}
+    res = CliRunner().invoke(
+        cli, ["cadence", "-"], input='{"date": "2026-12-01", "workflow": "a"}\n{oops\n'
+    )
+    assert res.exit_code == 0 and "invalid_json" in res.output

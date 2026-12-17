@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import TextIO
 from statistics import median, pstdev
 
 import click
@@ -158,17 +159,32 @@ def label_cadence(days: list[date], today: date, min_days: int = 3) -> dict:
     return stats
 
 
+def _labels(value: object) -> list[str]:
+    """A label field may be one string or a list of strings; anything else is skipped."""
+    items = value if isinstance(value, list) else [value]
+    return [item for item in items if isinstance(item, str) and item]
+
+
 def cadence_report(
-    rows: Iterable[dict], label_field: str, today: date, min_days: int = 3
+    rows: Iterable[object],
+    label_field: str,
+    today: date,
+    min_days: int = 3,
+    skipped: Counter[str] | None = None,
 ) -> list[dict]:
+    skipped = skipped if skipped is not None else Counter()
     by_label: dict[str, list[date]] = defaultdict(list)
     for row in rows:
-        labels = row.get(label_field)
+        if not isinstance(row, dict):
+            skipped["not_an_object"] += 1
+            continue
+        labels = _labels(row.get(label_field))
         day = _day(row.get("start") or row.get("date"))
         if day is None or not labels:
+            skipped["undated" if day is None else "unlabeled"] += 1
             continue
-        for label in [labels] if isinstance(labels, str) else labels:
-            by_label[str(label)].append(day)
+        for label in labels:
+            by_label[label].append(day)
     report = [
         {"label": label, **label_cadence(days, today, min_days)} for label, days in by_label.items()
     ]
@@ -219,15 +235,26 @@ def asks_cmd(
 @click.option("--min-days", type=click.IntRange(2, 100), default=3, show_default=True)
 @click.option("--today", "today_s", help="Reference date (YYYY-MM-DD); default today (UTC).")
 @click.option("--json", "as_json", is_flag=True)
-def cadence_cmd(rows_file, label_field: str, min_days: int, today_s: str | None, as_json: bool):  # type: ignore[no-untyped-def]
+def cadence_cmd(
+    rows_file: TextIO, label_field: str, min_days: int, today_s: str | None, as_json: bool
+) -> None:
     """Recurrence per label from labeled JSONL rows (fields: start/date and LABEL).
 
     A label is overdue when the time since it last occurred exceeds twice its
     typical gap (and at least a week more). Bursty labels are never overdue.
     """
     today = date.fromisoformat(today_s) if today_s else datetime.now(timezone.utc).date()
-    rows = [json.loads(line) for line in rows_file if line.strip()]
-    report = cadence_report(rows, label_field, today, min_days)
+    skipped: Counter[str] = Counter()
+    rows: list[object] = []
+    for line in rows_file:
+        if line.strip():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                skipped["invalid_json"] += 1
+    report = cadence_report(rows, label_field, today, min_days, skipped)
+    if skipped:
+        click.echo(json.dumps({"skipped": dict(skipped)}), err=True)
     if as_json:
         click.echo(json.dumps(report, indent=2))
         return
