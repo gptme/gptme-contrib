@@ -15,6 +15,12 @@ from gptme_sessions.lesson_events import (
 )
 from gptme_sessions.record import SessionRecord
 
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+needs_contrib_checkout = pytest.mark.skipif(
+    Path(__file__).resolve().parents[2].name != "packages",
+    reason="needs a gptme-contrib checkout",
+)
+
 
 def _write_events(tmp_path: Path, session_id: str, events: list[dict]) -> Path:
     path = tmp_path / f"cc-session-{session_id}-lessons.jsonl"
@@ -39,6 +45,7 @@ class TestLessonEventsPath:
     def test_sanitizes_session_id(self, tmpdir_env):
         assert lesson_events_path("a/b:c@d").name == "cc-session-a_b_c_d-lessons.jsonl"
 
+    @needs_contrib_checkout
     def test_matches_hook_implementation(self, tmpdir_env):
         """The hook can't import this package, so pin the shared contract here.
 

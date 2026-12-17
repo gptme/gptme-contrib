@@ -6,8 +6,14 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 from gptme_review.policy import blocking_shortfall  # noqa: E402
+
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+if Path(__file__).resolve().parents[2].name != "packages":
+    pytest.skip("needs a gptme-contrib checkout", allow_module_level=True)
 
 MODULE_PATH = REPO_ROOT / "scripts" / "github" / "self-merge-check.py"
 spec = importlib.util.spec_from_file_location(

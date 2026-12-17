@@ -16,6 +16,11 @@ from gptme_coordination.worktree_guard import (
 )
 
 CONTRIB_ROOT = Path(__file__).resolve().parents[3]
+# Standalone copies (sdist, or the package alone) lack the gptme-contrib files read below.
+needs_contrib_checkout = pytest.mark.skipif(
+    Path(__file__).resolve().parents[2].name != "packages",
+    reason="needs a gptme-contrib checkout",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +93,7 @@ def _copied_entry_point_without_package(tmp_path: Path, script_name: str) -> Pat
     return script
 
 
+@needs_contrib_checkout
 def test_entry_point_uses_pushed_remote_url(tmp_path: Path) -> None:
     """Git's argv URL, not the checkout's ``origin``, reaches the guard."""
     script = tmp_path / "worktree-push-guard"
@@ -120,6 +126,7 @@ def test_entry_point_uses_pushed_remote_url(tmp_path: Path) -> None:
     assert (package / "seen").read_text() == remote_url
 
 
+@needs_contrib_checkout
 def test_entry_point_fails_open_on_incompatible_module(tmp_path: Path) -> None:
     """Missing ``run_push_guard`` is startup failure, never a deny."""
     script = tmp_path / "worktree-push-guard"
@@ -146,6 +153,7 @@ def test_entry_point_fails_open_on_incompatible_module(tmp_path: Path) -> None:
     assert "skipping (import error:" in result.stderr
 
 
+@needs_contrib_checkout
 def test_entry_point_fails_open_without_package(tmp_path: Path) -> None:
     """Guard entry point exits 0 when the coordination package is missing."""
     env = {
@@ -518,6 +526,7 @@ def test_sequential_items_from_same_executor_do_not_collide(
     assert [row["type"] for row in rows] == ["adopt"]
 
 
+@needs_contrib_checkout
 def test_worktree_guard_locates_only_owning_checkout(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -548,6 +557,7 @@ def test_worktree_guard_locates_only_owning_checkout(
         sys.path[:] = before
 
 
+@needs_contrib_checkout
 def test_worktree_guard_entry_point_fails_open_without_package(
     tmp_path: Path,
 ) -> None:
