@@ -7,13 +7,16 @@ on:
       - 'gptmail-v[0-9]*'
       - 'gptme-rag-v[0-9]*'
       - 'gptme-redact-v[0-9]*'
+      # gptme-wisdom-mcp depends on gptme-wisdom: publish gptme-wisdom first.
+      - 'gptme-wisdom-v[0-9]*'
       - 'gptme-wisdom-mcp-v[0-9]*'
       - 'aw-watcher-agent-v[0-9]*'
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The wheel smoke test can install heavy extras (gptme-rag[full] pulls torch).
+    timeout-minutes: 30
     permissions:
       id-token: write  # Required for PyPI trusted publishing (OIDC)
     environment: pypi
@@ -61,6 +64,27 @@ jobs:
         # uv's workspace default is the root dist/, not this package's dist/.
         # Keep artifacts beside the publish step's working directory.
         run: uv build --out-dir dist
+
+      - name: Smoke-test the built wheel
+        # Install only the wheel (dependencies from PyPI, as a user gets them) and
+        # run each console script with --help. An unpublished sibling dependency
+        # or a CLI that crashes on install fails here instead of after upload.
+        # [tool.gptme-contrib] smoke_extras names extras the scripts need.
+        working-directory: packages/${{ steps.parse.outputs.package }}
+        run: |
+          uv venv /tmp/wheel-smoke --python 3.12
+          py=/tmp/wheel-smoke/bin/python
+          # Read metadata with the venv python in its own step: a failing $(...)
+          # inside a for-list would not trip bash -e.
+          extras=$("$py" -c 'import tomllib; d = tomllib.load(open("pyproject.toml", "rb")); print(",".join(d.get("tool", {}).get("gptme-contrib", {}).get("smoke_extras", [])))')
+          scripts=$("$py" -c 'import tomllib; print(" ".join(tomllib.load(open("pyproject.toml", "rb"))["project"].get("scripts", {})))')
+          whl=$(ls dist/*.whl)
+          uv pip install --python "$py" "${whl}${extras:+[$extras]}"
+          for s in $scripts; do
+            echo "::group::$s --help"
+            "/tmp/wheel-smoke/bin/$s" --help
+            echo "::endgroup::"
+          done
 
       - name: Publish to PyPI
         working-directory: packages/${{ steps.parse.outputs.package }}

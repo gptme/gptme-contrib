@@ -2345,7 +2345,7 @@ provides-extras = ["test"]
 
 [[package]]
 name = "gptme-rag"
-version = "0.5.1"
+version = "0.6.0"
 source = { editable = "packages/gptme-rag" }
 dependencies = [
     { name = "regex" },
