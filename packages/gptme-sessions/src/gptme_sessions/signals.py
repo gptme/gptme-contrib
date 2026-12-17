@@ -46,6 +46,8 @@ from .pi import (
     validate_pi_records,
 )
 from .trajectory import (
+    _CODEX_SCRIPT_WRAPPER_HEADER_RE,
+    _codex_output_metadata,
     _codex_output_text,
     _parse_timestamp,
     detect_format,
@@ -53,6 +55,9 @@ from .trajectory import (
 )
 from .cc_usage import _served_model_fields, _served_model_value
 from .trajectory import _detect_format as _detect_format  # moved; kept for old importers
+from .trajectory import (
+    _CODEX_EXEC_COMMAND_HEADER_RE as _CODEX_EXEC_COMMAND_HEADER_RE,  # moved; kept for old importers
+)
 from .pi import _PI_STOP_REASONS, extract_usage_pi
 
 # Compatibility exports retained after moving transcript parsing out of signals.
@@ -74,11 +79,10 @@ from .pi import (
 from .shell_parse import (
     _SHELLS,
     _command_substitutions,
+    _command_words,
     _gh_api_args,
     _gh_api_endpoint,
     _gh_api_writes,
-    _mask_substitutions,
-    _shell_tokens,
     _split_shell_segments,
     _strip_heredoc_bodies,
     command_repo_dir,
@@ -277,65 +281,6 @@ _CC_WRITE_TOOLS = {"Write", "Edit", "NotebookEdit"}
 _WARNING_PHRASE_RE = re.compile(r"error:|\bfailed\b|\bfailures?\b|\btraceback\b|\bexception\b")
 
 
-# The JS ``exec``/``wait`` wrapper identifies itself with ``Script completed``.
-# Legacy ``exec_command`` output has no such marker, so its status is trusted only
-# when the caller is known to be that tool. This keeps arbitrary JS-tool output
-# beginning with ``Process exited with code N`` from impersonating metadata.
-_CODEX_SCRIPT_WRAPPER_HEADER_RE = re.compile(
-    r"^Script completed\nWall time [^\n]+" r"(?:\nProcess exited with code \d+)?\nOutput:"
-)
-_CODEX_EXEC_COMMAND_HEADER_RE = re.compile(r"^Process exited with code \d+(?:\nOutput:)?")
-
-
-def _codex_output_metadata(
-    output: str, *, allow_legacy_exec_command: bool = False
-) -> tuple[str, int | None]:
-    """Decode nested command output and exit code from a Codex wrapper."""
-    header_match = _CODEX_SCRIPT_WRAPPER_HEADER_RE.match(output)
-    if header_match is None and allow_legacy_exec_command:
-        header_match = _CODEX_EXEC_COMMAND_HEADER_RE.match(output)
-    code_match = (
-        re.search(r"Process exited with code (\d+)", header_match.group(0))
-        if header_match
-        else None
-    )
-    wrapper_exit_code = int(code_match.group(1)) if code_match else None
-    nested_parts: list[str] = []
-    nested_exit_codes: list[int] = []
-    if header_match:
-        remainder = output[header_match.end() :].lstrip("\n")
-        for line in remainder.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if not stripped.startswith("{"):
-                break
-            try:
-                value = json.loads(stripped)
-            except (json.JSONDecodeError, TypeError):
-                break
-            if not isinstance(value, dict):
-                break
-            nested_output = value.get("output")
-            nested_code = value.get("exit_code")
-            if isinstance(nested_output, str) and isinstance(nested_code, int):
-                nested_parts.append(nested_output)
-                nested_exit_codes.append(nested_code)
-            else:
-                break
-    # Raw JSON has escaped newlines that make commit regexes consume the whole
-    # object as a message. Prefer decoded command output when it is available,
-    # but never let command output override an explicit wrapper status.
-    exit_code = (
-        wrapper_exit_code
-        if wrapper_exit_code is not None
-        else nested_exit_codes[-1]
-        if nested_exit_codes
-        else None
-    )
-    return ("\n".join(nested_parts) if nested_parts else output, exit_code)
-
-
 # Regex to detect background bash task output file paths in CC sessions.
 # When CC runs a Bash command in background mode, the tool result contains:
 # "Command running in background with ID: TASKID. Output is being written to: PATH"
@@ -440,68 +385,6 @@ _GH_WRAPPER_SCRIPTS = frozenset(
 _GH_WRAPPER_SUBCOMMANDS = {"greptile-helper.sh": "trigger"}
 # Wrappers that review and then ``git push`` their trailing arguments.
 _PUSH_WRAPPER_SCRIPTS = frozenset({"pm-review-and-push.py"})
-# ``xargs`` runs its command once per input batch, so it is a prefix too:
-# ``printf '5\n' | xargs -n1 sh -c 'gh pr comment "$1" ...' _`` posts.
-_CMD_PREFIXES = frozenset({"env", "command", "exec", "nohup", "sudo", "time", "timeout", "xargs"})
-# Per-prefix options that take a separate value (``env -u VAR``, ``sudo -u
-# user``, ``timeout -s KILL``, ``xargs -I {}``), so the value is not mistaken
-# for the program. ``sudo -k`` takes none, unlike ``timeout -k``.
-_PREFIX_VALUE_OPTS = {
-    "env": frozenset({"-u", "-C", "-S"}),
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}),
-    "timeout": frozenset({"-s", "-k"}),
-    "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}),
-}
-# Words that open a compound command; the command they guard follows them.
-_SHELL_KEYWORDS = frozenset({"(", "{", "!", "if", "then", "elif", "else", "while", "until", "do"})
-_INTERPRETERS = frozenset({"python", "python3", *_SHELLS})
-_UV_VALUE_OPTS = frozenset({"--package", "--with", "--project", "--directory", "--python"})
-
-
-def _command_words(segment: str, keep_interpreter: bool = False) -> list[str]:
-    """Words of the command a segment runs, from its program name onwards.
-
-    Skips assignments (``GH_TOKEN=x``), grouping, common prefixes (``timeout
-    30``, ``env``) and interpreters with their options (``python3``, ``bash``,
-    ``uv run --no-sync``), so ``uv run python3 scripts/x.py`` yields
-    ``["scripts/x.py", ...]``. Quoted text stays one word, so a script name
-    mentioned in ``grep 'x.py'`` is an argument, never the program. With
-    ``keep_interpreter`` the words start at the interpreter instead.
-    """
-    words = _shell_tokens(_mask_substitutions(segment))
-    i = 0
-    while i < len(words):
-        word = words[i]
-        name = word.rsplit("/", 1)[-1]
-        if word in _SHELL_KEYWORDS or re.match(r"^\w+=", word):
-            i += 1
-        elif name in _CMD_PREFIXES:
-            value_opts = _PREFIX_VALUE_OPTS.get(name, frozenset())
-            i += 1
-            while i < len(words) and (words[i].startswith("-") or words[i][:1].isdigit()):
-                i += 2 if words[i] in value_opts else 1
-        elif name == "uv" and words[i + 1 : i + 2] == ["run"]:
-            i += 2
-            while i < len(words) and words[i].startswith("-"):
-                i += 2 if words[i] in _UV_VALUE_OPTS else 1
-        elif name in _INTERPRETERS and i + 1 < len(words):
-            if keep_interpreter:
-                return words[i:]
-            i += 1
-            while i < len(words) and words[i][:1] in ("-", "+"):
-                opt = words[i]
-                if name in _SHELLS and opt in ("-o", "+o", "-O", "+O"):
-                    # ``bash -o noexec`` only parses; other options take a value.
-                    if opt == "-o" and words[i + 1 : i + 2] == ["noexec"]:
-                        return []
-                    i += 2
-                    continue
-                if name in _SHELLS and opt[0] == "-" and not opt.startswith("--") and "n" in opt:
-                    return []  # ``bash -n`` checks syntax without running anything
-                i += 1
-        else:
-            return words[i:]
-    return []
 
 
 def _github_side_write(cmd: str) -> bool:

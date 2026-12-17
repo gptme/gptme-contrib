@@ -28,7 +28,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .agy import native_full_companion
 from .github_refs import ACTION_RANK, extract_transcript_refs, parse_ref
@@ -43,11 +43,28 @@ from .discovery import (
     discover_harness_sessions,
     discover_pi_sessions,
 )
-from .record import SessionRecord
 from .search import SearchResult, Snippet, _extract_summary, citable_session_id
 from .transcript import NormalizedMessage, read_transcript
 
 logger = logging.getLogger(__name__)
+
+
+class IndexRecord(Protocol):
+    """Ledger fields copied onto an indexed session.
+
+    Structural only: ``SessionRecord`` satisfies this, and the index must not
+    import the ledger type (gptme/gptme-contrib#3328).
+    """
+
+    trajectory_path: str | None
+    session_id: str
+    category: str | None
+    outcome: str
+    duration_seconds: int
+    token_count: int | None
+    cost_usd: float | None
+    deliverables: list[str]
+
 
 # Bump whenever the schema, the text rendering or the transcript normalization
 # changes what a stored turn looks like: an index built by another version is
@@ -552,7 +569,7 @@ def _index_file(
     return error is None
 
 
-def _join_records(conn: sqlite3.Connection, records: Iterable[SessionRecord]) -> None:
+def _join_records(conn: sqlite3.Connection, records: Iterable[IndexRecord]) -> None:
     """Copy session-record fields onto indexed sessions, matched by trajectory.
 
     ``records`` is consumed once and may be a stream: only the joined fields of
@@ -609,7 +626,7 @@ def build_index(
     days: int | None = None,
     paths: list[Path] | None = None,
     roots: Mapping[str, Sequence[Path]] | None = None,
-    records: Iterable[SessionRecord] | None = None,
+    records: Iterable[IndexRecord] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
