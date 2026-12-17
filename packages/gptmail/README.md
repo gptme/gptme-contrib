@@ -351,8 +351,11 @@ deliver to the mailbox can send into the session, so pin the transport key with
 `--expect-sender` and register aliases with `--allowed-senders`. An alias saved
 without a harness and session id (an older record) is ignored with a diagnostic;
 re-register it. Claude Code
-sessions need the adapters inbox hooks installed (`inbox.py hook claude-code`) to be
-reachable this way.
+sessions need the adapters inbox hooks installed as `inbox.py hook claude`, and the
+alias registered with `--harness claude`. The hook finds the session's pid by matching
+that name against the harness process name, which is `claude`; installed as
+`hook claude-code` it records no pid, so the session never reads as running and
+nothing is queued.
 
 ## How it works
 
