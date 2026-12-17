@@ -20,6 +20,7 @@ from __future__ import annotations
 import glob as _glob
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -3837,6 +3838,16 @@ def extract_usage_grok(msgs: list[dict]) -> dict:
         raw_stop = record.get("stopReason")
         if isinstance(raw_stop, str) and raw_stop:
             result["stop_reason"] = raw_stop
+        # Grok prices cache reads itself; the record's cost estimate has no xAI
+        # cache rate and would bill them at the full input price (about 10x).
+        reported_cost = record.get("total_cost_usd")
+        if (
+            isinstance(reported_cost, (int, float))
+            and not isinstance(reported_cost, bool)
+            and math.isfinite(reported_cost)
+            and reported_cost >= 0
+        ):
+            result["cost"] = float(reported_cost)
         break
     result.update({field: value for field, value in totals.items() if field in observed})
     if observed:
