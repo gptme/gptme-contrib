@@ -50,11 +50,7 @@ import click
 import yaml
 
 from gptmail.agent_answers import attach_answer_command
-from gptmail.agent_sessions import (
-    attach_session_commands,
-    session_mailbox_name,
-    split_session_address,
-)
+from gptmail.agent_sessions import attach_session_commands
 from gptmail.pull_validation import safe_pull_filename
 from gptmail.communication_utils.state.locks import FileLock
 from gptmail.communication_utils.state.tracking import (
@@ -513,16 +509,9 @@ def _send_lock(transport: AgentTransport, key: str) -> FileLock:
     return FileLock(transport.outbox / ".send-locks" / f"{digest}.lock", timeout=SEND_LOCK_TIMEOUT)
 
 
-def _recent_outbox_duplicate(
-    transport: AgentTransport, to: str, subject: str, session: str | None = None
-) -> str | None:
-    """Return a delivered outbox message to ``to``/``session`` with ``subject`` within the TTL.
-
-    ``session`` is part of the identity: a session-addressed send targets a
-    different mailbox than a plain send, so they must not suppress each other.
-    """
+def _recent_outbox_duplicate(transport: AgentTransport, to: str, subject: str) -> str | None:
+    """Return a delivered outbox message to ``to`` with ``subject`` sent within the TTL."""
     cutoff = time.time() - OUTBOX_DEDUP_TTL
-    want_session = (session or "").strip().lower()
     for path in transport.outbox.glob("*.md"):
         try:
             if path.stat().st_mtime < cutoff:
@@ -532,9 +521,7 @@ def _recent_outbox_duplicate(
         meta = meta_of(path)
         if not meta or meta.get("delivered") is False:
             continue
-        if str(meta.get("to", "")).lower() != to or meta.get("subject") != subject:
-            continue
-        if str(meta.get("to_session") or "").strip().lower() == want_session:
+        if str(meta.get("to", "")).lower() == to and meta.get("subject") == subject:
             return path.name
     return None
 
@@ -1267,31 +1254,23 @@ def send(
         _parse_duration(watch_timeout)  # validate before sending anything
     body = _read_body(content)
     agents = _load_agents()
-    to, session = split_session_address(agents, to)
-    if to == _self_name() and session is None:
+    if to.lower() == _self_name():
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
-    if to not in agents:
+    if to.lower() not in agents:
         click.echo(f"Error: unknown agent '{to}'. Known: {', '.join(agents)}", err=True)
         sys.exit(1)
-    to = _resolve_alias(agents, to)
-    if to == _self_name() and session is None:
+    to = _resolve_alias(agents, to.lower())
+    if to == _self_name():
         click.echo("Error: cannot send a message to yourself.", err=True)
         sys.exit(1)
     mailbox = _normalize_mailbox(mailbox)
-    deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
-    transport = _transport(deliver=deliver, mailbox=mailbox)
+    transport = _transport(deliver=_ssh_deliver(agents, mailbox=mailbox), mailbox=mailbox)
     recipient = to
-    with _send_lock(transport, f"send:{recipient}/{session or ''}|{subject}"):
-        # The outbox records the target session, so the guard covers both plain
-        # and session-addressed sends without suppressing each other.
-        duplicate = (
-            None if force else _recent_outbox_duplicate(transport, recipient, subject, session)
-        )
+    with _send_lock(transport, f"send:{recipient}|{subject}"):
+        duplicate = None if force else _recent_outbox_duplicate(transport, recipient, subject)
         if not duplicate:
-            message_id = transport.send(
-                to, subject, body, reply_expected=not no_reply, to_session=session
-            )
+            message_id = transport.send(to, subject, body, reply_expected=not no_reply)
     if duplicate:
         click.echo(
             f"Skipping: '{subject}' was already sent to {recipient} within the last "
@@ -1309,7 +1288,7 @@ def send(
             err=True,
         )
         sys.exit(1)
-    click.echo(f"Sent to {to.lower()}{f'/{session}' if session else ''}: {subject}")
+    click.echo(f"Sent to {to.lower()}: {subject}")
     if watch_reply:
         _watch_sent_reply(ctx, message_id, recipient, mailbox, watch_timeout, watch_interval)
     elif not no_reply:
@@ -1602,15 +1581,8 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
     mailbox_name, msg_path = resolved
     body = _read_body(content)
     agents = _load_agents()
-    # A message sent to ``agent/session`` records the sender's own mailbox: reply there,
-    # not into the session mailbox it was found in.
-    sent_from = meta_of(msg_path) or {}
-    try:
-        return_mailbox = _normalize_mailbox(str(sent_from.get("mailbox") or mailbox_name))
-    except click.BadParameter:
-        return_mailbox = mailbox_name
     transport = _transport(
-        deliver=_ssh_deliver(agents, mailbox=return_mailbox),
+        deliver=_ssh_deliver(agents, mailbox=mailbox_name),
         mailbox=mailbox_name,
     )
     local_id = msg_path.relative_to(transport.inbox.resolve()).as_posix()

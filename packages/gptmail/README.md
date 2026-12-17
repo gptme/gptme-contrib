@@ -333,9 +333,6 @@ gptmail agent session register review --harness codex --session-id "$SESSION_ID"
   --allowed-senders erik,bob
 gptmail agent sessions                      # aliases, with live/not-running from the registry
 
-# Anyone, local or remote:
-gptmail agent send bob@lab-1/review "Subject" "Body"   # lands in bob's session-review mailbox
-
 # On the receiving host, queue arriving mail into the session's adapters inbox:
 gptmail agent inbox-watch --session review
 ```
@@ -346,8 +343,7 @@ harness's own hook injects it at the next tool boundary or turn end. The adapter
 registry's `allowed_senders` is checked when queuing and again by the hook. If the
 registry does not list the session as running, `inbox-watch` only emits events, as
 before, and nothing is queued. An alias saved without a harness and session id (an
-older record) is ignored with a diagnostic; re-register it. `@host` is a label
-checked against the agent's `host:` in `agents.yaml` when that is set. Claude Code
+older record) is ignored with a diagnostic; re-register it. Claude Code
 sessions need the adapters inbox hooks installed (`inbox.py hook claude-code`) to be
 reachable this way.
 

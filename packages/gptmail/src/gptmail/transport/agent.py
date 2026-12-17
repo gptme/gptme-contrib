@@ -283,7 +283,6 @@ class AgentTransport:
         in_reply_to: str | None = None,
         reply_expected: bool = True,
         session_id: str | None = None,
-        to_session: str | None = None,
         reply_fence: int | None = None,
     ) -> str:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -301,11 +300,6 @@ class AgentTransport:
             # Cross-agent session lineage: a receiver that replies can link its
             # session to this one (reply.in_reply_to -> original.session_id).
             meta["session_id"] = session_id
-        if to_session:
-            # The recipient's session alias (``agent/session`` addressing). Part
-            # of the send-dedup identity: the same subject to two sessions of one
-            # agent is two messages, and a plain send is not a duplicate of either.
-            meta["to_session"] = to_session
         if not reply_expected:
             meta["reply_expected"] = False
         if reply_fence is not None:
@@ -350,7 +344,6 @@ class AgentTransport:
         reply_to: str | None = None,
         references: list[str] | None = None,
         reply_expected: bool = True,
-        to_session: str | None = None,
         reply_fence: int | None = None,
     ) -> str:
         """Write a message to the outbox and (optionally) deliver it.
@@ -359,10 +352,7 @@ class AgentTransport:
         single ``in_reply_to`` link rather than a full ancestor chain, so only
         the immediate parent (``reply_to``) is recorded. ``reply_expected=False``
         marks an informational message that receivers omit from their reply queue.
-        ``to_session`` records the recipient's session alias (``agent/session``
-        addressing) in the outbox record, so the send dedup can tell a session
-        send from a plain send to the same agent. ``reply_fence`` (replies only)
-        carries the cross-host reply-claim epoch.
+        ``reply_fence`` (replies only) carries the cross-host reply-claim epoch.
         Returns the message ID (outbox filename). Requires the workspace secret
         scanner even for local-only sends; raises a payload-free ``ValueError``
         before publication when scanning is unavailable, fails, or blocks.
@@ -376,7 +366,6 @@ class AgentTransport:
             in_reply_to=reply_to,
             reply_expected=reply_expected,
             session_id=current_session_id(),
-            to_session=to_session,
             reply_fence=reply_fence,
         )
         # Local outboxes can be synced independently of the delivery callback.

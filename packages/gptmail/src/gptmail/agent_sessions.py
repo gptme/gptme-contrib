@@ -93,33 +93,6 @@ def session_mailbox_name(session_name: str) -> str:
     return AgentTransport._normalize_mailbox(f"session-{validate_session_name(session_name)}")
 
 
-def split_session_address(
-    agents: dict[str, dict[str, str]], address: str
-) -> tuple[str, str | None]:
-    """Split ``agent[@host][/session]`` into ``(agent, session_name)``.
-
-    ``host`` is a label: when the agent's registry entry sets ``host`` it must
-    match. ``session`` is the recipient's session alias; its messages land in the
-    recipient's ``session-<name>`` mailbox, which that host's
-    ``inbox-watch --session <name>`` queues into the session's adapters inbox.
-    """
-    agent_part, sep, session_part = address.partition("/")
-    session = None
-    if sep:
-        try:
-            session = validate_session_name(session_part)
-        except ValueError as exc:
-            raise click.BadParameter(str(exc), param_hint="TO") from None
-    name, _, host = agent_part.partition("@")
-    name = name.strip().lower()
-    expected = str((agents.get(name) or {}).get("host") or "").strip().lower()
-    if host and expected and host.strip().lower() != expected:
-        raise click.BadParameter(
-            f"agent '{name}' is on host '{expected}', not '{host.strip()}'.", param_hint="TO"
-        )
-    return name, session
-
-
 def parse_allowed_senders(values: Sequence[str] | None) -> list[str] | None:
     """Parse comma-separated and/or repeated ``--allowed-senders`` values.
 
@@ -1028,32 +1001,51 @@ def attach_session_commands(
         allowed_set: set[str] | None = None
         if cli_allowed is not None:
             allowed_set = set(cli_allowed)
-        if normalized_session is not None:
+
+        def _load_registration(*, startup: bool) -> None:
+            """Read the alias registration into ``allowed_set`` / ``adapters_target``.
+
+            Runs at startup and again before every scan, so a re-registered or
+            ``--force``-moved alias and a narrowed ``allowed_senders`` take effect
+            without restarting the watcher. A failure at startup aborts; later it
+            keeps the last good values and warns once.
+            """
+            nonlocal allowed_set, adapters_target
+            assert normalized_session is not None
             try:
                 reg_path = session_file_path(messages_dir, normalized_session)
             except ValueError as exc:
                 raise click.ClickException(
                     f"Invalid session registration path for '{normalized_session}': {exc}"
                 ) from None
-            if reg_path.exists() or reg_path.is_symlink():
-                reg = get_session(messages_dir, normalized_session)
+            if not (reg_path.exists() or reg_path.is_symlink()):
+                return
+            reg = get_session(messages_dir, normalized_session)
+            try:
                 if reg is None:
                     raise click.ClickException(
                         f"Session registration {reg_path} is corrupt or unreadable; "
                         "refusing to watch unrestricted. Fix or unregister the session, "
                         "or pass --allowed-senders explicitly."
                     )
+                new_allowed = allowed_set
                 if cli_allowed is None:
                     try:
-                        allowed_set = _extract_registration_allowed_senders(reg, reg_path)
+                        new_allowed = _extract_registration_allowed_senders(reg, reg_path)
                     except ValueError as exc:
                         raise click.ClickException(
                             f"{exc} Refusing to watch unrestricted; fix or unregister the "
                             "session, or pass --allowed-senders explicitly."
                         ) from None
-                adapters_target = alias_target(reg)
-                if adapters_target is None:
-                    click.echo(legacy_diagnostic(normalized_session), err=True)
+            except click.ClickException as exc:
+                if startup:
+                    raise
+                _warn_once("reload", f"{exc.message} Keeping the previous registration.")
+                return
+            allowed_set = new_allowed
+            adapters_target = alias_target(reg)
+            if adapters_target is None and startup:
+                click.echo(legacy_diagnostic(normalized_session), err=True)
 
         inbox_dir = AgentTransport.mailbox_dir(messages_dir, target_mailbox) / "inbox"
         deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
@@ -1069,6 +1061,9 @@ def attach_session_commands(
             if key not in warned:
                 warned.add(key)
                 click.echo(text, err=True)
+
+        if normalized_session is not None:
+            _load_registration(startup=True)
 
         def _queue(event: dict[str, Any]) -> bool:
             """Queue ``event`` in the aliased session's adapters inbox.
@@ -1126,6 +1121,8 @@ def attach_session_commands(
                     awaiting_live.pop(msg_id, None)
 
         def _emit_events() -> bool:
+            if normalized_session is not None:
+                _load_registration(startup=False)
             _queue_pending()
             events = scan_unread_messages(
                 inbox_dir,
