@@ -437,3 +437,44 @@ def test_provider_error_and_failed_tool_are_errors() -> None:
     assert signals["error_count"] == 2
     assert signals["provider_errors"] == ["provider failed"]
     assert signals["stop_reason"] == "error"
+
+
+def test_pi_commit_with_git_global_options_is_detected() -> None:
+    records = [
+        _header(),
+        {
+            "type": "message",
+            "id": "call",
+            "parentId": None,
+            "timestamp": "2026-08-31T12:00:02Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "id": "c1",
+                        "name": "bash",
+                        "arguments": {"command": 'git -c user.name=Bob commit -m "fix: x"'},
+                    }
+                ],
+                "provider": "xai",
+                "model": "grok-4.6",
+                "usage": _usage(1),
+                "stopReason": "toolUse",
+            },
+        },
+        {
+            "type": "message",
+            "id": "res",
+            "parentId": "call",
+            "timestamp": "2026-08-31T12:00:03Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "c1",
+                "toolName": "bash",
+                "content": [{"type": "text", "text": "[topic 1a2b3c4] fix: x\n"}],
+                "isError": False,
+            },
+        },
+    ]
+    assert extract_signals_pi(records)["git_commits"] == ["fix: x (1a2b3c4)"]

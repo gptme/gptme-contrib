@@ -473,7 +473,27 @@ def _shell_c_script(segment: str) -> str | None:
 # Tracked separately from gh_interactions because PR submission is higher-value
 # work that should boost the session grade comparable to a real commit.
 # `safe-pr-create.sh` wraps `gh pr create` and prints its PR URL.
-_PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b|\bsafe-pr-create\.sh\b")
+_PR_CREATE_CMD_RE = re.compile(r"\bgh\s+pr\s+create\b")
+_PR_CREATE_WRAPPER = "safe-pr-create.sh"
+
+
+def _runs_pr_create_wrapper(cmd: str) -> bool:
+    """Whether a segment *runs* ``safe-pr-create.sh`` (not merely names it).
+
+    ``git add scripts/github/safe-pr-create.sh`` or ``bash -n .../safe-pr-create.sh``
+    mention the file without opening a PR, so the name must be the program
+    (``_command_words`` skips ``bash``/``env``/``timeout`` prefixes).
+    """
+    for segment in _split_shell_segments(_strip_heredoc_bodies(cmd)):
+        words = _command_words(segment)
+        if words and words[0].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
+            return True
+    return False
+
+
+def _is_pr_create_command(cmd: str) -> bool:
+    return _PR_CREATE_CMD_RE.search(cmd) is not None or _runs_pr_create_wrapper(cmd)
+
 
 # Regex for gh issue close command detection (from Bash input).
 # Tracks explicit issue closures as a forward-progress signal (blocker removal).
@@ -808,8 +828,14 @@ def _has_pr_create_command(command: str) -> bool:
         tokens = list(lexer)
     except ValueError:
         return False
-    for index in range(len(tokens) - 2):
-        if tokens[index : index + 3] != ["gh", "pr", "create"]:
+    for pos in range(len(tokens)):
+        if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
+            index, width = pos, 3
+        elif tokens[pos].rsplit("/", 1)[-1] == _PR_CREATE_WRAPPER:
+            # ``bash /path/safe-pr-create.sh`` starts at the interpreter.
+            index = pos - 1 if pos and tokens[pos - 1] in ("bash", "sh") else pos
+            width = pos - index + 1
+        else:
             continue
         # Only a silent directory change may precede creation. Arbitrary prior
         # commands can print existing PR URLs into the same successful result.
@@ -821,7 +847,7 @@ def _has_pr_create_command(command: str) -> bool:
             and prefix[2] in (";", "&&", "\n")
         ):
             continue
-        end = index + 3
+        end = index + width
         while end < len(tokens) and tokens[end].strip("\n") not in ("", ";", "&&", "||", "|", ")"):
             end += 1
         if "--dry-run" not in tokens[index:end] and all(
@@ -1496,7 +1522,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                     # Track PR creation commands for output-side URL detection.
                     # gh pr create does not appear in _GH_INTERACTION_RE intentionally —
                     # it's a higher-value signal tracked separately as prs_submitted.
-                    if _PR_CREATE_CMD_RE.search(cmd):
+                    if _is_pr_create_command(cmd):
                         if tool_id:  # guard against empty tool_id
                             _pr_create_pending[tool_id] = {
                                 "cwd": command_cwd,
@@ -3444,9 +3470,7 @@ def extract_signals_pi(msgs: list[dict]) -> dict:
             if result_tool != "bash":
                 continue
             command = result_arguments.get("command")
-            if not isinstance(command, str) or not re.search(
-                r"(?:^|[;&|]\s*)git(?:-safe)?(?:-commit|\s+commit)\b", command
-            ):
+            if not isinstance(command, str) or not _COMMIT_CMD_RE.search(command):
                 continue
             output = pi_content_text(message.get("content"))
             for commit_match in _COMMIT_RE.finditer(output[:8000]):
@@ -3638,7 +3662,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     def _scan_command_output(command: str, output_text: str) -> None:
         if not command or not output_text:
             return
-        if "git commit" in command or "git-safe-commit" in command:
+        if _COMMIT_CMD_RE.search(command):
             for commit_match in _COMMIT_RE.finditer(output_text):
                 commit_value = f"{commit_match.group(1)} {commit_match.group(2).strip()}"
                 if commit_value not in git_commits:
@@ -3760,7 +3784,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     # ~/.grok/sessions/.../terminal/).
     for task in background_tasks.values():
         command = task.get("command", "")
-        if "git commit" not in command and "git-safe-commit" not in command:
+        if not _COMMIT_CMD_RE.search(command):
             continue
         output_file = task.get("output_file", "")
         if output_file:

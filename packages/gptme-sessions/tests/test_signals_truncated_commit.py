@@ -7,7 +7,9 @@ nothing, and the heredoc write is not a Write-tool call. Both used to grade at
 the 0.25 floor even though the session committed and pushed.
 """
 
-from gptme_sessions.signals import extract_signals_cc, grade_signals
+import pytest
+
+from gptme_sessions.signals import _has_pr_create_command, extract_signals_cc, grade_signals
 
 
 def _bash(
@@ -354,3 +356,48 @@ def test_safe_pr_create_wrapper_counts_as_pr_submission():
     result = "https://github.com/gptme/gptme/pull/5891\n"
     signals = extract_signals_cc(_bash("t2", cmd, result, cwd="/tmp/worktrees/gptme-perf"))
     assert signals["prs_submitted"] == ["PR #5891"]
+
+
+_WRAPPER = "/home/bob/bob/scripts/github/safe-pr-create.sh"
+
+
+@pytest.mark.parametrize(
+    "cmd,result",
+    [
+        (f"git add {_WRAPPER}", ""),
+        (f"chmod +x {_WRAPPER}", ""),
+        (f"bash -n {_WRAPPER}", ""),
+        (f"cat {_WRAPPER}", "# opens https://github.com/gptme/gptme/pull/5891\n"),
+        (f"grep -n url {_WRAPPER}", "https://github.com/gptme/gptme/pull/5891\n"),
+    ],
+)
+def test_naming_safe_pr_create_wrapper_is_not_a_pr_submission(cmd, result):
+    signals = extract_signals_cc(_bash("t3", cmd, result, cwd="/home/bob/bob"))
+    assert signals["prs_submitted"] == []
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"bash {_WRAPPER} --repo gptme/gptme --title t",
+        f"cd /tmp/worktrees/x && bash {_WRAPPER} --repo gptme/gptme --title t",
+        f"{_WRAPPER} --repo gptme/gptme --title t",
+        "gh pr create --repo gptme/gptme --title t",
+    ],
+)
+def test_has_pr_create_command_accepts_wrapper_for_gptme_and_codex(cmd):
+    assert _has_pr_create_command(cmd)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"git add {_WRAPPER}",
+        f"cat {_WRAPPER}",
+        f"bash -n {_WRAPPER}",
+        f"bash {_WRAPPER} --repo gptme/gptme --dry-run",
+        f"bash {_WRAPPER} --repo gptme/gptme && gh pr view 1",
+    ],
+)
+def test_has_pr_create_command_rejects_non_creating_wrapper_mentions(cmd):
+    assert not _has_pr_create_command(cmd)
