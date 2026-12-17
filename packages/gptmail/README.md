@@ -321,6 +321,32 @@ shared-login SSH consumers are `scripts/monitoring/agent-census.sh`,
 `scripts/monitoring/proxmox-vm-health.py`. The operator owns deployment and revoking
 the old key; do not repoint monitoring credentials at a mail key.
 
+## Addressing a running session
+
+A name can stand for one running harness session. The host-wide
+[`gptme-session-adapters`](../gptme-session-adapters/README.md) registry owns session
+identity and liveness; gptmail stores only the alias and reads the registry.
+
+```sh
+# In the session (or by whoever knows its harness and id):
+gptmail agent session register review --harness codex --session-id "$SESSION_ID" \
+  --allowed-senders erik,bob
+gptmail agent sessions                      # aliases, with live/not-running from the registry
+
+# On the receiving host, queue arriving mail into the session's adapters inbox:
+gptmail agent inbox-watch --session review
+```
+
+`inbox-watch --session` writes each unread message, wrapped in the untrusted-peer
+warning, as a version-1 adapters inbox file and marks the mailbox copy read; the
+harness's own hook injects it at the next tool boundary or turn end. The adapters
+registry's `allowed_senders` is checked when queuing and again by the hook. If the
+registry does not list the session as running, `inbox-watch` only emits events, as
+before, and nothing is queued. An alias saved without a harness and session id (an
+older record) is ignored with a diagnostic; re-register it. Claude Code
+sessions need the adapters inbox hooks installed (`inbox.py hook claude-code`) to be
+reachable this way.
+
 ## How it works
 
 ### Email workspace layout
