@@ -731,6 +731,8 @@ def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
             continue
         redirect = _OUTPUT_REDIRECT.match(arg)
         if redirect:
+            if "<" in redirect.group(1):  # `2>/dev/null<file` also redirects stdin
+                return False
             # `2> file` carries its target in the next token.
             i += 1 if redirect.group(1) else 2
             continue

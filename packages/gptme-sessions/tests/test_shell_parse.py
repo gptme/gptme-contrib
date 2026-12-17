@@ -352,6 +352,7 @@ class TestHasPrCreateCommandTrimmerFileOperands:
             ("gh pr create --title x --body y | head -n 5 >>/tmp/out.log", True),
             ("gh pr create --title x --body y | cat > /tmp/out.log", True),
             ("gh pr create --title x --body y | tail -3 < saved-output.txt", False),
+            ("gh pr create --title x --body y | cat 2>/dev/null<saved-output.txt", False),
             ("gh pr create --title x --body y | tail -3 saved.txt 2>/dev/null", False),
             # File operands break stdin provenance (P1 finding on #3348)
             ("safe-pr-create.sh --repo org/repo --title x | cat saved-output.txt", False),
