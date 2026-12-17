@@ -709,6 +709,15 @@ def _push_ref_actions(
         git_args and (not refspecs or bare) and _config_forces_push(git_args, remote)
     )
     if not (forced or config_forces):
+        # When git config cannot be read (e.g. tainted GIT_DIR or unresolved
+        # directory), a push without explicit ``src:dst`` refspecs could still
+        # be forced by ``remote.<name>.mirror`` or ``remote.<name>.push``.
+        if (
+            git_args is None
+            and (not refspecs or bare)
+            and not (not refspecs and flags & {"--tags"})
+        ):
+            return [(_REFS_KEY, unresolved)]
         return []
     if _pushes_every_branch(flags):
         return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
