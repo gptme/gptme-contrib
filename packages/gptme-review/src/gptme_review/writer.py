@@ -2496,10 +2496,12 @@ def build_disposition_rows(
         if prior_rows:
             # A resolved, outdated thread does not cover a fresh finding that
             # collided on `fp` (gptme/gptme-cloud#1712). Marker findings carry
-            # only fp/severity (no line), so this cannot compare lines:
+            # only fp/severity (no line), so lines cannot be compared;
             # `reconcile_inline_threads` never matches a current finding to an
-            # outdated thread, hence one never anchors a current finding.
-            covered = any(
+            # outdated thread. Exception: a fingerprint in `auto_resolved` is a
+            # reopened hold `retain_reopened_holds` kept under its own thread,
+            # so that thread (and its disposition) is the finding's anchor.
+            covered = fp in auto_resolved or any(
                 not (r.get("isResolved") and r.get("isOutdated")) for r in prior_rows
             )
             if covered:

@@ -294,3 +294,32 @@ def test_shared_fingerprint_does_not_inherit_disposition_from_outdated_thread():
     )
     assert core.disposition_verdict(rows_open) == "Not safe to merge — 1 P2 open"
     assert any(r["blocking"] and r["line"] == 85 for r in rows_open)
+
+
+def test_reopened_hold_disposed_on_outdated_thread_stays_covered():
+    """A reopened hold (fp in auto_resolved) that is then disposed and resolved
+    on a thread whose lines changed is the finding's own anchor, not a collision."""
+    w = writer.bind_io(SimpleNamespace(MARKER_NAMESPACE="test-review"))
+    entry = core.suppression_entry(_CLOUD_1712_OUTBOUND)
+    fp = entry["fp"]
+    thread = {
+        "id": "thread-110",
+        "isResolved": True,
+        "isOutdated": True,
+        "replyCount": 1,
+        "body": (
+            f"{w.inline_finding_marker()}\n"
+            f"<!-- test-review-fp {json.dumps(entry)} -->\n"
+            f"⚠️ **P2** — {_CLOUD_1712_OUTBOUND['body']}"
+        ),
+    }
+    dispositions = {fp: {"fp": fp, "reason": "fixed", "sha": "797a5faa"}}
+    rows = w.build_disposition_rows(
+        [thread],
+        dispositions,
+        [{"fp": fp, "severity": "P2"}],
+        auto_resolved={fp},
+    )
+    assert len(rows) == 1
+    assert not rows[0]["blocking"]
+    assert rows[0]["disposition"] == dispositions[fp]
