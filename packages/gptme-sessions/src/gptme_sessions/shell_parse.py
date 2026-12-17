@@ -749,6 +749,17 @@ def _trimmer_uses_stdin_only(trimmer: str, args: list[str]) -> bool:
     return True
 
 
+def _raw_tokens(command: str) -> list[str]:
+    """Tokens with quotes and backslashes kept, to tell a quoted ``'>f'`` from a redirect."""
+    try:
+        lexer = shlex.shlex(command, posix=False, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return []
+
+
 def has_pr_create_command(command: str) -> bool:
     """Conservatively recognize ``gh pr create`` or ``safe-pr-create.sh`` as the final command.
 
@@ -765,6 +776,11 @@ def has_pr_create_command(command: str) -> bool:
     # A real heredoc is an unquoted `<<WORD` token; `--body "$(cat <<'EOF'...)"` is one quoted token.
     if any(token.startswith("<<") for token in tokens):
         return False
+    # posix=True strips quotes, so `cat '>f'` (file operand) looks like `cat >f`
+    # (redirect). Judge trimmer arguments on the quote-preserving tokens.
+    raw = _raw_tokens(command)
+    if len(raw) != len(tokens):
+        raw = tokens
     for pos in range(len(tokens)):
         if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
             index, width = pos, 3
@@ -797,7 +813,7 @@ def has_pr_create_command(command: str) -> bool:
                 trimmer_end < len(tokens) and tokens[trimmer_end].strip("\n") not in _CMD_BOUNDARIES
             ):
                 trimmer_end += 1  # the trimmer's own arguments
-            if _trimmer_uses_stdin_only(trimmer, tokens[end + 2 : trimmer_end]):
+            if _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
                 rest = tokens[trimmer_end:]
         if "--dry-run" not in tokens[index:cmd_end] and all(
             not token.strip(";\n") for token in rest

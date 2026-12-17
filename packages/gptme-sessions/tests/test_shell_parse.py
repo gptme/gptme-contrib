@@ -368,6 +368,11 @@ class TestHasPrCreateCommandTrimmerFileOperands:
                 False,
             ),
             ("gh pr create --title x --body y | cat saved-output.txt", False),
+            # Quoted/escaped `>` is a file operand, not a redirect (AI review on #3360)
+            ("safe-pr-create.sh --repo org/repo --title x | cat '>prev-run.txt'", False),
+            ('safe-pr-create.sh --repo org/repo --title x | cat ">prev-run.txt"', False),
+            ("safe-pr-create.sh --repo org/repo --title x | tail -3 \\>prev.txt", False),
+            ("safe-pr-create.sh --repo org/repo --title 'a b' | tail -3 2>/dev/null", True),
         ],
     )
     def test_trimmer_stdin_provenance(self, cmd, expected):
