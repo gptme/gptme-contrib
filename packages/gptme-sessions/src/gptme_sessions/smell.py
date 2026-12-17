@@ -27,7 +27,6 @@ texts of different lengths.
 
 from __future__ import annotations
 
-import bisect
 import math
 import re
 from pathlib import Path
@@ -214,10 +213,16 @@ _ABBREVIATIONS = frozenset(
 # Markdown structure dropped before prose sentence analysis so bullet lists,
 # headings, blockquotes, and table rows don't masquerade as clipped sentences.
 _NON_PROSE_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\|)")
+# The subset of those that can hold further paragraphs after a blank line.
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s)")
 # A fence opens with 3+ backticks or tildes and only closes with the same
 # character and at least the same length, so tilde fences and four-backtick
 # examples are honoured (a shorter inner fence does not end the outer block).
-_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+# The closing line must be the marker alone: "```python" inside a ```text block
+# is content, not a close. A backtick fence's info string cannot contain
+# backticks, so a line starting with an inline ```span``` opens nothing.
+_FENCE = re.compile(r"^\s*(`{3,}(?=[^`]*$)|~{3,})")
+_FENCE_CLOSE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 
 
 def _ends_with_abbreviation(sentence: str) -> bool:
@@ -244,41 +249,53 @@ def _prose_blocks(text: str) -> list[list[str]]:
     """Split text into blocks of contiguous prose lines.
 
     Code fences (backtick or tilde, any length), headings, list items (with
-    their indented continuation lines), blockquotes, tables and blank lines end
-    a block. Cadence streaks do not
-    cross a block boundary: a heading-separated journal where every section is
-    one sentence must not read as one run of clipped sentences.
+    their indented continuation lines and paragraphs), blockquotes, tables and
+    blank lines end a block. Cadence streaks do not cross a block boundary: a
+    heading-separated journal where every section is one sentence must not read
+    as one run of clipped sentences.
     """
     blocks: list[list[str]] = []
     current: list[str] = []
     fence: tuple[str, int] | None = None
-    in_item = False  # inside a list item / quote: indented lines continue it
+    # Indented lines right after a list item, quote, heading or table continue
+    # it, up to a blank line. A list item also owns later paragraphs that are
+    # indented further than its marker.
+    in_block = False
+    item_col: int | None = None  # marker column of the outermost open item
     for line in text.splitlines():
         stripped = line.strip()
-        fence_match = _FENCE.match(line)
         if fence is not None:
-            if (
-                fence_match
-                and fence_match.group(1)[0] == fence[0]
-                and len(fence_match.group(1)) >= fence[1]
-            ):
+            close = _FENCE_CLOSE.match(line)
+            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= fence[1]:
                 fence = None
             continue
+        fence_match = _FENCE.match(line)
+        indent = len(line) - len(line.lstrip(" \t"))
+        outside_item = item_col is not None and indent <= item_col
         if fence_match:
             fence = (fence_match.group(1)[0], len(fence_match.group(1)))
             if current:
                 blocks.append(current)
                 current = []
+            if not indent:
+                in_block = False
+            if outside_item:
+                item_col = None
             continue
         if not stripped or _NON_PROSE_LINE.match(line):
             if current:
                 blocks.append(current)
                 current = []
-            in_item = bool(stripped)
+            in_block = bool(stripped)
+            if _LIST_ITEM.match(line):
+                item_col = indent if item_col is None else min(item_col, indent)
+            elif stripped and outside_item:
+                item_col = None
             continue
-        if in_item and line[0] in " \t":
-            continue  # hard-wrapped continuation of the previous list item
-        in_item = False
+        if indent and (in_block or (item_col is not None and not outside_item)):
+            continue  # continuation of the previous list item or quote
+        in_block = False
+        item_col = None
         current.append(stripped)
     if current:
         blocks.append(current)
@@ -348,41 +365,33 @@ def _count_pattern_hits(text: str) -> list[tuple[str, str, int, int]]:
                 continue
             spans.append((-weight, -(end - start), start, end, cat, label))
 
-    # Kept spans sorted by start, with the furthest end seen so far in the
-    # prefix, so "is this span nested?" is a bisect instead of a scan over every
-    # kept match (long repetitive journals used to cost O(M^2)).
-    starts: list[int] = []
-    ends: list[int] = []
-    prefix_max_end: list[int] = []
+    # Sweep in start order (longer, then stronger, first), so every span that
+    # could contain this one has already been kept or dropped. Only kept spans
+    # still open at the sweep point can contain anything, and matches of one
+    # pattern never overlap, so there are at most len(_COMPILED) of them: long
+    # repetitive journals stay O(M log M).
+    open_kept: list[tuple[int, int, str]] = []  # (end, weight, lowercased text)
     counts: dict[tuple[str, str, int], int] = {}
 
-    def nested_in_kept(start: int, end: int) -> bool:
-        idx = bisect.bisect_right(starts, start)
-        if idx == 0 or prefix_max_end[idx - 1] < end:
-            return False
-        inner = text[start:end].lower()
-        # Containers are rare; walk back through the ones that span this match.
-        for j in range(idx - 1, -1, -1):
-            if ends[j] < end:
-                continue
-            outer = text[starts[j] : ends[j]].lower()
-            if outer.startswith(inner) or outer.endswith(inner):
-                return True
-        return False
+    def sweep_order(span: tuple[int, int, int, int, str, str]) -> tuple:
+        neg_weight, neg_len, start, _end, cat, label = span
+        return start, neg_len, neg_weight, cat, label
 
-    # Strongest first (higher weight, then longer span), so containment keeps the
-    # strongest match even when the weaker one is the outer phrase.
-    for neg_weight, _neg_len, start, end, cat, label in sorted(spans):
-        if nested_in_kept(start, end):
+    for neg_weight, _neg_len, start, end, cat, label in sorted(spans, key=sweep_order):
+        weight = -neg_weight
+        open_kept = [kept for kept in open_kept if kept[0] > start]
+        inner = text[start:end].lower()
+        # Only an equal or stronger container absorbs a match: a weaker outer
+        # phrase does not cancel the stronger tell inside it.
+        if any(
+            kept_end >= end
+            and kept_weight >= weight
+            and (outer.startswith(inner) or outer.endswith(inner))
+            for kept_end, kept_weight, outer in open_kept
+        ):
             continue  # same tell charged twice under a longer variant
-        pos = bisect.bisect_left(starts, start)
-        starts.insert(pos, start)
-        ends.insert(pos, end)
-        prefix_max_end.insert(pos, max(end, prefix_max_end[pos - 1] if pos else end))
-        # Later entries' prefix max may now be stale; repair the suffix.
-        for j in range(pos + 1, len(prefix_max_end)):
-            prefix_max_end[j] = max(prefix_max_end[j], prefix_max_end[j - 1])
-        key = (cat, label, -neg_weight)
+        open_kept.append((end, weight, inner))
+        key = (cat, label, weight)
         counts[key] = counts.get(key, 0) + 1
 
     ordered: list[tuple[str, str, int, int]] = []
