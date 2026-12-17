@@ -803,6 +803,9 @@ def _resolve_merge_shas(pr_merges: list[str], pr_context: dict[int, str]) -> lis
     return shas
 
 
+_PR_ALREADY_EXISTS_RE = re.compile(r"a pull request .*already exists")
+
+
 def _record_created_prs(
     output: str,
     tool_name: str,
@@ -810,7 +813,13 @@ def _record_created_prs(
     pr_urls: list[str],
     detail_by_value: dict[str, dict[str, object]],
 ) -> None:
-    """Record URL-only success lines, not URLs quoted in errors or PR bodies."""
+    """Record URL-only success lines, not URLs quoted in errors or PR bodies.
+
+    gh prints an existing PR's URL on its own line after "a pull request ...
+    already exists:", and a wrapper can relay that and still exit 0.
+    """
+    if _PR_ALREADY_EXISTS_RE.search(output):
+        return
     for line in output.splitlines():
         match = _PR_CREATE_URL_REPO_RE.fullmatch(line.strip())
         if match is None or match.group(0) in pr_urls:
@@ -1811,7 +1820,7 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                                 m
                                 for line in result_str.splitlines()
                                 if (m := _PR_CREATE_URL_REPO_RE.fullmatch(line.strip()))
-                                and not re.search(r"a pull request .*already exists", result_str)
+                                and not _PR_ALREADY_EXISTS_RE.search(result_str)
                             ),
                             None,
                         )
