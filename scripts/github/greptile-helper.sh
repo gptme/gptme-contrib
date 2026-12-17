@@ -697,11 +697,13 @@ _needs_re_review() {
 }
 
 # --- Helper: check our last trigger comment + its reactions ---
-# Returns: "none" | "in-progress" | "stale" | "stale-acked"
+# Returns: "none" | "in-progress" | "stale" | "stale-acked" | "capped"
 # "in-progress"  = recent trigger (< 15min), or Greptile acked it within ACK_GRACE_SECONDS and hasn't reviewed yet
 # "stale"        = trigger was never acked by Greptile; old (> TRIGGER_GRACE_SECONDS). Apply no-new-commit guard.
 # "stale-acked"  = Greptile acked our trigger but never posted a review after ACK_GRACE_SECONDS. Truly stuck;
 #                  callers should bypass the no-new-commit guard to unstick it.
+# "capped"       = would be stale or stale-acked, but this review cycle already used MAX_RE_TRIGGERS.
+#                  Never trigger again; nothing is running, so callers must not wait either.
 _our_trigger_status() {
     local review_cutoff="${1:-}"
 
@@ -786,9 +788,12 @@ _our_trigger_status() {
     # Max-retries guard: if we've already triggered N times since the last Greptile review
     # without a new review landing, stop retrying. Prevents infinite loops when Greptile
     # acks (reacts with +1) but never posts a review (e.g., gptme#1651: 7 triggers, 0 reviews).
+    # The grace checks below still apply first: the newest trigger may really be in flight.
+    # Once they expire this is "capped", not "in-progress", or merge gates wait forever
+    # for a review that nobody is running (gptme-contrib#3334).
+    local capped=0
     if [ -n "$review_cutoff" ] && [ "${count_since_review:-0}" -ge "${MAX_RE_TRIGGERS:-3}" ]; then
-        echo "in-progress"
-        return 0
+        capped=1
     fi
 
     # Check age of trigger comment
@@ -815,12 +820,16 @@ _our_trigger_status() {
         if [ "${comment_age_seconds:-9999}" -lt "$ACK_GRACE_SECONDS" ]; then
             # Greptile acked and review is still in progress (within 2h grace window).
             echo "in-progress"
+        elif [ "$capped" -eq 1 ]; then
+            echo "capped"
         else
             # Greptile acked our trigger (👀/+1) but never posted a review after a long
             # wait — truly stuck. Return "stale-acked" so callers can bypass the
             # no-new-commit guard and re-trigger to unstick it.
             echo "stale-acked"
         fi
+    elif [ "$capped" -eq 1 ]; then
+        echo "capped"
     else
         # Greptile never acked this trigger. Return plain "stale" so callers still
         # apply the no-new-commit guard — only re-trigger if a new commit exists.
@@ -910,6 +919,10 @@ check)
             if [ "$trigger_status" = "in-progress" ]; then
                 exit 1  # Re-review trigger in-flight
             fi
+            if [ "$trigger_status" = "capped" ]; then
+                echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Skipping." >&2
+                exit 2  # Ceiling hit — skip
+            fi
             # Root guard: no new commit since our last in-cycle trigger → not safe to trigger.
             # ONLY bypass for "stale-acked" (Greptile acked but never reviewed = truly stuck).
             # "stale" (never acked) must NOT bypass this guard: re-trigger only with new commits.
@@ -973,6 +986,10 @@ trigger)
             trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
             if [ "$trigger_status" = "in-progress" ]; then
                 echo "  [greptile] Re-review trigger in-flight on $REPO#$PR_NUMBER. Skipping."
+                exit 0
+            fi
+            if [ "$trigger_status" = "capped" ]; then
+                echo "  [greptile] BACKOFF: $REPO#$PR_NUMBER used all $MAX_RE_TRIGGERS triggers since the last review. Not re-triggering."
                 exit 0
             fi
             # ROOT GUARD: never re-review without a new commit since OUR last in-cycle trigger.
@@ -1180,6 +1197,8 @@ status)
                 trigger_status=$(_our_trigger_status "$reviewed_at" || echo "in-progress")
                 if [ "$trigger_status" = "in-progress" ]; then
                     echo "in-progress"
+                elif [ "$trigger_status" = "capped" ]; then
+                    echo "backoff"
                 # Root guard: no new commit since our last in-cycle trigger → report as up-to-date.
                 # Exception: stale-acked means Greptile acked but never reviewed → needs-re-review.
                 # "stale-acked" is the internal name; the status command normalizes it to "stale"
