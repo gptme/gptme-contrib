@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import subprocess
 from pathlib import Path
@@ -99,15 +100,17 @@ def test_invalid_date_and_path_name_fail(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("*.md"))
 
 
-def _claude_session(tmp_path: Path, first_ts: str) -> dict[str, str]:
+def _claude_session(
+    tmp_path: Path, first_ts: str, later: list[str] | None = None
+) -> dict[str, str]:
+    """A fake transcript: a record without a timestamp, then `first_ts` and `later`."""
     sid = "0f0f0f0f-1111-2222-3333-444444444444"
     proj = tmp_path / "claude" / "projects" / "-home-x"
     proj.mkdir(parents=True)
-    (proj / f"{sid}.jsonl").write_text(
-        '{"type": "summary"}\n'
-        f'{{"type": "user", "timestamp": "{first_ts}"}}\n'
-        '{"type": "assistant", "timestamp": "2026-12-18T09:00:00.000Z"}\n'
-    )
+    lines = ['{"type": "summary"}']
+    for ts in [first_ts, *(later or [])]:
+        lines.append(f'{{"type": "user", "timestamp": "{ts}"}}')
+    (proj / f"{sid}.jsonl").write_text("\n".join(lines) + "\n")
     return {
         "CLAUDE_CODE_SESSION_ID": sid,
         "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
@@ -153,5 +156,34 @@ def test_missing_transcript_falls_back_to_today(tmp_path: Path) -> None:
         CLAUDE_CODE_SESSION_ID="nope",
         CLAUDE_CONFIG_DIR=str(tmp_path / "none"),
     )
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     assert result.returncode == 0, result.stderr
-    assert len(list((tmp_path / "j").rglob("x.md"))) == 1
+    assert (tmp_path / "j" / today / "x.md").exists()
+
+
+def test_resumed_session_dates_by_the_resume(tmp_path: Path) -> None:
+    env = _claude_session(
+        tmp_path,
+        "2026-12-01T10:00:00.000Z",
+        later=[
+            "2026-12-01T12:00:00.000Z",
+            "2026-12-17T18:07:00.000Z",
+            "2026-12-17T19:00:00.000Z",
+        ],
+    )
+    result = run_helper(tmp_path / "j", "resumed", **env)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "j" / "2026-12-17" / "resumed.md").exists()
+
+
+def test_overnight_session_keeps_its_start(tmp_path: Path) -> None:
+    env = _claude_session(
+        tmp_path,
+        "2026-12-16T22:00:00.000Z",
+        later=["2026-12-16T23:30:00.000Z", "2026-12-17T01:10:00.000Z"],
+    )
+    result = run_helper(tmp_path / "j", "overnight", **env)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "j" / "2026-12-16" / "overnight.md").exists()

@@ -17,36 +17,50 @@ unknown) and exits, so wrappers can put the same value in their own metadata.
 Environment:
   JOURNAL_STARTED  ISO-8601 timestamp for when the work began. Its date is used.
                    Unset (and no JOURNAL_DATE): taken from the harness session
-                   when known (Claude Code: first record of the transcript of
-                   CLAUDE_CODE_SESSION_ID), so a session that crossed midnight or
-                   was resumed is still filed under the day it started.
+                   when known (Claude Code: the CLAUDE_CODE_SESSION_ID transcript,
+                   start of its latest stretch of activity), so a session that
+                   crossed midnight is filed under the day it started and one
+                   resumed days later under the day of the resume.
+  JOURNAL_SESSION_GAP_H  Idle hours that start a new stretch (default 6).
   JOURNAL_DATE     Explicit work date (YYYY-MM-DD). Must agree with STARTED.
   JOURNAL_ROOT     Journal directory (default: <git root>/journal).
   CLAUDE_CONFIG_DIR  Claude Code config dir (default: ~/.claude).
 EOF
 }
 
-# Start of the current harness session as local ISO-8601, or nothing.
+# Start of the current stretch of the harness session as local ISO-8601, or nothing.
+# A stretch ends at a gap of more than JOURNAL_SESSION_GAP_H hours (default 6) between
+# transcript records: an overnight session keeps its start, while one resumed days later
+# is dated by the resume, not by when the transcript was first created.
 session_started() {
     [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]] || return 0
     local transcript
     transcript=$(compgen -G "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${CLAUDE_CODE_SESSION_ID}.jsonl" | head -n 1) || true
     [[ -n "$transcript" ]] || return 0
-    python3 - "$transcript" <<'PY' 2>/dev/null || true
+    python3 - "$transcript" "${JOURNAL_SESSION_GAP_H:-6}" <<'PY' 2>/dev/null || true
 import datetime
-import json
+import re
 import sys
 
-with open(sys.argv[1]) as f:
+TS = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
+gap = datetime.timedelta(hours=float(sys.argv[2]))
+start = prev = None
+with open(sys.argv[1], errors="replace") as f:
     for line in f:
-        try:
-            ts = json.loads(line).get("timestamp")
-        except (ValueError, AttributeError):
+        m = TS.search(line)
+        if not m:
             continue
-        if isinstance(ts, str) and ts:
-            d = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
-            print(d.astimezone().isoformat(timespec="minutes"))
-            break
+        try:
+            t = datetime.datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if t.tzinfo is None:
+            continue
+        if start is None or t - prev > gap:
+            start = t
+        prev = max(prev, t) if prev else t
+if start:
+    print(start.astimezone().isoformat(timespec="minutes"))
 PY
 }
 
