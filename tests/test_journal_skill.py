@@ -187,3 +187,38 @@ def test_overnight_session_keeps_its_start(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "j" / "2026-12-16" / "overnight.md").exists()
+
+
+def test_nested_timestamps_in_tool_input_are_ignored(tmp_path: Path) -> None:
+    env = _claude_session(tmp_path, "2026-12-16T10:00:00.000Z")
+    transcript = next((tmp_path / "claude" / "projects").rglob("*.jsonl"))
+    with transcript.open("a") as f:
+        # Nested object serialized before the record's own top-level timestamp.
+        f.write(
+            '{"message": {"content": [{"type": "tool_use", "input": '
+            '{"timestamp": "2026-12-30T09:00:00Z"}}]}, '
+            '"timestamp": "2026-12-16T11:00:00.000Z"}\n'
+        )
+    result = run_helper(tmp_path / "j", "nested", **env)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "j" / "2026-12-16" / "nested.md").exists()
+
+
+def test_invalid_gap_setting_fails_loudly(tmp_path: Path) -> None:
+    env = _claude_session(tmp_path, "2026-12-16T10:00:00.000Z")
+    for bad in ("6h", "0", "-1", ""):
+        result = run_helper(tmp_path / "j", "gap", JOURNAL_SESSION_GAP_H=bad, **env)
+        if bad == "":
+            # Empty means unset: the default applies.
+            assert result.returncode == 0, result.stderr
+            continue
+        assert result.returncode == 2, bad
+        assert "JOURNAL_SESSION_GAP_H" in result.stderr
+    started = subprocess.run(
+        ["bash", str(SCRIPT), "--started"],
+        capture_output=True,
+        text=True,
+        env={**_clean_env(), **env, "JOURNAL_SESSION_GAP_H": "1d"},
+    )
+    assert started.returncode == 2

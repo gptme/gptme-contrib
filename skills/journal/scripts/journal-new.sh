@@ -37,21 +37,28 @@ session_started() {
     local transcript
     transcript=$(compgen -G "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/${CLAUDE_CODE_SESSION_ID}.jsonl" | head -n 1) || true
     [[ -n "$transcript" ]] || return 0
-    python3 - "$transcript" "${JOURNAL_SESSION_GAP_H:-6}" <<'PY' 2>/dev/null || true
+    python3 - "$transcript" "$gap_h" <<'PY' 2>/dev/null || true
 import datetime
-import re
+import json
 import sys
 
-TS = re.compile(r'"timestamp"\s*:\s*"([^"]+)"')
 gap = datetime.timedelta(hours=float(sys.argv[2]))
 start = prev = None
 with open(sys.argv[1], errors="replace") as f:
     for line in f:
-        m = TS.search(line)
-        if not m:
+        if '"timestamp"' not in line:  # cheap prefilter; parse only candidate lines
             continue
         try:
-            t = datetime.datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+            record = json.loads(line)
+        except ValueError:
+            continue
+        # The record's own top-level field only: tool inputs and results nest
+        # unrelated "timestamp" keys inside the same line.
+        ts = record.get("timestamp") if isinstance(record, dict) else None
+        if not isinstance(ts, str):
+            continue
+        try:
+            t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
         except ValueError:
             continue
         if t.tzinfo is None:
@@ -63,6 +70,12 @@ if start:
     print(start.astimezone().isoformat(timespec="minutes"))
 PY
 }
+
+gap_h=${JOURNAL_SESSION_GAP_H:-6}
+if ! [[ "$gap_h" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$gap_h" =~ ^0+([.]0+)?$ ]]; then
+    echo "journal-new: JOURNAL_SESSION_GAP_H must be a positive number of hours, got: $gap_h" >&2
+    exit 2
+fi
 
 if [[ $# -eq 1 && "$1" == "--started" ]]; then
     if [[ -n "${JOURNAL_STARTED:-}" || -n "${JOURNAL_DATE:-}" ]]; then
