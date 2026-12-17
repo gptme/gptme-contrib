@@ -316,6 +316,21 @@ def test_standalone_quiet_push_is_credited():
     assert any(d["kind"] == "push" for d in signals["deliverable_details"])
 
 
+def test_quiet_push_with_git_config_options_is_credited():
+    """`git -c k=v push -q` must be recognised like `git -C dir push -q` (quiet, empty output)."""
+    cmd = "git -c user.name=Bob push -q fork topic >/dev/null 2>&1"
+    signals = extract_signals_cc(_bash("t1", cmd, ""))
+    assert any(d["kind"] == "push" for d in signals["deliverable_details"])
+
+    cmd = (
+        'git -c user.name=Bob commit -qm "fix: x" && '
+        "git -c user.name=Bob push -q fork topic >/dev/null 2>&1"
+    )
+    signals = extract_signals_cc(_bash("t2", cmd, ""))
+    commit = next(d for d in signals["deliverable_details"] if d["kind"] == "commit")
+    assert commit["evidence"]["quiet_push"] is True
+
+
 def test_direct_commit_records_repo_of_cd_target():
     """A normal ``[branch sha] msg`` commit carries cwd and repo evidence too.
 

@@ -255,6 +255,10 @@ _GIT_VALUE_OPTS_RE = r"(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)"
 _GIT_OPTS = rf"(?:\s+{_GIT_VALUE_OPTS_RE}\s+\S+|\s+-{{1,2}}[A-Za-z][\w-]*(?:=\S+)?)*"
 _COMMIT_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+commit\b|\bgit-safe-commit\b")
 _PUSH_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+push\b")
+# Command-position variant for the no-tree-sitter fallback: `grep "git commit"` is no commit.
+_COMMIT_AT_CMD_POS_RE = re.compile(
+    rf"(?:^|[;&|(\n]\s*)(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
+)
 
 
 def _re_heredoc_write_paths(cmd: str) -> list[str]:
@@ -319,7 +323,7 @@ def has_git_commit_command(cmd: str) -> bool:
     """
     if _TREE_SITTER_AVAILABLE:
         return _ts_has_git_commit(cmd)
-    return bool(_COMMIT_CMD_RE.search(cmd))
+    return bool(_COMMIT_AT_CMD_POS_RE.search(cmd))
 
 
 def has_git_push_command(cmd: str) -> bool:

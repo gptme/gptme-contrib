@@ -90,6 +90,7 @@ from .shell_parse import (
 )
 from .shell_parse import _gh_api_parse as _gh_api_parse
 from .shell_parse import _COMMIT_CMD_RE as _shell_parse_commit_cmd_re
+from .shell_parse import _PUSH_CMD_RE as _shell_parse_push_cmd_re
 from .shell_parse import _is_redirect_amp as _is_redirect_amp
 from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
 from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
@@ -114,8 +115,10 @@ _COMMIT_SUBJECT_RE = re.compile(_COMMIT_M_FLAG + r"""\s+(?:"((?:[^"\\]|\\.)*)"|'
 _COMMIT_HEREDOC_SUBJECT_RE = re.compile(
     _COMMIT_M_FLAG + r"""\s+"\$\(cat\s+<<-?\s*'?(\w+)'?\s*\n(.*?)\n\1\b""", re.S
 )
-_GIT_PUSH_CMD_RE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+push\b")
-_QUIET_PUSH_RE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+push\b[^;&|\n]*(?:\s-q\b|--quiet\b)")
+_GIT_PUSH_CMD_RE = (
+    _shell_parse_push_cmd_re  # accepts git global options (`-c k=v`) like _COMMIT_CMD_RE
+)
+_QUIET_PUSH_RE = re.compile(_GIT_PUSH_CMD_RE.pattern + r"[^;&|\n]*(?:\s-q\b|--quiet\b)")
 
 # Push ref-update line: "   e294aad05f..52fad08fbe  master -> master".
 # Fetch lines look the same but target a remote-tracking ref (origin/master);

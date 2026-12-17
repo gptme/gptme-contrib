@@ -2,6 +2,7 @@
 
 import pytest
 
+from gptme_sessions import shell_parse
 from gptme_sessions.shell_parse import (
     bash_heredoc_write_paths,
     has_git_commit_command,
@@ -284,6 +285,22 @@ class TestQuotedAndSubshellForms:
 
     def test_quoted_c_value_log_is_not_commit(self):
         assert has_git_commit_command('git -C "a b" log --grep commit') is False
+
+    @pytest.mark.parametrize(
+        ("cmd", "expected"),
+        [
+            ('grep -rn "git commit" docs/', False),
+            ("rg 'git commit' tests/", False),
+            ("echo git commit", False),
+            ("git -c user.name=Bob commit -m x", True),
+            ("cd repo && git commit -m x", True),
+            ("git add . ; git-safe-commit f -m x", True),
+        ],
+    )
+    def test_regex_fallback_is_command_position_aware(self, monkeypatch, cmd, expected):
+        """Without tree-sitter the fallback must not match `git commit` inside arguments."""
+        monkeypatch.setattr(shell_parse, "_TREE_SITTER_AVAILABLE", False)
+        assert has_git_commit_command(cmd) is expected
 
     @pytest.mark.parametrize(
         ("cmd", "cwd", "expected"),
