@@ -111,3 +111,8 @@ def test_cadence_skips_malformed_rows_without_aborting():
         cli, ["cadence", "-"], input='{"date": "2026-12-01", "workflow": "a"}\n{oops\n'
     )
     assert res.exit_code == 0 and "invalid_json" in res.output
+
+
+def test_cadence_rejects_bad_today_as_usage_error():
+    res = CliRunner().invoke(cli, ["cadence", "-", "--today", "12/04/2026"], input="")
+    assert res.exit_code == 2 and "Invalid value for '--today'" in res.output

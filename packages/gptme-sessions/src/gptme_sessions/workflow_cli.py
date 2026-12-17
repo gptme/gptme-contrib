@@ -233,17 +233,22 @@ def asks_cmd(
 @click.argument("rows_file", type=click.File("r"), default="-")
 @click.option("--label", "label_field", default="workflow", show_default=True)
 @click.option("--min-days", type=click.IntRange(2, 100), default=3, show_default=True)
-@click.option("--today", "today_s", help="Reference date (YYYY-MM-DD); default today (UTC).")
+@click.option(
+    "--today",
+    "today_d",
+    type=click.DateTime(formats=["%Y-%m-%d"]),
+    help="Reference date (YYYY-MM-DD); default today (UTC).",
+)
 @click.option("--json", "as_json", is_flag=True)
 def cadence_cmd(
-    rows_file: TextIO, label_field: str, min_days: int, today_s: str | None, as_json: bool
+    rows_file: TextIO, label_field: str, min_days: int, today_d: datetime | None, as_json: bool
 ) -> None:
     """Recurrence per label from labeled JSONL rows (fields: start/date and LABEL).
 
     A label is overdue when the time since it last occurred exceeds twice its
     typical gap (and at least a week more). Bursty labels are never overdue.
     """
-    today = date.fromisoformat(today_s) if today_s else datetime.now(timezone.utc).date()
+    today = today_d.date() if today_d else datetime.now(timezone.utc).date()
     skipped: Counter[str] = Counter()
     rows: list[object] = []
     for line in rows_file:
