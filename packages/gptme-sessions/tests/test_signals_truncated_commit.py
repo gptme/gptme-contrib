@@ -403,6 +403,7 @@ def test_has_pr_create_command_accepts_wrapper_for_gptme_and_codex(cmd):
         f"bash -n {_WRAPPER}",
         f"bash {_WRAPPER} --repo gptme/gptme --dry-run",
         f"bash {_WRAPPER} --repo gptme/gptme && gh pr view 1",
+        f"bash {_WRAPPER} --title t >/dev/null 2>&1 & gh pr view 1 --json url -q .url",
     ],
 )
 def test_has_pr_create_command_rejects_non_creating_wrapper_mentions(cmd):

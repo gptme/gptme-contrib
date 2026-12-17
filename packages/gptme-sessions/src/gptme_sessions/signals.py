@@ -843,7 +843,15 @@ def _has_pr_create_command(command: str) -> bool:
         ):
             continue
         end = index + width
-        while end < len(tokens) and tokens[end].strip("\n") not in ("", ";", "&&", "||", "|", ")"):
+        while end < len(tokens) and tokens[end].strip("\n") not in (
+            "",
+            ";",
+            "&",
+            "&&",
+            "||",
+            "|",
+            ")",
+        ):
             end += 1
         if "--dry-run" not in tokens[index:end] and all(
             not token.strip(";\n") for token in tokens[end:]
