@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -403,10 +404,12 @@ def _speech_gate_decision(response: dict) -> str | None:
         for part in (item.get("content") or []) if isinstance(item, dict) else []:
             if isinstance(part, dict):
                 words.append(str(part.get("text") or part.get("transcript") or ""))
-    text = " ".join(words).upper()
-    if "QUIET" in text:
+    # Whole words only; an answer naming both ("SPEAK (not asking for quiet)")
+    # is unclear, and an unclear gate answers the turn.
+    found = set(re.findall(r"\b(SPEAK|QUIET)\b", " ".join(words).upper()))
+    if found == {"QUIET"}:
         return "quiet"
-    if "SPEAK" in text:
+    if found == {"SPEAK"}:
         return "speak"
     return None
 
@@ -1185,7 +1188,7 @@ class OpenAIRealtimeClient:
         """
         loop = asyncio.get_running_loop()
         cancelled = False
-        while self._responding or self._response_requested:
+        while self._responding or self._response_requested or self._speech_gates:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 # A response.create now would be rejected, leaving the typed
@@ -1197,6 +1200,11 @@ class OpenAIRealtimeClient:
                 await self._send_event("response.cancel", {})
                 cancelled = True
                 wait = remaining
+            elif not self._response_requested:
+                # Only a speech gate is generating: a response.create now would
+                # be rejected on xAI, where the gate holds the conversation.
+                await asyncio.sleep(min(0.05, remaining))
+                continue
             else:
                 wait = min(0.05, remaining)  # requested: wait for it to start
             try:
@@ -1399,8 +1407,10 @@ class OpenAIRealtimeClient:
                 # Wait for billable response.done and any running tools. A
                 # response can finish before its tool's side effects do; both
                 # share the same hard deadline.
-                if self._tool_tasks or (
-                    not receive_task.done() and not self._response_idle.is_set()
+                if (
+                    self._tool_tasks
+                    or self._speech_gates
+                    or (not receive_task.done() and not self._response_idle.is_set())
                 ):
                     continue
                 return

@@ -1,0 +1,298 @@
+"""Speech gate: model-directed turn-taking (see OpenAIRealtimeClient._run_speech_gate)."""
+
+import asyncio
+
+import pytest
+from gptme_voice.realtime.openai_client import OpenAIRealtimeClient, SessionConfig
+
+from .test_openai_client import _connect_with, _QueuedWebSocket
+from .voice_fakes import _FakeWebSocket
+
+# ── Speech gate: model-directed turn-taking ────────────────────────────────
+
+
+def _gate_done(tag: str, text: str, status: str = "completed") -> dict:
+    return {
+        "type": "response.done",
+        "response": {
+            "status": status,
+            "metadata": {"gptme_speech_gate": tag},
+            "output": [
+                {"type": "message", "content": [{"type": "text", "text": text}]}
+            ],
+        },
+    }
+
+
+async def _gated_client(fake_ws, **kwargs) -> OpenAIRealtimeClient:
+    client = await _connect_with(
+        fake_ws, session_config=SessionConfig(speech_gate=True), **kwargs
+    )
+    fake_ws.sent.clear()
+    return client
+
+
+async def _settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _response_creates(fake_ws) -> list[dict]:
+    return [e for e in fake_ws.sent if e["type"] == "response.create"]
+
+
+def test_speech_gate_turns_off_server_created_replies() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(
+            fake_ws, session_config=SessionConfig(speech_gate=True)
+        )
+        await client.disconnect()
+        turn = fake_ws.sent[0]["session"]["audio"]["input"]["turn_detection"]
+        assert turn["create_response"] is False
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_quiet_requests_no_reply_and_skips_lifecycle() -> None:
+    """The 2026-12-13 failure: a request for quiet must produce no reply."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        started: list[bool] = []
+        client = await _gated_client(
+            fake_ws, on_response_start=lambda: started.append(True)
+        )
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        [gate] = _response_creates(fake_ws)
+        assert gate["response"]["conversation"] == "none"
+        assert gate["response"]["output_modalities"] == ["text"]
+        tag = gate["response"]["metadata"]["gptme_speech_gate"]
+
+        await client._handle_event(
+            {
+                "type": "response.created",
+                "response": {"metadata": {"gptme_speech_gate": tag}},
+            }
+        )
+        await client._handle_event(_gate_done(tag, "QUIET"))
+        await _settle()
+        assert _response_creates(fake_ws) == [gate]
+        assert started == []
+        assert client.responding is False
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_speak_requests_the_audio_reply() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        await client._handle_event(_gate_done(tag, "SPEAK"))
+        await _settle()
+        assert _response_creates(fake_ws)[1:] == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_newer_turn_supersedes_older_decision() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        first, second = (
+            e["response"]["metadata"]["gptme_speech_gate"]
+            for e in _response_creates(fake_ws)
+        )
+        await client._handle_event(_gate_done(first, "SPEAK"))
+        await _settle()
+        assert len(_response_creates(fake_ws)) == 2  # the older turn stays silent
+        await client._handle_event(_gate_done(second, "SPEAK"))
+        await _settle()
+        assert _response_creates(fake_ws)[2:] == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_caller_resuming_speech_supersedes_pending_gate() -> None:
+    """A SPEAK for a turn the caller has since resumed must not talk over them."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        # The caller resumes during the gate; the commit for the new turn is not in yet.
+        await client._handle_event({"type": "input_audio_buffer.speech_started"})
+        await client._handle_event(_gate_done(tag, "SPEAK"))
+        await _settle()
+        assert len(_response_creates(fake_ws)) == 1  # only the gate itself
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_response_usage_is_reported_for_billing() -> None:
+    """Gate responses cost the provider money, so gateway usage must see them."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        usage: list[dict] = []
+        client = await _gated_client(fake_ws)
+        client.on_response_usage = usage.append
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        done = _gate_done(tag, "QUIET")
+        done["response"]["usage"] = {"input_tokens": 120, "output_tokens": 2}
+        await client._handle_event(done)
+        await _settle()
+        assert usage == [done["response"]]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize(
+    ("text", "decision"),
+    [
+        ("QUIET", "quiet"),
+        ("Quiet.", "quiet"),
+        ("SPEAK", "speak"),
+        ("SPEAK (the caller is no longer asking for quiet)", None),
+        ("quiet or speak?", None),
+        ("quietly", None),
+        ("", None),
+    ],
+)
+def test_speech_gate_decision_is_a_whole_word_not_a_substring(
+    text: str, decision: str | None
+) -> None:
+    from gptme_voice.realtime.openai_client import _speech_gate_decision
+
+    assert _speech_gate_decision(_gate_done("1", text)["response"]) == decision
+
+
+def test_typed_message_waits_for_an_in_flight_gate() -> None:
+    """xAI rejects a response.create while the gate is generating."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        loop = asyncio.get_running_loop()
+        waiter = asyncio.create_task(client._cancel_until_idle(loop.time() + 2.0))
+        await asyncio.sleep(0.1)
+        assert not waiter.done()  # the gate is still generating
+        await client._handle_event(_gate_done(tag, "QUIET"))
+        assert await asyncio.wait_for(waiter, 1.0) is False
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_disconnect_waits_for_gate_usage_inside_the_drain_window() -> None:
+    """A gate finishing after the first idle timeout is still billed."""
+
+    async def _exercise() -> None:
+        fake_ws = _QueuedWebSocket()
+        usage: list[dict] = []
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            client = OpenAIRealtimeClient(
+                api_key="test-key", session_config=SessionConfig(speech_gate=True)
+            )
+            client.on_response_usage = usage.append
+            await client.connect()
+            await client._handle_event({"type": "session.updated"})
+            await fake_ws.feed({"type": "input_audio_buffer.committed"})
+            await asyncio.sleep(0.01)
+            gate = next(e for e in fake_ws.sent if e["type"] == "response.create")
+            tag = gate["response"]["metadata"]["gptme_speech_gate"]
+
+            async def _late_gate_done() -> None:
+                await asyncio.sleep(0.3)  # well past the 0.05s idle timeout
+                done = _gate_done(tag, "QUIET")
+                done["response"]["usage"] = {"input_tokens": 9}
+                await fake_ws.feed(done)
+
+            late = asyncio.create_task(_late_gate_done())
+            await client.disconnect(
+                drain_timeout_seconds=1.0, idle_timeout_seconds=0.05
+            )
+            await late
+        assert [u["usage"] for u in usage] == [{"input_tokens": 9}]
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_cancelled_decision_requests_no_reply() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        tag = _response_creates(fake_ws)[0]["response"]["metadata"]["gptme_speech_gate"]
+        await client._handle_event(_gate_done(tag, "", status="cancelled"))
+        await _settle()
+        assert len(_response_creates(fake_ws)) == 1
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize("answer", [None, "maybe"])
+def test_speech_gate_fails_open(
+    monkeypatch: pytest.MonkeyPatch, answer: str | None
+) -> None:
+    """No decision (timeout) or an unclear one answers the turn as before."""
+    monkeypatch.setattr(
+        "gptme_voice.realtime.openai_client._SPEECH_GATE_TIMEOUT_SECONDS", 0.01
+    )
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _gated_client(fake_ws)
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        if answer is not None:
+            tag = _response_creates(fake_ws)[0]["response"]["metadata"][
+                "gptme_speech_gate"
+            ]
+            await client._handle_event(_gate_done(tag, answer))
+        await asyncio.sleep(0.05)
+        assert _response_creates(fake_ws)[1:] == [{"type": "response.create"}]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_speech_gate_off_by_default_sends_nothing_on_commit() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(fake_ws, session_config=SessionConfig())
+        fake_ws.sent.clear()
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await _settle()
+        assert fake_ws.sent == []
+        await client.disconnect()
+
+    asyncio.run(_exercise())
