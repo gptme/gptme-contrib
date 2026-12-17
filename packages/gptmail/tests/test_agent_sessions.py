@@ -1540,3 +1540,84 @@ def test_inbox_watch_queues_mail_that_arrived_before_the_alias_was_registered(
         thread.join(timeout=3.0)
 
     assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+
+# -- agent@host/session addressing -------------------------------------------
+
+
+def test_send_to_session_address_delivers_to_session_mailbox(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text(
+        "peer1:\n  ssh: peer1-host\n  host: lab-1\n", encoding="utf-8"
+    )
+    delivered: list[tuple[str, str]] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append((recipient, mailbox))
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+
+    ok = CliRunner().invoke(agent, ["send", "peer1@lab-1/Worker", "Ping", "hello", "--no-reply"])
+    assert ok.exit_code == 0, ok.output
+    assert delivered == [("peer1", "session-worker")]
+    assert "Sent to peer1/worker: Ping" in ok.output
+
+    # Same subject to another session of the same agent is not a duplicate.
+    other = CliRunner().invoke(agent, ["send", "peer1/other", "Ping", "hello", "--no-reply"])
+    assert other.exit_code == 0 and "Skipping" not in other.output
+    assert delivered[-1] == ("peer1", "session-other")
+
+    # A plain send is not suppressed by an earlier session send with the same
+    # subject: it targets a different mailbox, so it is a different message.
+    plain = CliRunner().invoke(agent, ["send", "peer1", "Ping", "hello", "--no-reply"])
+    assert plain.exit_code == 0, plain.output
+    assert "Skipping" not in plain.output
+    assert delivered[-1] == ("peer1", "default")
+
+    # ...and the dedup still fires for a repeat of the same session send.
+    repeat = CliRunner().invoke(agent, ["send", "peer1/worker", "Ping", "again", "--no-reply"])
+    assert repeat.exit_code == 0, repeat.output
+    assert "Skipping" in repeat.output
+
+    # Plain sends are untouched.
+    plain2 = CliRunner().invoke(agent, ["send", "peer1", "Plain ping", "hello", "--no-reply"])
+    assert plain2.exit_code == 0, plain2.output
+    assert delivered[-1] == ("peer1", "default")
+
+    wrong_host = CliRunner().invoke(agent, ["send", "peer1@elsewhere/worker", "S", "b"])
+    assert wrong_host.exit_code == 2 and "lab-1" in wrong_host.output
+    bad_session = CliRunner().invoke(agent, ["send", "peer1/../x", "S", "b"])
+    assert bad_session.exit_code == 2
+
+
+def test_reply_to_a_session_message_returns_to_the_senders_mailbox(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: peer1-host\n")
+    delivered: list[str] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append(mailbox)
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+    # Sent by peer1 from its default mailbox into this host's session-worker mailbox.
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-q.md",
+        mailbox="default",
+        message_id="q-1",
+    )
+    result = CliRunner().invoke(
+        agent, ["reply", path.stem, "answer", "--mailbox", "session-worker"]
+    )
+    assert result.exit_code == 0, result.output
+    assert delivered == ["default"]
