@@ -295,6 +295,13 @@ class TestQuotedAndSubshellForms:
             ("git -c user.name=Bob commit -m x", True),
             ("cd repo && git commit -m x", True),
             ("git add . ; git-safe-commit f -m x", True),
+            # Shapes the strict fallback dropped (review finding on #3348).
+            ("if true; then git commit -m 'x'; fi", True),
+            ("GIT_AUTHOR_NAME=x git commit -m y", True),
+            ("timeout 60 git commit -m y", True),
+            ("{ git commit -m y; }", True),
+            ("  git commit -m y", True),
+            ("echo then git-less commit", False),
         ],
     )
     def test_regex_fallback_is_command_position_aware(self, monkeypatch, cmd, expected):

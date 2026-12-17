@@ -1858,7 +1858,16 @@ def extract_signals_cc(msgs: list[dict]) -> dict:
                         # Extract PR number AND owner/repo from the URL; the
                         # owner/repo mapping is used later to look up the server-
                         # side merge-commit SHA after `gh pr merge`.
-                        repo_match = _PR_CREATE_URL_REPO_RE.search(result_str)
+                        # URL-only lines, as in _record_created_prs: a failure
+                        # message quoting an existing PR's URL is not a new PR.
+                        repo_match = next(
+                            (
+                                m
+                                for line in result_str.splitlines()
+                                if (m := _PR_CREATE_URL_REPO_RE.fullmatch(line.strip()))
+                            ),
+                            None,
+                        )
                         if repo_match:
                             owner_repo = repo_match.group(1)
                             pr_num_str = repo_match.group(2)

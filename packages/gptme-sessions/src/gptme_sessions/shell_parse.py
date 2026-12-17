@@ -256,8 +256,13 @@ _GIT_OPTS = rf"(?:\s+{_GIT_VALUE_OPTS_RE}\s+\S+|\s+-{{1,2}}[A-Za-z][\w-]*(?:=\S+
 _COMMIT_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+commit\b|\bgit-safe-commit\b")
 _PUSH_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+push\b")
 # Command-position variant for the no-tree-sitter fallback: `grep "git commit"` is no commit.
+# Command position = line start, after a separator/grouping char, or after a
+# compound keyword; env assignments and common wrappers may precede the command.
+_CMD_WRAPPERS = r"(?:(?:sudo|time|nice|env|command|exec)\s+|timeout\s+(?:-\S+\s+)*\d\S*\s+)*"
 _COMMIT_AT_CMD_POS_RE = re.compile(
-    rf"(?:^|[;&|(\n]\s*)(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
+    r"(?:^|[;&|(\n{!]|\b(?:then|do|else|elif))\s*(?:\w+=\S*\s+)*"
+    + _CMD_WRAPPERS
+    + rf"(?:git{_GIT_OPTS}\s+commit\b|git-safe-commit\b)"
 )
 
 

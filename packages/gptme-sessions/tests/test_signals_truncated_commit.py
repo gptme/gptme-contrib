@@ -377,6 +377,19 @@ _WRAPPER = "/home/bob/bob/scripts/github/safe-pr-create.sh"
 
 
 @pytest.mark.parametrize(
+    "result",
+    [
+        "PR creation failed: already exists: https://github.com/gptme/gptme/pull/5891\n",
+        "a pull request for branch x already exists:\nsee https://github.com/gptme/gptme/pull/5891 for details\n",
+    ],
+)
+def test_wrapper_failure_message_quoting_a_pr_url_is_not_a_submission(result):
+    cmd = f"bash {_WRAPPER} --repo gptme/gptme --title t"
+    signals = extract_signals_cc(_bash("t4", cmd, result, cwd="/home/bob/bob"))
+    assert signals["prs_submitted"] == []
+
+
+@pytest.mark.parametrize(
     "cmd,result",
     [
         (f"git add {_WRAPPER}", ""),
