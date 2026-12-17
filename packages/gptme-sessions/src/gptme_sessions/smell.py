@@ -213,10 +213,15 @@ _ABBREVIATIONS = frozenset(
 # Markdown structure dropped before prose sentence analysis so bullet lists,
 # headings, blockquotes, and table rows don't masquerade as clipped sentences.
 _NON_PROSE_LINE = re.compile(r"^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\|)")
+# The subset of those that can hold further paragraphs after a blank line.
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s)")
 # A fence opens with 3+ backticks or tildes and only closes with the same
 # character and at least the same length, so tilde fences and four-backtick
 # examples are honoured (a shorter inner fence does not end the outer block).
+# The closing line must be the marker alone: "```python" inside a ```text block
+# is content, not a close.
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+_FENCE_CLOSE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
 
 
 def _ends_with_abbreviation(sentence: str) -> bool:
@@ -254,41 +259,47 @@ def _prose_blocks(text: str) -> list[list[str]]:
     """Split text into blocks of contiguous prose lines.
 
     Code fences (backtick or tilde, any length), headings, list items (with
-    their indented continuation lines), blockquotes, tables and blank lines end
-    a block. Cadence streaks do not
-    cross a block boundary: a heading-separated journal where every section is
+    their indented continuation lines and paragraphs), blockquotes, tables and
+    blank lines end a block. Cadence streaks do not cross a block boundary: a heading-separated journal where every section is
     one sentence must not read as one run of clipped sentences.
     """
     blocks: list[list[str]] = []
     current: list[str] = []
     fence: tuple[str, int] | None = None
-    in_item = False  # inside a list item / quote: indented lines continue it
+    # Both mean "indented lines are not prose". A list item lasts until an
+    # unindented line; a heading, quote or table also ends at a blank line.
+    in_list = False
+    in_block = False
     for line in text.splitlines():
         stripped = line.strip()
-        fence_match = _FENCE.match(line)
         if fence is not None:
-            if (
-                fence_match
-                and fence_match.group(1)[0] == fence[0]
-                and len(fence_match.group(1)) >= fence[1]
-            ):
+            close = _FENCE_CLOSE.match(line)
+            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= fence[1]:
                 fence = None
             continue
+        fence_match = _FENCE.match(line)
+        indented = line.startswith((" ", "\t"))
         if fence_match:
             fence = (fence_match.group(1)[0], len(fence_match.group(1)))
             if current:
                 blocks.append(current)
                 current = []
+            if not indented:
+                in_list = in_block = False
             continue
         if not stripped or _NON_PROSE_LINE.match(line):
             if current:
                 blocks.append(current)
                 current = []
-            in_item = bool(stripped)
+            if not stripped:
+                in_block = False
+            else:
+                in_block = True
+                in_list = bool(_LIST_ITEM.match(line)) or (in_list and indented)
             continue
-        if in_item and line[0] in " \t":
-            continue  # hard-wrapped continuation of the previous list item
-        in_item = False
+        if indented and (in_list or in_block):
+            continue  # continuation of the previous list item or quote
+        in_list = in_block = False
         current.append(stripped)
     if current:
         blocks.append(current)

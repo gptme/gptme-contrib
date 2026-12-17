@@ -382,3 +382,62 @@ def test_raw_pattern_count_covers_bob_table():
     from gptme_sessions.smell import _RAW_PATTERNS
 
     assert len(_RAW_PATTERNS) == 62
+
+
+def test_fence_close_must_be_the_marker_alone():
+    """A fence line with an info string is content and does not close the block."""
+    from gptme_sessions.smell import _count_staccato_runs, _prose_blocks
+
+    text = "```text\n```python\nStarted. Connected. Finished.\n```"
+    assert _prose_blocks(text) == []
+    assert _count_staccato_runs(text) == 0
+    # The real close (trailing whitespace allowed) does not open a new fence.
+    assert _prose_blocks(text + "  \nProse after the block.") == [["Prose after the block."]]
+
+
+def test_list_item_paragraph_after_blank_line_is_not_prose():
+    """An indented paragraph after a blank line still belongs to the list item."""
+    from gptme_sessions.smell import _count_staccato_runs, _prose_blocks
+
+    text = "- Fixed the cursor.\n\n  Tests pass. CI is green. Merged the PR."
+    assert _prose_blocks(text) == []
+    assert _count_staccato_runs(text) == 0
+    # A quote or fence nested in the item does not end it.
+    for nested in ("  > quoted", "  ```\n  code\n  ```"):
+        assert _prose_blocks(f"- item\n\n{nested}\n\n  Still the item.") == []
+
+
+def test_unindented_line_ends_list_item_context():
+    """After the list ends, indented text following a blank line is prose again."""
+    from gptme_sessions.smell import _prose_blocks
+
+    for closer in ("Plain prose.", "## Heading", "```\ncode\n```"):
+        blocks = _prose_blocks(f"- item\n\n{closer}\n\n  Indented paragraph.")
+        assert blocks[-1] == ["Indented paragraph."], closer
+
+
+def test_quote_and_heading_context_ends_at_blank_line():
+    """Only list items carry indented paragraphs across a blank line."""
+    from gptme_sessions.smell import _prose_blocks
+
+    for opener in ("> quoted", "## Heading", "| a | b |"):
+        blocks = _prose_blocks(f"{opener}\n\n  Indented paragraph.")
+        assert blocks == [["Indented paragraph."]], opener
+
+
+def test_large_repetitive_input_counts_every_hit():
+    """Interleaved patterns must not make hit counting quadratic."""
+    import time
+
+    from gptme_sessions.smell import _count_pattern_hits
+
+    text = "delve robust " * 10000
+    started = time.process_time()
+    hits = _count_pattern_hits(text)
+    elapsed = time.process_time() - started
+    assert {label: count for _cat, label, _weight, count in hits} == {
+        "delve": 10000,
+        "robust": 10000,
+    }
+    # The quadratic version needed about 2s of CPU here, the sweep well under 0.1s.
+    assert elapsed < 1.0
