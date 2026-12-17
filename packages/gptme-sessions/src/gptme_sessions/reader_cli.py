@@ -10,6 +10,7 @@ first use; when it is absent, invoking a record command prints an install hint
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import re
@@ -213,7 +214,7 @@ class _SessionsGroup(click.Group):
         if self._records_state != "unloaded":
             return self._records_state == "loaded"
         try:
-            from . import cli as _records_cli  # noqa: F401
+            importlib.import_module(".cli", __package__)
             from .prompt_cli import prompts_cmd
             from .reasoning_cli import reasoning_cmd
             from .wake_summary import wake_signals_cmd
@@ -305,7 +306,8 @@ def discover(
     """Discover trajectories from gptme, Claude Code, Codex, Copilot, and Pi.
 
     Shows a sync-status indicator for each session:
-    [S] already imported into the store, [ ] not yet synced.
+    [S] already imported into the store, [ ] not yet synced,
+    [?] sync status unknown (reader-only install).
     Use --unsynced to list only sessions pending import.
     """
     roots = _parse_roots(root_specs)
@@ -334,7 +336,7 @@ def discover(
     discovered.sort(key=lambda e: e.get("session_date") or date.max)
 
     # Mark each entry as synced or not by cross-referencing the store when available.
-    existing_paths: set[str] = set()
+    existing_paths: set[str] | None = None
     try:
         from .store import SessionStore
     except ModuleNotFoundError as exc:
@@ -350,7 +352,11 @@ def discover(
         existing_paths = _existing_session_paths(records)
 
     for entry in discovered:
-        entry["synced"] = _normalize_session_path(entry["path"]) in existing_paths
+        entry["synced"] = (
+            _normalize_session_path(entry["path"]) in existing_paths
+            if existing_paths is not None
+            else None
+        )
 
     total_discovered = len(discovered)
 
@@ -406,7 +412,7 @@ def discover(
         for entry in discovered:
             path_str = entry["path"]
             harness_str = entry["harness"].ljust(harness_width)
-            sync_flag = "S" if entry["synced"] else " "
+            sync_flag = "?" if entry["synced"] is None else "S" if entry["synced"] else " "
             date_str = str(entry["session_date"]) if entry.get("session_date") else "????"
             if signals and "grade" in entry:
                 grade = entry["grade"]
@@ -433,6 +439,8 @@ def discover(
                 if synced_skipped
                 else ""
             )
+        elif existing_paths is None:
+            footer = ", sync status unknown (reader-only mode)"
         else:
             unsynced_count = sum(1 for e in discovered if not e["synced"])
             synced_count = len(discovered) - unsynced_count
@@ -688,4 +696,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Record decorators register on the canonically imported reader CLI group.
+    from gptme_sessions.reader_cli import main as _main
+
+    sys.exit(_main())

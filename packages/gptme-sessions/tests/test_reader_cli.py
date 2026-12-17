@@ -12,6 +12,7 @@ import ast
 import json
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -71,12 +72,13 @@ def _run_reader_cli(
 
 
 def _write_gptme_session(base: Path) -> Path:
-    session_dir = base / "2026-12-17-demo-session"
+    today = date.today().isoformat()
+    session_dir = base / f"{today}-demo-session"
     session_dir.mkdir(parents=True)
     conv = session_dir / "conversation.jsonl"
     rows = [
-        {"role": "user", "content": "hello reader world", "timestamp": "2026-12-17T10:00:00Z"},
-        {"role": "assistant", "content": "hi from transcript", "timestamp": "2026-12-17T10:00:01Z"},
+        {"role": "user", "content": "hello reader world", "timestamp": f"{today}T10:00:00Z"},
+        {"role": "assistant", "content": "hi from transcript", "timestamp": f"{today}T10:00:01Z"},
     ]
     conv.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     return session_dir
@@ -109,7 +111,35 @@ def test_discover_command_runs_without_ledger(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout)
     assert payload["total_discovered"] == 1
-    assert payload["sessions"][0]["synced"] is False
+    assert payload["sessions"][0]["synced"] is None
+
+
+def test_discover_text_reports_unknown_sync_without_ledger(tmp_path: Path) -> None:
+    _write_gptme_session(tmp_path)
+    res = _run_reader_cli(
+        ["discover", "--harness", "gptme", "--root", f"gptme={tmp_path}", "--since", "30d"],
+        home=tmp_path,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "[?]" in res.stdout
+    assert "sync status unknown" in res.stdout
+    assert "pending" not in res.stdout
+    assert "0 synced" not in res.stdout
+
+
+@pytest.mark.parametrize("module", ["gptme_sessions", "gptme_sessions.reader_cli"])
+@pytest.mark.parametrize("command", ["stats", "query", "sync", "prompts", "asks", "cadence"])
+def test_module_entry_points_load_record_commands(
+    tmp_path: Path, module: str, command: str
+) -> None:
+    res = subprocess.run(
+        [sys.executable, "-m", module, "--sessions-dir", str(tmp_path), command, "--help"],
+        capture_output=True,
+        text=True,
+        env={"PATH": "", "HOME": str(tmp_path), "XDG_DATA_HOME": str(tmp_path)},
+    )
+    assert res.returncode == 0, res.stderr
+    assert "Usage:" in res.stdout
 
 
 @pytest.mark.parametrize("flag", ["--signals", "--unsynced"])
