@@ -623,6 +623,15 @@ def test_git_config_env_mentioned_earlier_makes_bare_calls_unresolved(ws, first)
         "export $vars",
         'export "$(cat .env)"',
         "export `cat .env`",
+        # gptme-contrib#3343 review: forms whose target names never appear
+        "source ./deploy.env",
+        ". env.sh",
+        'eval "$(cat .env)"',
+        "export -- $(cat .env)",
+        "export FOO=1 $(cat .env)",
+        "declare -x $(cat .env)",
+        "true && source ./deploy.env",
+        "if true; then . ./deploy.env; fi",
     ],
 )
 def test_exports_with_unnamed_targets_taint_every_inherited_variable(ws, first):
@@ -633,7 +642,18 @@ def test_exports_with_unnamed_targets_taint_every_inherited_variable(ws, first):
 
 
 @pytest.mark.parametrize(
-    "first", ["set -e", "set -euo pipefail", "export FOO=bar", "export -p"]
+    "first",
+    [
+        "set -e",
+        "set -euo pipefail",
+        "export FOO=bar",
+        "export -p",
+        "export FOO=1 && echo $HOME",  # the expansion is a later command's
+        'export PATH="$HOME/bin:$PATH"',
+        "find . -name x",  # a dot that is not a command
+        "git commit -m 'fix source map'",
+        "eval echo hi",  # no expansion: nothing the call does not show
+    ],
 )
 def test_ordinary_set_and_export_do_not_taint(ws, first):
     assert run(ws, first).violation is None
@@ -649,3 +669,49 @@ def test_the_deny_message_says_how_to_resolve_a_taint(ws):
     assert decision.violation
     assert "--repo OWNER/REPO or a PR URL" in decision.violation
     assert run(ws, MERGE + " --repo acme/w").violation is None
+
+
+# gptme-contrib#3343 review: the GIT_CONFIG taint must survive an explicit git dir.
+# ``insteadOf`` in the inherited env rewrites the remote whichever git dir is read.
+GIT_CONFIG_EXPORT = (
+    "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:evil/.insteadOf "
+    "GIT_CONFIG_VALUE_0=git@github.com:acme/"
+)
+
+
+@pytest.mark.parametrize(
+    "push",
+    [
+        "git --git-dir=.git push -f origin main",
+        "git --git-dir .git push -f origin main",
+        "GIT_DIR=.git git push -f origin main",
+        "git push -f git@github.com:acme/w.git main",  # explicit URL is rewritten too
+    ],
+)
+def test_git_config_taint_survives_an_explicit_git_dir_or_url(ws, push):
+    assert run(ws, GIT_CONFIG_EXPORT).violation is None
+    decision = run(ws, push)
+    assert decision.violation and "unresolved" in decision.violation
+
+
+def test_git_dir_taint_alone_still_resolves_with_an_explicit_remote_url(ws):
+    run(ws, "export GIT_DIR=/tmp/elsewhere")
+    assert run(ws, PUSH).violation  # bare push: unresolved
+    assert run(ws, "git push -f git@github.com:acme/w.git main").violation is None
+
+
+def test_push_deny_hint_names_what_resolves_a_push(ws):
+    # ``--repo``/a PR URL do not resolve a push, so that advice must not appear.
+    run(ws, "export GIT_DIR=/tmp/elsewhere")
+    decision = run(ws, PUSH)
+    assert decision.violation
+    assert "explicit remote URL" in decision.violation
+    assert "PR URL" not in decision.violation
+
+
+def test_push_deny_hint_for_git_config_taint_says_no_url_resolves(ws):
+    run(ws, GIT_CONFIG_EXPORT)
+    decision = run(ws, PUSH)
+    assert decision.violation
+    assert "fresh session" in decision.violation
+    assert "explicit remote URL" not in decision.violation

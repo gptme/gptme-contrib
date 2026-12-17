@@ -665,12 +665,18 @@ def _git_dir_unknown(git_dir: str) -> bool:
     return git_dir.startswith("<unresolved") or any(c in git_dir for c in "$`")
 
 
-def _git_dir_env(env: dict[str, str]) -> str | None:
-    """``GIT_DIR``, or the taint of the ``GIT_CONFIG`` family: an earlier call's
-    ``insteadOf`` rewrite redirects remotes like a moved git dir. Only the
-    taint pin counts; a literal ``GIT_CONFIG`` value is not a git setting."""
+def _config_taint(env: dict[str, str]) -> str | None:
+    """The taint pin of the ``GIT_CONFIG`` family, if an earlier call named it.
+    Only the pin counts; a literal ``GIT_CONFIG`` value is not a git setting."""
     taint = env.get("GIT_CONFIG", "")
-    return env.get("GIT_DIR") or (taint if taint.startswith("<unresolved") else None)
+    return taint if taint.startswith("<unresolved") else None
+
+
+def _git_dir_env(env: dict[str, str]) -> str | None:
+    """The ``GIT_CONFIG`` taint, else ``GIT_DIR``. An earlier call's ``insteadOf``
+    rewrite redirects remotes like a moved git dir, and it applies to whichever
+    git dir a later ``--git-dir`` or ``GIT_DIR=`` picks, so the taint wins."""
+    return _config_taint(env) or env.get("GIT_DIR") or None
 
 
 def _unknown_git_dir(git_dir: str) -> str:
@@ -916,7 +922,7 @@ def _push_context(
         if opt == "--git-dir":
             if not value and i + 1 < len(words):
                 value, i = words[i + 1], i + 1
-            git_dir = value
+            git_dir = _config_taint(env) or value
         elif opt in _GIT_OPTS_WITH_VALUE and not value:
             if opt == "-c" and i + 1 < len(words):
                 if "$" in words[i + 1] or "`" in words[i + 1]:
@@ -1001,6 +1007,10 @@ def _git_repo_action(
     if not forced:
         return None
     key = "force_push_repos"
+    # An ``insteadOf`` in the inherited ``GIT_CONFIG_*`` env rewrites every push
+    # URL, an explicit one and one read from any ``--git-dir`` included.
+    if taint := _config_taint(env):
+        return [(key, taint)]
     if (repo := _parse_repo_from_url(remote)) and ("/" in remote or ":" in remote):
         return [(key, repo)]
     if url_override:  # ``-c remote.X.url=...`` changes where the remote points
@@ -1935,6 +1945,26 @@ _TAINT_HINT = (
     ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
     " GH_REPO/GIT_DIR/GIT_CONFIG named earlier in this session leave a bare command unresolved"
 )
+# A push is not resolved by ``--repo`` or a PR URL, and ``GIT_CONFIG`` rewrites
+# even an explicit remote URL.
+_PUSH_TAINT_HINT = (
+    ". Push to an explicit remote URL (git@github.com:OWNER/REPO.git);"
+    " GIT_DIR named earlier in this session leaves a bare push unresolved"
+)
+_PUSH_CONFIG_TAINT_HINT = (
+    ". GIT_CONFIG named earlier in this session may rewrite any push URL"
+    " (insteadOf), so a force push does not resolve; run it from a fresh session"
+)
+
+
+def _taint_hint(scope_key: str, repo: str) -> str:
+    if TAINT_MARKER.split("}", 1)[1] not in repo:
+        return ""
+    if scope_key != "force_push_repos":
+        return _TAINT_HINT
+    if "GIT_CONFIG" + TAINT_MARKER.split("}", 1)[1] in repo:
+        return _PUSH_CONFIG_TAINT_HINT
+    return _PUSH_TAINT_HINT
 
 
 def _first_violation(
@@ -1972,7 +2002,7 @@ def _first_violation(
 
         allowed: list[str] = scopes.get(scope_key, [])
         if not _is_authorized(repo, allowed):
-            hint = _TAINT_HINT if TAINT_MARKER.split("}", 1)[1] in repo else ""
+            hint = _taint_hint(scope_key, repo)
             return (
                 f"action '{scope_key}' on '{repo}' not in allowlist {allowed!r}{hint}"
             )
