@@ -1342,3 +1342,32 @@ def test_inbox_watch_applies_a_widened_allowlist_to_already_scanned_mail(
     assert result.exit_code == 0, result.output
     senders = {str(rec.get("sender")) for rec in _queued(workspace, "codex", "sess-9")}
     assert "peer1" in senders
+
+
+def test_inbox_watch_queues_mail_that_arrived_before_the_alias_was_registered(
+    workspace: Path,
+) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    inbox = workspace / "messages" / "mailboxes" / "session-worker" / "inbox"
+
+    def _deliver_then_register() -> None:
+        time.sleep(0.12)
+        _write_msg(
+            inbox,
+            "20261217-000000-000001-peer1-hi.md",
+            mailbox="session-worker",
+            message_id="msg-1",
+        )
+        time.sleep(0.2)
+        _alias(workspace)
+
+    thread = threading.Thread(target=_deliver_then_register, daemon=True)
+    thread.start()
+    try:
+        # --once returns on the first event; keep watching until the queue lands.
+        args = ["inbox-watch", "--session", "worker", "--interval", "0.02", "--timeout", "2s"]
+        CliRunner().invoke(agent, args)
+    finally:
+        thread.join(timeout=3.0)
+
+    assert len(_queued(workspace, "codex", "sess-9")) == 1

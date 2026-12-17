@@ -1145,8 +1145,13 @@ def attach_session_commands(
                 scanned_state=scanned_state,
             )
             for event in events:
-                if adapters_target is not None and not _queue(event):
-                    continue
+                if adapters_target is not None:
+                    if not _queue(event):
+                        continue
+                elif normalized_session is not None:
+                    # No alias right now (not registered yet, or unregistered): keep
+                    # the event so it is queued if the alias appears while we watch.
+                    awaiting_live[str(event["id"])] = event
                 emitted.add(str(event["id"]))
                 line = (
                     json.dumps(event, sort_keys=True, default=str)
