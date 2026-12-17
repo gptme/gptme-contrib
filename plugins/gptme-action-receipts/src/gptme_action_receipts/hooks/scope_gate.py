@@ -68,10 +68,12 @@ from .git_config import (  # noqa: F401
     _upstream_destinations,
 )
 from .session_taint import (
+    GIT_RETARGET,
     INHERITED_ENV,
     TAINT_MARKER,
     TAINTED_SESSIONS,
     inherited_env_mentions,
+    taint_hint,
 )
 
 logger = logging.getLogger(__name__)
@@ -586,6 +588,8 @@ def _gh_default_repo(where: Path) -> str | None:
 
 
 _REMOTE_URL_CONFIG_RE = re.compile(r"remote\.[^=]*\.(?:push)?url=", re.IGNORECASE)
+# ``url.<base>.insteadOf`` rewrites every URL that starts with ``<base>``.
+_INSTEADOF_CONFIG_RE = re.compile(r"url\..*\.(?:push)?insteadof=", re.IGNORECASE)
 
 
 def _repo_option(args: list[str]) -> str | None:
@@ -666,10 +670,16 @@ def _git_dir_unknown(git_dir: str) -> bool:
 
 
 def _config_taint(env: dict[str, str]) -> str | None:
-    """The taint pin of the ``GIT_CONFIG`` family, if an earlier call named it.
-    Only the pin counts; a literal ``GIT_CONFIG`` value is not a git setting."""
+    """The taint pin of the ``GIT_CONFIG`` family, if an earlier call named it,
+    or an unresolved marker when ``GIT_CONFIG_*`` in this call's environment
+    holds a ``url.*.insteadOf`` rewrite. A literal ``GIT_CONFIG`` value is not a
+    git setting."""
     taint = env.get("GIT_CONFIG", "")
-    return taint if taint.startswith("<unresolved") else None
+    if taint.startswith("<unresolved"):
+        return taint
+    if any(_INSTEADOF_CONFIG_RE.match(arg) for arg in _env_config_args(env)[1::2]):
+        return _UNRESOLVED.format("GIT_CONFIG_* sets a url insteadOf rewrite")
+    return None
 
 
 def _git_dir_env(env: dict[str, str]) -> str | None:
@@ -975,6 +985,12 @@ def _git_repo_action(
             and _REMOTE_URL_CONFIG_RE.match(words[i + 1])
         ):
             url_override = True
+        if (
+            opt == "-c"
+            and i + 1 < len(words)
+            and _INSTEADOF_CONFIG_RE.match(words[i + 1])
+        ):
+            env = {**env, "GIT_CONFIG": _UNRESOLVED.format("-c url insteadOf rewrite")}
         if opt == "-C" and i + 1 < len(words):
             where = _chdir(where, words[i + 1])
             i += 2
@@ -1389,7 +1405,11 @@ def _sensitive_actions(
                     kind = _prefix_kind(words[:i])
                     if kind is None:
                         where = _UNRESOLVED.format(f"behind {shlex.join(words[:i])}")
-                        env = {}
+                        # xargs, ``env -u`` and ``sudo -E`` pass the environment
+                        # on, so a ``GIT_CONFIG*`` rewrite still reaches git.
+                        env = {
+                            k: v for k, v in env.items() if k.startswith("GIT_CONFIG")
+                        }
                     elif kind == "user":
                         env = {}  # sudo resets the environment, not the directory
                     words = words[i:]
@@ -1893,7 +1913,7 @@ def _check_scope_inner(
                     if (
                         tainted
                         if scope_key != "force_push_repos"
-                        else _GIT_RETARGET.intersection(tainted)
+                        else GIT_RETARGET.intersection(tainted)
                     )
                     or _DIR_CHANGE_RE.search(target)
                     or _ENV_RETARGET_RE.search(target)
@@ -1938,35 +1958,6 @@ def _check_scope_inner(
     return violation
 
 
-# ``GH_REPO`` retargets only ``gh``; these retarget what git (and so gh's
-# checkout lookup) resolves.
-_GIT_RETARGET = frozenset({"GIT_DIR", "GIT_CONFIG"})
-_TAINT_HINT = (
-    ". Pass --repo OWNER/REPO or a PR URL (an explicit target still resolves);"
-    " GH_REPO/GIT_DIR/GIT_CONFIG named earlier in this session leave a bare command unresolved"
-)
-# A push is not resolved by ``--repo`` or a PR URL, and ``GIT_CONFIG`` rewrites
-# even an explicit remote URL.
-_PUSH_TAINT_HINT = (
-    ". Push to an explicit remote URL (git@github.com:OWNER/REPO.git);"
-    " GIT_DIR named earlier in this session leaves a bare push unresolved"
-)
-_PUSH_CONFIG_TAINT_HINT = (
-    ". GIT_CONFIG named earlier in this session may rewrite any push URL"
-    " (insteadOf), so a force push does not resolve; run it from a fresh session"
-)
-
-
-def _taint_hint(scope_key: str, repo: str) -> str:
-    if TAINT_MARKER.split("}", 1)[1] not in repo:
-        return ""
-    if scope_key != "force_push_repos":
-        return _TAINT_HINT
-    if "GIT_CONFIG" + TAINT_MARKER.split("}", 1)[1] in repo:
-        return _PUSH_CONFIG_TAINT_HINT
-    return _PUSH_TAINT_HINT
-
-
 def _first_violation(
     actions: list[tuple[str, str | None]],
     scopes: dict[str, list[str]],
@@ -2002,7 +1993,7 @@ def _first_violation(
 
         allowed: list[str] = scopes.get(scope_key, [])
         if not _is_authorized(repo, allowed):
-            hint = _taint_hint(scope_key, repo)
+            hint = taint_hint(scope_key, repo)
             return (
                 f"action '{scope_key}' on '{repo}' not in allowlist {allowed!r}{hint}"
             )
@@ -2021,7 +2012,7 @@ def _fallback_ref_actions(
     if words is None or "git" not in words:
         return [(_REFS_KEY, _UNRESOLVED.format(f"unreadable push: {segment.strip()}"))]
     moved = (
-        _GIT_RETARGET.intersection(tainted)  # ``GH_REPO`` does not retarget git
+        GIT_RETARGET.intersection(tainted)  # ``GH_REPO`` does not retarget git
         or _DIR_CHANGE_RE.search(target)
         or _ENV_RETARGET_RE.search(target)
     )
