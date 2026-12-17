@@ -316,6 +316,7 @@ and time spent thinking away from the keyboard. It never changes source labels.
 
 ```bash
 gptme-sessions index                              # build or update; re-reads only changed files
+gptme-sessions index --root codex=~/arena/run1    # index an isolated run's log root too
 gptme-sessions search 'why "merge queue" draft'   # ranked excerpts, each with a citation
 gptme-sessions read 2026-03-01-dancing-fish:42    # verbatim turns around that citation
 gptme-sessions read a1b2c3d4 --around 42 --window 5
