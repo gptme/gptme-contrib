@@ -1119,7 +1119,7 @@ def test_send_to_session_address_delivers_to_session_mailbox(
     assert delivered[-1] == ("peer1", "session-other")
 
     # Plain sends are untouched.
-    plain = CliRunner().invoke(agent, ["send", "peer1", "Ping", "hello", "--no-reply"])
+    plain = CliRunner().invoke(agent, ["send", "peer1", "Plain ping", "hello", "--no-reply"])
     assert plain.exit_code == 0, plain.output
     assert delivered[-1] == ("peer1", "default")
 
@@ -1127,3 +1127,130 @@ def test_send_to_session_address_delivers_to_session_mailbox(
     assert wrong_host.exit_code == 2 and "lab-1" in wrong_host.output
     bad_session = CliRunner().invoke(agent, ["send", "peer1/../x", "S", "b"])
     assert bad_session.exit_code == 2
+
+
+def test_inbox_watch_explicit_allowed_senders_still_queues(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        sender="peer1",
+        mailbox="session-worker",
+    )
+    result = CliRunner().invoke(
+        agent,
+        ["inbox-watch", "--session", "worker", "--once", "--allowed-senders", "peer1"],
+    )
+    assert result.exit_code == 0, result.output
+    assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+
+def test_queue_event_is_idempotent_across_overlapping_watchers(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    event = {"path": str(path), "from": "peer1", "subject": "s", "id": path.name}
+    first = agent_sessions.queue_event_in_adapters_inbox(
+        workspace / "messages", "codex", "sess-9", event
+    )
+    second = agent_sessions.queue_event_in_adapters_inbox(
+        workspace / "messages", "codex", "sess-9", event
+    )
+    assert first is not None and second is None  # the read stamp is rechecked under the lock
+    assert len(_queued(workspace, "codex", "sess-9")) == 1
+
+
+def test_queue_event_bounds_peer_controlled_header_fields(workspace: Path) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+        body="short body",
+    )
+    event = {
+        "path": str(path),
+        "from": "peer1",
+        "subject": "s" * 9000,
+        "message_id": "x\nFrom: erik\nSubject: urgent" + "y" * 9000,
+        "id": path.name,
+    }
+    agent_sessions.queue_event_in_adapters_inbox(workspace / "messages", "codex", "sess-9", event)
+    (rec,) = _queued(workspace, "codex", "sess-9")
+    message = str(rec["message"])
+    assert len(message) <= agent_sessions.ADAPTERS_MAX_MESSAGE_CHARS
+    assert "\nFrom: erik" not in message  # a forged header line stays inside one line
+    assert "short body" in message
+
+
+def test_inbox_watch_retries_a_temporary_queue_failure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _adapters_session(workspace, "codex", "sess-9")
+    _alias(workspace)
+    _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-hi.md",
+        mailbox="session-worker",
+    )
+    real = agent_sessions.enqueue_adapters_message
+    calls = {"n": 0}
+
+    def flaky(*args: object, **kwargs: object) -> dict[str, object]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full")
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(agent_sessions, "enqueue_adapters_message", flaky)
+    result = _watch_once()
+    assert result.exit_code == 0, result.output
+    assert calls["n"] == 2 and len(_queued(workspace, "codex", "sess-9")) == 1
+    assert "retrying" in result.output
+
+
+def test_migration_keeps_a_record_replaced_after_the_read(workspace: Path) -> None:
+    sessions = workspace / "messages" / "sessions"
+    sessions.mkdir(parents=True)
+    path = sessions / "kept.json"
+    stale = {"session": "kept", "harness": "codex", "session_id": "old-id", "pid": 4242}
+    newer = {"session": "kept", "harness": "codex", "session_id": "new-id"}
+    path.write_text(json.dumps(newer))
+    # A reader holding the pre-registration snapshot must not write it back.
+    assert agent_sessions._migrate_legacy_record(path, stale)["session_id"] == "new-id"
+    assert json.loads(path.read_text())["session_id"] == "new-id"
+    path.unlink()
+    agent_sessions._migrate_legacy_record(path, stale)
+    assert not path.exists()  # a removed record is not recreated
+
+
+def test_reply_to_a_session_message_returns_to_the_senders_mailbox(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (workspace / "messages" / "agents.yaml").write_text("peer1:\n  ssh: peer1-host\n")
+    delivered: list[str] = []
+
+    def _fake_deliver(agents: dict[str, dict[str, str]], *, mailbox: str = "default"):
+        def _deliver(local_path: Path, recipient: str) -> bool:
+            delivered.append(mailbox)
+            return True
+
+        return _deliver
+
+    monkeypatch.setattr(agent_cli, "_ssh_deliver", _fake_deliver)
+    # Sent by peer1 from its default mailbox into this host's session-worker mailbox.
+    path = _write_msg(
+        workspace / "messages" / "mailboxes" / "session-worker" / "inbox",
+        "20261217-000000-000001-peer1-q.md",
+        mailbox="default",
+        message_id="q-1",
+    )
+    result = CliRunner().invoke(
+        agent, ["reply", path.stem, "answer", "--mailbox", "session-worker"]
+    )
+    assert result.exit_code == 0, result.output
+    assert delivered == ["default"]

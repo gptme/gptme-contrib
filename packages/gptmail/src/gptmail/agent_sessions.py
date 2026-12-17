@@ -413,13 +413,20 @@ def _migrate_legacy_record(path: Path, data: dict[str, Any]) -> dict[str, Any]:
 
     A record with a valid ``harness`` and ``session_id`` becomes an alias in
     place (``pid`` removed). One without is left untouched; callers report it.
+    The current file is re-read under the lock, so a concurrent re-registration is
+    never overwritten, and a removed record is not recreated.
     """
     if "pid" not in data or alias_target(data) is None:
         return data
-    migrated = {k: v for k, v in data.items() if k != "pid"}
     with _session_registry_lock(path.parent.parent):
+        current = _read_session_file(path)
+        if current is None:
+            return data
+        if "pid" not in current or alias_target(current) is None:
+            return current
+        migrated = {k: v for k, v in current.items() if k != "pid"}
         write_private_text(path, json.dumps(migrated, indent=2, sort_keys=True) + "\n")
-    return migrated
+        return migrated
 
 
 def legacy_diagnostic(name: str) -> str:
@@ -702,35 +709,49 @@ def scan_unread_messages(
     return [event for _, _, event in matched]
 
 
-def queue_event_in_adapters_inbox(harness: str, session_id: str, event: dict[str, Any]) -> str:
+def _header_field(value: object, limit: int) -> str:
+    """A peer-controlled header value: one line, control characters removed, bounded."""
+    return _sanitize_single_line(str(value or ""))[:limit]
+
+
+def queue_event_in_adapters_inbox(
+    messages_dir: Path, harness: str, session_id: str, event: dict[str, Any]
+) -> str | None:
     """Queue one unread mailbox message in the session's adapters inbox; return its receipt id.
 
     The text is wrapped in gptmail's untrusted-peer warning; the adapters hook adds
-    its own frame at drain. A body that would exceed the adapters limit is cut and
-    says where the full message is. The mailbox file is then stamped ``read`` so a
-    restarted watcher does not queue it again. Raises ``PermissionError`` when the
-    adapters allowlist refuses the sender and ``ValueError`` on an unusable message.
+    its own frame at drain. Header fields are single-line and bounded; a body that
+    would exceed the adapters limit is cut and says where the full message is. The
+    mailbox file is then stamped ``read`` so a restarted watcher does not queue it
+    again. Read, enqueue and stamp run under the sessions lock, and the ``read``
+    flag is re-checked inside it, so overlapping watchers queue a message once
+    (returns None when another watcher already did). Raises ``PermissionError``
+    when the adapters allowlist refuses the sender and ``ValueError`` on an
+    unusable message.
     """
     path = Path(str(event["path"]))
-    meta, body = split_frontmatter(path.read_text(encoding="utf-8"))
-    sender = _sanitize_single_line(str(event.get("from") or "unknown")) or "unknown"
-    subject = _sanitize_single_line(str(event.get("subject") or "(no subject)"))
-    head = (
-        f"{PEER_DATA_WARNING}\nFrom: {sender}\nSubject: {subject}\n"
-        f"Message-ID: {event.get('message_id')}\n\n"
-    )
-    budget = ADAPTERS_MAX_MESSAGE_CHARS - len(head)
-    text = body.strip()
-    if len(text) > budget:
-        tail = f"\n[... truncated; full message: gptmail agent read {event.get('id')}]"
-        text = text[: max(0, budget - len(tail))] + tail
-    rec = enqueue_adapters_message(
-        harness, session_id, head + text, sender=str(meta.get("from") if meta else sender)
-    )
-    content = path.read_text(encoding="utf-8")
-    stamped = stamp_frontmatter_flags(content, {"read": True})
-    if stamped is not None and stamped != content:
-        write_inbox_metadata(path, stamped)
+    with _session_registry_lock(messages_dir):
+        content = path.read_text(encoding="utf-8")
+        meta, body = split_frontmatter(content)
+        if meta is not None and meta.get("read"):
+            return None
+        sender = _header_field(event.get("from") or "unknown", 80) or "unknown"
+        head = (
+            f"{PEER_DATA_WARNING}\nFrom: {sender}\n"
+            f"Subject: {_header_field(event.get('subject') or '(no subject)', 200)}\n"
+            f"Message-ID: {_header_field(event.get('message_id'), 120)}\n\n"
+        )
+        budget = ADAPTERS_MAX_MESSAGE_CHARS - len(head)
+        text = body.strip()
+        if len(text) > budget:
+            tail = f"\n[... truncated; full message: gptmail agent read {_header_field(event.get('id'), 120)}]"
+            text = text[: max(0, budget - len(tail))] + tail
+        rec = enqueue_adapters_message(
+            harness, session_id, head + text, sender=str(meta.get("from") if meta else sender)
+        )
+        stamped = stamp_frontmatter_flags(content, {"read": True})
+        if stamped is not None and stamped != content:
+            write_inbox_metadata(path, stamped)
     return str(rec["id"])
 
 
@@ -980,7 +1001,7 @@ def attach_session_commands(
         allowed_set: set[str] | None = None
         if cli_allowed is not None:
             allowed_set = set(cli_allowed)
-        elif normalized_session is not None:
+        if normalized_session is not None:
             try:
                 reg_path = session_file_path(messages_dir, normalized_session)
             except ValueError as exc:
@@ -995,13 +1016,14 @@ def attach_session_commands(
                         "refusing to watch unrestricted. Fix or unregister the session, "
                         "or pass --allowed-senders explicitly."
                     )
-                try:
-                    allowed_set = _extract_registration_allowed_senders(reg, reg_path)
-                except ValueError as exc:
-                    raise click.ClickException(
-                        f"{exc} Refusing to watch unrestricted; fix or unregister the "
-                        "session, or pass --allowed-senders explicitly."
-                    ) from None
+                if cli_allowed is None:
+                    try:
+                        allowed_set = _extract_registration_allowed_senders(reg, reg_path)
+                    except ValueError as exc:
+                        raise click.ClickException(
+                            f"{exc} Refusing to watch unrestricted; fix or unregister the "
+                            "session, or pass --allowed-senders explicitly."
+                        ) from None
                 adapters_target = alias_target(reg)
                 if adapters_target is None:
                     click.echo(legacy_diagnostic(normalized_session), err=True)
@@ -1034,11 +1056,18 @@ def attach_session_commands(
                 )
                 return True
             try:
-                event["queued"] = queue_event_in_adapters_inbox(*adapters_target, event)
-            except (PermissionError, ValueError, OSError) as exc:
+                receipt = queue_event_in_adapters_inbox(messages_dir, *adapters_target, event)
+            except (PermissionError, ValueError) as exc:
                 click.echo(f"Message {msg_id} not queued: {exc}.", err=True)
+                emitted.add(msg_id)  # permanent: this message is refused as it is
+                return False
+            except OSError as exc:
+                _warn_once(f"os:{msg_id}", f"Message {msg_id} not queued yet: {exc}; retrying.")
+                return False  # temporary: stays unread, retried on the next scan
+            if receipt is None:  # another watcher already queued it
                 emitted.add(msg_id)
                 return False
+            event["queued"] = receipt
             return True
 
         def _emit_events() -> bool:

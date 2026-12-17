@@ -1271,19 +1271,13 @@ def send(
         sys.exit(1)
     mailbox = _normalize_mailbox(mailbox)
     deliver = _ssh_deliver(agents, mailbox=session_mailbox_name(session) if session else mailbox)
-    if session:
-        # The recipient label carries the session so the outbox, the dedup guard and
-        # replies keep sessions apart; the transport delivers to the agent part.
-        recipient = f"{to}/{session}"
-        to = recipient
-
-        def deliver(path: Path, rcpt: str, _inner: Deliver = deliver) -> bool:
-            return _inner(path, rcpt.partition("/")[0])
-
     transport = _transport(deliver=deliver, mailbox=mailbox)
     recipient = to
-    with _send_lock(transport, f"send:{recipient}|{subject}"):
-        duplicate = None if force else _recent_outbox_duplicate(transport, recipient, subject)
+    with _send_lock(transport, f"send:{recipient}/{session or ''}|{subject}"):
+        # The outbox does not record the target session, so session sends skip the guard.
+        duplicate = (
+            None if force or session else _recent_outbox_duplicate(transport, recipient, subject)
+        )
         if not duplicate:
             message_id = transport.send(to, subject, body, reply_expected=not no_reply)
     if duplicate:
@@ -1303,7 +1297,7 @@ def send(
             err=True,
         )
         sys.exit(1)
-    click.echo(f"Sent to {to.lower()}: {subject}")
+    click.echo(f"Sent to {to.lower()}{f'/{session}' if session else ''}: {subject}")
     if watch_reply:
         _watch_sent_reply(ctx, message_id, recipient, mailbox, watch_timeout, watch_interval)
     elif not no_reply:
@@ -1596,8 +1590,15 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
     mailbox_name, msg_path = resolved
     body = _read_body(content)
     agents = _load_agents()
+    # A message sent to ``agent/session`` records the sender's own mailbox: reply there,
+    # not into the session mailbox it was found in.
+    sent_from = meta_of(msg_path) or {}
+    try:
+        return_mailbox = _normalize_mailbox(str(sent_from.get("mailbox") or mailbox_name))
+    except click.BadParameter:
+        return_mailbox = mailbox_name
     transport = _transport(
-        deliver=_ssh_deliver(agents, mailbox=mailbox_name),
+        deliver=_ssh_deliver(agents, mailbox=return_mailbox),
         mailbox=mailbox_name,
     )
     local_id = msg_path.relative_to(transport.inbox.resolve()).as_posix()
