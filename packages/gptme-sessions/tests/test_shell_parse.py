@@ -373,6 +373,8 @@ class TestHasPrCreateCommandTrimmerFileOperands:
             ('safe-pr-create.sh --repo org/repo --title x | cat ">prev-run.txt"', False),
             ("safe-pr-create.sh --repo org/repo --title x | tail -3 \\>prev.txt", False),
             ("safe-pr-create.sh --repo org/repo --title 'a b' | tail -3 2>/dev/null", True),
+            # Adjacent quoted/unquoted pieces split differently under non-POSIX lexing
+            ("gh pr create --title x --body y | cat '>'prev-run.txt", False),
         ],
     )
     def test_trimmer_stdin_provenance(self, cmd, expected):

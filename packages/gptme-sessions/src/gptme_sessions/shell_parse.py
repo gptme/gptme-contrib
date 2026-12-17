@@ -778,9 +778,10 @@ def has_pr_create_command(command: str) -> bool:
         return False
     # posix=True strips quotes, so `cat '>f'` (file operand) looks like `cat >f`
     # (redirect). Judge trimmer arguments on the quote-preserving tokens.
+    # If the two lexers disagree on token boundaries, positions cannot be mapped:
+    # fail closed (no trimmer is credited) rather than guess.
     raw = _raw_tokens(command)
-    if len(raw) != len(tokens):
-        raw = tokens
+    raw_ok = len(raw) == len(tokens)
     for pos in range(len(tokens)):
         if tokens[pos : pos + 3] == ["gh", "pr", "create"]:
             index, width = pos, 3
@@ -813,7 +814,7 @@ def has_pr_create_command(command: str) -> bool:
                 trimmer_end < len(tokens) and tokens[trimmer_end].strip("\n") not in _CMD_BOUNDARIES
             ):
                 trimmer_end += 1  # the trimmer's own arguments
-            if _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
+            if raw_ok and _trimmer_uses_stdin_only(trimmer, raw[end + 2 : trimmer_end]):
                 rest = tokens[trimmer_end:]
         if "--dry-run" not in tokens[index:cmd_end] and all(
             not token.strip(";\n") for token in rest
