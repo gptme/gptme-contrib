@@ -605,7 +605,10 @@ adapters:
   `classify --update-store`. Commands that only write an output file (`export --output`,
   `cost-attribution --output-jsonl/--output-markdown`) are reports, not ledger writers.
 
-`tests/test_transcript_layer_imports.py` enforces the boundary. Old import paths
+`tests/test_transcript_layer_imports.py` enforces the boundary. `import gptme_sessions`
+loads only the transcript layer; names from the other side (`SessionStore`, `post_session`,
+`grade_signals`, ...) are imported on first use, so a build that vendors or imports the
+reader never loads them (`tests/test_package_lazy_exports.py`). Old import paths
 (`gptme_sessions.signals.parse_trajectory`, `detect_format`, `extract_usage_pi`,
 `_codex_output_metadata`, `_command_words`) keep working.
 
