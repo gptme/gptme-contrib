@@ -1745,7 +1745,9 @@ def _check_scope_inner(
     # shell, so an earlier ``export GH_REPO=...`` cannot retarget it: it neither
     # reads nor adds to the shell session's taint.
     shell_call = tool_name != "gh"
-    tainted = TAINTED_SESSIONS.get(session, frozenset()) if shell_call else frozenset()
+    tainted: Collection[str] = (
+        TAINTED_SESSIONS.get(session, frozenset()) if shell_call else frozenset()
+    )
     refs_token = _REFS_ENABLED.set(bool(scopes.get(_REFS_KEY)))
     try:
         walked = _sensitive_actions(
