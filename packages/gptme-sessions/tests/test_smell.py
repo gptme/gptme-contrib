@@ -441,3 +441,23 @@ def test_large_repetitive_input_counts_every_hit():
     }
     # The quadratic version needed about 2s of CPU here, the sweep well under 0.1s.
     assert elapsed < 1.0
+
+
+def test_paragraph_at_the_marker_column_is_outside_the_list_item():
+    """Only text indented past the marker belongs to the item after a blank line."""
+    from gptme_sessions.smell import _prose_blocks
+
+    text = "  - item\n\n  Plain paragraph.\n\n  ## Next\n\n  More prose."
+    assert _prose_blocks(text) == [["Plain paragraph."], ["More prose."]]
+    # A nested item does not move the outer item's column.
+    assert _prose_blocks("- a\n  - b\n\n  Still inside a.") == []
+
+
+def test_inline_code_span_does_not_open_a_fence():
+    """A line starting with a ```span``` is prose, not an opening fence."""
+    from gptme_sessions.smell import _prose_blocks
+
+    text = "```a``` did x.\nProse one.\n```b``` did y.\nProse two."
+    assert _prose_blocks(text) == [text.splitlines()]
+    # A tilde fence's info string may contain backticks.
+    assert _prose_blocks("~~~ `x`\ncode\n~~~") == []
