@@ -204,7 +204,11 @@ Both reports count unique analyzed files after filtering. Files from other
 harnesses count under `harness_filtered` before child or turn exclusions.
 A matching file with only excluded turns still contributes to prompt
 exclusion counts. Reasoning additionally separates files with no matching
-model from unreadable, unsupported or empty files.
+model from unreadable, unsupported or empty files. In both JSON reports,
+`files` plus the sum of `file_exclusions` accounts for every supplied path,
+including duplicates. An empty file has no parsed rows. A reasoning input
+with rows but no observation units counts under `no_observations`.
+The prompt report's `excluded` also includes individual turn exclusions.
 
 #### Reading a transcript
 
@@ -260,7 +264,9 @@ text counts as hidden. Unmarked responses may have no reasoning or no record.
   Hidden portions can bias them. Signal buckets cover whole matching responses
   and can overlap. A dash or null means no usable measurement.
 - Codex usage comes from the last cumulative total. It stays separate from
-  topic estimates, with mixed-model totals left unattributed. Words count
+  topic estimates, with mixed-model totals left unattributed. With `--model`,
+  `unattributed_tokens` covers the entire mixed session whenever any model
+  matches. Totals can overlap across filtered runs. Words count
   runs of Unicode word characters. Language, tokenizer, task mix and visibility
   all affect comparisons. The counts measure wording, not mental states.
 

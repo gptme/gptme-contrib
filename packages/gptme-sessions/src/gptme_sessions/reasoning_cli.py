@@ -287,7 +287,7 @@ def analyze(
             excluded["unreadable_files"] += 1
             continue
         if not items:
-            excluded["empty"] += 1
+            excluded["no_observations"] += 1
             continue
         models = {item.model for item in items}
         matching = [m for m in sorted(models) if not model or model.casefold() in m.casefold()]
@@ -303,11 +303,15 @@ def analyze(
             for item in items:
                 if item.model == m:
                     group.add(item, signals, topics, examples, terms)
-        if total is not None and len(models) > 1 and not model:
+        if total is not None and len(models) > 1:
             unattributed += total
     return dict(
         files=analyzed,
-        skipped=excluded["unreadable_files"] + excluded["empty"],
+        file_exclusions=dict(excluded),
+        skipped=sum(
+            excluded[k]
+            for k in ("unreadable_files", "unsupported_files", "empty_files", "no_observations")
+        ),
         child_files=excluded["child_files"],
         harness_filtered=excluded["harness_filtered"],
         model_filtered=excluded["model_filtered"],
@@ -323,7 +327,8 @@ def render(result: dict) -> str:
     lines = [
         f"{result['files']} files · {result['child_files']} child logs excluded · "
         f"{result['harness_filtered']} filtered by harness · {result['model_filtered']} by model · "
-        f"{result['skipped']} unreadable, unsupported or empty"
+        f"{result['skipped']} unreadable, unsupported, empty or without observations · "
+        f"{result['file_exclusions'].get('duplicate_files', 0)} duplicate paths"
     ]
     if result["unattributed_tokens"]:
         lines.append(f"{result['unattributed_tokens']} mixed-model tokens left unattributed")
