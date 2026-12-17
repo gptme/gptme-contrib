@@ -13,6 +13,7 @@ from typing import Any
 import click
 
 from . import session_index
+from .discovery import ROOT_ENV_HELP, parse_root_specs
 from .github_refs import ACTION_RANK, parse_ref
 from .search import strip_controls as _safe
 from .session_index import SessionIndexError
@@ -30,13 +31,31 @@ MAX_OUTPUT_CHARS = 100_000
 @click.option("--rebuild", is_flag=True, help="Discard the index and build it from scratch")
 @click.option("--days", type=click.IntRange(min=0), default=None, help="Only the last N days")
 @click.option("--json", "as_json", is_flag=True, help="Output statistics as JSON")
+@click.option(
+    "--root",
+    "root_specs",
+    multiple=True,
+    metavar="HARNESS=PATH",
+    help="Index PATH (globs ok) instead of HARNESS's default log root; repeatable. "
+    "Default roots follow env vars: " + ROOT_ENV_HELP,
+)
 @click.pass_context
-def index_command(ctx: click.Context, rebuild: bool, days: int | None, as_json: bool) -> None:
+def index_command(
+    ctx: click.Context,
+    rebuild: bool,
+    days: int | None,
+    as_json: bool,
+    root_specs: tuple[str, ...],
+) -> None:
     """Build or update the full-text index over session transcripts.
 
     Only new and changed transcripts are read. The index is a cache: it can be
     deleted at any time and rebuilt from the transcripts.
     """
+    try:
+        roots = parse_root_specs(root_specs)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--root") from exc
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     interactive = sys.stderr.isatty()
 
@@ -48,6 +67,7 @@ def index_command(ctx: click.Context, rebuild: bool, days: int | None, as_json: 
         stats = session_index.build_index(
             rebuild=rebuild,
             days=days,
+            roots=roots,
             # Streamed: the full record history as a list is over a gigabyte.
             records=store.iter_all(include_archives=True),
             progress=progress,

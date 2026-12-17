@@ -23,7 +23,7 @@ import re
 import shlex
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -40,6 +40,7 @@ from .discovery import (
     discover_gptme_sessions,
     discover_agy_sessions,
     discover_grok_sessions,
+    discover_harness_sessions,
     discover_pi_sessions,
 )
 from .record import SessionRecord
@@ -420,13 +421,32 @@ def _source_identity(source: Path) -> str:
     return ident
 
 
-def discover_paths(days: int | None = None) -> list[Path]:
-    """Trajectory files of every discoverable session, sorted and deduplicated."""
+# ``--root`` harness names that differ from their ``_DISCOVERERS`` key.
+_ROOT_DISCOVERER_KEYS = {"copilot-cli": "copilot"}
+
+
+def discover_paths(
+    days: int | None = None, roots: Mapping[str, Sequence[Path]] | None = None
+) -> list[Path]:
+    """Trajectory files of every discoverable session, sorted and deduplicated.
+
+    *roots* (from ``--root HARNESS=PATH``) replace that harness's default and
+    env-configured roots, as in ``discover``/``sync``; other harnesses keep
+    their defaults. Custom gptme roots also replace ``GPTME_EXTRA_LOGS_DIRS``.
+    """
     end = date.max if days is None else date.today() + timedelta(days=1)
     start = date.min if days is None else date.today() - timedelta(days=days)
+    roots = roots or {}
+    replaced = {_ROOT_DISCOVERER_KEYS.get(h, h) for h in roots}
+    if "gptme" in replaced:
+        replaced.add("gptme-extra")
     found: set[Path] = set()
-    for discover in _DISCOVERERS.values():
-        for path in discover(start, end):
+    sources = [
+        discover(start, end) for key, discover in _DISCOVERERS.items() if key not in replaced
+    ]
+    sources += [discover_harness_sessions(h, start, end, list(r)) for h, r in roots.items()]
+    for paths in sources:
+        for path in paths:
             jsonl = path / "conversation.jsonl" if path.is_dir() else path
             if jsonl.is_file():
                 found.add(jsonl.resolve())
@@ -588,6 +608,7 @@ def build_index(
     rebuild: bool = False,
     days: int | None = None,
     paths: list[Path] | None = None,
+    roots: Mapping[str, Sequence[Path]] | None = None,
     records: Iterable[SessionRecord] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> BuildStats:
@@ -604,7 +625,9 @@ def build_index(
         path.parent.mkdir(parents=True, mode=0o700)
     stats = BuildStats()
     with _writer_lock(path), closing(_open_writer(path, rebuild)) as conn:
-        found = discover_paths(days) if paths is None else sorted({p.resolve() for p in paths})
+        found = (
+            discover_paths(days, roots) if paths is None else sorted({p.resolve() for p in paths})
+        )
         stats.discovered = len(found)
         known = {
             row[0]: (row[1], row[2], row[3])
