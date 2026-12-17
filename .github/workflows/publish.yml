@@ -64,8 +64,18 @@ jobs:
       - name: Build package
         working-directory: packages/${{ steps.parse.outputs.package }}
         # uv's workspace default is the root dist/, not this package's dist/.
-        # Keep artifacts beside the publish step's working directory.
+        # Keep artifacts in the package-local dist that the next step uploads.
         run: uv build --out-dir dist
+
+      - name: Upload dist
+        # Before the smoke test: the smoke step executes dependency code that could
+        # rewrite dist/. The artifact is captured first, so publish ships what was
+        # built; a smoke failure fails this job and skips publish.
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: packages/${{ steps.parse.outputs.package }}/dist/*
+          if-no-files-found: error
 
       - name: Smoke-test the built wheel
         # Install only the wheel (dependencies from PyPI, as a user gets them) and
@@ -87,13 +97,6 @@ jobs:
             "/tmp/wheel-smoke/bin/$s" --help
             echo "::endgroup::"
           done
-
-      - name: Upload dist
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: packages/${{ steps.parse.outputs.package }}/dist/*
-          if-no-files-found: error
 
   publish:
     needs: build

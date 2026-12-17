@@ -21,6 +21,10 @@ def test_publish_build_uses_package_local_dist() -> None:
     assert upload["with"]["path"] == build["working-directory"] + "/dist/*"
     assert download["with"]["path"] == "dist"
     assert "working-directory" not in publish
+    # dist is captured before the smoke step runs dependency code that could
+    # rewrite it; a smoke failure fails the build job and skips publish.
+    names = [step.get("name") for step in steps]
+    assert names.index("Upload dist") < names.index("Smoke-test the built wheel")
     args = shlex.split(build["run"])
     # In a uv workspace, bare `uv build` defaults to the workspace-root dist,
     # whereas `uv publish` searches dist relative to its working directory.
