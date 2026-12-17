@@ -243,6 +243,10 @@ class SweepConfig:
     recall_boost_max_passes: int = 3
     subscription_defers_limit: int = SUBSCRIPTION_DEFERS_LIMIT
     trusted_associations: frozenset[str] = TRUSTED_ASSOCIATIONS
+    #: Logins whose draft PRs are still reviewed (casefolded). Draft-first
+    #: authors open PRs as drafts so heavy CI waits for ``ready_for_review``;
+    #: their review has to run on the draft, before it is marked ready.
+    draft_authors: frozenset[str] = frozenset()
 
 
 class SweepHost(Protocol):
@@ -729,9 +733,12 @@ def select_candidates(
         else None
     )
     out: list[dict] = []
+    draft_authors = {login.casefold() for login in config.draft_authors}
     for pr in prs:
         if pr.get("isDraft"):
-            continue
+            login = str((pr.get("author") or {}).get("login") or "")
+            if login.casefold() not in draft_authors:
+                continue
         head = str(pr.get("headRefOid") or "")
         if not head:
             continue
@@ -1081,6 +1088,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Only these PR authors; omit or pass 'any' to disable the filter",
     )
     parser.add_argument(
+        "--draft-authors",
+        nargs="+",
+        default=[],
+        help="Review drafts by these logins too (default: skip all drafts)",
+    )
+    parser.add_argument(
         "--consensus-upgrade-repos",
         default="",
         help="Comma/whitespace list of repos allowed a same-head consensus upgrade",
@@ -1110,6 +1123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = SweepConfig(
         identity=identity,
         authors=authors,
+        draft_authors=frozenset(args.draft_authors),
         consensus_upgrade_repos=frozenset(_split_csv(args.consensus_upgrade_repos)),
         min_age_secs=args.min_age_secs,
     )
