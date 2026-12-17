@@ -919,6 +919,14 @@ class VoiceServer:
             (_get_config_env("GPTME_VOICE_OPENAI_G711_PASSTHROUGH") or "").lower()
             in ("1", "true", "yes")
         ) and provider == _PROVIDER_OPENAI
+        # Model-directed turn-taking (SessionConfig.speech_gate), both providers.
+        self.speech_gate = (
+            _get_config_env("GPTME_VOICE_SPEECH_GATE") or ""
+        ).lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         if provider == _PROVIDER_GROK:
             self._api_key = _get_xai_api_key()
         else:
@@ -3437,6 +3445,8 @@ class VoiceServer:
             kwargs["output_speed"] = self.output_speed
         if self.openai_g711_passthrough:
             kwargs["g711_passthrough"] = True
+        if self.speech_gate:
+            kwargs["speech_gate"] = True
         extra_tools: list[dict] = []
         if include_body_tools and self.body_adapter is not None:
             extra_tools.extend(body_tool_schemas(self.body_adapter))
