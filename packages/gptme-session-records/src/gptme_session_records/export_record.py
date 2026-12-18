@@ -9,7 +9,7 @@ lock timestamps, or PIDs.
 Usage::
 
     from gptme_sessions.export_record import CompletedRunExport, RunExportFilter
-    from .store import SessionStore
+    from gptme_sessions.store import SessionStore
 
     store = SessionStore.load()
     filt = RunExportFilter(min_duration_seconds=60, run_types=["autonomous", "project-monitoring"])
