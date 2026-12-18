@@ -320,7 +320,11 @@ def _sweep_stale_probes(path: Path) -> None:
     ours = {path.name + suffix for suffix in ("", "-wal", "-shm")}
     # Literal prefix match: the index name may contain glob metacharacters. A
     # directory is only ours if it holds nothing but the probe's own files.
-    for stale in path.resolve().parent.iterdir():
+    try:
+        siblings = list(path.resolve().parent.iterdir())
+    except OSError:
+        return  # a write-only index directory can't be listed; the sweep is best-effort
+    for stale in siblings:
         if not (stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink()):
             continue
         try:

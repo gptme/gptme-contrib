@@ -228,6 +228,21 @@ def test_unreadable_probe_directory_does_not_stop_indexing(tmp_path: Path) -> No
         locked.chmod(0o700)
 
 
+def test_index_directory_that_cannot_be_listed_does_not_stop_indexing(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root lists 0300 directories")
+    log = _log(tmp_path)
+    home = tmp_path / "idx"
+    home.mkdir()
+    db = home / "index.db"
+    build_index(db, paths=[log])
+    home.chmod(0o300)
+    try:
+        assert build_index(db, paths=[log]).unchanged == 1
+    finally:
+        home.chmod(0o700)
+
+
 def test_probe_that_cannot_copy_is_not_reported_as_unrecognizable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
