@@ -188,11 +188,8 @@ class IndexEventHandler(FileSystemEventHandler):
             content = path.read_text(encoding="utf-8")
             canonical_path = str(path)
 
-            # Delete old versions
-            logger.debug(f"Deleting old versions for {canonical_path}")
-            self.indexer.delete_documents({"source": canonical_path})
-
-            # Index new content
+            # Indexer.index_file add-then-sweeps, so a failed embed keeps the
+            # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
             n_indexed = self.indexer.index_file(path)
             if n_indexed == 0:
@@ -258,15 +255,6 @@ class IndexEventHandler(FileSystemEventHandler):
                 pending = self._timers.pop(dest_path, None)
                 if pending is not None:
                     pending.cancel()
-
-                # Renaming over an existing file (an atomic save) replaces its
-                # content, so drop the old chunks before indexing the new ones.
-                try:
-                    self.indexer.delete_documents({"source": str(dest_path)})
-                    # Invalidate even if the replacement cannot be read/indexed.
-                    self.indexer.cache.clear()
-                except Exception as e:
-                    logger.warning(f"Error removing replaced content for {dest_path}: {e}")
 
                 # Wait for the file to be fully moved and readable
                 max_attempts = 3
@@ -363,16 +351,8 @@ class IndexEventHandler(FileSystemEventHandler):
 
     def _update_index_with_retries(self, path: Path, content: str, max_attempts: int = 5) -> bool:
         """Update index for a file with retries."""
-        canonical_path = str(path.resolve())
-
-        # Delete old versions
-        try:
-            self.indexer.delete_documents({"source": canonical_path})
-            logger.debug(f"Cleared old versions for: {canonical_path}")
-        except Exception as e:
-            logger.warning(f"Error clearing old versions for {canonical_path}: {e}")
-
-        # Try indexing with verification
+        # Try indexing with verification. index_file add-then-sweeps, so a
+        # failed embed keeps the previous chunks.
         for attempt in range(max_attempts):
             try:
                 # Exponential backoff
@@ -444,12 +424,10 @@ class IndexEventHandler(FileSystemEventHandler):
                     else:
                         raise
 
-                # Clear old versions before updating
                 canonical_path = str(path.resolve())
-                self.indexer.delete_documents({"source": canonical_path})
-                logger.debug(f"Cleared old versions of {canonical_path}")
 
-                # Update index
+                # Update index. index_file add-then-sweeps, so a failed embed
+                # keeps the previous chunks.
                 if self._update_index_with_retries(path, current_content):
                     processed_paths.add(canonical_path)
                     logger.info(f"Successfully processed update for {path}")
