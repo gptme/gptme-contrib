@@ -158,6 +158,22 @@ fi
 # keeps the flocks; the child must not inherit them.
 fetch_trunk() {
     local rc=0
+    fetch_trunk_once || rc=$?
+    # The first fetch of a run, and the retry fetch after a rejected push, run
+    # without commit.lock, so a --dry-run or git-safe-pull fetch can update
+    # refs/remotes/origin/$TRUNK at the same moment and make one of the two lose
+    # the ref lock ("cannot lock ref"). One more attempt resolves that; a real
+    # failure fails again and is reported as before. A timeout is not retried.
+    if [ "$rc" -eq 1 ]; then
+        sleep "${GIT_SAFE_FETCH_RETRY_DELAY:-1}"
+        rc=0
+        fetch_trunk_once || rc=$?
+    fi
+    return "$rc"
+}
+
+fetch_trunk_once() {
+    local rc=0
     if [ -n "$TIMEOUT_BIN" ] && [ "$FETCH_TIMEOUT" -gt 0 ]; then
         "$TIMEOUT_BIN" "${TIMEOUT_OPTIONS[@]}" "$FETCH_TIMEOUT" \
             git fetch "$REMOTE" "$TRUNK" 8>&- 9>&- >/dev/null 2>&1 || rc=$?

@@ -456,6 +456,32 @@ def test_hung_fetch_releases_the_locks(repo):
     _assert_locks_free(repo)
 
 
+def test_fetch_that_loses_the_tracking_ref_lock_is_retried_once(repo):
+    """An unlocked fetch can race a dry-run or git-safe-pull on origin/main."""
+    shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-}" = "fetch" ]; then\n'
+        '    echo "fetch" >> "$TEST_PUSH_LOG"\n'
+        '    if [ "$(grep -c fetch "$TEST_PUSH_LOG")" -eq 1 ]; then\n'
+        '        echo "fatal: cannot lock ref" >&2\n'
+        "        exit 1\n"
+        "    fi\n"
+        "fi\n"
+        f'exec "{REAL_GIT}" "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30", GIT_SAFE_FETCH_RETRY_DELAY="0")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert repo["push_log"].read_text().split().count("fetch") == 2, diagnostic
+    assert _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]) == _git(
+        repo["remote"], "rev-parse", "main", env=repo["env"]
+    )
+
+
 def test_fetch_bound_defaults_to_push_bound(repo):
     """With no dedicated knob, GIT_SAFE_PUSH_TIMEOUT also bounds the fetch."""
     _hang_on_fetch_shim(repo)
