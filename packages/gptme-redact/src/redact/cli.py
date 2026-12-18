@@ -97,13 +97,17 @@ def _read_input(file: str) -> str | None:
         if file == "-":
             buf = getattr(sys.stdin, "buffer", None)
             if buf is not None:
-                return bytes(buf.read()).decode(sys.stdin.encoding or "utf-8")
-            # A replaced stdin (tests) has no buffer; round-trip the text back
-            # through the bytes surrogateescape produced.
-            return sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8")
-        # Preserve non-secret newline bytes, as on the current base.
-        with open(file, encoding="utf-8", newline="") as fh:
-            return fh.read()
+                text = bytes(buf.read()).decode(sys.stdin.encoding or "utf-8")
+            else:
+                # A replaced stdin (tests) has no buffer; round-trip the text back
+                # through the bytes surrogateescape produced.
+                text = (
+                    sys.stdin.read().encode("utf-8", "surrogateescape").decode("utf-8")
+                )
+        else:
+            # Preserve non-secret newline bytes, as on the current base.
+            with open(file, encoding="utf-8", newline="") as fh:
+                text = fh.read()
     except UnicodeDecodeError:
         # UTF-16 with a BOM (or other binary) does not decode at all.
         print(
@@ -111,6 +115,16 @@ def _read_input(file: str) -> str | None:
             file=sys.stderr,
         )
         return None
+    if "\x00" in text:
+        # BOM-less UTF-16 of ASCII decodes as "valid" UTF-8 with a NUL between
+        # every character, which splits every secret/formula past all patterns.
+        # Refuse rather than report a NUL-interleaved (or binary) artifact as clean.
+        print(
+            "error: input contains NUL bytes (binary or UTF-16?); refusing artifact",
+            file=sys.stderr,
+        )
+        return None
+    return text
 
 
 def _refuse(result: Result, reason: str, args: argparse.Namespace) -> int:
@@ -140,15 +154,6 @@ def _main_redact(argv: list[str] | None = None) -> int:
 
     text = _read_input(args.file)
     if text is None:
-        return 2
-    if "\x00" in text:
-        # BOM-less UTF-16 of ASCII decodes as "valid" UTF-8 with a NUL between
-        # every character, which splits every secret past all patterns. Refuse
-        # rather than report a NUL-interleaved (or binary) artifact as clean.
-        print(
-            "error: input contains NUL bytes (binary or UTF-16?); refusing artifact",
-            file=sys.stderr,
-        )
         return 2
     literals = (
         collect_secret_literals(args.literal)
