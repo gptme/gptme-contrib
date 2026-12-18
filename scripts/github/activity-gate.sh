@@ -2368,33 +2368,32 @@ check_merge_ready() {
         head_sha=$(echo "$pr_data" | jq -r '.headRefOid // "unknown"')
         [ -z "$head_sha" ] && head_sha="unknown"
 
-        # A stacked PR (base is another PR's head branch, not the default branch)
-        # is never merge-ready from here: GitHub reports CLEAN/MERGEABLE relative
-        # to its base, and CI frequently never runs (gptme triggers workflows only
-        # for PRs into master / feat/*), so the "no CI reported" grace path emits
-        # merge_ready anyway. That dispatches a session whose only possible action
-        # is to wait for the base PR to land (gptme/gptme#6429, base fix-6417,
-        # 2026-12-18). Skip it; the base PR carries its own merge_ready atom.
-        local base_ref
-        base_ref=$(echo "$pr_data" | jq -r '.baseRefName // ""')
-        if [ -n "$base_ref" ]; then
-            if [ "$default_branch" = "__unresolved__" ]; then
-                default_branch=$(gh repo view "$repo" --json defaultBranchRef \
-                    --jq '.defaultBranchRef.name' 2>/dev/null) || default_branch=""
-                # Unknown default branch must not suppress a real merge_ready.
-                [ -z "$default_branch" ] && default_branch="__unknown__"
-            fi
-            if [ "$default_branch" != "__unknown__" ] && [ "$base_ref" != "$default_branch" ]; then
-                continue
-            fi
-        fi
-
         # App checks such as Greptile's have no workflow run and are not CI evidence.
         # The raw search carries checkSuite.workflowRun, `gh pr list` workflowName.
         local ci_reported updated_at
         ci_reported=$(echo "$pr_data" | jq -r 'any(.statusCheckRollup[]?;
             .context != null or .checkSuite.workflowRun != null or (.workflowName // "") != "")')
         if [ "$ci_reported" != "true" ]; then
+            # Stacked-PR guard. A CLEAN/MERGEABLE PR with no CI evidence whose base
+            # is not the default branch is not merge-ready from here: GitHub's merge
+            # state is computed against its base, and workflows that only trigger
+            # for the default branch never ran (gptme/gptme#6429, base fix-6417,
+            # dispatched 2026-12-17 and again 2026-12-18). A non-default base WITH
+            # CI evidence is a legitimate merge target (feat/* integration
+            # branches), so that case keeps its atom.
+            local base_ref
+            base_ref=$(echo "$pr_data" | jq -r '.baseRefName // ""')
+            if [ -n "$base_ref" ]; then
+                if [ "$default_branch" = "__unresolved__" ]; then
+                    default_branch=$(gh repo view "$repo" --json defaultBranchRef \
+                        --jq '.defaultBranchRef.name' 2>/dev/null) || default_branch=""
+                    # Unknown default branch must not suppress a real merge_ready.
+                    [ -z "$default_branch" ] && default_branch="__unknown__"
+                fi
+                if [ "$default_branch" != "__unknown__" ] && [ "$base_ref" != "$default_branch" ]; then
+                    continue
+                fi
+            fi
             updated_at=$(echo "$pr_data" | jq -r '(.updatedAt | fromdateiso8601) // 0' 2>/dev/null) || updated_at=0
             if [ $(( $(date +%s) - updated_at )) -lt "${MERGE_READY_NO_CI_GRACE:-1800}" ]; then
                 continue

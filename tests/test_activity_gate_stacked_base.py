@@ -1,7 +1,7 @@
 """Regression tests for the stacked-PR skip in check_merge_ready.
 
-A PR whose base is another PR's head branch (a branch stack) is never
-merge-ready: GitHub reports CLEAN/MERGEABLE relative to its base, not the
+A CLEAN/MERGEABLE PR with no CI evidence whose base is another PR's head branch
+(a branch stack) is never merge-ready: GitHub reports CLEAN/MERGEABLE relative to its base, not the
 default branch, and CI often never runs because workflows only trigger for PRs
 into the default branch (gptme: master / feat/*). Without the skip, the
 "no CI reported" grace path emits merge_ready and dispatches a monitoring
@@ -15,6 +15,7 @@ An unknown default branch must NOT suppress a real merge_ready (fail open).
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -41,6 +42,7 @@ pr_number = int(os.environ.get("TEST_PR_NUMBER", "42"))
 head_sha = os.environ.get("TEST_HEAD_SHA", "abc123")
 base_ref = os.environ.get("TEST_BASE_REF", "master")
 default_branch = os.environ.get("TEST_DEFAULT_BRANCH", "master")
+rollup = json.loads(os.environ.get("TEST_ROLLUP_JSON", "null"))
 
 if not argv:
     sys.exit(2)
@@ -63,7 +65,7 @@ if argv[0] == "pr" and len(argv) > 1 and argv[1] == "list":
         "updatedAt": os.environ.get("TEST_UPDATED_AT", "2026-06-12T00:00:00Z"),
         "comments": [],
         "latestReviews": [],
-        "statusCheckRollup": None,
+        "statusCheckRollup": rollup,
         "mergeable": "MERGEABLE",
         "mergeStateStatus": "CLEAN",
         "headRefOid": head_sha,
@@ -100,6 +102,7 @@ def _run_gate(
     *,
     base_ref: str,
     default_branch: str = "master",
+    rollup: object = None,
 ) -> subprocess.CompletedProcess[str]:
     fake_gh = tmp / "gh"
     fake_gh.write_text(FAKE_GH)
@@ -111,6 +114,18 @@ def _run_gate(
     env["TEST_HEAD_SHA"] = TEST_HEAD_SHA
     env["TEST_BASE_REF"] = base_ref
     env["TEST_DEFAULT_BRANCH"] = default_branch
+    env["TEST_ROLLUP_JSON"] = json.dumps(rollup)
+    # The script caches PR data under GH_CACHE_DIR, which defaults from the host
+    # env; without pinning it every test in this module (and any earlier run)
+    # shares one cache entry and reads the wrong baseRefName.
+    env["GH_CACHE_DIR"] = str(state_dir / "gh-cache")
+    for key in (
+        "MERGE_READY_NO_CI_GRACE",
+        "BOT_USERNAME",
+        "GH_CACHE_TTL_PR",
+        "GH_CACHE_TTL_LIVE_PR",
+    ):
+        env.pop(key, None)
     env["PATH"] = f"{tmp}:{env['PATH']}"
 
     return subprocess.run(
@@ -153,6 +168,26 @@ def test_default_base_still_emits_merge_ready() -> None:
         state_dir.mkdir()
 
         result = _run_gate(tmp, state_dir, base_ref="master")
+        assert result.returncode in (0, 1), result.stderr
+        assert "merge_ready" in result.stdout, result.stdout
+
+
+def test_non_default_base_with_ci_evidence_still_emits() -> None:
+    """A PR into feat/* with green CI is a legitimate merge target (P1 guard)."""
+    rollup = [
+        {
+            "__typename": "CheckRun",
+            "name": "tests",
+            "conclusion": "SUCCESS",
+            "checkSuite": {"workflowRun": {"workflow": {"name": "Tests"}}},
+        }
+    ]
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+
+        result = _run_gate(tmp, state_dir, base_ref="feat/new-ui", rollup=rollup)
         assert result.returncode in (0, 1), result.stderr
         assert "merge_ready" in result.stdout, result.stdout
 
