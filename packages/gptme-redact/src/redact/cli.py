@@ -404,6 +404,20 @@ def _main_sanitize_doc(argv: list[str] | None = None) -> int:
 
     text = _read_input(args.file)
     if text is None:
+        if args.json:
+            # --json callers parse stdout: a refusal must still be a blocked report.
+            print(
+                json.dumps(
+                    {
+                        "input_chars": 0,
+                        "blocked": True,
+                        "findings": [],
+                        "block_reasons": [
+                            "unreadable input (binary, UTF-16, or NUL bytes)"
+                        ],
+                    }
+                )
+            )
         return 2
     result = scan_document(text, block_severity=block_sev)
 

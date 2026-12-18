@@ -400,3 +400,25 @@ class TestSanitizeDocCliEncodingFailClosed:
         assert main(["sanitize-doc", str(p_bom)]) == 2
         err = capsys.readouterr().err
         assert "not valid UTF-8" in err
+
+    def test_json_refusal_still_prints_blocked_report(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "formula_utf16le.md"
+        p.write_bytes('=HYPERLINK("http://evil.example", "x")\n'.encode("utf-16-le"))
+
+        assert main(["sanitize-doc", "--json", str(p)]) == 2
+        out, err = capsys.readouterr()
+        assert "NUL bytes" in err
+        report = json.loads(out)
+        assert report["blocked"] is True
+        assert report["findings"] == []
+
+    def test_json_refusal_on_utf16_bom_file(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "formula_utf16_bom.md"
+        p.write_bytes('=HYPERLINK("http://evil.example", "x")\n'.encode("utf-16"))
+
+        assert main(["sanitize-doc", "--json", str(p)]) == 2
+        assert json.loads(capsys.readouterr().out)["blocked"] is True
