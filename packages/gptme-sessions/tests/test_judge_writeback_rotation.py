@@ -65,3 +65,21 @@ def test_other_rows_with_the_same_id_are_kept(tmp_path: Path) -> None:
     store = _store(tmp_path, ("target", RECENT), ("other", RECENT), ("target", RECENT))
     assert _judge(store, "target")
     assert [r.session_id for r in store.load_all()] == ["target", "other", "target"]
+
+
+def test_archived_row_sharing_the_judged_id_is_not_restored(
+    tmp_path: Path, rotate_mid_write
+) -> None:
+    store = _store(tmp_path, ("target", RECENT), ("target", OLD))
+    with rotate_mid_write(store):
+        assert _judge(store, "target")
+    rows = store.load_all()
+    assert [(r.timestamp, r.llm_judge_score) for r in rows] == [(RECENT, 0.8)]
+    assert len(store.load_all(include_archives=True)) == 2
+
+
+def test_row_without_a_timestamp_is_still_graded(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    store.path.write_text('{"session_id": "target"}\n')
+    assert _judge(store, "target")
+    assert [r.llm_judge_score for r in store.load_all()] == [0.8]

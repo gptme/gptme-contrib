@@ -30,6 +30,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TypedDict
 
+from .record import SessionRecord
 from .store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -1177,6 +1178,12 @@ def _store_judge_meta(record: Any, meta: JudgeMetadata | None) -> None:
         legacy_fields["llm_judge_meta"] = normalized
 
 
+def _row_key(record: SessionRecord) -> tuple[str, str | None]:
+    """Identify a stored row; a timestamp invented on load differs every time."""
+    invented = "timestamp" in record._store_invented
+    return record.session_id, None if invented else record.timestamp
+
+
 def write_alignment_grade(
     *,
     session_id: str,
@@ -1281,13 +1288,16 @@ def write_alignment_grade(
             )
         # Rotation may have archived rows since load_all(), and rewrite() appends
         # any record missing from the file. So write only this session's rows
-        # (all of them: rewrite() drops same-id rows it isn't given), and only
-        # if the session is still in the active file.
+        # (all of them: rewrite() drops same-id rows it isn't given) that are
+        # still in the active file. Rotation goes by timestamp, so match on it.
         with store.lock():
-            if not any(r.session_id == session_id for r in store.iter_all()):
+            active = {_row_key(r) for r in store.iter_all()}
+            if _row_key(record) not in active:
                 logger.warning("No grade written for %s: archived while judging", session_id)
                 return False
-            store.rewrite([r for r in records if r.session_id == session_id])
+            store.rewrite(
+                [r for r in records if r.session_id == session_id and _row_key(r) in active]
+            )
         return True
     return False
 
