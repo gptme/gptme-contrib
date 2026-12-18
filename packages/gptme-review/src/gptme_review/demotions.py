@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 
 from gptme_review.core import matches_entry
+from gptme_review.logins import login_matches
 
 
 def demoted_thread_identities(
@@ -37,10 +38,10 @@ def demoted_thread_identities(
             continue
         finding = {**advisory, "body": " ".join(advisory["tokens"])}
         for thread in threads:
-            if (
-                not reviewer_login
-                or str(thread.get("author") or "").casefold()
-                != reviewer_login.casefold()
+            if not login_matches(
+                thread.get("author"),
+                reviewer_login,
+                author_type=thread.get("author_type"),
             ):
                 continue
             body = str(thread.get("body") or "")
