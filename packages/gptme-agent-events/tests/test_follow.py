@@ -7,6 +7,7 @@ import os
 import shutil
 from pathlib import Path
 
+import pytest
 from gptme_agent_events import Follower
 from gptme_agent_events.event import normalize_ts
 from gptme_agent_events.follow import _iso, claude_code_source, codex_source, gptme_source
@@ -550,6 +551,36 @@ def test_resumed_idle_codex_rollout_keeps_session_and_cwd(tmp_path):
     # Codex writes session_meta only at the top: a fresh extractor would report
     # the filename stem and no cwd until the next turn_context.
     assert [(e.kind, e.session, e.detail.get("cwd")) for e in events] == [
+        ("tool", "real-id", str(tmp_path))
+    ]
+
+
+@pytest.mark.parametrize("age", [0, 1000], ids=["active-at-startup", "idle-at-startup"])
+def test_codex_rollout_from_before_startup_keeps_session_and_cwd(tmp_path, age):
+    """The follower starts at the end of the file, past the only session_meta."""
+    clock = Clock()
+    day = tmp_path / "sessions" / "2026" / "12" / "07"
+    day.mkdir(parents=True)
+    t = day / "rollout-2026-12-07T10-00-00-0199aaaa-bbbb.jsonl"
+    old = clock.t - age
+    recs = [
+        {"type": "session_meta", "timestamp": _iso(old), "payload": {"id": "real-id"}},
+        {"type": "turn_context", "timestamp": _iso(old), "payload": {"cwd": "/first"}},
+        codex_call("old", old),
+        {"type": "turn_context", "timestamp": _iso(old), "payload": {"cwd": str(tmp_path)}},
+    ]
+    t.write_text("".join(json.dumps(r) + "\n" for r in recs) + '"session_meta" not json\n')
+    os.utime(t, (old, old))
+    f = Follower(
+        [codex_source(tmp_path / "sessions")], rescan_interval=0, full_scan_interval=60, clock=clock
+    )
+    assert f.poll() == []
+    clock.t += 61
+    with t.open("a") as fh:
+        fh.write(json.dumps(codex_call("new", clock.t)) + "\n")
+    touch(t, clock)
+    # Only the new call is reported, under the identity from the skipped part.
+    assert [(e.kind, e.session, e.detail.get("cwd")) for e in f.poll()] == [
         ("tool", "real-id", str(tmp_path))
     ]
 
