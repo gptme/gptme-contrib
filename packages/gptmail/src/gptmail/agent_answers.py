@@ -8,7 +8,7 @@ from typing import Callable
 
 import click
 
-from gptmail.transport.agent import meta_of
+from gptmail.transport.agent import meta_of, sanitize_single_line
 
 
 def unread_answers(
@@ -73,4 +73,6 @@ def attach_answer_command(agent: click.Group) -> None:
             prefix = module._format_mailbox_prefix(
                 row["mailbox"], show=all_mailboxes or mailbox != "default"
             )
-            click.echo(f"  {prefix}{row['file']}  from {row.get('from')}: {row.get('subject', '')}")
+            sender = sanitize_single_line(row.get("from"))
+            subject = sanitize_single_line(row.get("subject", ""))
+            click.echo(f"  {prefix}{row['file']}  from {sender}: {subject}")

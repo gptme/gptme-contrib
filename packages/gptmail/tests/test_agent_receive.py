@@ -120,6 +120,20 @@ def test_publish_rejects_invalid_messages(tmp_path: Path, raw: str, match: str) 
     assert not inbox.exists() or not list(inbox.iterdir())
 
 
+@pytest.mark.parametrize("escape", ["\\n", "\\x1b", "\\x85", "\\u2028"])
+def test_publish_refuses_control_characters_in_subject(tmp_path: Path, escape: str) -> None:
+    raw = f'---\nfrom: alice\nto: bob\nsubject: "Hi{escape}there"\n---\n\nbody\n'
+    with pytest.raises(ReceiveError, match="line break or control character"):
+        publish_message(raw, tmp_path / "inbox")
+
+
+@pytest.mark.parametrize("subject", ['"Hi\\tthere"', "Hi\n  there", "|\n  Hi"])
+def test_publish_accepts_harmless_subject_whitespace(tmp_path: Path, subject: str) -> None:
+    # A tab, a folded plain scalar, and a block scalar's trailing newline.
+    raw = f"---\nfrom: alice\nto: bob\nsubject: {subject}\n---\n\nbody\n"
+    assert publish_message(raw, tmp_path / "inbox").is_file()
+
+
 def test_expected_sender_binding_is_per_key(tmp_path: Path) -> None:
     inbox = tmp_path / "inbox"
     with pytest.raises(ReceiveError, match="bound to sender 'bob'"):
