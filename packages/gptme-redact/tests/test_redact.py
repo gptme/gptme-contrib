@@ -583,6 +583,41 @@ def test_postgres_passwordless_url_not_matched():
     assert not any(f.category == "connection_string" for f in result.findings)
 
 
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "mongodb://u:abcdefghijklmnop@db.example/app",
+        "mongodb+srv://u:abcdefghijklmnop@cluster0.example/app",
+        "mysql://u:abcdefghijklmnop@db.example/app",
+        "mysql+pymysql://u:abcdefghijklmnop@db.example:3306/app",
+        "mariadb://u:abcdefghijklmnop@db.example/app",
+        "redis://:abcdefghijklmnop@db.example:6379/0",
+        "rediss://default:abcdefghijklmnop@db.example:6380/0",
+    ],
+)
+def test_db_connection_strings_redacted_and_blocked(conn):
+    result = redact(conn)
+    assert "abcdefghijklmnop" not in result.redacted
+    assert result.redacted == "[REDACTED:connection_string]"
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+    assert not any(f.category == "email" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "mongodb://user@host/app",
+        "mysql://user@host:3306/app",
+        "redis://host:6379/0",
+    ],
+)
+def test_db_passwordless_urls_not_matched(conn):
+    result = redact(conn)
+    assert conn in result.redacted
+    assert not any(f.category == "connection_string" for f in result.findings)
+
+
 def test_discord_webhook_url_found_but_not_blocked_by_default():
     # HIGH severity — lets an attacker post to the channel but not take over the
     # bot, so it is found and redacted but below the CRITICAL block threshold.
