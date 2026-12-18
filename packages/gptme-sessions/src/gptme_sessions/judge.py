@@ -1279,7 +1279,15 @@ def write_alignment_grade(
                 session_id,
                 exc,
             )
-        store.rewrite(records)
+        # Rotation may have archived rows since load_all(), and rewrite() appends
+        # any record missing from the file. So write only this session's rows
+        # (all of them: rewrite() drops same-id rows it isn't given), and only
+        # if the session is still in the active file.
+        with store.lock():
+            if not any(r.session_id == session_id for r in store.iter_all()):
+                logger.warning("No grade written for %s: archived while judging", session_id)
+                return False
+            store.rewrite([r for r in records if r.session_id == session_id])
         return True
     return False
 
