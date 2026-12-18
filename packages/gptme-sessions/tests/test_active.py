@@ -74,6 +74,24 @@ def test_same_harness_shim_reexec_is_one_session() -> None:
     assert report.sessions[0].subagents == []
 
 
+def test_codex_node_wrapper_reads_child_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # npm `node /…/bin/codex exec` is the kept row; the native `codex exec`
+    # child is a skipped shim and is the process that holds the rollout fd.
+    traj = tmp_path / f"rollout-{SID_A}.jsonl"
+    traj.write_text("{}\n")
+
+    def fake_open(pid: int, roots: list[Path]) -> Path | None:
+        return traj if pid == 51 else None
+
+    monkeypatch.setattr(act, "_open_trajectory", fake_open)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    procs = [_p(50, 1, "node", "/x/bin/codex", "exec"), _p(51, 50, "codex", "exec")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert (row.pid, row.session_id, row.source) == (50, SID_A, "open-trajectory")
+
+
 def test_codex_app_server_is_not_a_session() -> None:
     procs = [_p(60, 1, "codex", "app-server", "--listen", "x")]
     assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
