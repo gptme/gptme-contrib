@@ -26,7 +26,7 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -294,6 +294,7 @@ def _probe_index(path: Path) -> tuple[int | None, set[str]]:
         if version is not None or not _has_live_wal(path):
             return version, tables
     with tempfile.TemporaryDirectory(dir=resolved.parent, prefix=_probe_prefix(path)) as scratch:
+        (Path(scratch) / _PROBE_MARKER).touch()
         copy = Path(scratch) / path.name
         for suffix in ("", "-wal"):
             src = resolved.with_name(resolved.name + suffix)
@@ -309,6 +310,12 @@ def _probe_prefix(path: Path) -> str:
     return f".{path.name}.probe-"
 
 
+# Written first into every scratch directory. The sweep deletes only directories
+# that carry it, so a user's own ``.index.db.probe-backup`` copy is never mistaken
+# for one of ours on the strength of its name and contents alone.
+_PROBE_MARKER = ".gptme-sessions-probe"
+
+
 def _sweep_stale_probes(path: Path) -> None:
     """Remove scratch directories left by a probe that was killed mid-run.
 
@@ -319,7 +326,9 @@ def _sweep_stale_probes(path: Path) -> None:
     prefix = _probe_prefix(path)
     ours = {path.name + suffix for suffix in ("", "-wal", "-shm")}
     # Literal prefix match: the index name may contain glob metacharacters. A
-    # directory is only ours if it holds nothing but the probe's own files.
+    # directory is only ours if it carries the probe marker and holds nothing but
+    # the probe's own files. An empty one is a run killed before it wrote the
+    # marker; removing it deletes no data.
     try:
         siblings = list(path.resolve().parent.iterdir())
     except OSError:
@@ -328,12 +337,16 @@ def _sweep_stale_probes(path: Path) -> None:
         if not (stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink()):
             continue
         try:
-            holds_only_ours = all(
-                child.is_file() and child.name in ours for child in stale.iterdir()
-            )
+            children = list(stale.iterdir())
         except OSError:
             continue  # unreadable (e.g. a root-owned 0700 probe): best-effort sweep
-        if holds_only_ours:
+        if not children:
+            with suppress(OSError):
+                stale.rmdir()
+        elif any(child.name == _PROBE_MARKER for child in children) and all(
+            child.is_file() and (child.name in ours or child.name == _PROBE_MARKER)
+            for child in children
+        ):
             shutil.rmtree(stale, ignore_errors=True)
 
 

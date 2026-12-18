@@ -265,13 +265,17 @@ def test_probe_directory_left_by_a_killed_run_is_removed(tmp_path: Path) -> None
     build_index(db, paths=[log])
     stale = tmp_path / ".index.db.probe-abc123"
     stale.mkdir()
+    (stale / session_index._PROBE_MARKER).touch()
     shutil.copyfile(db, stale / "index.db")
+    empty = tmp_path / ".index.db.probe-killedearly"
+    empty.mkdir()
     bystander = tmp_path / ".probe-unrelated"
     bystander.mkdir()
 
     build_index(db, paths=[log])
 
     assert not stale.exists()
+    assert not empty.exists()
     assert bystander.exists()
 
 
@@ -288,6 +292,20 @@ def test_probe_sweep_keeps_a_directory_holding_other_files(tmp_path: Path) -> No
     assert (backup / "notes.txt").read_text() == "keep"
 
 
+def test_probe_sweep_keeps_a_user_backup_copy_of_the_index(tmp_path: Path) -> None:
+    """A directory that merely looks like a probe (right name, only our file names)."""
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    backup = tmp_path / ".index.db.probe-backup"
+    backup.mkdir()
+    shutil.copyfile(db, backup / "index.db")
+
+    build_index(db, paths=[log])
+
+    assert (backup / "index.db").exists()
+
+
 def test_probe_sweep_matches_the_index_name_literally(tmp_path: Path) -> None:
     log = _log(tmp_path)
     db = tmp_path / "index[1].db"
@@ -295,7 +313,9 @@ def test_probe_sweep_matches_the_index_name_literally(tmp_path: Path) -> None:
     own = tmp_path / ".index[1].db.probe-abc"
     other = tmp_path / ".index1.db.probe-abc"
     own.mkdir()
+    (own / session_index._PROBE_MARKER).touch()
     other.mkdir()
+    (other / session_index._PROBE_MARKER).touch()
 
     build_index(db, paths=[log])
 
