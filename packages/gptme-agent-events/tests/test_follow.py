@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from gptme_agent_events import Follower
@@ -555,8 +556,11 @@ def test_resumed_idle_codex_rollout_keeps_session_and_cwd(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("read_fails_once", [False, True])
 @pytest.mark.parametrize("age", [0, 1000], ids=["active-at-startup", "idle-at-startup"])
-def test_codex_rollout_from_before_startup_keeps_session_and_cwd(tmp_path, age):
+def test_codex_rollout_from_before_startup_keeps_session_and_cwd(
+    tmp_path, monkeypatch, age, read_fails_once
+):
     """The follower starts at the end of the file, past the only session_meta."""
     clock = Clock()
     day = tmp_path / "sessions" / "2026" / "12" / "07"
@@ -579,6 +583,10 @@ def test_codex_rollout_from_before_startup_keeps_session_and_cwd(tmp_path, age):
     with t.open("a") as fh:
         fh.write(json.dumps(codex_call("new", clock.t)) + "\n")
     touch(t, clock)
+    if read_fails_once:
+        with monkeypatch.context() as m:
+            m.setattr("builtins.open", Mock(side_effect=OSError("too many open files")))
+            assert f.poll() == []
     # Only the new call is reported, under the identity from the skipped part.
     assert [(e.kind, e.session, e.detail.get("cwd")) for e in f.poll()] == [
         ("tool", "real-id", str(tmp_path))

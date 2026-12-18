@@ -680,33 +680,31 @@ class Follower:
 
     def _extractor(self, f: _File) -> Extractor:
         if f.extractor is None:
-            f.extractor = self._new_extractor(f.harness, f.path)
+            ex = self._new_extractor(f.harness, f.path)
             if f.harness == "gptme":
-                f.extractor.cwd = gptme_workspace(f.path.parent)
+                ex.cwd = gptme_workspace(f.path.parent)
             elif f.harness == "codex" and f.offset:
-                self._seed_codex_identity(f.extractor, f.path, f.offset)
+                self._seed_codex_identity(ex, f.path, f.offset)
+            f.extractor = ex  # only once seeded, so a failed read is retried
         return f.extractor
 
     @staticmethod
     def _seed_codex_identity(ex: Extractor, path: Path, end: int) -> None:
-        """Feed the identity records before ``end``: Codex does not restate them."""
-        try:
-            with open(path, "rb") as fh:
-                while fh.tell() < end and (line := fh.readline()):
-                    # Cheap filter: most bytes are tool output, not worth parsing.
-                    if b'"session_meta"' not in line and b'"turn_context"' not in line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(rec, dict) and rec.get("type") in (
-                        "session_meta",
-                        "turn_context",
-                    ):
-                        ex.feed(rec)
-        except OSError:
-            pass
+        """Feed the identity records before ``end``: Codex does not restate them.
+
+        Raises OSError if the file cannot be read.
+        """
+        with open(path, "rb") as fh:
+            while fh.tell() < end and (line := fh.readline()):
+                # Cheap filter: most bytes are tool output, not worth parsing.
+                if b'"session_meta"' not in line and b'"turn_context"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("type") in ("session_meta", "turn_context"):
+                    ex.feed(rec)
 
     def _read(self, f: _File) -> list[AgentEvent]:
         try:
@@ -721,8 +719,8 @@ class Follower:
             f.inode, f.offset, f.buf, f.skip_until = st.st_ino, 0, b"", f.last_ts
         if st.st_size == f.offset:
             return []
-        ex = self._extractor(f)  # before the offset moves: it may read what was skipped
         try:
+            ex = self._extractor(f)  # before the offset moves: it may read what was skipped
             with open(f.path, "rb") as fh:
                 fh.seek(f.offset)
                 chunk = fh.read(st.st_size - f.offset)
