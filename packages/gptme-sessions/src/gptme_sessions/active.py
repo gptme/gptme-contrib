@@ -508,6 +508,10 @@ def find_active_sessions(
             cur = parent
         return None
 
+    def traj_lookup_pid(proc: Proc) -> int | None:
+        shim = next((c for c in procs if c.ppid == proc.pid and is_shim(c.pid)), None)
+        return None if shim is None else shim.pid
+
     rows: dict[int, tuple[ActiveSession, Path | None]] = {}
     for p in procs:
         harness = kind[p.pid]
@@ -520,8 +524,7 @@ def find_active_sessions(
         # `--harness claude-code` (the parent is filtered out, so this is the row).
         if kept_agent_ancestor(p.pid) is not None:
             continue
-        shim_child = next((c for c in procs if c.ppid == p.pid and is_shim(c.pid)), None)
-        rows[p.pid] = _describe(p, harness, traj_pid=None if shim_child is None else shim_child.pid)
+        rows[p.pid] = _describe(p, harness, traj_pid=traj_lookup_pid(p))
 
     panes = _tmux_panes()
     nested: dict[int, list[Proc]] = {}
@@ -547,7 +550,7 @@ def find_active_sessions(
             ch = kind[child.pid]
             if ch is None:
                 continue
-            desc, _ = _describe(child, ch)
+            desc, _ = _describe(child, ch, traj_pid=traj_lookup_pid(child))
             row.subagents.append(
                 {
                     "id": desc.session_id or f"pid:{child.pid}",

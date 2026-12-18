@@ -92,6 +92,29 @@ def test_codex_node_wrapper_reads_child_trajectory(
     assert (row.pid, row.session_id, row.source) == (50, SID_A, "open-trajectory")
 
 
+def test_nested_codex_node_wrapper_reads_child_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same npm wrapper layout, nested under a gptme parent: the subagent
+    # entry must get the rollout id, not `pid:N`.
+    traj = tmp_path / f"rollout-{SID_A}.jsonl"
+    traj.write_text("{}\n")
+
+    def fake_open(pid: int, roots: list[Path]) -> Path | None:
+        return traj if pid == 51 else None
+
+    monkeypatch.setattr(act, "_open_trajectory", fake_open)
+    monkeypatch.setattr(act, "_get_codex_sessions_dir", lambda: tmp_path)
+    procs = [
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _p(50, 30, "node", "/x/bin/codex", "exec"),
+        _p(51, 50, "codex", "exec"),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [30]
+    assert report.sessions[0].subagents[0]["id"] == SID_A
+
+
 def test_codex_app_server_is_not_a_session() -> None:
     procs = [_p(60, 1, "codex", "app-server", "--listen", "x")]
     assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
