@@ -379,7 +379,7 @@ class TestSubagentCost:
         assert "subagents:" in text and "own:" in text
 
     def test_analyze_costs_unpriceable_subagents_are_unpriced(self):
-        """A known-unpriceable child split must not count as $0 fully-priced."""
+        """Unpriceable children are omitted; the parent's own cost is kept."""
 
         def price(harness, model, **usage):
             return None if model == "claude-opus-4-6" else 0.01
@@ -394,10 +394,10 @@ class TestSubagentCost:
         ):
             summary = analyze_costs(records)
         assert summary.session_count == 2
-        assert summary.priced_count == 1
-        assert abs(summary.own_cost - 0.005) < 1e-9
+        assert summary.priced_count == 2
+        assert abs(summary.own_cost - 0.015) < 1e-9
         assert summary.subagent_cost == 0.0
-        assert abs(summary.total_cost - 0.005) < 1e-9
+        assert abs(summary.total_cost - 0.015) < 1e-9
 
     def test_price_subagent_usage_ignores_reported_cost(self):
         """Ranking fan-out spend must price the split even when cost_usd is set."""

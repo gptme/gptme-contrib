@@ -307,11 +307,9 @@ def analyze_costs(
             continue
         sub = estimate_subagent_cost(record)
         if sub is None:
-            # Missing split: own-only (no children, or a pre-change summary).
-            # Present-but-unpriceable split: unknown — do not count as priced
-            # with a silent $0 child total.
-            if _subagent_usage_by_model(record) is not None:
-                continue
+            # Missing split (no children / pre-change summary) or present-but
+            # unpriceable children: keep own. Do not partial-sum children, and
+            # do not drop the parent's already-priced own cost.
             sub = 0.0
         cost = own + sub
         model_key = record.model_normalized or record.model or "unknown"

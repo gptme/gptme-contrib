@@ -1014,7 +1014,13 @@ def query(
     elif sort_by == "subagent_cost":
         from .cost import price_subagent_usage
 
-        records = sorted(records, key=lambda r: price_subagent_usage(r) or 0.0, reverse=True)
+        def _subagent_cost_key(record: SessionRecord) -> float:
+            priced = price_subagent_usage(record)
+            # Unknown child spend sorts first on a descending key so unpriceable
+            # fan-out is not buried under cheap priced sessions.
+            return float("inf") if priced is None else priced
+
+        records = sorted(records, key=_subagent_cost_key, reverse=True)
     if as_json:
         click.echo(json.dumps([r.to_dict() for r in records], indent=2))
     else:
