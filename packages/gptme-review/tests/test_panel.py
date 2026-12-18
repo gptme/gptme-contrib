@@ -318,7 +318,11 @@ class TestTransports:
                 ],
                 "stream closed",
             ),
-            ([{"type": "error", "message": "bad model"}], "bad model"),
+            # Died without `turn.failed`: the notice may be stale, so keep stderr.
+            (
+                [{"type": "error", "message": "Reconnecting... 1/5"}],
+                f"{CODEX_APPROVAL_ADVICE} (last error event: Reconnecting... 1/5)",
+            ),
             # No error event: stderr is still the best account there is.
             ([{"type": "turn.failed", "error": None}], CODEX_APPROVAL_ADVICE),
         ],

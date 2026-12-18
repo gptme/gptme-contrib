@@ -354,8 +354,7 @@ def codex_transport(
         if reviewer.effort:
             cmd += ["-c", f'model_reasoning_effort="{reviewer.effort}"']
         proc = _run_bounded([*cmd, "-"], stdin_text=prompt, timeout=timeout, cwd=work)
-    text = ""
-    error = ""
+    text = failure = notice = ""
     tokens: dict = {}
     for line in proc.stdout.splitlines():
         try:
@@ -372,14 +371,18 @@ def codex_transport(
             tokens = event.get("usage") or {}
         # Codex reports why a turn failed here. Its stderr can hold only
         # unrelated advice, e.g. about approval prompts on a usage limit.
-        if event.get("type") == "error":
-            error = event.get("message") or error
         if event.get("type") == "turn.failed":
-            error = (event.get("error") or {}).get("message") or error
+            failure = (event.get("error") or {}).get("message") or failure
+        # Not always fatal: reconnect attempts are reported this way too.
+        if event.get("type") == "error":
+            notice = event.get("message") or notice
     if proc.returncode != 0 or not text:
-        if error:
-            raise ReviewError(f"codex exec rc={proc.returncode}: {error}")
-        raise _transport_error("codex exec", proc)
+        if failure:
+            raise ReviewError(f"codex exec rc={proc.returncode}: {failure}")
+        error = _transport_error("codex exec", proc)
+        if notice:
+            raise ReviewError(f"{error} (last error event: {notice})")
+        raise error
     return text, dict(tokens), None
 
 
