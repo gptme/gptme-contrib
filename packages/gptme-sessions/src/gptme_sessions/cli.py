@@ -1022,9 +1022,9 @@ def query(
     if sort_by == "subagents":
         records = sorted(records, key=_subagent_count, reverse=True)
     elif sort_by == "subagent_cost":
-        from .cost import estimate_subagent_cost
+        from .cost import price_subagent_usage
 
-        records = sorted(records, key=lambda r: estimate_subagent_cost(r) or 0.0, reverse=True)
+        records = sorted(records, key=lambda r: price_subagent_usage(r) or 0.0, reverse=True)
     if as_json:
         click.echo(json.dumps([r.to_dict() for r in records], indent=2))
     else:

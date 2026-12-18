@@ -139,20 +139,27 @@ def _price_usage(
     return float(result) if result is not None else None
 
 
-def estimate_subagent_cost(record: "SessionRecord") -> float | None:
-    """Estimate the spend of a session's subagents from ``subagent_usage_by_model``.
-
-    Returns ``0.0`` when the record has a harness-reported ``cost_usd`` (that
-    total already includes children, so adding them again would double-count)
-    and ``None`` when there is no per-model usage to price. Any child usage
-    that cannot be priced makes the whole estimate ``None``: a partial sum
-    would silently understate fan-out sessions.
-    """
-    if record.cost_usd is not None:
-        return 0.0
+def _subagent_usage_by_model(record: "SessionRecord") -> dict[str, object] | None:
+    """Return the per-model child usage split, or None when it is absent."""
     summary = record.subagent_summary or {}
     usage_by_model = summary.get("subagent_usage_by_model")
-    if not isinstance(usage_by_model, dict) or not usage_by_model:
+    if isinstance(usage_by_model, dict) and usage_by_model:
+        return usage_by_model
+    return None
+
+
+def price_subagent_usage(record: "SessionRecord") -> float | None:
+    """Price ``subagent_usage_by_model`` from token usage, ignoring ``cost_usd``.
+
+    ``estimate_subagent_cost`` returns ``0.0`` when a harness-reported total
+    already includes children, so it is the wrong key for ranking fan-out
+    spend. This function always prices the split.
+
+    Returns ``None`` when there is no per-model split or any child model
+    cannot be priced. A partial sum would silently understate fan-out sessions.
+    """
+    usage_by_model = _subagent_usage_by_model(record)
+    if usage_by_model is None:
         return None
     total = 0.0
     for model, usage in usage_by_model.items():
@@ -172,6 +179,20 @@ def estimate_subagent_cost(record: "SessionRecord") -> float | None:
             return None
         total += price
     return total
+
+
+def estimate_subagent_cost(record: "SessionRecord") -> float | None:
+    """Estimate the spend of a session's subagents from ``subagent_usage_by_model``.
+
+    Returns ``0.0`` when the record has a harness-reported ``cost_usd`` (that
+    total already includes children, so adding them again would double-count)
+    and ``None`` when there is no per-model usage to price. Any child usage
+    that cannot be priced makes the whole estimate ``None``: a partial sum
+    would silently understate fan-out sessions.
+    """
+    if record.cost_usd is not None:
+        return 0.0
+    return price_subagent_usage(record)
 
 
 def parse_extra_costs(items: Iterable[str]) -> dict[str, float]:
@@ -269,20 +290,28 @@ def analyze_costs(
 
     for record in records:
         own = estimate_record_cost(record)
-        sub = (estimate_subagent_cost(record) or 0.0) if own is not None else 0.0
-        cost = own + sub if own is not None else None
+        if own is None:
+            continue
+        sub = estimate_subagent_cost(record)
+        if sub is None:
+            # Missing split: own-only (no children, or a pre-change summary).
+            # Present-but-unpriceable split: unknown — do not count as priced
+            # with a silent $0 child total.
+            if _subagent_usage_by_model(record) is not None:
+                continue
+            sub = 0.0
+        cost = own + sub
         model_key = record.model_normalized or record.model or "unknown"
         day_key = record.timestamp[:10] if record.timestamp else "unknown"
 
-        if cost is not None and own is not None:
-            own_total += own
-            subagent_total += sub
-            total_cost += cost
-            priced_count += 1
-            by_model[model_key].count += 1
-            by_model[model_key].total_cost += cost
-            by_day[day_key].count += 1
-            by_day[day_key].total_cost += cost
+        own_total += own
+        subagent_total += sub
+        total_cost += cost
+        priced_count += 1
+        by_model[model_key].count += 1
+        by_model[model_key].total_cost += cost
+        by_day[day_key].count += 1
+        by_day[day_key].total_cost += cost
 
     return CostSummary(
         session_count=len(records),

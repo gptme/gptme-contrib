@@ -12,6 +12,7 @@ from gptme_sessions.cost import (
     estimate_record_cost,
     estimate_subagent_cost,
     format_cost_summary,
+    price_subagent_usage,
 )
 from gptme_sessions.record import SessionRecord
 
@@ -376,3 +377,33 @@ class TestSubagentCost:
         assert abs(summary.total_cost - (summary.own_cost + summary.subagent_cost)) < 1e-9
         text = format_cost_summary(summary)
         assert "subagents:" in text and "own:" in text
+
+    def test_analyze_costs_unpriceable_subagents_are_unpriced(self):
+        """A known-unpriceable child split must not count as $0 fully-priced."""
+
+        def price(harness, model, **usage):
+            return None if model == "claude-opus-4-6" else 0.01
+
+        records = [_fan_out_record(), _make_record(input_tokens=500)]
+        with (
+            patch(
+                "gptme_sessions.cost.estimate_record_cost",
+                side_effect=lambda r: r.input_tokens * 1e-5,
+            ),
+            patch("gptme_sessions.cost._price_usage", side_effect=price),
+        ):
+            summary = analyze_costs(records)
+        assert summary.session_count == 2
+        assert summary.priced_count == 1
+        assert abs(summary.own_cost - 0.005) < 1e-9
+        assert summary.subagent_cost == 0.0
+        assert abs(summary.total_cost - 0.005) < 1e-9
+
+    def test_price_subagent_usage_ignores_reported_cost(self):
+        """Ranking fan-out spend must price the split even when cost_usd is set."""
+        record = _fan_out_record(cost_usd=1.5)
+        with patch("gptme_sessions.cost._price_usage", side_effect=self._price):
+            assert estimate_subagent_cost(record) == 0.0
+            priced = price_subagent_usage(record)
+        assert priced is not None
+        assert abs(priced - 0.0063) < 1e-9
