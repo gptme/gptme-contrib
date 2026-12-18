@@ -141,6 +141,16 @@ def _run(repo, **overrides) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _assert_locks_free(repo) -> None:
+    for name in ("push.lock", "commit.lock"):
+        taken = subprocess.run(
+            ["flock", "--nonblock", str(repo["local"] / ".git" / name), "true"],
+            capture_output=True,
+            timeout=30,
+        )
+        assert taken.returncode == 0, f"{name} still held after the wrapper exited"
+
+
 def test_hung_push_times_out_and_reports_no_progress(repo):
     local_head = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]).strip()
     remote_head = _git(repo["remote"], "rev-parse", "main", env=repo["env"]).strip()
@@ -333,12 +343,7 @@ def test_term_resistant_push_is_killed_and_releases_lock(repo):
         except subprocess.TimeoutExpired:
             pytest.fail("TERM-resistant push exceeded timeout plus kill grace")
         assert rc == 2
-        lock = repo["local"] / ".git" / "commit.lock"
-        result = subprocess.run(
-            ["flock", "--nonblock", str(lock), "true"],
-            timeout=5,
-        )
-        assert result.returncode == 0, "push descendant retained the commit lock"
+        _assert_locks_free(repo)
     finally:
         if pid_file.exists():
             try:
@@ -350,23 +355,23 @@ def test_term_resistant_push_is_killed_and_releases_lock(repo):
         proc.wait(timeout=5)
 
 
-def test_push_does_not_inherit_commit_lock_fd(repo):
-    """A hook/transport must not retain the parent's flock if it outlives Git."""
+@pytest.mark.parametrize("command", ["fetch", "push"])
+def test_network_children_do_not_inherit_lock_fds(repo, command):
+    """A hook/transport must not retain the parent's flocks if it outlives Git."""
     shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    leak = repo["local"].parent / "leaked"
     shim.write_text(
         "#!/bin/bash\n"
-        'if [ "${1:-}" = "push" ]; then\n'
+        f'if [ "${{1:-}}" = "{command}" ]; then\n'
         "    if { true >&8; } 2>/dev/null || { true >&9; } 2>/dev/null; then\n"
-        "        echo inherited-lock-fd >&2\n"
-        "        exit 99\n"
+        f'        touch "{leak}"\n'
         "    fi\n"
-        "    exit 0\n"
         "fi\n"
         f'exec "{REAL_GIT}" "$@"\n'
     )
-    result = _run(repo)
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
     assert result.returncode == 0, result.stderr
-    assert "inherited-lock-fd" not in result.stderr
+    assert not leak.exists(), f"git {command} inherited a lock fd"
 
 
 def test_timeout_after_publication_reports_uncertainty(repo):
@@ -418,7 +423,7 @@ def _hang_on_fetch_shim(repo) -> Path:
 
 
 def test_hung_fetch_under_lock_times_out_before_any_push(repo):
-    """The fetch runs while the commit lock is held; a dead one must not freeze it."""
+    """The fetch runs while the push lock is held; a dead one must not freeze it."""
     _hang_on_fetch_shim(repo)
     local_head = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]).strip()
 
@@ -432,7 +437,7 @@ def test_hung_fetch_under_lock_times_out_before_any_push(repo):
         "git fetch origin main made no progress within 2s" in result.stderr
     ), diagnostic
     assert "local main and the working tree are unchanged" in result.stderr, diagnostic
-    assert "timed out waiting for commit lock" not in result.stderr, diagnostic
+    assert "timed out waiting for" not in result.stderr, diagnostic
     assert "git fetch origin main failed" not in result.stderr, diagnostic
     assert elapsed < 30, diagnostic
     invocations = repo["push_log"].read_text().split()
@@ -442,19 +447,13 @@ def test_hung_fetch_under_lock_times_out_before_any_push(repo):
     )
 
 
-def test_hung_fetch_releases_the_commit_lock(repo):
-    """After the abort a cooperating process can take the lock immediately."""
+def test_hung_fetch_releases_the_locks(repo):
+    """After the abort a cooperating process can take either lock immediately."""
     _hang_on_fetch_shim(repo)
     result = _run(repo, GIT_SAFE_FETCH_TIMEOUT="2")
     assert result.returncode == 2, result.stderr
 
-    lock = repo["local"] / ".git" / "commit.lock"
-    taken = subprocess.run(
-        ["flock", "--nonblock", str(lock), "true"],
-        capture_output=True,
-        timeout=30,
-    )
-    assert taken.returncode == 0, "commit.lock still held after the fetch abort"
+    _assert_locks_free(repo)
 
 
 def test_fetch_bound_defaults_to_push_bound(repo):
