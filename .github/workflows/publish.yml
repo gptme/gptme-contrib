@@ -11,15 +11,18 @@ on:
       - 'gptme-wisdom-v[0-9]*'
       - 'gptme-wisdom-mcp-v[0-9]*'
       - 'aw-watcher-agent-v[0-9]*'
+      # gptme-sessions[cost] depends on gptme-usage: publish gptme-usage first.
+      - 'gptme-usage-v[0-9]*'
+      - 'gptme-sessions-v[0-9]*'
 
 jobs:
   # Three jobs, split by what code they run:
   #   build   - builds the wheel and records its hashes; no third-party code runs
   #             after the build, and it holds contents:read only.
   #   smoke   - installs the wheel with its unpinned dependency tree from PyPI.
-  #             That code can read the runner's Actions runtime token, which can
-  #             overwrite the `dist` artifact, so this job gets permissions: {}
-  #             and nothing it does can reach publish.
+  #             It gets permissions: {}, so it holds no GITHUB_TOKEN. The runner's
+  #             Actions runtime token is still readable there and can overwrite
+  #             the `dist` artifact; what protects publish is its hash check.
   #   publish - holds the OIDC token, downloads dist and refuses to upload unless
   #             the files match the hashes `build` recorded.
   build:
@@ -62,7 +65,7 @@ jobs:
           fi
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4.2.0
         with:
           # Release job: never restore a cache into the PyPI publish path.
           enable-cache: false
@@ -139,7 +142,15 @@ jobs:
           # inside a for-list would not trip bash -e.
           extras=$("$py" -c 'import sys, tomllib; d = tomllib.load(open(f"packages/{sys.argv[1]}/pyproject.toml", "rb")); print(",".join(d.get("tool", {}).get("gptme-contrib", {}).get("smoke_extras", [])))' "$PKG")
           scripts=$("$py" -c 'import sys, tomllib; print(" ".join(tomllib.load(open(f"packages/{sys.argv[1]}/pyproject.toml", "rb"))["project"].get("scripts", {})))' "$PKG")
+          all_extras=$("$py" -c 'import sys, tomllib; print(",".join(tomllib.load(open(f"packages/{sys.argv[1]}/pyproject.toml", "rb"))["project"].get("optional-dependencies", {})))' "$PKG")
           whl=$(ls dist/*.whl)
+          # Every declared extra must resolve from PyPI, so a release whose extra
+          # names an unpublished sibling (gptme-sessions[cost] before gptme-usage)
+          # fails here. Resolve only: installing them all would pull every heavy
+          # extra.
+          if [ -n "$all_extras" ]; then
+            uv pip install --dry-run --python "$py" "${whl}[$all_extras]"
+          fi
           uv pip install --python "$py" "${whl}${extras:+[$extras]}"
           for s in $scripts; do
             echo "::group::$s --help"
@@ -169,14 +180,15 @@ jobs:
           path: dist
 
       - name: Verify dist matches the hashes recorded by build
-        # `smoke` cannot write the artifact, but check anyway: publish ships
+        # `smoke` runs third-party code that can reach the runtime token and
+        # overwrite the artifact, so this check is the protection: publish ships
         # exactly what `build` hashed, with no extra or missing files.
         env:
           EXPECTED: ${{ needs.build.outputs.dist_sha256 }}
         run: |
           cd dist
           printf '%s\n' "$EXPECTED" | sha256sum --check --strict -
-          test "$(ls | wc -l)" = "$(printf '%s\n' "$EXPECTED" | wc -l)"
+          test "$(ls -A | wc -l)" = "$(printf '%s\n' "$EXPECTED" | wc -l)"
 
       - name: Publish to PyPI
         # uv publish uploads dist/* from the working directory.
