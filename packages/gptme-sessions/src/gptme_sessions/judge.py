@@ -1292,13 +1292,20 @@ def write_alignment_grade(
         # still in the active file. Rotation goes by timestamp, so match on it.
         with store.lock():
             active = {_row_key(r) for r in store.iter_all()}
-            if _row_key(record) not in active:
-                logger.warning("No grade written for %s: archived while judging", session_id)
-                return False
-            store.rewrite(
-                [r for r in records if r.session_id == session_id and _row_key(r) in active]
-            )
-        return True
+            if _row_key(record) in active:
+                store.rewrite(
+                    [r for r in records if r.session_id == session_id and _row_key(r) in active]
+                )
+                return True
+        # The graded row is gone, but a newer row with this id may remain. Start
+        # over from what is in the file now; returns False if nothing is left.
+        logger.warning("Row for %s was archived while judging; retrying", session_id)
+        return write_alignment_grade(
+            session_id=session_id,
+            verdict=verdict,
+            sessions_dir=sessions_dir,
+            extra_fields=extra_fields,
+        )
     return False
 
 

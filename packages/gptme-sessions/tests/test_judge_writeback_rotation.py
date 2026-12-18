@@ -36,7 +36,7 @@ def rotate_mid_write():
     def patched(store: SessionStore):
         def rotate(_record: SessionRecord) -> None:
             now = datetime(2026, 12, 8, tzinfo=timezone.utc)
-            assert store.rotate(keep_days=30, now=now)["archived"] == 1
+            store.rotate(keep_days=30, now=now)
 
         return patch.object(SessionRecord, "populate_span_aggregates", rotate)
 
@@ -71,6 +71,17 @@ def test_archived_row_sharing_the_judged_id_is_not_restored(
     tmp_path: Path, rotate_mid_write
 ) -> None:
     store = _store(tmp_path, ("target", RECENT), ("target", OLD))
+    with rotate_mid_write(store):
+        assert _judge(store, "target")
+    rows = store.load_all()
+    assert [(r.timestamp, r.llm_judge_score) for r in rows] == [(RECENT, 0.8)]
+    assert len(store.load_all(include_archives=True)) == 2
+
+
+def test_newer_row_is_graded_when_the_older_one_is_archived(
+    tmp_path: Path, rotate_mid_write
+) -> None:
+    store = _store(tmp_path, ("target", OLD), ("target", RECENT))
     with rotate_mid_write(store):
         assert _judge(store, "target")
     rows = store.load_all()
