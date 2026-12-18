@@ -41,7 +41,7 @@ def _reader_cli_modules() -> set[str]:
     for node in tree.body:
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "TRANSCRIPT_LAYER":
             layer: set[str] = ast.literal_eval(node.value)
-            return layer | {"reader_cli", "index_cli"}
+            return layer | {"reader_cli", "index_cli", "active", "active_cli"}
     raise AssertionError("TRANSCRIPT_LAYER not found")
 
 
@@ -209,7 +209,17 @@ def test_bare_cli_runs_without_ledger() -> None:
 
 def test_record_command_table_matches_full_cli() -> None:
     """Every non-reader command registered in a full install is in ``_RECORD_COMMANDS``."""
-    reader_only = {"discover", "transcript", "search", "index", "read", "sql", "schema", "refs"}
+    reader_only = {
+        "active",
+        "discover",
+        "transcript",
+        "search",
+        "index",
+        "read",
+        "sql",
+        "schema",
+        "refs",
+    }
     reader_cli.cli._ensure_records()
     actual_record_commands = set(reader_cli.cli.commands) - reader_only
     assert actual_record_commands == set(reader_cli._RECORD_COMMANDS)
