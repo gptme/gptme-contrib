@@ -209,9 +209,10 @@ warn → block transition and log interpretation in detail.
   `<unresolved>`; only an explicit `--repo`, PR URL or remote URL resolves it.
   Assigning the variable again in the same call does not make it known: whether
   that assignment reaches the shell depends on subshells, pipeline stages and
-  background jobs. A push with no force flag stays judged by what the checkout's
-  git config says, as for any unreadable `GIT_DIR`. A call that does not run
-  (denied by the gate in block mode, or by a hook that ran before this one)
+  background jobs. A push with no force flag is also judged
+  `<unresolved>` while `GIT_DIR` is tainted, because the checkout's git config
+  could force it. An explicit `src:dst` refspec or a tags-only push is not.
+  A call that does not run (denied by the gate in block mode, or by a hook that ran before this one)
   taints nothing; a hook ordered after it can still veto a call this gate has
   already recorded, which over-blocks later bare merges rather than letting one
   through. gptme's native `gh` tool runs outside the persistent shell, so it
