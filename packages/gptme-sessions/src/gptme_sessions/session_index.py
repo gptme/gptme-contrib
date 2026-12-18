@@ -242,7 +242,14 @@ def _stored_version(conn: sqlite3.Connection) -> int | None:
         row = conn.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
     except sqlite3.DatabaseError:
         return None
-    return int(row[0]) if row else None
+    if not row:
+        return None
+    try:
+        return int(row[0])
+    except (ValueError, TypeError):
+        # A torn ``meta`` page can leave a garbled payload; treat it like a
+        # missing version so the WAL retry in ``_probe_index`` gets its turn.
+        return None
 
 
 def _read_index_identity(uri: str) -> tuple[int | None, set[str]]:
@@ -316,7 +323,13 @@ def _sweep_stale_probes(path: Path) -> None:
     for stale in path.resolve().parent.iterdir():
         if not (stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink()):
             continue
-        if all(child.is_file() and child.name in ours for child in stale.iterdir()):
+        try:
+            holds_only_ours = all(
+                child.is_file() and child.name in ours for child in stale.iterdir()
+            )
+        except OSError:
+            continue  # unreadable (e.g. a root-owned 0700 probe): best-effort sweep
+        if holds_only_ours:
             shutil.rmtree(stale, ignore_errors=True)
 
 
@@ -337,7 +350,14 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
                 version is not None
                 and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
             )
-        except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
+        except OSError as exc:
+            # Unreadable path, or no room for the probe's scratch copy: the file may
+            # well be our index, so don't tell the user to discard it.
+            raise SessionIndexError(
+                f"could not inspect the existing session index at {path}: {exc}; "
+                f"free disk space or fix its permissions, or set {INDEX_ENV} to a new path"
+            ) from exc
+        except (sqlite3.DatabaseError, ValueError, TypeError):
             recognized = False
         if not recognized:
             raise SessionIndexError(

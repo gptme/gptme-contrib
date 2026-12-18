@@ -13,6 +13,7 @@ import pytest
 
 from gptme_sessions import session_index
 from gptme_sessions.session_index import (
+    INDEX_VERSION,
     SessionIndexError,
     build_index,
     indexed_fingerprints,
@@ -176,6 +177,71 @@ def test_torn_meta_page_is_recovered_from_the_wal(tmp_path: Path, reads: list[Pa
 
     assert (stats.unchanged, reads) == (1, [])
     assert search_index("zeppelin", path=db).results
+
+
+def test_garbled_version_payload_is_recovered_from_the_wal(
+    tmp_path: Path, reads: list[Path]
+) -> None:
+    """A torn ``meta`` page that still parses but holds ``x`` as the version."""
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    reads.clear()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("INSERT INTO meta VALUES ('k', 'v')")
+        conn.commit()
+        torn = tmp_path / "torn.db"
+        shutil.copyfile(db, torn)
+        wal = Path(f"{db}-wal").read_bytes()
+    garbled = str(INDEX_VERSION).encode()
+    data = torn.read_bytes()
+    marker = b"version" + garbled
+    assert data.count(marker) == 1
+    torn.write_bytes(data.replace(marker, b"version" + b"x" * len(garbled)))
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db}{suffix}").unlink(missing_ok=True)
+    os.replace(torn, db)
+    Path(f"{db}-wal").write_bytes(wal)
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        assert session_index._stored_version(conn) is None  # was a ValueError
+
+    stats = build_index(db, paths=[log])
+
+    assert (stats.unchanged, reads) == (1, [])
+    assert search_index("zeppelin", path=db).results
+
+
+def test_unreadable_probe_directory_does_not_stop_indexing(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root reads 0700 directories")
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    locked = tmp_path / ".index.db.probe-locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        assert build_index(db, paths=[log]).unchanged == 1
+    finally:
+        locked.chmod(0o700)
+
+
+def test_probe_that_cannot_copy_is_not_reported_as_unrecognizable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+
+    def no_space(*_args: object, **_kwargs: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(session_index, "_probe_index", no_space)
+    with pytest.raises(SessionIndexError, match="could not inspect") as err:
+        build_index(db, paths=[log])
+    assert "not a recognizable" not in str(err.value)
 
 
 def test_probe_directory_left_by_a_killed_run_is_removed(tmp_path: Path) -> None:
