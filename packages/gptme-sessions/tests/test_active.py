@@ -346,3 +346,28 @@ def test_cli_process_table_error_is_nonzero(monkeypatch: pytest.MonkeyPatch) -> 
     out = CliRunner().invoke(cli, ["active", "--json"])
     assert out.exit_code != 0
     assert "could not read process table" in (out.output + str(out.exception))
+
+
+def test_tmux_walk_does_not_hang_on_pid0_cycle() -> None:
+    # BSD/macOS kernel_task is pid 0 / ppid 0. Walking ppid without a visited
+    # set loops forever. A top-level claude whose ancestor chain hits that
+    # cycle must still return.
+    procs = [
+        _p(0, 0, "kernel_task"),
+        _claude(12, 0, SID_A),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [12]
+
+
+def test_parse_ps_rows_drops_pid_zero() -> None:
+    out = "  0  0  01:23 kernel_task\n  12  1  01:23 claude -p --session-id x\n"
+    procs = act._parse_ps_rows(out, NOW, "etime")
+    assert [p.pid for p in procs] == [12]
+
+
+def test_cli_invalid_waiting_pattern_is_usage_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(act, "_read_proc_table", lambda: [_claude(12, 1, SID_A)])
+    out = CliRunner().invoke(cli, ["active", "--waiting-pattern", "("])
+    assert out.exit_code != 0
+    assert "waiting-pattern" in (out.output + str(out.exception)).lower()

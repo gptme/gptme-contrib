@@ -130,6 +130,10 @@ class ProcessTableError(RuntimeError):
     """Raised when the process table cannot be read (no /proc, and ``ps`` failed)."""
 
 
+class WaitingPatternError(ValueError):
+    """Raised when a ``--waiting-pattern`` / env regex does not compile."""
+
+
 def _parse_etime(value: str) -> int:
     """Parse BSD/macOS ``etime`` (``[[dd-]hh:]mm:ss``) into elapsed seconds."""
     days = 0
@@ -153,9 +157,12 @@ def _parse_ps_rows(out: str, now: float, elapsed_kind: str) -> list[Proc]:
         parts = line.split(None, 3)
         if len(parts) < 4 or not parts[0].isdigit():
             continue
+        pid = int(parts[0])
+        if pid == 0:
+            continue  # BSD/macOS kernel_task; pid 0/ppid 0 is a cycle, not a process
         try:
             elapsed = int(parts[2]) if elapsed_kind == "etimes" else _parse_etime(parts[2])
-            procs.append(Proc(int(parts[0]), int(parts[1]), parts[3].split(), now - elapsed))
+            procs.append(Proc(pid, int(parts[1]), parts[3].split(), now - elapsed))
         except ValueError:
             continue
     return procs
@@ -500,7 +507,9 @@ def find_active_sessions(
 
     for pid, (row, traj) in rows.items():
         sid = pid
-        while sid in by_pid and sid not in panes:
+        seen_pane: set[int] = set()
+        while sid in by_pid and sid not in panes and sid not in seen_pane:
+            seen_pane.add(sid)
             sid = by_pid[sid].ppid
         row.tmux_pane = panes.get(sid)
         if row.harness == "claude-code":
@@ -532,7 +541,12 @@ def find_active_sessions(
 
     waiting = []
     if waiting_patterns:
-        regexes = [re.compile(p) for p in waiting_patterns]
+        regexes = []
+        for pattern in waiting_patterns:
+            try:
+                regexes.append(re.compile(pattern))
+            except re.error as exc:
+                raise WaitingPatternError(f"invalid waiting-pattern {pattern!r}: {exc}") from exc
         for p in procs:
             if kind[p.pid] or p.pid in scanner_pids:
                 continue
