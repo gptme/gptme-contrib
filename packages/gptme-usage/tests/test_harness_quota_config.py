@@ -805,8 +805,12 @@ def test_load_quota_config_caches_by_stat_and_isolates_copies(
     """Repeated loads on an unchanged file avoid re-parsing TOML, isolate mutations,
     and invalidate when the file changes or is removed."""
     import os
+    import sys
 
-    import tomllib
+    from gptme_usage import harness_models
+
+    # Patch the module the loader actually imports (tomli below 3.11).
+    tomllib = pytest.importorskip("tomllib" if sys.version_info >= (3, 11) else "tomli")
 
     cfg_path = tmp_path / "harness-quota.toml"
     cfg_path.write_text('claude_plan_tier = "max-5x"\n')
@@ -833,15 +837,21 @@ def test_load_quota_config_caches_by_stat_and_isolates_copies(
     assert parse_count == 1
     assert ("gptme", "mutated") not in third.price_table
 
-    # Updating the file invalidates the cache.
-    cfg_path.write_text('claude_plan_tier = "max-20x"\n')
+    # A same-size rewrite with the original mtime restored (atomic replace, so a
+    # new inode) must still invalidate: mtime+size alone would call it a hit.
     st = cfg_path.stat()
-    os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    replacement = tmp_path / "harness-quota.toml.new"
+    replacement.write_text('claude_plan_tier = "max-2x"\n')
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(replacement, cfg_path)
+    assert cfg_path.stat().st_size == st.st_size
     fourth = load_quota_config(cfg_path)
     assert parse_count == 2
-    assert fourth.claude_plan_tier == "max-20x"
+    assert fourth.claude_plan_tier == "max-2x"
 
-    # Removing the file evicts the cache and returns an empty config.
+    # Removing the file evicts the cache entry and returns an empty config.
+    assert cfg_path in harness_models._QUOTA_CONFIG_CACHE
     cfg_path.unlink()
     fifth = load_quota_config(cfg_path)
     assert fifth.claude_plan_tier is None
+    assert cfg_path not in harness_models._QUOTA_CONFIG_CACHE

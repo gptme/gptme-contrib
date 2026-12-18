@@ -121,7 +121,9 @@ def _resolve_config_path(path: Path | None) -> Path:
 
 
 _QUOTA_CONFIG_CACHE_MAX = 32
-_QUOTA_CONFIG_CACHE: dict[Path, tuple[tuple[int, int], HarnessQuotaConfig]] = {}
+_QUOTA_CONFIG_CACHE: dict[
+    Path, tuple[tuple[int, int, int, int], HarnessQuotaConfig]
+] = {}
 
 
 def _copy_quota_config(cfg: HarnessQuotaConfig) -> HarnessQuotaConfig:
@@ -178,7 +180,9 @@ def load_quota_config(path: Path | None = None) -> HarnessQuotaConfig:
         _QUOTA_CONFIG_CACHE.pop(toml_path, None)
         return HarnessQuotaConfig()
 
-    sig = (st.st_mtime_ns, st.st_size)
+    # ctime and inode catch same-size rewrites inside one mtime tick (atomic
+    # replace, chmod) that mtime+size alone would treat as unchanged.
+    sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
     cached = _QUOTA_CONFIG_CACHE.get(toml_path)
     if cached is not None and cached[0] == sig:
         return _copy_quota_config(cached[1])
