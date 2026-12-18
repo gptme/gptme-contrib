@@ -12,6 +12,7 @@ from .active import (
     ACTIVE_HARNESSES,
     DEFAULT_ACTIVE_WINDOW,
     ProcessTableError,
+    WaitingPatternError,
     find_active_sessions,
 )
 
@@ -65,7 +66,7 @@ def active(
         patterns = tuple(p for p in waiting_patterns if p)
     try:
         report = find_active_sessions(harnesses or None, active_window, patterns)
-    except ProcessTableError as exc:
+    except (ProcessTableError, WaitingPatternError) as exc:
         raise click.ClickException(str(exc)) from exc
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
