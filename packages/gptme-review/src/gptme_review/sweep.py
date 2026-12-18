@@ -26,7 +26,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import NamedTuple, Protocol
 
-from gptme_review.core import blocking_shortfall, is_review_only_blocker
+from gptme_review.core import (
+    blocking_shortfall,
+    check_status_is_green,
+    is_review_only_blocker,
+)
 from gptme_review.round_cap import adjudication_spent
 
 # Re-exported: one classifier for hosts that import it from either module.
@@ -275,6 +279,33 @@ class SweepHost(Protocol):
     def fetch_pr_patch(self, repo: str, number: int) -> str: ...
 
     def is_review_only_blocker(self, mergeability: Mapping[str, object]) -> bool: ...
+
+
+def round_cap_decline_reason(mergeability: Mapping[str, object]) -> str:
+    """Why a round-capped head was not adjudicated, for the sweep's log line."""
+    if not mergeability:
+        return "mergeability unavailable"
+    reasons: list[str] = []
+    mergeable = str(mergeability.get("mergeable") or "").upper()
+    if mergeable != "MERGEABLE":
+        reasons.append(f"mergeable={mergeable or 'missing'}")
+    checks = mergeability.get("statusCheckRollup")
+    if not isinstance(checks, list) or not checks:
+        # An empty rollup is only a reason on its own: a head GitHub has not
+        # finished computing also has no rollup yet.
+        return "; ".join(reasons) or "no checks"
+    not_green = [
+        str(c.get("name") or c.get("context") or "?")
+        for c in checks
+        if isinstance(c, dict) and not check_status_is_green(c)
+    ]
+    if not_green:
+        shown = ", ".join(not_green[:3])
+        more = f" (+{len(not_green) - 3} more)" if len(not_green) > 3 else ""
+        reasons.append(f"checks not green: {shown}{more}")
+    if reasons:
+        return "; ".join(reasons)
+    return "not a review-only blocker"
 
 
 def parse_ts(value: str) -> datetime | None:
@@ -891,16 +922,22 @@ def select_candidates(
             # blocking streak instead of waiting for a maintainer: review_main
             # lifts the cap on the same condition. Other unreviewable reasons
             # stay quarantined, and so does a streak that already had its one.
-            if (
-                unreviewable.get("reason") == "review_round_cap"
-                and not adjudication_spent(marker.get("history") or [], head)
-                and host.is_review_only_blocker(
-                    host.pr_mergeability(repo, int(pr["number"]))
-                )
-            ):
-                item["round_cap_adjudication"] = True
-            else:
+            declined: str | None = None
+            if unreviewable.get("reason") == "review_round_cap":
+                if adjudication_spent(marker.get("history") or [], head):
+                    declined = "adjudication already spent in this streak"
+                else:
+                    mergeability = host.pr_mergeability(repo, int(pr["number"]))
+                    if host.is_review_only_blocker(mergeability):
+                        item["round_cap_adjudication"] = True
+                    else:
+                        declined = round_cap_decline_reason(mergeability)
+            if not item.get("round_cap_adjudication"):
                 item["unreviewable"] = unreviewable
+                if declined:
+                    # Say why the cap was kept: a silent decline cannot tell a
+                    # red check from GitHub's lazy ``mergeable: UNKNOWN``.
+                    item["round_cap_declined"] = declined
         item["marker_comment_id"] = (marker_comment or {}).get("id")
         item["request_comment_id"] = (requested or {}).get("id")
         if not dry_run:
@@ -1159,6 +1196,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             flags.append("never_attempted")
         if pr.get("unreviewable"):
             flags.append("unreviewable")
+        if pr.get("round_cap_declined"):
+            flags.append(f"adjudication declined: {pr['round_cap_declined']}")
         extra = f" ({', '.join(flags)})" if flags else ""
         print(f"{pr['repo']}#{pr['number']} {pr.get('headRefOid', '')[:12]}{extra}")
     return 0
