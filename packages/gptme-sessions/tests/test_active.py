@@ -85,6 +85,28 @@ def test_harness_filter() -> None:
     assert [s.harness for s in report.sessions] == ["gptme"]
 
 
+def test_harness_filter_promotes_nested_match_when_parent_filtered() -> None:
+    # Real vtabs caller: `gptme-sessions active --harness claude-code` while a
+    # codex session has launched `claude -p` as a reviewer. Filtering after
+    # "is this top-level?" drops the live claude process entirely.
+    procs = [
+        _p(40, 1, "codex", "exec", "x"),
+        _claude(41, 40, SID_A),
+    ]
+    report = act.find_active_sessions(("claude-code",), procs=procs, now=NOW)
+    assert [(s.harness, s.pid, s.session_id) for s in report.sessions] == [
+        ("claude-code", 41, SID_A)
+    ]
+    assert report.sessions[0].subagents == []
+
+
+def test_harness_filter_still_nests_matching_children() -> None:
+    procs = [_claude(12, 1, SID_A), _claude(13, 12, SID_B)]
+    report = act.find_active_sessions(("claude-code",), procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [12]
+    assert report.sessions[0].subagents[0]["id"] == SID_B
+
+
 def test_claude_registry_wins_over_argv(_isolate: Path) -> None:
     (_isolate / "sessions" / "12.json").write_text(
         json.dumps({"pid": 12, "sessionId": SID_B, "status": "busy", "name": "bob-ab", "cwd": "/w"})
@@ -241,6 +263,25 @@ def test_cli_waiting_patterns_env_splits_on_pathsep(monkeypatch: pytest.MonkeyPa
     out = CliRunner().invoke(cli, ["active", "--json"])
     assert out.exit_code == 0, out.output
     assert sorted(w["pid"] for w in json.loads(out.output)["waiting"]) == [70, 71]
+
+
+def test_cli_waiting_patterns_env_keeps_spaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Click's default STRING type splits multiple=True env values on whitespace.
+    # `admit-after-slot.py --wait` must stay one regex (otherwise `--wait`
+    # matches any process whose command line contains that flag).
+    procs = [
+        _p(70, 1, "python3", "admit-after-slot.py", "--wait"),
+        _p(71, 1, "python3", "unrelated.py", "--wait"),
+        _p(72, 1, "python3", "ok.py", "wait for slot"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    monkeypatch.setenv(
+        "GPTME_SESSIONS_WAITING_PATTERNS",
+        os.pathsep.join(("admit-after-slot.py --wait", "wait for slot")),
+    )
+    out = CliRunner().invoke(cli, ["active", "--json"])
+    assert out.exit_code == 0, out.output
+    assert sorted(w["pid"] for w in json.loads(out.output)["waiting"]) == [70, 72]
 
 
 def test_nested_process_subagents_flatten_onto_top_row() -> None:

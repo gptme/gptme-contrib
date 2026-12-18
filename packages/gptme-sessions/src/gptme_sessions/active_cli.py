@@ -6,7 +6,6 @@ import json
 import os
 
 import click
-from click.core import ParameterSource
 
 from .active import (
     ACTIVE_HARNESSES,
@@ -15,6 +14,20 @@ from .active import (
     WaitingPatternError,
     find_active_sessions,
 )
+
+
+class _PathSepString(click.ParamType):
+    """String that splits env values on ``os.pathsep``, never whitespace.
+
+    Click's default STRING type uses ``str.split()`` for ``multiple=True``
+    env vars, so ``admit-after-slot.py --wait`` would become two regexes.
+    """
+
+    name = "text"
+    envvar_list_splitter = os.pathsep
+
+    def convert(self, value: str, param: click.Parameter | None, ctx: click.Context | None) -> str:
+        return value
 
 
 @click.command()
@@ -36,6 +49,7 @@ from .active import (
     "--waiting-pattern",
     "waiting_patterns",
     multiple=True,
+    type=_PathSepString(),
     envvar="GPTME_SESSIONS_WAITING_PATTERNS",
     help="Regex on the command line of queued/slot-waiting dispatchers; reported under "
     "'waiting', never counted as sessions. Repeatable; env var is os.pathsep-separated.",
@@ -57,13 +71,7 @@ def active(
         gptme-sessions active
         gptme-sessions active --harness claude-code --json
     """
-    # Click delivers the env var as one string; split only that, never CLI args
-    # (`--waiting-pattern '(?:wait|queue)-slot'` contains `:` / os.pathsep).
-    ctx = click.get_current_context()
-    if ctx.get_parameter_source("waiting_patterns") == ParameterSource.ENVIRONMENT:
-        patterns = tuple(p for raw in waiting_patterns for p in raw.split(os.pathsep) if p)
-    else:
-        patterns = tuple(p for p in waiting_patterns if p)
+    patterns = tuple(p for p in waiting_patterns if p)
     try:
         report = find_active_sessions(harnesses or None, active_window, patterns)
     except (ProcessTableError, WaitingPatternError) as exc:

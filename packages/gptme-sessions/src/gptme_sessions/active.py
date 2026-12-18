@@ -469,6 +469,20 @@ def find_active_sessions(
             and _is_shim_reexec(by_pid[parent], child)
         )
 
+    def kept_agent_ancestor(pid: int) -> int | None:
+        """Nearest non-shim agent ancestor that itself survives the harness filter."""
+        seen: set[int] = set()
+        cur = pid
+        while cur not in seen:
+            seen.add(cur)
+            parent = agent_ancestor(cur)
+            if parent is None:
+                return None
+            if not is_shim(parent) and (not harnesses or kind.get(parent) in harnesses):
+                return parent
+            cur = parent
+        return None
+
     def top_row_pid(pid: int) -> int | None:
         """Nearest kept (non-shim) agent ancestor that became a top-level row."""
         seen: set[int] = set()
@@ -488,9 +502,12 @@ def find_active_sessions(
         harness = kind[p.pid]
         if not harness or is_shim(p.pid):
             continue
-        if agent_ancestor(p.pid) is not None:
-            continue
         if harnesses and harness not in harnesses:
+            continue
+        # Nest only under an ancestor that is also in this result. A claude
+        # reviewer under a codex parent must still appear when the user asks
+        # `--harness claude-code` (the parent is filtered out, so this is the row).
+        if kept_agent_ancestor(p.pid) is not None:
             continue
         rows[p.pid] = _describe(p, harness)
 
