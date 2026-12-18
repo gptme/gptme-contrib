@@ -436,6 +436,30 @@ def _codex_output(out: Any) -> tuple[int | None, bool, str]:
     return code, running, text
 
 
+def _unwrap_settled(block: Any) -> list[Any]:
+    """Split a block of Promise.allSettled entries into the results inside.
+
+    Parallel cells print one entry per block, or all of them as one array.
+    Scripts can print such wrappers too, so only values with the keys of a
+    Codex result are unwrapped; any other block is returned unchanged.
+    """
+    try:
+        data = json.loads(block["text"] if isinstance(block, dict) else block)
+    except (KeyError, TypeError, ValueError):
+        return [block]
+    entries = data if isinstance(data, list) else [data]
+    unwrapped = []
+    found = False
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("status") == "fulfilled":
+            value = entry.get("value")
+            if isinstance(value, dict) and "chunk_id" in value and "output" in value:
+                entry = value
+                found = True
+        unwrapped.append(entry)
+    return unwrapped if found else [block]
+
+
 def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
     """Decode status and stdout without hiding them inside an escaped JSON dump.
 
@@ -444,7 +468,9 @@ def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
     command makes the cell's landing unknown, even if a sibling has finished.
     Also returns the handles (``session:<id>``/``cell:<id>``) still running.
     """
-    blocks = out if isinstance(out, list) else [out]
+    blocks = [
+        b for block in (out if isinstance(out, list) else [out]) for b in _unwrap_settled(block)
+    ]
     code: int | None = None
     running = False
     handles: set[str] = set()

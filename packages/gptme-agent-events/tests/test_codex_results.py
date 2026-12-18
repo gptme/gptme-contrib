@@ -11,6 +11,7 @@ import json
 import pytest
 
 from gptme_agent_events import CodexExtractor
+from gptme_agent_events.extractors import _codex_decode
 from gptme_agent_events.publish import Publisher, RepoVisibility
 
 
@@ -507,3 +508,29 @@ def test_structured_stdout_without_status_cannot_invent_status(ex, stdout):
     ex.feed(call())
     assert ex.feed(result(blocks=[json.dumps({"output": stdout + "\n[main abc1234] x"})])) == []
     assert not ex.has_open_calls
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([{"chunk_id": "a", "exit_code": 0, "output": "x"}], (0, False, set())),
+        (
+            [
+                {"chunk_id": "a", "exit_code": 0, "output": "x"},
+                {"chunk_id": "b", "exit_code": 2, "output": "y"},
+            ],
+            (2, False, set()),
+        ),
+        ([{"chunk_id": "a", "session_id": 7, "output": ""}], (None, True, {"session:7"})),
+        # JSON the script printed itself is not a command result.
+        ([{"exit_code": 1}], (None, False, set())),
+    ],
+)
+@pytest.mark.parametrize("as_array", [False, True])
+def test_promise_all_settled_results_carry_status(values, expected, as_array):
+    entries = [{"status": "fulfilled", "value": v} for v in values]
+    entries.append({"status": "rejected", "reason": "x"})
+    texts = [json.dumps(entries)] if as_array else [json.dumps(e) for e in entries]
+    out = [{"type": "input_text", "text": t} for t in ["Script completed\nOutput:\n", *texts]]
+    code, running, _, handles = _codex_decode(out)
+    assert (code, running, handles) == expected
