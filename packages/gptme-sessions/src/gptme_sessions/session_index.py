@@ -21,7 +21,9 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import sqlite3
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -243,22 +245,52 @@ def _stored_version(conn: sqlite3.Connection) -> int | None:
     return int(row[0]) if row else None
 
 
-def _probe_uri(path: Path) -> str:
-    """Read-only URI for inspecting an existing file before touching it.
+def _read_index_identity(uri: str) -> tuple[int | None, set[str]]:
+    with closing(sqlite3.connect(uri, uri=True)) as probe:
+        version = _stored_version(probe)
+        tables = {
+            row[0] for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+    return version, tables
 
-    ``immutable`` also keeps SQLite away from unrelated sidecars, but it ignores
-    the WAL. A run killed during a checkpoint leaves a main file that is only
-    consistent together with its WAL, so a WAL-mode database must be read with it.
-    """
-    uri = f"{path.resolve().as_uri()}?mode=ro"
+
+def _has_live_wal(path: Path) -> bool:
+    """True if *path* is a WAL-mode database with a non-empty ``-wal`` next to it."""
+    wal = path.with_name(path.name + "-wal")
     with path.open("rb") as fh:
         header = fh.read(20)
-    wal = path.with_name(path.name + "-wal")
     # Header byte 19 is the read format version; 2 means WAL.
-    wal_mode = header.startswith(b"SQLite format 3\0") and header[19:20] == b"\x02"
-    if wal_mode and wal.exists() and wal.stat().st_size > 0:
-        return uri
-    return f"{uri}&immutable=1"
+    if not (header.startswith(b"SQLite format 3\0") and header[19:20] == b"\x02"):
+        return False
+    return wal.exists() and wal.stat().st_size > 0
+
+
+def _probe_index(path: Path) -> tuple[int | None, set[str]]:
+    """``(version, tables)`` of an existing file, without modifying anything beside it.
+
+    ``immutable=1`` keeps SQLite from creating or touching sidecars of a file
+    that may not be ours, but it ignores the WAL. A run killed during a checkpoint
+    leaves a main file that is only consistent together with its WAL, so when the
+    immutable read fails on a WAL-mode database with a live WAL, retry on
+    hard links in a scratch directory. SQLite then builds its ``-shm`` there
+    and the original files are never opened.
+    """
+    resolved = path.resolve()
+    try:
+        return _read_index_identity(f"{resolved.as_uri()}?mode=ro&immutable=1")
+    except sqlite3.DatabaseError:
+        if not _has_live_wal(path):
+            raise
+    with tempfile.TemporaryDirectory(dir=resolved.parent, prefix=".probe-") as scratch:
+        copy = Path(scratch) / path.name
+        for suffix in ("", "-wal"):
+            src = resolved.with_name(resolved.name + suffix)
+            dst = copy.with_name(copy.name + suffix)
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copyfile(src, dst)
+        return _read_index_identity(f"{copy.as_uri()}?mode=ro")
 
 
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
@@ -272,12 +304,7 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     version = None
     if path.exists():
         try:
-            with closing(sqlite3.connect(_probe_uri(path), uri=True)) as probe:
-                version = _stored_version(probe)
-                tables = {
-                    row[0]
-                    for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-                }
+            version, tables = _probe_index(path)
             recognized = (
                 version is not None
                 and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables

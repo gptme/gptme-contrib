@@ -157,10 +157,13 @@ def test_unrelated_wal_database_is_still_refused_and_kept(tmp_path: Path, rebuil
     _interrupt_checkpoint(db, write)
     files = (db, Path(f"{db}-wal"))
     before = [f.read_bytes() for f in files]
+    listing = sorted(p.name for p in tmp_path.iterdir() if p.suffix != ".lock")
 
     with pytest.raises(SessionIndexError, match="refusing to overwrite"):
         build_index(db, paths=[log], rebuild=rebuild)
     assert [f.read_bytes() for f in files] == before
+    # No -shm created beside the unrelated database, no scratch directory left.
+    assert sorted(p.name for p in tmp_path.iterdir() if p.suffix != ".lock") == listing
 
 
 def test_source_vanishing_mid_run_does_not_stop_the_build(
