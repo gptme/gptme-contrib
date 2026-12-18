@@ -16,7 +16,7 @@ from typing import Any, TextIO, cast
 
 import click
 
-from .discovery import (
+from gptme_sessions.discovery import (
     ROOT_ENV_HELP,
     discover_harness_sessions,
     extract_cc_cwd,
@@ -28,7 +28,7 @@ from .discovery import (
     session_datetime_from_path,
 )
 from . import attribution
-from .reader_cli import (
+from gptme_sessions.reader_cli import (
     DISCOVERY_HARNESS_CHOICES,
     HARNESS_CHOICES,
     _existing_session_paths,
@@ -63,10 +63,10 @@ from .record import (
     normalize_run_type,
     trajectory_revision_for,
 )
-from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
+from gptme_sessions.pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
 from .session_rows import class_share, load_session_rows_all, report_rows
 from .signals import extract_from_path
-from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
+from gptme_sessions.trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 from .accepted_yield import (
     compute_accepted_yield,
     format_accepted_yield,

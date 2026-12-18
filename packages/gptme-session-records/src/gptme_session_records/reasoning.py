@@ -6,10 +6,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cc_usage import CCUsage, token_counter
-from .discovery import parse_gptme_config
+from gptme_sessions.cc_usage import CCUsage, token_counter
+from gptme_sessions.discovery import parse_gptme_config
 from .signals import extract_usage_codex
-from .transcript_source import codex_summary, gptme_parts, thinking_blocks
+from gptme_sessions.transcript_source import codex_summary, gptme_parts, thinking_blocks
 
 
 @dataclass

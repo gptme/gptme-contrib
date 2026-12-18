@@ -43,7 +43,7 @@ def _reader_cli_modules() -> set[str]:
     for node in tree.body:
         if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "TRANSCRIPT_LAYER":
             layer: set[str] = ast.literal_eval(node.value)
-            return layer | {"reader_cli", "index_cli", "active", "active_cli"}
+            return layer | {"reader_cli", "index_cli", "active", "active_cli", "_moved"}
     raise AssertionError("TRANSCRIPT_LAYER not found")
 
 

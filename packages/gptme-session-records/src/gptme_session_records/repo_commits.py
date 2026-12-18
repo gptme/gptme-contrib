@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .deliverables import build_deliverable_detail, own_session_ids, parse_commit_deliverable
-from .github_refs import resolve_repo_from_dir
+from gptme_sessions.github_refs import resolve_repo_from_dir
 
 
 def foreign_trailer_traj_deliverables(

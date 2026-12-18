@@ -431,7 +431,7 @@ class TestPostSession:
 
     def test_unknown_effort_is_kept_with_warning(self, tmp_path: Path, caplog) -> None:
         store = SessionStore(sessions_dir=tmp_path)
-        with caplog.at_level("WARNING", logger="gptme_sessions.post_session"):
+        with caplog.at_level("WARNING", logger="gptme_session_records.post_session"):
             result = post_session(
                 store=store, harness="claude-code", model="unknown", reasoning_effort="galactic"
             )

@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .cc_usage import CCUsage, token_counter as _as_int
+from gptme_sessions.cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
 from .github_posts import github_post_urls, is_single_creating_post
 from .gptme_tool_calls import (
@@ -38,15 +38,15 @@ from .gptme_tool_calls import (
     result_call_index,
     tool_format_calls,
 )
-from .agy import (
+from gptme_sessions.agy import (
     extract_signals_agy,
     extract_usage_agy,
 )
-from .pi import (
+from gptme_sessions.pi import (
     pi_content_text,
     validate_pi_records,
 )
-from .trajectory import (
+from gptme_sessions.trajectory import (
     _CODEX_SCRIPT_WRAPPER_HEADER_RE,
     _codex_output_metadata,
     _codex_output_text,
@@ -54,20 +54,22 @@ from .trajectory import (
     detect_format,
     parse_trajectory,
 )
-from .cc_usage import _served_model_fields, _served_model_value
-from .trajectory import _detect_format as _detect_format  # moved; kept for old importers
-from .trajectory import (
+from gptme_sessions.cc_usage import _served_model_fields, _served_model_value
+from gptme_sessions.trajectory import (
+    _detect_format as _detect_format,
+)  # moved; kept for old importers
+from gptme_sessions.trajectory import (
     _CODEX_EXEC_COMMAND_HEADER_RE as _CODEX_EXEC_COMMAND_HEADER_RE,  # moved; kept for old importers
 )
-from .pi import _PI_STOP_REASONS, extract_usage_pi
+from gptme_sessions.pi import _PI_STOP_REASONS, extract_usage_pi
 
 # Compatibility exports retained after moving transcript parsing out of signals.
-from .agy import (
+from gptme_sessions.agy import (
     is_agy_native as is_agy_native,
     is_agy_records as is_agy_records,
     restore_truncated_fields as restore_truncated_fields,
 )
-from .pi import (
+from gptme_sessions.pi import (
     PiSessionFormatError as PiSessionFormatError,
     _pi_cost_number as _pi_cost_number,
     _pi_message_usage as _pi_message_usage,
@@ -77,7 +79,7 @@ from .pi import (
     pi_usage_sources as pi_usage_sources,
     reject_nonfinite_json as reject_nonfinite_json,
 )
-from .shell_parse import (
+from gptme_sessions.shell_parse import (
     _SHELLS,
     _command_substitutions,
     _command_words,
@@ -91,14 +93,14 @@ from .shell_parse import (
     heredoc_write_offset,
     shell_cwd_at,
 )
-from .shell_parse import _gh_api_parse as _gh_api_parse
-from .shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
-from .shell_parse import _PUSH_CMD_RE as _GIT_PUSH_CMD_RE
-from .shell_parse import has_pr_create_command as _has_pr_create_command
-from .shell_parse import _shell_reads_stdin as _shell_reads_stdin
-from .journal_paths import is_journal_path as _is_journal_path
-from .shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
-from .shell_parse import non_scratch_heredoc_write_paths as _bash_heredoc_write_paths
+from gptme_sessions.shell_parse import _gh_api_parse as _gh_api_parse
+from gptme_sessions.shell_parse import _COMMIT_CMD_RE as _COMMIT_CMD_RE
+from gptme_sessions.shell_parse import _PUSH_CMD_RE as _GIT_PUSH_CMD_RE
+from gptme_sessions.shell_parse import has_pr_create_command as _has_pr_create_command
+from gptme_sessions.shell_parse import _shell_reads_stdin as _shell_reads_stdin
+from gptme_sessions.journal_paths import is_journal_path as _is_journal_path
+from gptme_sessions.shell_parse import bash_heredoc_write_paths as _shell_parse_heredoc_write_paths
+from gptme_sessions.shell_parse import non_scratch_heredoc_write_paths as _bash_heredoc_write_paths
 
 # Regex for git commit lines in shell output (works for both harnesses).
 # The branch label accepts any run of characters git permits in a ref name:
@@ -3955,7 +3957,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
     # Best-effort: subagent resolution must never break signal extraction.
     try:
         from .subagent_summary import ChildSpec
-        from .transcript import subagent_record_metadata
+        from gptme_sessions.transcript import subagent_record_metadata
 
         for sub_file, meta, depth in subagent_record_metadata(
             jsonl_path, parent_records=parent_msgs
@@ -3995,7 +3997,7 @@ def extract_from_path(jsonl_path: Path) -> dict:
         # events replace the parent's usage.
         try:
             from .subagent_summary import ChildSpec
-            from .transcript import _codex_subagent_tree_entries
+            from gptme_sessions.transcript import _codex_subagent_tree_entries
 
             for sub_file, thread_id, _parent_id, meta, depth in _codex_subagent_tree_entries(
                 jsonl_path
@@ -4046,8 +4048,8 @@ def extract_from_path(jsonl_path: Path) -> dict:
         signals = extract_signals_grok(msgs)
         usage = extract_usage_grok(msgs)
     elif fmt == "agy":
-        from .agy import combine_agy_usage
-        from .agy_signals import add_agy_commits_and_prs
+        from gptme_sessions.agy import combine_agy_usage
+        from gptme_sessions.agy_signals import add_agy_commits_and_prs
 
         signals = extract_signals_agy(msgs)
         add_agy_commits_and_prs(signals, msgs)
