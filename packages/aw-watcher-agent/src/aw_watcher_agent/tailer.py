@@ -131,21 +131,23 @@ class ToolActivity:
 
 
 def _result_statuses(value: Any) -> Iterable[str]:
-    """Statuses of the exec results in one decoded JSON block."""
+    """Statuses of the exec results in one decoded JSON block.
+
+    Scripts can print any JSON, so only Codex's own result shapes count:
+    ``output`` with a ``chunk_id``, or with ``metadata`` in older transcripts.
+    """
     if isinstance(value, list):
         for item in value:
             yield from _result_statuses(item)
         return
     if not isinstance(value, dict):
         return
-    # Promise.allSettled wraps each result.
-    if value.get("status") == "rejected":
-        yield "error"
-        return
-    if value.get("status") == "fulfilled":
+    if value.get("status") == "fulfilled":  # Promise.allSettled wrapper
         yield from _result_statuses(value.get("value"))
         return
     metadata = value.get("metadata")
+    if "output" not in value or not ("chunk_id" in value or isinstance(metadata, dict)):
+        return
     code = value.get("exit_code")
     if code is None and isinstance(metadata, dict):
         code = metadata.get("exit_code")
