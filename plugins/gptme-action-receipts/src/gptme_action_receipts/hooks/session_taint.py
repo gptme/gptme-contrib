@@ -46,12 +46,19 @@ _READ_RE = re.compile(
 # variables may be set, so all of them taint. The last three only count at the
 # start of a command, so prose such as ``find . -name x`` does not taint.
 _WORD = r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|\"'])+"
+# What runs a string as shell text: ``eval`` and ``trap`` (in this shell) and a
+# shell's ``-c``. Any other quote is data (``jq '. | x'``, ``-m 'source x'``).
+_RUNS_STRING = (
+    r"\b(?:(?:eval|trap)(?:\s+--)?\s+\$?[\"']?"
+    r"|(?:bash|sh|zsh|dash|ksh|su|script|SHELL\}?\"?)\b[^;&|\n]{0,200}?"
+    r"\s-[A-Za-z]*c(?:\s+--)?\s+\$?[\"'])"
+)
 _CMD_START = (
-    r"(?:^|[;&|(\n{])\s*"
+    rf"(?:^|[;&|(\n{{]|{_RUNS_STRING})\s*"
     r"(?:(?:then|do|else|elif|if|while|until|time|builtin|command|!)\s+)*"
 )
 _UNKNOWN_EXPORT_RE = re.compile(
-    r"(?:^|[\s;&|(])(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
+    rf"(?:^|[\s;&|(]|{_RUNS_STRING})(?:set\s+(?:-[a-zA-Z]*a[a-zA-Z]*|-o\s+allexport)"
     rf"|(?:export|declare|typeset)\s+(?:{_WORD}\s+)*?[\"']?(?:\$|`))"
     rf"|{_CMD_START}(?:(?:source|\.)\s+\S|eval\s+[^;&|\n]*[$`])"
 )
@@ -76,6 +83,17 @@ def inherited_env_mentions(target: str) -> set[str]:
     if _UNKNOWN_EXPORT_RE.search(target):
         names.update(INHERITED_ENV)
     return names
+
+
+_INSTEADOF_WORD_RE = re.compile(r"\.(?:push)?insteadof\b", re.IGNORECASE)
+
+
+def names_url_rewrite(target: str) -> bool:
+    """Whether the text names a ``GIT_CONFIG*`` variable or a ``url.*.insteadOf``
+    setting. For a push the shell walk did not read (``script -c "..."``)."""
+    return "GIT_CONFIG" in inherited_env_mentions(target) or bool(
+        _INSTEADOF_WORD_RE.search(target)
+    )
 
 
 # ``GH_REPO`` retargets only ``gh``; these retarget what git (and so gh's

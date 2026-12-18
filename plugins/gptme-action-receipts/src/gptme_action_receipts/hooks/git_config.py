@@ -3,6 +3,8 @@ current branch, ``push.default``, ``remote.<name>.push``/``.mirror``)."""
 
 from __future__ import annotations
 
+import re
+import shlex
 import subprocess
 
 from gptme_action_receipts.hooks.shell_text import _UNRESOLVED
@@ -10,6 +12,10 @@ from gptme_action_receipts.hooks.shell_text import _UNRESOLVED
 # Timeout for subprocess repo-extraction calls (seconds).
 _EXTRACT_TIMEOUT = 2.0
 _GLOB_CHARS = "$`*?[{~\\"
+_INSTEADOF_CONFIG_RE = re.compile(r"url\..*\.(?:push)?insteadof=", re.IGNORECASE)
+# Files git reads in place of ``~/.gitconfig`` and ``/etc/gitconfig``.
+_CONFIG_FILE_VARS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
+_CONFIG_KEY_VAR_RE = re.compile(r"GIT_CONFIG_KEY_(0|[1-9]\d{0,9})")
 
 
 class _GitUnknown(Exception):
@@ -132,3 +138,69 @@ def _upstream_destinations(git_args: list[str] | None, branch: str) -> list[str]
         return []
     merge = _git_config(git_args, f"branch.{branch}.merge")
     return [_branch_name(merge[0])] if merge else []
+
+
+def _env_config_args(env: dict[str, str]) -> list[str]:
+    """``GIT_CONFIG_COUNT``/``GIT_CONFIG_PARAMETERS`` settings as ``-c`` args."""
+    out: list[str] = []
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    except ValueError:
+        count = 0
+    # The count is command text and can be huge: visit the keys that are set,
+    # not every index below it.
+    indices = (int(m[1]) for k in env if (m := _CONFIG_KEY_VAR_RE.fullmatch(k)))
+    for n in sorted(i for i in indices if i < count):
+        if key := env[f"GIT_CONFIG_KEY_{n}"]:
+            out += ["-c", f"{key}={env.get(f'GIT_CONFIG_VALUE_{n}', '')}"]
+    try:
+        params = shlex.split(env.get("GIT_CONFIG_PARAMETERS", ""))
+    except ValueError:
+        params = []
+    for param in params:
+        out += ["-c", param]
+    return out
+
+
+def _config_taint(env: dict[str, str]) -> str | None:
+    """The taint pin of the ``GIT_CONFIG`` family, if an earlier call named it,
+    or an unresolved marker when this call's environment names a config file
+    (``GIT_CONFIG_GLOBAL``/``_SYSTEM``) or ``GIT_CONFIG_*`` holds a
+    ``url.*.insteadOf`` rewrite. A literal ``GIT_CONFIG`` value is not a git
+    setting."""
+    taint = env.get("GIT_CONFIG", "")
+    if taint.startswith("<unresolved"):
+        return taint
+    # The file can hold an insteadOf; an empty value or /dev/null holds nothing.
+    for name in _CONFIG_FILE_VARS:
+        if env.get(name, "") not in ("", "/dev/null"):
+            return _UNRESOLVED.format(f"{name} names a git config file")
+    # Assignments are stored unexpanded: a count, key or parameter list that
+    # still needs shell expansion may name an insteadOf, so fail closed.
+    expands = any(
+        re.fullmatch(r"GIT_CONFIG_(COUNT|KEY_\d+|PARAMETERS)", k) and set("$`") & set(v)
+        for k, v in env.items()
+    )
+    if expands or any(
+        _INSTEADOF_CONFIG_RE.match(a) for a in _env_config_args(env)[1::2]
+    ):
+        return _UNRESOLVED.format("GIT_CONFIG_* sets a url insteadOf rewrite")
+    return None
+
+
+def _git_dir_unknown(git_dir: str) -> bool:
+    """A ``GIT_DIR`` that is not a path: shell text, or an earlier call's taint."""
+    return git_dir.startswith("<unresolved") or any(c in git_dir for c in "$`")
+
+
+def _git_dir_env(env: dict[str, str]) -> str | None:
+    """The ``GIT_CONFIG`` taint, else ``GIT_DIR``. An earlier call's ``insteadOf``
+    rewrite redirects remotes like a moved git dir, and it applies to whichever
+    git dir a later ``--git-dir`` or ``GIT_DIR=`` picks, so the taint wins."""
+    return _config_taint(env) or env.get("GIT_DIR") or None
+
+
+def _unknown_git_dir(git_dir: str) -> str:
+    if git_dir.startswith("<unresolved"):
+        return git_dir
+    return _UNRESOLVED.format(f"GIT_DIR={git_dir}")

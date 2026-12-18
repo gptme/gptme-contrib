@@ -184,8 +184,8 @@ warn → block transition and log interpretation in detail.
   interpreters that run a string (`awk system()`, `python -c`, `perl -e`),
   `$'\x67h'` and other quoting that spells `gh`/`git` without the letters,
   `"$(echo gh)"`, `X=gh; $X ...`, backtick quote tricks, and git config that
-  retargets a push without appearing in the command (`git -c
-  url.<base>.pushInsteadOf=...`, `GIT_CONFIG_*`). Use a sandbox or an
+  retargets a push from a file the gate does not read (`git -c
+  include.path=...`, a changed `HOME` or `XDG_CONFIG_HOME`). Use a sandbox or an
   OS-level permission when a hostile command is in scope. A push resolves to
   its `pushurl`, not only its fetch URL.
 - **An escaped `\"` inside a wrapper's double quotes** (`bash -c "gh pr merge 5
@@ -224,6 +224,14 @@ warn → block transition and log interpretation in detail.
   or alias defined earlier, or a name built at runtime that sets them is still
   not known. Set such things in the same call as the command they affect, or do
   not use them.
+- **Git config settings fail closed.** A `GIT_CONFIG_GLOBAL` or
+  `GIT_CONFIG_SYSTEM` naming a file (not empty or `/dev/null`), or a
+  `url.*.insteadOf` rewrite in `-c`, `--config-env` or `GIT_CONFIG_*`, leaves a
+  force push unresolved. A force push inside text the gate does not parse
+  (`script -c "..."`) is unresolved when the call names any `GIT_CONFIG*`
+  variable or such a rewrite. An earlier call that named `GIT_CONFIG*`, or ran
+  `source`, `.`, `set -a` or an `eval`/`export` of an expansion (also inside
+  `eval '...'` or `bash -c '...'`), taints these variables too.
 - **A quoted command name is data only for print/search commands.**
   `rg "<command>" dir/` is allowed; the same text after `ssh`, `xargs` or a pipe
   to a shell is not.

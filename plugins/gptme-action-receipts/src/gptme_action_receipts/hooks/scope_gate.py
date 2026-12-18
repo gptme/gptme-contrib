@@ -55,16 +55,22 @@ from gptme_action_receipts.hooks.shell_text import (  # noqa: F401
 from .git_config import (  # noqa: F401
     _EXTRACT_TIMEOUT,
     _GLOB_CHARS,
+    _INSTEADOF_CONFIG_RE,
     _branch_name,
     _config_forces_push,
+    _config_taint,
     _current_branch,
     _default_push_destinations,
     _default_push_remote,
     _destination_names,
+    _env_config_args,
     _git_config,
+    _git_dir_env,
+    _git_dir_unknown,
     _GitConfigExpansion,
     _GitUnknown,
     _remote_mirrors,
+    _unknown_git_dir,
     _upstream_destinations,
 )
 from .session_taint import (
@@ -74,6 +80,7 @@ from .session_taint import (
     TAINTED_SESSIONS,
     call_unnamed_writes,
     inherited_env_mentions,
+    names_url_rewrite,
     taint_hint,
 )
 
@@ -590,7 +597,6 @@ def _gh_default_repo(where: Path) -> str | None:
 
 _REMOTE_URL_CONFIG_RE = re.compile(r"remote\.[^=]*\.(?:push)?url=", re.IGNORECASE)
 # ``url.<base>.insteadOf`` rewrites every URL that starts with ``<base>``.
-_INSTEADOF_CONFIG_RE = re.compile(r"url\..*\.(?:push)?insteadof=", re.IGNORECASE)
 
 
 def _repo_option(args: list[str]) -> str | None:
@@ -663,45 +669,6 @@ def _push_switches(args: list[str]) -> set[str]:
 
 def _pushes_every_branch(flags: set[str]) -> bool:
     return _has_long_opt(flags, _PUSH_ALL_OPTS)
-
-
-def _git_dir_unknown(git_dir: str) -> bool:
-    """A ``GIT_DIR`` that is not a path: shell text, or an earlier call's taint."""
-    return git_dir.startswith("<unresolved") or any(c in git_dir for c in "$`")
-
-
-def _config_taint(env: dict[str, str]) -> str | None:
-    """The taint pin of the ``GIT_CONFIG`` family, if an earlier call named it,
-    or an unresolved marker when ``GIT_CONFIG_*`` in this call's environment
-    holds a ``url.*.insteadOf`` rewrite. A literal ``GIT_CONFIG`` value is not a
-    git setting."""
-    taint = env.get("GIT_CONFIG", "")
-    if taint.startswith("<unresolved"):
-        return taint
-    # Assignments are stored unexpanded: a count, key or parameter list that
-    # still needs shell expansion may name an insteadOf, so fail closed.
-    expands = any(
-        re.fullmatch(r"GIT_CONFIG_(COUNT|KEY_\d+|PARAMETERS)", k) and set("$`") & set(v)
-        for k, v in env.items()
-    )
-    if expands or any(
-        _INSTEADOF_CONFIG_RE.match(a) for a in _env_config_args(env)[1::2]
-    ):
-        return _UNRESOLVED.format("GIT_CONFIG_* sets a url insteadOf rewrite")
-    return None
-
-
-def _git_dir_env(env: dict[str, str]) -> str | None:
-    """The ``GIT_CONFIG`` taint, else ``GIT_DIR``. An earlier call's ``insteadOf``
-    rewrite redirects remotes like a moved git dir, and it applies to whichever
-    git dir a later ``--git-dir`` or ``GIT_DIR=`` picks, so the taint wins."""
-    return _config_taint(env) or env.get("GIT_DIR") or None
-
-
-def _unknown_git_dir(git_dir: str) -> str:
-    if git_dir.startswith("<unresolved"):
-        return git_dir
-    return _UNRESOLVED.format(f"GIT_DIR={git_dir}")
 
 
 def _push_ref_actions(
@@ -902,26 +869,6 @@ def _resolve_ref_actions(
         args
     )
     return _push_ref_actions(args, where, git_dir, remote, positionals, config_args)
-
-
-def _env_config_args(env: dict[str, str]) -> list[str]:
-    """``GIT_CONFIG_COUNT``/``GIT_CONFIG_PARAMETERS`` settings as ``-c`` args."""
-    out: list[str] = []
-    try:
-        count = int(env.get("GIT_CONFIG_COUNT") or 0)
-    except ValueError:
-        count = 0
-    for n in range(count):
-        key = env.get(f"GIT_CONFIG_KEY_{n}")
-        if key:
-            out += ["-c", f"{key}={env.get(f'GIT_CONFIG_VALUE_{n}', '')}"]
-    try:
-        params = shlex.split(env.get("GIT_CONFIG_PARAMETERS", ""))
-    except ValueError:
-        params = []
-    for param in params:
-        out += ["-c", param]
-    return out
 
 
 def _push_context(
@@ -1535,7 +1482,7 @@ def _first_command_words(text: str) -> tuple[str, ...] | None:
 
 
 _CMD_HEAD_RE = re.compile(r"(?<![\w./-])(?:git|gh)(?=\s)")
-_ENV_RETARGET_RE = re.compile(r"(?:^|[\s;&|(\"'])(?:GH_REPO|GIT_DIR)=")
+_ENV_RETARGET_RE = re.compile(r"(?:^|[\s;&|(\"'])(?:GH_REPO|GIT_DIR|GIT_CONFIG\w*)=")
 
 
 def _selector_urls(cut: str) -> list[str] | None:
@@ -1916,7 +1863,7 @@ def _check_scope_inner(
             if repo is None:
                 # Judging against ``base`` is only right if nothing moved
                 # the shell first; after a cd the directory is unknown.
-                # ``GH_REPO=``/``GIT_DIR=`` in text the walk did not read
+                # ``GH_REPO=``/``GIT_DIR=``/``GIT_CONFIG*=`` in unread text
                 # retarget the command the same way.
                 repo = (
                     _UNRESOLVED.format(segment.strip())
@@ -1930,6 +1877,14 @@ def _check_scope_inner(
                     or _ENV_RETARGET_RE.search(target)
                     else extractor(segment, base)
                 )
+            # The walk did not read this push, so it cannot tell whether git
+            # config named in the text reaches it, whatever repo the text shows.
+            if (
+                scope_key == "force_push_repos"
+                and names_url_rewrite(target)
+                and not (repo or "").startswith("<unresolved")
+            ):
+                repo = _UNRESOLVED.format("unparsed push with git config settings")
             actions.append((scope_key, repo))
             if scope_key == "force_push_repos" and scopes.get(_REFS_KEY):
                 actions.extend(
