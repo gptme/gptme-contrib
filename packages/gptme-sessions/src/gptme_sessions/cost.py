@@ -194,6 +194,21 @@ def price_subagent_usage(record: "SessionRecord") -> float | None:
     return sum(priced.values())
 
 
+def subagent_cost_sort_key(record: "SessionRecord") -> float:
+    """Descending-sort key for ``query --sort subagent_cost``.
+
+    Priced child spend is the dollar amount. A present-but-unpriceable split
+    sorts first (``inf``) so unknown fan-out is not buried. No split (no
+    children, or a pre-change summary) sorts as ``0.0``, not as unknown.
+    """
+    priced = price_subagent_usage(record)
+    if priced is not None:
+        return priced
+    if _subagent_usage_by_model(record) is not None:
+        return float("inf")
+    return 0.0
+
+
 def estimate_subagent_cost(record: "SessionRecord") -> float | None:
     """Estimate the spend of a session's subagents from ``subagent_usage_by_model``.
 

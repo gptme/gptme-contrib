@@ -59,8 +59,9 @@ def test_query_sort_subagent_cost_ignores_reported_total(tmp_path: Path) -> None
 
 
 def test_query_sort_subagent_cost_puts_unpriceable_first(tmp_path: Path) -> None:
-    """Unpriceable fan-out must not sort as $0 below cheap priced children."""
+    """Unpriceable fan-out sorts first; sessions with no children sort last."""
     store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(harness="claude-code", model="opus", session_name="solo"))
     store.append(
         SessionRecord(
             harness="claude-code",
@@ -99,7 +100,7 @@ def test_query_sort_subagent_cost_puts_unpriceable_first(tmp_path: Path) -> None
         )
     assert result.exit_code == 0
     names = [row["session_name"] for row in json.loads(result.output)]
-    assert names == ["unpriceable-fanout", "priced-cheap"]
+    assert names == ["unpriceable-fanout", "priced-cheap", "solo"]
 
 
 def test_query_stats_honors_min_subagents(tmp_path: Path) -> None:
