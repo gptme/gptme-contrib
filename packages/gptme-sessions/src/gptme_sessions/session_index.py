@@ -21,10 +21,12 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import sqlite3
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -240,7 +242,114 @@ def _stored_version(conn: sqlite3.Connection) -> int | None:
         row = conn.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
     except sqlite3.DatabaseError:
         return None
-    return int(row[0]) if row else None
+    if not row:
+        return None
+    try:
+        return int(row[0])
+    except (ValueError, TypeError):
+        # A torn ``meta`` page can leave a garbled payload; treat it like a
+        # missing version so the WAL retry in ``_probe_index`` gets its turn.
+        return None
+
+
+def _read_index_identity(uri: str) -> tuple[int | None, set[str]]:
+    with closing(sqlite3.connect(uri, uri=True)) as probe:
+        version = _stored_version(probe)
+        tables = {
+            row[0] for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+    return version, tables
+
+
+def _has_live_wal(path: Path) -> bool:
+    """True if *path* is a WAL-mode database with a non-empty ``-wal`` next to it."""
+    wal = path.with_name(path.name + "-wal")
+    if not path.is_file():
+        return False  # a directory or device is never ours; let the caller refuse it
+    with path.open("rb") as fh:
+        header = fh.read(20)
+    # Header byte 19 is the read format version; 2 means WAL.
+    if not (header.startswith(b"SQLite format 3\0") and header[19:20] == b"\x02"):
+        return False
+    return wal.exists() and wal.stat().st_size > 0
+
+
+def _probe_index(path: Path) -> tuple[int | None, set[str]]:
+    """``(version, tables)`` of an existing file, without modifying anything beside it.
+
+    ``immutable=1`` keeps SQLite from creating or touching sidecars of a file
+    that may not be ours, but it ignores the WAL. A run killed during a checkpoint
+    leaves a main file that is only consistent together with its WAL, so when the
+    immutable read fails on a WAL-mode database with a live WAL, retry on
+    hard links in a scratch directory. SQLite then builds its ``-shm`` there
+    and the original files are never opened.
+    """
+    resolved = path.resolve()
+    try:
+        version, tables = _read_index_identity(f"{resolved.as_uri()}?mode=ro&immutable=1")
+    except sqlite3.DatabaseError:
+        if not _has_live_wal(path):
+            raise
+    else:
+        # A torn page under ``meta`` makes ``_stored_version`` report None instead
+        # of raising, so an unreadable version also sends us to the WAL.
+        if version is not None or not _has_live_wal(path):
+            return version, tables
+    with tempfile.TemporaryDirectory(dir=resolved.parent, prefix=_probe_prefix(path)) as scratch:
+        (Path(scratch) / _PROBE_MARKER).touch()
+        copy = Path(scratch) / path.name
+        for suffix in ("", "-wal"):
+            src = resolved.with_name(resolved.name + suffix)
+            dst = copy.with_name(copy.name + suffix)
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copyfile(src, dst)
+        return _read_index_identity(f"{copy.as_uri()}?mode=ro")
+
+
+def _probe_prefix(path: Path) -> str:
+    return f".{path.name}.probe-"
+
+
+# Written first into every scratch directory. The sweep deletes only directories
+# that carry it, so a user's own ``.index.db.probe-backup`` copy is never mistaken
+# for one of ours on the strength of its name and contents alone.
+_PROBE_MARKER = ".gptme-sessions-probe"
+
+
+def _sweep_stale_probes(path: Path) -> None:
+    """Remove scratch directories left by a probe that was killed mid-run.
+
+    They hold links to (or copies of) the index and its WAL, so they would keep
+    cached transcript text on disk after the index itself is deleted. The caller
+    holds the writer lock, so no live probe of ours can be among them.
+    """
+    prefix = _probe_prefix(path)
+    ours = {path.name + suffix for suffix in ("", "-wal", "-shm")}
+    # Literal prefix match: the index name may contain glob metacharacters. A
+    # directory is only ours if it carries the probe marker and holds nothing but
+    # the probe's own files. An empty one is a run killed before it wrote the
+    # marker; removing it deletes no data.
+    try:
+        siblings = list(path.resolve().parent.iterdir())
+    except OSError:
+        return  # a write-only index directory can't be listed; the sweep is best-effort
+    for stale in siblings:
+        if not (stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink()):
+            continue
+        try:
+            children = list(stale.iterdir())
+        except OSError:
+            continue  # unreadable (e.g. a root-owned 0700 probe): best-effort sweep
+        if not children:
+            with suppress(OSError):
+                stale.rmdir()
+        elif any(child.name == _PROBE_MARKER for child in children) and all(
+            child.is_file() and (child.name in ours or child.name == _PROBE_MARKER)
+            for child in children
+        ):
+            shutil.rmtree(stale, ignore_errors=True)
 
 
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
@@ -252,21 +361,21 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     its owner, since we cannot distinguish it from unrelated data.
     """
     version = None
+    _sweep_stale_probes(path)
     if path.exists():
         try:
-            # immutable also prevents SQLite from touching unrelated sidecars.
-            with closing(
-                sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
-            ) as probe:
-                version = _stored_version(probe)
-                tables = {
-                    row[0]
-                    for row in probe.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-                }
+            version, tables = _probe_index(path)
             recognized = (
                 version is not None
                 and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
             )
+        except OSError as exc:
+            # Unreadable path, or no room for the probe's scratch copy: the file may
+            # well be our index, so don't tell the user to discard it.
+            raise SessionIndexError(
+                f"could not inspect the existing session index at {path}: {exc}; "
+                f"free disk space or fix its permissions, or set {INDEX_ENV} to a new path"
+            ) from exc
         except (sqlite3.DatabaseError, ValueError, TypeError):
             recognized = False
         if not recognized:
@@ -396,23 +505,28 @@ def _source_fingerprint(source: Path) -> tuple[int, int]:
     A native agy log is read together with its full companion, so a rewrite of
     the companion alone must invalidate the indexed transcript.
     """
-    st = source.stat()
-    size = st.st_size
-    stamp = f"{st.st_mtime_ns}:{_stat_id(st)}"
+    stats = _source_stats(source)
+    return sum(st.st_size for st in stats), _metadata_token(stats, map(_stat_id, stats))
+
+
+def _source_stats(source: Path) -> list[os.stat_result]:
+    """Stat of the source, then of its agy companion if it has a readable one."""
+    stats = [source.stat()]
     companion = native_full_companion(source)
     if companion is not None:
         try:
-            cst = companion.stat()
+            stats.append(companion.stat())
         except OSError:
             pass
-        else:
-            size += cst.st_size
-            stamp += f":{cst.st_mtime_ns}:{_stat_id(cst)}"
+    return stats
+
+
+def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
     # Keep the two-integer receipt shape, but bind it to file identity too.
     # Otherwise an old receipt becomes valid again after an atomic rewrite and
     # rebuild with the same size/mtime, silently changing citation coordinates.
-    token = int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
-    return size, token
+    stamp = ":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids))
+    return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
 
 
 def _stat_id(st: os.stat_result) -> str:
@@ -428,14 +542,29 @@ def _source_identity(source: Path) -> str:
     timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
     Fingerprint receipts also include this identity in their metadata token.
     """
-    ident = _stat_id(source.stat())
-    companion = native_full_companion(source)
-    if companion is not None:
-        try:
-            ident += "|" + _stat_id(companion.stat())
-        except OSError:
-            pass
-    return ident
+    return "|".join(map(_stat_id, _source_stats(source)))
+
+
+def _only_device_changed(source: Path, stored: tuple[int, int, str | None]) -> bool:
+    """Whether a stored ``(size, token, file_id)`` differs only in device number.
+
+    Device numbers are assigned at mount time, so a reboot can renumber a whole
+    filesystem. Recomputing the token with the stored device numbers proves that
+    the size, mtime and inode still match.
+    """
+    size, token, file_id = stored
+    if file_id is None:
+        return False
+    try:
+        stats = _source_stats(source)
+    except OSError:
+        return False
+    ids = file_id.split("|")
+    return (
+        [i.rpartition(":")[2] for i in ids] == [str(st.st_ino) for st in stats]
+        and size == sum(st.st_size for st in stats)
+        and token == _metadata_token(stats, ids)
+    )
 
 
 # ``--root`` harness names that differ from their ``_DISCOVERERS`` key.
@@ -631,7 +760,7 @@ def build_index(
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
 
-    Only files whose size or mtime changed are re-read. Sessions whose
+    Only files whose size, mtime or inode changed are re-read. Sessions whose
     trajectory no longer exists are dropped, so the result equals a rebuild.
     """
     began = time.monotonic()
@@ -668,10 +797,17 @@ def build_index(
                 file_id: str | None = _source_identity(source)
             except OSError:
                 file_id = None
-            if known.get(str(source)) == (size, mtime_ns, file_id):
+            stored = known.get(str(source))
+            if stored == (size, mtime_ns, file_id):
                 stats.unchanged += 1
             else:
-                if _index_file(conn, source, size, mtime_ns, file_id=file_id):
+                if stored and file_id and _only_device_changed(source, stored):
+                    conn.execute(
+                        "UPDATE files SET mtime_ns = ?, file_id = ? WHERE path = ?",
+                        (mtime_ns, file_id, str(source)),
+                    )
+                    stats.unchanged += 1
+                elif _index_file(conn, source, size, mtime_ns, file_id=file_id):
                     stats.indexed += 1
                 else:
                     stats.failed += 1
