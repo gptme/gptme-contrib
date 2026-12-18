@@ -198,4 +198,5 @@ def test_rewrite_at_a_high_index_is_not_dropped(ws, deadline):
         "GIT_CONFIG_COUNT=9999999999 GIT_CONFIG_KEY_5000=url.x.insteadOf "
         f"GIT_CONFIG_VALUE_5000=y {PUSH_URL}"
     )
-    assert run(ws, command) is not None
+    # A timeout is also a violation in block mode, so assert the reason.
+    assert "insteadOf rewrite" in (run(ws, command) or "")
