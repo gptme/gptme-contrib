@@ -161,3 +161,33 @@ def test_unrelated_wal_database_is_still_refused_and_kept(tmp_path: Path, rebuil
     with pytest.raises(SessionIndexError, match="refusing to overwrite"):
         build_index(db, paths=[log], rebuild=rebuild)
     assert [f.read_bytes() for f in files] == before
+
+
+def test_source_vanishing_mid_run_does_not_stop_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone, kept = _log(tmp_path / "a"), _log(tmp_path / "b")
+    db = tmp_path / "index.db"
+    build_index(db, paths=[gone, kept])
+    for log in (gone, kept):
+        with log.open("a") as fh:
+            fh.write("\n")
+    real = session_index._source_identity
+
+    def vanish(source: Path) -> str:
+        identity = real(source)
+        if source == gone:
+            source.unlink()
+        return identity
+
+    monkeypatch.setattr(session_index, "_source_identity", vanish)
+    stats = build_index(db, paths=[gone, kept])
+    assert (stats.failed, stats.indexed) == (1, 1)
+
+
+def test_index_path_that_cannot_be_opened_names_the_setting(tmp_path: Path) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    db.mkdir()
+    with pytest.raises(SessionIndexError, match=session_index.INDEX_ENV):
+        build_index(db, paths=[log])

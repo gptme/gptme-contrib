@@ -282,7 +282,7 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
                 version is not None
                 and {"meta", "sessions", "files", "turn_rows", "turns_fts"} <= tables
             )
-        except (sqlite3.DatabaseError, ValueError, TypeError):
+        except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
             recognized = False
         if not recognized:
             raise SessionIndexError(
@@ -461,7 +461,10 @@ def _only_device_changed(source: Path, stored: tuple[int, int, str | None]) -> b
     size, token, file_id = stored
     if file_id is None:
         return False
-    stats = _source_stats(source)
+    try:
+        stats = _source_stats(source)
+    except OSError:
+        return False
     ids = file_id.split("|")
     return (
         [i.rpartition(":")[2] for i in ids] == [str(st.st_ino) for st in stats]
