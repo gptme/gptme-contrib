@@ -492,9 +492,11 @@ _GH_FLAGS_WITH_VALUE = {
 }
 _GH_SCOPES = {
     ("pr", "merge"): "merge_repos",
+    ("stack", "merge"): "merge_repos",  # the gh-stack extension
     ("repo", "delete"): "repo_delete",
     ("release", "delete"): "release_delete",
 }
+_GH_EXTENSION_WORDS = {"extension", "extensions", "ext"}
 
 Cwd = Path | str | None  # a directory, an _UNRESOLVED marker, or unknown
 
@@ -1219,6 +1221,9 @@ def _gh_action(
         else:
             flags.append(word)
         i += 1
+    if positionals[:1] and positionals[0] in _GH_EXTENSION_WORDS:
+        if positionals[1:2] == ["exec"]:
+            positionals = positionals[2:]  # ``gh ext exec stack merge 7``
     scope_key = _GH_SCOPES.get(tuple(positionals[:2]))  # type: ignore[arg-type]
     if scope_key is None:
         return None
@@ -1231,6 +1236,10 @@ def _gh_action(
     for value in (*positionals[2:], *flags, flag_repo or ""):
         if "$" in value or "`" in value:
             return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
+    if positionals[0] == "stack":
+        # It has no ``--repo`` and takes only a number: an argument that looks
+        # like a repo must not vouch for a merge in another checkout.
+        flag_repo, selector = None, ""
     # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself.
     # gptme's gh tool lets it win over ``--repo``; the gh CLI does not parse the
     # shorthand at all (it is a branch name there). The executor is not known
@@ -1572,7 +1581,7 @@ def _segment_and_words(
 
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
-    (r"gh\s+(?:\S+\s+)*?pr\s+merge\b", "merge_repos", _extract_gh_repo),
+    (r"gh\s+(?:\S+\s+)*?(?:pr|stack)\s+merge\b", "merge_repos", _extract_gh_repo),
     (
         r"git\s+(?:\S+\s+)*?push\b"
         # The force flag must be a word of this same command: not a ``-f``
@@ -1819,7 +1828,11 @@ def _check_scope_inner(
             )
             if scope_key == "merge_repos":
                 lowered = [w.lower() for w in words or ()]
-                if "gh" in lowered and ("pr", "merge") not in zip(lowered, lowered[1:]):
+                pairs = set(zip(lowered, lowered[1:]))
+                if "gh" in lowered and not pairs & {
+                    ("pr", "merge"),
+                    ("stack", "merge"),
+                }:
                     continue  # the words spell no merge: ``--body`` text, ``grep 'pr merge'``
                 # A merge the walk did not parse: never guess, never judge it
                 # against the current directory.

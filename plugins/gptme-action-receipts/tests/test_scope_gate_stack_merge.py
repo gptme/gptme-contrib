@@ -1,0 +1,116 @@
+"""``gh stack merge`` (the gh-stack extension) merges PRs like ``gh pr merge``.
+
+It must be scope-checked the same way in every spelling
+(gptme/gptme-contrib#3342). The extension has no ``--repo`` flag and takes only
+a number, so it always acts on the checkout's repo or ``GH_REPO``.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from gptme_action_receipts.hooks.scope_gate import check_scope_decision
+
+SPELLINGS = [
+    "gh stack merge 7",
+    "gh stack merge --yes --squash",
+    "gh stack merge --merge-method squash 7",
+    "gh extension exec stack merge 7",
+    "gh extensions exec stack merge 7",
+    "gh ext exec stack merge 7",
+]
+
+
+def _checkout(path: Path, origin: str) -> Path:
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(
+        ["git", "-C", str(path), "remote", "add", "origin", origin], check=True
+    )
+    return path
+
+
+@pytest.fixture
+def repos(tmp_path, monkeypatch):
+    manifest = tmp_path / "scope.yaml"
+    manifest.write_text(
+        json.dumps({"violation_action": "block", "scopes": {"merge_repos": ["a/b"]}})
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    monkeypatch.delenv("GH_REPO", raising=False)
+    return (
+        _checkout(tmp_path / "ok", "https://github.com/a/b.git"),
+        _checkout(tmp_path / "evil", "https://github.com/evil/x.git"),
+    )
+
+
+@pytest.mark.parametrize("cmd", SPELLINGS)
+def test_stack_merge_is_scope_checked(repos, cmd):
+    ok, evil = repos
+    denied = check_scope_decision("shell", cmd, evil, evil).violation
+    assert denied and "evil/x" in denied
+    assert check_scope_decision("shell", cmd, ok, ok).violation is None
+
+
+@pytest.mark.parametrize("cmd", SPELLINGS)
+def test_stack_merge_follows_gh_repo(repos, cmd):
+    ok, _ = repos
+    denied = check_scope_decision("shell", f"GH_REPO=evil/x {cmd}", ok, ok).violation
+    assert denied and "evil/x" in denied
+
+
+@pytest.mark.parametrize("cmd", SPELLINGS)
+def test_stack_merge_honours_env_taint_from_an_earlier_call(repos, cmd):
+    ok, _ = repos
+
+    def call(text: str) -> str | None:
+        return check_scope_decision(
+            "shell", text, ok, ok, session_id=cmd, remember=True
+        ).violation
+
+    assert call("export GH_REPO=evil/x") is None
+    assert call(cmd)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gh stack merge 7 --repo a/b",
+        "gh stack merge https://github.com/a/b/pull/7",
+        "gh ext exec stack merge a/b#7",
+    ],
+)
+def test_arguments_cannot_vouch_for_another_checkout(repos, cmd):
+    _, evil = repos
+    denied = check_scope_decision("shell", cmd, evil, evil).violation
+    assert denied and "evil/x" in denied
+
+
+@pytest.mark.parametrize("cmd", SPELLINGS)
+def test_wrapped_stack_merge_is_unresolved(repos, cmd):
+    ok, _ = repos
+    assert check_scope_decision("shell", f"ssh host '{cmd}'", ok, ok).violation
+
+
+def test_gh_tool_stack_merge_is_scope_checked(repos):
+    _, evil = repos
+    assert check_scope_decision("gh", "gh stack merge 7", evil, evil).violation
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gh stack view",
+        "gh stack submit",
+        "gh extension list",
+        "gh ext exec stack view",
+        'gh issue list --search "stack merge"',
+        'gh pr comment 7 --body "run gh stack merge 7"',
+        "rg 'gh stack merge' plugins/",
+    ],
+)
+def test_other_commands_are_not_merges(repos, cmd):
+    _, evil = repos
+    assert check_scope_decision("shell", cmd, evil, evil).violation is None
