@@ -333,6 +333,119 @@ def test_a_gh_repo_mention_does_not_blind_the_git_config_checks(
     assert decision.violation and "protected branch" in decision.violation
 
 
+@pytest.mark.parametrize(
+    "taint_cmd",
+    [
+        "export GIT_DIR=/elsewhere/.git",
+        "unset GIT_DIR",
+    ],
+)
+def test_git_dir_taint_does_not_disable_config_force_detection(
+    ws, tmp_path, monkeypatch, taint_cmd
+):
+    """Tainting GIT_DIR must not silently drop config-derived force detection
+    (gptme/gptme-contrib#3335)."""
+    subprocess.run(
+        ["git", "-C", str(ws), "config", "remote.origin.mirror", "true"], check=True
+    )
+    manifest = tmp_path / "refs.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert "protected branch" in (run(ws, "git push origin").violation or "")
+
+    run(ws, taint_cmd)
+
+    # Bare push and bare refspec could be forced by git config; must fail closed.
+    decision = run(ws, "git push origin")
+    assert decision.violation
+    assert "protected branch" in decision.violation
+    assert "unresolved" in decision.violation
+
+    bare_ref = run(ws, "git push origin feat")
+    assert bare_ref.violation
+    assert "unresolved" in bare_ref.violation
+
+    # Explicit non-forced src:dst refspec and --tags do not depend on config-forced push.
+    assert run(ws, "git push origin feat:feat").violation is None
+    assert run(ws, "git push --tags origin").violation is None
+
+
+@pytest.mark.parametrize(
+    "push_cmd",
+    [
+        'git -C "$WT" push origin',
+        'cd "$WT" && git push origin',
+        'git -C "$WT" push origin feat',
+    ],
+)
+def test_git_dir_taint_plus_unknown_directory_still_fails_closed(
+    ws, tmp_path, monkeypatch, push_cmd
+):
+    """A tainted ``GIT_DIR`` and an unresolved directory together must not turn
+    a denied config-forced push into an allowed one (AI review on #3358)."""
+    subprocess.run(
+        ["git", "-C", str(ws), "config", "remote.origin.mirror", "true"], check=True
+    )
+    manifest = tmp_path / "refs.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    run(ws, "export GIT_DIR=/elsewhere/.git")
+    decision = run(ws, push_cmd)
+    assert decision.violation
+    assert "unresolved" in decision.violation
+    # Same unknown directory without the taint is unchanged.
+    assert run(ws, 'git -C "$WT" push origin feat:feat').violation is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "if make test; then git push origin feat; fi",
+        "echo git push origin",
+        "git push origin feat",
+    ],
+)
+def test_unresolved_prefix_without_taint_is_not_failed_closed(
+    ws, tmp_path, monkeypatch, cmd
+):
+    """Only a tainted ``GIT_DIR`` hides git config; ``then``/``echo`` before
+    ``git`` leave the checkout readable and must not read as a forced push."""
+    manifest = tmp_path / "refs.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert run(ws, cmd).violation is None
+
+
 def _hook_call(
     ws, command: str, deny_seam: bool, session: str | None, *, predenied: bool = False
 ) -> bool:
