@@ -142,8 +142,12 @@ def _result_statuses(value: Any) -> Iterable[str]:
         return
     if not isinstance(value, dict):
         return
-    if value.get("status") == "fulfilled":  # Promise.allSettled wrapper
+    # Promise.allSettled wraps each result; a rejected entry is a call that threw.
+    if value.get("status") == "fulfilled":
         yield from _result_statuses(value.get("value"))
+        return
+    if value.get("status") == "rejected" and "reason" in value:
+        yield "error"
         return
     metadata = value.get("metadata")
     if "output" not in value or not ("chunk_id" in value or isinstance(metadata, dict)):

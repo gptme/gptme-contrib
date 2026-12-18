@@ -394,6 +394,13 @@ _RUNNING = {"chunk_id": "c", "session_id": 1207, "output": ""}
         (_cell("Script completed", "Process exited with code 1"), "completed"),
         (_cell("Script completed", _OK, [{"exit_code": 1}]), "success"),
         (_cell("Script completed", _OK, {"status": "rejected"}), "success"),
+        (
+            _cell(
+                "Script completed",
+                [{"status": "fulfilled", "value": _OK}, {"status": "rejected", "reason": "x"}],
+            ),
+            "error",
+        ),
         (_cell("Script completed", _OK, {"session_id": "abc"}), "success"),
         ("Exit code: 0\nOutput:\nProcess exited with code 1", "success"),
         (json.dumps({"output": "", "metadata": {"exit_code": 1}}), "error"),
