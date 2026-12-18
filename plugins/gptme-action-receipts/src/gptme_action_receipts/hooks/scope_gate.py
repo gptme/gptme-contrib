@@ -720,7 +720,19 @@ def _push_ref_actions(
             and (not refspecs or bare)
             and not (not refspecs and flags & {"--tags"})
         ):
-            return [(_REFS_KEY, unresolved)]
+            # Name the way out: an explicit ``src:dst`` refspec is never
+            # rewritten by ``remote.<name>.mirror``/``push``, so it passes in
+            # the same tainted session. Without it the deny reads as a force
+            # push of an unknown branch and every retry is denied again.
+            return [
+                (
+                    _REFS_KEY,
+                    _UNRESOLVED.format(
+                        "GIT_DIR unknown, so git config may force this push; "
+                        "use an explicit refspec: git push <remote> HEAD:<branch>"
+                    ),
+                )
+            ]
         return []
     if _pushes_every_branch(flags):
         return [(_REFS_KEY, _UNRESOLVED.format("push --all/--branches/--mirror"))]
