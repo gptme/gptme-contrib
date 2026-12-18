@@ -1,0 +1,201 @@
+"""Residual taint bypasses from the review of gptme-contrib#3343 (#3359)."""
+
+from __future__ import annotations
+
+import signal
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+import yaml
+from gptme_action_receipts.hooks import scope_gate, session_taint
+from gptme_action_receipts.hooks.scope_gate import check_scope_decision
+
+URL = "git@github.com:acme/w.git"
+PUSH_URL = f"git push -f {URL} main"
+REWRITE = (
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:evil/.insteadOf "
+    "GIT_CONFIG_VALUE_0=git@github.com:acme/"
+)
+
+
+@pytest.fixture()
+def ws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    manifest = tmp_path / "scope.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "merge_repos": ["acme/w"],
+                    "force_push_repos": ["acme/w"],
+                    "release_delete": ["acme/w"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    for name in ("GH_REPO", "GIT_DIR", "GIT_CONFIG"):
+        monkeypatch.delenv(name, raising=False)
+    session_taint.reset_session_state()
+    root = tmp_path / "ws"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "remote", "add", "origin", URL], check=True)
+    monkeypatch.setattr(scope_gate, "_gh_default_repo", lambda _where: "acme/w")
+    return root
+
+
+def run(ws: Path, command: str) -> str | None:
+    return check_scope_decision(
+        "shell", command, ws, session_id="s1", remember=True
+    ).violation
+
+
+# --- GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM name files that can rewrite URLs ---
+
+
+@pytest.mark.parametrize("name", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{name}=/tmp/evil.cfg " + PUSH_URL,
+        "export {name}=/tmp/evil.cfg; " + PUSH_URL,
+        "{name}=$CFG " + PUSH_URL,
+        "{name}=/tmp/evil.cfg bash -c '" + PUSH_URL + "'",
+        "{name}=/tmp/evil.cfg timeout 60 " + PUSH_URL,
+        "{name}=/tmp/evil.cfg gh pr merge 5 --squash",
+    ],
+)
+def test_config_file_variable_in_this_call_is_unresolved(ws, name, command):
+    assert run(ws, command.format(name=name)) is not None
+
+
+@pytest.mark.parametrize("name", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+def test_config_file_variable_from_an_earlier_call_is_unresolved(ws, name):
+    assert run(ws, f"export {name}=/tmp/evil.cfg") is None
+    assert run(ws, PUSH_URL) is not None
+
+
+@pytest.mark.parametrize("value", ["/dev/null", "''"])
+def test_config_file_variable_that_reads_no_file_still_resolves(ws, value):
+    command = f"GIT_CONFIG_GLOBAL={value} GIT_CONFIG_SYSTEM={value} {PUSH_URL}"
+    assert run(ws, command) is None
+
+
+# --- source / . / eval behind a quote ---
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "eval 'source ./deploy.env'",
+        'eval "source ./deploy.env"',
+        "bash -c 'source ./deploy.env; gh pr view 5'",
+        "bash -c '. ./deploy.env; gh pr view 5'",
+        "bash -c '. env'",
+        "bash -c '. /etc/profile'",
+        "bash -c 'builtin source deploy.env'",
+        "eval 'eval $SETUP'",
+        "eval source ./deploy.env",
+        "eval -- 'source ./deploy.env'",
+        "trap 'source ./deploy.env' EXIT",
+        "bash -lc 'if . ./deploy.env; then :; fi'",
+        "$SHELL -c 'source ./deploy.env'",
+        "bash -c 'set -a'",
+        "bash -c 'export $(cat .env)'",
+    ],
+)
+def test_quoted_unnamed_write_taints_later_calls(ws, first):
+    run(ws, first)
+    assert run(ws, "gh pr merge 5 --squash") is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash -c 'source ./deploy.env; gh pr merge 5 --squash'",
+        "eval 'source ./deploy.env'; gh pr merge 5 --squash",
+    ],
+)
+def test_quoted_source_taints_its_own_call(ws, command):
+    assert run(ws, command) is not None
+
+
+# A quote that nothing runs as shell text is data: jq programs, messages.
+@pytest.mark.parametrize(
+    "first",
+    [
+        "jq '. | length' a.json",
+        "jq -c '. | length' a.json",
+        "bash x.sh | jq -c '. + {a: 1}'",
+        'python3 -c \'print("a. b".split(". "))\'',
+        "git commit -m 'source the env first'",
+        "find . -name 'source'",
+    ],
+)
+def test_quoted_data_does_not_taint(ws, first):
+    run(ws, first)
+    assert run(ws, "gh pr merge 5 --squash") is None
+
+
+# --- force push in text the walk does not parse (script -c and the like) ---
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'script -qc "{REWRITE} {PUSH_URL}" /dev/null',
+        f'{REWRITE} script -qc "{PUSH_URL}" /dev/null',
+        f'script -qc "GIT_CONFIG_GLOBAL=/tmp/evil.cfg {PUSH_URL}" /dev/null',
+        'script -qc "GIT_CONFIG_GLOBAL=/tmp/evil.cfg git push -f" /dev/null',
+        'script -qc "GIT_CONFIG_GLOBAL=/tmp/evil.cfg gh release delete v1" /dev/null',
+        'script -qc "git -c url.git@github.com:evil/.insteadOf=git@github.com:acme/ '
+        f'push -f {URL} main" /dev/null',
+        'script -qc "git --config-env url.x.pushInsteadOf=V '
+        f'push -f {URL} main" /dev/null',
+    ],
+)
+def test_unparsed_push_with_a_config_rewrite_is_unresolved(ws, command):
+    assert run(ws, command) is not None
+
+
+def test_unparsed_push_without_a_rewrite_still_resolves(ws):
+    assert run(ws, f'script -qc "{PUSH_URL}" /dev/null') is None
+
+
+# --- an absurd GIT_CONFIG_COUNT must not hang the hook ---
+
+
+@pytest.fixture()
+def deadline() -> Iterator[None]:
+    def expired(*_: object) -> None:
+        raise AssertionError("scope check did not finish")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(10)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "GIT_CONFIG_COUNT=9999999999 gh pr view 5",
+        "GIT_CONFIG_COUNT=9999999999 gh pr merge 5 --squash",
+        "GIT_CONFIG_COUNT=9999999999 git status",
+        "GIT_CONFIG_COUNT=9999999999 " + PUSH_URL,
+    ],
+)
+def test_huge_config_count_finishes(ws, deadline, command):
+    assert run(ws, command) is None
+
+
+def test_rewrite_at_a_high_index_is_not_dropped(ws, deadline):
+    command = (
+        "GIT_CONFIG_COUNT=9999999999 GIT_CONFIG_KEY_5000=url.x.insteadOf "
+        f"GIT_CONFIG_VALUE_5000=y {PUSH_URL}"
+    )
+    assert run(ws, command) is not None
