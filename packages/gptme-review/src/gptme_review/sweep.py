@@ -285,12 +285,15 @@ def round_cap_decline_reason(mergeability: Mapping[str, object]) -> str:
     """Why a round-capped head was not adjudicated, for the sweep's log line."""
     if not mergeability:
         return "mergeability unavailable"
+    reasons: list[str] = []
     mergeable = str(mergeability.get("mergeable") or "").upper()
     if mergeable != "MERGEABLE":
-        return f"mergeable={mergeable or 'missing'}"
+        reasons.append(f"mergeable={mergeable or 'missing'}")
     checks = mergeability.get("statusCheckRollup")
     if not isinstance(checks, list) or not checks:
-        return "no checks"
+        # An empty rollup is only a reason on its own: a head GitHub has not
+        # finished computing also has no rollup yet.
+        return "; ".join(reasons) or "no checks"
     not_green = [
         str(c.get("name") or c.get("context") or "?")
         for c in checks
@@ -299,7 +302,9 @@ def round_cap_decline_reason(mergeability: Mapping[str, object]) -> str:
     if not_green:
         shown = ", ".join(not_green[:3])
         more = f" (+{len(not_green) - 3} more)" if len(not_green) > 3 else ""
-        return f"checks not green: {shown}{more}"
+        reasons.append(f"checks not green: {shown}{more}")
+    if reasons:
+        return "; ".join(reasons)
     return "not a review-only blocker"
 
 

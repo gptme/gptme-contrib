@@ -1627,6 +1627,13 @@ def test_round_cap_adjudication_is_not_offered_twice_in_a_streak() -> None:
             },
             "checks not green: lint, ci/x",
         ),
+        (
+            {
+                "mergeable": "UNKNOWN",
+                "statusCheckRollup": [{"name": "lint", "status": "IN_PROGRESS"}],
+            },
+            "mergeable=UNKNOWN; checks not green: lint",
+        ),
     ],
 )
 def test_round_cap_decline_reason_names_the_blocker(
