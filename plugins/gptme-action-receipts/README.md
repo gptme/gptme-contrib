@@ -207,8 +207,8 @@ warn → block transition and log interpretation in detail.
   message that mentions them. After that, a command that relies on the variable
   (a PR merge with no repo, a force push with no remote URL) is judged
   `<unresolved>`; only an explicit `--repo`, PR URL or remote URL resolves it
-  (an unforced push is resolved only by an explicit `src:dst` refspec or a
-  tags-only form; a remote URL alone does not resolve it).
+  (while `GIT_DIR` is tainted, an unforced push is resolved only by an explicit
+  `src:dst` refspec or a tags-only form; a remote URL alone does not resolve it).
   Assigning the variable again in the same call does not make it known: whether
   that assignment reaches the shell depends on subshells, pipeline stages and
   background jobs. A push with no force flag is also judged
