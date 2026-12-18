@@ -98,3 +98,15 @@ def test_watch_thread_skips_remote_rows_with_unprintable_ids(
     result = CliRunner().invoke(agent, ["watch", "--thread", root.name, "--once"])
     assert result.exit_code == 0, result.output
     assert result.stdout.splitlines() == [good]
+
+
+def test_fleet_pending_keeps_a_remote_mailbox_on_one_line(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = {"mailbox": "x\n  fake", "agent": "bob", "file": "a.md", "subject": "Hi"}
+    monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **kw: [row])
+    result = CliRunner().invoke(agent, ["pending", "--for", "alice", "--fleet"])
+    assert result.exit_code == 0, result.output
+    assert [line for line in result.stdout.splitlines() if "fake" in line] == [
+        "  bob [x fake] [unknown] Hi  (a.md @ )"
+    ]

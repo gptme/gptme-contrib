@@ -216,7 +216,7 @@ def _selected_mailboxes(mailbox: str, all_mailboxes: bool) -> list[str]:
 
 
 def _format_mailbox_prefix(mailbox: str, *, show: bool) -> str:
-    return f"[{mailbox}] " if show else ""
+    return f"[{sanitize_single_line(mailbox)}] " if show else ""
 
 
 def _within(base: Path, *parts: str) -> Path | None:
@@ -1865,7 +1865,7 @@ def _fetch_from_agent(
         if dest is None:
             if filename:
                 click.echo(
-                    f"Warning: refusing unsafe filename from {agent_name}: {filename}",
+                    f"Warning: refusing unsafe filename from {agent_name}: {sanitize_single_line(filename)}",
                     err=True,
                 )
             continue
@@ -2052,7 +2052,7 @@ def pull(
                 if dest is None:
                     if filename:
                         click.echo(
-                            f"Warning: refusing unsafe filename from {agent_name}: {filename}",
+                            f"Warning: refusing unsafe filename from {agent_name}: {sanitize_single_line(filename)}",
                             err=True,
                         )
                     continue
@@ -2464,6 +2464,7 @@ def watch(
             reported.add(report_key)
             now_str = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
             filename = f"{key}.md"
+            sender = sanitize_single_line(sender)
             subject = sanitize_single_line(meta.get("subject", "(no subject)"))
             click.echo(f"{now_str} reply from {sender}: {subject} ({filename})", err=True)
             click.echo(filename)
