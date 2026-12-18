@@ -76,6 +76,11 @@ preserves the resulting committed tree but collapses the local commit window.
 Local trunk moves only after successful publication, using a compare-and-swap
 ref update.
 
+Publishers serialize on `.git/push.lock`. The commit flock is held only while the
+helper reads or moves local trunk, so commits can land during the fetch and during
+a fast-forward push; they are published by the next run. A divergent publish moves
+local trunk and keeps the commit flock until that is done.
+
 After a replay or squash, the helper separately attempts to materialize upstream changes
 into the index and working tree. Publication success does **not** mean every
 local path now matches the published tree. The summary reports updated,

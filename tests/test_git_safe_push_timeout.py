@@ -356,7 +356,7 @@ def test_push_does_not_inherit_commit_lock_fd(repo):
     shim.write_text(
         "#!/bin/bash\n"
         'if [ "${1:-}" = "push" ]; then\n'
-        "    if { true >&9; } 2>/dev/null; then\n"
+        "    if { true >&8; } 2>/dev/null || { true >&9; } 2>/dev/null; then\n"
         "        echo inherited-lock-fd >&2\n"
         "        exit 99\n"
         "    fi\n"
@@ -470,3 +470,91 @@ def test_invalid_fetch_timeout_is_rejected(repo):
     assert result.returncode == 2
     assert "GIT_SAFE_FETCH_TIMEOUT must be a non-negative integer" in result.stderr
     assert repo["push_log"].exists() is False
+
+
+def _push_shim(repo, body: str) -> None:
+    """Replace the hanging shim: run BODY on push, then delegate to the real git."""
+    shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-}" = "push" ]; then\n'
+        '    echo "push" >> "$TEST_PUSH_LOG"\n'
+        f"{body}"
+        "fi\n"
+        f'exec "{REAL_GIT}" "$@"\n'
+    )
+    shim.chmod(0o755)
+
+
+# What git-safe-commit does while a push is in flight: take the lock, commit.
+COMMIT_DURING_PUSH = (
+    f'    flock --nonblock .git/commit.lock "{REAL_GIT}" commit -q --allow-empty '
+    "-m 'during push' || exit 97\n"
+)
+
+
+def test_commits_can_land_during_a_fast_forward_push(repo):
+    """The push publishes the commit it read; a commit made meanwhile stays local."""
+    before = _git(repo["local"], "rev-parse", "HEAD", env=repo["env"])
+    _push_shim(repo, COMMIT_DURING_PUSH)
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert _git(repo["remote"], "rev-parse", "main", env=repo["env"]) == before
+    assert _git(repo["local"], "rev-parse", "HEAD^", env=repo["env"]) == before
+
+
+def test_lost_race_publishes_commits_made_during_the_push(repo):
+    """The fallback rereads trunk under the lock and keeps that lock to the end."""
+    upstream = repo["local"].parent / "upstream"
+    _git(upstream.parent, "clone", str(repo["remote"]), str(upstream), env=repo["env"])
+    (upstream / "remote.txt").write_text("remote\n")
+    _git(upstream, "add", "-A", env=repo["env"])
+    _git(upstream, "commit", "-m", "remote work", env=repo["env"])
+    _push_shim(
+        repo,
+        '    if [ "$(wc -l < "$TEST_PUSH_LOG")" -eq 1 ]; then\n'
+        f'        "{REAL_GIT}" -C "{upstream}" push -q origin main || exit 96\n'
+        "        echo during > during.txt\n"
+        f'        "{REAL_GIT}" add during.txt\n'
+        f"    {COMMIT_DURING_PUSH}"
+        "    elif flock --nonblock .git/commit.lock true; then\n"
+        "        exit 95\n"
+        "    fi\n",
+    )
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 0, diagnostic
+    assert repo["push_log"].read_text().split().count("push") == 2, diagnostic
+    files = _git(repo["remote"], "ls-tree", "--name-only", "main", env=repo["env"])
+    assert {"local.txt", "remote.txt", "during.txt"} <= set(files.split()), diagnostic
+    assert _git(repo["local"], "rev-parse", "HEAD", env=repo["env"]) == _git(
+        repo["remote"], "rev-parse", "main", env=repo["env"]
+    )
+    assert not _git(repo["local"], "status", "--porcelain", env=repo["env"])
+
+
+def test_concurrent_publishers_are_serialized(repo):
+    """A second publisher waits on push.lock instead of racing the first."""
+    _push_shim(repo, "    sleep 1\n")
+    env = {**repo["env"], "GIT_SAFE_PUSH_TIMEOUT": "30"}
+    procs = [
+        subprocess.Popen(
+            [str(SCRIPT)],
+            cwd=repo["local"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    outputs = [proc.communicate(timeout=60)[0] for proc in procs]
+
+    assert [proc.returncode for proc in procs] == [0, 0], outputs
+    assert repo["push_log"].read_text().split().count("push") == 1, outputs
+    assert any("Already in sync" in output for output in outputs), outputs
