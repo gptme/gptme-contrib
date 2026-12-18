@@ -310,9 +310,13 @@ def _sweep_stale_probes(path: Path) -> None:
     holds the writer lock, so no live probe of ours can be among them.
     """
     prefix = _probe_prefix(path)
-    # Literal prefix match: the index name may contain glob metacharacters.
+    ours = {path.name + suffix for suffix in ("", "-wal", "-shm")}
+    # Literal prefix match: the index name may contain glob metacharacters. A
+    # directory is only ours if it holds nothing but the probe's own files.
     for stale in path.resolve().parent.iterdir():
-        if stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink():
+        if not (stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink()):
+            continue
+        if all(child.is_file() and child.name in ours for child in stale.iterdir()):
             shutil.rmtree(stale, ignore_errors=True)
 
 

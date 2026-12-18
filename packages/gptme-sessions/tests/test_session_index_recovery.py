@@ -194,6 +194,19 @@ def test_probe_directory_left_by_a_killed_run_is_removed(tmp_path: Path) -> None
     assert bystander.exists()
 
 
+def test_probe_sweep_keeps_a_directory_holding_other_files(tmp_path: Path) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    backup = tmp_path / ".index.db.probe-backup"
+    backup.mkdir()
+    (backup / "notes.txt").write_text("keep")
+
+    build_index(db, paths=[log])
+
+    assert (backup / "notes.txt").read_text() == "keep"
+
+
 def test_probe_sweep_matches_the_index_name_literally(tmp_path: Path) -> None:
     log = _log(tmp_path)
     db = tmp_path / "index[1].db"
