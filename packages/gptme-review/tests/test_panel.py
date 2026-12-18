@@ -41,6 +41,11 @@ CODEX_APPROVAL_ADVICE = (
     "To disable approval prompts for this and future turns, pass "
     "`--config 'approval_policy=\"never\"'` to `codex exec resume`."
 )
+_CODEX_RC1 = "codex exec rc=1: "
+_LONG_HTTP_BODY = "status 400: " + "x" * 288
+_LONG_HTTP_BODY_IN_ROW = (_CODEX_RC1 + _LONG_HTTP_BODY)[
+    : panel._ROW_ERROR_LIMIT - len(panel._REVIEW_ERROR_PREFIX)
+][len(_CODEX_RC1) :]
 
 CLAUDE_SONNET = panel.PanelReviewer(
     key="claude-code:sonnet",
@@ -335,7 +340,8 @@ class TestTransports:
             ),
             (
                 [{"type": "error", "message": "status 400:\n  " + "x" * 999}],
-                f"{CODEX_APPROVAL_ADVICE} (last error event: status 400: {'x' * 288})",
+                # Notice fills the row budget; stderr would push the event out.
+                _LONG_HTTP_BODY_IN_ROW,
             ),
             # No error event: stderr is still the best account there is.
             ([{"type": "turn.failed", "error": None}], CODEX_APPROVAL_ADVICE),
@@ -353,6 +359,25 @@ class TestTransports:
         with pytest.raises(ReviewError) as exc:
             panel.codex_transport(CODEX_SOL, "PROMPT", 5)
         assert str(exc.value) == f"codex exec rc=1: {expected}"
+
+    def test_codex_error_event_survives_row_when_stderr_is_long(self, monkeypatch):
+        # Codex stderr commonly exceeds 270 chars. run_reviewer prefixes
+        # "ReviewError: "; row() keeps [:300], so a suffix after a long
+        # stderr tail used to vanish from PanelReviewError.reviewer_rows.
+        stderr = (CODEX_APPROVAL_ADVICE + " ") * 3
+        assert len(" ".join(stderr.split())) > 270
+        stdout = json.dumps({"type": "error", "message": "Reconnecting... 1/5"})
+        monkeypatch.setattr(
+            panel,
+            "_run_bounded",
+            lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout, stderr),
+        )
+        res = panel.run_reviewer(CODEX_SOL, "p", prices=PRICES)
+        row = res.row()
+        assert not res.ok
+        assert "Reconnecting... 1/5" in row["error"]
+        assert "approval_policy" in row["error"]
+        assert len(row["error"]) <= 300
 
     def test_claude_is_toolless_hookless_and_reports_list_cost(self, monkeypatch):
         payload = {
