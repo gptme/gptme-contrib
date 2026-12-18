@@ -63,4 +63,15 @@ with tempfile.TemporaryDirectory() as directory:
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "Resolve Safely" in context and "Use scoped edits." in context, result.stdout
     assert "Archived Advice" not in context, result.stdout
-    print("Base install: dense dependencies absent; matcher and real hook emission passed.")
+
+# The console script exists on a base install but needs [full]: it must say so
+# instead of crashing with a ModuleNotFoundError traceback.
+cli = subprocess.run(
+    [str(Path(sys.executable).parent / "gptme-rag"), "--help"],
+    text=True,
+    capture_output=True,
+    timeout=30,
+)
+assert cli.returncode == 1, (cli.returncode, cli.stdout, cli.stderr)
+assert "gptme-rag[full]" in cli.stderr and "Traceback" not in cli.stderr, cli.stderr
+print("Base install: dense dependencies absent; matcher, hook emission and CLI hint passed.")
