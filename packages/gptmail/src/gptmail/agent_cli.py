@@ -1375,6 +1375,7 @@ def broadcast(subject: str, content: str | None, mailbox: str, no_reply: bool) -
         click.echo("No other agents in registry.", err=True)
         return
     failures = []
+    subject = sanitize_single_line(subject)
     for name in recipients:
         message_id = transport.send(name, subject, body, reply_expected=not no_reply)
         _track_sent(transport, message_id, reply_to=None)
@@ -1634,7 +1635,7 @@ def reply(message_id: str, content: str | None, mailbox: str | None, fence: int 
             click.echo(f"Error: cannot determine sender of {message_id}", err=True)
             sys.exit(1)
         recipient = _resolve_alias(agents, recipient)
-        subject = str(original.get("subject", ""))
+        subject = sanitize_single_line(original.get("subject", ""))
         if not subject.lower().startswith("re:"):
             subject = f"Re: {subject}"
         # The inbox filename is local; receive-only peers retain the sender's
@@ -2419,6 +2420,8 @@ def watch(
                 if not row.get("file"):
                     continue
                 key = _thread_key(row["file"])
+                if sanitize_single_line(key) != key:
+                    continue  # Printed below as a reply ID; a real one is a plain filename.
                 parents.setdefault(key, _parent_keys(row))
                 candidates.append((key, row, agent_name, False))
         for key, meta, sender, is_local in candidates:

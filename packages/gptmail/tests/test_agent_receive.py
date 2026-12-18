@@ -120,9 +120,20 @@ def test_publish_rejects_invalid_messages(tmp_path: Path, raw: str, match: str) 
     assert not inbox.exists() or not list(inbox.iterdir())
 
 
-@pytest.mark.parametrize("escape", ["\\n", "\\x1b", "\\x85", "\\u2028"])
-def test_publish_refuses_control_characters_in_subject(tmp_path: Path, escape: str) -> None:
-    raw = f'---\nfrom: alice\nto: bob\nsubject: "Hi{escape}there"\n---\n\nbody\n'
+@pytest.mark.parametrize(
+    "subject",
+    [
+        r"Hi\nthere",
+        r"Hi\x1bthere",
+        r"Hi\x85there",
+        r"Hi\u2028there",
+        r"Hi\u2028",
+        r"\x85Hi",
+        r"\nHi",
+    ],
+)
+def test_publish_refuses_control_characters_in_subject(tmp_path: Path, subject: str) -> None:
+    raw = f'---\nfrom: alice\nto: bob\nsubject: "{subject}"\n---\n\nbody\n'
     with pytest.raises(ReceiveError, match="line break or control character"):
         publish_message(raw, tmp_path / "inbox")
 

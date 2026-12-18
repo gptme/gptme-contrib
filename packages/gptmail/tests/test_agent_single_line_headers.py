@@ -75,3 +75,26 @@ def test_send_flattens_subject_and_still_dedups(workspace: Path) -> None:
     assert (meta_of(delivered) or {})["subject"] == "two lines"
     second = runner.invoke(agent, ["send", "bob", "two\nlines", "body"])
     assert "already sent" in second.output
+
+
+def test_reply_confirms_the_flattened_subject(workspace: Path) -> None:
+    name = "20261209-004219-288302-bob-Hi.md"
+    _store_inbox(workspace, name, "Hi\nthere")
+    result = CliRunner().invoke(agent, ["reply", name, "answer"])
+    assert result.exit_code == 0, result.output
+    assert "Replied to bob: Re: Hi there\n" in result.output
+
+
+def test_watch_thread_skips_remote_rows_with_unprintable_ids(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent = CliRunner().invoke(agent, ["send", "bob", "Root", "body"])
+    assert sent.exit_code == 0, sent.output
+    (root,) = (workspace / "messages" / "outbox").glob("*.md")
+    row = {"from": "bob", "to": "alice", "in_reply_to": root.name, "subject": "Re: Root"}
+    good = "20990101-000002-bob-Re.md"
+    rows = [{**row, "file": "20990101-000001\nb.md"}, {**row, "file": good}]
+    monkeypatch.setattr(agent_cli, "_remote_pending_rows", lambda *a, **kw: rows)
+    result = CliRunner().invoke(agent, ["watch", "--thread", root.name, "--once"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines() == [good]
