@@ -482,6 +482,30 @@ def test_fetch_that_loses_the_tracking_ref_lock_is_retried_once(repo):
     )
 
 
+def test_checkout_leaving_trunk_during_the_unlocked_fetch_is_not_published(repo):
+    """The branch is rechecked under the commit lock, before HEAD is read."""
+    shim = Path(repo["env"]["PATH"].split(os.pathsep)[0]) / "git"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-}" = "fetch" ]; then\n'
+        f'    "{REAL_GIT}" checkout -q -b feature\n'
+        "fi\n"
+        'if [ "${1:-}" = "push" ]; then\n'
+        '    echo "push" >> "$TEST_PUSH_LOG"\n'
+        "    exit 0\n"
+        "fi\n"
+        f'exec "{REAL_GIT}" "$@"\n'
+    )
+    shim.chmod(0o755)
+
+    result = _run(repo, GIT_SAFE_PUSH_TIMEOUT="30")
+
+    diagnostic = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert result.returncode == 2, diagnostic
+    assert "checkout left 'main' before the push" in result.stderr, diagnostic
+    assert not repo["push_log"].exists() or "push" not in repo["push_log"].read_text()
+
+
 def test_fetch_bound_defaults_to_push_bound(repo):
     """With no dedicated knob, GIT_SAFE_PUSH_TIMEOUT also bounds the fetch."""
     _hang_on_fetch_shim(repo)

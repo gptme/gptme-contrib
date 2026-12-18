@@ -456,6 +456,12 @@ elif [ "$fetch_rc" -ne 0 ]; then
 fi
 
 acquire_commit_lock
+# The branch was checked at startup, before the push-lock wait and the unlocked
+# fetch. A checkout that left trunk since then must not have its tip published.
+if [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" != "$TRUNK" ]; then
+    echo "error: checkout left '$TRUNK' before the push; nothing was published" >&2
+    exit 2
+fi
 LOCAL_SHA=$(git rev-parse HEAD 2>/dev/null) || { echo "error: could not resolve HEAD" >&2; exit 2; }
 REMOTE_SHA=$(git rev-parse "$REMOTE/$TRUNK" 2>/dev/null) || { echo "error: could not resolve $REMOTE/$TRUNK" >&2; exit 2; }
 
