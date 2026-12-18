@@ -154,6 +154,16 @@ def _main_redact(argv: list[str] | None = None) -> int:
 
     text = _read_input(args.file)
     if text is None:
+        if args.json:
+            # --json callers parse stdout: a refusal must still be a blocked report.
+            print(
+                Result(
+                    input_chars=0,
+                    redacted="",
+                    blocked=True,
+                    block_reasons=["unreadable input (binary, UTF-16, or NUL bytes)"],
+                ).to_json()
+            )
         return 2
     literals = (
         collect_secret_literals(args.literal)

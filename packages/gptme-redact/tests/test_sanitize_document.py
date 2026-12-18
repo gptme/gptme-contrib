@@ -422,3 +422,29 @@ class TestSanitizeDocCliEncodingFailClosed:
 
         assert main(["sanitize-doc", "--json", str(p)]) == 2
         assert json.loads(capsys.readouterr().out)["blocked"] is True
+
+
+class TestRedactCliJsonRefusal:
+    """`redact --json` must keep the stdout contract when input is refused."""
+
+    def test_json_refusal_on_utf16le_prints_blocked_report(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "secret_utf16le.txt"
+        p.write_bytes("api_key = sk-test-1234567890abcdef\n".encode("utf-16-le"))
+
+        assert main(["--json", str(p)]) == 2
+        out, err = capsys.readouterr()
+        assert "NUL bytes" in err
+        report = json.loads(out)
+        assert report["blocked"] is True
+        assert report["findings"] == []
+
+    def test_json_refusal_on_utf16_bom_prints_blocked_report(self, tmp_path, capsys):
+        from redact.cli import main
+
+        p = tmp_path / "secret_utf16_bom.txt"
+        p.write_bytes("api_key = sk-test-1234567890abcdef\n".encode("utf-16"))
+
+        assert main(["--json", str(p)]) == 2
+        assert json.loads(capsys.readouterr().out)["blocked"] is True
