@@ -10,6 +10,7 @@ from gptme_sessions.cost import (
     ModelCostStats,
     analyze_costs,
     estimate_record_cost,
+    estimate_subagent_cost,
     format_cost_summary,
 )
 from gptme_sessions.record import SessionRecord
@@ -312,3 +313,66 @@ class TestExtraCosts:
         new.extra_costs = {"media": 9.0}
         new._legacy_fields["duplicate_of"] = "aaaa1111"
         assert analyze_costs([keeper, old, new]).extra_by_key == {"media": 9.0}
+
+
+def _fan_out_record(**kwargs: object) -> SessionRecord:
+    record = _make_record(input_tokens=1000)
+    record.subagent_summary = {
+        "subagents_total": 2,
+        "subagent_usage_by_model": {
+            "claude-haiku-4-5": {"input_tokens": 2000, "output_tokens": 100},
+            "claude-opus-4-6": {"input_tokens": 500, "token_count": 700},
+        },
+    }
+    for key, value in kwargs.items():
+        setattr(record, key, value)
+    return record
+
+
+class TestSubagentCost:
+    def _price(self, harness, model, **usage):
+        # $1 per 1M input, $5 per 1M output, $2 per 1M blended; opus costs double.
+        mult = 2.0 if model and "opus" in model else 1.0
+        return mult * (
+            (usage["input_tokens"] or 0) * 1e-6
+            + (usage["output_tokens"] or 0) * 5e-6
+            + (usage["token_count"] or 0) * 2e-6
+        )
+
+    def test_prices_each_model_split_separately(self):
+        with patch("gptme_sessions.cost._price_usage", side_effect=self._price):
+            cost = estimate_subagent_cost(_fan_out_record())
+        # haiku: 2000*1e-6 + 100*5e-6 = 0.0025; opus: 2 * (500*1e-6 + 700*2e-6) = 0.0038
+        assert cost is not None
+        assert abs(cost - 0.0063) < 1e-9
+
+    def test_reported_cost_is_not_double_counted(self):
+        """claude -p result totals already include children."""
+        record = _fan_out_record(cost_usd=1.5)
+        assert estimate_subagent_cost(record) == 0.0
+
+    def test_no_usage_split_is_unknown(self):
+        assert estimate_subagent_cost(_make_record()) is None
+
+    def test_unpriceable_model_makes_estimate_unknown_not_partial(self):
+        def price(harness, model, **usage):
+            return None if model == "claude-opus-4-6" else 0.01
+
+        with patch("gptme_sessions.cost._price_usage", side_effect=price):
+            assert estimate_subagent_cost(_fan_out_record()) is None
+
+    def test_analyze_costs_reports_own_subagents_and_total(self):
+        records = [_fan_out_record(), _make_record(input_tokens=500)]
+        with (
+            patch(
+                "gptme_sessions.cost.estimate_record_cost",
+                side_effect=lambda r: r.input_tokens * 1e-5,
+            ),
+            patch("gptme_sessions.cost._price_usage", side_effect=self._price),
+        ):
+            summary = analyze_costs(records)
+        assert abs(summary.own_cost - 0.015) < 1e-9
+        assert abs(summary.subagent_cost - 0.0063) < 1e-9
+        assert abs(summary.total_cost - (summary.own_cost + summary.subagent_cost)) < 1e-9
+        text = format_cost_summary(summary)
+        assert "subagents:" in text and "own:" in text

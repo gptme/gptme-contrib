@@ -43,13 +43,17 @@ class CostSummary:
 
     session_count: int
     priced_count: int  # records where cost could be estimated
-    total_cost: float
+    total_cost: float  # own + subagents
     by_model: dict[str, ModelCostStats] = field(default_factory=dict)
     by_day: dict[str, DayCostStats] = field(default_factory=dict)
     # Operator-recorded spend outside model calls (``annotate --extra-cost``).
     # Not part of ``total_cost``, so model spend stays comparable across runs.
     extra_cost: float = 0.0
     extra_by_key: dict[str, float] = field(default_factory=dict)
+    # Split of ``total_cost``: the parent transcript's own spend versus spend
+    # in subagent/child transcripts rolled into it (``subagent_summary``).
+    own_cost: float = 0.0
+    subagent_cost: float = 0.0
 
     @property
     def avg_cost(self) -> float:
@@ -80,6 +84,29 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
     if record.cost_usd is not None:
         return float(record.cost_usd)
 
+    return _price_usage(
+        record.harness,
+        record.model,
+        input_tokens=record.input_tokens,
+        output_tokens=record.output_tokens,
+        cache_creation_tokens=record.cache_creation_tokens,
+        cache_read_tokens=record.cache_read_tokens,
+        token_count=record.token_count,
+        cache_creation_1h_tokens=record.cache_creation_1h_tokens,
+    )
+
+
+def _price_usage(
+    harness: str | None,
+    model: str | None,
+    *,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cache_creation_tokens: int | None,
+    cache_read_tokens: int | None,
+    token_count: int | None,
+    cache_creation_1h_tokens: int | None,
+) -> float | None:
     try:
         from gptme_usage.harness_models import estimate_session_cost
     except ImportError:
@@ -90,11 +117,8 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
         _PRICING_CONFIG = _load_pricing_config()
     config = cast("HarnessQuotaConfig | None", _PRICING_CONFIG)
 
-    harness = record.harness or "unknown"
-    model = record.model or "unknown"
-
     # Keep the legacy call shape for records without a write-duration split.
-    hour_writes = record.cache_creation_1h_tokens
+    hour_writes = cache_creation_1h_tokens
     if (
         hour_writes
         and "cache_creation_1h_tokens" not in inspect.signature(estimate_session_cost).parameters
@@ -102,17 +126,52 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
         # Older gptme-usage cannot price this split. Leave the estimate unknown.
         return None
     result = estimate_session_cost(
-        harness,
-        model,
-        input_tokens=record.input_tokens,
-        output_tokens=record.output_tokens,
-        cache_creation_tokens=record.cache_creation_tokens,
-        cache_read_tokens=record.cache_read_tokens,
-        token_count=record.token_count,
+        harness or "unknown",
+        model or "unknown",
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_creation_tokens=cache_creation_tokens,
+        cache_read_tokens=cache_read_tokens,
+        token_count=token_count,
         config=config,
         **({"cache_creation_1h_tokens": hour_writes} if hour_writes else {}),
     )
     return float(result) if result is not None else None
+
+
+def estimate_subagent_cost(record: "SessionRecord") -> float | None:
+    """Estimate the spend of a session's subagents from ``subagent_usage_by_model``.
+
+    Returns ``0.0`` when the record has a harness-reported ``cost_usd`` (that
+    total already includes children, so adding them again would double-count)
+    and ``None`` when there is no per-model usage to price. Any child usage
+    that cannot be priced makes the whole estimate ``None``: a partial sum
+    would silently understate fan-out sessions.
+    """
+    if record.cost_usd is not None:
+        return 0.0
+    summary = record.subagent_summary or {}
+    usage_by_model = summary.get("subagent_usage_by_model")
+    if not isinstance(usage_by_model, dict) or not usage_by_model:
+        return None
+    total = 0.0
+    for model, usage in usage_by_model.items():
+        if not isinstance(usage, dict):
+            return None
+        price = _price_usage(
+            record.harness,
+            None if model == "unknown" else model,
+            input_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"),
+            cache_creation_tokens=usage.get("cache_creation_tokens"),
+            cache_read_tokens=usage.get("cache_read_tokens"),
+            token_count=usage.get("token_count"),
+            cache_creation_1h_tokens=usage.get("cache_creation_1h_tokens"),
+        )
+        if price is None:
+            return None
+        total += price
+    return total
 
 
 def parse_extra_costs(items: Iterable[str]) -> dict[str, float]:
@@ -200,6 +259,8 @@ def analyze_costs(
     by_model: dict[str, ModelCostStats] = defaultdict(ModelCostStats)
     by_day: dict[str, DayCostStats] = defaultdict(DayCostStats)
     total_cost = 0.0
+    own_total = 0.0
+    subagent_total = 0.0
     priced_count = 0
     extra_by_key: dict[str, float] = defaultdict(float)
     for execution_extras in extras:
@@ -207,11 +268,15 @@ def analyze_costs(
             extra_by_key[key] += amount
 
     for record in records:
-        cost = estimate_record_cost(record)
+        own = estimate_record_cost(record)
+        sub = (estimate_subagent_cost(record) or 0.0) if own is not None else 0.0
+        cost = own + sub if own is not None else None
         model_key = record.model_normalized or record.model or "unknown"
         day_key = record.timestamp[:10] if record.timestamp else "unknown"
 
-        if cost is not None:
+        if cost is not None and own is not None:
+            own_total += own
+            subagent_total += sub
             total_cost += cost
             priced_count += 1
             by_model[model_key].count += 1
@@ -227,6 +292,8 @@ def analyze_costs(
         by_day=dict(sorted(by_day.items())),
         extra_cost=sum(extra_by_key.values()),
         extra_by_key=dict(sorted(extra_by_key.items())),
+        own_cost=own_total,
+        subagent_cost=subagent_total,
     )
 
 
@@ -238,6 +305,9 @@ def format_cost_summary(summary: CostSummary, daily: bool = False, by_model: boo
     lines.append("")
     lines.append(f"Sessions: {summary.session_count} total, {summary.priced_count} with cost data")
     lines.append(f"Total cost: ${summary.total_cost:.4f}")
+    if summary.subagent_cost:
+        lines.append(f"  own:        ${summary.own_cost:.4f}")
+        lines.append(f"  subagents:  ${summary.subagent_cost:.4f}")
     if summary.priced_count:
         lines.append(f"Avg cost:   ${summary.avg_cost:.4f}")
     if summary.extra_by_key:
