@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import cast
 
@@ -361,6 +362,43 @@ def test_parse_rollout_ignores_non_tool_records():
     session_id, acts = tailer.parse_rollout(lines)
     assert session_id == ""
     assert acts == []
+
+
+def _cell(header: str, *results: object) -> list[dict[str, str]]:
+    """A Codex exec cell: one framing block, then one block per printed value."""
+    texts = [f"{header}\nWall time 0.1 seconds\nOutput:\n"]
+    texts += [r if isinstance(r, str) else json.dumps(r) for r in results]
+    return [{"type": "input_text", "text": text} for text in texts]
+
+
+_OK = {"chunk_id": "a", "exit_code": 0, "output": "Process exited with code 3"}
+_FAILED = {"chunk_id": "b", "exit_code": 2, "output": ""}
+_RUNNING = {"chunk_id": "c", "session_id": 1207, "output": ""}
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (_cell("Script completed", _OK), "success"),
+        (_cell("Script completed", _FAILED), "error"),
+        (_cell("Script completed", _OK, _FAILED), "error"),
+        (_cell("Script completed", [_OK, _FAILED]), "error"),
+        (_cell("Script completed", _RUNNING), "completed"),
+        (_cell("Script completed", _OK, _RUNNING), "completed"),
+        (_cell("Script completed", _FAILED, _RUNNING), "error"),
+        (_cell("Script completed", {"i": 0, "status": "fulfilled", "value": _OK}), "success"),
+        (_cell("Script completed", {"i": 0, "status": "fulfilled", "value": _FAILED}), "error"),
+        (_cell("Script completed", {"status": "rejected", "reason": "x"}), "error"),
+        (_cell("Script failed", "Script error:\nexec_command failed"), "error"),
+        (_cell("Script running with cell ID 7"), "completed"),
+        # Printed text is not status.
+        (_cell("Script completed", "Process exited with code 1"), "completed"),
+        ("Exit code: 0\nOutput:\nProcess exited with code 1", "success"),
+        (json.dumps({"output": "", "metadata": {"exit_code": 1}}), "error"),
+    ],
+)
+def test_status_from_current_codex_output(output: object, expected: str) -> None:
+    assert tailer._status_from_output(output) == expected
 
 
 def test_status_from_output_variants():
