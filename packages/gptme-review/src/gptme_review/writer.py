@@ -106,7 +106,7 @@ from gptme_review.lockfile_diff import (
     condense_lockfile_section,
     is_lockfile,
 )
-from gptme_review.logins import bare_login
+from gptme_review.logins import bare_login, login_matches
 from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
@@ -2442,7 +2442,9 @@ def build_disposition_rows(
         body = str(t.get("body") or "")
         if inline_finding_marker() not in body:
             continue  # a human or Greptile thread — never ours to summarize
-        if expected_author and t.get("author") != expected_author:
+        if expected_author and not login_matches(
+            t.get("author"), expected_author, author_type=t.get("author_type")
+        ):
             continue  # marker-shaped, but not written by our reviewer
         entry = _thread_entry(body)
         if not entry or not entry.get("fp"):

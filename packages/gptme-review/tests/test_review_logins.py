@@ -153,3 +153,26 @@ def test_footer_advertises_the_mentionable_slug():
     body = _render(w)
     assert "`@acme-reviewer review`" in body
     assert "[bot] review" not in body
+
+
+@pytest.mark.parametrize(
+    ("author", "author_type", "kept"),
+    [
+        ("acme-reviewer", "Bot", True),  # GraphQL App root
+        ("acme-reviewer", "User", False),  # same-named human
+        ("TimeToBuildBob", "User", False),  # forged actor root
+    ],
+)
+def test_disposition_rows_read_graphql_app_roots(author, author_type, kept):
+    entry, _, body = _demotion_inputs()
+    w = writer.bind_io(writer.default_io(sweep_identity(APP, NS)))
+    thread = {
+        "id": "T1",
+        "isResolved": False,
+        "isOutdated": False,
+        "author": author,
+        "author_type": author_type,
+        "body": body,
+    }
+    rows = w.build_disposition_rows([thread], {}, expected_author=APP)
+    assert bool(rows) is kept
