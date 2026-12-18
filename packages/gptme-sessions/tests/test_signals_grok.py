@@ -901,9 +901,10 @@ def test_created_pr_recorded():
         ("gh pr create --title x", f"{PR_URL}\n", 1),
         ("gh pr create --title x", f"{PR_URL}\n", None),
         ("gh pr view 496 --json url -q .url", f"{PR_URL}\n", 0),
+        ("rg 'gh pr create' scripts/ ; gh pr list --json url -q '.[].url'", f"{PR_URL}\n", 0),
         ("gh pr create --title x", f"a pull request for x already exists:\n{PR_URL}\n", 0),
     ],
-    ids=["failed", "unknown-exit", "not-a-create", "already-exists"],
+    ids=["failed", "unknown-exit", "not-a-create", "quoted-mention", "already-exists"],
 )
 def test_unproven_pr_not_recorded(command, output, exit_code):
     sigs = extract_signals_grok(_shell(command, output, exit_code=exit_code))

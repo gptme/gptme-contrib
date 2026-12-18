@@ -3629,7 +3629,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     def _scan_command_output(command: str, output_text: str, exit_code: object = None) -> None:
         if not command or not output_text:
             return
-        if exit_code == 0 and _is_pr_create_command(command):
+        if exit_code == 0 and _has_pr_create_command(command):
             _record_created_prs(
                 output_text, "run_terminal_command", prs_submitted, pr_urls, detail_by_value
             )
