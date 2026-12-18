@@ -35,6 +35,8 @@ from gptme_review.sweep_outcome import (
 )
 
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+# GitHub App reviewer: REST reports ``slug[bot]``, GraphQL reports ``slug``.
+_BOT_SUFFIX = "[bot]"
 _NAMESPACE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _DIFF_FILE_RE = re.compile(r"^\+\+\+ b/(.+)$")
@@ -207,6 +209,15 @@ class SweepIdentity(NamedTuple):
     login: str
     marker_prefix: str
 
+    @property
+    def graphql_login(self) -> str:
+        """Bare App slug as reported by GraphQL ``author.login``."""
+        return self.login.removesuffix(_BOT_SUFFIX)
+
+    def logins(self) -> frozenset[str]:
+        """Every spelling of the reviewer login, across REST and GraphQL."""
+        return frozenset({self.login, self.graphql_login})
+
     def marker_re(self) -> re.Pattern[str]:
         return re.compile(
             rf"<!-- {re.escape(self.marker_prefix)} {_MARKER_JSON_RE} -->", re.DOTALL
@@ -219,12 +230,16 @@ class SweepIdentity(NamedTuple):
         )
 
     def trigger_re(self) -> re.Pattern[str]:
+        if self.login.endswith(_BOT_SUFFIX):
+            return re.compile(
+                rf"(?im)^\s*@{re.escape(self.graphql_login)}(?:\[bot\])?\s+review\s*$"
+            )
         return re.compile(rf"(?im)^\s*@{re.escape(self.login)}\s+review\s*$")
 
 
 def sweep_identity(login: str, marker_prefix: str) -> SweepIdentity:
     """Build an identity, failing closed on a malformed login or namespace."""
-    if not _LOGIN_RE.match(login):
+    if not _LOGIN_RE.match(login.removesuffix(_BOT_SUFFIX)):
         raise ValueError(f"login={login!r} is not a GitHub login")
     if not _NAMESPACE_RE.match(marker_prefix):
         raise ValueError(f"marker_prefix={marker_prefix!r} must be a lowercase slug")
@@ -291,12 +306,31 @@ def parse_ts(value: str) -> datetime | None:
 def _is_reviewer_comment(
     comment: Mapping[str, object], identity: SweepIdentity
 ) -> bool:
-    """Marker namespaces are public; only the configured author owns state."""
-    user = comment.get("user")
-    return (
-        isinstance(user, Mapping)
-        and str(user.get("login") or "").casefold() == identity.login.casefold()
-    )
+    """Marker namespaces are public; only the configured author owns state.
+
+    REST comments carry ``user.login == "slug[bot]"``; GraphQL comments carry
+    ``author.login == "slug"`` with ``__typename == "Bot"``. When the
+    configured login is a GitHub App (``slug[bot]``), accept the bare slug
+    only when the payload explicitly identifies a Bot so a human ``User`` with
+    the same username cannot forge a reviewer comment.
+    """
+    actor = comment.get("user")
+    if not isinstance(actor, Mapping):
+        actor = comment.get("author")
+    if not isinstance(actor, Mapping):
+        return False
+    actual = str(actor.get("login") or "")
+    if not actual:
+        return False
+    if actual.casefold() == identity.login.casefold():
+        return True
+    if identity.login.endswith(_BOT_SUFFIX):
+        actor_type = str(actor.get("__typename") or actor.get("type") or "")
+        return (
+            actor_type == "Bot"
+            and actual.casefold() == identity.graphql_login.casefold()
+        )
+    return False
 
 
 def _newest_comments(
