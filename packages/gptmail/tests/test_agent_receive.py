@@ -130,6 +130,7 @@ def test_publish_rejects_invalid_messages(tmp_path: Path, raw: str, match: str) 
         r"Hi\u2028",
         r"\x85Hi",
         r"\nHi",
+        r"Hi\n\n",
     ],
 )
 def test_publish_refuses_control_characters_in_subject(tmp_path: Path, subject: str) -> None:

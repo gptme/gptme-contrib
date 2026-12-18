@@ -231,7 +231,7 @@ def validate_message(
         raise ReceiveError("refused: message has no 'subject' field")
     # Check the value readers will parse; only a block scalar's final newline is
     # tolerated. ``subject`` above lost any line separators at its ends.
-    if _HEADER_CONTROL.search(meta["subject"].rstrip("\n")):
+    if _HEADER_CONTROL.search(meta["subject"].removesuffix("\n")):
         # Listings print one line per message and scripts parse them.
         raise ReceiveError("refused: 'subject' contains a line break or control character")
     if not body.strip():
