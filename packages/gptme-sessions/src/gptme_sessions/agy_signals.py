@@ -14,6 +14,8 @@ from .signals import (
     _ordered_deliverable_details,
     _record_created_prs,
     _record_deliverable_detail,
+    _stated_commit_subjects,
+    _subject_matches,
 )
 
 
@@ -28,8 +30,14 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
             _record_created_prs(output, "run_command", prs_submitted, pr_urls, detail_by_value)
         if not _COMMIT_CMD_RE.search(command):
             continue
+        # Earlier parts of a compound command can print old "[branch sha] subject"
+        # lines, so a match must be a subject this command asked to commit.
+        stated = _stated_commit_subjects(command)
         for commit_match in _COMMIT_RE.finditer(output):
-            commit_value = f"{commit_match.group(2).strip()} ({commit_match.group(1)})"
+            subject = commit_match.group(2).strip()
+            if stated and not any(_subject_matches(subject, s) for s in stated):
+                continue
+            commit_value = f"{subject} ({commit_match.group(1)})"
             git_commits.append(commit_value)
             _record_deliverable_detail(
                 detail_by_value,

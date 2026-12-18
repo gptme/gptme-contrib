@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from gptme_sessions.agy import agy_command_results
 from gptme_sessions.signals import extract_from_path
 
 PR_URL = "https://github.com/gptme/gptme-contrib/pull/3430"
@@ -84,3 +85,28 @@ def test_unproven_pr_not_recorded(tmp_path: Path, command: str, code: int | None
     result = _extract(tmp_path, command, PR_URL, code=code)
     assert result["prs_submitted"] == []
     assert result["deliverables"] == []
+
+
+def test_repeated_terminal_update_yields_one_command(tmp_path: Path) -> None:
+    _extract(tmp_path, "git commit -m 'fix: y'", "[main abc1234] fix: y")
+    records = [json.loads(line) for line in (tmp_path / "agy.jsonl").read_text().splitlines()]
+    assert len(agy_command_results(records)) == 1
+
+
+def test_stale_commit_line_in_compound_command_is_ignored(tmp_path: Path) -> None:
+    result = _extract(
+        tmp_path,
+        "cat notes/last-run.txt && git commit -m 'fix: y'",
+        "[main abc1234] feat: x\r\nnothing to commit, working tree clean",
+        code=1,
+    )
+    assert result["git_commits"] == []
+
+
+def test_prs_listed_after_a_create_are_not_recorded(tmp_path: Path) -> None:
+    result = _extract(
+        tmp_path,
+        "gh pr create --fill; gh pr list --json url -q '.[].url'",
+        f"{PR_URL}\r\n{PR_URL[:-1]}1",
+    )
+    assert result["prs_submitted"] == []
