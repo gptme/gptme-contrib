@@ -264,6 +264,8 @@ def _read_index_identity(uri: str) -> tuple[int | None, set[str]]:
 def _has_live_wal(path: Path) -> bool:
     """True if *path* is a WAL-mode database with a non-empty ``-wal`` next to it."""
     wal = path.with_name(path.name + "-wal")
+    if not path.is_file():
+        return False  # a directory or device is never ours; let the caller refuse it
     with path.open("rb") as fh:
         header = fh.read(20)
     # Header byte 19 is the read format version; 2 means WAL.

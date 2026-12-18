@@ -370,5 +370,7 @@ def test_index_path_that_cannot_be_opened_names_the_setting(tmp_path: Path) -> N
     log = _log(tmp_path)
     db = tmp_path / "index.db"
     db.mkdir()
-    with pytest.raises(SessionIndexError, match=session_index.INDEX_ENV):
+    with pytest.raises(SessionIndexError, match="refusing to overwrite") as info:
         build_index(db, paths=[log])
+    assert session_index.INDEX_ENV in str(info.value)
+    assert "free disk space" not in str(info.value)
