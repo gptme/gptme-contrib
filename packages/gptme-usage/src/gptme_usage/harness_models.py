@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -121,6 +122,8 @@ def _resolve_config_path(path: Path | None) -> Path:
 
 
 _QUOTA_CONFIG_CACHE_MAX = 32
+# Files modified more recently than this are re-parsed (coarse-timestamp race).
+_QUOTA_CONFIG_RACY_NS = 2_000_000_000
 _QUOTA_CONFIG_CACHE: dict[
     Path, tuple[tuple[int, int, int, int], HarnessQuotaConfig]
 ] = {}
@@ -180,8 +183,9 @@ def load_quota_config(path: Path | None = None) -> HarnessQuotaConfig:
         _QUOTA_CONFIG_CACHE.pop(toml_path, None)
         return HarnessQuotaConfig()
 
-    # ctime and inode catch same-size rewrites inside one mtime tick (atomic
-    # replace, chmod) that mtime+size alone would treat as unchanged.
+    # The inode catches atomic-replace rewrites that keep size and mtime. ctime
+    # shares mtime's coarse clock, so it cannot catch an in-place same-size
+    # rewrite inside one tick; ``cacheable`` below handles that case.
     sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
     cached = _QUOTA_CONFIG_CACHE.get(toml_path)
     if cached is not None and cached[0] == sig:
@@ -270,9 +274,16 @@ def load_quota_config(path: Path | None = None) -> HarnessQuotaConfig:
         openrouter_key_contexts=openrouter_key_contexts,
         claude_plan_tier=claude_plan_tier,
     )
-    if len(_QUOTA_CONFIG_CACHE) >= _QUOTA_CONFIG_CACHE_MAX:
-        _QUOTA_CONFIG_CACHE.clear()
-    _QUOTA_CONFIG_CACHE[toml_path] = (sig, cfg)
+    # Racy-timestamp guard (as in git's index): a file modified within the last
+    # _QUOTA_CONFIG_RACY_NS could be rewritten in place, same size, in the same
+    # timestamp tick as what we just parsed, leaving an identical signature.
+    # Only cache once the mtime is old enough that any later rewrite must differ.
+    if time.time_ns() - st.st_mtime_ns > _QUOTA_CONFIG_RACY_NS:
+        if len(_QUOTA_CONFIG_CACHE) >= _QUOTA_CONFIG_CACHE_MAX:
+            _QUOTA_CONFIG_CACHE.clear()
+        _QUOTA_CONFIG_CACHE[toml_path] = (sig, cfg)
+    else:
+        _QUOTA_CONFIG_CACHE.pop(toml_path, None)
     return _copy_quota_config(cfg)
 
 
