@@ -418,6 +418,34 @@ def test_status_from_output_variants():
     assert tailer._status_from_output(None) == "completed"
 
 
+def test_status_from_output_nested_printed_json_does_not_raise():
+    """Command stdout can be nested past the decoder or the walk (P2 edcbf8ef7bbf)."""
+    # json.loads succeeds; the recursive walk overflowed near sys.getrecursionlimit().
+    walk_overflow = "[" * 999 + "]" * 999
+    assert tailer._status_from_output(_cell("Script completed", walk_overflow)) == "completed"
+    # CPython's decoder RecursionError (ValueError is not enough).
+    decoder_overflow = "[" * 10000 + "]" * 10000
+    assert tailer._status_from_output(_cell("Script completed", decoder_overflow)) == "completed"
+
+
+def test_parse_rollout_nested_json_output_does_not_drop_later_calls():
+    """A RecursionError in one output must not abort the rest of the transcript."""
+    decoder_overflow = "[" * 10000 + "]" * 10000
+    lines = _rollout_lines(
+        [
+            {"type": "session_meta", "payload": {"id": "sess-1", "type": None}},
+            _call("c1", "exec_command", "2026-05-29T05:19:56.055Z"),
+            _output("c1", "2026-05-29T05:19:58.265Z", _cell("Script completed", decoder_overflow)),
+            _call("c2", "exec_command", "2026-05-29T05:20:00.000Z"),
+            _output("c2", "2026-05-29T05:20:00.500Z", "Process exited with code 0\nOutput:\nok"),
+        ]
+    )
+    _, acts = tailer.parse_rollout(lines)
+    assert [a.call_id for a in acts] == ["c1", "c2"]
+    assert acts[0].status == "completed"
+    assert acts[1].status == "success"
+
+
 def test_activity_to_event_excludes_duration_from_data():
     act = tailer.ToolActivity(
         tool="exec_command",

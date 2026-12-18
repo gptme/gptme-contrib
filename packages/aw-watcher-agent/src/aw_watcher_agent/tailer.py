@@ -135,30 +135,33 @@ def _result_statuses(value: Any) -> Iterable[str]:
 
     Scripts can print any JSON, so only Codex's own result shapes count:
     ``output`` with a ``chunk_id``, or with ``metadata`` in older transcripts.
+    Walk is iterative: printed nested lists must not RecursionError the tailer.
     """
-    if isinstance(value, list):
-        for item in value:
-            yield from _result_statuses(item)
-        return
-    if not isinstance(value, dict):
-        return
-    # Promise.allSettled wraps each result; a rejected entry is a call that threw.
-    if value.get("status") == "fulfilled":
-        yield from _result_statuses(value.get("value"))
-        return
-    if value.get("status") == "rejected" and "reason" in value:
-        yield "error"
-        return
-    metadata = value.get("metadata")
-    if "output" not in value or not ("chunk_id" in value or isinstance(metadata, dict)):
-        return
-    code = value.get("exit_code")
-    if code is None and isinstance(metadata, dict):
-        code = metadata.get("exit_code")
-    if isinstance(code, int) and not isinstance(code, bool):
-        yield "success" if code == 0 else "error"
-    elif value.get("session_id") is not None:
-        yield "running"
+    stack: list[Any] = [value]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, list):
+            stack.extend(value)
+            continue
+        if not isinstance(value, dict):
+            continue
+        # Promise.allSettled wraps each result; a rejected entry is a call that threw.
+        if value.get("status") == "fulfilled":
+            stack.append(value.get("value"))
+            continue
+        if value.get("status") == "rejected" and "reason" in value:
+            yield "error"
+            continue
+        metadata = value.get("metadata")
+        if "output" not in value or not ("chunk_id" in value or isinstance(metadata, dict)):
+            continue
+        code = value.get("exit_code")
+        if code is None and isinstance(metadata, dict):
+            code = metadata.get("exit_code")
+        if isinstance(code, int) and not isinstance(code, bool):
+            yield "success" if code == 0 else "error"
+        elif value.get("session_id") is not None:
+            yield "running"
 
 
 def _status_from_output(output: Any) -> str:
@@ -177,7 +180,7 @@ def _status_from_output(output: Any) -> str:
             continue
         try:
             value = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             value = None
         if isinstance(value, (dict, list)):
             statuses.update(_result_statuses(value))
