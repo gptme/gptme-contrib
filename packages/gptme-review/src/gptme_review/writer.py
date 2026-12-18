@@ -106,6 +106,7 @@ from gptme_review.lockfile_diff import (
     condense_lockfile_section,
     is_lockfile,
 )
+from gptme_review.logins import bare_login
 from gptme_review.policy import carried_non_blocking_findings, non_blocking_finding_fps
 from gptme_review.shard import (
     DEFERRED_SENTINEL,
@@ -1892,7 +1893,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
           isOutdated
           comments(first: 1) {
             totalCount
-            nodes { databaseId author { login } body }
+            nodes { databaseId author { login __typename } body }
           }
         }
       }
@@ -1914,7 +1915,7 @@ query($owner: String!, $name: String!, $number: Int!, $last: Int!) {
           isOutdated
           comments(first: 1) {
             totalCount
-            nodes { databaseId author { login } body }
+            nodes { databaseId author { login __typename } body }
           }
         }
       }
@@ -1940,6 +1941,9 @@ def _thread_node_to_dict(node: dict) -> dict:
         "isResolved": bool(node.get("isResolved")),
         "isOutdated": bool(node.get("isOutdated")),
         "author": str((root.get("author") or {}).get("login") or ""),
+        # GraphQL spells an App reviewer as its bare slug; the type lets
+        # `logins.login_matches` accept that spelling for a bot only.
+        "author_type": str((root.get("author") or {}).get("__typename") or ""),
         "replyCount": (max(total_count - 1, 0) if isinstance(total_count, int) else 0),
         "body": str(root.get("body") or ""),
     }
@@ -3670,7 +3674,7 @@ def render(
         "",
         "<details><summary><sub>Maintainer commands</sub></summary>",
         "",
-        maintainer_commands_line(_io.REVIEWER_IDENTITY.login),
+        maintainer_commands_line(bare_login(_io.REVIEWER_IDENTITY.login)),
         "",
         "</details>",
     ]

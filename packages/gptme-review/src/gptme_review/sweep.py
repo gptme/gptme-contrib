@@ -31,6 +31,7 @@ from gptme_review.core import (
     check_status_is_green,
     is_review_only_blocker,
 )
+from gptme_review.logins import author_matches, bare_login
 from gptme_review.round_cap import adjudication_spent
 
 # Re-exported: one classifier for hosts that import it from either module.
@@ -204,6 +205,10 @@ def dispatch_reviews(
 class SweepIdentity(NamedTuple):
     """GitHub login the reviewer posts as, plus its marker namespace.
 
+    ``login`` may be a GitHub App's REST spelling, ``slug[bot]``. Comparisons go
+    through :mod:`gptme_review.logins`, which also accepts GraphQL's bare
+    ``slug`` when the author is typed as a bot.
+
     A ``NamedTuple`` so importlib-loaded hosts can construct it without a
     ``sys.modules`` entry. Factory :func:`sweep_identity` validates values.
     """
@@ -223,12 +228,15 @@ class SweepIdentity(NamedTuple):
         )
 
     def trigger_re(self) -> re.Pattern[str]:
-        return re.compile(rf"(?im)^\s*@{re.escape(self.login)}\s+review\s*$")
+        # People mention an App by its bare slug, never ``@slug[bot]``.
+        return re.compile(
+            rf"(?im)^\s*@{re.escape(bare_login(self.login))}\s+review\s*$"
+        )
 
 
 def sweep_identity(login: str, marker_prefix: str) -> SweepIdentity:
     """Build an identity, failing closed on a malformed login or namespace."""
-    if not _LOGIN_RE.match(login):
+    if not _LOGIN_RE.match(bare_login(login)):
         raise ValueError(f"login={login!r} is not a GitHub login")
     if not _NAMESPACE_RE.match(marker_prefix):
         raise ValueError(f"marker_prefix={marker_prefix!r} must be a lowercase slug")
@@ -323,11 +331,7 @@ def _is_reviewer_comment(
     comment: Mapping[str, object], identity: SweepIdentity
 ) -> bool:
     """Marker namespaces are public; only the configured author owns state."""
-    user = comment.get("user")
-    return (
-        isinstance(user, Mapping)
-        and str(user.get("login") or "").casefold() == identity.login.casefold()
-    )
+    return author_matches(comment.get("user"), identity.login)
 
 
 def _newest_comments(
