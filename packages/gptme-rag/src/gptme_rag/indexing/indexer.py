@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
 import time
@@ -2251,22 +2252,23 @@ class Indexer:
                 check=True,
             )
 
-            # Get list of tracked files
+            # Get list of tracked files (-z: NUL-separated, unquoted paths so
+            # non-ASCII names are not C-quoted when core.quotepath=true).
             result = subprocess.run(
                 [
                     "git",
                     "-C",
                     str(path),
                     "ls-files",
+                    "-z",
                     "--cached",
                     "--others",
                     "--exclude-standard",
                 ],
                 capture_output=True,
-                text=True,
                 check=True,
             )
-            files = [path / line for line in result.stdout.splitlines()]
+            files = [path / os.fsdecode(p) for p in result.stdout.split(b"\0") if p]
             gitignore_patterns = None  # No need for gitignore in git mode
             logger.debug("Using git ls-files for file listing")
         except subprocess.CalledProcessError:
