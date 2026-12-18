@@ -315,16 +315,18 @@ def _cc_registry(pid: int) -> dict[str, Any]:
 
 def _open_trajectory(pid: int, roots: list[Path]) -> Path | None:
     """First open ``*.jsonl`` fd of *pid* under one of *roots* (Linux only)."""
+    # /proc fd targets are canonical; env-derived roots may still be symlinks.
+    resolved_roots = [root.resolve() for root in roots]
     try:
         fds = list(Path(f"/proc/{pid}/fd").iterdir())
     except OSError:
         return None
     for fd in fds:
         try:
-            target = Path(os.readlink(fd))
+            target = Path(os.readlink(fd)).resolve()
         except OSError:
             continue
-        if target.suffix == ".jsonl" and any(root in target.parents for root in roots):
+        if target.suffix == ".jsonl" and any(root in target.parents for root in resolved_roots):
             return target
     return None
 
@@ -336,13 +338,18 @@ def _cwd_of(pid: int) -> str | None:
         return None
 
 
-def _describe(proc: Proc, harness: str) -> tuple[ActiveSession, Path | None]:
+def _describe(
+    proc: Proc, harness: str, traj_pid: int | None = None
+) -> tuple[ActiveSession, Path | None]:
     row = ActiveSession(
         harness=harness, pid=proc.pid, started=_iso(proc.start), cwd=_cwd_of(proc.pid)
     )
     sid = _session_id_from_argv(proc.argv, harness)
     model = _flag_value(proc.argv, ("--model", "-m"))
     traj: Path | None = None
+    # Native re-exec child (`codex exec`) holds the open rollout fd; the
+    # node wrapper row does not.
+    lookup_pid = proc.pid if traj_pid is None else traj_pid
 
     if harness == "claude-code":
         reg = _cc_registry(proc.pid)
@@ -357,14 +364,14 @@ def _describe(proc: Proc, harness: str) -> tuple[ActiveSession, Path | None]:
             if model is None and traj is not None:
                 model = extract_cc_model(traj)
     elif harness == "codex":
-        traj = _open_trajectory(proc.pid, [_get_codex_sessions_dir()])
+        traj = _open_trajectory(lookup_pid, [_get_codex_sessions_dir()])
         if traj is not None:
             row.source = "open-trajectory"
             if not sid:
                 m = _UUID_RE.search(traj.stem)
                 sid = m.group(0) if m else traj.stem
     elif harness == "gptme":
-        traj = _open_trajectory(proc.pid, [_get_gptme_logs_dir()])
+        traj = _open_trajectory(lookup_pid, [_get_gptme_logs_dir()])
         if traj is not None:
             row.source = "open-trajectory"
             sid = sid or traj.parent.name
@@ -513,7 +520,8 @@ def find_active_sessions(
         # `--harness claude-code` (the parent is filtered out, so this is the row).
         if kept_agent_ancestor(p.pid) is not None:
             continue
-        rows[p.pid] = _describe(p, harness)
+        shim_child = next((c for c in procs if c.ppid == p.pid and is_shim(c.pid)), None)
+        rows[p.pid] = _describe(p, harness, traj_pid=None if shim_child is None else shim_child.pid)
 
     panes = _tmux_panes()
     nested: dict[int, list[Proc]] = {}
