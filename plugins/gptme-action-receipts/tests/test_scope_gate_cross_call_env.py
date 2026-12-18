@@ -333,6 +333,35 @@ def test_a_gh_repo_mention_does_not_blind_the_git_config_checks(
     assert decision.violation and "protected branch" in decision.violation
 
 
+def test_tainted_push_deny_names_the_explicit_refspec_escape(ws, tmp_path, monkeypatch):
+    """A bare push denied only because a tainted ``GIT_DIR`` hides the config
+    must say how to get through: an explicit ``src:dst`` refspec is not
+    rewritten by ``remote.<name>.mirror``/``push`` (gptme-contrib#3358).
+    Without the hint the deny reads as a plain force push of an unresolved
+    branch, and every retry of ``git push``/``git push -u origin HEAD`` in the
+    tainted session is denied again."""
+    manifest = tmp_path / "refs.yaml"
+    manifest.write_text(
+        yaml.dump(
+            {
+                "violation_action": "block",
+                "scopes": {
+                    "force_push_repos": ["*"],
+                    "force_push_protected_refs": ["main"],
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GPTME_SCOPE_MANIFEST", str(manifest))
+    assert run(ws, "export GIT_DIR=/elsewhere/.git").violation is None
+    decision = run(ws, "git push origin")
+    assert decision.violation is not None
+    assert "explicit refspec" in decision.violation
+    assert "HEAD:<branch>" in decision.violation
+    # The escape the message names actually passes in the same tainted session.
+    assert run(ws, "git push origin HEAD:feat").violation is None
+
+
 @pytest.mark.parametrize(
     "taint_cmd",
     [
