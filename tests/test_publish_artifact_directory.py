@@ -94,8 +94,16 @@ def test_publish_verifies_dist_hashes_before_upload() -> None:
 
 def test_publish_steps_pin_setup_uv_and_avoid_inline_tag_values() -> None:
     jobs = _jobs()
+    uv_pin = re.compile(r"astral-sh/setup-uv@[0-9a-f]{40}( #.*)?")
+    artifact_pin = re.compile(r"actions/download-artifact@[0-9a-f]{40}( #.*)?")
     uv = next(s for s in jobs["publish"]["steps"] if s.get("name") == "Install uv")
-    assert re.fullmatch(r"astral-sh/setup-uv@[0-9a-f]{40}( #.*)?", uv["uses"])
+    assert uv_pin.fullmatch(uv["uses"])
+    smoke_uv = next(s for s in jobs["smoke"]["steps"] if s.get("name") == "Install uv")
+    assert uv_pin.fullmatch(smoke_uv["uses"])
+    publish_dl = next(
+        s for s in jobs["publish"]["steps"] if s.get("name") == "Download dist"
+    )
+    assert artifact_pin.fullmatch(publish_dl["uses"])
     for job in ("build", "smoke"):
         for step in jobs[job]["steps"]:
             assert "steps.parse.outputs" not in step.get("run", ""), step.get("name")
