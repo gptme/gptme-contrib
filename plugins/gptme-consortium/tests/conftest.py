@@ -5,6 +5,23 @@ import os
 import pytest
 
 
+# query_consortium() rate-limits itself with real sleeps: ``query_delay``
+# (default 0.5s) between model queries and exponential backoff between
+# retries. Unit tests mock the model calls but not these sleeps, so the ~47
+# unit tests spent about a minute sleeping. Replace ``time.sleep`` with a
+# no-op for tests that are not marked ``slow``. A test that patches
+# ``time.sleep`` itself still overrides this inside the test, and
+# slow/integration tests keep the real delays.
+@pytest.fixture(autouse=True)
+def _skip_rate_limit_sleeps(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+):
+    if request.node.get_closest_marker("slow") is None:
+        monkeypatch.setattr(
+            "gptme_consortium.tools.consortium.time.sleep", lambda _seconds: None
+        )
+
+
 def pytest_configure(config):
     """Configure pytest markers."""
     config.addinivalue_line("markers", "slow: marks tests as slow (integration tests)")
