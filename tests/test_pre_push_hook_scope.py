@@ -74,6 +74,10 @@ def _run_hook(
         **os.environ,
         "COORDINATION_DB": str(repo.parent / "coord.db"),
         "AGENT_WORKSPACE": str(repo.parent),
+        # Remote aliases point at real hosts (github.com, ssh.github.com): bound
+        # the hook's live-tip lookup so a slow network cannot eat the 60s budget
+        # below (merge-group run 50383641139 timed out). Tests override it via env.
+        "MASS_DELETE_LS_REMOTE_TIMEOUT": "2",
         **(env or {}),
     }
     return subprocess.run(
