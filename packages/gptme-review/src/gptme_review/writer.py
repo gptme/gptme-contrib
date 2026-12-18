@@ -2110,6 +2110,7 @@ def open_finding_threads(threads: Sequence[Mapping[str, object]]) -> list[dict]:
                 "id": str(t.get("id") or ""),
                 "entry": _thread_entry(body),
                 "severity": finding_severity_from_body(body),
+                "isOutdated": bool(t.get("isOutdated")),
             }
         )
     return [t for t in out if t["id"]]
@@ -2156,7 +2157,7 @@ def reconcile_inline_threads(
     claimed: set[str] = set()
     for i, f in enumerate(findings):
         for t in live:
-            if t["id"] in claimed or not t["entry"]:
+            if t["id"] in claimed or not t["entry"] or t.get("isOutdated"):
                 continue
             if matches_entry(f, t["entry"]):
                 claimed.add(t["id"])
@@ -2444,7 +2445,14 @@ def build_disposition_rows(
             continue
         fp = str(entry["fp"])
         severity = finding_severity_from_body(body)
-        disp = dispositions.get(fp)
+        # An unresolved thread with no replies cannot carry a disposition stamp
+        # of its own; do not let an older disposed thread that shares `fp`
+        # silently clear it.
+        disp = (
+            dispositions.get(fp)
+            if (t.get("isResolved") or t.get("replyCount"))
+            else None
+        )
         outdated = t.get("isOutdated") is True
         superseded = bool(
             current_fps is not None
@@ -2475,28 +2483,43 @@ def build_disposition_rows(
     # finding the self-merge gate counts. Without a row it was invisible here,
     # so the projection said "Safe to merge — no P0/P1 findings" over a marker
     # holding two undisposed P1s (gptme/gptme-cloud#1153, head d091e41b6ed6).
-    seen = {r["fp"] for r in rows}
+    seen_by_fp: dict[str, list[dict]] = {}
+    for r in rows:
+        seen_by_fp.setdefault(r["fp"], []).append(r)
     for f in current_findings or ():
         if not isinstance(f, Mapping) or not f.get("fp"):
             continue
         fp = str(f["fp"])
-        if fp in seen:
-            continue
-        seen.add(fp)
         line = f.get("line")
+        line_int = line if isinstance(line, int) else None
+        prior_rows = seen_by_fp.get(fp, [])
+        if prior_rows:
+            # A resolved, outdated thread does not cover a fresh finding that
+            # collided on `fp` (gptme/gptme-cloud#1712). Marker findings carry
+            # only fp/severity (no line), so lines cannot be compared;
+            # `reconcile_inline_threads` never matches a current finding to an
+            # outdated thread. Exception: a fingerprint in `auto_resolved` is a
+            # reopened hold `retain_reopened_holds` kept under its own thread,
+            # so that thread (and its disposition) is the finding's anchor.
+            covered = fp in auto_resolved or any(
+                not (r.get("isResolved") and r.get("isOutdated")) for r in prior_rows
+            )
+            if covered:
+                continue
         row = {
             "fp": fp,
             "file": str(f.get("file") or ""),
-            "line": line if isinstance(line, int) else None,
+            "line": line_int,
             "severity": normalize_severity(f.get("severity")),
             "isResolved": False,
             "isOutdated": False,
             "replied": False,
             "superseded": False,
-            "disposition": dispositions.get(fp),
+            "disposition": None if prior_rows else dispositions.get(fp),
             "unanchored": True,
             "non_blocking": fp in non_blocking_fps,
         }
+        seen_by_fp.setdefault(fp, []).append(row)
         shortfalls = blocking_shortfall([row], block_p2=True)
         row["blocking"] = bool(shortfalls)
         row["shortfall"] = (
