@@ -13,7 +13,9 @@ resolve to the same module objects in `gptme_session_records`.
 ## Install
 
 ```bash
-uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-session-records"
+# Into the environment that already has gptme-sessions (the package ships no
+# console script of its own, so `uv tool install` does not apply):
+uv pip install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-session-records"
 ```
 
 Tests live in `packages/gptme-sessions/tests` for now.
