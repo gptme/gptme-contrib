@@ -327,6 +327,11 @@ def _transport_error(name: str, proc: subprocess.CompletedProcess[str]) -> Revie
     return ReviewError(f"{name} rc={proc.returncode}: {tail}")
 
 
+def _one_line(text: str) -> str:
+    """Bound a provider message: it can be a multi-line, several-KB body."""
+    return " ".join(text.split())[:300]
+
+
 def codex_transport(
     reviewer: PanelReviewer, prompt: str, timeout: float
 ) -> tuple[str, dict, float | None]:
@@ -378,10 +383,10 @@ def codex_transport(
             notice = event.get("message") or notice
     if proc.returncode != 0 or not text:
         if failure:
-            raise ReviewError(f"codex exec rc={proc.returncode}: {failure}")
+            raise ReviewError(f"codex exec rc={proc.returncode}: {_one_line(failure)}")
         error = _transport_error("codex exec", proc)
         if notice:
-            raise ReviewError(f"{error} (last error event: {notice})")
+            raise ReviewError(f"{error} (last error event: {_one_line(notice)})")
         raise error
     return text, dict(tokens), None
 

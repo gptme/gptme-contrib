@@ -323,6 +323,20 @@ class TestTransports:
                 [{"type": "error", "message": "Reconnecting... 1/5"}],
                 f"{CODEX_APPROVAL_ADVICE} (last error event: Reconnecting... 1/5)",
             ),
+            # Provider messages can carry a whole response body.
+            (
+                [
+                    {
+                        "type": "turn.failed",
+                        "error": {"message": "status 400:\n  " + "x" * 999},
+                    }
+                ],
+                "status 400: " + "x" * 288,
+            ),
+            (
+                [{"type": "error", "message": "status 400:\n  " + "x" * 999}],
+                f"{CODEX_APPROVAL_ADVICE} (last error event: status 400: {'x' * 288})",
+            ),
             # No error event: stderr is still the best account there is.
             ([{"type": "turn.failed", "error": None}], CODEX_APPROVAL_ADVICE),
         ],
