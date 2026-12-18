@@ -277,11 +277,16 @@ def _probe_index(path: Path) -> tuple[int | None, set[str]]:
     """
     resolved = path.resolve()
     try:
-        return _read_index_identity(f"{resolved.as_uri()}?mode=ro&immutable=1")
+        version, tables = _read_index_identity(f"{resolved.as_uri()}?mode=ro&immutable=1")
     except sqlite3.DatabaseError:
         if not _has_live_wal(path):
             raise
-    with tempfile.TemporaryDirectory(dir=resolved.parent, prefix=".probe-") as scratch:
+    else:
+        # A torn page under ``meta`` makes ``_stored_version`` report None instead
+        # of raising, so an unreadable version also sends us to the WAL.
+        if version is not None or not _has_live_wal(path):
+            return version, tables
+    with tempfile.TemporaryDirectory(dir=resolved.parent, prefix=_probe_prefix(path)) as scratch:
         copy = Path(scratch) / path.name
         for suffix in ("", "-wal"):
             src = resolved.with_name(resolved.name + suffix)
@@ -293,6 +298,22 @@ def _probe_index(path: Path) -> tuple[int | None, set[str]]:
         return _read_index_identity(f"{copy.as_uri()}?mode=ro")
 
 
+def _probe_prefix(path: Path) -> str:
+    return f".{path.name}.probe-"
+
+
+def _sweep_stale_probes(path: Path) -> None:
+    """Remove scratch directories left by a probe that was killed mid-run.
+
+    They hold links to (or copies of) the index and its WAL, so they would keep
+    cached transcript text on disk after the index itself is deleted. The caller
+    holds the writer lock, so no live probe of ours can be among them.
+    """
+    for stale in path.resolve().parent.glob(_probe_prefix(path) + "*"):
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale, ignore_errors=True)
+
+
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     """Open the index for writing; caller holds the writer lock.
 
@@ -302,6 +323,7 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     its owner, since we cannot distinguish it from unrelated data.
     """
     version = None
+    _sweep_stale_probes(path)
     if path.exists():
         try:
             version, tables = _probe_index(path)

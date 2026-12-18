@@ -145,6 +145,55 @@ def test_run_killed_during_checkpoint_is_recovered_by_the_next(
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 
 
+def test_torn_meta_page_is_recovered_from_the_wal(tmp_path: Path, reads: list[Path]) -> None:
+    """A torn page under ``meta`` reads as version None, not as an exception."""
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    reads.clear()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        root = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'meta'").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        conn.execute("INSERT INTO meta VALUES ('k', 'v')")
+        conn.commit()
+        torn = tmp_path / "torn.db"
+        shutil.copyfile(db, torn)
+        wal = Path(f"{db}-wal").read_bytes()
+    with torn.open("r+b") as fh:
+        fh.seek((root - 1) * page_size)
+        fh.write(b"\0" * page_size)
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db}{suffix}").unlink(missing_ok=True)
+    os.replace(torn, db)
+    Path(f"{db}-wal").write_bytes(wal)
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        assert session_index._stored_version(conn) is None  # the torn state under test
+        assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] > 0
+
+    stats = build_index(db, paths=[log])
+
+    assert (stats.unchanged, reads) == (1, [])
+    assert search_index("zeppelin", path=db).results
+
+
+def test_probe_directory_left_by_a_killed_run_is_removed(tmp_path: Path) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    stale = tmp_path / ".index.db.probe-abc123"
+    stale.mkdir()
+    shutil.copyfile(db, stale / "index.db")
+    bystander = tmp_path / ".probe-unrelated"
+    bystander.mkdir()
+
+    build_index(db, paths=[log])
+
+    assert not stale.exists()
+    assert bystander.exists()
+
+
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_unrelated_wal_database_is_still_refused_and_kept(tmp_path: Path, rebuild: bool) -> None:
     log = _log(tmp_path)
