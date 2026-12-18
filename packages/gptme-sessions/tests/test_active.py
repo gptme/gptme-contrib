@@ -130,3 +130,113 @@ def test_cli_json_and_text(monkeypatch: pytest.MonkeyPatch) -> None:
     assert json.loads(out.output)["sessions"][0]["session_id"] == SID_A
     text = runner.invoke(cli, ["active"])
     assert text.exit_code == 0 and "sessions: 1" in text.output
+
+
+def test_direct_gptme_subagent_nests_not_dropped() -> None:
+    # Real caller: gptme/tools/subagent/execution.py `_run_subagent_subprocess`
+    # (`sys.executable -m gptme -n --no-confirm --name=<logdir.name> ...`).
+    procs = [
+        _p(1, 0, "systemd"),
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _p(
+            32,
+            30,
+            "python3",
+            "-m",
+            "gptme",
+            "-n",
+            "--no-confirm",
+            "--name=agent-sub",
+            "do the subtask",
+        ),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.harness, s.pid) for s in report.sessions] == [("gptme", 30)]
+    assert [(c["pid"], c["kind"], c["id"]) for c in report.sessions[0].subagents] == [
+        (32, "process", "agent-sub")
+    ]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 1}
+
+
+def test_direct_claude_child_nests_not_dropped() -> None:
+    # `claude` spawning `claude -p` with no shell in between (review finding).
+    procs = [_claude(12, 1, SID_A), _claude(13, 12, SID_B)]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [12]
+    assert report.sessions[0].subagents[0]["id"] == SID_B
+    assert report.subagent_count == 1
+
+
+def test_gptme_resume_flag_is_not_a_session_id() -> None:
+    # Real caller: gptme/cli/main.py — `-r/--resume` is `is_flag=True`.
+    # `gptme -r 'continue the task'` must not treat the prompt as session_id.
+    procs = [_p(30, 1, "python3", "/home/u/.local/bin/gptme", "-r", "continue the task")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id is None
+
+
+def test_gptme_name_flag_is_session_id() -> None:
+    # Real caller: gptme/tools/subagent/execution.py
+    # `sys.executable -m gptme -n --no-confirm --name=<logdir.name> [--model ...]`.
+    # Interpreter `-m gptme` must not be read as the model flag.
+    procs = [
+        _p(
+            30,
+            1,
+            "python3",
+            "-m",
+            "gptme",
+            "-n",
+            "--no-confirm",
+            "--name=agent-sub",
+            "--model",
+            "anthropic/claude-sonnet-4-6",
+        ),
+    ]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id == "agent-sub"
+    assert row.model == "anthropic/claude-sonnet-4-6"
+
+
+def test_gptme_trajectory_id_wins_over_resume_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "logs" / "2026-12-18-real-session"
+    logs.mkdir(parents=True)
+    traj = logs / "conversation.jsonl"
+    traj.write_text("{}\n")
+    monkeypatch.setattr(act, "_open_trajectory", lambda pid, roots: traj)
+    procs = [_p(30, 1, "python3", "/b/gptme", "-r", "continue the task")]
+    row = act.find_active_sessions(procs=procs, now=NOW).sessions[0]
+    assert row.session_id == "2026-12-18-real-session"
+    assert row.source == "open-trajectory"
+
+
+def test_cli_waiting_pattern_colon_stays_one_regex(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `--waiting-pattern '(?:wait|queue)-slot'` is a real CLI value; splitting on
+    # `os.pathsep` (`:`) yields `'(?'`, which `re.compile` rejects.
+    procs = [
+        _claude(12, 1, SID_A),
+        _p(70, 1, "python3", "pm.py", "wait-slot"),
+        _p(71, 1, "python3", "unrelated.py", "wait"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    out = CliRunner().invoke(cli, ["active", "--json", "--waiting-pattern", r"(?:wait|queue)-slot"])
+    assert out.exit_code == 0, out.output
+    data = json.loads(out.output)
+    assert [w["pid"] for w in data["waiting"]] == [70]
+
+
+def test_cli_waiting_patterns_env_splits_on_pathsep(monkeypatch: pytest.MonkeyPatch) -> None:
+    procs = [
+        _p(70, 1, "python3", "a.py", "--wait-for-slot"),
+        _p(71, 1, "python3", "b.py", "--queued"),
+    ]
+    monkeypatch.setattr(act, "_read_proc_table", lambda: procs)
+    monkeypatch.setenv(
+        "GPTME_SESSIONS_WAITING_PATTERNS",
+        os.pathsep.join(("--wait-for-slot", "--queued")),
+    )
+    out = CliRunner().invoke(cli, ["active", "--json"])
+    assert out.exit_code == 0, out.output
+    assert sorted(w["pid"] for w in json.loads(out.output)["waiting"]) == [70, 71]

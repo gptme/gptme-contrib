@@ -45,7 +45,9 @@ DEFAULT_ACTIVE_WINDOW = 120.0
 ACTIVE_HARNESSES = ("claude-code", "codex", "agy", "gptme")
 
 _SESSION_FLAGS = ("--session-id", "--resume", "--session", "-r", "--conversation")
+_GPTME_SESSION_FLAGS = ("--name",)  # `-n` is --non-interactive; `-r/--resume` is a flag
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_INTERPRETERS = ("node", "bun")
 
 
 @dataclass
@@ -147,12 +149,29 @@ def _read_ps_table() -> list[Proc]:
 # -- harness classification ---------------------------------------------------
 
 
+def _is_interpreter(exe: str) -> bool:
+    return exe.startswith("python") or exe in _INTERPRETERS
+
+
+def _harness_token_index(argv: list[str]) -> int:
+    """Index of the harness binary/script in *argv*, or 0 if none is found."""
+    if not argv:
+        return 0
+    exe = os.path.basename(argv[0])
+    if exe.startswith("python") or exe in ("node", "uv", "bun"):
+        for i, a in enumerate(argv[1:], start=1):
+            if a.startswith("-"):
+                continue
+            return i
+    return 0
+
+
 def classify_harness(argv: list[str]) -> str | None:
     """Return the harness a process *is* (not merely mentions), or ``None``."""
     if not argv:
         return None
     exe = os.path.basename(argv[0])
-    # `python /path/to/bin/gptme ...`, `node /path/to/claude ...`
+    # `python /path/to/bin/gptme ...`, `node /path/to/claude ...`, `python -m gptme`
     if exe.startswith("python") or exe in ("node", "uv", "bun"):
         script = next((a for a in argv[1:] if not a.startswith("-")), "")
         if exe == "uv":  # `uv run gptme ...` is a wrapper only when it resolves to a tool
@@ -171,13 +190,45 @@ def classify_harness(argv: list[str]) -> str | None:
 
 
 def _flag_value(argv: list[str], flags: tuple[str, ...]) -> str | None:
-    for i, a in enumerate(argv):
+    # Skip the interpreter prefix (`python3 -m gptme`) so `-m` is not `--model`.
+    args = argv[_harness_token_index(argv) :]
+    for i, a in enumerate(args):
         for f in flags:
-            if a == f and i + 1 < len(argv):
-                return argv[i + 1]
+            if a == f and i + 1 < len(args):
+                return args[i + 1]
             if a.startswith(f + "="):
                 return a.split("=", 1)[1]
     return None
+
+
+def _session_id_from_argv(argv: list[str], harness: str) -> str | None:
+    if harness == "gptme":
+        return _flag_value(argv, _GPTME_SESSION_FLAGS)
+    sid = _flag_value(argv, _SESSION_FLAGS)
+    if sid and not _UUID_RE.fullmatch(sid) and harness == "claude-code":
+        return None  # `--resume <title>` / `--resume` with a picker
+    return sid
+
+
+def _is_shim_reexec(parent: Proc, child: Proc) -> bool:
+    """True when *child* is the native-binary re-exec of an interpreter wrapper.
+
+    ``node /path/to/codex exec`` → ``codex exec`` is one session. A parent that
+    is itself a harness process spawning another (``python3 -m gptme ...``)
+    is a subagent, not a shim.
+    """
+    if not parent.argv or not child.argv:
+        return False
+    parent_exe = os.path.basename(parent.argv[0])
+    child_exe = os.path.basename(child.argv[0])
+    if not _is_interpreter(parent_exe) or _is_interpreter(child_exe):
+        return False
+    p_idx = _harness_token_index(parent.argv)
+    c_idx = _harness_token_index(child.argv)
+    p_token = os.path.basename(parent.argv[p_idx])
+    if p_token != child_exe:
+        return False
+    return parent.argv[p_idx + 1 :] == child.argv[c_idx + 1 :]
 
 
 def _iso(ts: float | None) -> str | None:
@@ -232,9 +283,7 @@ def _describe(proc: Proc, harness: str) -> tuple[ActiveSession, Path | None]:
     row = ActiveSession(
         harness=harness, pid=proc.pid, started=_iso(proc.start), cwd=_cwd_of(proc.pid)
     )
-    sid = _flag_value(proc.argv, _SESSION_FLAGS)
-    if sid and not _UUID_RE.fullmatch(sid) and harness == "claude-code":
-        sid = None  # `--resume <title>` / `--resume` with a picker
+    sid = _session_id_from_argv(proc.argv, harness)
     model = _flag_value(proc.argv, ("--model", "-m"))
     traj: Path | None = None
 
@@ -364,7 +413,11 @@ def find_active_sessions(
             continue
         parent = agent_ancestor(p.pid)
         if parent is not None:
-            if kind[parent] == harness and by_pid[p.pid].ppid == parent:
+            if (
+                kind[parent] == harness
+                and by_pid[p.pid].ppid == parent
+                and _is_shim_reexec(by_pid[parent], p)
+            ):
                 continue  # launcher shim re-exec'ing itself: same session
             children.setdefault(parent, []).append(p)
             continue

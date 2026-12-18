@@ -6,6 +6,7 @@ import json
 import os
 
 import click
+from click.core import ParameterSource
 
 from .active import ACTIVE_HARNESSES, DEFAULT_ACTIVE_WINDOW, find_active_sessions
 
@@ -50,8 +51,13 @@ def active(
         gptme-sessions active
         gptme-sessions active --harness claude-code --json
     """
-    # envvar delivers one string for a multiple option; split it ourselves.
-    patterns = tuple(p for raw in waiting_patterns for p in raw.split(os.pathsep) if p)
+    # Click delivers the env var as one string; split only that, never CLI args
+    # (`--waiting-pattern '(?:wait|queue)-slot'` contains `:` / os.pathsep).
+    ctx = click.get_current_context()
+    if ctx.get_parameter_source("waiting_patterns") == ParameterSource.ENVIRONMENT:
+        patterns = tuple(p for raw in waiting_patterns for p in raw.split(os.pathsep) if p)
+    else:
+        patterns = tuple(p for p in waiting_patterns if p)
     report = find_active_sessions(harnesses or None, active_window, patterns)
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
