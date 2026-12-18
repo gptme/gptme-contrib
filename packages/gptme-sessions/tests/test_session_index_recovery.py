@@ -194,6 +194,21 @@ def test_probe_directory_left_by_a_killed_run_is_removed(tmp_path: Path) -> None
     assert bystander.exists()
 
 
+def test_probe_sweep_matches_the_index_name_literally(tmp_path: Path) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index[1].db"
+    build_index(db, paths=[log])
+    own = tmp_path / ".index[1].db.probe-abc"
+    other = tmp_path / ".index1.db.probe-abc"
+    own.mkdir()
+    other.mkdir()
+
+    build_index(db, paths=[log])
+
+    assert not own.exists()
+    assert other.exists()
+
+
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_unrelated_wal_database_is_still_refused_and_kept(tmp_path: Path, rebuild: bool) -> None:
     log = _log(tmp_path)

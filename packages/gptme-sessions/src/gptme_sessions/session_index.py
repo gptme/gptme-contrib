@@ -309,8 +309,10 @@ def _sweep_stale_probes(path: Path) -> None:
     cached transcript text on disk after the index itself is deleted. The caller
     holds the writer lock, so no live probe of ours can be among them.
     """
-    for stale in path.resolve().parent.glob(_probe_prefix(path) + "*"):
-        if stale.is_dir() and not stale.is_symlink():
+    prefix = _probe_prefix(path)
+    # Literal prefix match: the index name may contain glob metacharacters.
+    for stale in path.resolve().parent.iterdir():
+        if stale.name.startswith(prefix) and stale.is_dir() and not stale.is_symlink():
             shutil.rmtree(stale, ignore_errors=True)
 
 
