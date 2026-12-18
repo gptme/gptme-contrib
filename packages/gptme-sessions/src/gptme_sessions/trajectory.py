@@ -102,9 +102,10 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
             try:
                 line = raw_line.decode("utf-8").strip()
             except UnicodeDecodeError:
-                # Native agy is a live append stream, including non-ASCII
-                # tool output. Keep complete events before a partial UTF-8 tail.
-                if is_agy_native(msgs):
+                # A process killed mid-append leaves a partial UTF-8 tail. Skip
+                # it like a malformed JSON line, but still reject a file with
+                # no readable record, and stay strict for Pi.
+                if msgs and not pi_session:
                     continue
                 raise
             if not line:
