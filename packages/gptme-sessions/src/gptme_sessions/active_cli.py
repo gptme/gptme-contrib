@@ -8,7 +8,12 @@ import os
 import click
 from click.core import ParameterSource
 
-from .active import ACTIVE_HARNESSES, DEFAULT_ACTIVE_WINDOW, find_active_sessions
+from .active import (
+    ACTIVE_HARNESSES,
+    DEFAULT_ACTIVE_WINDOW,
+    ProcessTableError,
+    find_active_sessions,
+)
 
 
 @click.command()
@@ -58,7 +63,10 @@ def active(
         patterns = tuple(p for raw in waiting_patterns for p in raw.split(os.pathsep) if p)
     else:
         patterns = tuple(p for p in waiting_patterns if p)
-    report = find_active_sessions(harnesses or None, active_window, patterns)
+    try:
+        report = find_active_sessions(harnesses or None, active_window, patterns)
+    except ProcessTableError as exc:
+        raise click.ClickException(str(exc)) from exc
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
         return

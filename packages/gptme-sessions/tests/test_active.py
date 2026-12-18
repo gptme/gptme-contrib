@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from gptme_sessions import active as act
+from gptme_sessions import active_cli
 from gptme_sessions.reader_cli import cli
 
 SID_A = "11111111-1111-4111-8111-111111111111"
@@ -240,3 +241,108 @@ def test_cli_waiting_patterns_env_splits_on_pathsep(monkeypatch: pytest.MonkeyPa
     out = CliRunner().invoke(cli, ["active", "--json"])
     assert out.exit_code == 0, out.output
     assert sorted(w["pid"] for w in json.loads(out.output)["waiting"]) == [70, 71]
+
+
+def test_nested_process_subagents_flatten_onto_top_row() -> None:
+    # gptme(30) → gptme(32) → gptme(34): 34's nearest agent ancestor is 32,
+    # which is itself a child. Flatten both onto the top-level row.
+    procs = [
+        _p(30, 1, "python3", "/b/gptme", "hello"),
+        _p(32, 30, "python3", "-m", "gptme", "--name=mid", "do mid"),
+        _p(34, 32, "python3", "-m", "gptme", "--name=leaf", "do leaf"),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.harness, s.pid) for s in report.sessions] == [("gptme", 30)]
+    assert [(c["pid"], c["id"]) for c in report.sessions[0].subagents] == [
+        (32, "mid"),
+        (34, "leaf"),
+    ]
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 2}
+
+
+def test_shim_then_child_attaches_to_kept_parent() -> None:
+    # node /x/codex exec → native `codex exec` (shim, skipped) → claude reviewer.
+    # The reviewer's ancestor is the skipped pid; it must still nest under 50.
+    procs = [
+        _p(50, 1, "node", "/x/bin/codex", "exec"),
+        _p(51, 50, "codex", "exec"),
+        _claude(52, 51, SID_A),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [s.pid for s in report.sessions] == [50]
+    assert [(c["pid"], c["id"]) for c in report.sessions[0].subagents] == [(52, SID_A)]
+    assert report.subagent_count == 1
+
+
+def test_parse_etime() -> None:
+    assert act._parse_etime("01:23") == 83
+    assert act._parse_etime("02:03:04") == 7384
+    assert act._parse_etime("1-02:03:04") == 93784
+    assert act._parse_etime(" 01-02:03:04 ") == 93784
+
+
+def test_read_ps_table_falls_back_to_etime(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> object:
+        calls.append(cmd)
+        kind = next(a.split("=")[0] for a in cmd[2].split(",") if a.endswith("=") and a[0] == "e")
+        if kind == "etimes":
+            return type(
+                "R", (), {"returncode": 1, "stdout": "", "stderr": "unknown keyword: etimes"}
+            )()
+        return type(
+            "R",
+            (),
+            {
+                "returncode": 0,
+                "stdout": "  12  1  01:23 claude -p --session-id x\n",
+                "stderr": "",
+            },
+        )()
+
+    monkeypatch.setattr(act.subprocess, "run", fake_run)
+    procs = act._read_ps_table()
+    assert [c[2] for c in calls] == ["pid=,ppid=,etimes=,args=", "pid=,ppid=,etime=,args="]
+    assert len(procs) == 1
+    assert procs[0].pid == 12
+    assert procs[0].ppid == 1
+    assert procs[0].argv[:1] == ["claude"]
+
+
+def test_read_ps_table_raises_when_both_keywords_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(cmd: list[str], **kwargs: object) -> object:
+        return type("R", (), {"returncode": 1, "stdout": "", "stderr": "unknown keyword"})()
+
+    monkeypatch.setattr(act.subprocess, "run", fake_run)
+    with pytest.raises(act.ProcessTableError, match="could not read process table"):
+        act._read_ps_table()
+
+
+def test_waiting_excludes_scanner_pid() -> None:
+    scanner = os.getpid()
+    procs = [
+        _claude(12, 1, SID_A),
+        _p(
+            scanner,
+            1,
+            "python3",
+            "/usr/bin/gptme-sessions",
+            "active",
+            "--waiting-pattern",
+            "--wait-for-slot",
+        ),
+        _p(70, 1, "python3", "pm-admit-after-slot.py", "--wait-for-slot"),
+    ]
+    report = act.find_active_sessions(waiting_patterns=(r"--wait-for-slot",), procs=procs, now=NOW)
+    assert [w["pid"] for w in report.waiting] == [70]
+
+
+def test_cli_process_table_error_is_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> None:
+        raise act.ProcessTableError("could not read process table via ps (etimes: unknown keyword)")
+
+    monkeypatch.setattr(active_cli, "find_active_sessions", boom)
+    out = CliRunner().invoke(cli, ["active", "--json"])
+    assert out.exit_code != 0
+    assert "could not read process table" in (out.output + str(out.exception))
