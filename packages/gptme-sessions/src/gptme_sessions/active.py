@@ -48,6 +48,8 @@ _SESSION_FLAGS = ("--session-id", "--resume", "--session", "-r", "--conversation
 _GPTME_SESSION_FLAGS = ("--name",)  # `-n` is --non-interactive; `-r/--resume` is a flag
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _INTERPRETERS = ("node", "bun")
+# Long-lived Codex servers that serve other clients, not a user session.
+_CODEX_SERVER_CMDS = frozenset({"app-server", "app-server-daemon", "mcp-server"})
 
 
 @dataclass
@@ -230,11 +232,13 @@ def classify_harness(argv: list[str]) -> str | None:
         if exe == "uv":  # `uv run gptme ...` is a wrapper only when it resolves to a tool
             return None
         exe = os.path.basename(script)
+    rest = argv[_harness_token_index(argv) + 1 :]
     if exe == "claude":
-        return "claude-code"
+        # `claude mcp serve` is a long-lived MCP server, not a session.
+        return None if rest[:2] == ["mcp", "serve"] else "claude-code"
     if exe == "codex":
-        # app-server / daemon processes serve other clients; not a session.
-        return None if any(a in ("app-server", "app-server-daemon") for a in argv[1:3]) else "codex"
+        # app-server / daemon / mcp-server serve other clients; not a session.
+        return None if rest and rest[0] in _CODEX_SERVER_CMDS else "codex"
     if exe == "agy":
         return "agy"
     if exe == "gptme":

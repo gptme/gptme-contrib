@@ -79,6 +79,35 @@ def test_codex_app_server_is_not_a_session() -> None:
     assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
 
 
+def test_codex_mcp_server_is_not_a_session() -> None:
+    procs = [_p(60, 1, "codex", "mcp-server")]
+    assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
+    wrapped = [_p(61, 1, "node", "/x/bin/codex", "mcp-server")]
+    assert act.find_active_sessions(procs=wrapped, now=NOW).sessions == []
+
+
+def test_claude_mcp_serve_is_not_a_session() -> None:
+    procs = [_p(61, 1, "claude", "mcp", "serve")]
+    assert act.find_active_sessions(procs=procs, now=NOW).sessions == []
+    wrapped = [_p(62, 1, "node", "/x/bin/claude", "mcp", "serve")]
+    assert act.find_active_sessions(procs=wrapped, now=NOW).sessions == []
+
+
+def test_mcp_servers_nested_under_parent_are_not_subagents() -> None:
+    # Real caller: a gptme/Claude session that launched `codex mcp-server` or
+    # `claude mcp serve` as an MCP server. Those processes must not inflate
+    # active_subagents (review finding 81ffc9965d00).
+    procs = [
+        _p(30, 1, "python3", "/home/u/.local/bin/gptme", "hello"),
+        _p(31, 30, "codex", "mcp-server"),
+        _p(32, 30, "claude", "mcp", "serve"),
+    ]
+    report = act.find_active_sessions(procs=procs, now=NOW)
+    assert [(s.harness, s.pid) for s in report.sessions] == [("gptme", 30)]
+    assert report.sessions[0].subagents == []
+    assert report.to_dict()["counts"] == {"sessions": 1, "active_subagents": 0}
+
+
 def test_harness_filter() -> None:
     procs = [_claude(12, 1, SID_A), _p(30, 1, "python3", "/b/gptme", "hi")]
     report = act.find_active_sessions(("gptme",), procs=procs, now=NOW)
