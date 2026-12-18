@@ -1352,6 +1352,8 @@ def _sensitive_actions(
             return
         if "/" in words[0] and words[0].rsplit("/", 1)[-1] in _RUN_THROUGH:
             words = [words[0].rsplit("/", 1)[-1], *words[1:]]  # /bin/bash, /usr/bin/gh
+        if words[0].rsplit("/", 1)[-1] == "gh-stack":
+            words = ["gh", "stack", *words[1:]]  # the extension's own binary
         if words[0] in _KEYWORDS and opaque is not None:
             opaque.append(f"shell keyword {words[0]!r}")
         if words[0] not in _WALKED:
@@ -1581,7 +1583,11 @@ def _segment_and_words(
 
 # Each entry: (pattern_re, scope_key, extractor_fn)
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
-    (r"gh\s+(?:\S+\s+)*?(?:pr|stack)\s+merge\b", "merge_repos", _extract_gh_repo),
+    (
+        r"gh(?:-stack|\s+(?:\S+\s+)*?(?:pr|stack))\s+merge\b",
+        "merge_repos",
+        _extract_gh_repo,
+    ),
     (
         r"git\s+(?:\S+\s+)*?push\b"
         # The force flag must be a word of this same command: not a ``-f``
@@ -1813,6 +1819,8 @@ def _check_scope_inner(
             start = starts[-1].start() if starts else m.start()
             _, ambient = _quote_walk(_strip_heredoc_bodies(target[:start]), cut=False)
             segment, words = _segment_and_words(target[start:], ambient)
+            if words and words[0] == "gh-stack":
+                words = ("gh", "stack", *words[1:])  # as the walk records it
             if words is not None and seen[words] > 0:
                 seen[words] -= 1
                 continue
@@ -1835,10 +1843,12 @@ def _check_scope_inner(
                 }:
                     continue  # the words spell no merge: ``--body`` text, ``grep 'pr merge'``
                 # A merge the walk did not parse: never guess, never judge it
-                # against the current directory.
-                actions.append(
-                    (scope_key, _unparsed_merge_repo(segment, plain, extractor))
-                )
+                # against the current directory. No argument names a stack's repo.
+                if re.search(r"stack\s+merge$", m.group(0), re.IGNORECASE):
+                    repo = _UNRESOLVED.format("wrapped stack merge")
+                else:
+                    repo = _unparsed_merge_repo(segment, plain, extractor)
+                actions.append((scope_key, repo))
                 continue
             repo = extractor(segment, None)  # an explicit repo or URL
             if plain != segment:

@@ -21,6 +21,8 @@ SPELLINGS = [
     "gh extension exec stack merge 7",
     "gh extensions exec stack merge 7",
     "gh ext exec stack merge 7",
+    "gh-stack merge 7",
+    "/home/u/.local/share/gh/extensions/gh-stack/gh-stack merge 7",
 ]
 
 
@@ -94,6 +96,18 @@ def test_wrapped_stack_merge_is_unresolved(repos, cmd):
     assert check_scope_decision("shell", f"ssh host '{cmd}'", ok, ok).violation
 
 
+@pytest.mark.parametrize(
+    "args", ["7 --repo a/b", "7 -R a/b", "https://github.com/a/b/pull/7"]
+)
+@pytest.mark.parametrize("cmd", ["gh stack merge", "gh-stack merge"])
+def test_wrapped_stack_merge_arguments_cannot_vouch(repos, cmd, args):
+    ok, _ = repos
+    for text in (f"ssh host '{cmd} {args}'", f"sudo -u bob {cmd} {args}"):
+        _, evil = repos
+        assert check_scope_decision("shell", text, evil, evil).violation, text
+    assert check_scope_decision("shell", f"ssh h '{cmd} {args}'", ok, ok).violation
+
+
 def test_gh_tool_stack_merge_is_scope_checked(repos):
     _, evil = repos
     assert check_scope_decision("gh", "gh stack merge 7", evil, evil).violation
@@ -106,6 +120,8 @@ def test_gh_tool_stack_merge_is_scope_checked(repos):
         "gh stack submit",
         "gh extension list",
         "gh ext exec stack view",
+        "gh-stack view",
+        "rg 'gh-stack merge' plugins/",
         'gh issue list --search "stack merge"',
         'gh pr comment 7 --body "run gh stack merge 7"',
         "rg 'gh stack merge' plugins/",
