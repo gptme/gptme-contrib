@@ -97,17 +97,16 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     """Parse a JSONL trajectory file into a list of records."""
     msgs: list[dict] = []
     pi_session = False
+    decode_error: UnicodeDecodeError | None = None
     with open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
             try:
                 line = raw_line.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                # A process killed mid-append leaves a partial UTF-8 tail. Skip
-                # it like a malformed JSON line, but still reject a file with
-                # no readable record, and stay strict for Pi.
-                if msgs and not pi_session:
-                    continue
-                raise
+            except UnicodeDecodeError as exc:
+                # A process killed mid-append leaves a partial UTF-8 line. Skip
+                # it like a malformed JSON line; see the check after the loop.
+                decode_error = decode_error or exc
+                continue
             if not line:
                 continue
             try:
@@ -139,6 +138,9 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
             msgs.append(record)
             if len(msgs) == 1 and is_pi_session_header(record):
                 pi_session = True
+    # Still reject a file with no readable record, and stay strict for Pi.
+    if decode_error and (not msgs or pi_session):
+        raise decode_error
     if is_agy_native(msgs):
         msgs = restore_truncated_fields(msgs, jsonl_path)
     return msgs

@@ -41,14 +41,19 @@ def test_records_appended_after_a_torn_line_are_kept(tmp_path: Path) -> None:
     assert parse_trajectory(path) == [GPTME, GPTME]
 
 
+def test_torn_first_line_does_not_hide_later_records(tmp_path: Path) -> None:
+    assert parse_trajectory(_write(tmp_path / "s.jsonl", TORN + b"\n", _row(GPTME))) == [GPTME]
+
+
 def test_file_without_a_readable_record_still_raises(tmp_path: Path) -> None:
     with pytest.raises(UnicodeDecodeError):
         parse_trajectory(_write(tmp_path / "s.jsonl", TORN))
 
 
-def test_pi_session_stays_strict(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lines", [(_row(PI), TORN), (TORN + b"\n", _row(PI))])
+def test_pi_session_stays_strict(tmp_path: Path, lines: tuple[bytes, ...]) -> None:
     with pytest.raises(UnicodeDecodeError):
-        parse_trajectory(_write(tmp_path / "s.jsonl", _row(PI), TORN))
+        parse_trajectory(_write(tmp_path / "s.jsonl", *lines))
 
 
 def test_indexed_session_stays_searchable_after_a_torn_append(
