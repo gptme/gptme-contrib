@@ -797,3 +797,51 @@ def test_default_config_path_is_home_and_does_not_import_gptme(tmp_path):
         env=env,
     ).stdout.split()
     assert out == [str(tmp_path / ".config" / "gptme" / "harness-quota.toml"), "False"]
+
+
+def test_load_quota_config_caches_by_stat_and_isolates_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated loads on an unchanged file avoid re-parsing TOML, isolate mutations,
+    and invalidate when the file changes or is removed."""
+    import os
+
+    import tomllib
+
+    cfg_path = tmp_path / "harness-quota.toml"
+    cfg_path.write_text('claude_plan_tier = "max-5x"\n')
+
+    parse_count = 0
+    real_load = tomllib.load
+
+    def counting_load(*args, **kwargs):
+        nonlocal parse_count
+        parse_count += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(tomllib, "load", counting_load)
+
+    first = load_quota_config(cfg_path)
+    second = load_quota_config(cfg_path)
+    assert parse_count == 1
+    assert first.claude_plan_tier == "max-5x"
+    assert second.claude_plan_tier == "max-5x"
+
+    # Mutating a returned copy must not leak into subsequent cached loads.
+    first.price_table[("gptme", "mutated")] = (1.0, 2.0)
+    third = load_quota_config(cfg_path)
+    assert parse_count == 1
+    assert ("gptme", "mutated") not in third.price_table
+
+    # Updating the file invalidates the cache.
+    cfg_path.write_text('claude_plan_tier = "max-20x"\n')
+    st = cfg_path.stat()
+    os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    fourth = load_quota_config(cfg_path)
+    assert parse_count == 2
+    assert fourth.claude_plan_tier == "max-20x"
+
+    # Removing the file evicts the cache and returns an empty config.
+    cfg_path.unlink()
+    fifth = load_quota_config(cfg_path)
+    assert fifth.claude_plan_tier is None
