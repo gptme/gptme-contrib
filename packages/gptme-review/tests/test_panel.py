@@ -32,6 +32,16 @@ CODEX_SOL = panel.PanelReviewer(
     effort="medium",
 )
 
+CODEX_USAGE_LIMIT = (
+    "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to "
+    "purchase more credits or try again at Dec 21st, 2026 10:09 PM."
+)
+#: Codex prints this on stderr whatever the turn failed on.
+CODEX_APPROVAL_ADVICE = (
+    "To disable approval prompts for this and future turns, pass "
+    "`--config 'approval_policy=\"never\"'` to `codex exec resume`."
+)
+
 CLAUDE_SONNET = panel.PanelReviewer(
     key="claude-code:sonnet",
     family="anthropic",
@@ -286,6 +296,45 @@ class TestTransports:
         assert Path(seen["cmd"][0]).name == "codex"
         assert seen["cmd"][1:4] == ["exec", "-m", "gpt-6.1-sol"]
         assert "read-only" in seen["cmd"] and seen["stdin"] == "PROMPT"
+
+    @pytest.mark.parametrize(
+        ("events", "expected"),
+        [
+            # Captured from codex-cli 0.177.3 on an exhausted subscription.
+            (
+                [
+                    {"type": "thread.started", "thread_id": "t"},
+                    {"type": "turn.started"},
+                    {"type": "error", "message": CODEX_USAGE_LIMIT},
+                    {"type": "turn.failed", "error": {"message": CODEX_USAGE_LIMIT}},
+                ],
+                CODEX_USAGE_LIMIT,
+            ),
+            # The final failure wins over an earlier retry notice.
+            (
+                [
+                    {"type": "error", "message": "Reconnecting... 1/5"},
+                    {"type": "turn.failed", "error": {"message": "stream closed"}},
+                ],
+                "stream closed",
+            ),
+            ([{"type": "error", "message": "bad model"}], "bad model"),
+            # No error event: stderr is still the best account there is.
+            ([{"type": "turn.failed", "error": None}], CODEX_APPROVAL_ADVICE),
+        ],
+    )
+    def test_codex_failure_reports_its_error_event(self, monkeypatch, events, expected):
+        stdout = "\n".join(json.dumps(e) for e in events)
+        monkeypatch.setattr(
+            panel,
+            "_run_bounded",
+            lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 1, stdout, CODEX_APPROVAL_ADVICE
+            ),
+        )
+        with pytest.raises(ReviewError) as exc:
+            panel.codex_transport(CODEX_SOL, "PROMPT", 5)
+        assert str(exc.value) == f"codex exec rc=1: {expected}"
 
     def test_claude_is_toolless_hookless_and_reports_list_cost(self, monkeypatch):
         payload = {

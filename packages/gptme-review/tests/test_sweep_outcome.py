@@ -31,6 +31,7 @@ PR = {"repo": "o/r", "number": 7, "headRefOid": "abc"}
         # Claude subscription exhaustion is worded as a limit, not a rate.
         "You've hit your weekly limit · resets Dec 1, 6pm (UTC)",
         "You've hit your session limit · resets 9pm (UTC)",
+        "codex exec rc=1: You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage",
     ],
 )
 def test_quota_limited(text: str) -> None:
