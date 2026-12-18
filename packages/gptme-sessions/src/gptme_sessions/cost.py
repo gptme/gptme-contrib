@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
+from .record import normalize_model
 from .session_identity import id_format
 from .session_rows import report_rows
 
@@ -148,12 +149,8 @@ def _subagent_usage_by_model(record: "SessionRecord") -> dict[str, object] | Non
     return None
 
 
-def price_subagent_usage(record: "SessionRecord") -> float | None:
-    """Price ``subagent_usage_by_model`` from token usage, ignoring ``cost_usd``.
-
-    ``estimate_subagent_cost`` returns ``0.0`` when a harness-reported total
-    already includes children, so it is the wrong key for ranking fan-out
-    spend. This function always prices the split.
+def price_subagent_usage_by_model(record: "SessionRecord") -> dict[str, float] | None:
+    """Price each model in ``subagent_usage_by_model``, ignoring ``cost_usd``.
 
     Returns ``None`` when there is no per-model split or any child model
     cannot be priced. A partial sum would silently understate fan-out sessions.
@@ -161,7 +158,7 @@ def price_subagent_usage(record: "SessionRecord") -> float | None:
     usage_by_model = _subagent_usage_by_model(record)
     if usage_by_model is None:
         return None
-    total = 0.0
+    priced: dict[str, float] = {}
     for model, usage in usage_by_model.items():
         if not isinstance(usage, dict):
             return None
@@ -177,8 +174,24 @@ def price_subagent_usage(record: "SessionRecord") -> float | None:
         )
         if price is None:
             return None
-        total += price
-    return total
+        priced[model] = priced.get(model, 0.0) + price
+    return priced
+
+
+def price_subagent_usage(record: "SessionRecord") -> float | None:
+    """Price ``subagent_usage_by_model`` from token usage, ignoring ``cost_usd``.
+
+    ``estimate_subagent_cost`` returns ``0.0`` when a harness-reported total
+    already includes children, so it is the wrong key for ranking fan-out
+    spend. This function always prices the split.
+
+    Returns ``None`` when there is no per-model split or any child model
+    cannot be priced. A partial sum would silently understate fan-out sessions.
+    """
+    priced = price_subagent_usage_by_model(record)
+    if priced is None:
+        return None
+    return sum(priced.values())
 
 
 def estimate_subagent_cost(record: "SessionRecord") -> float | None:
@@ -309,9 +322,16 @@ def analyze_costs(
         total_cost += cost
         priced_count += 1
         by_model[model_key].count += 1
-        by_model[model_key].total_cost += cost
         by_day[day_key].count += 1
         by_day[day_key].total_cost += cost
+        if record.cost_usd is not None:
+            # Harness total already includes children; do not re-attribute.
+            by_model[model_key].total_cost += cost
+        else:
+            by_model[model_key].total_cost += own
+            for child_model, child_cost in (price_subagent_usage_by_model(record) or {}).items():
+                child_key = normalize_model(child_model) or child_model
+                by_model[child_key].total_cost += child_cost
 
     return CostSummary(
         session_count=len(records),

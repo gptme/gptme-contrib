@@ -1142,7 +1142,10 @@ def _add_usage_by_model(
     for key, value in split.items():
         if value:
             bucket[key] = bucket.get(key, 0) + value
-    if not any(split[k] for k in ("input_tokens", "output_tokens")) and total_tokens:
+    # Blended token_count is only for extractors with no typed split at all.
+    # Cache-only children already have cache_* keys; adding total_tokens too
+    # would make _price_usage charge both.
+    if not any(split.values()) and total_tokens:
         bucket["token_count"] = bucket.get("token_count", 0) + total_tokens
 
 

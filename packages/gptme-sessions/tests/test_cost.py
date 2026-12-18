@@ -407,3 +407,33 @@ class TestSubagentCost:
             priced = price_subagent_usage(record)
         assert priced is not None
         assert abs(priced - 0.0063) < 1e-9
+
+    def test_analyze_costs_attributes_child_spend_to_child_models(self):
+        """Estimated fan-out spend belongs on the child's model, not the parent."""
+        record = _fan_out_record()
+        with (
+            patch(
+                "gptme_sessions.cost.estimate_record_cost",
+                side_effect=lambda r: r.input_tokens * 1e-5,
+            ),
+            patch("gptme_sessions.cost._price_usage", side_effect=self._price),
+        ):
+            summary = analyze_costs([record])
+        assert abs(summary.by_model["sonnet"].total_cost - 0.01) < 1e-9
+        assert summary.by_model["sonnet"].count == 1
+        assert abs(summary.by_model["haiku"].total_cost - 0.0025) < 1e-9
+        assert summary.by_model["haiku"].count == 0
+        assert abs(summary.by_model["opus"].total_cost - 0.0038) < 1e-9
+        assert summary.by_model["opus"].count == 0
+        total_from_models = sum(s.total_cost for s in summary.by_model.values())
+        assert abs(total_from_models - summary.total_cost) < 1e-9
+
+    def test_analyze_costs_reported_total_stays_on_parent_model(self):
+        """Harness cost_usd already includes children; do not re-split by_model."""
+        record = _fan_out_record(cost_usd=1.5)
+        with patch("gptme_sessions.cost._price_usage", side_effect=self._price):
+            summary = analyze_costs([record])
+        assert abs(summary.by_model["sonnet"].total_cost - 1.5) < 1e-9
+        assert summary.by_model["sonnet"].count == 1
+        assert "haiku" not in summary.by_model
+        assert "opus" not in summary.by_model

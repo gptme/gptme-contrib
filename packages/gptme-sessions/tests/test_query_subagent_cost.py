@@ -56,3 +56,32 @@ def test_query_sort_subagent_cost_ignores_reported_total(tmp_path: Path) -> None
     assert result.exit_code == 0
     names = [row["session_name"] for row in json.loads(result.output)]
     assert names == ["expensive-fanout", "cheap-fanout"]
+
+
+def test_query_stats_honors_min_subagents(tmp_path: Path) -> None:
+    """query --stats must apply --min-subagents before aggregating."""
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(harness="claude-code", model="opus", session_name="solo"))
+    store.append(
+        SessionRecord(
+            harness="claude-code",
+            model="opus",
+            session_name="one-child",
+            subagent_summary={"subagents_total": 1},
+        )
+    )
+    store.append(
+        SessionRecord(
+            harness="claude-code",
+            model="opus",
+            session_name="fanout",
+            subagent_summary={"subagents_total": 3},
+        )
+    )
+    result = CliRunner().invoke(
+        cli,
+        ["--sessions-dir", str(tmp_path), "query", "--stats", "--json", "--min-subagents", "2"],
+    )
+    assert result.exit_code == 0
+    stats = json.loads(result.output)
+    assert stats["total"] == 1

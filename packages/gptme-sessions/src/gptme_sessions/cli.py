@@ -991,23 +991,6 @@ def query(
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     since_days = _parse_since(since)
 
-    if show_stats:
-        records = store.query(
-            model=model,
-            run_type=run_type,
-            category=category,
-            harness=harness,
-            outcome=outcome,
-            since_days=since_days,
-            project=project,
-        )
-        s = store.stats(records)
-        if as_json:
-            click.echo(json.dumps(s, indent=2))
-        else:
-            format_stats(s)
-        return
-
     records = store.query(
         model=model,
         run_type=run_type,
@@ -1019,6 +1002,13 @@ def query(
     )
     if min_subagents is not None:
         records = [r for r in records if _subagent_count(r) >= min_subagents]
+    if show_stats:
+        s = store.stats(records)
+        if as_json:
+            click.echo(json.dumps(s, indent=2))
+        else:
+            format_stats(s)
+        return
     if sort_by == "subagents":
         records = sorted(records, key=_subagent_count, reverse=True)
     elif sort_by == "subagent_cost":
