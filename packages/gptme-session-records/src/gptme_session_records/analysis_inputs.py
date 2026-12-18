@@ -7,8 +7,8 @@ from collections.abc import Callable, Iterable, Iterator
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import discovery
-from .transcript_source import read_transcript_source
+from gptme_sessions import discovery
+from gptme_sessions.transcript_source import read_transcript_source
 
 DISCOVER: dict[str, Callable[[date, date], list[Path]]] = {
     "gptme": discovery.discover_gptme_sessions,

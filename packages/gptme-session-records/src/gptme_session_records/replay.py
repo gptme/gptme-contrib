@@ -9,7 +9,7 @@ from typing import Literal
 
 from .record import SessionRecord
 from .store import SessionStore
-from .transcript import NormalizedMessage, SessionTranscript, read_transcript
+from gptme_sessions.transcript import NormalizedMessage, SessionTranscript, read_transcript
 
 ToolResultsMode = Literal["summary", "full", "hide"]
 logger = logging.getLogger(__name__)

@@ -8,9 +8,9 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from .agy import is_agy_wrapper_meta
-from .transcript import _is_injected_context
-from .transcript_source import (
+from gptme_sessions.agy import is_agy_wrapper_meta
+from gptme_sessions.transcript import _is_injected_context
+from gptme_sessions.transcript_source import (
     claude_injected,
     codex_source,
     gptme_parts,

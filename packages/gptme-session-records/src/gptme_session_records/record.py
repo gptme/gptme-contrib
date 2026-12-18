@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .agy import native_full_companion
+from gptme_sessions.agy import native_full_companion
 from .deliverables import looks_like_sha
 
 # Harm category taxonomy (idea #191 — ESRRSim-inspired, 7×~3 subcategories).

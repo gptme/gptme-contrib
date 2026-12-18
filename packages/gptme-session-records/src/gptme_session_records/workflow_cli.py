@@ -23,7 +23,7 @@ import click
 
 from .analysis_inputs import DISCOVER, discover_paths, selected_inputs
 from .prompts import read_prompts
-from .search import strip_controls
+from gptme_sessions.search import strip_controls
 
 COMMAND = re.compile(r"<command-name>/?([\w:.-]+)</command-name>")
 

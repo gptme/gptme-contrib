@@ -9,7 +9,7 @@ lock timestamps, or PIDs.
 Usage::
 
     from gptme_sessions.export_record import CompletedRunExport, RunExportFilter
-    from gptme_sessions.store import SessionStore
+    from .store import SessionStore
 
     store = SessionStore.load()
     filt = RunExportFilter(min_duration_seconds=60, run_types=["autonomous", "project-monitoring"])
@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from gptme_sessions.record import SessionRecord
-    from gptme_sessions.store import SessionStore
+    from .record import SessionRecord
+    from .store import SessionStore
 
 # Canonical run-type labels understood by both Calendar and Sheet sinks.
 # Extend here when new session categories emerge — never in the sinks.
@@ -252,7 +252,7 @@ def build_export_feed(
         All ``CompletedRunExport`` records, eligible and ineligible.
         Callers should filter on ``export.eligible`` before forwarding to sinks.
     """
-    from gptme_sessions.store import SessionStore  # noqa: PLC0415 (avoid circular at module level)
+    from .store import SessionStore  # noqa: PLC0415 (avoid circular at module level)
 
     if store is None:
         store = SessionStore(sessions_dir=store_path)

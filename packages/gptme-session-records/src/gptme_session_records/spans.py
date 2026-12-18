@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .cc_usage import CCUsage
+from gptme_sessions.cc_usage import CCUsage
 
 if TYPE_CHECKING:
     pass  # avoid circular import; subagent_record_files imported lazily
@@ -502,7 +502,7 @@ def extract_spans_from_cc_jsonl(
 
     if include_subagents:
         # Lazy import to avoid circular dependency (transcript → signals → spans).
-        from .transcript import subagent_record_files  # noqa: PLC0415
+        from gptme_sessions.transcript import subagent_record_files  # noqa: PLC0415
 
         for child_path in subagent_record_files(path):
             # Read depth and agentType from the .meta.json sidecar.

@@ -972,7 +972,7 @@ def _scan_generic(records: list[dict[str, Any]]) -> TranscriptScan:
 
 def _scan_agy(records: list[dict[str, Any]]) -> TranscriptScan:
     """Scan an Antigravity CLI (``agy``) trajectory (native step log or wrapper)."""
-    from .agy import (
+    from gptme_sessions.agy import (
         AGY_WRITE_TOOLS,
         _unquote_agy_arg,
         extract_agy_child_spawns,
@@ -1065,7 +1065,7 @@ def _scan_agy(records: list[dict[str, Any]]) -> TranscriptScan:
 
 def scan_records(records: list[dict[str, Any]], harness: str | None) -> TranscriptScan:
     """Scan one transcript according to harness."""
-    from .agy import is_agy_records
+    from gptme_sessions.agy import is_agy_records
 
     if harness == "codex":
         return _scan_codex(records)
@@ -1088,7 +1088,7 @@ def scan_records(records: list[dict[str, Any]], harness: str | None) -> Transcri
 
 def _child_tokens(records: list[dict[str, Any]], harness: str | None) -> int:
     try:
-        from .agy import extract_usage_agy, is_agy_records
+        from gptme_sessions.agy import extract_usage_agy, is_agy_records
         from .signals import extract_usage_cc, extract_usage_codex, extract_usage_gptme
     except Exception:
         return 0

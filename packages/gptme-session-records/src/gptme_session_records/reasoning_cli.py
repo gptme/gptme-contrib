@@ -14,7 +14,7 @@ import click
 
 from .analysis_inputs import DISCOVER, discover_paths, selected_inputs
 from .reasoning import Observation, read_observations
-from .search import strip_controls
+from gptme_sessions.search import strip_controls
 
 # Deliberately small, auditable English dictionaries. These name kinds of
 # language, not inferred feelings or the actual safety of an action.

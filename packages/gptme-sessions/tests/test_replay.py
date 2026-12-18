@@ -193,7 +193,7 @@ def test_replay_logs_when_existing_path_wins_over_session_id_prefix(
     )
 
     monkeypatch.chdir(tmp_path)
-    with caplog.at_level(logging.DEBUG, logger="gptme_sessions.replay"):
+    with caplog.at_level(logging.DEBUG, logger="gptme_session_records.replay"):
         transcript = resolve_replay_target("abcd1234", sessions_dir=sessions_dir)
 
     assert transcript.trajectory_path == str(shadow_path.resolve())
