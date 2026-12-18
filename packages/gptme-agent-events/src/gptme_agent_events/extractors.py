@@ -442,6 +442,8 @@ def _unwrap_settled(block: Any) -> list[Any]:
     Parallel cells print one entry per block, or all of them as one array.
     Scripts can print such wrappers too, so only values with the keys of a
     Codex result are unwrapped; any other block is returned unchanged.
+    A rejected sibling is left as-is so ``_codex_decode`` can count it as a
+    failure rather than skipping it.
     """
     try:
         data = json.loads(block["text"] if isinstance(block, dict) else block)
@@ -483,6 +485,16 @@ def _codex_decode(out: Any) -> tuple[int | None, bool, str, set[str]]:
             data = json.loads(text)
         except ValueError:
             data = None
+        if isinstance(data, dict) and data.get("status") == "rejected" and "reason" in data:
+            # Promise.allSettled rejection: the exec threw (sandbox, timeout,
+            # tool error). Count as failure so a sibling exit 0 cannot publish
+            # a push/commit that never ran. Require `reason`, matching
+            # aw-watcher-agent: a bare `{"status":"rejected"}` is not a throw.
+            if code in (None, 0):
+                code = 1
+            reason = data["reason"]
+            texts.append(reason if isinstance(reason, str) else json.dumps(reason))
+            continue
         raw_code = None
         status_text = text
         if isinstance(data, dict) and any(

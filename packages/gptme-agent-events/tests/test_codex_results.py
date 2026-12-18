@@ -529,8 +529,37 @@ def test_structured_stdout_without_status_cannot_invent_status(ex, stdout):
 @pytest.mark.parametrize("as_array", [False, True])
 def test_promise_all_settled_results_carry_status(values, expected, as_array):
     entries = [{"status": "fulfilled", "value": v} for v in values]
-    entries.append({"status": "rejected", "reason": "x"})
+    # Rejected without `reason` is not a Codex allSettled throw (aw-watcher-agent
+    # ignores it too). A throw with `reason` is tested separately: it is a failure.
+    entries.append({"status": "rejected"})
     texts = [json.dumps(entries)] if as_array else [json.dumps(e) for e in entries]
     out = [{"type": "input_text", "text": t} for t in ["Script completed\nOutput:\n", *texts]]
     code, running, _, handles = _codex_decode(out)
     assert (code, running, handles) == expected
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+def test_rejected_allsettled_sibling_is_failure(as_array):
+    """A rejected exec beside exit 0 must not decode as success (review P1 7b4957235ba4)."""
+    ok = {"chunk_id": "a", "exit_code": 0, "output": "x"}
+    entries = [
+        {"status": "fulfilled", "value": ok},
+        {"status": "rejected", "reason": "sandbox denied git push"},
+    ]
+    texts = [json.dumps(entries)] if as_array else [json.dumps(e) for e in entries]
+    out = [{"type": "input_text", "text": t} for t in ["Script completed\nOutput:\n", *texts]]
+    code, running, _, handles = _codex_decode(out)
+    assert code not in (None, 0)
+    assert running is False
+    assert handles == set()
+
+
+def test_rejected_allsettled_sibling_does_not_publish_push(ex):
+    """A push that never ran must not land because a sibling git status exited 0."""
+    ex.feed(call(cmd="git commit -m x; git push"))
+    ok = {"chunk_id": "a", "exit_code": 0, "output": "[main abc1234] x\n"}
+    entries = [
+        {"status": "fulfilled", "value": ok},
+        {"status": "rejected", "reason": "sandbox denied git push"},
+    ]
+    assert kinds(ex.feed(result(blocks=[json.dumps(entries)]))) == ["error"]
