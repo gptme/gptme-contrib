@@ -443,7 +443,9 @@ def _unwrap_settled(block: Any) -> list[Any]:
     Scripts can print such wrappers too, so only values with the keys of a
     Codex result are unwrapped; any other block is returned unchanged.
     A rejected sibling is left as-is so ``_codex_decode`` can count it as a
-    failure rather than skipping it.
+    failure rather than skipping it. Rejected-with-reason also counts as a
+    Codex allSettled entry so an all-rejected array is split — otherwise
+    ``_codex_decode`` sees a list and the throw is dropped.
     """
     try:
         data = json.loads(block["text"] if isinstance(block, dict) else block)
@@ -458,6 +460,8 @@ def _unwrap_settled(block: Any) -> list[Any]:
             if isinstance(value, dict) and "chunk_id" in value and "output" in value:
                 entry = value
                 found = True
+        elif isinstance(entry, dict) and entry.get("status") == "rejected" and "reason" in entry:
+            found = True
         unwrapped.append(entry)
     return unwrapped if found else [block]
 

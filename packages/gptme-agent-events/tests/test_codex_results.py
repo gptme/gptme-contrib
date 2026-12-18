@@ -563,3 +563,27 @@ def test_rejected_allsettled_sibling_does_not_publish_push(ex):
         {"status": "rejected", "reason": "sandbox denied git push"},
     ]
     assert kinds(ex.feed(result(blocks=[json.dumps(entries)]))) == ["error"]
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+def test_rejected_allsettled_only_is_failure(as_array):
+    """All-rejected cells must still decode as failure, including array form (review P2 c39592e3bae4)."""
+    entries = [{"status": "rejected", "reason": "sandbox denied git push"}]
+    texts = [json.dumps(entries)] if as_array else [json.dumps(e) for e in entries]
+    out = [{"type": "input_text", "text": t} for t in ["Script completed\nOutput:\n", *texts]]
+    code, running, _, handles = _codex_decode(out)
+    assert code not in (None, 0)
+    assert running is False
+    assert handles == set()
+
+
+def test_rejected_allsettled_only_emits_error(ex):
+    """An all-rejected array must emit error, not drop the call (review P2 c39592e3bae4)."""
+    ex.feed(call(cmd="git push"))
+    entries = [{"status": "rejected", "reason": "sandbox denied git push"}]
+    blocks = [
+        "Script completed\nWall time 0.1 seconds\nOutput:\n",
+        json.dumps(entries),
+    ]
+    assert kinds(ex.feed(result(blocks=blocks))) == ["error"]
+    assert not ex.has_open_calls
