@@ -1,0 +1,163 @@
+"""A reboot or a killed run must not cost a full re-read or a manual repair."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from gptme_sessions import session_index
+from gptme_sessions.session_index import (
+    SessionIndexError,
+    build_index,
+    indexed_fingerprints,
+    search_index,
+    source_fingerprint,
+)
+
+
+def _log(tmp_path: Path, word: str = "zeppelin") -> Path:
+    log = tmp_path / "logs" / "2026-12-18-test" / "conversation.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        json.dumps({"role": "user", "content": word, "timestamp": "2026-12-18T00:00:00+00:00"})
+        + "\n"
+    )
+    return log
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    seen: list[Path] = []
+    real = session_index.read_transcript
+    monkeypatch.setattr(session_index, "read_transcript", lambda p: (seen.append(p), real(p))[1])
+    return seen
+
+
+def _renumber_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every later stat in the index report another device number."""
+    monkeypatch.setattr(session_index, "_stat_id", lambda st: f"{st.st_dev + 1}:{st.st_ino}")
+
+
+@pytest.mark.parametrize("companion", [False, True])
+def test_new_device_number_alone_is_not_a_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reads: list[Path], companion: bool
+) -> None:
+    log = _log(tmp_path)
+    if companion:
+        full = tmp_path / "full.jsonl"
+        full.write_text("{}\n")
+        monkeypatch.setattr(session_index, "native_full_companion", lambda _: full)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    reads.clear()
+
+    _renumber_device(monkeypatch)
+    stats = build_index(db, paths=[log])
+
+    assert (stats.indexed, stats.unchanged, reads) == (0, 1, [])
+    # The row now carries the new identity, so receipts and scoped reads work.
+    current = source_fingerprint(log)
+    assert indexed_fingerprints(db) == {str(log): current}
+    assert search_index("zeppelin", path=db, sources={log: current}).results
+
+
+@pytest.mark.parametrize("change", ["inode", "mtime", "size"])
+def test_real_change_under_a_new_device_number_is_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reads: list[Path], change: str
+) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    reads.clear()
+    before = log.stat()
+    if change == "inode":
+        tmp = log.with_name("tmp")
+        shutil.copyfile(log, tmp)
+        os.replace(tmp, log)
+    elif change == "size":
+        with log.open("a") as fh:
+            fh.write("\n")
+    mtime = before.st_mtime_ns + (1_000_000_000 if change == "mtime" else 0)
+    os.utime(log, ns=(before.st_atime_ns, mtime))
+
+    _renumber_device(monkeypatch)
+    assert build_index(db, paths=[log]).indexed == 1
+    assert reads == [log]
+
+
+def _interrupt_checkpoint(db: Path, write) -> None:
+    """Leave *db* as a process killed during a WAL checkpoint would.
+
+    A checkpoint copies pages in page order, so page 1 (which holds the new
+    database size) lands before the pages that extend the file.
+    """
+    crashed = db.with_name("crashed.db")
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        write(conn)
+        conn.commit()
+        shutil.copyfile(db, crashed)
+        wal = Path(f"{db}-wal").read_bytes()
+    page_size = int.from_bytes(wal[8:12], "big")
+    page_one = None
+    for offset in range(32, len(wal), 24 + page_size):
+        if int.from_bytes(wal[offset : offset + 4], "big") == 1:
+            page_one = wal[offset + 24 : offset + 24 + page_size]
+    assert page_one is not None
+    with crashed.open("r+b") as fh:
+        fh.write(page_one)
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db}{suffix}").unlink(missing_ok=True)
+    os.replace(crashed, db)
+    Path(f"{db}-wal").write_bytes(wal)
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+        with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+
+
+def test_run_killed_during_checkpoint_is_recovered_by_the_next(
+    tmp_path: Path, reads: list[Path]
+) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+    build_index(db, paths=[log])
+    reads.clear()
+    _interrupt_checkpoint(
+        db,
+        lambda conn: conn.executemany(
+            "INSERT INTO meta VALUES (?, ?)", [(f"k{i}", "x" * 500) for i in range(200)]
+        ),
+    )
+
+    stats = build_index(db, paths=[log])
+
+    assert (stats.unchanged, reads) == (1, [])
+    assert search_index("zeppelin", path=db).results
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM meta WHERE key LIKE 'k%'").fetchone() == (200,)
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_unrelated_wal_database_is_still_refused_and_kept(tmp_path: Path, rebuild: bool) -> None:
+    log = _log(tmp_path)
+    db = tmp_path / "index.db"
+
+    def write(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE precious (value TEXT)")
+        conn.executemany("INSERT INTO precious VALUES (?)", [("x" * 500,)] * 200)
+
+    _interrupt_checkpoint(db, write)
+    files = (db, Path(f"{db}-wal"))
+    before = [f.read_bytes() for f in files]
+
+    with pytest.raises(SessionIndexError, match="refusing to overwrite"):
+        build_index(db, paths=[log], rebuild=rebuild)
+    assert [f.read_bytes() for f in files] == before

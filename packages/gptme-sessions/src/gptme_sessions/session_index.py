@@ -243,6 +243,24 @@ def _stored_version(conn: sqlite3.Connection) -> int | None:
     return int(row[0]) if row else None
 
 
+def _probe_uri(path: Path) -> str:
+    """Read-only URI for inspecting an existing file before touching it.
+
+    ``immutable`` also keeps SQLite away from unrelated sidecars, but it ignores
+    the WAL. A run killed during a checkpoint leaves a main file that is only
+    consistent together with its WAL, so a WAL-mode database must be read with it.
+    """
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    with path.open("rb") as fh:
+        header = fh.read(20)
+    wal = path.with_name(path.name + "-wal")
+    # Header byte 19 is the read format version; 2 means WAL.
+    wal_mode = header.startswith(b"SQLite format 3\0") and header[19:20] == b"\x02"
+    if wal_mode and wal.exists() and wal.stat().st_size > 0:
+        return uri
+    return f"{uri}&immutable=1"
+
+
 def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     """Open the index for writing; caller holds the writer lock.
 
@@ -254,10 +272,7 @@ def _open_writer(path: Path, rebuild: bool) -> sqlite3.Connection:
     version = None
     if path.exists():
         try:
-            # immutable also prevents SQLite from touching unrelated sidecars.
-            with closing(
-                sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
-            ) as probe:
+            with closing(sqlite3.connect(_probe_uri(path), uri=True)) as probe:
                 version = _stored_version(probe)
                 tables = {
                     row[0]
@@ -396,23 +411,28 @@ def _source_fingerprint(source: Path) -> tuple[int, int]:
     A native agy log is read together with its full companion, so a rewrite of
     the companion alone must invalidate the indexed transcript.
     """
-    st = source.stat()
-    size = st.st_size
-    stamp = f"{st.st_mtime_ns}:{_stat_id(st)}"
+    stats = _source_stats(source)
+    return sum(st.st_size for st in stats), _metadata_token(stats, map(_stat_id, stats))
+
+
+def _source_stats(source: Path) -> list[os.stat_result]:
+    """Stat of the source, then of its agy companion if it has a readable one."""
+    stats = [source.stat()]
     companion = native_full_companion(source)
     if companion is not None:
         try:
-            cst = companion.stat()
+            stats.append(companion.stat())
         except OSError:
             pass
-        else:
-            size += cst.st_size
-            stamp += f":{cst.st_mtime_ns}:{_stat_id(cst)}"
+    return stats
+
+
+def _metadata_token(stats: Iterable[os.stat_result], ids: Iterable[str]) -> int:
     # Keep the two-integer receipt shape, but bind it to file identity too.
     # Otherwise an old receipt becomes valid again after an atomic rewrite and
     # rebuild with the same size/mtime, silently changing citation coordinates.
-    token = int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
-    return size, token
+    stamp = ":".join(f"{st.st_mtime_ns}:{file_id}" for st, file_id in zip(stats, ids))
+    return int.from_bytes(hashlib.blake2b(stamp.encode(), digest_size=8).digest(), "big") >> 1
 
 
 def _stat_id(st: os.stat_result) -> str:
@@ -428,14 +448,26 @@ def _source_identity(source: Path) -> str:
     timestamp tick keeps (size, mtime_ns), so the inode is what reveals it.
     Fingerprint receipts also include this identity in their metadata token.
     """
-    ident = _stat_id(source.stat())
-    companion = native_full_companion(source)
-    if companion is not None:
-        try:
-            ident += "|" + _stat_id(companion.stat())
-        except OSError:
-            pass
-    return ident
+    return "|".join(map(_stat_id, _source_stats(source)))
+
+
+def _only_device_changed(source: Path, stored: tuple[int, int, str | None]) -> bool:
+    """Whether a stored ``(size, token, file_id)`` differs only in device number.
+
+    Device numbers are assigned at mount time, so a reboot can renumber a whole
+    filesystem. Recomputing the token with the stored device numbers proves that
+    the size, mtime and inode still match.
+    """
+    size, token, file_id = stored
+    if file_id is None:
+        return False
+    stats = _source_stats(source)
+    ids = file_id.split("|")
+    return (
+        [i.rpartition(":")[2] for i in ids] == [str(st.st_ino) for st in stats]
+        and size == sum(st.st_size for st in stats)
+        and token == _metadata_token(stats, ids)
+    )
 
 
 # ``--root`` harness names that differ from their ``_DISCOVERERS`` key.
@@ -631,7 +663,7 @@ def build_index(
 ) -> BuildStats:
     """Bring the index up to date with the trajectories on disk.
 
-    Only files whose size or mtime changed are re-read. Sessions whose
+    Only files whose size, mtime or inode changed are re-read. Sessions whose
     trajectory no longer exists are dropped, so the result equals a rebuild.
     """
     began = time.monotonic()
@@ -668,10 +700,17 @@ def build_index(
                 file_id: str | None = _source_identity(source)
             except OSError:
                 file_id = None
-            if known.get(str(source)) == (size, mtime_ns, file_id):
+            stored = known.get(str(source))
+            if stored == (size, mtime_ns, file_id):
                 stats.unchanged += 1
             else:
-                if _index_file(conn, source, size, mtime_ns, file_id=file_id):
+                if stored and file_id and _only_device_changed(source, stored):
+                    conn.execute(
+                        "UPDATE files SET mtime_ns = ?, file_id = ? WHERE path = ?",
+                        (mtime_ns, file_id, str(source)),
+                    )
+                    stats.unchanged += 1
+                elif _index_file(conn, source, size, mtime_ns, file_id=file_id):
                     stats.indexed += 1
                 else:
                     stats.failed += 1
