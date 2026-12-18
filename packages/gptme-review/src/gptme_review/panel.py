@@ -346,7 +346,7 @@ def _codex_notice_error(rc: int, stderr: str, notice: str) -> ReviewError:
     tail = " ".join(stderr.split())
     if room < 0:
         return ReviewError((head + _one_line(notice))[:budget])
-    primary = tail[-room:] if len(tail) > room else tail
+    primary = tail[len(tail) - room :] if len(tail) > room else tail
     return ReviewError(head + primary + suffix)
 
 

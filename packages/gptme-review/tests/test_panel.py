@@ -379,6 +379,28 @@ class TestTransports:
         assert "approval_policy" in row["error"]
         assert len(row["error"]) <= 300
 
+    @pytest.mark.parametrize("notice_length", [248, 249, 250])
+    @pytest.mark.parametrize("rc", [0, 1])
+    def test_codex_notice_at_stderr_budget_boundary(
+        self, monkeypatch, notice_length, rc
+    ):
+        # Exercise codex_transport through its caller, including rc=0 without
+        # an agent message. These lengths leave one, zero, or negative room.
+        notice = "n" * notice_length
+        stdout = json.dumps({"type": "error", "message": notice})
+        monkeypatch.setattr(
+            panel,
+            "_run_bounded",
+            lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, rc, stdout, CODEX_APPROVAL_ADVICE * 10
+            ),
+        )
+        res = panel.run_reviewer(CODEX_SOL, "p", prices=PRICES)
+        assert not res.ok
+        assert len(res.error) <= 300
+        assert notice in res.error
+        assert res.row()["error"] == res.error
+
     def test_claude_is_toolless_hookless_and_reports_list_cost(self, monkeypatch):
         payload = {
             "result": "ok",
