@@ -126,24 +126,70 @@ def _read_proc_table() -> list[Proc]:
     return procs
 
 
-def _read_ps_table() -> list[Proc]:
-    try:
-        out = subprocess.run(
-            ["ps", "-eo", "pid=,ppid=,etimes=,args="], capture_output=True, text=True, timeout=10
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    now = time.time()
-    procs = []
+class ProcessTableError(RuntimeError):
+    """Raised when the process table cannot be read (no /proc, and ``ps`` failed)."""
+
+
+def _parse_etime(value: str) -> int:
+    """Parse BSD/macOS ``etime`` (``[[dd-]hh:]mm:ss``) into elapsed seconds."""
+    days = 0
+    rest = value.strip()
+    if "-" in rest:
+        day_s, rest = rest.split("-", 1)
+        days = int(day_s)
+    parts = rest.split(":")
+    if len(parts) == 2:
+        hours, minutes, seconds = 0, int(parts[0]), int(parts[1])
+    elif len(parts) == 3:
+        hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
+    else:
+        raise ValueError(f"unrecognized etime: {value!r}")
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _parse_ps_rows(out: str, now: float, elapsed_kind: str) -> list[Proc]:
+    procs: list[Proc] = []
     for line in out.splitlines():
         parts = line.split(None, 3)
         if len(parts) < 4 or not parts[0].isdigit():
             continue
         try:
-            procs.append(Proc(int(parts[0]), int(parts[1]), parts[3].split(), now - int(parts[2])))
+            elapsed = int(parts[2]) if elapsed_kind == "etimes" else _parse_etime(parts[2])
+            procs.append(Proc(int(parts[0]), int(parts[1]), parts[3].split(), now - elapsed))
         except ValueError:
             continue
     return procs
+
+
+def _read_ps_table() -> list[Proc]:
+    """Fallback process table for hosts without ``/proc`` (macOS, BSD).
+
+    Linux procps-ng understands ``etimes`` (seconds). BSD/macOS ``ps`` only
+    has ``etime`` (``[[dd-]hh:]mm:ss``). Try both; if neither produces a
+    table, raise so the CLI does not silently report ``sessions: 0``.
+    """
+    now = time.time()
+    errors: list[str] = []
+    for kind in ("etimes", "etime"):
+        try:
+            result = subprocess.run(
+                ["ps", "-eo", f"pid=,ppid=,{kind}=,args="],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{kind}: {exc}")
+            continue
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip().splitlines()
+            errors.append(f"{kind}: {err[0] if err else f'exit {result.returncode}'}")
+            continue
+        procs = _parse_ps_rows(result.stdout, now, kind)
+        if procs:
+            return procs
+        errors.append(f"{kind}: empty table")
+    raise ProcessTableError("could not read process table via ps (" + "; ".join(errors) + ")")
 
 
 # -- harness classification ---------------------------------------------------
@@ -405,27 +451,53 @@ def find_active_sessions(
             cur = by_pid.get(cur.ppid)
         return None
 
+    def is_shim(pid: int) -> bool:
+        parent = agent_ancestor(pid)
+        child = by_pid.get(pid)
+        if parent is None or child is None:
+            return False
+        return (
+            kind.get(parent) == kind.get(pid)
+            and child.ppid == parent
+            and _is_shim_reexec(by_pid[parent], child)
+        )
+
+    def top_row_pid(pid: int) -> int | None:
+        """Nearest kept (non-shim) agent ancestor that became a top-level row."""
+        seen: set[int] = set()
+        cur = pid
+        while cur not in seen:
+            seen.add(cur)
+            parent = agent_ancestor(cur)
+            if parent is None:
+                return None
+            if parent in rows:
+                return parent
+            cur = parent
+        return None
+
     rows: dict[int, tuple[ActiveSession, Path | None]] = {}
-    children: dict[int, list[Proc]] = {}
     for p in procs:
         harness = kind[p.pid]
-        if not harness:
+        if not harness or is_shim(p.pid):
             continue
-        parent = agent_ancestor(p.pid)
-        if parent is not None:
-            if (
-                kind[parent] == harness
-                and by_pid[p.pid].ppid == parent
-                and _is_shim_reexec(by_pid[parent], p)
-            ):
-                continue  # launcher shim re-exec'ing itself: same session
-            children.setdefault(parent, []).append(p)
+        if agent_ancestor(p.pid) is not None:
             continue
         if harnesses and harness not in harnesses:
             continue
         rows[p.pid] = _describe(p, harness)
 
     panes = _tmux_panes()
+    nested: dict[int, list[Proc]] = {}
+    for p in procs:
+        harness = kind[p.pid]
+        if not harness or p.pid in rows or is_shim(p.pid):
+            continue
+        top = top_row_pid(p.pid)
+        if top is None:
+            continue
+        nested.setdefault(top, []).append(p)
+
     for pid, (row, traj) in rows.items():
         sid = pid
         while sid in by_pid and sid not in panes:
@@ -433,7 +505,7 @@ def find_active_sessions(
         row.tmux_pane = panes.get(sid)
         if row.harness == "claude-code":
             row.subagents.extend(_active_cc_subagents(traj, window, now))
-        for child in children.get(pid, []):
+        for child in nested.get(pid, []):
             ch = kind[child.pid]
             if ch is None:
                 continue
@@ -449,11 +521,20 @@ def find_active_sessions(
                 }
             )
 
+    scanner_pids: set[int] = set()
+    cur_pid: int | None = os.getpid()
+    seen_scan: set[int] = set()
+    while cur_pid is not None and cur_pid not in seen_scan:
+        seen_scan.add(cur_pid)
+        scanner_pids.add(cur_pid)
+        proc = by_pid.get(cur_pid)
+        cur_pid = proc.ppid if proc is not None else None
+
     waiting = []
     if waiting_patterns:
         regexes = [re.compile(p) for p in waiting_patterns]
         for p in procs:
-            if kind[p.pid]:
+            if kind[p.pid] or p.pid in scanner_pids:
                 continue
             cmd = " ".join(p.argv)
             if any(r.search(cmd) for r in regexes):
