@@ -55,6 +55,33 @@ async def _connected(mp: pytest.MonkeyPatch, cfg: SessionConfig | None = None):
     return client, ws
 
 
+def _audio(seconds: float, *, loud: bool) -> dict:
+    """One output frame of 24 kHz pcm16."""
+    sample = b"\x00\x10" if loud else b"\x05\x00"
+    pcm = sample * int(24000 * seconds)
+    return {
+        "type": "session.output_audio.delta",
+        "delta": base64.b64encode(pcm).decode(),
+    }
+
+
+def _said(text: str) -> dict:
+    return {"type": "session.output_transcript.delta", "delta": text}
+
+
+def _heard(text: str) -> dict:
+    return {"type": "session.input_transcript.delta", "delta": text}
+
+
+def _delegate(kind: str, **fields) -> dict:
+    return {"type": "response.event", "event": {"type": kind, **fields}}
+
+
+def _call(call_id: str, name: str) -> dict:
+    item = {"type": "function_call", "call_id": call_id, "name": name}
+    return _delegate("response.output_item.done", item=item)
+
+
 def test_session_start_replaces_session_update() -> None:
     async def _run() -> None:
         with pytest.MonkeyPatch.context() as mp:
@@ -100,6 +127,8 @@ def test_twilio_ulaw_maps_to_pcmu_and_tools_go_to_the_delegate() -> None:
             session = ws.sent[0]["session"]
             assert session["audio"]["format"] == {"type": "audio/pcmu", "rate": 8000}
             assert session["delegation"]["responses"] == {"model": "m", "tools": [tool]}
+            # The voice model is not shown the tools, so it is told about them.
+            assert "runs them for you: get_time." in session["instructions"]
             await client.disconnect()
 
     asyncio.run(_run())
@@ -193,11 +222,10 @@ def test_transcripts_are_segmented_by_turn() -> None:
             client.on_transcript = deltas.append
             client.on_speech_started = lambda: speech.append(True)
             ws.push({"type": "session.started", "session": {}})
-            for delta in (" Hi", " there"):
-                ws.push({"type": "session.input_transcript.delta", "delta": delta})
-            for delta in (" Hello", "."):
-                ws.push({"type": "session.output_transcript.delta", "delta": delta})
-            ws.push({"type": "session.input_transcript.delta", "delta": " Bye"})
+            for event in (_heard(" Hi"), _heard(" there"), _said(" Hello"), _said(".")):
+                ws.push(event)
+            ws.push(_audio(1.5, loud=True))
+            ws.push(_heard(" Bye"))
             await _settle()
             assert users == [("Hi there", "live_user_1")]
             assert ais == ["Hello."]
@@ -235,6 +263,148 @@ def test_unsupported_events_dropped_and_injected_text_becomes_commentary() -> No
             await client.disconnect()
 
     asyncio.run(_run())
+
+
+def test_reply_lifecycle_follows_the_audio_stream() -> None:
+    """Twilio's hangup needs reply start/end, and no audio between replies."""
+
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            log: list[str] = []
+            client.on_response_start = lambda: log.append("start")
+            client.on_response_end = lambda: log.append("end")
+            client.on_audio = lambda _pcm: log.append("audio")
+            client.on_speech_started = lambda: log.append("speech")
+            client.on_ai_transcript = log.append
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_audio(0.5, loud=False))  # silence between replies: dropped
+            ws.push(_heard(" Bye"))
+            ws.push(_said(" Goodbye."))
+            ws.push(_audio(0.5, loud=True))
+            ws.push(_audio(0.5, loud=False))  # a pause inside the reply
+            await _settle()
+            assert log == ["speech", "start", "audio", "audio"]
+            ws.push(_audio(0.5, loud=False))
+            ws.push(_audio(0.5, loud=False))
+            await _settle()
+            assert log[4:] == ["Goodbye.", "end"]
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_late_caller_words_extend_the_turn_instead_of_interrupting() -> None:
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            users: list[tuple[str, str]] = []
+            speech: list[bool] = []
+            client.on_user_transcript = lambda text, item_id: users.append(
+                (text, item_id)
+            )
+            client.on_speech_started = lambda: speech.append(True)
+            ws.push({"type": "session.started", "session": {}})
+            for event in (_heard(" Hang up"), _said(" Goodbye."), _heard(" now")):
+                ws.push(event)
+            await _settle()
+            assert users == [
+                ("Hang up", "live_user_1"),
+                ("Hang up now", "live_user_1"),
+            ]
+            assert len(speech) == 1
+
+            ws.push(_audio(1.5, loud=True))
+            ws.push(_heard(" Wait"))  # well into the reply: a real barge-in
+            await _settle()
+            assert len(speech) == 2
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("last_result", [{"ok": 1}, {"status": "dispatched"}])
+def test_parallel_calls_are_all_answered_before_one_continuation(last_result) -> None:
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            slow = asyncio.Event()
+
+            async def _on_call(name: str, _args: dict) -> dict:
+                if name == "subagent":
+                    await slow.wait()
+                    return last_result
+                return {"ok": 1}
+
+            client.on_function_call = _on_call
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_delegate("response.created"))
+            ws.push(_call("call_1", "workspace_search"))
+            ws.push(_call("call_2", "subagent"))
+            ws.push(_delegate("response.completed"))
+            await _settle()
+            # The fast call is answered, but its sibling is still open.
+            assert ws.types()[1:] == ["response.item.create"]
+            slow.set()
+            await _settle()
+            assert ws.types()[1:] == [
+                "response.item.create",
+                "response.item.create",
+                "response.create",
+            ]
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_rejected_continuation_does_not_block_later_tools() -> None:
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            client.on_function_call = lambda _name, _args: {"ok": 1}
+            ws.push({"type": "session.started", "session": {}})
+            for call_id in ("call_1", "call_2"):
+                ws.push(_delegate("response.created"))
+                ws.push(_call(call_id, "get_time"))
+                ws.push(_delegate("response.completed"))
+                await _settle()
+                ws.push({"type": "error", "error": {"message": "rejected"}})
+                await _settle()
+            assert ws.types().count("response.create") == 2
+            assert client._delegate_idle.is_set()
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_words_arriving_during_the_disconnect_drain_are_delivered() -> None:
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            users: list[str] = []
+            client.on_user_transcript = lambda text, _item_id: users.append(text)
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_heard(" Remind me"))
+            await _settle()
+            closing = asyncio.create_task(
+                client.disconnect(drain_timeout_seconds=1, idle_timeout_seconds=0.05)
+            )
+            await _settle()
+            ws.push(_heard(" tomorrow"))
+            await closing
+            assert users == ["Remind me tomorrow"]
+
+    asyncio.run(_run())
+
+
+def test_long_appends_are_split_not_cut() -> None:
+    text = " ".join(f"word{n}" for n in range(600))
+    events = GPTLiveClient._append_events("session.commentary.append", text)
+    assert len(events) > 1
+    assert all(len(event["content"]) < 1600 for event in events)
+    assert events[0]["content"].startswith(f"(Part 1 of {len(events)}.")
+    assert " ".join(e["content"].split(") ", 1)[1] for e in events) == text
+    assert GPTLiveClient._append_events("session.commentary.append", "") == []
 
 
 def test_server_refuses_gpt_live_with_gateway_billing(monkeypatch) -> None:
