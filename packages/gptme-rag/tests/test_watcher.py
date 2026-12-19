@@ -407,6 +407,23 @@ def test_watcher_retries_keep_old_chunks_when_reindex_fails(tmp_path):
     assert indexer.deleted == []
 
 
+def test_watcher_empty_file_drops_old_chunks(tmp_path, indexer):
+    """Emptying a file through the watcher must not leave its old chunks searchable.
+
+    Removing the watcher's pre-delete is safe because ``Indexer.index_file``
+    sweeps even when the file yields zero new documents (a tombstone).
+    """
+    path = (tmp_path / "note.md").resolve()
+    path.write_text("stale zebra content")
+    IndexEventHandler(indexer)._update_file(path)
+    assert indexer.collection.get(where={"source": str(path)})["documents"]
+
+    path.write_text("")
+    IndexEventHandler(indexer)._update_file(path)
+
+    assert indexer.collection.get(where={"source": str(path)})["documents"] == []
+
+
 def test_watcher_move_keeps_dest_chunks_when_reindex_fails(tmp_path):
     """Atomic-save on_moved must not drop the destination before reindex."""
     src = tmp_path / "note.md.tmp"

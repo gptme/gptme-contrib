@@ -256,12 +256,40 @@ class IndexEventHandler(FileSystemEventHandler):
                 if pending is not None:
                     pending.cancel()
 
-                # Wait for the file to be fully moved and readable
+                # Wait for the file to be fully moved and readable. A read
+                # failure is retried; if it never becomes readable text the
+                # replacement content cannot be indexed, so the destination's
+                # old chunks describe content that is gone from disk and are
+                # dropped below.
                 max_attempts = 3
+                content = None
+                read_error: Exception | None = None
                 for attempt in range(max_attempts):
                     try:
-                        # Try to read the file to ensure it's ready
                         content = dest_path.read_text(encoding="utf-8")
+                        break
+                    except Exception as e:
+                        read_error = e
+                        if attempt < max_attempts - 1:
+                            logger.warning(f"Error reading moved file (attempt {attempt + 1}): {e}")
+                            time.sleep(0.5)  # Wait before retry
+
+                if content is None:
+                    logger.error(
+                        f"Failed to read moved file after {max_attempts} attempts: {read_error}"
+                    )
+                    try:
+                        self.indexer.delete_documents({"source": str(dest_path)})
+                        # Invalidate even though the new content is unindexable.
+                        self.indexer.cache.clear()
+                    except Exception as e:
+                        logger.warning(f"Error removing replaced content for {dest_path}: {e}")
+                    return
+
+                # index_file add-then-sweeps, so a failed embed keeps the
+                # destination's previous chunks instead of leaving it unsearchable.
+                for attempt in range(max_attempts):
+                    try:
                         # Index the file
                         self.indexer.index_file(dest_path)
 
