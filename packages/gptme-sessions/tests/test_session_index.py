@@ -299,7 +299,28 @@ def test_build_index_without_records_preserves_join_columns(corpus: list[Path]) 
     assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
 
 
-def test_build_index_with_empty_records_stream_preserves_join_columns(corpus: list[Path]) -> None:
+def test_build_index_without_records_preserves_join_of_changed_session(
+    corpus: list[Path],
+) -> None:
+    rec = SessionRecord(
+        session_id="rec-join",
+        outcome="productive",
+        category="code",
+        deliverables=["abc123"],
+        trajectory_path=str(corpus[0]),
+    )
+    query = "SELECT record_id, outcome, category, deliverables FROM sessions WHERE session_id LIKE '%alpha'"
+    build_index(paths=corpus, records=[rec])
+    with corpus[0].open("a") as f:
+        f.write(corpus[0].read_text().splitlines()[-1] + "\n")
+
+    stats = build_index(paths=corpus)
+
+    assert stats.indexed == 1
+    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+
+
+def test_build_index_with_empty_records_stream_clears_join_columns(corpus: list[Path]) -> None:
     rec = SessionRecord(
         session_id="rec-join",
         outcome="productive",
@@ -312,7 +333,7 @@ def test_build_index_with_empty_records_stream_preserves_join_columns(corpus: li
     assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
 
     build_index(paths=corpus, records=iter(()))
-    assert run_sql(query)[1] == [("rec-join", "productive", "code", '["abc123"]')]
+    assert run_sql(query)[1] == [(None, None, None, None)]
 
 
 def test_indexed_fingerprints_track_source_changes(corpus: list[Path]) -> None:
