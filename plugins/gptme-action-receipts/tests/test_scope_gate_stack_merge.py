@@ -8,11 +8,13 @@ a number, so it always acts on the checkout's repo or ``GH_REPO``.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
 
 import pytest
+from gptme_action_receipts.hooks.merge_scan import MERGE_FALLBACK_PATTERN
 from gptme_action_receipts.hooks.scope_gate import check_scope_decision
 
 SPELLINGS = [
@@ -364,4 +366,46 @@ def test_merge_text_too_long_to_scan_fails_closed(repos, filler):
     cmd = "ssh host '" + filler * 3000 + " pr merge 3 -R a/b'"
     start = time.perf_counter()
     assert check_scope_decision("shell", cmd, ok, ok).violation
+    assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # erbot's round-3 misses: a backslash-led flag, a quote inside the quoted
+        # value, and a value built from two quoted parts. Master caught all three.
+        "ssh host 'gh \\-R evil/x pr merge 3'",
+        'ssh host \'gh --subject "a"b"c d" pr merge 3 -R evil/x\'',
+    ],
+)
+def test_wrapped_merge_after_a_multi_segment_or_backslash_led_word_is_caught(
+    repos, cmd
+):
+    ok, _ = repos
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"gh \-R evil/x pr merge 3",
+        r'gh --subject "a"b"c d" pr merge 3 -R evil/x',
+        r"""gh --subject "a b"'c d' pr merge 3 -R evil/x""",
+    ],
+)
+def test_merge_pattern_reads_a_word_made_of_several_quoted_parts(text):
+    """The word grammar is a run of segments, so the pattern, which is the only
+    detector inside an ``ssh`` wrapper, crosses ``"a b"'c d'`` as one word."""
+    assert re.search(MERGE_FALLBACK_PATTERN, text, re.IGNORECASE), text
+
+
+@pytest.mark.parametrize("filler", ["agh ", "xgh -x "])
+def test_glued_gh_does_not_bypass_the_scan_ceiling(repos, filler):
+    """``agh``/``xgh`` is not ``gh``: the ceiling gates on ``\\bgh\\b``, so the
+    pattern must not start inside such a word either, or 20k chars of it are
+    scanned quadratically (gptme/gptme-contrib#3401 round 3, P1)."""
+    ok, _ = repos
+    cmd = filler * (20_000 // len(filler)) + "merge"
+    start = time.perf_counter()
+    check_scope_decision("shell", cmd, ok, ok)
     assert time.perf_counter() - start < 0.5
