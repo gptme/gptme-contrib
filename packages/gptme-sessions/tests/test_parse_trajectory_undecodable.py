@@ -114,12 +114,24 @@ def test_raising_reports_the_last_undecodable_line(tmp_path: Path) -> None:
     assert excinfo.value.object == b"\xfe"
 
 
-def test_pi_header_after_other_records_rejects_malformed_json(tmp_path: Path) -> None:
-    # The strictness flag must not depend on the header being the first record:
-    # a corrupt JSON line after a later header must fail loudly, not be skipped.
-    path = _write(tmp_path / "s.jsonl", _row(GPTME), _row(PI), b"garbage\n")
-    with pytest.raises(PiSessionFormatError):
+def test_pi_header_after_other_records_does_not_turn_on_pi_strictness(tmp_path: Path) -> None:
+    # _detect_format classifies Pi on the first record only. A header further
+    # down belongs to a gptme file, which skips malformed lines as before.
+    path = _write(tmp_path / "s.jsonl", _row(GPTME), _row(PI), b"garbage\n", _row(GPTME))
+    assert parse_trajectory(path) == [GPTME, PI, GPTME]
+
+
+def test_header_error_is_raised_instead_of_a_later_tail_error(tmp_path: Path) -> None:
+    # The undecodable header is why the file is rejected; the error must point
+    # at it, not at the torn tail further down.
+    pi_header = (
+        b'{"type":"session","version":3,"id":"s","cwd":"/caf\xe9",'
+        b'"timestamp":"2026-12-18T00:00:00Z"}'
+    )
+    path = _write(tmp_path / "s.jsonl", pi_header + b"\n", _row(GPTME), TORN)
+    with pytest.raises(UnicodeDecodeError) as excinfo:
         parse_trajectory(path)
+    assert excinfo.value.object == pi_header + b"\n"
 
 
 def test_pi_header_after_a_malformed_line_stays_strict(tmp_path: Path) -> None:
@@ -151,11 +163,8 @@ def test_skipped_mid_file_line_is_reported(
         (_row(PI), TORN),
         (TORN + b"\n", _row(PI)),
         (_row(PI), TORN + b"\n", _row(GPTME)),
-        # A Pi header behind a readable non-header record must not slip past
-        # the strictness guard.
-        (_row(GPTME), _row(PI), TORN + b"\n", _row(GPTME)),
     ],
-    ids=["torn-tail", "torn-first-line", "mid-file", "header-not-first"],
+    ids=["torn-tail", "torn-first-line", "mid-file"],
 )
 def test_pi_session_stays_strict(tmp_path: Path, lines: tuple[bytes, ...]) -> None:
     with pytest.raises(UnicodeDecodeError):

@@ -168,6 +168,9 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     pi_session = False
     undecodable_header = False
     decode_error: UnicodeDecodeError | None = None
+    # The error for the undecodable format header, kept apart from the last
+    # error so a header-triggered raise points at the header, not a later tail.
+    header_error: UnicodeDecodeError | None = None
     undecodable_lines = 0
     last_bad_line = 0
     # A malformed line skipped before the format is known. If a Pi header turns
@@ -192,6 +195,8 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                 # change.
                 if _torn_prefix_is_format_header(raw_line, len(raw_line)):
                     undecodable_header = True
+                    if header_error is None:
+                        header_error = exc
                 continue
             if record is None:
                 if not line:
@@ -230,15 +235,18 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                         skipped_malformed = (line_number, "non-object record")
                     continue
             msgs.append(record)
-            # Recognize a Pi session header wherever it appears, not only as
-            # the first record: every skip below must stay strict for a Pi
-            # session, and a header behind a readable non-header record (or a
-            # torn first line) would otherwise slip past the guard.
-            if is_pi_session_header(record):
+            # Only the first parsed record can make the file Pi: _detect_format
+            # classifies Pi on msgs[0] alone, so a header further down is just
+            # another record in a gptme/Claude Code file and must not turn on
+            # Pi strictness for it. A torn or malformed first line is skipped
+            # before this point, so a header after it is still msgs[0].
+            if len(msgs) == 1 and is_pi_session_header(record):
                 pi_session = True
     # Still reject a file with no readable record, stay strict for Pi, and
     # refuse a file whose format header was the undecodable line.
     if decode_error and (not msgs or pi_session or undecodable_header):
+        if undecodable_header and header_error is not None:
+            raise header_error
         raise decode_error
     # A malformed line seen before the Pi header was parsed was skipped while
     # the format was unknown. Now that the file is known to be Pi, surface it.
