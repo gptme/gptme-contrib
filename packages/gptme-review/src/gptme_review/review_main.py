@@ -311,8 +311,14 @@ def _review_locked(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int
         ]
     )
     if not isinstance(pr, dict):
-        print(f"error: cannot read {args.repo}#{args.number}", file=sys.stderr)
-        return 2
+        # ``gh_json`` returns None for any refused read (quota, 403, timeout).
+        # Nothing was spent, so defer instead of charging the head a failure.
+        print(
+            f"{_io.DEFERRED_SENTINEL} cannot read {args.repo}#{args.number} "
+            "(GitHub API refused or failed)",
+            file=sys.stderr,
+        )
+        return int(_io.EXIT_DEFERRED)
     if pr.get("state") != "OPEN":
         print(f"skip: {args.repo}#{args.number} is {pr.get('state')}")
         return 0
