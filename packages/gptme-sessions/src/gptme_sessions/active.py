@@ -1,0 +1,590 @@
+"""Live view: which agent sessions are running right now, across harnesses.
+
+``discover`` lists trajectories; this module answers "what is *running*".
+Liveness is a live harness process mapped to its session:
+
+1. Claude Code's own registry (``~/.claude/sessions/<pid>.json``),
+2. ``--session-id`` / ``--resume`` / ``--session`` in argv,
+3. an open trajectory file (``/proc/<pid>/fd``).
+
+Rows are **top-level sessions**. A harness process whose nearest ancestor is
+another live agent session is a child (``subagents``), not a new row.
+Dispatchers (``run.sh``, runloops, ``timeout``, ``env``) are not agent sessions,
+so a ``claude -p`` they start is still top-level. Claude Code ``Agent``-tool
+subagents run inside the parent process; they are found through their sidechain
+transcripts (``<session-id>/subagents/*.jsonl``) and are active when their own
+transcript was written recently.
+
+Stdlib only, no tmux dependency (the tmux pane is a best-effort join point).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .discovery import (
+    _get_claude_home,
+    _get_codex_sessions_dir,
+    _get_gptme_logs_dir,
+    extract_cc_model,
+    find_cc_session_file,
+)
+
+#: A transcript written within this many seconds counts as active.
+DEFAULT_ACTIVE_WINDOW = 120.0
+
+ACTIVE_HARNESSES = ("claude-code", "codex", "agy", "gptme")
+
+_SESSION_FLAGS = ("--session-id", "--resume", "--session", "-r", "--conversation")
+_GPTME_SESSION_FLAGS = ("--name",)  # `-n` is --non-interactive; `-r/--resume` is a flag
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_INTERPRETERS = ("node", "bun")
+# Long-lived Codex servers that serve other clients, not a user session.
+_CODEX_SERVER_CMDS = frozenset({"app-server", "app-server-daemon", "mcp-server"})
+
+
+@dataclass
+class Proc:
+    pid: int
+    ppid: int
+    argv: list[str]
+    start: float | None = None  # epoch seconds
+
+
+@dataclass
+class ActiveSession:
+    harness: str
+    pid: int
+    session_id: str | None = None
+    model: str | None = None
+    started: str | None = None
+    last_write: str | None = None
+    cwd: str | None = None
+    state: str | None = None
+    name: str | None = None
+    tmux_pane: str | None = None
+    source: str = "argv"  # how the pid was mapped to a session
+    subagents: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+# -- process table ------------------------------------------------------------
+
+
+def _boot_time() -> float | None:
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _read_proc_table() -> list[Proc]:
+    """Process table from ``/proc`` (exact argv), falling back to ``ps``."""
+    root = Path("/proc")
+    if not (root / "self" / "cmdline").exists():
+        return _read_ps_table()
+    btime = _boot_time()
+    try:
+        ticks = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError):
+        ticks = 100
+    procs: list[Proc] = []
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = [
+                a
+                for a in (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+                if a
+            ]
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        if not argv:
+            continue
+        # comm may contain spaces/parens: fields after the last ')'
+        rest = stat[stat.rfind(")") + 2 :].split()
+        try:
+            ppid = int(rest[1])
+            start = btime + int(rest[19]) / ticks if btime is not None else None
+        except (IndexError, ValueError):
+            continue
+        procs.append(Proc(int(entry.name), ppid, argv, start))
+    return procs
+
+
+class ProcessTableError(RuntimeError):
+    """Raised when the process table cannot be read (no /proc, and ``ps`` failed)."""
+
+
+class WaitingPatternError(ValueError):
+    """Raised when a ``--waiting-pattern`` / env regex does not compile."""
+
+
+def _parse_etime(value: str) -> int:
+    """Parse BSD/macOS ``etime`` (``[[dd-]hh:]mm:ss``) into elapsed seconds."""
+    days = 0
+    rest = value.strip()
+    if "-" in rest:
+        day_s, rest = rest.split("-", 1)
+        days = int(day_s)
+    parts = rest.split(":")
+    if len(parts) == 2:
+        hours, minutes, seconds = 0, int(parts[0]), int(parts[1])
+    elif len(parts) == 3:
+        hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
+    else:
+        raise ValueError(f"unrecognized etime: {value!r}")
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _parse_ps_rows(out: str, now: float, elapsed_kind: str) -> list[Proc]:
+    procs: list[Proc] = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid == 0:
+            continue  # BSD/macOS kernel_task; pid 0/ppid 0 is a cycle, not a process
+        try:
+            elapsed = int(parts[2]) if elapsed_kind == "etimes" else _parse_etime(parts[2])
+            procs.append(Proc(pid, int(parts[1]), parts[3].split(), now - elapsed))
+        except ValueError:
+            continue
+    return procs
+
+
+def _read_ps_table() -> list[Proc]:
+    """Fallback process table for hosts without ``/proc`` (macOS, BSD).
+
+    Linux procps-ng understands ``etimes`` (seconds). BSD/macOS ``ps`` only
+    has ``etime`` (``[[dd-]hh:]mm:ss``). Try both; if neither produces a
+    table, raise so the CLI does not silently report ``sessions: 0``.
+    """
+    now = time.time()
+    errors: list[str] = []
+    for kind in ("etimes", "etime"):
+        try:
+            result = subprocess.run(
+                ["ps", "-eo", f"pid=,ppid=,{kind}=,args="],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{kind}: {exc}")
+            continue
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip().splitlines()
+            errors.append(f"{kind}: {err[0] if err else f'exit {result.returncode}'}")
+            continue
+        procs = _parse_ps_rows(result.stdout, now, kind)
+        if procs:
+            return procs
+        errors.append(f"{kind}: empty table")
+    raise ProcessTableError("could not read process table via ps (" + "; ".join(errors) + ")")
+
+
+# -- harness classification ---------------------------------------------------
+
+
+def _is_interpreter(exe: str) -> bool:
+    return exe.startswith("python") or exe in _INTERPRETERS
+
+
+def _harness_token_index(argv: list[str]) -> int:
+    """Index of the harness binary/script in *argv*, or 0 if none is found."""
+    if not argv:
+        return 0
+    exe = os.path.basename(argv[0])
+    if exe.startswith("python") or exe in ("node", "uv", "bun"):
+        for i, a in enumerate(argv[1:], start=1):
+            if a.startswith("-"):
+                continue
+            return i
+    return 0
+
+
+def classify_harness(argv: list[str]) -> str | None:
+    """Return the harness a process *is* (not merely mentions), or ``None``."""
+    if not argv:
+        return None
+    exe = os.path.basename(argv[0])
+    # `python /path/to/bin/gptme ...`, `node /path/to/claude ...`, `python -m gptme`
+    if exe.startswith("python") or exe in ("node", "uv", "bun"):
+        script = next((a for a in argv[1:] if not a.startswith("-")), "")
+        if exe == "uv":  # `uv run gptme ...` is a wrapper only when it resolves to a tool
+            return None
+        exe = os.path.basename(script)
+    rest = argv[_harness_token_index(argv) + 1 :]
+    if exe == "claude":
+        # `claude mcp serve` is a long-lived MCP server, not a session.
+        return None if rest[:2] == ["mcp", "serve"] else "claude-code"
+    if exe == "codex":
+        # app-server / daemon / mcp-server serve other clients; not a session.
+        return None if rest and rest[0] in _CODEX_SERVER_CMDS else "codex"
+    if exe == "agy":
+        return "agy"
+    if exe == "gptme":
+        return "gptme"
+    return None
+
+
+def _flag_value(argv: list[str], flags: tuple[str, ...]) -> str | None:
+    # Skip the interpreter prefix (`python3 -m gptme`) so `-m` is not `--model`.
+    args = argv[_harness_token_index(argv) :]
+    for i, a in enumerate(args):
+        for f in flags:
+            if a == f and i + 1 < len(args):
+                return args[i + 1]
+            if a.startswith(f + "="):
+                return a.split("=", 1)[1]
+    return None
+
+
+def _session_id_from_argv(argv: list[str], harness: str) -> str | None:
+    if harness == "gptme":
+        return _flag_value(argv, _GPTME_SESSION_FLAGS)
+    sid = _flag_value(argv, _SESSION_FLAGS)
+    if sid and not _UUID_RE.fullmatch(sid) and harness == "claude-code":
+        return None  # `--resume <title>` / `--resume` with a picker
+    return sid
+
+
+def _is_shim_reexec(parent: Proc, child: Proc) -> bool:
+    """True when *child* is the native-binary re-exec of an interpreter wrapper.
+
+    ``node /path/to/codex exec`` → ``codex exec`` is one session. A parent that
+    is itself a harness process spawning another (``python3 -m gptme ...``)
+    is a subagent, not a shim.
+    """
+    if not parent.argv or not child.argv:
+        return False
+    parent_exe = os.path.basename(parent.argv[0])
+    child_exe = os.path.basename(child.argv[0])
+    if not _is_interpreter(parent_exe) or _is_interpreter(child_exe):
+        return False
+    p_idx = _harness_token_index(parent.argv)
+    c_idx = _harness_token_index(child.argv)
+    p_token = os.path.basename(parent.argv[p_idx])
+    if p_token != child_exe:
+        return False
+    return parent.argv[p_idx + 1 :] == child.argv[c_idx + 1 :]
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _mtime(path: Path | None) -> float | None:
+    try:
+        return path.stat().st_mtime if path else None
+    except OSError:
+        return None
+
+
+# -- per-harness session mapping ---------------------------------------------
+
+
+def _cc_registry(pid: int) -> dict[str, Any]:
+    home = _get_claude_home() or Path.home() / ".claude"
+    try:
+        data = json.loads((home / "sessions" / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("pid") == pid else {}
+
+
+def _open_trajectory(pid: int, roots: list[Path]) -> Path | None:
+    """First open ``*.jsonl`` fd of *pid* under one of *roots* (Linux only)."""
+    # /proc fd targets are canonical; env-derived roots may still be symlinks.
+    resolved_roots = [root.resolve() for root in roots]
+    try:
+        fds = list(Path(f"/proc/{pid}/fd").iterdir())
+    except OSError:
+        return None
+    for fd in fds:
+        try:
+            target = Path(os.readlink(fd)).resolve()
+        except OSError:
+            continue
+        if target.suffix == ".jsonl" and any(root in target.parents for root in resolved_roots):
+            return target
+    return None
+
+
+def _cwd_of(pid: int) -> str | None:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def _describe(
+    proc: Proc, harness: str, traj_pid: int | None = None
+) -> tuple[ActiveSession, Path | None]:
+    row = ActiveSession(
+        harness=harness, pid=proc.pid, started=_iso(proc.start), cwd=_cwd_of(proc.pid)
+    )
+    sid = _session_id_from_argv(proc.argv, harness)
+    model = _flag_value(proc.argv, ("--model", "-m"))
+    traj: Path | None = None
+    # Native re-exec child (`codex exec`) holds the open rollout fd; the
+    # node wrapper row does not.
+    lookup_pid = proc.pid if traj_pid is None else traj_pid
+
+    if harness == "claude-code":
+        reg = _cc_registry(proc.pid)
+        if reg.get("sessionId"):
+            sid, row.source = reg["sessionId"], "claude-registry"
+            row.state, row.name = reg.get("status"), reg.get("name")
+            row.cwd = reg.get("cwd") or row.cwd
+            if isinstance(reg.get("startedAt"), (int, float)):
+                row.started = _iso(reg["startedAt"] / 1000)
+        if sid:
+            traj = find_cc_session_file(sid)
+            if model is None and traj is not None:
+                model = extract_cc_model(traj)
+    elif harness == "codex":
+        traj = _open_trajectory(lookup_pid, [_get_codex_sessions_dir()])
+        if traj is not None:
+            row.source = "open-trajectory"
+            if not sid:
+                m = _UUID_RE.search(traj.stem)
+                sid = m.group(0) if m else traj.stem
+    elif harness == "gptme":
+        traj = _open_trajectory(lookup_pid, [_get_gptme_logs_dir()])
+        if traj is not None:
+            row.source = "open-trajectory"
+            sid = sid or traj.parent.name
+    row.session_id, row.model = sid, model
+    row.last_write = _iso(_mtime(traj))
+    return row, traj
+
+
+def _active_cc_subagents(traj: Path | None, window: float, now: float) -> list[dict[str, Any]]:
+    """Claude Code sidechains of the session at *traj* written within *window* seconds."""
+    if traj is None:
+        return []
+    sub_dir = traj.parent / traj.stem / "subagents"
+    out: list[dict[str, Any]] = []
+    try:
+        files = list(sub_dir.glob("*.jsonl"))
+    except OSError:
+        return []
+    for f in files:
+        mt = _mtime(f)
+        if mt is None or now - mt > window:
+            continue
+        out.append({"id": f.stem, "kind": "subagent", "last_write": _iso(mt), "active": True})
+    return sorted(out, key=lambda s: s["id"])
+
+
+# -- tmux join (best effort) --------------------------------------------------
+
+
+def _tmux_panes() -> dict[int, str]:
+    if not shutil.which("tmux"):
+        return {}
+    try:
+        out = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    panes = {}
+    for line in out.splitlines():
+        pid, _, pane = line.partition(" ")
+        if pid.isdigit() and pane:
+            panes[int(pid)] = pane
+    return panes
+
+
+# -- public API ---------------------------------------------------------------
+
+
+@dataclass
+class ActiveReport:
+    sessions: list[ActiveSession]
+    waiting: list[dict[str, Any]]
+
+    @property
+    def subagent_count(self) -> int:
+        return sum(len(s.subagents) for s in self.sessions)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sessions": [s.to_dict() for s in self.sessions],
+            "waiting": self.waiting,
+            "counts": {"sessions": len(self.sessions), "active_subagents": self.subagent_count},
+        }
+
+
+def find_active_sessions(
+    harnesses: tuple[str, ...] | None = None,
+    window: float = DEFAULT_ACTIVE_WINDOW,
+    waiting_patterns: tuple[str, ...] = (),
+    procs: list[Proc] | None = None,
+    now: float | None = None,
+) -> ActiveReport:
+    """Scan the process table and return top-level live sessions.
+
+    *waiting_patterns* are regexes matched against the command line of
+    non-session processes; matches are reported in ``waiting`` (queued or
+    slot-waiting dispatches), never counted as sessions.
+    """
+    procs = _read_proc_table() if procs is None else procs
+    now = time.time() if now is None else now
+    by_pid = {p.pid: p for p in procs}
+    kind = {p.pid: classify_harness(p.argv) for p in procs}
+
+    def agent_ancestor(pid: int) -> int | None:
+        seen: set[int] = set()
+        cur = by_pid.get(pid)
+        while cur is not None and cur.ppid not in seen:
+            seen.add(cur.ppid)
+            if kind.get(cur.ppid):
+                return cur.ppid
+            cur = by_pid.get(cur.ppid)
+        return None
+
+    def is_shim(pid: int) -> bool:
+        parent = agent_ancestor(pid)
+        child = by_pid.get(pid)
+        if parent is None or child is None:
+            return False
+        return (
+            kind.get(parent) == kind.get(pid)
+            and child.ppid == parent
+            and _is_shim_reexec(by_pid[parent], child)
+        )
+
+    def kept_agent_ancestor(pid: int) -> int | None:
+        """Nearest non-shim agent ancestor that itself survives the harness filter."""
+        seen: set[int] = set()
+        cur = pid
+        while cur not in seen:
+            seen.add(cur)
+            parent = agent_ancestor(cur)
+            if parent is None:
+                return None
+            if not is_shim(parent) and (not harnesses or kind.get(parent) in harnesses):
+                return parent
+            cur = parent
+        return None
+
+    def top_row_pid(pid: int) -> int | None:
+        """Nearest kept (non-shim) agent ancestor that became a top-level row."""
+        seen: set[int] = set()
+        cur = pid
+        while cur not in seen:
+            seen.add(cur)
+            parent = agent_ancestor(cur)
+            if parent is None:
+                return None
+            if parent in rows:
+                return parent
+            cur = parent
+        return None
+
+    def traj_lookup_pid(proc: Proc) -> int | None:
+        shim = next((c for c in procs if c.ppid == proc.pid and is_shim(c.pid)), None)
+        return None if shim is None else shim.pid
+
+    rows: dict[int, tuple[ActiveSession, Path | None]] = {}
+    for p in procs:
+        harness = kind[p.pid]
+        if not harness or is_shim(p.pid):
+            continue
+        if harnesses and harness not in harnesses:
+            continue
+        # Nest only under an ancestor that is also in this result. A claude
+        # reviewer under a codex parent must still appear when the user asks
+        # `--harness claude-code` (the parent is filtered out, so this is the row).
+        if kept_agent_ancestor(p.pid) is not None:
+            continue
+        rows[p.pid] = _describe(p, harness, traj_pid=traj_lookup_pid(p))
+
+    panes = _tmux_panes()
+    nested: dict[int, list[Proc]] = {}
+    for p in procs:
+        harness = kind[p.pid]
+        if not harness or p.pid in rows or is_shim(p.pid):
+            continue
+        top = top_row_pid(p.pid)
+        if top is None:
+            continue
+        nested.setdefault(top, []).append(p)
+
+    for pid, (row, traj) in rows.items():
+        sid = pid
+        seen_pane: set[int] = set()
+        while sid in by_pid and sid not in panes and sid not in seen_pane:
+            seen_pane.add(sid)
+            sid = by_pid[sid].ppid
+        row.tmux_pane = panes.get(sid)
+        if row.harness == "claude-code":
+            row.subagents.extend(_active_cc_subagents(traj, window, now))
+        for child in nested.get(pid, []):
+            ch = kind[child.pid]
+            if ch is None:
+                continue
+            desc, _ = _describe(child, ch, traj_pid=traj_lookup_pid(child))
+            row.subagents.append(
+                {
+                    "id": desc.session_id or f"pid:{child.pid}",
+                    "kind": "process",
+                    "harness": ch,
+                    "pid": child.pid,
+                    "last_write": desc.last_write,
+                    "active": True,
+                }
+            )
+
+    scanner_pids: set[int] = set()
+    cur_pid: int | None = os.getpid()
+    seen_scan: set[int] = set()
+    while cur_pid is not None and cur_pid not in seen_scan:
+        seen_scan.add(cur_pid)
+        scanner_pids.add(cur_pid)
+        proc = by_pid.get(cur_pid)
+        cur_pid = proc.ppid if proc is not None else None
+
+    waiting = []
+    if waiting_patterns:
+        regexes = []
+        for pattern in waiting_patterns:
+            try:
+                regexes.append(re.compile(pattern))
+            except re.error as exc:
+                raise WaitingPatternError(f"invalid waiting-pattern {pattern!r}: {exc}") from exc
+        for p in procs:
+            if kind[p.pid] or p.pid in scanner_pids:
+                continue
+            cmd = " ".join(p.argv)
+            if any(r.search(cmd) for r in regexes):
+                waiting.append({"pid": p.pid, "started": _iso(p.start), "cmd": cmd[:200]})
+
+    ordered = sorted((r for r, _ in rows.values()), key=lambda r: (r.started or "", r.pid))
+    return ActiveReport(ordered, waiting)
