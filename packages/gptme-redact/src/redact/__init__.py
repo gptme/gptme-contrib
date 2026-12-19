@@ -97,6 +97,25 @@ _SECRET_KEYWORD = (
     r"|(?-i:PASSWORDS|PASSWDS|CREDENTIALS|SECRETS|TOKENS|KEYS))"
 )
 
+# A plural keyword name carrying a bare integer is a count, not a credential:
+# ``MAX_TOKENS=4096``, ``NUM_KEYS=12``, ``GPTME_SHELL_TRUNC_POST_TOKENS=4``.
+# The plurals are case-sensitive so lowercase counts never match; this covers
+# the uppercase env-style spelling. Singular names are untouched
+# (``PASSWORD=12345678`` stays CRITICAL).
+_PLURAL_NAME_TAIL = re.compile(
+    r"(?-i:PASSWORDS|PASSWDS|CREDENTIALS|SECRETS|TOKENS|KEYS)\W*\Z"
+)
+
+
+def _not_plural_count(m: re.Match[str]) -> bool:
+    """False for ``<NAME>_TOKENS=4096``: a plural secret keyword with an integer value."""
+    value = m.group("value")
+    if not value.isascii() or not value.isdecimal():
+        return True
+    head = m.group(0)[: m.start("value") - m.start(0)]
+    return _PLURAL_NAME_TAIL.search(head) is None
+
+
 # A secret-bearing assignment name: a secret keyword, optionally as the last
 # segment of a SNAKE_CASE name (``db_password``, ``OPENAI_API_KEY``).
 _SECRET_NAME = (
@@ -632,6 +651,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_plural_count,
     ),
     *_ESCAPED_JSON_ASSIGNMENT_PATTERNS,
     # YAML block scalar: ``password: |`` (or ``>``, ``|-``, ``>+2`` ...) puts the
@@ -708,6 +728,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_plural_count,
     ),
     # PHP/Ruby hash-rocket assignment: a QUOTED key (PHP ``'password' =>``) or a
     # Ruby symbol key (``:password =>``) followed by ``=>`` and a QUOTED value.

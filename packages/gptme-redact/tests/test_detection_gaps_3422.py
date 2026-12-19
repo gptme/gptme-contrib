@@ -50,6 +50,12 @@ def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> No
         "max_tokens=4096",
         "num_keys=12",
         "tokens: 128",
+        # Uppercase env-style counters (review P1 on #3438).
+        "MAX_TOKENS=4096",
+        "OPENAI_MAX_TOKENS=4096",
+        "NUM_KEYS=12",
+        "GPTME_SHELL_TRUNC_POST_TOKENS=4",
+        'MAX_TOKENS="4096"',
     ],
 )
 def test_non_secret_names_are_not_redacted(text: str) -> None:
@@ -71,3 +77,16 @@ def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
         assert name in names
     for name in ("BYPASS", "COMPASS", "PASSIVE"):
         assert name not in names
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "GITHUB_TOKENS=ghp_abcdefghij1234567890,ghp_zyxwvutsrq0987654321",
+        "OPENAI_API_KEYS=abcdef123456789",
+        "PASSWORD=12345678",
+        "API_KEY=12345678",
+    ],
+)
+def test_plural_count_exemption_keeps_real_secrets(text: str) -> None:
+    assert _categories(text), text
