@@ -181,3 +181,24 @@ def test_iter_source_files_respects_gitignore_in_linked_worktree(tmp_path):
     (linked / "ignored.py").write_text("def ignored():\n    pass\n")
     listed = {p.name for p in core._iter_source_files(linked)}
     assert listed == {"keep.py"}, listed
+
+
+def test_iter_source_files_on_a_file_does_not_raise(tmp_path):
+    # ``--directory a.py`` passes a regular file as cwd: NotADirectoryError.
+    f = tmp_path / "a.py"
+    f.write_text("def a():\n    pass\n")
+    assert core._iter_source_files(f) == []
+
+
+def test_iter_source_files_indexes_gitignored_directory(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("vendor/\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "lib.py").write_text("def lib():\n    pass\n")
+    _git(repo, "add", ".gitignore")
+    # Asking about the ignored directory itself: git lists nothing there, but
+    # the sources are what the user pointed at.
+    listed = {p.name for p in core._iter_source_files(repo / "vendor")}
+    assert listed == {"lib.py"}, listed
+    # The repo root still honours the ignore rule.
+    assert {p.name for p in core._iter_source_files(repo)} == set()

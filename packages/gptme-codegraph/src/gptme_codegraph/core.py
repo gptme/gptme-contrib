@@ -347,9 +347,24 @@ def _is_git_worktree(directory: Path) -> bool:
             text=True,
             timeout=15,
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+    except (subprocess.TimeoutExpired, OSError):
+        # OSError: git missing, ``directory`` is a file, or it is unreadable.
         return False
     return result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def _is_git_ignored(directory: Path) -> bool:
+    """Whether git ignores ``directory`` itself (``check-ignore`` exits 0)."""
+    try:
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", "."],
+            cwd=directory,
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0
 
 
 def _iter_source_files(directory: Path) -> list[Path]:
@@ -387,14 +402,19 @@ def _iter_source_files(directory: Path) -> list[Path]:
                     directory / os.fsdecode(p) for p in result.stdout.split(b"\0") if p
                 }
                 # The index can still list files deleted from the worktree.
-                # An empty result is authoritative: falling back to rglob
-                # would pick up files git ignores.
-                return sorted(
+                found = sorted(
                     fp
                     for fp in listed
                     if fp.is_file() and not _is_noise_path(fp, directory)
                 )
-        except (subprocess.TimeoutExpired, FileNotFoundError):
+                # An empty result is authoritative (falling back to rglob
+                # would pick up files git ignores), except when ``directory``
+                # is itself ignored (vendored checkout, build output): git
+                # lists nothing there, yet the sources are what the user asked
+                # to index.
+                if found or not _is_git_ignored(directory):
+                    return found
+        except (subprocess.TimeoutExpired, OSError):
             pass
 
     files: list[Path] = []
