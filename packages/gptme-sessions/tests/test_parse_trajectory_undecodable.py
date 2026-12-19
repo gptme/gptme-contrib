@@ -47,35 +47,19 @@ def test_torn_first_line_does_not_hide_later_records(tmp_path: Path) -> None:
     assert parse_trajectory(_write(tmp_path / "s.jsonl", TORN + b"\n", _row(GPTME))) == [GPTME]
 
 
-def test_record_appended_to_the_same_torn_line_is_kept(tmp_path: Path) -> None:
-    # A killed writer leaves a torn fragment with no trailing newline; the next
-    # process appends its record to that same physical line. Decoding the line
-    # fails, but the appended record is intact and must not be discarded.
-    path = _write(tmp_path / "s.jsonl", _row(GPTME), TORN + _row(GPTME))
-    assert parse_trajectory(path) == [GPTME, GPTME]
+def test_record_sharing_a_torn_line_is_dropped_not_fabricated(tmp_path: Path) -> None:
+    # A record appended onto a torn fragment shares its physical line. It is
+    # lost with the fragment: no byte-level check can tell it from a nested
+    # object inside the fragment, and a fabricated record is worse than a
+    # missing one. The records on intact lines survive.
+    path = _write(tmp_path / "s.jsonl", _row(GPTME), TORN + _row(GPTME), _row(CLAUDE))
+    assert parse_trajectory(path) == [GPTME, CLAUDE]
 
 
-def test_record_appended_to_a_torn_first_line_is_kept(tmp_path: Path) -> None:
-    path = _write(tmp_path / "s.jsonl", TORN + _row(GPTME), _row(GPTME))
-    assert parse_trajectory(path) == [GPTME, GPTME]
-
-
-def test_salvage_ignores_braces_inside_the_appended_record(tmp_path: Path) -> None:
-    # The appended record's own nested objects and braces in string values must
-    # not be mistaken for earlier record starts: scanning forward from the
-    # first ``{`` after the torn bytes finds the real start first.
-    record = {"role": "user", "content": "a { brace }", "meta": {"nested": {"x": 1}}}
-    path = _write(tmp_path / "s.jsonl", TORN + _row(record))
-    assert parse_trajectory(path) == [record]
-
-
-def test_salvage_handles_many_braces_in_the_appended_record(tmp_path: Path) -> None:
-    # Braces inside the appended record are not candidate starts to burn
-    # through: the old backwards scan gave up after 64 candidates, so a record
-    # with 64+ braces was dropped along with the torn bytes.
-    record = {"role": "user", "content": "{" * 64}
-    path = _write(tmp_path / "s.jsonl", TORN + _row(record))
-    assert parse_trajectory(path) == [record]
+def test_nested_object_in_a_torn_fragment_is_not_emitted(tmp_path: Path) -> None:
+    torn = b'{"role":"assistant","content":"caf\xc3","meta":{"x":1}'
+    path = _write(tmp_path / "s.jsonl", _row(GPTME), torn + b"\n")
+    assert parse_trajectory(path) == [GPTME]
 
 
 def test_undecodable_format_header_stays_strict(tmp_path: Path) -> None:
@@ -99,46 +83,19 @@ def test_undecodable_format_header_stays_strict(tmp_path: Path) -> None:
         parse_trajectory(_write(tmp_path / "codex.jsonl", codex_header + b"\n", _row(CLAUDE)))
 
 
-def test_torn_line_without_a_recoverable_record_still_raises(tmp_path: Path) -> None:
-    # Salvage must not turn a non-UTF-8 file into an empty success.
-    with pytest.raises(UnicodeDecodeError):
-        parse_trajectory(_write(tmp_path / "s.jsonl", b"\xff\xfe caf\xc3"))
-
-
 def test_header_torn_before_an_appended_record_stays_strict(tmp_path: Path) -> None:
     # The header is torn mid-write and the next writer appends a record onto the
-    # same line. The record is salvageable, but the torn prefix still identifies
-    # a lost header, so the file must not be reclassified as another harness.
-    codex_torn = b'{"type":"session_meta","payload":{"id":"s","cwd":"/caf\xc3'
+    # same line. The line is dropped, but the torn prefix still identifies a
+    # lost header, so the file must not be reclassified as another harness.
+    # Codex rollout lines put "timestamp" before "type".
+    codex_torn = b'{"timestamp":"t","type":"session_meta","payload":{"id":"s","cwd":"/caf\xc3'
     with pytest.raises(UnicodeDecodeError):
         parse_trajectory(_write(tmp_path / "codex.jsonl", codex_torn + _row(CLAUDE)))
 
     pi_torn = b'{"type":"session","version":3,"id":"s","cwd":"/caf\xc3'
-    pi_entry = {
-        "type": "message",
-        "id": "e1",
-        "message": {"role": "user", "content": "hi"},
-    }
+    pi_entry = {"type": "message", "id": "e1", "message": {"role": "user", "content": "hi"}}
     with pytest.raises(UnicodeDecodeError):
         parse_trajectory(_write(tmp_path / "pi.jsonl", pi_torn + _row(pi_entry)))
-
-
-def test_torn_line_with_braces_but_no_complete_record_still_raises(
-    tmp_path: Path,
-) -> None:
-    # Exercise the salvage scan itself, not the trivial no-brace case: the
-    # suffix has trailing data, so no candidate parses and the line is skipped.
-    with pytest.raises(UnicodeDecodeError):
-        parse_trajectory(_write(tmp_path / "s.jsonl", TORN + b'{"x":1}}'))
-
-
-def test_nested_object_in_a_torn_fragment_is_not_salvaged(tmp_path: Path) -> None:
-    # A record cut before its final ``}`` with an invalid byte can leave a
-    # nested object that parses on its own. It is inside the fragment, not a
-    # record appended after it, so emitting it would fabricate a record.
-    torn = b'{"role":"assistant","content":"caf\xc3","meta":{"x":1}'
-    path = _write(tmp_path / "s.jsonl", _row(GPTME), torn + b"\n")
-    assert parse_trajectory(path) == [GPTME]
 
 
 def test_file_without_a_readable_record_still_raises(tmp_path: Path) -> None:
@@ -184,22 +141,6 @@ def test_skipped_mid_file_line_is_reported(
     assert len(warnings) == 1
     assert "skipped 1 undecodable line(s)" in warnings[0].getMessage()
     assert "line 2" in warnings[0].getMessage()
-
-
-def test_recovered_torn_line_is_reported_separately(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    # A record recovered from a torn line is not a skipped line. Reporting it
-    # as skipped would misstate the loss and hide the salvage.
-    record = {"role": "user", "content": "a { brace }"}
-    path = _write(tmp_path / "s.jsonl", _row(GPTME), TORN + _row(record))
-    with caplog.at_level(logging.WARNING, logger="gptme_sessions.trajectory"):
-        assert parse_trajectory(path) == [GPTME, record]
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    message = warnings[0].getMessage()
-    assert "recovered 1 record(s) from torn lines" in message
-    assert "skipped" not in message
 
 
 @pytest.mark.parametrize(
