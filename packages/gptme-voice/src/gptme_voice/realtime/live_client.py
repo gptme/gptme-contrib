@@ -22,8 +22,8 @@ call, tool-bridge and server plumbing stay unchanged:
 - The caller's transcript trails the audio: its last words can arrive after the
   reply has started, and are not a barge-in.
 
-Protocol notes: knowledge/research/2026-12-18-push-frame-latency-bench.md in
-Bob's workspace (§"GPT-Live protocol"), ErikBjare/bob#2290.
+Wire protocol was measured against the live API; see the PR that added this
+module for the probe results.
 """
 
 import asyncio
@@ -49,8 +49,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LIVE_MODEL = "gpt-live-1.2"
 DEFAULT_DELEGATE_MODEL = "gpt-5.4-mini"
-# Context appends are capped at 500 tokens; stay well under it in characters.
-_MAX_APPEND_CHARS = 1500
+# Context appends are capped at 500 tokens. Budget in weighted characters: ASCII
+# counts 1 (>= ~2 chars/token even for hashes and identifiers), anything else
+# counts 3 (CJK runs near one token per character), so 1000 stays under the cap.
+_MAX_APPEND_CHARS = 1000
+_NON_ASCII_WEIGHT = 3
 # Quiet output audio that ends a reply. Pauses inside speech measured < 0.3 s.
 _REPLY_QUIET_SECONDS = 0.8
 # Caller transcript this soon after a reply starts is the tail of the turn
@@ -116,12 +119,21 @@ def _delegation_instructions(tools: list[dict]) -> str:
 
 
 def _split_text(text: str, limit: int) -> list[str]:
-    """Split at whitespace into pieces of at most ``limit`` characters."""
+    """Split at whitespace into pieces of at most ``limit`` weighted characters."""
     pieces = []
-    while len(text) > limit:
-        cut = max(text.rfind(" ", 1, limit + 1), text.rfind("\n", 1, limit + 1))
+    while True:
+        used = fit = 0
+        for fit, ch in enumerate(text):
+            used += 1 if ch.isascii() else _NON_ASCII_WEIGHT
+            if used > limit:
+                break
+        else:
+            fit = len(text)
+        if fit >= len(text):
+            break
+        cut = max(text.rfind(" ", 1, fit + 1), text.rfind("\n", 1, fit + 1))
         if cut <= 0:
-            cut = limit
+            cut = max(fit, 1)
         pieces.append(text[:cut].rstrip())
         text = text[cut:].lstrip()
     if text:
@@ -262,6 +274,9 @@ class GPTLiveClient(OpenAIRealtimeClient):
             return
         self._runs_to_continue.discard(run)
         await self._wait_delegate_idle()
+        if self._closing:
+            # The call ended while this waited: a new run would have no listener.
+            return
         ws = self._live_ws("response.create")
         self._delegate_idle.clear()
         self._continue_unacked = True
@@ -437,6 +452,9 @@ class GPTLiveClient(OpenAIRealtimeClient):
         callback = self.on_response_start if started else self.on_response_end
         if callback:
             await self._call_callback(callback)
+        if not started and self.on_audio_end:
+            # Other providers send audio.done; /local clients key off its audio_end.
+            await self._call_callback(self.on_audio_end)
 
     def _user_item_id(self) -> str:
         return f"live_user_{self._user_turns}"

@@ -294,6 +294,46 @@ def test_reply_lifecycle_follows_the_audio_stream() -> None:
     asyncio.run(_run())
 
 
+def test_reply_end_also_signals_audio_end_for_local_clients() -> None:
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            log: list[str] = []
+            client.on_response_end = lambda: log.append("end")
+            client.on_audio_end = lambda: log.append("audio_end")
+            ws.push({"type": "session.started", "session": {}})
+            ws.push(_said(" Hi."))
+            ws.push(_audio(0.5, loud=True))
+            ws.push(_audio(1.0, loud=False))
+            await _settle()
+            assert log == ["end", "audio_end"]
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
+def test_continuation_parked_behind_another_run_is_dropped_on_hangup() -> None:
+    """A continuation already waiting on the delegate must recheck the hangup."""
+
+    async def _run() -> None:
+        with pytest.MonkeyPatch.context() as mp:
+            client, ws = await _connected(mp)
+            ws.push({"type": "session.started", "session": {}})
+            await _settle()
+            client._delegate_idle.clear()  # run 1's continuation is in flight
+            client._runs_to_continue.add(2)
+            parked = asyncio.create_task(client._continue_run_if_answered(2))
+            await _settle()
+            assert not parked.done()
+            client._closing = True  # the caller hangs up while it waits
+            client._delegate_idle.set()  # run 1's continuation completes
+            await parked
+            assert "response.create" not in ws.types()
+            await client.disconnect()
+
+    asyncio.run(_run())
+
+
 def test_late_caller_words_extend_the_turn_instead_of_interrupting() -> None:
     async def _run() -> None:
         with pytest.MonkeyPatch.context() as mp:
@@ -415,6 +455,17 @@ def test_long_appends_are_split_not_cut() -> None:
     assert events[0]["content"].startswith(f"(Part 1 of {len(events)}.")
     assert " ".join(e["content"].split(") ", 1)[1] for e in events) == text
     assert GPTLiveClient._append_events("session.commentary.append", "") == []
+
+
+def test_non_ascii_appends_are_split_by_token_budget() -> None:
+    """CJK runs near one token per character; 1,400 of them must not go out whole."""
+    text = "検索結果は次のとおりです。" * 120  # ~1,440 characters, no spaces
+    events = GPTLiveClient._append_events("session.commentary.append", text)
+    assert len(events) > 1
+    for event in events:
+        body = event["content"].split(") ", 1)[1]
+        assert sum(1 if c.isascii() else 3 for c in body) <= 1000
+    assert "".join(e["content"].split(") ", 1)[1] for e in events) == text
 
 
 def test_server_refuses_gpt_live_with_gateway_billing(monkeypatch) -> None:
