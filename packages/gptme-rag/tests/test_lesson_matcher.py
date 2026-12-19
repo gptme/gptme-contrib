@@ -2277,3 +2277,12 @@ class TestSkillNameWordBoundary:
         assert self._hits("python-repl", "use the python-repl")
         assert self._hits("python-repl", "use the python repl")
         assert self._hits("python-repl", "use the pythonrepl")
+
+
+def test_utf8_bom_lesson_is_scanned(tmp_path: Path):
+    """Windows editors may save lessons with a UTF-8 BOM before the frontmatter."""
+    _write_lesson(tmp_path / "bom.md", "\ufeff" + _basic_lesson(["alpha"]))
+
+    lessons = lesson_matcher_mod.scan_lessons([tmp_path])
+
+    assert [lesson["keywords"] for lesson in lessons] == [["alpha"]]

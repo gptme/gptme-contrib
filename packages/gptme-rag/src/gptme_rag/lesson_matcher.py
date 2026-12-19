@@ -477,6 +477,7 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 
     Returns ``(frontmatter_dict, body_string)``.
     """
+    content = content.removeprefix("\ufeff")  # UTF-8 BOM from Windows editors
     if not content.startswith("---"):
         return {}, content
 
@@ -863,7 +864,7 @@ def _score_skill_descriptor(lesson: dict[str, Any], prompt_lower: str) -> tuple[
 # ---------------------------------------------------------------------------
 
 #: On-disk cache schema. Bump when the lesson dict shape or parsing semantics change.
-_CACHE_VERSION = 4
+_CACHE_VERSION = 5
 
 #: A file whose mtime is this close to (or after) the moment we observed it is
 #: "racily clean", as git calls it: a later write inside the same filesystem
