@@ -129,10 +129,12 @@ _CUT_ITEM = (
 )
 _UNQUOTED_FLOW_ITEM = r"[^\s'\"#,\]\[\{\}]+"
 _FLOW_ITEM = rf"(?:{_QUOTED_ITEM}|{_UNQUOTED_FLOW_ITEM})"
+_FLOW_WS = r"(?:\s|#[^\r\n]*)*"
+_UNQUOTED_YAML_ITEM = r"[^\s'\"#\[\{][^\s'\"]*(?<!:)"
 # A YAML sequence item: one scalar on its line (with optional trailing comment),
 # not a ``name: value`` mapping.
 _YAML_ITEM = (
-    rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|[^\s'\"#\[\]{{}}]+(?<!:))"
+    rf"[ \t]*-[ \t]+(?:{_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})"
     r"[ \t]*(?:#[^\r\n]*)?(?=\r?\n|\Z)"
 )
 _YAML_SKIP_LINE = r"[ \t]*(?:#[^\r\n]*)?\r?\n"
@@ -142,12 +144,17 @@ def _is_secret_list(m: re.Match[str]) -> bool:
     """True if a list has an item that is long enough and is not a variable name."""
     val = m.group("value")
     if val.startswith("["):
-        raw_items = re.findall(
-            rf"{_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_FLOW_ITEM}", val
-        )
+        raw_items = [
+            item
+            for item in re.findall(
+                rf"#[^\r\n]*|({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_FLOW_ITEM})", val
+            )
+            if item
+        ]
     else:
         raw_items = re.findall(
-            rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|[^\s'\"#\[\]{{}}]+)", val
+            rf"(?m)^[ \t]*-[ \t]+({_QUOTED_ITEM}|{_CUT_ITEM}|{_UNQUOTED_YAML_ITEM})",
+            val,
         )
     items = (item.strip().strip("'\"") for item in raw_items)
     return any(
@@ -766,8 +773,8 @@ _PATTERNS: list[Pattern] = [
     Pattern(
         re.compile(
             _PLURAL_SECRET_NAME + r"['\"]?[ \t]*[:=][ \t\r\n]*"
-            rf"(?P<value>\[\s*(?:{_FLOW_ITEM}(?:\s*,\s*{_FLOW_ITEM})*"
-            rf"(?:\s*,(?:\s*{_CUT_ITEM})?)?(?:\s*\])?|{_CUT_ITEM}))",
+            rf"(?P<value>\[{_FLOW_WS}(?:{_FLOW_ITEM}(?:{_FLOW_WS},{_FLOW_WS}{_FLOW_ITEM})*"
+            rf"(?:{_FLOW_WS},(?:{_FLOW_WS}{_CUT_ITEM})?)?(?:{_FLOW_WS}\])?|{_CUT_ITEM}))",
             re.IGNORECASE,
         ),
         Severity.CRITICAL,

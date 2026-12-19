@@ -142,10 +142,29 @@ def test_non_secret_lists_not_blocked(text):
         f"api_keys:  # prod keys\n  - {SECRET}\n",
         f"api_keys: [{SECRET}, secondsecret]",
         f'api_keys: ["firstsecret", {SECRET}]',
+        f'API_KEYS = [\n  # prod\n  "{SECRET}",\n]',
+        'API_KEYS = [\n  "firstsecret",  # prod\n  "secondsecret",\n]',
+        f'API_KEYS = [\n  "{SECRET}"  # prod\n]',
+        "db_passwords:\n  - p@ss#word1234\n",
+        "db_passwords:\n  - abcd]efghijkl\n",
+        "db_passwords:\n  - p@ss#word1234  # prod\n",
     ],
 )
 def test_quoted_escaped_and_truncated_lists_blocked(text):
     result = redact(text, literals=[])
     assert result.blocked
-    for secret in (SECRET, "secret passphrase", "defghijkl", "secondsecret"):
+    for secret in (
+        SECRET,
+        "secret passphrase",
+        "defghijkl",
+        "secondsecret",
+        "p@ss#word1234",
+        "abcd]efghijkl",
+    ):
         assert secret not in result.redacted
+
+
+def test_flow_list_comment_only_not_treated_as_secret():
+    text = 'API_KEYS = [\n  # production_placeholder_comment\n  "abc",\n]'
+    result = redact(text, literals=[])
+    assert not result.blocked
