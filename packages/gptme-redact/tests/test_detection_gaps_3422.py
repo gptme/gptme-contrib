@@ -42,6 +42,10 @@ def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> No
     [
         "bypass = true",
         "compass: north",
+        # Test-runner output: the bare word PASS is not a secret name.
+        "--- PASS: TestLogin (0.00s)",
+        "PASS: test-name",
+        "PASS: TestLogin",
         # Plurals are uppercase-only: an ordinary count must survive.
         "max_tokens=4096",
         "num_keys=12",
