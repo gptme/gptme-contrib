@@ -79,11 +79,14 @@ def _live_chroma_ids(db: Path) -> set[str]:
         tables = {
             row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        ids: set[str] = set()
-        if "segments" in tables:
-            ids.update(
-                str(row[0]).lower() for row in con.execute("SELECT id FROM segments") if row[0]
-            )
+        if "segments" not in tables:
+            # An empty or truncated chroma.sqlite3 has no catalog to compare
+            # against; treating that as "no live ids" would make every UUID
+            # dir an orphan and let --apply delete live HNSW data.
+            raise ChromaCatalogError(f"{db} has no segments table (empty or truncated catalog)")
+        ids: set[str] = {
+            str(row[0]).lower() for row in con.execute("SELECT id FROM segments") if row[0]
+        }
         if "collections" in tables:
             ids.update(
                 str(row[0]).lower() for row in con.execute("SELECT id FROM collections") if row[0]

@@ -385,6 +385,25 @@ def test_gc_orphans_catalog_error_is_not_reported_as_clean(tmp_path):
     assert "No orphan segment dirs" not in result.output
 
 
+def test_gc_orphans_empty_sqlite_does_not_treat_uuid_dirs_as_orphans(tmp_path):
+    """An empty chroma.sqlite3 is an unreadable catalog, not a clean one (#3418)."""
+    import sqlite3
+
+    from gptme_rag.indexing.gc import ChromaCatalogError, gc_orphan_segment_dirs
+
+    persist = tmp_path / "persist"
+    persist.mkdir()
+    sqlite3.connect(persist / "chroma.sqlite3").close()
+    live = persist / "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    live.mkdir()
+    (live / "data.bin").write_text("hnsw")
+
+    for apply in (False, True):
+        with pytest.raises(ChromaCatalogError, match="segments"):
+            gc_orphan_segment_dirs(persist, apply=apply)
+    assert (live / "data.bin").exists()
+
+
 def test_gc_orphans_oserror_is_not_a_traceback(tmp_path):
     """Permission errors on persist-dir access must exit 1 with a clean message.
 
