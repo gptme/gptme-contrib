@@ -637,10 +637,15 @@ def _index_file(
     try:
         transcript = read_transcript(path)
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
-        refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)
+
+    if transcript is not None and error is None:
+        try:
+            refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
+        except Exception as exc:  # noqa: BLE001 — ref extraction is optional enrichment
+            logger.debug("cannot extract refs for %s: %s", path, exc)
 
     _delete_session(conn, str(path))
     if transcript is not None and error is None:
