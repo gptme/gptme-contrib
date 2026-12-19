@@ -133,14 +133,29 @@ def test_commit_without_stated_subject_recorded_on_success(tmp_path: Path) -> No
     "command",
     [
         'git commit -m "fix: handle \\`foo\\` args"',
-        'MSG="fix: handle `foo` args"; git commit -m "$MSG"',
+        'git add -A && git commit -m "fix: handle \\`foo\\` args" && git push',
     ],
-    ids=["escaped-backticks", "shell-variable"],
+    ids=["escaped-backticks", "quiet-setup-and-push"],
 )
 def test_shell_rewritten_subject_still_recorded(tmp_path: Path, command: str) -> None:
-    output = "[main abc1234] feat: stale\r\n[main def5678] fix: handle `foo` args"
-    result = _extract(tmp_path, command, output)
+    result = _extract(tmp_path, command, "[main def5678] fix: handle `foo` args")
     assert result["git_commits"] == ["fix: handle `foo` args (def5678)"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat notes/last-run.txt && git commit -F /tmp/msg",
+        "cat notes/last-run.txt; git commit -qm 'fix: y'",
+        'MSG="fix: z"; git commit -m "$MSG"',
+    ],
+    ids=["stale-with-F", "stale-quiet-commit", "variable-subject"],
+)
+def test_compound_commit_with_unmatched_subject_is_not_guessed(
+    tmp_path: Path, command: str
+) -> None:
+    result = _extract(tmp_path, command, "[main abc1234] feat: x")
+    assert result["git_commits"] == []
 
 
 def test_prs_listed_after_a_create_are_not_recorded(tmp_path: Path) -> None:

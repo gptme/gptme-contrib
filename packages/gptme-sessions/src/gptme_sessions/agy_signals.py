@@ -6,6 +6,8 @@ Separate from ``agy``, which belongs to the transcript layer and may not import
 
 from __future__ import annotations
 
+import re
+
 from .agy import agy_command_results
 from .signals import (
     _COMMIT_CMD_RE,
@@ -18,6 +20,19 @@ from .signals import (
     _stated_commit_subjects,
     _subject_matches,
 )
+
+
+_COMPOUND_SPLIT_RE = re.compile(r"&&|\|\||;|\n")
+_QUIET_STEP_RE = re.compile(r"\s*(git\s+(add|stage|status|push)\b|cd\b)")
+
+
+def _only_quiet_steps_around_commit(command: str) -> bool:
+    """True when every step is a commit or a git/cd step that prints no commit line."""
+    return all(
+        _COMMIT_CMD_RE.search(step) or _QUIET_STEP_RE.match(step)
+        for step in _COMPOUND_SPLIT_RE.split(command)
+        if step.strip()
+    )
 
 
 def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
@@ -40,10 +55,15 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
         ]
         if not chosen:
             # No subject to match: -F, --no-edit, an editor, or text the shell
-            # rewrites ($VAR, backslashes) before git prints it. Trust only a
-            # command that did not fail; with a stated subject, take only its last line
-            # (stale ones come first).
-            if exit_code not in (0, None) or _COMMIT_FAILED_RE.search(output):
+            # rewrites (backslashes) before git prints it. Exit 0 only proves the
+            # whole command succeeded, so also require that nothing but the commit
+            # (and quiet git/cd setup) ran: any other part may have printed the
+            # "[branch sha]" line. Compound commands are skipped, not guessed at.
+            if (
+                exit_code not in (0, None)
+                or _COMMIT_FAILED_RE.search(output)
+                or not _only_quiet_steps_around_commit(command)
+            ):
                 continue
             chosen = matches if not stated else matches[-1:]
         for commit_match in chosen:
