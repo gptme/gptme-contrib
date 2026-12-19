@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     from gptme_review import release_notes_exemption as _release_notes
     from gptme_review.check_runs import latest_checks  # noqa: F401
     from gptme_review.consensus_gate import consensus_shortfall  # noqa: F401
+    from gptme_review.logins import login_matches as _login_matches
     from gptme_review.policy import (  # noqa: F401
         blocking_shortfall,
         non_blocking_finding_fps,
@@ -178,9 +179,6 @@ if TYPE_CHECKING:
     from gptme_review.release_notes_exemption import verbatim_release_notes
     from gptme_review.reviewer_identity import (
         ai_review_reviewer_login as _ai_review_reviewer_login,
-    )
-    from gptme_review.reviewer_identity import (
-        login_matches as _login_matches,
     )
 else:
     blocking_shortfall = _load_review_module("policy").blocking_shortfall
@@ -1203,7 +1201,7 @@ _AI_REVIEW_FINDING_MARKER = "<!-- bob-ai-review-finding -->"
 if not TYPE_CHECKING:
     _reviewer_identity = _load_review_module("reviewer_identity")
     _ai_review_reviewer_login = _reviewer_identity.ai_review_reviewer_login
-    _login_matches = _reviewer_identity.login_matches
+    _login_matches = _load_review_module("logins").login_matches
 
 
 def _is_ai_review_thread(
