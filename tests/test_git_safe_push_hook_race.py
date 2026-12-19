@@ -21,8 +21,15 @@ NEEDS_REMOTE_TIP = 'git cat-file -e "$remote_sha" 2>/dev/null || exit 1'
 ALWAYS_REJECT = "exit 1"
 
 
+def _env() -> dict[str, str]:
+    """Ambient environment without GIT_*: inside a hook, git exports GIT_DIR and co."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git(*args: str, cwd: Path) -> str:
-    res = subprocess.run([REAL_GIT, *args], cwd=cwd, capture_output=True, text=True)
+    res = subprocess.run(
+        [REAL_GIT, *args], cwd=cwd, capture_output=True, text=True, env=_env()
+    )
     assert res.returncode == 0, f"git {args}: {res.stdout}{res.stderr}"
     return res.stdout.strip()
 
@@ -84,7 +91,7 @@ def _run(
         f'exec "{REAL_GIT}" "$@"\n'
     )
     shim.chmod(0o755)
-    env = os.environ | {
+    env = _env() | {
         "PATH": f"{shim_dir}{os.pathsep}{os.environ['PATH']}",
         "GIT_SAFE_PUSH_LOCK_TIMEOUT": "10",
     }
