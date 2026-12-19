@@ -3827,6 +3827,24 @@ def test_contrib_agent_literal_human_docs_are_exempt(path: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("path", "line", "routes"),
+    [
+        ("packages/gptmail/LICENSE", "Copyright (c) 2025 Erik Bjäreholt", False),
+        ("packages/gptmail/LICENSE", "You are Bob, Erik's agent.", True),
+        ("packages/gptmail/src/gptmail/x.py", "Copyright (c) 2025 Erik", True),
+    ],
+)
+def test_contrib_agent_literal_license_copyright_is_exempt(
+    path: str, line: str, routes: bool
+) -> None:
+    """Only the copyright notice of a license file is exempt (contrib#3426)."""
+    reasons = self_merge_check.contrib_agent_literal_reasons(
+        [{"path": path, "patch": f"+MIT License\n+\n+{line}\n"}]
+    )
+    assert bool(reasons) is routes
+
+
+@pytest.mark.parametrize(
     "path",
     [
         "skills/example/SKILL.md",
