@@ -2271,7 +2271,7 @@ class Indexer:
             files = [path / os.fsdecode(p) for p in result.stdout.split(b"\0") if p]
             gitignore_patterns = None  # No need for gitignore in git mode
             logger.debug("Using git ls-files for file listing")
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, FileNotFoundError):
             # Not a git repo or git not available, fall back to glob
             files = list(path.glob(glob_pattern))
             gitignore_patterns = self._load_gitignore(path)
@@ -2293,6 +2293,12 @@ class Indexer:
                 resolved = f.resolve()
             except Exception as e:
                 logger.warning(f"Error resolving symlink: {f} -> {e}")
+                continue
+
+            # A link can point at any readable file. Following it out of the
+            # scanned tree would index content the caller never asked for.
+            if not resolved.is_relative_to(path):
+                logger.warning(f"Skipping symlink that leaves {path}: {f} -> {resolved}")
                 continue
 
             if self._is_persist_artifact(resolved):

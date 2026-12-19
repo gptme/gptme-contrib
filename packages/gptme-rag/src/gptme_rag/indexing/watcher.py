@@ -23,6 +23,7 @@ class IndexEventHandler(FileSystemEventHandler):
         indexer: Indexer,
         pattern: str = "**/*.*",
         ignore_patterns: list[str] | None = None,
+        roots: list[Path] | None = None,
     ):
         """Initialize the event handler.
 
@@ -30,9 +31,12 @@ class IndexEventHandler(FileSystemEventHandler):
             indexer: The indexer to update
             pattern: Glob pattern for files to index
             ignore_patterns: List of glob patterns to ignore
+            roots: Watched directories. Symlinks that resolve outside all of
+                them are not indexed. None disables the check.
         """
         self.indexer = indexer
         self.pattern = pattern
+        self._roots = None if roots is None else [Path(os.path.realpath(r)) for r in roots]
         self.ignore_patterns = ignore_patterns or [".git", "__pycache__", "*.pyc"]
         self._pending_updates: set[Path] = set()
         self._last_update = time.time()
@@ -121,6 +125,9 @@ class IndexEventHandler(FileSystemEventHandler):
         resolved_path = path.resolve()
 
         with self._lock:
+            if self._leaves_roots(path):
+                self._drop_replaced_source(path)
+                return
             if self._should_skip_file(path, set()):
                 return
 
@@ -178,6 +185,10 @@ class IndexEventHandler(FileSystemEventHandler):
     def _update_file(self, path: Path) -> None:
         """Update the index while serialized with moves and deletions."""
         logger.debug(f"Processing update for {path}")
+        # Checked again here: the file may have become a link since it was queued.
+        if self._leaves_roots(path):
+            self._drop_replaced_source(path)
+            return
 
         try:
             if not path.exists():
@@ -248,8 +259,12 @@ class IndexEventHandler(FileSystemEventHandler):
                 except Exception as e:
                     logger.warning(f"Error removing old path {src_path} from index: {e}")
 
+            # A move onto an out-of-tree link replaces whatever was indexed there.
+            if self._should_process(dest_str) and self._leaves_roots(Path(dest_str)):
+                self._drop_replaced_source(Path(dest_str))
+
             # Index the file at its new location if it matches our patterns
-            if self._should_process(dest_str):
+            if self._should_process(dest_str) and not self._leaves_roots(Path(dest_str)):
                 logger.info(f"Indexing moved file at new location: {dest_path}")
 
                 # A pending or already-fired timer belongs to the old dest.
@@ -342,6 +357,9 @@ class IndexEventHandler(FileSystemEventHandler):
             logger.debug(f"Skipping non-file: {path}")
             return True
 
+        if self._leaves_roots(path):
+            return True
+
         # Skip persist-dir internals (lock file, chroma sqlite, segment dirs)
         if self._is_persist_path(path):
             logger.debug(f"Skipping persist-dir artifact: {path}")
@@ -364,6 +382,33 @@ class IndexEventHandler(FileSystemEventHandler):
 
         logger.debug(f"File will be processed: {path}")
         return False
+
+    def _leaves_roots(self, path: Path) -> bool:
+        """Whether ``path`` is a link to something outside every watched directory."""
+        if self._roots is None:
+            return False
+        resolved = Path(os.path.realpath(path))
+        if any(resolved.is_relative_to(root) for root in self._roots):
+            return False
+        logger.warning(f"Skipping symlink that leaves the watched tree: {path} -> {resolved}")
+        return True
+
+    def _drop_replaced_source(self, path: Path) -> None:
+        """Drop chunks stored for a file that has since become an out-of-tree link.
+
+        Sources are stored under the file's resolved path, which was ``path``
+        itself before it turned into a link. Only the leaf is looked up: a link
+        higher up would name another corpus's sources, which are not ours to drop.
+        """
+        parent = Path(os.path.realpath(path.parent))
+        if self._roots is None or not any(parent.is_relative_to(r) for r in self._roots):
+            return
+        source = str(parent / path.name)
+        try:
+            self.indexer.delete_documents({"source": source})
+            self.indexer.cache.clear()
+        except Exception as e:
+            logger.warning(f"Error removing replaced source {source} from index: {e}")
 
     def _is_persist_path(self, path: Path) -> bool:
         """Skip the indexer's persist dir — those files are the index, not corpus."""
@@ -533,7 +578,7 @@ class FileWatcher:
         """
         self.indexer = indexer
         self.paths = [Path(p) for p in paths]
-        self.event_handler = IndexEventHandler(indexer, pattern, ignore_patterns)
+        self.event_handler = IndexEventHandler(indexer, pattern, ignore_patterns, roots=self.paths)
         # For tests, use minimal delays
         if update_delay == 0:
             self.event_handler._update_delay = 0.1
@@ -577,7 +622,14 @@ class FileWatcher:
             if meta
             and isinstance(source := meta.get("source"), str)
             and (source == root or source.startswith(prefix) or source in dangling)
-            and not os.path.isfile(source)
+            and (
+                not os.path.isfile(source)
+                # A file under root that was replaced by a link to outside it.
+                or (
+                    source.startswith(prefix)
+                    and not Path(os.path.realpath(source)).is_relative_to(root)
+                )
+            )
         }
         for source in sorted(missing):
             self.indexer.delete_documents({"source": source})
