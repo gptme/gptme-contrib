@@ -102,6 +102,9 @@ _SECRET_KEYWORD = (
 # The plurals are case-sensitive so lowercase counts never match; this covers
 # the uppercase env-style spelling. Singular names are untouched
 # (``PASSWORD=12345678`` stays CRITICAL).
+# A count has few digits; a longer all-digit value (``SECRETS=424242424242``) is
+# a numeric credential and stays CRITICAL.
+_MAX_COUNT_DIGITS = 9
 _PLURAL_NAME_TAIL = re.compile(
     r"(?-i:PASSWORDS|PASSWDS|CREDENTIALS|SECRETS|TOKENS|KEYS)\W*\Z"
 )
@@ -110,7 +113,7 @@ _PLURAL_NAME_TAIL = re.compile(
 def _not_plural_count(m: re.Match[str]) -> bool:
     """False for ``<NAME>_TOKENS=4096``: a plural secret keyword with an integer value."""
     value = m.group("value")
-    if not value.isascii() or not value.isdecimal():
+    if not value.isascii() or not value.isdecimal() or len(value) > _MAX_COUNT_DIGITS:
         return True
     head = m.group(0)[: m.start("value") - m.start(0)]
     return _PLURAL_NAME_TAIL.search(head) is None
@@ -671,6 +674,7 @@ _PATTERNS: list[Pattern] = [
         Severity.CRITICAL,
         "secret_assignment",
         value_only=True,
+        accept=_not_plural_count,
     ),
     # Secret-named assignment in free text (e.g. an exported .env snippet or a
     # logged `export COHERE_API_KEY=...` line) — the catch-all net of LAST resort.

@@ -62,6 +62,7 @@ def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> No
         r"{\\\"NUM_KEYS\\\": \\\"12\\\"}",
         "['MAX_TOKENS' => '4096']",
         '["NUM_KEYS" => "12"]',
+        "MAX_TOKENS: |\n  4096",
     ],
 )
 def test_non_secret_names_are_not_redacted(text: str) -> None:
@@ -95,6 +96,11 @@ def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
         r"{\"GITHUB_TOKENS\": \"abcdef123456789\"}",
         "['OPENAI_API_KEYS' => 'abcdef123456789']",
         r"{\"MAX_TOKEN\": \"4096\"}",
+        # A long all-digit value is a numeric credential, not a count.
+        "SECRETS=424242424242",
+        "GITHUB_TOKENS=12345678901234567890123456789012",
+        r"{\"SERVICE_SECRETS\": \"424242424242\"}",
+        "SERVICE_SECRETS: |\n  424242424242",
     ],
 )
 def test_plural_count_exemption_keeps_real_secrets(text: str) -> None:
