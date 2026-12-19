@@ -159,6 +159,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
         self._user_text: list[str] = []
         self._user_open = False  # caller turn not answered yet
         self._user_turns = 0
+        self._answering_reply = 0  # the reply that answered the last caller turn
         self._ai_text: list[str] = []
         self._replies = 0
         self._reply_active = False
@@ -385,8 +386,8 @@ class GPTLiveClient(OpenAIRealtimeClient):
             self._user_text.append(delta)
             return []
         if (
-            self._user_text
-            and self._reply_active
+            self._reply_active
+            and self._answering_reply == self._replies
             and self._reply_seconds < _LATE_USER_TEXT_SECONDS
         ):
             # Same item_id: the fuller text replaces the one already delivered.
@@ -410,6 +411,8 @@ class GPTLiveClient(OpenAIRealtimeClient):
         self._reply_active = True
         self._reply_seconds = self._quiet_seconds = 0.0
         self._replies += 1
+        if self._user_open:
+            self._answering_reply = self._replies
         self._turn_starts[("assistant", self._reply_id())] = call_record.utc_now_iso()
         return [*self._flush_user(), {"type": _REPLY_STARTED}]
 

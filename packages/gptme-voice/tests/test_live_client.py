@@ -318,6 +318,16 @@ def test_late_caller_words_extend_the_turn_instead_of_interrupting() -> None:
             ws.push(_heard(" Wait"))  # well into the reply: a real barge-in
             await _settle()
             assert len(speech) == 2
+
+            # A reply nobody asked for (an injected result) answers no turn, so
+            # words early in it are a barge-in, not the tail of the last turn.
+            ws.push(_said(" Waiting."))
+            ws.push(_audio(1.0, loud=False))
+            ws.push(_said(" Build passed."))
+            ws.push(_heard(" Stop"))
+            await _settle()
+            assert len(speech) == 3
+            assert users[-1] == ("Wait", "live_user_2")
             await client.disconnect()
 
     asyncio.run(_run())
