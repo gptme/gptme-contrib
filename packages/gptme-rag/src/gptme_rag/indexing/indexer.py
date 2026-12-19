@@ -11,7 +11,7 @@ from datetime import datetime
 from functools import lru_cache
 from logging import Filter
 from pathlib import Path
-from threading import RLock, local
+from threading import Lock, RLock, local
 from typing import Any, cast
 
 import chromadb
@@ -44,6 +44,11 @@ _PAGE_SIZE = 1000
 # Chroma's nonpersistent clients share the process-wide ephemeral system.
 # Their replacement operations need one lock even across Indexer instances.
 _EPHEMERAL_WRITER_LOCK = RLock()
+
+# Serialises a cache invalidation against the generation check + ``cache.put`` that
+# ends a search, so an in-flight search cannot store pre-write hits after a write
+# cleared the cache. Held only for those short sections, never across a query.
+_SEARCH_CACHE_LOCK = Lock()
 
 # HuggingFace namespaces used for sentence-transformer / embedding models.
 # Model names in these namespaces contain a slash but are NOT OpenRouter model names.
@@ -340,6 +345,8 @@ class Indexer:
         ModernBERTEmbedding | GenericSentenceTransformerEmbedding | OpenRouterEmbedding | None
     )
     cache: SmartRAGCache
+    # Bumped by every invalidation; class-level default keeps ``object.__new__`` instances valid.
+    _search_cache_generation: int = 0
 
     def __init__(
         self,
@@ -987,12 +994,21 @@ class Indexer:
         version, so a write that skips this serves the pre-write results to
         the same Indexer until the TTL expires (gptme/gptme-contrib#3412).
         Called from ``finally`` blocks: a partly applied write is still a write.
+        The generation bump stops a search that queried before this write from
+        caching its stale hits after the clear.
         """
-        self.cache.clear()
+        with _SEARCH_CACHE_LOCK:
+            self._search_cache_generation += 1
+            self.cache.clear()
 
     def reset_collection(self) -> None:
         """Reset the collection to a clean state."""
-        self._invalidate_search_cache()
+        try:
+            self._recreate_collection()
+        finally:
+            self._invalidate_search_cache()
+
+    def _recreate_collection(self) -> None:
         with self._index_writer_lock():
             try:
                 self.client.delete_collection(self.collection_name)
@@ -1048,6 +1064,8 @@ class Indexer:
             # loss. Surface the error to the caller instead.
             logger.error(f"Error adding document: {e}", exc_info=True)
             raise
+        finally:
+            self._invalidate_search_cache()
 
     def delete_documents(self, where: dict) -> None:
         """Delete documents matching the where clause."""
@@ -1630,6 +1648,10 @@ class Indexer:
             # Combine paths and filters
             search("query", paths=[Path("docs")], path_filters=("*.md",))
         """
+        # Read before the query: a write that lands while we query bumps it, and
+        # the put below then drops our (possibly pre-write) hits.
+        cache_generation = self._search_cache_generation
+
         # Check cache first (skip if explain=True since explanations aren't cached)
         if not explain:
             cache_key = CacheKey.from_search(
@@ -1804,8 +1826,12 @@ class Indexer:
             embedding_time_ms=0.0,  # TODO: Track embedding time
             result_count=len(documents),
         )
-        self.cache.put(cache_key, cache_entry)
-        logger.debug(f"Cached {len(documents)} results for query: {query}")
+        with _SEARCH_CACHE_LOCK:
+            if self._search_cache_generation == cache_generation:
+                self.cache.put(cache_key, cache_entry)
+                logger.debug(f"Cached {len(documents)} results for query: {query}")
+            else:
+                logger.debug(f"Index changed during search, not caching: {query}")
 
         return list(documents), list(distances), None
 
