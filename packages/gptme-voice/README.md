@@ -76,8 +76,9 @@ export them if gptme already has them:
 - `OPENAI_API_KEY` for `--provider gpt-live` (OpenAI GPT-Live, default model
   `gpt-live-1.2`). Tools run through a delegate Responses model, set with
   `GPTME_VOICE_LIVE_DELEGATE_MODEL` (default `gpt-5.4-mini`, billed on top of
-  the per-minute rate). Not supported with gateway billing
-  (`GPTME_VOICE_GATEWAY_USAGE_URL`), since GPT-Live reports no per-reply usage.
+  the per-minute rate). Not supported in gateway mode
+  (`GPTME_VOICE_GATEWAY_REDEEM_URL` / `GPTME_VOICE_GATEWAY_USAGE_URL`): GPT-Live
+  reports no per-reply usage and cannot cancel a reply that exceeds the cap.
 
 ## Quickstart: talk to your agent locally
 

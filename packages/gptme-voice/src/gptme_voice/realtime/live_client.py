@@ -53,6 +53,9 @@ DEFAULT_DELEGATE_MODEL = "gpt-5.4-mini"
 # counts 1 (>= ~2 chars/token even for hashes and identifiers), anything else
 # counts 3 (CJK runs near one token per character), so 1000 stays under the cap.
 _MAX_APPEND_CHARS = 1000
+# Room kept for "(Part 99 of 99. Wait for the last part.) " so the part as sent,
+# prefix included, stays inside the budget.
+_PART_PREFIX_RESERVE = 48
 _NON_ASCII_WEIGHT = 3
 # Quiet output audio that ends a reply. Pauses inside speech measured < 0.3 s.
 _REPLY_QUIET_SECONDS = 0.8
@@ -318,6 +321,7 @@ class GPTLiveClient(OpenAIRealtimeClient):
     def _append_events(event_type: str, content: str) -> list[dict]:
         parts = _split_text(content, _MAX_APPEND_CHARS)
         if len(parts) > 1:
+            parts = _split_text(content, _MAX_APPEND_CHARS - _PART_PREFIX_RESERVE)
             parts = [
                 f"(Part {n} of {len(parts)}. Wait for the last part.) {part}"
                 for n, part in enumerate(parts, 1)

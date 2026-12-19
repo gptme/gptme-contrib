@@ -960,11 +960,16 @@ class VoiceServer:
         self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
         # Where each reply's provider usage is reported for billing.
         self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
-        if self.gateway_usage_url and provider == _PROVIDER_GPT_LIVE:
-            # Gateway billing reports usage per reply; GPT-Live has none.
+        if (
+            self.gateway_usage_url or self.gateway_redeem_url
+        ) and provider == _PROVIDER_GPT_LIVE:
+            # Gateway billing reports usage per reply and the reply cap needs
+            # response.cancel; GPT-Live has neither.
             raise ValueError(
-                "GPTME_VOICE_GATEWAY_USAGE_URL is not supported with --provider "
-                "gpt-live: it reports no per-reply usage to bill"
+                "Gateway mode (GPTME_VOICE_GATEWAY_REDEEM_URL / "
+                "GPTME_VOICE_GATEWAY_USAGE_URL) is not supported with --provider "
+                "gpt-live: it reports no per-reply usage to bill and cannot "
+                "cancel a reply that exceeds the cap"
             )
         # Where a call's credit hold is released when it ends (gateway.py).
         self.gateway_end_url = _gw.end_url_for(

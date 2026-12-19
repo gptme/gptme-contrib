@@ -463,9 +463,35 @@ def test_non_ascii_appends_are_split_by_token_budget() -> None:
     events = GPTLiveClient._append_events("session.commentary.append", text)
     assert len(events) > 1
     for event in events:
-        body = event["content"].split(") ", 1)[1]
-        assert sum(1 if c.isascii() else 3 for c in body) <= 1000
+        # The content as sent, prefix included, is what the provider counts.
+        assert sum(1 if c.isascii() else 3 for c in event["content"]) <= 1000
     assert "".join(e["content"].split(") ", 1)[1] for e in events) == text
+
+
+def test_ascii_parts_stay_under_the_budget_with_their_prefix() -> None:
+    """Hash-dense ASCII fills a part to the limit; the prefix must not push it over."""
+    text = " ".join(f"{n:040x}" for n in range(60))  # git-SHA-like, ~2,500 chars
+    events = GPTLiveClient._append_events("session.commentary.append", text)
+    assert len(events) > 2
+    assert all(len(event["content"]) <= 1000 for event in events)
+    assert " ".join(e["content"].split(") ", 1)[1] for e in events) == text
+
+
+@pytest.mark.parametrize(
+    "env_name",
+    ["GPTME_VOICE_GATEWAY_USAGE_URL", "GPTME_VOICE_GATEWAY_REDEEM_URL"],
+)
+def test_server_refuses_gpt_live_in_gateway_mode(monkeypatch, env_name) -> None:
+    from gptme_voice.realtime import server
+
+    real_env = server._get_config_env
+    monkeypatch.setattr(
+        server,
+        "_get_config_env",
+        lambda name: "https://gw.example/x" if name == env_name else real_env(name),
+    )
+    with pytest.raises(ValueError, match="gpt-live"):
+        server.VoiceServer(openai_api_key="k", provider="gpt-live")
 
 
 def test_server_refuses_gpt_live_with_gateway_billing(monkeypatch) -> None:
