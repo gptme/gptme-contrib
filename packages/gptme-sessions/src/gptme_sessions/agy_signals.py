@@ -32,16 +32,22 @@ def add_agy_commits_and_prs(signals: dict, msgs: list[dict]) -> None:
         if not _COMMIT_CMD_RE.search(command):
             continue
         # Earlier parts of a compound command can print old "[branch sha] subject"
-        # lines, so a match must be a subject this command asked to commit.
+        # lines. Prefer lines whose subject this command asked to commit.
+        matches = list(_COMMIT_RE.finditer(output))
         stated = _stated_commit_subjects(command)
-        # No stated subject (-F, --no-edit, editor): nothing ties a line to this
-        # commit, so the command must not have failed or reported no commit.
-        if not stated and (exit_code not in (0, None) or _COMMIT_FAILED_RE.search(output)):
-            continue
-        for commit_match in _COMMIT_RE.finditer(output):
-            subject = commit_match.group(2).strip()
-            if stated and not any(_subject_matches(subject, s) for s in stated):
+        chosen = [
+            m for m in matches if any(_subject_matches(m.group(2).strip(), s) for s in stated)
+        ]
+        if not chosen:
+            # No subject to match: -F, --no-edit, an editor, or text the shell
+            # rewrites ($VAR, backslashes) before git prints it. Trust only a
+            # command that did not fail; with a stated subject, take only its last line
+            # (stale ones come first).
+            if exit_code not in (0, None) or _COMMIT_FAILED_RE.search(output):
                 continue
+            chosen = matches if not stated else matches[-1:]
+        for commit_match in chosen:
+            subject = commit_match.group(2).strip()
             commit_value = f"{subject} ({commit_match.group(1)})"
             git_commits.append(commit_value)
             _record_deliverable_detail(

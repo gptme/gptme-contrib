@@ -129,6 +129,20 @@ def test_commit_without_stated_subject_recorded_on_success(tmp_path: Path) -> No
     assert result["git_commits"] == ["perf(usage): cache config (e19eae77a)"]
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'git commit -m "fix: handle \\`foo\\` args"',
+        'MSG="fix: handle `foo` args"; git commit -m "$MSG"',
+    ],
+    ids=["escaped-backticks", "shell-variable"],
+)
+def test_shell_rewritten_subject_still_recorded(tmp_path: Path, command: str) -> None:
+    output = "[main abc1234] feat: stale\r\n[main def5678] fix: handle `foo` args"
+    result = _extract(tmp_path, command, output)
+    assert result["git_commits"] == ["fix: handle `foo` args (def5678)"]
+
+
 def test_prs_listed_after_a_create_are_not_recorded(tmp_path: Path) -> None:
     result = _extract(
         tmp_path,
