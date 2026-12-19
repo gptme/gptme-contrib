@@ -414,7 +414,9 @@ def _read_text(file_path: Path) -> tuple[str, bool]:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return raw.decode("utf-8-sig", errors="replace"), False
-    return text, "\x00" not in text
+    # The line-anchored checks only know "\n". Old Mac, form-feed and Unicode
+    # separators also start a new line for whoever reads the note.
+    return "\n".join(text.splitlines()), "\x00" not in text
 
 
 def classify_file(

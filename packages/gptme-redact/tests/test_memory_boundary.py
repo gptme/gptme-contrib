@@ -476,6 +476,16 @@ def test_invisible_character_does_not_hide_a_credential(
     assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
 
 
+@pytest.mark.parametrize(
+    "separator", ["\r\n", "\r", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"], ids=ascii
+)
+def test_any_line_separator_starts_a_credential_line(tmp_path: Path, separator: str):
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(f"# Notes{separator}passphrase: hunter2".encode())
+    assert classify_file(note, root=tmp_path).migration_preview["action"] == "refuse"
+
+
 def test_removing_invisible_characters_does_not_hide_a_credential(tmp_path: Path):
     """The raw text is checked as well: stripping joins ``password`` to ``note``."""
     note = tmp_path / "project-memory" / "note.md"
