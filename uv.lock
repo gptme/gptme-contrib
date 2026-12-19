@@ -54,6 +54,7 @@ members = [
     "gptme-review",
     "gptme-runloops",
     "gptme-session-adapters",
+    "gptme-session-records",
     "gptme-session-router",
     "gptme-sessions",
     "gptme-subscription",
@@ -2550,6 +2551,31 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7.0" },
 ]
 provides-extras = ["test"]
+
+[[package]]
+name = "gptme-session-records"
+version = "0.1.0"
+source = { editable = "packages/gptme-session-records" }
+dependencies = [
+    { name = "click" },
+    { name = "gptme-sessions" },
+    { name = "pyyaml" },
+]
+
+[package.optional-dependencies]
+cost = [
+    { name = "gptme-usage" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "click", specifier = ">=8.0" },
+    { name = "gptme-sessions", editable = "packages/gptme-sessions" },
+    { name = "gptme-usage", marker = "extra == 'cost'", editable = "packages/gptme-usage" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.0" },
+]
+provides-extras = ["cost"]
 
 [[package]]
 name = "gptme-session-router"

@@ -16,7 +16,7 @@ from .analysis_inputs import DISCOVER, discover_paths, selected_inputs
 from .prompt_attention import Attention
 from .prompts import Prompt, read_prompts
 from .reasoning_cli import TOPICS, WORD, keywords, patterns, topic_words
-from .search import strip_controls
+from gptme_sessions.search import strip_controls
 
 STYLE = patterns(
     {
