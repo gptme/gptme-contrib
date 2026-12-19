@@ -101,10 +101,14 @@ def _safe_metadata(value: str) -> str:
     escape, distinct unsafe names do not collapse into a false collision, and
     equal names still participate in nearest-root resolution. No env reads.
     """
-    if (
-        _METADATA_ASSIGNMENT.search(value)
-        or _CREDENTIAL_SHAPE.search(value)
-        or redact(value, block_severity=Severity.HIGH).blocked
+    # Invisible characters split a name or key shape, so check both views, as
+    # _has_credential does for file content. The hash covers the raw value.
+    visible = "".join(c for c in value if c not in _DEFAULT_IGNORABLE_CHARS)
+    if any(
+        _METADATA_ASSIGNMENT.search(view)
+        or _CREDENTIAL_SHAPE.search(view)
+        or redact(view, block_severity=Severity.HIGH).blocked
+        for view in dict.fromkeys((value, visible))
     ):
         digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
         return f"[REDACTED:sha256:{digest}]"

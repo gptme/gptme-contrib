@@ -331,6 +331,24 @@ def test_credential_metadata_never_enters_reports(
     assert secret not in json.dumps(preview_migration(tmp_path).to_dict())
 
 
+@pytest.mark.parametrize("field", ["name", "supersedes", "type"])
+@pytest.mark.parametrize(
+    "secret",
+    ["sk-\u200b" + "Z" * 16, "tok\u200ben=hunter2", "sk-\ufeff" + "Q" * 20],
+)
+def test_invisible_characters_do_not_hide_credential_metadata(
+    tmp_path: Path, field: str, secret: str
+):
+    path = tmp_path / "project" / "goal.md"
+    path.parent.mkdir()
+    path.write_text(f"---\nname: goal\nstatus: living\n{field}: {secret}\n---\n")
+    verdict = classify_file(path, root=tmp_path)
+    assert secret not in json.dumps(verdict.to_dict(), ensure_ascii=True)
+    assert secret not in json.dumps(verdict.to_dict(), ensure_ascii=False)
+    assert secret not in json.dumps(audit_workspace(tmp_path).to_dict())
+    assert secret not in json.dumps(preview_migration(tmp_path).to_dict())
+
+
 def test_redacted_names_do_not_create_false_collisions(tmp_path: Path):
     for layer, key in (
         ("project", "sk-proj-" + "A" * 50),
