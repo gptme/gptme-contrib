@@ -154,7 +154,7 @@ jobs:
           uv pip install --python "$py" "${whl}${extras:+[$extras]}"
           # Import every top-level module/package shipped in the wheel so
           # script-less packages (e.g. gptme-usage) are still smoke-tested.
-          "$py" - "$whl" <<'PY'
+          "$py" -I - "$whl" <<'PY'
           import importlib, sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as zf:
               mods = sorted({
