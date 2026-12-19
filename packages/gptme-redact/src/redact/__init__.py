@@ -88,30 +88,28 @@ def _is_pypi_token(m: re.Match[str]) -> bool:
 # callers' trailing ``\b`` keeps it from matching inside ``PASSWORD``/``PASSWD``.
 _SECRET_KEYWORD = r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|(?<=_)PASS)"
 
-# ``first_pass=true`` and ``forward_pass=12`` are flags and counters, not
-# passwords. Only names ending in ``_pass`` get this guard; a real
-# ``DB_PASS`` value is neither a boolean word nor a short integer.
+# ``first_pass=true`` and ``render_pass = create_render_pass(device)`` are
+# flags and calls, not passwords. Only names ending in ``_pass`` get this guard,
+# and only for values that cannot be a password literal. Numbers are NOT
+# exempt: ``DB_PASS=1234`` is a plausible password, so ``forward_pass=12`` stays
+# blocked. A fail-closed redactor accepts that false positive (#3438).
 _PASS_TAIL = re.compile(r"_PASS\W*\Z", re.IGNORECASE)
 _PASS_FLAG_VALUES = frozenset(
     {"true", "false", "yes", "no", "on", "off", "none", "null", "nil"}
 )
-_MAX_PASS_COUNT_DIGITS = 4
-# ``render_pass = create_render_pass(device)``: a call expression, not a literal.
+# A call expression, not a literal.
 _CALL_EXPR = re.compile(r"[A-Za-z_][\w.]*\([^()\s]*\)\Z")
 
 
 def _not_pass_flag(m: re.Match[str]) -> bool:
-    """False for ``first_pass=true`` / ``forward_pass=12``: a flag or counter."""
+    """False for ``first_pass=true`` / ``render_pass = f(x)``: a flag or a call."""
     head = m.group(0)[: m.start("value") - m.start(0)]
-    if _PASS_TAIL.search(head.rstrip("=:\"' \t\r\n>-")) is None:
+    if _PASS_TAIL.search(head.rstrip("=:\"' \t\r\n>")) is None:
         return True
     raw = m.group("value").strip()
-    value = raw.rstrip(".,;)]}\"'")
-    if value.lower() in _PASS_FLAG_VALUES or _CALL_EXPR.match(raw.rstrip(".,;:!?")):
+    if raw.rstrip(".,;)]}\"'").lower() in _PASS_FLAG_VALUES:
         return False
-    return not (
-        value.isascii() and value.isdecimal() and len(value) <= _MAX_PASS_COUNT_DIGITS
-    )
+    return _CALL_EXPR.match(raw.rstrip(".,;")) is None
 
 
 # A secret-bearing assignment name: a secret keyword, optionally as the last

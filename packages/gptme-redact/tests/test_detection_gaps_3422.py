@@ -28,9 +28,13 @@ def _categories(text: str) -> list[tuple[str, Severity]]:
         'DB_PASS="' + SECRET + '"',
         '{"db_pass": "' + SECRET + '"}',
         "['DB_PASS' => '" + SECRET + "']",
-        # A numeric password is still a password; only short counters are exempt.
+        # A numeric password is still a password: numbers are never exempt.
         "DB_PASS=12345678",
-        "DB_PASS=123456",
+        "DB_PASS=1234",
+        "MYSQL_PASS=1234",
+        "['db_pass' => '1234']",
+        # Accepted false positive: a fail-closed redactor does not exempt numbers.
+        "forward_pass=12",
         # Trailing ``!``/``?`` are password bytes, not sentence punctuation.
         "DB_PASS=1234!",
         "DB_PASS=true!",
@@ -54,12 +58,9 @@ def test_pass_suffix_is_a_secret_assignment(text: str) -> None:
         "PASS: TestLogin",
         # Flags and counters that end in ``_pass`` (review P1 on #3438).
         "first_pass=true",
-        "forward_pass=12",
         "FIRST_PASS=false",
-        "retry_pass: 3",
         '{"first_pass": true, "n": 1}',
-        "dict(second_pass=2, other=1)",
-        "export SKIP_PASS=1;",
+        "dict(second_pass=true, other=1)",
         "render_pass = create_render_pass(device)",
         "render_pass = self.create_render_pass(device)",
     ],
@@ -74,15 +75,11 @@ def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
 
     from redact import secret_env_names
 
-    # Hermetic: start from an empty environment so ambient variables cannot
+    # Hermetic: replace the environment so ambient variables cannot
     # leak into (or mask) the assertions below.
-    for ambient in list(os.environ):
-        monkeypatch.delenv(ambient)
-
-    for name in ("DB_PASS", "MYSQL_PASS", "DB_PASS1", "OPENAI_API_KEY"):
-        monkeypatch.setenv(name, SECRET)
-    for name in ("BYPASS", "COMPASS", "PASSIVE"):
-        monkeypatch.setenv(name, SECRET)
+    names_in = ("DB_PASS", "MYSQL_PASS", "DB_PASS1", "OPENAI_API_KEY")
+    names_out = ("BYPASS", "COMPASS", "PASSIVE")
+    monkeypatch.setattr(os, "environ", dict.fromkeys(names_in + names_out, SECRET))
 
     names = secret_env_names()
 
