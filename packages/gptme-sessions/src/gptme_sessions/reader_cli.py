@@ -27,7 +27,7 @@ from .discovery import (
     parse_root_specs,
     session_date_from_path,
 )
-from .index_cli import index_commands
+from .index_cli import index_commands, records_missing
 
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
 DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
@@ -80,16 +80,6 @@ _RECORD_COMMANDS: frozenset[str] = frozenset(
         "yield",
     }
 )
-
-
-def _is_missing_records_error(exc: ModuleNotFoundError) -> bool:
-    """True when *exc* indicates the optional records modules are absent."""
-    name = exc.name or ""
-    return (
-        name == "gptme_session_records"
-        or name.startswith("gptme_session_records.")
-        or name.startswith("gptme_sessions.")
-    )
 
 
 def _make_record_stub(cmd_name: str) -> click.Command:
@@ -220,7 +210,7 @@ class _SessionsGroup(click.Group):
             from .wake_summary import wake_signals_cmd
             from .workflow_cli import asks_cmd, cadence_cmd
         except ModuleNotFoundError as exc:
-            if not _is_missing_records_error(exc):
+            if not records_missing(exc):
                 raise
             self._records_state = "absent"
             return False
@@ -340,7 +330,7 @@ def discover(
     try:
         from .store import SessionStore
     except ModuleNotFoundError as exc:
-        if not _is_missing_records_error(exc):
+        if not records_missing(exc):
             raise
         if unsynced:
             raise click.ClickException(
@@ -374,7 +364,7 @@ def discover(
             try:
                 from .signals import extract_from_path as _extract_from_path
             except ModuleNotFoundError as exc:
-                if not _is_missing_records_error(exc):
+                if not records_missing(exc):
                     raise
                 raise click.ClickException(
                     f"'discover --signals' requires gptme-session-records. {_INSTALL_HINT}"

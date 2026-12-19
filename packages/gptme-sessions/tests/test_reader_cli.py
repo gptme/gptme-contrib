@@ -213,3 +213,47 @@ def test_record_command_table_matches_full_cli() -> None:
     reader_cli.cli._ensure_records()
     actual_record_commands = set(reader_cli.cli.commands) - reader_only
     assert actual_record_commands == set(reader_cli._RECORD_COMMANDS)
+
+
+@pytest.mark.parametrize(
+    ("broken", "args"),
+    [
+        ("wake_summary", ["wake-signals"]),
+        ("wake_summary", ["prompts", "--help"]),
+        ("store", ["index", "--json"]),
+        ("store", ["discover", "--unsynced"]),
+        ("signals", ["discover", "--signals"]),
+    ],
+)
+def test_broken_full_install_shows_the_import_error(
+    tmp_path: Path, broken: str, args: list[str]
+) -> None:
+    """One missing module in a full install is a breakage, not a reader-only install."""
+    code = f"""
+import importlib.abc, sys
+
+class Refuse(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.rpartition(".")[2] == {broken!r} and name.startswith("gptme_session"):
+            raise ModuleNotFoundError(f"No module named {{name!r}}", name=name)
+
+sys.meta_path.insert(0, Refuse())
+from gptme_sessions.reader_cli import main
+sys.argv = ["gptme-sessions", *{args!r}]
+raise SystemExit(main())
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": "",
+            "HOME": str(tmp_path),
+            "XDG_DATA_HOME": str(tmp_path),
+            "GPTME_SESSIONS_INDEX": str(tmp_path / "index.sqlite"),
+        },
+    )
+    assert res.returncode != 0
+    assert "ModuleNotFoundError" in res.stderr
+    assert broken in res.stderr
+    assert "pip install" not in res.stderr
