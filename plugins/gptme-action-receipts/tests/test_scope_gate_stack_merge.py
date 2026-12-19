@@ -242,3 +242,22 @@ def test_newline_cannot_carry_the_lazy_prefix_to_a_later_pr_merge(repos):
     ok, _ = repos
     cmd = "gh $X stack merge 7\ngh pr merge 3 -R a/b"
     assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+def test_line_continued_wrapped_pr_merge_is_still_caught(repos):
+    """A backslash-newline is one command, so a wrapped ``pr merge`` matches.
+
+    Inside ``ssh host '...'`` the quote walk records no ``gh`` word, so the
+    pattern fallback is the only detector. A line continuation before ``pr``
+    must not make the merge invisible (gptme/gptme-contrib#3401 review, P1).
+    """
+    ok, _ = repos
+    cmd = "ssh host 'gh \\\npr merge 3 -R evil/x'"
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+def test_line_continued_wrapped_stack_merge_is_still_caught(repos):
+    """The same continuation rule holds for a wrapped ``stack merge``."""
+    ok, _ = repos
+    cmd = "ssh host 'gh \\\nstack merge 7'"
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
