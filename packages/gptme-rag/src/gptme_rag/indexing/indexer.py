@@ -326,7 +326,7 @@ def _chunk_start(chunk: Document) -> int | None:
 
 
 def _is_tombstone(doc: Document) -> bool:
-    """True for the content-less marker Document.from_file yields for an empty file."""
+    """True for the content-less marker from_file yields for a file with no text."""
     return not doc.is_chunk and not (doc.content or "").strip()
 
 
@@ -1296,8 +1296,10 @@ class Indexer:
                 with self._index_writer_lock():
                     self.collection.delete(ids=page)
 
-    def _add_then_sweep(self, documents: list[Document], sources: Iterable[str]) -> None:
+    def _add_then_sweep(self, documents: list[Document], sources: Iterable[str]) -> set[str]:
         """Add ``documents``, then delete only the ids this run made stale.
+
+        Returns the sources that have documents now or had some before.
 
         Callers hold the writer lock from file collection through this sweep:
         a concurrent replacement must not upsert a snapshotted id that we then
@@ -1311,6 +1313,8 @@ class Indexer:
         stale = sorted(set().union(*prior_ids.values()) - new_ids)
         if stale:
             self._delete_ids(stale)
+        added = {str(source) for doc in documents if (source := doc.metadata.get("source"))}
+        return added | {source for source, ids in prior_ids.items() if ids}
 
     def index_directory(
         self,
@@ -1342,7 +1346,6 @@ class Indexer:
         sources = sorted(
             {str(source) for doc in documents if (source := doc.metadata.get("source"))}
         )
-        n_files = len(sources)
 
         # Guard: if the stored embedding model could not be loaded, raise before
         # deleting any documents — otherwise the delete succeeds but the subsequent
@@ -1354,15 +1357,16 @@ class Indexer:
                 "Re-index with a model that is available, or provide the required credentials."
             )
 
-        # Empty files yield a content-less tombstone; the tombstone itself is not
-        # a document to store, and it leaves its source with no new ids so the
-        # stale sweep drops its old chunks.
+        # Empty and binary files yield a content-less tombstone; the tombstone
+        # itself is not a document to store, and it leaves its source with no new
+        # ids so the stale sweep drops its old chunks.
         stored = [doc for doc in documents if not _is_tombstone(doc)]
 
         # Add first, sweep stale ids after: deleting before the add means one
         # failed add (embedding backend, quota, transient Chroma error) leaves
         # every source in the directory with neither its old nor its new chunks.
-        self._add_then_sweep(stored, sources)
+        # A file with no text that was never indexed does not count as indexed.
+        n_files = len(self._add_then_sweep(stored, sources))
 
         logger.info(f"Indexed {n_files} files from {directory}")
         return n_files
