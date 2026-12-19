@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 import json
 import re
 import subprocess
@@ -24,6 +25,31 @@ MAX_ROWS = 1000
 MAX_CELL_CHARS = 4000
 # Total text one command prints, whatever the per-row limits add up to.
 MAX_OUTPUT_CHARS = 100_000
+
+
+def _importable(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        # find_spec raises ValueError for a module whose __spec__ is None and
+        # ModuleNotFoundError (an ImportError) when a parent package is absent.
+        return False
+
+
+def records_missing(exc: ModuleNotFoundError) -> bool:
+    """True when *exc* means the optional session records are not installed.
+
+    False when any of them can be found: the install is then broken, not
+    reader-only, and the caller should let *exc* surface.
+    """
+    name = exc.name or ""
+    if name == "gptme_session_records":
+        return True
+    if name.partition(".")[0] not in ("gptme_session_records", "gptme_sessions"):
+        return False
+    return not any(
+        map(_importable, ("gptme_session_records", "gptme_sessions.store", "gptme_sessions.cli"))
+    )
 
 
 @click.command("index")
@@ -59,9 +85,8 @@ def index_command(
     try:
         from .store import SessionStore
     except ModuleNotFoundError as exc:
-        # Reader-only install: index without the ledger join. Any other missing
-        # module is a real breakage, not an absent optional package.
-        if not (exc.name or "").startswith(("gptme_session_records", "gptme_sessions.")):
+        # Reader-only install: index without the ledger join.
+        if not records_missing(exc):
             raise
     else:
         store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
