@@ -9,6 +9,7 @@ analytics modules (``signals``, ``judge``, ``store``); see
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,8 @@ from .pi import (
     reject_nonfinite_json,
     validate_pi_records,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _codex_output_text(raw_output: object) -> str:
@@ -94,18 +97,31 @@ def _codex_output_metadata(
 
 
 def parse_trajectory(jsonl_path: Path) -> list[dict]:
-    """Parse a JSONL trajectory file into a list of records."""
+    """Parse a JSONL trajectory file into a list of records.
+
+    A line that is not valid UTF-8 is skipped like a malformed JSON line: a
+    process killed mid-append leaves a partial multi-byte sequence, and the
+    complete records around it are still worth keeping. The skip is never
+    silent. When records survive, the count is logged as a warning, because the
+    same symptom also covers a file that is not UTF-8 at all (for example a
+    Latin-1 log), where real non-ASCII records are lost.
+    """
     msgs: list[dict] = []
     pi_session = False
     decode_error: UnicodeDecodeError | None = None
+    undecodable_lines = 0
+    last_bad_line = 0
     with open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
             try:
                 line = raw_line.decode("utf-8").strip()
             except UnicodeDecodeError as exc:
-                # A process killed mid-append leaves a partial UTF-8 line. Skip
-                # it like a malformed JSON line; see the check after the loop.
-                decode_error = decode_error or exc
+                # Keep the last error: for the common torn-tail case that is
+                # the line the caller needs to see, and re-raising the first
+                # one would point at an arbitrary earlier offset.
+                decode_error = exc
+                undecodable_lines += 1
+                last_bad_line = line_number
                 continue
             if not line:
                 continue
@@ -139,8 +155,19 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
             if len(msgs) == 1 and is_pi_session_header(record):
                 pi_session = True
     # Still reject a file with no readable record, and stay strict for Pi.
-    if decode_error and (not msgs or pi_session):
+    # Check every record, not just the first: a Pi session header that follows
+    # a readable non-header record (or a torn first line) must not slip past
+    # the strictness guard.
+    if decode_error and (not msgs or pi_session or any(is_pi_session_header(r) for r in msgs)):
         raise decode_error
+    if undecodable_lines:
+        logger.warning(
+            "%s: skipped %d undecodable line(s) (last on line %d); the file is "
+            "not valid UTF-8, so non-ASCII records may be missing",
+            jsonl_path,
+            undecodable_lines,
+            last_bad_line,
+        )
     if is_agy_native(msgs):
         msgs = restore_truncated_fields(msgs, jsonl_path)
     return msgs

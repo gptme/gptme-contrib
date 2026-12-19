@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -50,7 +51,41 @@ def test_file_without_a_readable_record_still_raises(tmp_path: Path) -> None:
         parse_trajectory(_write(tmp_path / "s.jsonl", TORN))
 
 
-@pytest.mark.parametrize("lines", [(_row(PI), TORN), (TORN + b"\n", _row(PI))])
+def test_raising_reports_the_last_undecodable_line(tmp_path: Path) -> None:
+    # A file that is entirely non-UTF-8 raises; the error must point at the
+    # last bad line (the torn tail), not an arbitrary earlier offset.
+    path = _write(tmp_path / "s.jsonl", b'{"role":"user","content":"\xff' + b"\n", b"\xfe")
+    with pytest.raises(UnicodeDecodeError) as excinfo:
+        parse_trajectory(path)
+    assert excinfo.value.object == b"\xfe"
+
+
+def test_skipped_mid_file_line_is_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Skipping is a trade-off: a file that is not UTF-8 at all loses real
+    # records this way, so the skip must be visible, never silent.
+    path = _write(tmp_path / "s.jsonl", _row(GPTME), TORN + b"\n", _row(GPTME))
+    with caplog.at_level(logging.WARNING, logger="gptme_sessions.trajectory"):
+        assert parse_trajectory(path) == [GPTME, GPTME]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "skipped 1 undecodable line(s)" in warnings[0].getMessage()
+    assert "line 2" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        (_row(PI), TORN),
+        (TORN + b"\n", _row(PI)),
+        (_row(PI), TORN + b"\n", _row(GPTME)),
+        # A Pi header behind a readable non-header record must not slip past
+        # the strictness guard.
+        (_row(GPTME), _row(PI), TORN + b"\n", _row(GPTME)),
+    ],
+    ids=["torn-tail", "torn-first-line", "mid-file", "header-not-first"],
+)
 def test_pi_session_stays_strict(tmp_path: Path, lines: tuple[bytes, ...]) -> None:
     with pytest.raises(UnicodeDecodeError):
         parse_trajectory(_write(tmp_path / "s.jsonl", *lines))
@@ -67,5 +102,10 @@ def test_indexed_session_stays_searchable_after_a_torn_append(
     assert build_index(db, paths=[log]).failed == 0
     with log.open("ab") as fh:
         fh.write(TORN)
+    assert build_index(db, paths=[log]).failed == 0
+    assert search_index("searchable", path=db).results
+    # A second torn append must not stop the index from re-reading the file.
+    with log.open("ab") as fh:
+        fh.write(TORN + b"\n")
     assert build_index(db, paths=[log]).failed == 0
     assert search_index("searchable", path=db).results
