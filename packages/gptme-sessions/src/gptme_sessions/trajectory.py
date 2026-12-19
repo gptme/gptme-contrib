@@ -96,24 +96,23 @@ def _codex_output_metadata(
     return ("\n".join(nested_parts) if nested_parts else output, exit_code)
 
 
-# How many candidate record starts to try when salvaging a complete record
-# appended onto a torn (undecodable) physical line.
-_TORN_LINE_SALVAGE_LIMIT = 64
-
-
-def _salvage_record_from_torn_line(raw_line: bytes) -> dict | None:
+def _salvage_record_from_torn_line(raw_line: bytes, error: UnicodeDecodeError) -> dict | None:
     """Recover a complete record appended onto a torn, undecodable line.
 
     A writer killed mid-append can leave a partial multi-byte sequence with no
     trailing newline. The next process then appends its record onto the same
     physical line, so decoding the whole line fails even though the appended
-    record is intact. Retry decoding from each candidate record start (latest
-    ``{`` first) and return the first suffix that parses as a JSON object.
+    record is intact.
+
+    The torn fragment precedes the first invalid byte, so the appended record
+    starts at the first ``{`` at or after that byte. Try candidates forward from
+    there: the real record start parses as one complete JSON object, while a
+    candidate inside the fragment cannot decode (the invalid bytes are still in
+    the suffix). This is independent of how many braces the appended record
+    itself contains.
     """
-    pos = raw_line.rfind(b"{")
-    for _ in range(_TORN_LINE_SALVAGE_LIMIT):
-        if pos < 0:
-            return None
+    pos = raw_line.find(b"{", error.start)
+    while pos >= 0:
         try:
             record = json.loads(
                 raw_line[pos:].decode("utf-8"),
@@ -124,8 +123,38 @@ def _salvage_record_from_torn_line(raw_line: bytes) -> dict | None:
             record = None
         if isinstance(record, dict):
             return record
-        pos = raw_line.rfind(b"{", 0, pos)
+        pos = raw_line.find(b"{", pos + 1)
     return None
+
+
+# Record types that identify a harness by their header line alone. A header
+# that is itself undecodable must not let the file fall through to another
+# harness's parser: a lost Codex ``session_meta`` reads as Claude Code, and a
+# lost Pi header reads as gptme (manufacturing false NOOPs).
+_FORMAT_HEADER_TYPES = frozenset({"session_meta", "session.start", "available_commands"})
+
+
+def _lenient_json_object(raw_line: bytes) -> dict | None:
+    """Parse a line whose only damage is undecodable bytes.
+
+    Replacement decoding keeps the JSON structure, so a corrupt format header
+    can still be recognized by its shape. Callers use this to stay strict
+    instead of silently accepting the file as a different harness.
+    """
+    try:
+        record = json.loads(
+            raw_line.decode("utf-8", errors="replace"),
+            parse_constant=reject_nonfinite_json,
+            parse_float=parse_finite_json_float,
+        )
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _is_format_header(record: dict) -> bool:
+    """Return whether *record* is a harness-identifying header line."""
+    return is_pi_session_header(record) or record.get("type") in _FORMAT_HEADER_TYPES
 
 
 def parse_trajectory(jsonl_path: Path) -> list[dict]:
@@ -133,15 +162,19 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
 
     A line that is not valid UTF-8 is skipped like a malformed JSON line: a
     process killed mid-append leaves a partial multi-byte sequence, and the
-    complete records around it are still worth keeping. The skip is never
-    silent. When records survive, the count is logged as a warning, because the
-    same symptom also covers a file that is not UTF-8 at all (for example a
-    Latin-1 log), where real non-ASCII records are lost.
+    complete records around it are still worth keeping. A record the next
+    writer appended onto that same physical line is recovered instead of
+    discarded with the torn bytes. The loss is never silent. When records
+    survive, the counts are logged as a warning, because the same symptom also
+    covers a file that is not UTF-8 at all (for example a Latin-1 log), where
+    real non-ASCII records are lost.
     """
     msgs: list[dict] = []
     pi_session = False
+    undecodable_header = False
     decode_error: UnicodeDecodeError | None = None
     undecodable_lines = 0
+    salvaged_lines = 0
     last_bad_line = 0
     with open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
@@ -158,9 +191,17 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                 # A torn fragment with no trailing newline makes the next
                 # writer's record share this physical line. Recover that
                 # record instead of discarding it with the torn bytes.
-                record = _salvage_record_from_torn_line(raw_line)
+                record = _salvage_record_from_torn_line(raw_line, exc)
                 if record is None:
+                    # The torn bytes may be a format header. Dropping it would
+                    # silently reclassify the file as another harness, so
+                    # recognize it from the replacement-decoded line and stay
+                    # strict, as for any undecodable header before this change.
+                    header = _lenient_json_object(raw_line)
+                    if header is not None and _is_format_header(header):
+                        undecodable_header = True
                     continue
+                salvaged_lines += 1
             if record is None:
                 if not line:
                     continue
@@ -198,15 +239,22 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
             # torn first line) would otherwise slip past the guard.
             if is_pi_session_header(record):
                 pi_session = True
-    # Still reject a file with no readable record, and stay strict for Pi.
-    if decode_error and (not msgs or pi_session):
+    # Still reject a file with no readable record, stay strict for Pi, and
+    # refuse a file whose format header was the undecodable line.
+    if decode_error and (not msgs or pi_session or undecodable_header):
         raise decode_error
     if undecodable_lines:
+        skipped_lines = undecodable_lines - salvaged_lines
+        details: list[str] = []
+        if skipped_lines:
+            details.append(f"skipped {skipped_lines} undecodable line(s)")
+        if salvaged_lines:
+            details.append(f"recovered {salvaged_lines} record(s) from torn lines")
         logger.warning(
-            "%s: skipped %d undecodable line(s) (last on line %d); the file is "
-            "not valid UTF-8, so non-ASCII records may be missing",
+            "%s: %s (last bad line %d); the file is not valid UTF-8, so "
+            "non-ASCII records may be missing",
             jsonl_path,
-            undecodable_lines,
+            " and ".join(details),
             last_bad_line,
         )
     if is_agy_native(msgs):
