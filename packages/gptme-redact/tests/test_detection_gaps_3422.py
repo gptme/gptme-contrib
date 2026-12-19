@@ -1,0 +1,59 @@
+"""Regression tests for gptme/gptme-contrib#3422.
+
+``secret_assignment`` matched ``PASSWORD``/``PASSWD``/``TOKEN``/``KEY`` but not
+the ``PASS`` suffix (``DB_PASS``, ``MYSQL_PASS``) or plural keywords
+(``GITHUB_TOKENS``, ``OPENAI_API_KEYS``), which is how ``.env`` files name
+rotation lists. Fixtures are synthetic; ``literals=[]`` keeps the env layer out.
+"""
+
+from __future__ import annotations
+
+import pytest
+from redact import Severity, redact
+
+SECRET = "Zq9xVb7mN3kL2pR8"
+
+
+def _categories(text: str) -> list[tuple[str, Severity]]:
+    return [(f.category, f.severity) for f in redact(text, literals=[]).findings]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "DB_PASS=" + SECRET,
+        "MYSQL_PASS=" + SECRET,
+        "db_pass: " + SECRET,
+        "GITHUB_TOKENS=" + SECRET,
+        "OPENAI_API_KEYS=" + SECRET,
+        "CREDENTIALS=" + SECRET,
+        "SERVICE_SECRETS=" + SECRET,
+    ],
+)
+def test_pass_suffix_and_plural_keywords_are_secret_assignments(text: str) -> None:
+    result = redact(text, literals=[])
+    assert SECRET not in result.redacted
+    assert result.blocked
+    assert ("secret_assignment", Severity.CRITICAL) in _categories(text)
+
+
+@pytest.mark.parametrize("text", ["bypass = true", "compass: north"])
+def test_pass_substring_inside_a_word_is_not_a_secret_name(text: str) -> None:
+    assert _categories(text) == []
+
+
+def test_secret_env_name_rule_accepts_pass_suffix(monkeypatch) -> None:
+    """The env layer collects ``DB_PASS``/``MYSQL_PASS`` but not ``BYPASS``."""
+    from redact import secret_env_names
+
+    for name in ("DB_PASS", "MYSQL_PASS", "GITHUB_TOKENS", "OPENAI_API_KEY"):
+        monkeypatch.setenv(name, SECRET)
+    for name in ("BYPASS", "COMPASS", "PASSIVE"):
+        monkeypatch.setenv(name, SECRET)
+
+    names = secret_env_names()
+
+    for name in ("DB_PASS", "MYSQL_PASS", "GITHUB_TOKENS", "OPENAI_API_KEY"):
+        assert name in names
+    for name in ("BYPASS", "COMPASS", "PASSIVE"):
+        assert name not in names

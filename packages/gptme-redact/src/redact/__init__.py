@@ -81,11 +81,17 @@ def _is_pypi_token(m: re.Match[str]) -> bool:
     return not _PYPI_SLUG.fullmatch(matched) or bool(_PYPI_FLAT_TAIL.search(matched))
 
 
+# A secret-bearing name segment. Longer alternatives come first, and the
+# caller's trailing word boundary keeps ``PASS`` from matching inside
+# ``PASSWORD``/``PASSWD``. Plurals cover rotation lists in ``.env`` files
+# (``GITHUB_TOKENS``, ``OPENAI_API_KEYS``); ``PASS`` covers the common
+# ``DB_PASS``/``MYSQL_PASS`` suffix (gptme/gptme-contrib#3422).
+_SECRET_KEYWORD = r"(?:PASSWORDS?|PASSWDS?|CREDENTIALS?|SECRETS?|TOKENS?|KEYS?|PASS)"
+
 # A secret-bearing assignment name: a secret keyword, optionally as the last
 # segment of a SNAKE_CASE name (``db_password``, ``OPENAI_API_KEY``).
 _SECRET_NAME = (
-    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+    r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b"
 )
 
 
@@ -606,8 +612,7 @@ _PATTERNS: list[Pattern] = [
     # fail-closed block (gptme/gptme-contrib#2619).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b"
             r"[ \t]*=(?![ \t]*>)[ \t]*"
             r"(?!\"\"\"|''')"
             r"(?P<value>(?:[^\s'\"\\]++|\\[^\r\n]"
@@ -657,8 +662,7 @@ _PATTERNS: list[Pattern] = [
     # are downgraded to HIGH in ``redact`` (see _assignment_severity, #2202).
     Pattern(
         re.compile(
-            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b"
+            r"\b(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b"
             # A closing mapping-key quote followed by ':' permits JSON's
             # multiline whitespace. Line-based assignments keep horizontal
             # padding so an empty value cannot consume the next setting.
@@ -728,11 +732,9 @@ _PATTERNS: list[Pattern] = [
         re.compile(
             r"(?P<key>"
             r"['\"](?!keys?['\"])"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)['\"]"
+            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"['\"]"
             r"|:(?!keys?\b)"
-            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?"
-            r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\b)"
+            r"(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*_)?" + _SECRET_KEYWORD + r"\b)"
             # Like the JSON ``"key":`` separator, ``=>`` may be wrapped onto
             # its own line or have the value wrapped below it: PHP and Ruby
             # formatters (Pint, php-cs-fixer, RuboCop) break long entries as
@@ -773,7 +775,13 @@ _PATTERNS: list[Pattern] = [
 # Regex matching env var names that look like secrets — catches common naming
 # patterns (KEY, TOKEN, SECRET, etc.) without needing an exhaustive explicit list.
 _SECRET_ENV_RE = re.compile(
-    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API)", re.IGNORECASE
+    # Bare substrings so compounds and plurals (``GITHUB_TOKENS``) match, as
+    # before. ``PASS`` is the exception: a bare substring would also match
+    # ``BYPASS``/``COMPASS``/``PASSIVE``, so it requires non-letter neighbours
+    # (an underscore-delimited ``DB_PASS`` still matches) (gptme-contrib#3422).
+    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API"
+    r"|(?<![A-Za-z])PASS(?![A-Za-z0-9]))",
+    re.IGNORECASE,
 )
 _MIN_SECRET_LEN = 8  # don't redact trivially-short env values (e.g. "true", "1")
 
@@ -837,8 +845,7 @@ _STATUS_WORD_RE = re.compile(
     r"[.,;:!?)]*\Z"
 )
 _SECRET_NAME_VALUE_RE = re.compile(
-    r"(?:(?:[A-Z][A-Z0-9]*_)+(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?"
-    r"|(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)S?(?=_))"
+    r"(?:(?:[A-Z][A-Z0-9]*_)+" + _SECRET_KEYWORD + r"|" + _SECRET_KEYWORD + r"(?=_))"
     r"(?:_[A-Z0-9]+)*[.,;:!?)]*\Z"
 )
 
