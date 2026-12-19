@@ -54,7 +54,7 @@ def _configure(repo: Path, hooks: str) -> None:
 
 
 def _run(
-    tmp_path: Path, hook_body: str, *, race: bool
+    tmp_path: Path, hook_body: str, *, race: bool, keep_racing: bool = False
 ) -> tuple["subprocess.CompletedProcess[str]", Path, Path, int]:
     """Publish one local commit; return (result, clone, bare, hook run count)."""
     bare, seed, clone = (tmp_path / n for n in ("remote.git", "seed", "clone"))
@@ -85,11 +85,21 @@ def _run(
     if not race:
         raced.touch()
     shim = shim_dir / "git"
+    # keep_racing: every push attempt finds one more sibling commit on the remote.
+    more = (
+        f'  echo "$$" > "{seed}/sibling-$$.txt"\n'
+        f'  "{REAL_GIT}" -C "{seed}" add -A && '
+        f'"{REAL_GIT}" -C "{seed}" commit -q -m "chore: sibling $$" || exit 97\n'
+        if keep_racing
+        else ""
+    )
+    touch = "" if keep_racing else f'  touch "{raced}"\n'
     shim.write_text(
         "#!/bin/sh\n"
         f'if [ "$1" = push ] && [ ! -e "{raced}" ]; then\n'
-        f'  touch "{raced}"\n'
-        f'  "{REAL_GIT}" -C "{seed}" push -q origin master || exit 97\n'
+        + touch
+        + more
+        + f'  "{REAL_GIT}" -C "{seed}" push -q origin master || exit 97\n'
         "fi\n"
         f'exec "{REAL_GIT}" "$@"\n'
     )
@@ -130,3 +140,15 @@ def test_genuine_hook_rejection_still_fails(
     files = _git("ls-tree", "--name-only", "master", cwd=bare).splitlines()
     assert files == expected_files
     assert _git("log", "-1", "--format=%s", cwd=clone) == "chore: add local.txt"
+
+
+def test_hook_rejection_on_every_attempt_is_not_called_a_transient_race(
+    tmp_path: Path,
+) -> None:
+    res, _, bare, hook_runs = _run(tmp_path, ALWAYS_REJECT, race=True, keep_racing=True)
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert hook_runs > 1  # retried, then gave up
+    assert "local pre-push hook rejected the push on the last of 3" in res.stderr
+    assert "advanced during all" not in res.stderr
+    assert "Retry git-safe-push-master" not in res.stderr
+    assert "local.txt" not in _git("ls-tree", "--name-only", "master", cwd=bare)
