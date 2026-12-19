@@ -1,0 +1,170 @@
+"""Regression tests for PASS suffix and plural secret assignment names (#3422)."""
+
+import pytest
+from redact import _SECRET_ENV_RE, redact
+
+SECRET = "abcdefghijklmnop"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"DB_PASS={SECRET}",
+        f"db_pass: {SECRET}",
+        f"MYSQL_ROOT_PASS={SECRET}",
+        f"GITHUB_TOKENS={SECRET}",
+        f"ACCESS_TOKENS={SECRET}",
+        f"AUTH_TOKENS={SECRET}",
+        f"REFRESH_TOKENS={SECRET}",
+        f"BOT_TOKENS={SECRET}",
+        f"OPENAI_API_KEYS={SECRET}",
+        f"SECRET_KEYS={SECRET}",
+        f"API_SECRETS={SECRET}",
+        f"USER_PASSWORDS={SECRET}",
+        f"AWS_CREDENTIALS={SECRET}",
+        f"DB_PASS='first'{SECRET}",
+        f"GITHUB_TOKENS='first'{SECRET}",
+        f"db_pass: |\n  {SECRET}",
+        f'{{\\"db_pass\\": \\"{SECRET}\\"}}',
+        f"'db_pass' => '{SECRET}'",
+        f":api_keys => '{SECRET}'",
+    ],
+)
+def test_pass_suffix_and_plural_assignments_blocked(text):
+    result = redact(text, literals=[])
+    assert result.blocked
+    assert SECRET not in result.redacted
+    assert any(f.category == "secret_assignment" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"PASS: {SECRET}",
+        f"BYPASS={SECRET}",
+        f"FIRST_PASS={SECRET}",
+        "render_pass = main_pass_node",
+        "max_tokens=self.max_tokens",
+        "MAX_TOKENS=100000000",
+        '"max_tokens": 16384000,',
+        "input_tokens = response.usage.input_tokens",
+        "num_tokens = len(items)",
+        "primary_keys = [1, 2, 3]",
+        "cache_keys = object_keys",
+        "credentials: same-origin",
+        "secrets: SecretsManager",
+        f"'keys' => '{SECRET}'",
+        f":keys => '{SECRET}'",
+        f"'max_tokens' => '{SECRET}'",
+        f":primary_keys => '{SECRET}'",
+        f"'secrets' => '{SECRET}'",
+        f":credentials => '{SECRET}'",
+        f"'first_pass' => '{SECRET}'",
+    ],
+)
+def test_non_secret_plurals_and_pass_not_blocked(text):
+    result = redact(text, literals=[])
+    assert not result.blocked
+    assert result.redacted == text
+
+
+@pytest.mark.parametrize(
+    "env_name", ["DB_PASS", "MYSQL_PASS", "DB_PASS_PRIMARY", "SMTP_PASS"]
+)
+def test_secret_env_re_matches_pass_segment(env_name):
+    assert _SECRET_ENV_RE.search(env_name) is not None
+
+
+@pytest.mark.parametrize(
+    "env_name",
+    ["BYPASS_HOST", "PASSTHROUGH_URL", "COMPASS_DIR", "FIRST_PASS", "RENDER_PASS"],
+)
+def test_secret_env_re_ignores_non_secret_pass(env_name):
+    assert _SECRET_ENV_RE.search(env_name) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'"api_keys": [\n  "{SECRET}"\n]',
+        f'"api_keys": ["firstsecret", "{SECRET}"]',
+        f"API_KEYS = ['{SECRET}', 'secondsecret']",
+        f'"api_keys": [\n  "firstsecret",\n  "{SECRET}"',
+        f"api_keys:\n  - {SECRET}\n",
+        f'api_keys:\n- "firstsecret"\n- {SECRET}\n',
+        f"RABBITMQ_DEFAULT_PASS={SECRET}",
+        f"MONGODB_PASS={SECRET}",
+        f"POSTGRESQL_PASS={SECRET}",
+        "password: SUPER_PASS_2024",
+        "password: DB_PASS_2024X",
+    ],
+)
+def test_lists_and_more_pass_names_blocked(text):
+    result = redact(text, literals=[])
+    assert result.blocked
+    for secret in (SECRET, "firstsecret", "secondsecret", "PASS_2024"):
+        assert secret not in result.redacted
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"api_keys": []',
+        '"env_secrets": [\n  "OPENAI_API_KEY",\n  "GITHUB_TOKEN"\n]',
+        '"primary_keys": ["user_identifier"]',
+        "secrets:\n  - my-app-config\n",
+        "api_keys:\n  - name: production\n",
+        "api_keys: [\n  OPENAI_API_KEY,\n  GITHUB_TOKEN\n]",
+        'api_keys:\n  # "a very long comment that looks like a secret"\n  - short\n',
+        "Key: DB_PASS is not set",
+    ],
+)
+def test_non_secret_lists_not_blocked(text):
+    # Short values may still be masked at HIGH; they must not block.
+    assert not redact(text, literals=[]).blocked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'api_keys:\n  - "my secret passphrase"\n',
+        "api_keys:\n- 'my secret passphrase'\n",
+        r'"api_keys": ["abc\"defghijkl", "secondsecret"]',
+        'api_keys:\n  - "abc\\"defghijkl"\n',
+        f'"api_keys": [\n  "{SECRET}',
+        f'"api_keys": [\n  "firstsecret",\n  "{SECRET}',
+        f'api_keys:\n  - "{SECRET}',
+        f'"aws_s3_2_api_keys": [\n  "{SECRET}"\n]',
+        f'"foo_2_secrets": [\n  "{SECRET}"\n]',
+        f"api_keys:\n  - {SECRET}  # primary\n",
+        f"api_keys:\n  # prod\n  - {SECRET}\n",
+        f"api_keys:\n  - firstsecret\n\n  # backup\n  - {SECRET}  # secondary\n",
+        f"api_keys:  # prod keys\n  - {SECRET}\n",
+        f"api_keys: [{SECRET}, secondsecret]",
+        f'api_keys: ["firstsecret", {SECRET}]',
+        f'API_KEYS = [\n  # prod\n  "{SECRET}",\n]',
+        'API_KEYS = [\n  "firstsecret",  # prod\n  "secondsecret",\n]',
+        f'API_KEYS = [\n  "{SECRET}"  # prod\n]',
+        "db_passwords:\n  - p@ss#word1234\n",
+        "db_passwords:\n  - abcd]efghijkl\n",
+        "db_passwords:\n  - p@ss#word1234  # prod\n",
+    ],
+)
+def test_quoted_escaped_and_truncated_lists_blocked(text):
+    result = redact(text, literals=[])
+    assert result.blocked
+    for secret in (
+        SECRET,
+        "secret passphrase",
+        "defghijkl",
+        "secondsecret",
+        "p@ss#word1234",
+        "abcd]efghijkl",
+    ):
+        assert secret not in result.redacted
+
+
+def test_flow_list_comment_only_not_treated_as_secret():
+    text = 'API_KEYS = [\n  # production_placeholder_comment\n  "abc",\n]'
+    result = redact(text, literals=[])
+    assert not result.blocked
