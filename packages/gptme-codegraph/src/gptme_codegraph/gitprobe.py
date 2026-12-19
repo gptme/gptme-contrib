@@ -28,10 +28,14 @@ def _is_git_worktree(directory: Path) -> bool:
 
 
 def _is_git_ignored(directory: Path) -> bool:
-    """Whether git ignores ``directory`` itself (``check-ignore`` exits 0)."""
+    """Whether the ignore rules match ``directory`` itself (``check-ignore`` exits 0).
+
+    ``--no-index`` matters: without it a force-added file inside the directory
+    makes git report the directory as not ignored.
+    """
     try:
         result = subprocess.run(
-            ["git", "check-ignore", "-q", "."],
+            ["git", "check-ignore", "-q", "--no-index", "."],
             cwd=directory,
             capture_output=True,
             timeout=15,

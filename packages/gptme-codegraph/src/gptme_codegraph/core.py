@@ -344,7 +344,10 @@ def _iter_source_files(directory: Path) -> list[Path]:
     """
     # When directory is a git repo, use git ls-files — faster and avoids
     # vendored deps (node_modules, .venv, etc.) and generated files.
-    if _is_git_worktree(directory):
+    # An ignored directory (vendored checkout, build output) goes to rglob: git
+    # would list only its force-added files, so the result would swing with
+    # ``git add -f`` instead of reflecting what the user pointed at.
+    if _is_git_worktree(directory) and not _is_git_ignored(directory):
         try:
             # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
             # --others --exclude-standard: include new files not yet added.
@@ -375,13 +378,9 @@ def _iter_source_files(directory: Path) -> list[Path]:
                     for fp in listed
                     if fp.is_file() and not _is_noise_path(fp, directory)
                 )
-                # An empty result is authoritative (falling back to rglob
-                # would pick up files git ignores), except when ``directory``
-                # is itself ignored (vendored checkout, build output): git
-                # lists nothing there, yet the sources are what the user asked
-                # to index.
-                if found or not _is_git_ignored(directory):
-                    return found
+                # An empty result is authoritative: falling back to rglob
+                # would pick up files git ignores.
+                return found
         except (subprocess.TimeoutExpired, OSError):
             pass
 

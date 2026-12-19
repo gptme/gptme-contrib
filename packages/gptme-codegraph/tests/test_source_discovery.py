@@ -202,3 +202,18 @@ def test_iter_source_files_indexes_gitignored_directory(tmp_path):
     assert listed == {"lib.py"}, listed
     # The repo root still honours the ignore rule.
     assert {p.name for p in core._iter_source_files(repo)} == set()
+
+
+def test_iter_source_files_ignored_directory_with_force_added_file(tmp_path):
+    # ``git add -f vendor/a.py`` makes ``ls-files`` list one file in an ignored
+    # directory; discovery must not flip between "one file" and "all files".
+    repo = _repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text("vendor/\n")
+    (repo / "vendor").mkdir()
+    (repo / "vendor" / "a.py").write_text("def a():\n    pass\n")
+    (repo / "vendor" / "b.py").write_text("def b():\n    pass\n")
+    _git(repo, "add", ".gitignore")
+    before = {p.name for p in core._iter_source_files(repo / "vendor")}
+    _git(repo, "add", "-f", "vendor/a.py")
+    after = {p.name for p in core._iter_source_files(repo / "vendor")}
+    assert before == after == {"a.py", "b.py"}, (before, after)
