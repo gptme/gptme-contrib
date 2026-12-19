@@ -552,3 +552,37 @@ def test_non_ascii_utf8_note_is_still_durable(tmp_path: Path):
     note.parent.mkdir()
     note.write_text("Café – 東京 notes\n", encoding="utf-8")
     assert classify_file(note, root=tmp_path).classification == "durable_project_memory"
+
+
+@pytest.mark.parametrize("field", ["name", "supersedes", "layer"])
+@pytest.mark.parametrize("encoding", ["latin-1", "utf-16-le"])
+def test_uninspectable_content_reports_no_frontmatter_values(
+    tmp_path: Path, field: str, encoding: str
+):
+    """A bad byte splits a credential past the patterns; the lossy text must not be echoed."""
+    secret = "sk-" + "Z" * 12 + "\xe9" + "Z" * 12
+    note = tmp_path / "project-memory" / "note.md"
+    note.parent.mkdir()
+    note.write_bytes(
+        f"---\n{field}: {secret}\nstatus: living\n---\nBody\n".encode(encoding)
+    )
+
+    verdict = classify_file(note, root=tmp_path)
+    assert verdict.migration_preview["action"] == "refuse"
+    for report in (
+        verdict.to_dict(),
+        audit_workspace(tmp_path).to_dict(),
+        preview_migration(tmp_path).to_dict(),
+    ):
+        assert "ZZZZZZZZZZZZ" not in json.dumps(report, ensure_ascii=True)
+        assert "\xe9" not in json.dumps(report, ensure_ascii=False)
+
+
+def test_only_cache_and_leakage_are_exempt_from_the_uninspectable_refusal():
+    """A new migratable class is refused when uninspectable; a new non-migrating one is a review."""
+    from redact.memory_boundary import _MIGRATION
+
+    assert {c for c, (_, migrates) in _MIGRATION.items() if not migrates} == {
+        "cache",
+        "ambiguous_leakage",
+    }

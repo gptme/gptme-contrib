@@ -461,7 +461,8 @@ def classify_file(
     classification, confidence, rationale = _classify(text, rel, frontmatter)
     if not inspectable and _MIGRATION[classification][1]:
         # The credential check could not read this content, so no signal below it
-        # may migrate the file. Caches are still dropped, never persisted.
+        # may migrate the file. The classes this skips never migrate anyway:
+        # ``cache`` is dropped and ``ambiguous_leakage`` is already refused.
         classification, confidence, rationale = (
             "ambiguous_leakage",
             0.0,
@@ -475,12 +476,13 @@ def classify_file(
             "path contains credential-like material",
         )
 
-    layer = _infer_layer(rel, frontmatter)
-    name = _safe_metadata(frontmatter.get("name") or rel.stem)
+    # Text that was not inspected is decoded lossily, so a credential split by a
+    # bad byte no longer matches any pattern. Nothing read from it is reported.
+    reported = frontmatter if inspectable else {}
+    layer = _infer_layer(rel, reported)
+    name = _safe_metadata(reported.get("name") or rel.stem)
     supersedes = (
-        _safe_metadata(frontmatter["supersedes"])
-        if frontmatter.get("supersedes")
-        else None
+        _safe_metadata(reported["supersedes"]) if reported.get("supersedes") else None
     )
 
     action, migrates = _MIGRATION[classification]
