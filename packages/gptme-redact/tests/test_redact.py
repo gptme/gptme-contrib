@@ -618,6 +618,38 @@ def test_db_passwordless_urls_not_matched(conn):
     assert not any(f.category == "connection_string" for f in result.findings)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"REDIS_URL":"redis://localhost:6379/0","ADMIN":"ops@example.com"}',
+        '{"REDIS_URL":"redis://localhost:6379","ADMIN":"ops@example.com"}',
+        '{"MYSQL_URL":"mysql://db.internal:3306?ssl=true","OWNER":"dev@example.com"}',
+        "redis://localhost:6379,ops@example.com",
+        "redis://localhost:6379;ops@example.com",
+    ],
+)
+def test_db_passwordless_url_followed_by_email_not_matched(text):
+    result = redact(text)
+    assert result.blocked is False
+    assert not any(f.category == "connection_string" for f in result.findings)
+
+
+@pytest.mark.parametrize(
+    "conn",
+    [
+        "postgres://u:Ab3/xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3#xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3?xY9+kLmN0pQr@db.example.com/app",
+        "postgres://u:Ab3'xY9+kLmN0pQr@db.example.com/app",
+        "redis://:q7Lm/Zp2@cache:6379/0",
+    ],
+)
+def test_db_connection_string_unencoded_password_delimiters_redacted(conn):
+    result = redact(conn)
+    assert result.blocked is True
+    assert any(f.category == "connection_string" for f in result.findings)
+
+
 def test_discord_webhook_url_found_but_not_blocked_by_default():
     # HIGH severity — lets an attacker post to the channel but not take over the
     # bot, so it is found and redacted but below the CRITICAL block threshold.
