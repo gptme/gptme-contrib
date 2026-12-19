@@ -285,3 +285,22 @@ def test_quoted_expansion_before_the_subcommand_cannot_hide_the_merge(repos, cmd
     """
     ok, _ = repos
     assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "ssh host 'gh --subject \"a b\" pr merge 3 -R evil/x'",
+        "ssh host 'gh --subject \"a b\" stack merge 7'",
+        "ssh host \"gh --subject 'a b' pr merge 3 -R evil/x\"",
+        'ssh host \'gh --subject "a b" --other "c d" pr merge 3 -R evil/x\'',
+    ],
+)
+def test_wrapped_merge_after_a_flag_with_a_quoted_spaced_value_is_caught(repos, cmd):
+    """Cobra reads ``gh --subject "a b" pr merge 3 -R evil/x`` as a merge. The
+    walk sees no ``gh`` word inside ``ssh '...'``, so the pattern fallback is the
+    only detector, and its flag group must take a quoted value that holds
+    whitespace (gptme/gptme-contrib#3401 review, P1).
+    """
+    ok, _ = repos
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
