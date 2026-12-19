@@ -2384,7 +2384,11 @@ def gate_sweep_cmd(
     from gptodo.gate_sweep import sweep
 
     interval = timedelta(seconds=_parse_duration(event_interval))
-    ungated = timedelta(seconds=_parse_duration(ungated_interval)) if ungated_interval else None
+    ungated = (
+        timedelta(seconds=_parse_duration(ungated_interval))
+        if ungated_interval is not None
+        else None
+    )
     tasks_dir = find_repo_root(Path.cwd()) / "tasks"
     receipts = sweep(
         tasks_dir,

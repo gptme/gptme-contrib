@@ -848,3 +848,13 @@ def test_gated_receipt_keeps_its_longer_next_eligible_across_callers(tmp_path: P
     [r] = sweep(tasks, now=NOW + timedelta(minutes=20))  # default 15m caller
     assert r.result == "skipped", r
     assert marker.read_text().count("x") == 1
+
+
+def test_sweep_cli_rejects_empty_ungated_interval(tmp_path: Path, monkeypatch) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "legacy", probe="exit 1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("gptodo.cli.find_repo_root", lambda _: tmp_path)
+    result = CliRunner().invoke(cli, ["gate", "sweep", "--ungated-interval", "", "--json"])
+    assert result.exit_code != 0
+    assert "invalid duration" in result.output
