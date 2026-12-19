@@ -74,6 +74,10 @@ BM25_STANDOUT_FRACTION: float = 0.8
 #: Maximum wall-clock time for one user-supplied ``match.patterns`` search.
 PATTERN_TIMEOUT_SECONDS: float = 0.01
 
+#: Opening and closing frontmatter fences, each anchored to its own line so a
+#: ``---`` inside a YAML scalar does not end the block. Accepts CRLF line endings.
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+
 # ---------------------------------------------------------------------------
 # Internal helpers for frontmatter parsing
 # ---------------------------------------------------------------------------
@@ -479,15 +483,17 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     Returns ``(frontmatter_dict, body_string)``.
     """
     content = content.removeprefix("\ufeff")  # UTF-8 BOM from Windows editors
-    if not content.startswith("---"):
+    # Newline-anchored fence, like ``task_retrieval._FRONTMATTER_RE``. Splitting
+    # on any ``---`` ended the block at the first occurrence inside a quoted
+    # YAML scalar, and the truncated block then lost every later field
+    # (gptme/gptme-contrib#3416).
+    m = _FRONTMATTER_RE.match(content)
+    if not m:
         return {}, content
 
-    parts = content.split("---", 2)
-    if len(parts) < 3:
-        return {}, content
-
-    fm_str = parts[1]
-    body = parts[2].strip()
+    # The regex fallback below anchors on ``$``, which only matches before ``\n``.
+    fm_str = m.group(1).replace("\r\n", "\n")
+    body = content[m.end() :].strip()
 
     try:
         import yaml
@@ -900,7 +906,7 @@ def _score_skill_descriptor(lesson: dict[str, Any], prompt_lower: str) -> tuple[
 # ---------------------------------------------------------------------------
 
 #: On-disk cache schema. Bump when the lesson dict shape or parsing semantics change.
-_CACHE_VERSION = 5
+_CACHE_VERSION = 6
 
 #: A file whose mtime is this close to (or after) the moment we observed it is
 #: "racily clean", as git calls it: a later write inside the same filesystem
