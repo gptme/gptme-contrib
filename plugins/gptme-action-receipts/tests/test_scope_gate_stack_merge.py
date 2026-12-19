@@ -130,3 +130,46 @@ def test_gh_tool_stack_merge_is_scope_checked(repos):
 def test_other_commands_are_not_merges(repos, cmd):
     _, evil = repos
     assert check_scope_decision("shell", cmd, evil, evil).violation is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "timeout 60 gh-stack merge 7",
+        "nice -n 10 gh-stack merge 7",
+        "sudo -u bob gh-stack merge 7",
+        "timeout 60 gh stack merge 7",
+    ],
+)
+def test_same_dir_wrapper_does_not_hide_the_merge(repos, cmd):
+    """A wrapper that keeps the directory is walked, not treated as opaque.
+
+    ``gh-stack`` is the extension's own binary, so it must be re-anchored like
+    ``gh``: a same-directory prefix (``timeout 60``, ``nice -n 10``,
+    ``sudo -u bob``) neither hides the merge nor makes it unresolved.
+    """
+    ok, evil = repos
+    denied = check_scope_decision("shell", cmd, evil, evil).violation
+    assert denied and "evil/x" in denied
+    assert check_scope_decision("shell", cmd, ok, ok).violation is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'gh stack merge "$PR"',
+        "gh stack merge 7 --merge-method $METHOD",
+        'gh ext exec stack merge "$(cat /tmp/pr)"',
+    ],
+)
+def test_stack_merge_shell_expansion_cannot_retarget(repos, cmd):
+    """An expansion cannot change the target, so it must not deny the merge.
+
+    ``gh stack merge`` has no ``--repo`` and takes only a number; an unknown
+    flag such as ``-R`` is rejected by the extension, so a shell-expanded
+    selector or flag value cannot point the merge at another repo.
+    """
+    ok, evil = repos
+    assert check_scope_decision("shell", cmd, ok, ok).violation is None
+    denied = check_scope_decision("shell", cmd, evil, evil).violation
+    assert denied and "evil/x" in denied

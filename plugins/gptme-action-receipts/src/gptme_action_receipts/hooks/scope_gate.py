@@ -287,7 +287,8 @@ def _parse_repo_from_url(url: str) -> str | None:
 # ``*`` matches, so block mode denies rather than guessing.
 
 _WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "env"}
-_RUN_THROUGH = {"git", "gh", "bash", "sh", "zsh"}  # found behind unknown prefixes
+# Found behind unknown prefixes. ``gh-stack`` is rewritten to ``gh stack`` below.
+_RUN_THROUGH = {"git", "gh", "gh-stack", "bash", "sh", "zsh"}
 _WALKED = _RUN_THROUGH | {"cd", "pushd", "popd", "export", "eval"}
 # Control flow and grouping: whether a ``cd`` inside them ran, and where a
 # function body runs, is not known from the text, so the walk does not model them.
@@ -1228,18 +1229,20 @@ def _gh_action(
     if scope_key is None:
         return None
     selector = positionals[2] if len(positionals) > 2 else ""
-    # The shell fills these in before gh runs, so the text names no repo
-    # (a PR URL held in a variable, passed as "$U"). Any argument does: an
-    # unquoted ``$ARGS`` or ``$(...)`` after the selector, or in a flag word
-    # (``--squash=$OPTS``, ``--$O``), can word-split into ``-R other/repo``.
-    # Values of the flags above are skipped.
-    for value in (*positionals[2:], *flags, flag_repo or ""):
-        if "$" in value or "`" in value:
-            return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
     if positionals[0] == "stack":
         # It has no ``--repo`` and takes only a number: an argument that looks
-        # like a repo must not vouch for a merge in another checkout.
+        # like a repo must not vouch for another checkout, and an expansion
+        # cannot retarget it (an unknown ``-R`` is rejected by the extension).
         flag_repo, selector = None, ""
+    else:
+        # The shell fills these in before gh runs, so the text names no repo
+        # (a PR URL held in a variable, passed as "$U"). Any argument does: an
+        # unquoted ``$ARGS`` or ``$(...)`` after the selector, or in a flag word
+        # (``--squash=$OPTS``, ``--$O``), can word-split into ``-R other/repo``.
+        # Values of the flags above are skipped.
+        for value in (*positionals[2:], *flags, flag_repo or ""):
+            if "$" in value or "`" in value:
+                return scope_key, _UNRESOLVED.format(f"{value} (shell expansion)")
     # A PR URL or gptme's ``OWNER/REPO#N`` shorthand names the repo itself.
     # gptme's gh tool lets it win over ``--repo``; the gh CLI does not parse the
     # shorthand at all (it is a branch name there). The executor is not known
@@ -1352,8 +1355,6 @@ def _sensitive_actions(
             return
         if "/" in words[0] and words[0].rsplit("/", 1)[-1] in _RUN_THROUGH:
             words = [words[0].rsplit("/", 1)[-1], *words[1:]]  # /bin/bash, /usr/bin/gh
-        if words[0].rsplit("/", 1)[-1] == "gh-stack":
-            words = ["gh", "stack", *words[1:]]  # the extension's own binary
         if words[0] in _KEYWORDS and opaque is not None:
             opaque.append(f"shell keyword {words[0]!r}")
         if words[0] not in _WALKED:
@@ -1372,6 +1373,9 @@ def _sensitive_actions(
                         env = {}  # sudo resets the environment, not the directory
                     words = words[i:]
                     break
+        # After re-anchoring: a wrapper (``timeout 60 gh-stack merge 7``) hides it.
+        if words[0].rsplit("/", 1)[-1] == "gh-stack":
+            words = ["gh", "stack", *words[1:]]
         name, args = words[0], [w for w in words[1:] if w not in ("--", "-L", "-P")]
         if name == "cd":
             cwd = _chdir(cwd, args[0] if args else None)
