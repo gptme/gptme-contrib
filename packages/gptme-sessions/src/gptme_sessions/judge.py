@@ -1286,16 +1286,19 @@ def write_alignment_grade(
                 session_id,
                 exc,
             )
-        # Rotation may have archived rows since load_all(), and rewrite() appends
-        # any record missing from the file. So write only this session's rows
-        # (all of them: rewrite() drops same-id rows it isn't given) that are
-        # still in the active file. Rotation goes by timestamp, so match on it.
+        # Rotation may have archived rows since load_all(), and rewrite()
+        # supersedes same-id rows it isn't given. So write only this session's
+        # rows that are still in the active file, and take that set from the
+        # file under the lock rather than from the pre-lock snapshot. Rotation
+        # goes by timestamp, so match on it.
         with store.lock():
-            active = {_row_key(r) for r in store.iter_all()}
-            if _row_key(record) in active:
-                store.rewrite(
-                    [r for r in records if r.session_id == session_id and _row_key(r) in active]
-                )
+            # A row appended for this id after load_all() is absent from the
+            # snapshot; passing the snapshot alone would drop it. Rows read here
+            # are unmodified, so rewrite() writes nothing for them.
+            rows = [r for r in store.iter_all() if r.session_id == session_id]
+            key = _row_key(record)
+            if any(_row_key(r) == key for r in rows):
+                store.rewrite([record if _row_key(r) == key else r for r in rows])
                 return True
         # The graded row is gone, but a newer row with this id may remain. Start
         # over from what is in the file now; returns False if nothing is left.

@@ -94,3 +94,21 @@ def test_row_without_a_timestamp_is_still_graded(tmp_path: Path) -> None:
     store.path.write_text('{"session_id": "target"}\n')
     assert _judge(store, "target")
     assert [r.llm_judge_score for r in store.load_all()] == [0.8]
+
+
+def test_row_appended_during_the_write_is_not_dropped(tmp_path: Path) -> None:
+    """A same-id row appended after load_all() must survive the write-back."""
+    later = "2026-12-09T00:00:00+00:00"
+    store = _store(tmp_path, ("target", RECENT))
+
+    def append_late(_record: SessionRecord) -> None:
+        store.append(SessionRecord(session_id="target", timestamp=later))
+
+    with patch.object(SessionRecord, "populate_span_aggregates", append_late):
+        assert _judge(store, "target")
+
+    rows = store.load_all()
+    assert [(r.timestamp, r.llm_judge_score) for r in rows] == [
+        (RECENT, 0.8),
+        (later, None),
+    ]
