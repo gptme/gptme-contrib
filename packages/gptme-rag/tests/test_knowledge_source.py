@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from gptme_rag.indexing.document import Document
 from gptme_rag.knowledge_source import (
     KnowledgeEntrySource,
@@ -181,3 +182,14 @@ def test_missing_keywords_is_valid(tmp_path: Path):
     docs = collect_knowledge_entry_documents(path)
     assert len(docs) == 1
     assert docs[0].metadata["keywords"] == ""
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85"])
+def test_unicode_line_separators_inside_strings_keep_entry(tmp_path: Path, sep: str):
+    path = tmp_path / "entries.jsonl"
+    entry = _valid_entry(problem=f"zlib{sep}failure")
+    path.write_text(json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    docs = collect_knowledge_entry_documents(path)
+
+    assert [d.metadata["problem"] for d in docs] == [f"zlib{sep}failure"]

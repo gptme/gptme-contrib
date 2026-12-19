@@ -62,7 +62,8 @@ def _tail_lines(path: Path, nbytes: int) -> list[str]:
             data = f.read()
     except OSError:
         return []
-    lines = data.decode("utf8", "replace").splitlines()
+    # JSONL is newline-delimited; splitlines() would also break on U+2028 etc.
+    lines = data.decode("utf8", "replace").split("\n")
     return lines[1:] if size > nbytes else lines
 
 
