@@ -3607,6 +3607,8 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     tool_calls: dict[str, int] = {}
     error_count = 0
     git_commits: list[str] = []
+    prs_submitted: list[str] = []
+    pr_urls: list[str] = []
     file_writes: list[str] = []
     journal_paths: list[str] = []
     steps = 0
@@ -3624,19 +3626,23 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
     counted_error_tasks: set[str] = set()
     session_id: str | None = None
 
-    def _scan_command_output(command: str, output_text: str) -> None:
+    def _scan_command_output(command: str, output_text: str, exit_code: object = None) -> None:
         if not command or not output_text:
             return
+        if exit_code == 0 and _has_pr_create_command(command):
+            _record_created_prs(
+                output_text, "run_terminal_command", prs_submitted, pr_urls, detail_by_value
+            )
         if _COMMIT_CMD_RE.search(command):
             for commit_match in _COMMIT_RE.finditer(output_text):
-                commit_value = f"{commit_match.group(1)} {commit_match.group(2).strip()}"
+                commit_value = f"{commit_match.group(2).strip()} ({commit_match.group(1)})"
                 if commit_value not in git_commits:
                     git_commits.append(commit_value)
                     _record_deliverable_detail(
                         detail_by_value,
                         value=commit_value,
-                        kind="git_commit",
-                        provenance_class="tool_authored",
+                        kind="commit",
+                        provenance_class="session_committed",
                         evidence={
                             "source": "trajectory",
                             "tool_name": "run_terminal_command",
@@ -3655,7 +3661,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
                 error_count += 1
             if task_id:
                 counted_error_tasks.add(task_id)
-        _scan_command_output(command, output_text)
+        _scan_command_output(command, output_text, exit_code)
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -3735,7 +3741,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
                 continue
 
             # Legacy inline-output shape (grok CLI < 0.2.117)
-            _scan_command_output(command, raw_output.get("output_for_prompt", ""))
+            _scan_command_output(command, raw_output.get("output_for_prompt", ""), exit_code)
 
         elif rec_type == "text" and current_batch_has_tool:
             steps += 1
@@ -3755,7 +3761,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
         if output_file:
             _scan_command_output(command, _read_grok_terminal_output(output_file, session_id))
 
-    deliverables = list(dict.fromkeys(git_commits + file_writes))
+    deliverables = list(dict.fromkeys(git_commits + file_writes + pr_urls))
     deliverable_details = _ordered_deliverable_details(deliverables, detail_by_value)
 
     return {
@@ -3763,6 +3769,7 @@ def extract_signals_grok(msgs: list[dict]) -> dict:
         "steps": steps,
         "error_count": error_count,
         "git_commits": git_commits,
+        "prs_submitted": prs_submitted,
         "file_writes": file_writes,
         "journal_paths": list(dict.fromkeys(journal_paths)),
         "session_duration_s": None,

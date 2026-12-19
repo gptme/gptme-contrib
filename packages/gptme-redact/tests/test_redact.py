@@ -593,6 +593,10 @@ def test_postgres_passwordless_url_not_matched():
         "mariadb://u:abcdefghijklmnop@db.example/app",
         "redis://:abcdefghijklmnop@db.example:6379/0",
         "rediss://default:abcdefghijklmnop@db.example:6380/0",
+        "mssql://u:abcdefghijklmnop@db.example:1433/app",
+        "mssql+pyodbc://u:abcdefghijklmnop@db.example/app",
+        "amqp://u:abcdefghijklmnop@broker.example:5672/",
+        "amqps://u:abcdefghijklmnop@broker.example:5671/vhost",
     ],
 )
 def test_db_connection_strings_redacted_and_blocked(conn):
@@ -610,6 +614,8 @@ def test_db_connection_strings_redacted_and_blocked(conn):
         "mongodb://user@host/app",
         "mysql://user@host:3306/app",
         "redis://host:6379/0",
+        "mssql://host:1433/app",
+        "amqp://broker.example:5672/",
     ],
 )
 def test_db_passwordless_urls_not_matched(conn):
@@ -626,6 +632,9 @@ def test_db_passwordless_urls_not_matched(conn):
         '{"MYSQL_URL":"mysql://db.internal:3306?ssl=true","OWNER":"dev@example.com"}',
         "redis://localhost:6379,ops@example.com",
         "redis://localhost:6379;ops@example.com",
+        '{"MQ":"amqp://broker.example:5672/","OWNER":"ops@example.com"}',
+        '{"DB":"mssql://db.example:1433","OWNER":"ops@example.com"}',
+        "amqps://broker.example:5671,ops@example.com",
     ],
 )
 def test_db_passwordless_url_followed_by_email_not_matched(text):

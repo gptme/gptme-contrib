@@ -351,8 +351,8 @@ def _commit_identity(value: object, kind: str | None = None) -> str | None:
 
     Producers encode identity in different slots of the same string:
 
-    - Grok ``git_commit``: ``sha message``. The leading SHA is identity; a
-      parenthetical hex token in the message is not.
+    - Grok ``git_commit`` (older records only): ``sha message``. The leading
+      SHA is identity; a parenthetical hex token in the message is not.
     - Trajectory ``commit`` / ``merge_commit``: ``message (sha)``. The trailing
       parenthetical SHA is identity; a leading hex token in the message is not.
     - Caller / unknown: a bare SHA, else the producer-encoded slot when

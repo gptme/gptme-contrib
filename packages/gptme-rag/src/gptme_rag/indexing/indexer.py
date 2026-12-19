@@ -31,6 +31,11 @@ from ..embeddings import (
 from .document import Document
 from .document_processor import DocumentProcessor
 from .gc import _WRITER_LOCK_NAME, index_writer_lock
+from .search_cache import (
+    invalidate as invalidate_search_cache,
+    put_if_current as put_search_cache_if_current,
+    snapshot as search_cache_generation,
+)
 
 
 def _glob_match_path(path: str, pattern: str) -> bool:
@@ -340,6 +345,8 @@ class Indexer:
         ModernBERTEmbedding | GenericSentenceTransformerEmbedding | OpenRouterEmbedding | None
     )
     cache: SmartRAGCache
+    # Bumped by search_cache.invalidate; class default keeps ``object.__new__`` instances valid.
+    _search_cache_generation: int = 0
 
     def __init__(
         self,
@@ -980,8 +987,17 @@ class Indexer:
         except ValueError:
             return None
 
+    def _invalidate_search_cache(self) -> None:
+        invalidate_search_cache(self)
+
     def reset_collection(self) -> None:
         """Reset the collection to a clean state."""
+        try:
+            self._recreate_collection()
+        finally:
+            self._invalidate_search_cache()
+
+    def _recreate_collection(self) -> None:
         with self._index_writer_lock():
             try:
                 self.client.delete_collection(self.collection_name)
@@ -1037,9 +1053,17 @@ class Indexer:
             # loss. Surface the error to the caller instead.
             logger.error(f"Error adding document: {e}", exc_info=True)
             raise
+        finally:
+            self._invalidate_search_cache()
 
     def delete_documents(self, where: dict) -> None:
         """Delete documents matching the where clause."""
+        try:
+            self._delete_documents_where(where)
+        finally:
+            self._invalidate_search_cache()
+
+    def _delete_documents_where(self, where: dict) -> None:
         try:
             with self._index_writer_lock():
                 self.collection.delete(where=where)
@@ -1114,8 +1138,11 @@ class Indexer:
             # writes ids that already exist (they derive from the content
             # hash). Upsert refreshes their metadata (last_modified feeds the
             # recency boost) instead of skipping or rejecting the existing id.
-            with self._index_writer_lock():
-                self.collection.upsert(documents=contents, metadatas=metadatas, ids=ids)  # type: ignore[arg-type]
+            try:
+                with self._index_writer_lock():
+                    self.collection.upsert(documents=contents, metadatas=metadatas, ids=ids)  # type: ignore[arg-type]
+            finally:
+                self._invalidate_search_cache()
         except Exception as e:
             logger.error(f"Failed to process batch: {e}")
             raise
@@ -1281,6 +1308,12 @@ class Indexer:
 
     def _delete_ids(self, ids: list[str]) -> None:
         """Delete ids in bounded pages, each under the writer lock."""
+        try:
+            self._delete_id_pages(ids)
+        finally:
+            self._invalidate_search_cache()
+
+    def _delete_id_pages(self, ids: list[str]) -> None:
         for start in range(0, len(ids), _PAGE_SIZE):
             page = ids[start : start + _PAGE_SIZE]
             try:
@@ -1604,6 +1637,10 @@ class Indexer:
             # Combine paths and filters
             search("query", paths=[Path("docs")], path_filters=("*.md",))
         """
+        # Read before the query: a write that lands while we query bumps it, and
+        # the put below then drops our (possibly pre-write) hits.
+        cache_generation = search_cache_generation(self)
+
         # Check cache first (skip if explain=True since explanations aren't cached)
         if not explain:
             cache_key = CacheKey.from_search(
@@ -1778,8 +1815,10 @@ class Indexer:
             embedding_time_ms=0.0,  # TODO: Track embedding time
             result_count=len(documents),
         )
-        self.cache.put(cache_key, cache_entry)
-        logger.debug(f"Cached {len(documents)} results for query: {query}")
+        if put_search_cache_if_current(self, cache_key, cache_entry, cache_generation):
+            logger.debug(f"Cached {len(documents)} results for query: {query}")
+        else:
+            logger.debug(f"Index changed during search, not caching: {query}")
 
         return list(documents), list(distances), None
 
@@ -2210,6 +2249,8 @@ class Indexer:
         except Exception as e:
             logger.error(f"Error deleting document {doc_id}: {e}")
             return False
+        finally:
+            self._invalidate_search_cache()
 
         if not deleted[0]:
             logger.debug(f"No document or chunks found for: {doc_id}")
@@ -2271,7 +2312,7 @@ class Indexer:
             files = [path / os.fsdecode(p) for p in result.stdout.split(b"\0") if p]
             gitignore_patterns = None  # No need for gitignore in git mode
             logger.debug("Using git ls-files for file listing")
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, FileNotFoundError):
             # Not a git repo or git not available, fall back to glob
             files = list(path.glob(glob_pattern))
             gitignore_patterns = self._load_gitignore(path)
@@ -2293,6 +2334,12 @@ class Indexer:
                 resolved = f.resolve()
             except Exception as e:
                 logger.warning(f"Error resolving symlink: {f} -> {e}")
+                continue
+
+            # A link can point at any readable file. Following it out of the
+            # scanned tree would index content the caller never asked for.
+            if not resolved.is_relative_to(path):
+                logger.warning(f"Skipping symlink that leaves {path}: {f} -> {resolved}")
                 continue
 
             if self._is_persist_artifact(resolved):
@@ -2336,9 +2383,17 @@ class Indexer:
             return documents
 
         # Process files in order (least deep first)
+        is_dir = path.is_dir()
         for file_path in sorted(valid_files, key=lambda x: len(x.parts)):
             logger.debug(f"Processing {file_path}")
-            chunks = list(Document.from_file(file_path, processor=self.processor))
+            try:
+                chunks = list(Document.from_file(file_path, processor=self.processor))
+            except OSError as e:
+                if not is_dir:
+                    raise  # an explicitly requested file stays a hard error
+                # Listed, then deleted or unreadable: skip it, keep the tree.
+                logger.warning(f"Skipping {file_path}: {e}")
+                continue
             logger.debug(f"Created {len(chunks)} chunks from {file_path}")
             for i, chunk in enumerate(chunks):
                 logger.debug(

@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,6 +121,26 @@ def _resolve_config_path(path: Path | None) -> Path:
     return Path.home() / ".config" / "gptme" / "harness-quota.toml"
 
 
+_QUOTA_CONFIG_CACHE_MAX = 32
+# Files modified more recently than this are re-parsed (coarse-timestamp race).
+_QUOTA_CONFIG_RACY_NS = 2_000_000_000
+_QUOTA_CONFIG_CACHE: dict[
+    Path, tuple[tuple[int, int, int, int], HarnessQuotaConfig]
+] = {}
+
+
+def _copy_quota_config(cfg: HarnessQuotaConfig) -> HarnessQuotaConfig:
+    return HarnessQuotaConfig(
+        price_table=dict(cfg.price_table),
+        cache_read_price_table=dict(cfg.cache_read_price_table),
+        tps_table=dict(cfg.tps_table),
+        quota_sources=dict(cfg.quota_sources),
+        model_routes=dict(cfg.model_routes),
+        openrouter_key_contexts=dict(cfg.openrouter_key_contexts),
+        claude_plan_tier=cfg.claude_plan_tier,
+    )
+
+
 def load_quota_config(path: Path | None = None) -> HarnessQuotaConfig:
     """Load per-agent quota configuration from a TOML file.
 
@@ -156,8 +177,19 @@ def load_quota_config(path: Path | None = None) -> HarnessQuotaConfig:
     """
     toml_path = _resolve_config_path(path)
 
-    if not toml_path.exists():
+    try:
+        st = toml_path.stat()
+    except OSError:
+        _QUOTA_CONFIG_CACHE.pop(toml_path, None)
         return HarnessQuotaConfig()
+
+    # The inode catches atomic-replace rewrites that keep size and mtime. ctime
+    # shares mtime's coarse clock, so it cannot catch an in-place same-size
+    # rewrite inside one tick; ``cacheable`` below handles that case.
+    sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    cached = _QUOTA_CONFIG_CACHE.get(toml_path)
+    if cached is not None and cached[0] == sig:
+        return _copy_quota_config(cached[1])
 
     if sys.version_info >= (3, 11):
         import tomllib
@@ -233,7 +265,7 @@ def load_quota_config(path: Path | None = None) -> HarnessQuotaConfig:
     raw_tier = raw.get("claude_plan_tier")
     claude_plan_tier = str(raw_tier) if isinstance(raw_tier, str) and raw_tier else None
 
-    return HarnessQuotaConfig(
+    cfg = HarnessQuotaConfig(
         price_table=price_table,
         cache_read_price_table=cache_read_price_table,
         tps_table=tps_table,
@@ -242,6 +274,17 @@ def load_quota_config(path: Path | None = None) -> HarnessQuotaConfig:
         openrouter_key_contexts=openrouter_key_contexts,
         claude_plan_tier=claude_plan_tier,
     )
+    # Racy-timestamp guard (as in git's index): a file modified within the last
+    # _QUOTA_CONFIG_RACY_NS could be rewritten in place, same size, in the same
+    # timestamp tick as what we just parsed, leaving an identical signature.
+    # Only cache once the mtime is old enough that any later rewrite must differ.
+    if time.time_ns() - st.st_mtime_ns > _QUOTA_CONFIG_RACY_NS:
+        if len(_QUOTA_CONFIG_CACHE) >= _QUOTA_CONFIG_CACHE_MAX:
+            _QUOTA_CONFIG_CACHE.clear()
+        _QUOTA_CONFIG_CACHE[toml_path] = (sig, cfg)
+    else:
+        _QUOTA_CONFIG_CACHE.pop(toml_path, None)
+    return _copy_quota_config(cfg)
 
 
 # --- Agent-specific configuration ---
