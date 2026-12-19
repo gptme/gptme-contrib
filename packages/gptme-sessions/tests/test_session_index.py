@@ -161,7 +161,9 @@ def test_fts_matches_the_stored_turns_after_updates(corpus: list[Path]) -> None:
 
 def test_unreadable_transcript_does_not_stop_the_build(corpus: list[Path], tmp_path: Path) -> None:
     bad = tmp_path / "bad.jsonl"
-    bad.write_bytes(b'\xff\xfe{"role": "user"}\n')
+    # No recoverable record: the torn-line salvage in parse_trajectory only
+    # rescues a complete JSON object appended after undecodable bytes.
+    bad.write_bytes(b"\xff\xfe not a record\n")
     stats = build_index(paths=[bad, *corpus])
     assert stats.indexed == 3
     assert build_index(paths=[bad, *corpus]).indexed == 0

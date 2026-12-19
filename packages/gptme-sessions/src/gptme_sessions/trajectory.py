@@ -96,6 +96,38 @@ def _codex_output_metadata(
     return ("\n".join(nested_parts) if nested_parts else output, exit_code)
 
 
+# How many candidate record starts to try when salvaging a complete record
+# appended onto a torn (undecodable) physical line.
+_TORN_LINE_SALVAGE_LIMIT = 64
+
+
+def _salvage_record_from_torn_line(raw_line: bytes) -> dict | None:
+    """Recover a complete record appended onto a torn, undecodable line.
+
+    A writer killed mid-append can leave a partial multi-byte sequence with no
+    trailing newline. The next process then appends its record onto the same
+    physical line, so decoding the whole line fails even though the appended
+    record is intact. Retry decoding from each candidate record start (latest
+    ``{`` first) and return the first suffix that parses as a JSON object.
+    """
+    pos = raw_line.rfind(b"{")
+    for _ in range(_TORN_LINE_SALVAGE_LIMIT):
+        if pos < 0:
+            return None
+        try:
+            record = json.loads(
+                raw_line[pos:].decode("utf-8"),
+                parse_constant=reject_nonfinite_json,
+                parse_float=parse_finite_json_float,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+            record = None
+        if isinstance(record, dict):
+            return record
+        pos = raw_line.rfind(b"{", 0, pos)
+    return None
+
+
 def parse_trajectory(jsonl_path: Path) -> list[dict]:
     """Parse a JSONL trajectory file into a list of records.
 
@@ -113,6 +145,7 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
     last_bad_line = 0
     with open(jsonl_path, "rb") as f:
         for line_number, raw_line in enumerate(f, start=1):
+            record: dict | None = None
             try:
                 line = raw_line.decode("utf-8").strip()
             except UnicodeDecodeError as exc:
@@ -122,35 +155,42 @@ def parse_trajectory(jsonl_path: Path) -> list[dict]:
                 decode_error = exc
                 undecodable_lines += 1
                 last_bad_line = line_number
-                continue
-            if not line:
-                continue
-            try:
-                record = json.loads(
-                    line,
-                    parse_constant=reject_nonfinite_json,
-                    parse_float=parse_finite_json_float,
-                )
-            except json.JSONDecodeError as exc:
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"invalid JSON in Pi session on line {line_number}: {exc.msg}"
-                    ) from exc
-                continue
-            except (ValueError, RecursionError) as exc:
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"invalid JSON in Pi session on line {line_number}: {exc}"
-                    ) from exc
-                continue
-            if not isinstance(record, dict):
-                # A bare array/string/number line is not a trajectory record;
-                # downstream format detection calls .get() on every record.
-                if pi_session:
-                    raise PiSessionFormatError(
-                        f"non-object record in Pi session on line {line_number}"
+                # A torn fragment with no trailing newline makes the next
+                # writer's record share this physical line. Recover that
+                # record instead of discarding it with the torn bytes.
+                record = _salvage_record_from_torn_line(raw_line)
+                if record is None:
+                    continue
+            if record is None:
+                if not line:
+                    continue
+                try:
+                    record = json.loads(
+                        line,
+                        parse_constant=reject_nonfinite_json,
+                        parse_float=parse_finite_json_float,
                     )
-                continue
+                except json.JSONDecodeError as exc:
+                    if pi_session:
+                        raise PiSessionFormatError(
+                            f"invalid JSON in Pi session on line {line_number}: {exc.msg}"
+                        ) from exc
+                    continue
+                except (ValueError, RecursionError) as exc:
+                    if pi_session:
+                        raise PiSessionFormatError(
+                            f"invalid JSON in Pi session on line {line_number}: {exc}"
+                        ) from exc
+                    continue
+                if not isinstance(record, dict):
+                    # A bare array/string/number line is not a trajectory
+                    # record; downstream format detection calls .get() on
+                    # every record.
+                    if pi_session:
+                        raise PiSessionFormatError(
+                            f"non-object record in Pi session on line {line_number}"
+                        )
+                    continue
             msgs.append(record)
             # Recognize a Pi session header wherever it appears, not only as
             # the first record: every skip below must stay strict for a Pi

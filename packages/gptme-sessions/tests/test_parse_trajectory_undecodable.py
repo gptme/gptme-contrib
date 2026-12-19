@@ -47,6 +47,34 @@ def test_torn_first_line_does_not_hide_later_records(tmp_path: Path) -> None:
     assert parse_trajectory(_write(tmp_path / "s.jsonl", TORN + b"\n", _row(GPTME))) == [GPTME]
 
 
+def test_record_appended_to_the_same_torn_line_is_kept(tmp_path: Path) -> None:
+    # A killed writer leaves a torn fragment with no trailing newline; the next
+    # process appends its record to that same physical line. Decoding the line
+    # fails, but the appended record is intact and must not be discarded.
+    path = _write(tmp_path / "s.jsonl", _row(GPTME), TORN + _row(GPTME))
+    assert parse_trajectory(path) == [GPTME, GPTME]
+
+
+def test_record_appended_to_a_torn_first_line_is_kept(tmp_path: Path) -> None:
+    path = _write(tmp_path / "s.jsonl", TORN + _row(GPTME), _row(GPTME))
+    assert parse_trajectory(path) == [GPTME, GPTME]
+
+
+def test_salvage_ignores_braces_inside_the_appended_record(tmp_path: Path) -> None:
+    # The appended record's own nested objects and braces in string values are
+    # later candidates than the record start; the parser must keep stepping
+    # back until the whole record parses.
+    record = {"role": "user", "content": "a { brace }", "meta": {"nested": {"x": 1}}}
+    path = _write(tmp_path / "s.jsonl", TORN + _row(record))
+    assert parse_trajectory(path) == [record]
+
+
+def test_torn_line_without_a_recoverable_record_still_raises(tmp_path: Path) -> None:
+    # Salvage must not turn a non-UTF-8 file into an empty success.
+    with pytest.raises(UnicodeDecodeError):
+        parse_trajectory(_write(tmp_path / "s.jsonl", b"\xff\xfe caf\xc3"))
+
+
 def test_file_without_a_readable_record_still_raises(tmp_path: Path) -> None:
     with pytest.raises(UnicodeDecodeError):
         parse_trajectory(_write(tmp_path / "s.jsonl", TORN))
