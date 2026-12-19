@@ -424,6 +424,25 @@ def test_watcher_empty_file_drops_old_chunks(tmp_path, indexer):
     assert indexer.collection.get(where={"source": str(path)})["documents"] == []
 
 
+def test_watcher_empty_file_invalidates_cached_search(tmp_path, indexer):
+    """Emptying a file must invalidate cached search results, not just rows.
+
+    Each update verifies itself with a search, which populates the result
+    cache. A tombstone reindex (zero documents) still changes what is
+    searchable, so the cache must be cleared before the early return.
+    """
+    path = (tmp_path / "note.md").resolve()
+    path.write_text("stale zebra content")
+    handler = IndexEventHandler(indexer)
+    handler._update_file(path)
+    assert indexer.search("stale zebra content", n_results=1)[0]
+
+    path.write_text("")
+    handler._update_file(path)
+
+    assert indexer.search("stale zebra content", n_results=1)[0] == []
+
+
 def test_watcher_move_keeps_dest_chunks_when_reindex_fails(tmp_path):
     """Atomic-save on_moved must not drop the destination before reindex."""
     src = tmp_path / "note.md.tmp"

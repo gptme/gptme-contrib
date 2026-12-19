@@ -192,12 +192,15 @@ class IndexEventHandler(FileSystemEventHandler):
             # previous chunks. Do not delete first.
             logger.debug(f"Indexing new content for {canonical_path}")
             n_indexed = self.indexer.index_file(path)
+
+            # Clear search cache to ensure fresh results. A tombstone reindex
+            # (zero documents) also changes what is searchable, so this must
+            # happen before the early return.
+            self.indexer.cache.clear()
+
             if n_indexed == 0:
                 logger.warning(f"No documents indexed for {path}")
                 return
-
-            # Clear search cache to ensure fresh results
-            self.indexer.cache.clear()
 
             # Verify the update
             logger.debug(f"Verifying update for {canonical_path}")
