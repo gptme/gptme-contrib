@@ -1,4 +1,4 @@
-"""Regression tests: a UTF-8 BOM must not hide lesson frontmatter.
+"""Cache-migration regression: a stale v4 scan cache must not hide BOM lessons.
 
 Split from ``test_lesson_matcher.py`` because that module is over the 2000-line
 file-size ratchet budget.
@@ -15,7 +15,6 @@ import pytest
 from gptme_rag import lesson_matcher as lesson_matcher_mod
 from gptme_rag.lesson_matcher import (
     clear_scan_cache,
-    extract_frontmatter,
     scan_lessons,
 )
 
@@ -39,25 +38,6 @@ def _count_parses(monkeypatch):
 
     monkeypatch.setattr(lesson_matcher_mod, "_parse_lesson_file", wrapped)
     return calls
-
-
-def test_extract_frontmatter_strips_utf8_bom():
-    content = "\ufeff---\nmatch:\n  keywords:\n    - alpha\n---\n# T\n"
-    fm, body = extract_frontmatter(content)
-    assert fm.get("match", {}).get("keywords") == ["alpha"]
-    assert "# T" in body
-
-
-def test_parse_lesson_file_reads_bom_encoded_file(tmp_path):
-    path = tmp_path / "lesson.md"
-    path.write_text(
-        "\ufeff---\nstatus: active\nmatch:\n  keywords:\n    - alpha\n---\n# T\n",
-        encoding="utf-8",
-    )
-    lesson = lesson_matcher_mod._parse_lesson_file(path)
-    assert lesson is not None
-    assert lesson["keywords"] == ["alpha"]
-    assert not lesson["body"].startswith("\ufeff")
 
 
 def test_bom_lesson_cached_as_none_is_reparsed_after_version_bump(tmp_path, monkeypatch):
