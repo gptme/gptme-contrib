@@ -675,6 +675,35 @@ def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 # ---------------------------------------------------------------------------
 
 
+# Cyclic scans over >512 keywords thrash stdlib's global ``re._cache`` (512 entries).
+# Keep a dedicated bounded LRU for wildcard/non-ASCII regexes and direct callers.
+_KEYWORD_CACHE_SIZE = 16384
+
+# Every non-ASCII code point that Python's ``re.IGNORECASE`` matches against an
+# ASCII letter (verified on Python 3.10-3.15 / Unicode 13.0-17.0):
+# U+0130 (İ) -> i, U+0131 (ı) -> i, U+017F (ſ) -> s, U+212A (K) -> k.
+_ASCII_FOLD_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ\u0130\u0131\u017f\u212a",
+    "abcdefghijklmnopqrstuvwxyziisk",
+)
+
+
+@lru_cache(maxsize=16)
+def _ascii_folded(text: str) -> str:
+    """Fold *text* so ASCII literal substring search matches ``re.IGNORECASE``."""
+    return text.lower() if text.isascii() else text.translate(_ASCII_FOLD_TABLE)
+
+
+@lru_cache(maxsize=_KEYWORD_CACHE_SIZE)
+def _keyword_to_regex_cached(keyword: str) -> re.Pattern[str] | None:
+    parts = keyword.split("*")
+    escaped = r"\w*".join(re.escape(p) for p in parts)
+    try:
+        return re.compile(escaped, re.IGNORECASE)
+    except re.error:
+        return None
+
+
 def keyword_to_regex(keyword: str) -> re.Pattern[str] | None:
     """Convert a keyword (possibly with ``*`` wildcards) to a compiled regex.
 
@@ -692,12 +721,10 @@ def keyword_to_regex(keyword: str) -> re.Pattern[str] | None:
     keyword = keyword.strip()
     if not keyword or not keyword.strip("*"):
         return None
-    parts = keyword.split("*")
-    escaped = r"\w*".join(re.escape(p) for p in parts)
-    try:
-        return re.compile(escaped, re.IGNORECASE)
-    except re.error:
-        return None
+    # Normalize ASCII keywords to lowercase for cache sharing; preserve case on
+    # non-ASCII keywords so characters like U+0130 (İ) keep re.IGNORECASE parity.
+    normalized = keyword.lower() if keyword.isascii() else keyword
+    return _keyword_to_regex_cached(normalized)
 
 
 def match_keyword(keyword: str, text_lower: str) -> bool:
@@ -706,7 +733,15 @@ def match_keyword(keyword: str, text_lower: str) -> bool:
     Keyword matching is case-insensitive (caller should pass ``text.lower()``).
     Wildcards (``*``) expand to ``\\w*`` as per :func:`keyword_to_regex`.
     """
-    pattern = keyword_to_regex(keyword)
+    stripped = keyword.strip()
+    if not stripped or not stripped.strip("*"):
+        return False
+    if "*" not in stripped and stripped.isascii():
+        # Literal ASCII keyword in any Unicode text: substring search over
+        # _ascii_folded(text_lower) matches re.compile(re.escape(stripped),
+        # re.IGNORECASE) identically without compiling a regex per keyword.
+        return stripped.lower() in _ascii_folded(text_lower)
+    pattern = keyword_to_regex(stripped)
     if pattern is None:
         return False
     return bool(pattern.search(text_lower))
