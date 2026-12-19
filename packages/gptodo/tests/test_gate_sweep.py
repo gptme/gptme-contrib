@@ -833,3 +833,18 @@ def test_gate_added_after_ungated_probe_is_not_held_by_long_interval(tmp_path: P
     [r] = sweep(tasks, now=NOW + timedelta(minutes=16), ungated_interval=timedelta(days=1))
     assert r.result == "waiting", r
     assert marker.read_text().count("x") == 2
+
+
+def test_gated_receipt_keeps_its_longer_next_eligible_across_callers(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "count"
+    _write(
+        tasks,
+        "t",
+        gate={"kind": "event", "deadline": FUTURE},
+        probe=f"echo x >> {marker}; exit 1",
+    )
+    sweep(tasks, now=NOW, event_interval=timedelta(hours=1))
+    [r] = sweep(tasks, now=NOW + timedelta(minutes=20))  # default 15m caller
+    assert r.result == "skipped", r
+    assert marker.read_text().count("x") == 1

@@ -307,6 +307,9 @@ def _github_key(gate: Gate) -> GithubKey | None:
     return None
 
 
+_UNGATED_NOTE = " (no gate: report only)"
+
+
 def _evaluate(
     name: str,
     path: Path,
@@ -352,11 +355,15 @@ def _evaluate(
         if prior and prior.get("source") == "wait":
             return None
         eligible = _parse_iso((prior or {}).get("next_eligible"))
-        # A gated probe never waits longer than *cap* since the last check, even
-        # when the prior receipt came from a longer --ungated-interval (the gate
-        # was added after a gateless probe); otherwise its timeout would slip.
+        # A gated probe never waits longer than *cap* since the last check when
+        # the prior receipt came from a gateless probe (a longer --ungated-interval;
+        # the gate was added afterwards), otherwise its timeout would slip. A
+        # prior gated receipt keeps its own stored next_eligible.
         last = _parse_iso((prior or {}).get("last_checked"))
-        if cap is not None and eligible is not None and last is not None:
+        prior_ungated = (prior or {}).get("source") == "no gate" or str(
+            (prior or {}).get("detail", "")
+        ).endswith(_UNGATED_NOTE)
+        if cap is not None and prior_ungated and eligible is not None and last is not None:
             eligible = min(eligible, last + cap)
         if not force and eligible is not None and now < eligible:
             return receipt(
@@ -381,7 +388,7 @@ def _evaluate(
         result = run_watch(
             "no gate", event_interval if ungated_interval is None else ungated_interval
         )
-        result.detail += " (no gate: report only)"
+        result.detail += _UNGATED_NOTE
         return result, None
 
     kind = gate.kind
