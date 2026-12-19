@@ -1586,10 +1586,10 @@ def _segment_and_words(
     return segment, words
 
 
-# Each entry: (pattern_re, scope_key, extractor_fn)
+# Each entry: (pattern_re, scope_key, extractor_fn); a leading expansion (``gh $X stack merge``) may hide a subcommand
 _SCOPE_CHECKS: list[tuple[str, str, Any]] = [
     (
-        r"gh(?:-stack|\s+(?:-\S+\s+(?:\S+\s+)?)*(?:(?:\S+\s+)*?pr|(?:ext|extension|extensions)\s+exec\s+stack|stack))\s+merge\b",
+        r"gh(?:-stack|\s+(?:(?:-\S+|[$`]\S*)\s+(?:\S+\s+)?)*(?:(?:\S+\s+)*?pr|(?:ext|extension|extensions)\s+exec\s+stack|stack))\s+merge\b",
         "merge_repos",
         _extract_gh_repo,
     ),

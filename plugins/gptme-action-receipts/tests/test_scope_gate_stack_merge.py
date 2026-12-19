@@ -195,3 +195,24 @@ def test_stack_merge_shell_expansion_cannot_retarget(repos, cmd):
     assert check_scope_decision("shell", cmd, ok, ok).violation is None
     denied = check_scope_decision("shell", cmd, evil, evil).violation
     assert denied and "evil/x" in denied
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "gh $GH_FLAGS stack merge 7",
+        "gh $GH_FLAGS stack merge --squash 7",
+        "gh $X ext exec stack merge 7",
+    ],
+)
+def test_expansion_before_the_subcommand_cannot_hide_the_merge(repos, cmd):
+    """An unquoted expansion is dropped by the shell when empty.
+
+    ``gh $GH_FLAGS stack merge 7`` runs as ``gh stack merge 7``, but the gate
+    tokenized ``$GH_FLAGS`` as a positional and read no scope at all
+    (gptme/gptme-contrib#3401 review). It must resolve to an unresolved stack
+    merge and be denied in every checkout: no argument can vouch for it.
+    """
+    ok, evil = repos
+    assert check_scope_decision("shell", cmd, evil, evil).violation, cmd
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
