@@ -3283,14 +3283,16 @@ def _contrib_is_human_doc(path: str) -> bool:
 
 # A license file names its copyright holder; that is attribution, not agent config.
 _CONTRIB_LICENSE_NAMES = frozenset({"license", "license.md", "license.txt"})
-_CONTRIB_COPYRIGHT_LINE_RE = re.compile(r"Copyright \(c\) \d{4}\b")
+_CONTRIB_COPYRIGHT_LINE_RE = re.compile(
+    r"Copyright \(c\) \d{4}(?:-\d{4})? Erik Bjäreholt"
+)
 
 
 def _contrib_is_license_copyright(path: str, line: str) -> bool:
-    """Whether a line is the copyright notice of a license file."""
+    """Whether a line is exactly this project's notice in a license file."""
     name = path.rsplit("/", 1)[-1].lower()
     return name in _CONTRIB_LICENSE_NAMES and bool(
-        _CONTRIB_COPYRIGHT_LINE_RE.match(line)
+        _CONTRIB_COPYRIGHT_LINE_RE.fullmatch(line)
     )
 
 

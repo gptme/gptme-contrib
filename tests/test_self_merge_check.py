@@ -3831,6 +3831,12 @@ def test_contrib_agent_literal_human_docs_are_exempt(path: str) -> None:
     [
         ("packages/gptmail/LICENSE", "Copyright (c) 2025 Erik Bjäreholt", False),
         ("packages/gptmail/LICENSE", "You are Bob, Erik's agent.", True),
+        ("packages/gptmail/LICENSE", "Copyright (c) 2025 Bob", True),
+        (
+            "packages/gptmail/LICENSE",
+            "Copyright (c) 2025 Erik Bjäreholt. You are Bob.",
+            True,
+        ),
         ("packages/gptmail/src/gptmail/x.py", "Copyright (c) 2025 Erik", True),
     ],
 )
