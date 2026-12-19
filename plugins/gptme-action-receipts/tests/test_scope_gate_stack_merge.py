@@ -261,3 +261,27 @@ def test_line_continued_wrapped_stack_merge_is_still_caught(repos):
     ok, _ = repos
     cmd = "ssh host 'gh \\\nstack merge 7'"
     assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'gh "$X" pr merge 3',
+        'gh "${X}" pr merge 3',
+        "gh '$X' pr merge 3",
+        'gh "$(printf -- --repo=evil/x)" pr merge 3',
+        'gh "$X" stack merge 7',
+        'gh "${X}" stack merge 7',
+        'gh "$(printf -- --yes=true)" stack merge 7',
+        'gh "--repo=evil/x" pr merge 3',
+    ],
+)
+def test_quoted_expansion_before_the_subcommand_cannot_hide_the_merge(repos, cmd):
+    """The walk cannot resolve ``gh "$X" pr merge``: shlex strips the quotes and
+    ``"$X"`` lands in positionals[0]. The pattern fallback is the only detector,
+    so its leading group must cross a quoted word. With ``X=--repo=evil/x`` gh
+    honours the flag, so this merge was denied before the leading-word group was
+    narrowed (gptme/gptme-contrib#3401 review, P1).
+    """
+    ok, _ = repos
+    assert check_scope_decision("shell", cmd, ok, ok).violation, cmd
