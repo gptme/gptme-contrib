@@ -74,6 +74,17 @@ def _run_hook(
         **os.environ,
         "COORDINATION_DB": str(repo.parent / "coord.db"),
         "AGENT_WORKSPACE": str(repo.parent),
+        # Remote aliases point at real hosts (github.com, ssh.github.com), and
+        # the hook's ls-remote and unbounded `git fetch origin` both reach them
+        # (merge-group run 50383641139 timed out). Fail every transport at once:
+        # bound ls-remote, ssh exits non-zero, https hits a closed proxy port, no
+        # prompts. No `insteadOf`: that would alter `git remote get-url`.
+        "MASS_DELETE_LS_REMOTE_TIMEOUT": "2",
+        "GIT_SSH_COMMAND": "false",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.proxy",
+        "GIT_CONFIG_VALUE_0": "http://127.0.0.1:9",
         **(env or {}),
     }
     return subprocess.run(
