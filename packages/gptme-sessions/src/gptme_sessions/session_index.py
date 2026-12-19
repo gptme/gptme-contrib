@@ -790,7 +790,9 @@ def build_index(
     """Bring the index up to date with the trajectories on disk.
 
     Only files whose size, mtime or inode changed are re-read. Sessions whose
-    trajectory no longer exists are dropped, so the result equals a rebuild.
+    trajectory no longer exists are dropped, so the result equals a rebuild given
+    the same ``records``. With ``records=None`` an incremental run keeps existing
+    ledger fields, while a rebuild (or index version change) leaves them empty.
     """
     began = time.monotonic()
     # Use the same target for validation, locking, deletion and creation.
