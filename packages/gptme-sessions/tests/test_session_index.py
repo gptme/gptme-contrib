@@ -167,6 +167,36 @@ def test_unreadable_transcript_does_not_stop_the_build(corpus: list[Path], tmp_p
     assert build_index(paths=[bad, *corpus]).indexed == 0
 
 
+def test_refs_extractor_failure_keeps_transcript_searchable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _gptme(
+        tmp_path / "logs",
+        "2026-03-01-beta",
+        [("user", "Investigate the flaky websocket test")],
+    )
+    assert build_index(paths=[path]).indexed == 1
+    assert search_index("websocket").results
+
+    def _boom(*_args: object, **_kwargs: object) -> list[object]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(session_index, "extract_transcript_refs", _boom)
+    with path.open("a") as fh:
+        fh.write(json.dumps({"role": "assistant", "content": "still valid"}) + "\n")
+
+    stats = build_index(paths=[path])
+    assert stats.indexed == 1
+    assert stats.failed == 0
+    assert search_index("websocket").results
+    assert search_index("still valid").results
+    with closing(sqlite3.connect(default_index_path())) as conn:
+        row = conn.execute(
+            "SELECT error, refs_error FROM files WHERE path = ?", (str(path),)
+        ).fetchone()
+    assert row == (None, "RuntimeError: boom")
+
+
 def test_undiscovered_but_existing_session_is_kept(corpus: list[Path]) -> None:
     build_index(paths=corpus)
     assert build_index(paths=corpus[:1]).removed == 0

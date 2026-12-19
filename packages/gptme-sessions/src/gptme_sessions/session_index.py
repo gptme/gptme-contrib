@@ -72,7 +72,8 @@ class IndexRecord(Protocol):
 # changes what a stored turn looks like: an index built by another version is
 # rebuilt instead of being mixed.
 # 9: file mtime of timestamp-free Grok captures moved from started_at to recency_at.
-INDEX_VERSION = 9
+# 10: record refs_error separately on files; rebuild recovers transcripts previously dropped on ref-extraction errors.
+INDEX_VERSION = 10
 
 INDEX_ENV = "GPTME_SESSIONS_INDEX"
 COMMIT_EVERY = 100  # files per transaction
@@ -113,7 +114,8 @@ CREATE TABLE files (
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     error TEXT,
-    file_id TEXT
+    file_id TEXT,
+    refs_error TEXT
 );
 CREATE TABLE turn_rows (
     id INTEGER PRIMARY KEY,
@@ -632,15 +634,22 @@ def _index_file(
     as a change on the next build.
     """
     error = None
+    refs_error = None
     transcript = None
     refs = []
     try:
         transcript = read_transcript(path)
         rendered = [(seq, m, render_turn(m)) for seq, m in enumerate(transcript.messages)]
-        refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
     except Exception as exc:  # noqa: BLE001 — one bad trajectory must not stop the build
         error = f"{type(exc).__name__}: {exc}"[:200]
         logger.debug("cannot index %s: %s", path, exc)
+
+    if transcript is not None and error is None:
+        try:
+            refs = extract_transcript_refs(transcript, repo_cache=repo_cache)
+        except Exception as exc:  # noqa: BLE001 — ref extraction is optional enrichment
+            refs_error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.debug("cannot extract refs for %s: %s", path, exc)
 
     _delete_session(conn, str(path))
     if transcript is not None and error is None:
@@ -692,8 +701,9 @@ def _index_file(
             )
     # Failures are remembered too, so a broken file is retried only when it changes.
     conn.execute(
-        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id) VALUES (?,?,?,?,?)",
-        (str(path), size, mtime_ns, error, file_id),
+        "INSERT OR REPLACE INTO files (path, size, mtime_ns, error, file_id, refs_error)"
+        " VALUES (?,?,?,?,?,?)",
+        (str(path), size, mtime_ns, error, file_id, refs_error),
     )
     return error is None
 
