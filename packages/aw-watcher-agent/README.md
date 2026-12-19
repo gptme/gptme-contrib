@@ -96,8 +96,11 @@ blocks; it does not silently skip or replay them. Only a missing cursor starts a
 new import: unreadable, corrupt or older count-only cursors fail closed. Preserve
 such a cursor and reconcile the destination events before resetting it, since
 removing it reimports the transcript. A failed transcript is reported on stderr
-without preventing other transcripts from being processed; `--strict` returns
-nonzero after the scan if any failed. This is not transactional exactly-once
+without preventing other transcripts from being processed. A server connection
+failure stops the scan immediately with one message naming the server and how to
+retry. Accepted events remain checkpointed. `--strict` returns nonzero on either
+kind of failure; the default exit status remains zero for lifecycle hooks.
+This is not transactional exactly-once
 delivery: a crash after the server accepts a post but before its checkpoint can
 still duplicate that last event on retry. Events land in the same session bucket
 as the hooks below, with `harness=claude-code` and `workspace` set to the project
@@ -157,6 +160,10 @@ A cursor per transcript (in the same state directory) records what was already
 emitted, so it is safe to run `tail-codex` repeatedly from a timer or after
 each Codex run.
 
+If the server connection fails, the command stops with the same actionable
+message as `tail-claude-code`. Start ActivityWatch (or correct `--server`) and
+rerun it to continue from the last checkpoint.
+
 Both `function_call` and `custom_tool_call` records are paired with their
 corresponding outputs. Each accepted heartbeat checkpoints the call ID locally;
 call IDs and call kinds are not added to ActivityWatch event data. On upgrade,
@@ -176,6 +183,7 @@ is updated only after a new heartbeat is accepted.
 | `tail-codex` | Emit per-tool activity from a Codex rollout transcript |
 | `tail-claude-code` | Emit session working blocks from Claude Code transcripts (no hooks) |
 
+Run `aw-watcher-agent --version` to print the installed version.
 Global flag: `--strict` (exit non-zero on errors), placed before the command:
 `aw-watcher-agent --strict emit-end ...`. Run
 `aw-watcher-agent <command> --help` for all options.

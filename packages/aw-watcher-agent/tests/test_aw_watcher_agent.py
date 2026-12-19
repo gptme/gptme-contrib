@@ -116,7 +116,7 @@ def test_post_event_returns_id_from_dict():
     assert c.calls[0] == (
         "POST",
         "/api/0/buckets/b/events",
-        {"timestamp": "t", "duration": 0.0, "data": {"harness": "gptme"}},
+        [{"timestamp": "t", "duration": 0.0, "data": {"harness": "gptme"}}],
     )
 
 
