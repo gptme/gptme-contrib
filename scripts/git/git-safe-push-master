@@ -533,16 +533,16 @@ PY
 
 push_failure_or_retry_race() {
     local output_file="$1" trace_file="$2" attempt="$3" previous_remote="$4" refreshed_remote
+    local hook_rejected=0 fetch_rc=0
 
-    if push_rejected_by_local_hook "$trace_file"; then
-        cat "$output_file" >&2
-        echo "error: local pre-push hook rejected the push; not retrying." >&2
-        return 2
-    fi
-    local fetch_rc=0
+    # A hook rejection can itself be a lost race: if a sibling published after our
+    # fetch, git hands the hook a remote tip we do not have, and a guard that cannot
+    # bound its range must refuse. Refetch before deciding; the hook judges the retry.
+    push_rejected_by_local_hook "$trace_file" && hook_rejected=1
     fetch_trunk || fetch_rc=$?
     if [ "$fetch_rc" -ne 0 ]; then
         cat "$output_file" >&2
+        [ "$hook_rejected" -eq 0 ] || echo "error: local pre-push hook rejected the push" >&2
         [ "$fetch_rc" -eq 3 ] || echo "error: git fetch $REMOTE $TRUNK failed after rejected push" >&2
         return 2
     fi
@@ -553,11 +553,23 @@ push_failure_or_retry_race() {
     }
     if [ "$refreshed_remote" = "$previous_remote" ]; then
         cat "$output_file" >&2
+        if [ "$hook_rejected" -eq 1 ]; then
+            echo "error: local pre-push hook rejected the push; not retrying." >&2
+            return 2
+        fi
         echo "error: local pre-push hook, authentication, or remote policy rejected the push; $REMOTE/$TRUNK did not advance" >&2
         echo "       Not retrying: this was not a remote race." >&2
         return 2
     fi
-    echo "  Push attempt $attempt rejected because the remote raced ahead, recomputing..." >&2
+    if [ "$hook_rejected" -eq 1 ]; then
+        # Keep the hook's reason visible: if every attempt ends here, it is the real cause.
+        HOOK_REJECTED_LAST_ATTEMPT=1
+        cat "$output_file" >&2
+        echo "  Push attempt $attempt rejected by the pre-push hook, but the remote advanced meanwhile; recomputing..." >&2
+    else
+        HOOK_REJECTED_LAST_ATTEMPT=0
+        echo "  Push attempt $attempt rejected because the remote raced ahead, recomputing..." >&2
+    fi
     REMOTE_SHA="$refreshed_remote"
     return 0
 }
@@ -767,6 +779,11 @@ while [ "$PUSH_ATTEMPT" -lt "$MAX_PUSH_RETRIES" ]; do
     fi
     rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
     if [ "$PUSH_ATTEMPT" -ge "$MAX_PUSH_RETRIES" ]; then
+        if [ "${HOOK_REJECTED_LAST_ATTEMPT:-0}" -eq 1 ]; then
+            echo "error: local pre-push hook rejected the push on the last of $MAX_PUSH_RETRIES attempts" >&2
+            echo "       while $REMOTE/$TRUNK kept advancing; the hook's output is above. Local $TRUNK NOT modified." >&2
+            exit 2
+        fi
         echo "error: $REMOTE/$TRUNK advanced during all $MAX_PUSH_RETRIES push attempts" >&2
         echo "       Local $TRUNK NOT modified. Retry git-safe-push-master." >&2
         exit 2
